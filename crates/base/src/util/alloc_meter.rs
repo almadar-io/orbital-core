@@ -139,6 +139,19 @@ pub fn thread_counts() -> AllocCounts {
     THREAD_COUNTS.try_with(Cell::get).unwrap_or_default()
 }
 
+static RELEASE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Called once by a binary whose allocator keeps freed pages its own way (mimalloc): how to give them back to the OS.
+/// The host's memory release (`memory_release::release_freed_memory`) asks it instead of the system allocator.
+pub fn set_release(release: fn()) {
+    let _ = RELEASE.set(release);
+}
+
+/// The release the binary declared with [`set_release`], if any.
+pub fn declared_release() -> Option<fn()> {
+    RELEASE.get().copied()
+}
+
 /// Called once by a binary whose `#[global_allocator]` is a `CountingAlloc`, so its readings are real.
 pub fn declare_installed() {
     INSTALLED.store(true, Ordering::SeqCst);

@@ -66,6 +66,13 @@ impl RuntimeKernel {
         }
     }
 
+    /// The key of [`Self::session_resolved_theme`], without building the theme.
+    pub(super) fn session_theme_key(&self) -> Option<String> {
+        let key = self.session_theme()?;
+        let schemas = self.registry.schemas.read();
+        Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.presentation.theme_presets.read(), &key))
+    }
+
     /// `@currentTheme` from the session's bound key, when one is bound: it overrides every declared theme.
     pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
         let key = self.session_theme()?;

@@ -6,9 +6,14 @@ extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut libc::malloc_zone_t, goal: libc::size_t) -> libc::size_t;
 }
 
-/// Ask the allocator to give every freed page back to the OS. Answers the bytes released where the allocator reports
-/// them (macOS), else `None`.
+/// Ask the allocator to give every freed page back to the OS: the binary's own release when it declared one
+/// (`alloc_meter::set_release`), else the system allocator's. Answers the bytes released where the allocator reports
+/// them (the macOS system allocator), else `None`.
 pub fn release_freed_memory() -> Option<usize> {
+    if let Some(release) = orbital_core_base::alloc_meter::declared_release() {
+        release();
+        return None;
+    }
     #[cfg(target_os = "macos")]
     {
         // A null zone relieves every zone; a goal of 0 asks for as much as can be released.

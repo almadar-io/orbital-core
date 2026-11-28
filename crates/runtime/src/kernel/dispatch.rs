@@ -116,7 +116,7 @@ impl RuntimeKernel {
             .user(user.clone())
             .now(stamp.now)
             .current_theme(Value::String(
-                (self.resolve_current_theme_for_trait(trait_name).key).into(),
+                self.current_theme_key_for_trait(trait_name).into(),
             ))
             .pages(self.presentation.nav_pages.read().clone());
         let mut ctx = self.with_viewer_i18n(ctx).build();

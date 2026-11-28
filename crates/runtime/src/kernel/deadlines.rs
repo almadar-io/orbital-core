@@ -98,17 +98,21 @@ impl RuntimeKernel {
 
     /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
     /// instant, and a step re-arms it only for another instant.
-    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) {
+    /// Answers the rows taken, `(state entity, entity id)`, in row order.
+    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> Vec<(String, String)> {
         let now = self.clock_now();
         let key = (trait_name.to_string(), tick_name.to_string());
         let mut rows = self.deadlines.rows.lock();
-        let Some(armed) = rows.get_mut(&key) else { return };
+        let Some(armed) = rows.get_mut(&key) else { return Vec::new() };
         let due: Vec<((String, String), f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
         let mut fired = self.deadlines.fired.lock();
+        let mut taken = Vec::with_capacity(due.len());
         for ((state_entity, entity_id), at) in due {
             armed.remove(&(state_entity.clone(), entity_id.clone()));
-            fired.insert((key.0.clone(), key.1.clone(), state_entity, entity_id), at);
+            fired.insert((key.0.clone(), key.1.clone(), state_entity.clone(), entity_id.clone()), at);
+            taken.push((state_entity, entity_id));
         }
+        taken
     }
 
     /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it

@@ -471,3 +471,40 @@ fn control_a_bound_key_no_inline_theme_defines_resolves_from_the_presets() {
         resolve_preset_key(&presets(), "aqua-dark").tokens.colors
     );
 }
+
+/// A step binds only `@currentTheme`'s key (P-057: building the theme per step was 6% of server CPU), so the key
+/// answered without building must be the key a built resolution carries, in every branch.
+#[test]
+fn the_theme_key_alone_is_the_key_a_built_theme_carries() {
+    let presets = presets();
+    let empty = ThemePresets::from_definitions(&[]);
+    let inline = ThemeRef::Inline(preset(r##"{"name":"mine","tokens":{},"variants":{"dark":{}}}"##));
+    let cases: Vec<(Option<ThemeRef>, Option<ThemeRef>)> = vec![
+        (None, None),
+        (Some(ThemeRef::Reference("clay-dark".into())), None),
+        (Some(ThemeRef::Reference("linear-clean-light".into())), Some(ThemeRef::Reference("clay-light".into()))),
+        (Some(ThemeRef::Reference("no-such-theme-dark".into())), None),
+        (Some(ThemeRef::Reference(String::new())), None),
+        (Some(inline), None),
+    ];
+    for (app, orbital) in cases {
+        let schema = minimal_schema(app.clone(), vec![minimal_orbital("A", orbital.clone())]);
+        for set in [&presets, &empty] {
+            for mode in [None, Some(ThemeMode::Light), Some(ThemeMode::Dark)] {
+                assert_eq!(
+                    resolve_theme_key(&schema, Some("A"), set, mode),
+                    resolve_theme(&schema, Some("A"), set, mode).key,
+                    "app {app:?} orbital {orbital:?} mode {mode:?}"
+                );
+            }
+            assert_eq!(resolve_theme_default_key(set, ThemeMode::Dark), resolve_theme_default(set, ThemeMode::Dark).key);
+        }
+        for key in ["clay-dark", "mine-dark", "absent-light", ""] {
+            assert_eq!(
+                resolve_declared_key_name([&schema], &presets, key),
+                resolve_declared_key([&schema], &presets, key).key,
+                "bound key {key}"
+            );
+        }
+    }
+}

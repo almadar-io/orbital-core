@@ -41,6 +41,8 @@ pub(super) const MAX_RECV: usize = 64 * 1024 * 1024;
 const MAX_DATAGRAM: usize = 65_535;
 /// How long an accept loop sleeps when no connection is waiting before it looks again for a cancel or a close.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
+/// How long a listener waits after an accept that failed for want of a resource (descriptors, buffers, memory).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 pub(super) enum SockEntry {
     Stream(TcpStream),
@@ -516,6 +518,7 @@ pub(super) fn listen(
     }
     check_grant(host, op, &name, port, kind)?;
     let addrs = resolve(op, &name, port)?;
+    raise_open_file_limit();
     let listener = TcpListener::bind(addrs.as_slice()).map_err(|e| io_error(op, &e))?;
     crate::memory_release::note_serving();
     let local = listener.local_addr().map_err(|e| io_error(op, &e))?;
@@ -574,10 +577,8 @@ fn accept_loop(
                     .map_err(|e| io_error(op, &e))
                     .and_then(|()| set_stream_timeouts(op, &stream));
                 if let Err(error) = ready {
-                    if completions.claim_current(key, lease) {
-                        completions.deliver(key, site, Err(error));
-                    }
-                    return;
+                    tracing::warn!(key, %peer, error = %error.message, "an accepted connection could not be set up; it is dropped and the listener keeps listening");
+                    continue;
                 }
                 if !on_accept(stream, peer, socks, completions, key, site, lease) {
                     return;
@@ -585,6 +586,10 @@ fn accept_loop(
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
                 std::thread::sleep(ACCEPT_POLL);
+            }
+            Err(e) if accept_error_is_transient(&e) => {
+                tracing::warn!(key, error = %e, "accept failed for want of a resource; the listener keeps listening");
+                std::thread::sleep(ACCEPT_BACKOFF);
             }
             Err(e) => {
                 if completions.claim_current(key, lease) {
@@ -702,3 +707,68 @@ pub(super) fn answer(
 
 #[cfg(test)]
 mod tests;
+
+/// An accept that failed for want of a resource, or for a peer that left before it was taken, is transient: the
+/// listener waits and accepts again, as Erlang's and Go's acceptors do. Any other failure ends the listen stream.
+fn accept_error_is_transient(e: &io::Error) -> bool {
+    if matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::OutOfMemory) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::EPROTO | libc::EPERM))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Raise this process's soft open-file limit to its hard limit, once, before the first listener: a server holds one
+/// descriptor per connection, and the usual soft default (1024) caps it far below what the machine allows.
+fn raise_open_file_limit() {
+    #[cfg(unix)]
+    {
+        static RAISED: std::sync::Once = std::sync::Once::new();
+        RAISED.call_once(|| {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: getrlimit/setrlimit read and write the one struct passed, which lives for the call.
+            unsafe {
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < limit.rlim_max {
+                    let wanted = libc::rlimit { rlim_cur: limit.rlim_max, rlim_max: limit.rlim_max };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) != 0 {
+                        tracing::warn!(soft = limit.rlim_cur, hard = limit.rlim_max, "could not raise the open-file limit");
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::*;
+
+    #[test]
+    fn an_accept_that_ran_out_of_descriptors_keeps_the_listener() {
+        #[cfg(unix)]
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(accept_error_is_transient(&io::Error::from_raw_os_error(code)), "errno {code}");
+        }
+        assert!(accept_error_is_transient(&io::Error::from(io::ErrorKind::ConnectionAborted)));
+        assert!(!accept_error_is_transient(&io::Error::from(io::ErrorKind::InvalidInput)), "a broken listener still ends");
+        #[cfg(unix)]
+        assert!(!accept_error_is_transient(&io::Error::from_raw_os_error(libc::EBADF)), "a closed listener still ends");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_first_listener_raises_the_soft_open_file_limit_to_the_hard_one() {
+        raise_open_file_limit();
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit writes the one struct passed.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        // macOS caps the soft limit at OPEN_MAX whatever the hard limit says, so the check is that it did not stay low.
+        assert!(limit.rlim_cur == limit.rlim_max || limit.rlim_cur >= 10240, "soft {} hard {}", limit.rlim_cur, limit.rlim_max);
+    }
+}

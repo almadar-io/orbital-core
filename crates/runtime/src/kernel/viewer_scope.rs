@@ -274,7 +274,7 @@ impl RuntimeKernel {
     }
 
     /// Resolve the app-level `@currentTheme` (orbital precedence not
-    /// applied — see [`Self::resolve_current_theme_for_trait`] for the
+    /// applied — see [`Self::current_theme_key_for_trait`] for the
     /// per-trait resolution `process_event`/`process_tick` bind into
     /// render-ui). Snapshot-facing: the FFI's `orbital_kernel_snapshot`
     /// surfaces this as `"theme"`.
@@ -289,11 +289,11 @@ impl RuntimeKernel {
         }
     }
 
-    /// Resolve `@currentTheme` for the orbital that owns `trait_name`,
-    /// applying session key → orbital → app → default precedence (`resolve_theme`; the session key from `theme/set`). Walks
-    /// the trait→orbital index rebuilt by [`Self::register_schema`].
-    pub(super) fn resolve_current_theme_for_trait(&self, trait_name: &str) -> ResolvedTheme {
-        if let Some(bound) = self.session_resolved_theme() {
+    /// The key of `@currentTheme` for the orbital that owns `trait_name`, applying session key → orbital → app → default
+    /// precedence (`resolve_theme`; the session key from `theme/set`). Walks the trait→orbital index rebuilt by
+    /// [`Self::register_schema`]. Only the key is decided: a step binds the key, so no theme is built per step.
+    pub(super) fn current_theme_key_for_trait(&self, trait_name: &str) -> String {
+        if let Some(bound) = self.session_theme_key() {
             return bound;
         }
         let mode = *self.presentation.theme_mode.read();
@@ -302,7 +302,7 @@ impl RuntimeKernel {
         if let Some((schema_name, index)) = homes.get(trait_name) {
             if let Some(schema) = schemas.get(schema_name) {
                 if let Some(orbital) = schema.orbitals.get(*index) {
-                    return resolve_theme(
+                    return orbital_core_base::theme::resolve_theme_key(
                         schema,
                         Some(&orbital.name),
                         &self.presentation.theme_presets.read(),
@@ -311,7 +311,7 @@ impl RuntimeKernel {
                 }
             }
         }
-        resolve_theme_default(&self.presentation.theme_presets.read(), mode.unwrap_or_default())
+        orbital_core_base::theme::resolve_theme_default_key(&self.presentation.theme_presets.read(), mode.unwrap_or_default())
     }
 
     /// Narrow `rows` to the ones `user` may read, using the entity's declared `@read` policy.

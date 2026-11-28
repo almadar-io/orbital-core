@@ -583,19 +583,19 @@ impl RuntimeKernel {
         let declared = defs.get(trait_name).ok_or_else(|| {
             DispatchError::Kernel(KernelError::TraitNotFound(trait_name.to_string()))
         })?;
-        if !declared
-            .ticks
-            .iter()
-            .flatten()
-            .any(|tick| tick.name == tick_name)
-        {
+        let Some(deadline) = declared.ticks.iter().flatten().find(|tick| tick.name == tick_name).map(|tick| tick.is_deadline()) else {
             return Err(DispatchError::Kernel(KernelError::Internal(format!(
                 "tick '{tick_name}' not found on '{trait_name}'"
             ))));
-        }
+        };
         drop(defs);
-        self.take_due_rows(trait_name, tick_name);
-        let run = self.run_of(vec![Self::tick_plan(trait_name, entity_id, tick_name)]);
+        let due = self.take_due_rows(trait_name, tick_name);
+        // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row.
+        let plans = match (deadline, entity_id) {
+            (true, None) => due.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect(),
+            _ => vec![Self::tick_plan(trait_name, entity_id, tick_name)],
+        };
+        let run = self.run_of(plans);
         self.drive_entry(lane, Self::continuation_of(run))
     }
 
@@ -606,6 +606,14 @@ impl RuntimeKernel {
         if let (false, Some(seed)) = (self.listener_manager.is_keyed(trait_name), plan.tick.as_mut()) {
             seed.state_entity = crate::process_result::RUNTIME_SINGLETON.to_string();
         }
+        plan
+    }
+
+    /// The firing of a deadline tick on one row it took off the table: the row as the tick's run over every row would
+    /// have stepped it (EXEC-TICK-5), its state held under `state_entity`.
+    fn due_tick_plan(trait_name: &str, state_entity: &str, row: &str, tick_name: &str) -> SeedPlan {
+        let mut plan = Self::tick_plan(trait_name, Some(state_entity), tick_name);
+        plan.entity_id = (!row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON).then(|| row.to_string());
         plan
     }
 

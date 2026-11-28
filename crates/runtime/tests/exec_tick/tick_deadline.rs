@@ -167,3 +167,38 @@ fn the_interval_clock_never_fires_a_deadline_tick() {
     assert!(fired.iter().all(|(_, tick)| tick == "beat"), "only the interval tick: {fired:?}");
     assert!(fired.iter().any(|(_, tick)| tick == "beat"), "control: the interval tick fires");
 }
+
+/// A host's tick pass for `tick` over every row, answering the rows the kernel holds: what each row's step answered.
+fn run_tick_outcomes(kernel: &RuntimeKernel, tick: &str) -> Vec<(String, bool)> {
+    let progress = kernel.start_dispatch_tick("Timer", None, tick).unwrap();
+    let rows = kernel.entity_source();
+    let outcomes = orbital_core_runtime::resumable::drive_blocking(kernel, progress, &|request| {
+        orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
+    })
+    .unwrap();
+    outcomes.iter().filter(|(t, _)| t == "Timer").map(|(_, r)| (r.entity_id.clone(), r.executed)).collect()
+}
+
+/// P-057: a deadline tick over many rows steps only the rows whose instant has come. Stepping every row and skipping
+/// the ones not due cost 18 ms per pass at 320 open connections on the central orb (one row each).
+#[test]
+fn a_deadline_tick_steps_only_its_due_rows_not_every_row() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    for (row, ms) in [("a", 500u64), ("b", 5_000), ("c", 9_000)] {
+        kernel.dispatch("Timer", Some(row), "ARM", from_json_value(&json!({ "ms": ms })).unwrap()).unwrap();
+    }
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(run_tick_outcomes(&kernel, "fire"), vec![("a".to_string(), true)], "only the due row is stepped");
+    clock.store(1_800_000_005_000, Ordering::SeqCst);
+    assert_eq!(run_tick_outcomes(&kernel, "fire"), vec![("b".to_string(), true)]);
+}
+
+/// Control: with no row due, the tick steps nothing.
+#[test]
+fn control_a_deadline_tick_with_no_row_due_steps_nothing() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    kernel.dispatch("Timer", Some("a"), "ARM", from_json_value(&json!({ "ms": 500 })).unwrap()).unwrap();
+    assert!(run_tick_outcomes(&kernel, "fire").is_empty());
+}

@@ -60,7 +60,7 @@ pub const SHARED_OVERLAY_SLOTS: &[&str] = &["modal", "toast"];
 /// metadata table) — this is a mirrored constant, not a new heuristic, the
 /// same mirroring idiom `OVERLAY_SLOTS` already uses. Should move into
 /// registry metadata (ledgered, not this module's job to fix).
-pub const SELF_OVERLAY_PATTERN_TYPES: &[&str] = &["modal", "confirm-dialog"];
+pub const SELF_OVERLAY_PATTERN_TYPES: &[&str] = &["modal", "confirm-dialog", "drawer"];
 
 /// Classify a slot name into its layout role. Game sub-slots (`hud.health`,
 /// `overlay.dialogue`, …) fold into their family via prefix.

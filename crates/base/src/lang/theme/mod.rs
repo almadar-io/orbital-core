@@ -230,21 +230,65 @@ pub fn declared_theme_keys(schema: &OrbitalSchema) -> Vec<String> {
         .collect()
 }
 
+/// Which theme a resolution picked: its key, base and mode, and the definition its tokens come from (`None` for an
+/// unknown preset, which has no tokens). Deciding is cheap; building merges the tokens, so a caller that needs only
+/// the key never builds them.
+struct ThemeChoice<'a> {
+    key: String,
+    base: String,
+    mode: ThemeMode,
+    definition: Option<&'a ThemeDefinition>,
+}
+
+impl<'a> ThemeChoice<'a> {
+    fn of(definition: &'a ThemeDefinition, mode: ThemeMode) -> Self {
+        ThemeChoice { key: format!("{}-{}", definition.name, mode.as_str()), base: definition.name.clone(), mode, definition: Some(definition) }
+    }
+
+    fn build(self) -> ResolvedTheme {
+        let tokens = match self.definition {
+            Some(def) => {
+                let variant = if self.mode == ThemeMode::Dark { def.variants.as_ref().and_then(|v| v.get("dark")) } else { None };
+                merge_theme_tokens(&def.tokens, variant)
+            }
+            None => empty_tokens(),
+        };
+        ResolvedTheme { key: self.key, base: self.base, mode: self.mode, tokens }
+    }
+}
+
 /// Resolve a bound `key`: the theme one of `schemas` defines inline under that
 /// base, else the preset.
 pub fn resolve_declared_key<'a>(
     schemas: impl IntoIterator<Item = &'a OrbitalSchema>,
-    presets: &ThemePresets,
+    presets: &'a ThemePresets,
     key: &str,
 ) -> ResolvedTheme {
+    choose_declared_key(schemas, presets, key).build()
+}
+
+/// The key [`resolve_declared_key`] answers, without building the theme.
+pub fn resolve_declared_key_name<'a>(
+    schemas: impl IntoIterator<Item = &'a OrbitalSchema>,
+    presets: &'a ThemePresets,
+    key: &str,
+) -> String {
+    choose_declared_key(schemas, presets, key).key
+}
+
+fn choose_declared_key<'a>(
+    schemas: impl IntoIterator<Item = &'a OrbitalSchema>,
+    presets: &'a ThemePresets,
+    key: &str,
+) -> ThemeChoice<'a> {
     let (base, mode) = split_theme_key(key);
     let own = schemas
         .into_iter()
         .flat_map(declared_themes)
         .find_map(|theme| theme.as_inline().filter(|definition| definition.name == base));
     match own {
-        Some(definition) => build_resolved(&definition.name, mode, definition, presets),
-        None => resolve_preset_key(presets, key),
+        Some(definition) => ThemeChoice::of(definition, mode),
+        None => choose_theme_ref_key(presets, key),
     }
 }
 
@@ -282,58 +326,81 @@ pub fn resolve_theme(
     presets: &ThemePresets,
     requested_mode: Option<ThemeMode>,
 ) -> ResolvedTheme {
+    choose_theme(schema, orbital, presets, requested_mode).build()
+}
+
+/// The key [`resolve_theme`] answers (`@currentTheme`), without building the theme's tokens.
+pub fn resolve_theme_key(
+    schema: &OrbitalSchema,
+    orbital: Option<&str>,
+    presets: &ThemePresets,
+    requested_mode: Option<ThemeMode>,
+) -> String {
+    choose_theme(schema, orbital, presets, requested_mode).key
+}
+
+fn choose_theme<'a>(
+    schema: &'a OrbitalSchema,
+    orbital: Option<&str>,
+    presets: &'a ThemePresets,
+    requested_mode: Option<ThemeMode>,
+) -> ThemeChoice<'a> {
     let orbital_theme = orbital
         .and_then(|name| schema.orbitals.iter().find(|o| o.name == name))
         .and_then(|o| o.theme.as_ref());
 
     match orbital_theme.or(schema.theme.as_ref()) {
-        Some(theme_ref) => resolve_theme_ref(theme_ref, presets, requested_mode),
-        None => resolve_theme_default(presets, requested_mode.unwrap_or_default()),
+        Some(theme_ref) => choose_theme_ref(theme_ref, presets, requested_mode),
+        None => choose_theme_default(presets, requested_mode.unwrap_or_default()),
     }
 }
 
-fn resolve_theme_ref(
-    theme_ref: &ThemeRef,
-    presets: &ThemePresets,
+fn choose_theme_ref<'a>(
+    theme_ref: &'a ThemeRef,
+    presets: &'a ThemePresets,
     requested_mode: Option<ThemeMode>,
-) -> ResolvedTheme {
+) -> ThemeChoice<'a> {
     match theme_ref {
-        ThemeRef::Inline(def) => {
-            build_resolved(&def.name, requested_mode.unwrap_or_default(), def, presets)
-        }
-        ThemeRef::Reference(key) if key.is_empty() => {
-            resolve_theme_default(presets, requested_mode.unwrap_or_default())
-        }
-        ThemeRef::Reference(key) => {
-            let (base, key_mode) = split_theme_key(key);
-            let mode = requested_mode.unwrap_or(key_mode);
-            match presets.get(&base) {
-                Some(def) => build_resolved(&def.name, mode, def, presets),
-                None => ResolvedTheme {
-                    key: format!("{base}-{}", mode.as_str()),
-                    base,
-                    mode,
-                    tokens: empty_tokens(),
-                },
-            }
-        }
+        ThemeRef::Inline(def) => ThemeChoice::of(def, requested_mode.unwrap_or_default()),
+        ThemeRef::Reference(key) if key.is_empty() => choose_theme_default(presets, requested_mode.unwrap_or_default()),
+        ThemeRef::Reference(key) => choose_preset(presets, key, requested_mode),
     }
+}
+
+fn choose_preset<'a>(presets: &'a ThemePresets, key: &str, requested_mode: Option<ThemeMode>) -> ThemeChoice<'a> {
+    let (base, key_mode) = split_theme_key(key);
+    let mode = requested_mode.unwrap_or(key_mode);
+    match presets.get(&base) {
+        Some(def) => ThemeChoice::of(def, mode),
+        None => ThemeChoice { key: format!("{base}-{}", mode.as_str()), base, mode, definition: None },
+    }
+}
+
+fn choose_theme_ref_key<'a>(presets: &'a ThemePresets, key: &str) -> ThemeChoice<'a> {
+    if key.is_empty() {
+        return choose_theme_default(presets, ThemeMode::default());
+    }
+    choose_preset(presets, key, None)
 }
 
 /// Resolve a preset key (`"<base>-<light|dark>"`) against `presets`.
 pub fn resolve_preset_key(presets: &ThemePresets, key: &str) -> ResolvedTheme {
-    resolve_theme_ref(&ThemeRef::Reference(key.to_string()), presets, None)
+    choose_theme_ref_key(presets, key).build()
 }
 
 pub fn resolve_theme_default(presets: &ThemePresets, mode: ThemeMode) -> ResolvedTheme {
+    choose_theme_default(presets, mode).build()
+}
+
+/// The key [`resolve_theme_default`] answers, without building the theme.
+pub fn resolve_theme_default_key(presets: &ThemePresets, mode: ThemeMode) -> String {
+    choose_theme_default(presets, mode).key
+}
+
+fn choose_theme_default(presets: &ThemePresets, mode: ThemeMode) -> ThemeChoice<'_> {
     match presets.get(DEFAULT_THEME_BASE) {
-        Some(def) => build_resolved(&def.name, mode, def, presets),
-        None => ResolvedTheme {
-            key: DEFAULT_THEME_KEY.to_string(),
-            base: DEFAULT_THEME_BASE.to_string(),
-            mode,
-            tokens: empty_tokens(),
-        },
+        Some(def) => ThemeChoice::of(def, mode),
+        None => ThemeChoice { key: DEFAULT_THEME_KEY.to_string(), base: DEFAULT_THEME_BASE.to_string(), mode, definition: None },
     }
 }
 
@@ -348,25 +415,6 @@ fn split_theme_key(key: &str) -> (String, ThemeMode) {
         (base.to_string(), ThemeMode::Light)
     } else {
         (key.to_string(), ThemeMode::Light)
-    }
-}
-
-fn build_resolved(
-    base: &str,
-    mode: ThemeMode,
-    def: &ThemeDefinition,
-    _presets: &ThemePresets,
-) -> ResolvedTheme {
-    let variant = if mode == ThemeMode::Dark {
-        def.variants.as_ref().and_then(|v| v.get("dark"))
-    } else {
-        None
-    };
-    ResolvedTheme {
-        key: format!("{base}-{}", mode.as_str()),
-        base: base.to_string(),
-        mode,
-        tokens: merge_theme_tokens(&def.tokens, variant),
     }
 }
 
