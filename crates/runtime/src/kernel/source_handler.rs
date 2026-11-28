@@ -7,8 +7,8 @@ use super::*;
 pub(super) struct EntitySourceHandler {
     pub(super) source: Arc<dyn EntitySource>,
     pub(super) io: Arc<IoPort>,
-    pub(super) entity_policies: Arc<RwLock<EntityAccessTable>>,
-    pub(super) entity_definitions: Arc<RwLock<HashMap<String, Arc<EntityDefinition>>>>,
+    pub(super) entity_policies: Arc<RwLock<Arc<EntityAccessTable>>>,
+    pub(super) entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>>,
     /// Entity types the kernel has written since the render store last heard (EXEC-RENDER-3).
     pub(super) written: Arc<orbital_core_base::sync::Mutex<BTreeSet<String>>>,
     /// The sessions' identity bindings: a write to the persistent `[identity]` entity drops each held row (EXEC-IDENTITY-1).

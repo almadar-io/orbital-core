@@ -230,7 +230,7 @@ impl RuntimeKernel {
 
     /// The `os/` grants held per orbital: what a host builds its `OsHost` from, answering each ask with its orbital's set.
     pub fn os_grant_table(&self) -> OsGrantTable {
-        self.grants.os_grants.read().clone()
+        OsGrantTable::clone(&self.grants.os_grants.read())
     }
 
     /// Register a schema with the kernel.
@@ -257,7 +257,7 @@ impl RuntimeKernel {
                 }
             }
         }
-        self.grants.os_grants.write().register(&schema);
+        Arc::make_mut(&mut *self.grants.os_grants.write()).register(&schema);
         self.install_messages(&schema);
         self.note_kernel_grants(&schema);
         self.register_placement(&schema);
@@ -272,7 +272,7 @@ impl RuntimeKernel {
             orbital_core_base::runs_on::install_operator_sites(sites).map_err(KernelError::Internal)?;
         }
         if let Some(listens) = schema.metadata.as_ref().and_then(|m| m.server_listens.as_ref()) {
-            self.registry.server_listens.write().extend(listens.iter().cloned());
+            Arc::make_mut(&mut *self.registry.server_listens.write()).extend(listens.iter().cloned());
         }
         match schema.metadata.as_ref().and_then(|m| m.protocols.clone()) {
             Some(rows) => orbital_core_base::protocols::install_program_protocols(rows).map_err(KernelError::Internal)?,
@@ -301,7 +301,8 @@ impl RuntimeKernel {
         // clobbers an earlier one's policies for an entity it doesn't itself
         // redeclare).
         {
-            let mut table = self.registry.entity_policies.write();
+            let mut table_held = self.registry.entity_policies.write();
+            let table = Arc::make_mut(&mut *table_held);
 
             for orbital in &schema.orbitals {
                 for entity_ref in std::iter::once(&orbital.entity)
@@ -348,7 +349,7 @@ impl RuntimeKernel {
             // the std-atom entity that shadows it on the same collection arrive
             // in different registrations
             // (`R-SHADOW-ENTITY-SHARES-COLLECTION-DIRECTIVES-DONT-APPLY`).
-            crate::entity_access::resolve_collection_inheritance(&mut table);
+            crate::entity_access::resolve_collection_inheritance(table);
         }
 
         // Additive across registrations, same inline-only contract as the access
@@ -357,7 +358,8 @@ impl RuntimeKernel {
         // `entity_definitions` stay two independent leaf locks, not a new
         // nested pair to add to the documented order.
         {
-            let mut defs = self.registry.entity_definitions.write();
+            let mut defs_held = self.registry.entity_definitions.write();
+            let defs = Arc::make_mut(&mut *defs_held);
             for orbital in &schema.orbitals {
                 for entity_ref in std::iter::once(&orbital.entity)
                     .chain(orbital.auxiliary_entities.iter().flatten())
@@ -371,7 +373,8 @@ impl RuntimeKernel {
         self.frames.write().mark_all();
         {
             let defs = self.registry.entity_definitions.read();
-            let mut defaults = self.registry.entity_defaults.write();
+            let mut defaults_held = self.registry.entity_defaults.write();
+            let defaults = Arc::make_mut(&mut *defaults_held);
             for orbital in &schema.orbitals {
                 for entity_ref in std::iter::once(&orbital.entity)
                     .chain(orbital.auxiliary_entities.iter().flatten())
@@ -414,7 +417,8 @@ impl RuntimeKernel {
         self.resolve_lazy_stubs(&schema);
 
         {
-            let mut schemas = self.registry.schemas.write();
+            let mut schemas_held = self.registry.schemas.write();
+            let schemas = Arc::make_mut(&mut *schemas_held);
             schemas.insert(schema_name.clone(), Arc::new(schema));
             let mut homes = HashMap::new();
             let mut endpoint_traits = HashSet::new();
@@ -433,11 +437,11 @@ impl RuntimeKernel {
                     }
                 }
             }
-            *self.registry.trait_homes.write() = homes;
-            *self.registry.endpoint_traits.write() = endpoint_traits;
+            *self.registry.trait_homes.write() = Arc::new(homes);
+            *self.registry.endpoint_traits.write() = Arc::new(endpoint_traits);
         }
         let boot_traits = self.boot_only_traits();
-        *self.registry.boot_traits.write() = boot_traits;
+        *self.registry.boot_traits.write() = Arc::new(boot_traits);
         {
             let mut nav = self.presentation.nav_pages.write();
             *nav = merge_nav_items(&nav, nav_items);
@@ -448,12 +452,12 @@ impl RuntimeKernel {
         // (mirrors the entity-policy table's additive re-run above).
         {
             let refs = self.registry.embedded_trait_refs.read();
-            *self.registry.embed_index.write() = EmbedIndex::build_with(&self.registry.trait_definitions.read(), |def| {
+            *self.registry.embed_index.write() = Arc::new(EmbedIndex::build_with(&self.registry.trait_definitions.read(), |def| {
                 match refs.get(&def.name) {
                     Some(kept) => std::borrow::Cow::Owned(kept.to_vec()),
                     None => std::borrow::Cow::Owned(super::callsite_capture::embedded_trait_refs(def)),
                 }
-            });
+            }));
         }
 
         info!(schema = %schema_name, "Schema registered successfully");
@@ -701,7 +705,7 @@ impl RuntimeKernel {
         *fork.grants.egress.write() = self.grants.egress.read().clone();
         *fork.grants.os_grants.write() = self.grants.os_grants.read().clone();
         fork.copy_kernel_grants(self);
-        *fork.presentation.theme_presets.write() = self.presentation.theme_presets.read().clone();
+        fork.presentation.theme_presets = Arc::clone(&self.presentation.theme_presets);
         *fork.presentation.nav_pages.write() = self.presentation.nav_pages.read().clone();
         *fork.capture_children.write() = self.capture_children.read().clone();
         *fork.i18n.write() = self.i18n.read().clone();
@@ -711,6 +715,11 @@ impl RuntimeKernel {
         fork.deliveries
             .write()
             .copy_placement(&self.deliveries.read());
+        fork.state_manager.write().share_definitions_from(&self.state_manager.read());
+        let share_listeners = !fork.listener_manager.has_trigger_callback();
+        if share_listeners {
+            fork.listener_manager.share_from(&self.listener_manager);
+        }
         let schemas = self.registry.schemas.read();
         let mut names: Vec<&String> = schemas.keys().collect();
         names.sort();
@@ -723,10 +732,9 @@ impl RuntimeKernel {
                 if !seen.insert(trait_name.to_string()) {
                     continue;
                 }
-                fork.state_manager
-                    .write()
-                    .register_shared_trait(def.clone());
-                fork.register_trait_listeners(&def, &orbital.name)?;
+                if !share_listeners {
+                    fork.register_trait_listeners(&def, &orbital.name)?;
+                }
             }
         }
         let homes = self.registry.trait_homes.read();
@@ -744,15 +752,14 @@ impl RuntimeKernel {
                 .and_then(|(schema, index)| schemas.get(schema)?.orbitals.get(*index))
                 .map(|o| o.name.clone())
                 .unwrap_or_default();
-            fork.state_manager
-                .write()
-                .register_shared_trait(def.clone());
-            fork.register_trait_listeners(&def, &orbital)?;
+            if !share_listeners {
+                fork.register_trait_listeners(&def, &orbital)?;
+            }
         }
         for name in names {
             fork.bind_program_rows(&schemas[name]);
         }
-        fork.inherit_lazy_stubs(self)?;
+        fork.inherit_lazy_stubs(self, share_listeners)?;
         Ok(fork)
     }
 
@@ -762,8 +769,8 @@ impl RuntimeKernel {
         self.state_manager.write().register_shared_trait(Arc::clone(&trait_def));
         self.register_sealed_emit_fields(&trait_def);
         let scan = super::callsite_capture::scan(&trait_def);
-        self.registry.embedded_trait_refs.write().insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
-        self.registry.trait_definitions.write().insert(trait_def.name.clone(), trait_def);
+        Arc::make_mut(&mut *self.registry.embedded_trait_refs.write()).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
+        Arc::make_mut(&mut *self.registry.trait_definitions.write()).insert(trait_def.name.clone(), trait_def);
         *self.registry.browser_reads.write() = None;
         self.registry.config_defaults.write().clear();
         Ok(scan)

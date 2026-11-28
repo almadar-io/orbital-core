@@ -182,7 +182,7 @@ impl Completions {
         }
     }
 
-    /// Run `work` on a thread of its own and deliver its outcome to the sink unless `key` is cancelled first. A blocking
+    /// Run `work` on a worker of the host's ([`super::workers::Workers`]) and deliver its outcome to the sink unless `key` is cancelled first. A blocking
     /// read cannot be claimed before it ends, so a cancelled call's bytes were already consumed and are dropped.
     pub(super) fn run_later(
         this: &Arc<Self>,
@@ -195,13 +195,14 @@ impl Completions {
         })
     }
 
-    /// Answer a keyed, `onMessage`-routed substrate op as a stream (EXEC-QUEUE-13): `next` is polled on a thread of its
-    /// own and each item it yields is the call's `onMessage` event, until the source ends or `cancel-call` drops the key.
+    /// Answer a keyed, `onMessage`-routed substrate op as a stream (EXEC-QUEUE-13): `next` is polled by the host's stream
+    /// pump ([`super::stream_pump`]) and each item it yields is the call's `onMessage` event, until the source ends or
+    /// `cancel-call` drops the key.
     pub fn open_substrate_stream(
         this: &Arc<Self>,
         key: &str,
         site: &CallSite,
-        mut next: impl FnMut() -> StreamPoll + Send + 'static,
+        next: impl FnMut() -> StreamPoll + Send + 'static,
     ) -> IoAnswer {
         let Some(lease) = this.begin_lease(key) else {
             return IoAnswer::Substrate(Err(SubstrateFailure {
@@ -209,37 +210,8 @@ impl Completions {
                 errors: Vec::new(),
             }));
         };
-        let (completions, owned_key, owned_site) = (this.clone(), key.to_string(), site.clone());
-        let started = std::thread::Builder::new().name(format!("substrate-stream-{key}")).spawn(move || {
-            let (key, site) = (owned_key, owned_site);
-            while completions.is_current(&key, lease) {
-                match next() {
-                    StreamPoll::Item(item) => {
-                        if !completions.message(&key, lease, &site, item) {
-                            return;
-                        }
-                    }
-                    StreamPoll::Idle => std::thread::sleep(STREAM_IDLE),
-                    StreamPoll::Ended => {
-                        completions.end_stream(&key, lease, &site);
-                        return;
-                    }
-                    StreamPoll::Failed(message) => {
-                        if completions.claim_current(&key, lease) {
-                            completions.deliver(&key, &site, Err(OsError::new(OsErrorKind::Invalid, message)));
-                        }
-                        return;
-                    }
-                }
-            }
-        });
-        match started {
-            Ok(_) => IoAnswer::ServiceDeferred,
-            Err(error) => {
-                this.cancel_current(key, lease);
-                IoAnswer::Substrate(Err(SubstrateFailure { message: error.to_string(), errors: Vec::new() }))
-            }
-        }
+        super::stream_pump::open(this, key, lease, site, Box::new(next));
+        IoAnswer::ServiceDeferred
     }
 
     /// Answer a keyed substrate op (R-a) by running `work` on a thread of its own and settling its completion through
@@ -318,30 +290,55 @@ impl Completions {
         work: impl FnOnce(u64) -> T + Send + 'static,
         deliver: fn(&Completions, &str, &CallSite, T),
     ) -> Result<(), RunLaterError> {
+        Self::spawn_later_on(this, key, site, |job| super::workers::Workers::shared().submit(job), work, deliver)
+    }
+
+    /// [`Self::spawn_later`] with the job handed to `schedule`, which runs it when it should (at once on a worker, or once
+    /// a socket is readable).
+    pub(super) fn spawn_later_on<T: Send + 'static>(
+        this: &Arc<Self>,
+        key: &str,
+        site: &CallSite,
+        schedule: impl FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+        work: impl FnOnce(u64) -> T + Send + 'static,
+        deliver: fn(&Completions, &str, &CallSite, T),
+    ) -> Result<(), RunLaterError> {
         let Some(lease) = this.begin_lease(key) else {
             return Err(RunLaterError::KeyPending);
         };
         let (completions, key, site) = (this.clone(), key.to_string(), site.clone());
         let lineage = crate::kernel::mount_barrier::thread_lineage();
-        let started = std::thread::Builder::new().name(format!("os-later-{key}")).spawn({
+        let started = schedule(Box::new({
             let (completions, key) = (completions.clone(), key.clone());
             move || {
                 let _lineage = crate::kernel::mount_barrier::enter_lineage(lineage);
                 #[cfg(test)]
                 completions.observe_test_phase(&key, lease, CompletionTestPhase::BeforeWork);
-                {
-                    let outcome = work(lease);
-                    #[cfg(test)]
-                    completions.observe_test_phase(&key, lease, CompletionTestPhase::BeforeClaim);
-                    if completions.claim_current(&key, lease) {
-                        deliver(&completions, &key, &site, outcome);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(lease))) {
+                    Ok(outcome) => {
+                        #[cfg(test)]
+                        completions.observe_test_phase(&key, lease, CompletionTestPhase::BeforeClaim);
+                        if completions.claim_current(&key, lease) {
+                            deliver(&completions, &key, &site, outcome);
+                        }
+                    }
+                    Err(panic) => {
+                        let why = panic
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "a panic".to_string());
+                        tracing::error!(key = %key, %why, "a deferred ask crashed; its asker hears a crashed failure");
+                        if completions.claim_current(&key, lease) {
+                            completions.deliver(&key, &site, Err(OsError::new(OsErrorKind::Crashed, format!("the host's work for this ask crashed: {why}"))));
+                        }
                     }
                 }
                 #[cfg(test)]
                 completions.observe_test_phase(&key, lease, CompletionTestPhase::Terminal);
             }
-        });
-        started.map(drop).map_err(|e| {
+        }));
+        started.map_err(|e| {
             completions.cancel_current(&key, lease);
             RunLaterError::Spawn(e)
         })
@@ -362,13 +359,14 @@ pub enum StreamPoll {
     Item(Value),
     /// Nothing yet; the stream polls again shortly.
     Idle,
+    /// Nothing until the source's producer calls [`super::stream_pump::wake_streams`].
+    Waiting,
     /// The source is gone; the stream closes without an event.
     Ended,
     /// The source cannot go on: the call's `failure` route carries why, and the stream closes.
     Failed(String),
 }
 
-const STREAM_IDLE: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Why [`Completions::run_later`] did not start.
 pub(super) enum RunLaterError {
@@ -1501,6 +1499,30 @@ mod tests {
         drop(open);
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("MSG"));
         w1.join().expect("s1");
+    }
+
+    #[test]
+    fn work_that_panics_answers_its_asker_once_with_a_crashed_failure() {
+        struct Heard(Mutex<Vec<Result<Value, OsError>>>, std::sync::mpsc::Sender<()>);
+        impl OsCompletionSink for Heard {
+            fn complete(&self, _site: &CallSite, _key: &str, outcome: Result<Value, OsError>) {
+                self.0.lock().push(outcome);
+                let _ = self.1.send(());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let heard = Arc::new(Heard(Mutex::new(Vec::new()), tx));
+        let completions = Arc::new(Completions::default());
+        completions.set_sink(heard.clone());
+        let ok = Completions::run_later(&completions, "k", &site(Some("OK"), Some("BAD")), || -> Result<Value, OsError> { panic!("boom") });
+        assert!(ok.is_ok());
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the asker hears an answer");
+        let got = heard.0.lock().clone();
+        assert_eq!(got.len(), 1);
+        let failure = got[0].clone().unwrap_err();
+        assert_eq!(failure.kind, OsErrorKind::Crashed);
+        assert!(failure.message.contains("boom"), "{failure:?}");
+        assert!(!completions.is_live("k"), "the key is free again");
     }
 
     #[test]

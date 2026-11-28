@@ -309,6 +309,9 @@ pub enum OsErrorKind {
     Closed,
     Tls,
     Borrowed,
+    /// The host's work for the ask failed in a way it could not answer (a panic): its asker hears this once, as an
+    /// Erlang monitor hears `DOWN`, and may restart what crashed.
+    Crashed,
 }
 
 impl OsErrorKind {
@@ -325,6 +328,7 @@ impl OsErrorKind {
             OsErrorKind::Closed => "closed",
             OsErrorKind::Tls => "tls",
             OsErrorKind::Borrowed => "borrowed",
+            OsErrorKind::Crashed => "crashed",
         }
     }
 
@@ -341,6 +345,7 @@ impl OsErrorKind {
             OsErrorKind::Closed,
             OsErrorKind::Tls,
             OsErrorKind::Borrowed,
+            OsErrorKind::Crashed,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == name)

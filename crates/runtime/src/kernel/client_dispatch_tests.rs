@@ -856,6 +856,75 @@ fn apply_server_response_merges_data_and_states() {
     );
 }
 
+/// A server trait `Emitter` whose `SHOW` a browser-run `Shown` hears, writing each payload's `id` onto its frame in order.
+fn repeated_emit_schema() -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string", "default": "" }] },
+            "traits": [
+                {
+                    "name": "Emitter",
+                    "linkedEntity": "View",
+                    "emits": [{ "event": "SHOW", "scope": "external", "payloadSchema": [{ "name": "id", "type": "string", "required": true }] }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }]
+                    }
+                },
+                {
+                    "name": "Shown",
+                    "linkedEntity": "View",
+                    "dispatch": "client",
+                    "listens": [{ "event": "SHOW", "triggers": "SHOW", "source": { "kind": "trait", "trait": "Emitter" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "ready", "isInitial": true }],
+                        "events": [{ "key": "SHOW", "name": "Show", "payloadSchema": [{ "name": "id", "type": "string", "required": true }] }],
+                        "transitions": [
+                            { "from": "ready", "to": "ready", "event": "INIT" },
+                            { "from": "ready", "to": "ready", "event": "SHOW", "effects": [["set", "@entity.seen", ["str/concat", "@entity.seen", "@payload.id"]]] }
+                        ]
+                    }
+                }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+fn show_emitted(id: &str) -> EmittedEvent {
+    let mut payload = ValueMap::default();
+    payload.insert("id".into(), Value::string(id));
+    EmittedEvent {
+        event: "SHOW".to_string(),
+        payload: Some(Value::object(payload)),
+        source: Some(BusEventSource { orbital: Some("Main".to_string()), ..BusEventSource::from_trait("Emitter") }),
+    }
+}
+
+/// One server step can emit the same event twice with different payloads (a page that first hides everything while it
+/// loads, then shows what the read found): the browser folds both, in order, into the listener it runs (EXEC-DIST-10).
+#[test]
+fn a_server_reply_with_one_event_emitted_twice_folds_both_into_a_browser_listener_in_order() {
+    let (kernel, _) = client_kernel_with(repeated_emit_schema());
+    kernel.dispatch("Shown", None, "INIT", Value::Null).unwrap();
+    let response = EventResponse { success: true, transitioned: true, emitted_events: vec![show_emitted("a"), show_emitted("b")], ..Default::default() };
+    kernel.apply_server_response(&response, &HashSet::new()).unwrap();
+    let frame = kernel.snapshot_trait("Shown", None).entity;
+    assert_eq!(frame.as_object().unwrap().get("seen"), Some(&Value::string("ab")), "the second SHOW was dropped or ran out of order");
+}
+
+#[test]
+fn control_a_server_reply_with_one_emit_folds_it_once() {
+    let (kernel, _) = client_kernel_with(repeated_emit_schema());
+    kernel.dispatch("Shown", None, "INIT", Value::Null).unwrap();
+    let response = EventResponse { success: true, transitioned: true, emitted_events: vec![show_emitted("a")], ..Default::default() };
+    kernel.apply_server_response(&response, &HashSet::new()).unwrap();
+    let frame = kernel.snapshot_trait("Shown", None).entity;
+    assert_eq!(frame.as_object().unwrap().get("seen"), Some(&Value::string("a")));
+}
+
 #[test]
 fn apply_server_response_dedupes_locally_delivered_echo() {
     let kernel = server_kernel_with(server_response_schema());

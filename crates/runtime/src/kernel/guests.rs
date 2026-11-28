@@ -100,8 +100,10 @@ fn tick_while_unwatched(
         if last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS {
             continue;
         }
-        if let Err(error) = host.tick_pass() {
-            tracing::error!(guest = %handle, %error, "an unwatched guest's tick pass failed");
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.tick_pass())) {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::error!(guest = %handle, %error, "an unwatched guest's tick pass failed"),
+            Err(_) => tracing::error!(guest = %handle, "an unwatched guest's tick pass crashed; its ticks go on"),
         }
         drop(host.take_host_dispatches());
     });
@@ -2165,8 +2167,9 @@ impl RuntimeKernel {
             ));
         }
         let now_ms = (*self.step.dispatch_now.read()).unwrap_or_else(|| self.clock_now()).max(0.0) as u64;
-        let due = session.ticks.lock().due(now_ms, crate::tick_clock::Calendar::local_now);
+        let mut due = session.ticks.lock().due(now_ms, crate::tick_clock::Calendar::local_now);
         let guest = &session.kernel;
+        due.extend(guest.due_deadline_ticks());
         let mut ran = Vec::new();
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         for (trait_name, tick) in due {

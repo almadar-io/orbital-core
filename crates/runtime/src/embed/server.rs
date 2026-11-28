@@ -405,13 +405,18 @@ impl EmbeddedServer {
     pub fn tick_pass(&self, now_ms: u64) -> BTreeMap<String, Vec<FiredTick>> {
         self.kernel.free_quiet_sessions();
         let mut clock = self.ticks.lock();
-        let due = clock.due(now_ms, Calendar::local_now);
+        let mut due = clock.due(now_ms, Calendar::local_now);
+        if !clock.is_paused() {
+            due.extend(self.kernel.due_deadline_ticks());
+        }
         let mut by_orbital: BTreeMap<String, Vec<FiredTick>> = BTreeMap::new();
         for (trait_name, tick) in due {
             if !self.kernel.tick_runs(&trait_name, &tick) {
                 continue;
             }
-            let Some(orbital) = clock.orbital_of(&trait_name, &tick) else { continue };
+            let owner = self.kernel.orbital_of_trait(&trait_name);
+            let Some(orbital) = clock.orbital_of(&trait_name, &tick).map(str::to_string).or(owner) else { continue };
+            let orbital = orbital.as_str();
             let entry = FiredTick { trait_name, tick };
             match by_orbital.get_mut(orbital) {
                 Some(ticks) => ticks.push(entry),

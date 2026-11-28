@@ -1164,9 +1164,17 @@ impl EmbeddedKernel {
     ) -> Result<Option<FrameParts<D>>, String> {
         let due = {
             let mounted = self.mounted.lock();
-            self.ticks
-                .lock()
-                .due_among(now_ms, Calendar::local_now, mounted.as_ref())
+            let mut clock = self.ticks.lock();
+            let mut due = clock.due_among(now_ms, Calendar::local_now, mounted.as_ref());
+            if !clock.is_paused() {
+                due.extend(
+                    self.kernel
+                        .due_deadline_ticks()
+                        .into_iter()
+                        .filter(|(trait_name, _)| mounted.as_ref().is_none_or(|m| m.contains(trait_name))),
+                );
+            }
+            due
         };
         if due.is_empty() {
             return Ok(None);

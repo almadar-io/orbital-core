@@ -230,10 +230,11 @@ impl RuntimeKernel {
             .collect()
     }
 
-    /// The pending stubs and source of `parent` (a fork's); the fork's listener order follows the parent's.
-    pub(super) fn inherit_lazy_stubs(&self, parent: &RuntimeKernel) -> Result<(), KernelError> {
+    /// The pending stubs and source of `parent` (a fork's); the fork's listener order follows the parent's. A fork that
+    /// shares its parent's listeners already holds the stubs' (the parent registered them) and its order.
+    pub(super) fn inherit_lazy_stubs(&self, parent: &RuntimeKernel, shares_listeners: bool) -> Result<(), KernelError> {
         let copy = parent.lazy.copy_of();
-        for stub in copy.pending.read().iter() {
+        for stub in copy.pending.read().iter().filter(|_| !shares_listeners) {
             for lazy_trait in &stub.traits {
                 for listen in &lazy_trait.listens {
                     self.listener_manager
@@ -245,8 +246,9 @@ impl RuntimeKernel {
         *self.lazy.source.write() = copy.source.read().clone();
         *self.lazy.observer.write() = copy.observer.read().clone();
         *self.lazy.pending.write() = copy.pending.read().clone();
-        self.listener_manager
-            .follow_order(&parent.listener_manager.order());
+        if !shares_listeners {
+            self.listener_manager.follow_order(&parent.listener_manager.order());
+        }
         Ok(())
     }
 

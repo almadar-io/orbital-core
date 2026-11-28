@@ -28,6 +28,8 @@
     "from": "from",
     "to": "to",
     "every": "every",
+    "at": "at",
+    "image": "image",
     "in": "in",
     "capabilities": "capabilities",
     "match": "match",

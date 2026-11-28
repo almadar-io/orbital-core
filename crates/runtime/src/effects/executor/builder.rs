@@ -114,7 +114,7 @@ impl EffectExecutor {
     /// Set the schema-derived entity access policy table, shared with the
     /// kernel's `FetchHandler` so both the read and write sides check the
     /// same declared directives.
-    pub fn with_entity_policies(mut self, table: Arc<RwLock<EntityAccessTable>>) -> Self {
+    pub fn with_entity_policies(mut self, table: Arc<RwLock<Arc<EntityAccessTable>>>) -> Self {
         self.entity_policies = Some(table);
         self
     }

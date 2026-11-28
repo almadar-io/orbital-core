@@ -302,23 +302,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// Every event name a pattern prop of the program's effects names: the props whose registry kind is an event
-    /// (`event`, `event-ref`, `event-listen`, `event-list`, `event-map`).
-    pub(super) fn pattern_event_names(&self) -> HashSet<String> {
-        let mut out = HashSet::new();
-        let mut dynamic = false;
-        for def in self.registry.trait_definitions.read().values() {
-            let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
-            let ticks = def.ticks.iter().flatten().flat_map(|t| t.effects.iter());
-            for effect in transitions.chain(ticks) {
-                if let Ok(json) = serde_json::to_value(effect) {
-                    Self::pattern_event_props(&json, &mut out, &mut dynamic);
-                }
-            }
-        }
-        out
-    }
-
     /// The event names `value`'s pattern props name (registry kind `event`, `event-ref`, `event-listen`,
     /// `event-list`, `event-map`); `dynamic` is set when one names its event by an expression or a binding.
     pub(super) fn pattern_event_props(value: &serde_json::Value, out: &mut HashSet<String>, dynamic: &mut bool) {
@@ -376,7 +359,8 @@ impl RuntimeKernel {
                 by_event.insert(contract.event.clone(), sealed);
             }
         }
-        let mut table = self.registry.sealed_emit_fields.write();
+        let mut table_held = self.registry.sealed_emit_fields.write();
+        let table = Arc::make_mut(&mut *table_held);
         if by_event.is_empty() {
             table.remove(&trait_def.name);
         } else {

@@ -1411,8 +1411,8 @@ impl RuntimeKernel {
         if !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        let table = self.browser_reads();
-        let read = table.get(trait_name)?;
+        let facts = self.browser_facts();
+        let read = facts.reads.get(trait_name)?;
         let fields = row.as_object()?;
         Some(Value::Object(
             fields
@@ -1470,14 +1470,15 @@ impl RuntimeKernel {
         if response.emitted_events.is_empty() {
             return response;
         }
-        let mut named: Option<HashSet<String>> = None;
+        let mut facts: Option<Arc<super::browser_reads::BrowserFacts>> = None;
         let emitted = std::mem::take(&mut response.emitted_events);
         response.emitted_events = emitted
             .into_iter()
             .filter(|e| match self.browser_hears(e) {
                 Some(heard) => heard,
-                None => named
-                    .get_or_insert_with(|| self.pattern_event_names())
+                None => facts
+                    .get_or_insert_with(|| self.browser_facts())
+                    .pattern_events
                     .contains(&e.event),
             })
             .collect();

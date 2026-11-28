@@ -9,6 +9,13 @@ use orbital_core_base::schema::types::{split_event_address, ListenSource};
 
 const LIFECYCLE: [&str; 4] = ["INIT", "LOAD", "$MOUNT", "$UNMOUNT"];
 
+/// What the browser can use of a program, built once per registration: the fields it reads of each frame key, and
+/// the events some effect's pattern prop names (`client_view` keeps such an emit).
+pub(super) struct BrowserFacts {
+    pub(super) reads: HashMap<String, BrowserFields>,
+    pub(super) pattern_events: HashSet<String>,
+}
+
 /// The fields of a frame the browser reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrowserFields {
@@ -142,15 +149,30 @@ fn listen_source_matches(source: Option<&ListenSource>, emitter: &str) -> bool {
 }
 
 impl RuntimeKernel {
-    /// The fields the browser reads of each frame key (a trait's own key, or `$shared::<Entity>`), built on first use
-    /// after a registration.
-    pub(super) fn browser_reads(&self) -> Arc<HashMap<String, BrowserFields>> {
-        if let Some(table) = self.registry.browser_reads.read().as_ref() {
-            return Arc::clone(table);
+    /// What the browser can use of the program, built on first use after a registration.
+    pub(super) fn browser_facts(&self) -> Arc<BrowserFacts> {
+        if let Some(facts) = self.registry.browser_reads.read().as_ref() {
+            return Arc::clone(facts);
         }
-        let table = Arc::new(self.build_browser_reads());
-        *self.registry.browser_reads.write() = Some(Arc::clone(&table));
-        table
+        let facts = Arc::new(BrowserFacts { reads: self.build_browser_reads(), pattern_events: self.build_pattern_events() });
+        *self.registry.browser_reads.write() = Some(Arc::clone(&facts));
+        facts
+    }
+
+    /// The events named by a pattern prop anywhere in a transition's or tick's effects.
+    fn build_pattern_events(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut dynamic = false;
+        for def in self.registry.trait_definitions.read().values() {
+            let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
+            let ticks = def.ticks.iter().flatten().flat_map(|t| t.effects.iter());
+            for effect in transitions.chain(ticks) {
+                if let Ok(json) = serde_json::to_value(effect) {
+                    Self::pattern_event_props(&json, &mut out, &mut dynamic);
+                }
+            }
+        }
+        out
     }
 
     fn build_browser_reads(&self) -> HashMap<String, BrowserFields> {
@@ -310,10 +332,10 @@ impl RuntimeKernel {
         if delta.session.is_none() {
             return;
         }
-        let table = self.browser_reads();
+        let facts = self.browser_facts();
         let keep = |frame: &str, fields: &mut ValueMap| {
             let key = frame.split('\u{1e}').next().unwrap_or(frame);
-            if let Some(read) = table.get(key) {
+            if let Some(read) = facts.reads.get(key) {
                 fields.retain(|field, _| read.keeps(field.as_str()));
             }
         };

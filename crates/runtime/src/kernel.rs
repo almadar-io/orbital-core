@@ -390,54 +390,55 @@ struct Presentation {
 /// definition, and each entity's definition, defaults, access policies and embedded rows.
 struct Registry {
     /// Shared with every fork (EXEC-DIST-5): a registration replaces the entry, never mutates it.
-    schemas: Arc<RwLock<HashMap<String, Arc<OrbitalSchema>>>>,
+    schemas: Arc<RwLock<Arc<HashMap<String, Arc<OrbitalSchema>>>>>,
     /// `program/self`'s value per registered program, held with the schema it was made from: a registration that
     /// replaces the schema makes the entry stale, and the next read rebuilds it.
     program_values: Arc<RwLock<HashMap<String, (Arc<OrbitalSchema>, Value)>>>,
     /// Trait name to the schema and orbital index that declare it, rebuilt on every registration.
-    trait_homes: Arc<RwLock<HashMap<String, (String, usize)>>>,
+    trait_homes: Arc<RwLock<Arc<HashMap<String, (String, usize)>>>>,
     /// The traits of orbitals whose every page is a protocol endpoint (EXEC-ENDPOINT-5): the server's, so a client
     /// session's view record never holds their frames. Rebuilt with `trait_homes`.
-    endpoint_traits: Arc<RwLock<HashSet<String>>>,
+    endpoint_traits: Arc<RwLock<Arc<HashSet<String>>>>,
     /// The traits mounted on a `boot` endpoint and on no other page: mounted for the program's life with one instance,
     /// in the program session, whichever session's dispatch delivers to them (EXEC-DIST-9). Rebuilt with `trait_homes`.
-    boot_traits: Arc<RwLock<HashSet<String>>>,
-    trait_definitions: Arc<RwLock<HashMap<String, Arc<TraitDefinition>>>>,
+    boot_traits: Arc<RwLock<Arc<HashSet<String>>>>,
+    trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>>,
     /// Each trait's embedded children (`@trait.X` in its config or state machine), read once when it registers;
     /// a definition never changes after registration, so a dispatch never re-walks it.
-    embedded_trait_refs: Arc<RwLock<HashMap<String, Arc<Vec<String>>>>>,
+    embedded_trait_refs: Arc<RwLock<Arc<HashMap<String, Arc<Vec<String>>>>>>,
     /// Every registered inline `EntityDefinition`, keyed by entity name —
     /// populated additively alongside `entity_policies` in `register_schema`
     /// (same loop, same inline-only/additive-across-registrations contract).
     /// Policy and residence readers resolve a trait's linked entity here;
     /// `DispatchMode` never does (it is the trait's declared `dispatch`).
-    entity_definitions: Arc<RwLock<HashMap<String, Arc<EntityDefinition>>>>,
+    entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>>,
     /// Each entity type's declared field defaults as one object (`Null` when none), built when the
     /// schema registers; `read_trait_entity` layers a row and a frame over it.
-    entity_defaults: Arc<RwLock<HashMap<String, SharedEntity>>>,
+    entity_defaults: Arc<RwLock<Arc<HashMap<String, SharedEntity>>>>,
     /// Schema-derived `@read`/`@create`/`@update`/`@delete` directives, keyed
     /// by entity name — populated at `register_schema`, shared with the
     /// `EffectExecutor` (write side) and `EntitySourceHandler` (read side) so
     /// every entity mutation/fetch is checked no matter which trait issues it.
-    entity_policies: Arc<RwLock<EntityAccessTable>>,
+    entity_policies: Arc<RwLock<Arc<EntityAccessTable>>>,
     /// Inverse of every registered trait's `trait_embed_ids` (§158), rebuilt
     /// from the full accumulated `trait_definitions` at the end of each
     /// `register_schema` call so it stays additive across registrations like
     /// the rest of the kernel's schema-derived tables. `dispatch` reads it to
     /// bubble a seed event up an embedded trait's host chain.
-    embed_index: Arc<RwLock<EmbedIndex>>,
+    embed_index: Arc<RwLock<Arc<EmbedIndex>>>,
     /// Each entity's declared row shape, built on its first row check and dropped on every registration.
     row_shapes: RwLock<HashMap<String, Option<Arc<orbital_core_base::ir::types::DeclaredShape>>>>,
     /// Per emitting trait and event, the payload fields its contract declares as a sealed type (`Verified`) with that
     /// type's name, built when the trait registers: such a field reaches a host as `{ sealed: <type> }` and no more.
-    sealed_emit_fields: Arc<RwLock<HashMap<String, HashMap<String, Vec<(String, String)>>>>>,
-    /// The fields the browser reads of each frame (EXEC-DIST-8), built on first use and dropped when a trait registers.
-    browser_reads: RwLock<Option<Arc<HashMap<String, browser_reads::BrowserFields>>>>,
+    sealed_emit_fields: Arc<RwLock<Arc<HashMap<String, HashMap<String, Vec<(String, String)>>>>>>,
+    /// What the browser can use of the program (EXEC-DIST-8): the fields it reads of each frame and the events pattern
+    /// props name, built on first use and dropped when a trait registers.
+    browser_reads: RwLock<Option<Arc<browser_reads::BrowserFacts>>>,
     /// Each trait's `@config` root with its forwards resolved, built on first use and dropped when a trait registers.
     config_defaults: RwLock<HashMap<String, Value>>,
     /// The listens of the orbitals a client program leaves out (`_metadata.serverListens`): a client step whose emit
     /// one of them hears owes the host a leg (EXEC-DIST-2). Empty on a server kernel, which registers those orbitals.
-    server_listens: Arc<RwLock<Vec<orbital_core_base::schema::types::ServerListen>>>,
+    server_listens: Arc<RwLock<Arc<Vec<orbital_core_base::schema::types::ServerListen>>>>,
 }
 
 /// What the program may reach outside the kernel: its egress origins, its os grants, and the credentials of
@@ -446,7 +447,7 @@ struct Grants {
     /// The `egress` origins the registered programs declare: the only hosts the `http` effect may reach.
     egress: Arc<RwLock<Vec<String>>>,
     /// The `os/` grants the registered programs declare, held per orbital.
-    os_grants: Arc<RwLock<OsGrantTable>>,
+    os_grants: Arc<RwLock<Arc<OsGrantTable>>>,
     /// The credentials of the program a host names this kernel the console of ([`Self::set_managed_program`]).
     managed_credentials: Arc<RwLock<Vec<orbital_core_base::secrets::ProgramCredential>>>,
     /// The `denied` answers this kernel's programs were given, deferred ones excepted (those are the host's).
@@ -575,6 +576,8 @@ pub struct RuntimeKernel {
     lane: Arc<lane::DispatchLane>,
     /// Keys of the keyed calls whose asking dispatch is parked without the lane (EXEC-CONC-0/1).
     pub(crate) keyed_parks: Arc<lane::KeyedParks>,
+    /// The armed rows of the deadline ticks (EXEC-TICK-9).
+    deadlines: Arc<deadlines::Deadlines>,
     #[cfg(feature = "wire-drivers")]
     tls: Arc<tls_sockets::TlsSockets>,
 }
@@ -734,7 +737,7 @@ impl RuntimeKernel {
     ) -> Self {
         let event_bus = shared_bus();
         let state_manager = Arc::new(RwLock::new(StateMachineManager::new()));
-        let entity_policies: Arc<RwLock<EntityAccessTable>> = Arc::new(RwLock::new(HashMap::new()));
+        let entity_policies: Arc<RwLock<Arc<EntityAccessTable>>> = Arc::default();
         let session_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>> = Arc::default();
         let step_site: Arc<RwLock<Option<(String, bool)>>> = Arc::new(RwLock::new(None));
         let step_frame: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
@@ -755,8 +758,7 @@ impl RuntimeKernel {
         let entity_source: Arc<dyn EntitySource> = io.clone();
         let prob_entropy = entropy_from(Arc::clone(&io));
         let sealed_outputs = sealed_from(Arc::clone(&io));
-        let entity_definitions: Arc<RwLock<HashMap<String, Arc<EntityDefinition>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
+        let entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>> = Arc::default();
         let identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>> = Arc::default();
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
@@ -766,7 +768,7 @@ impl RuntimeKernel {
             written: Arc::default(),
             identities: Arc::clone(&identities),
         });
-        let trait_definitions: Arc<RwLock<HashMap<String, Arc<TraitDefinition>>>> = Arc::new(RwLock::new(HashMap::new()));
+        let trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>> = Arc::default();
         let mode_table = Arc::clone(&trait_definitions);
         let mut executor = EffectExecutor::new(environment)
             .with_trait_modes(Arc::new(move |name: &str| {
@@ -804,7 +806,7 @@ impl RuntimeKernel {
         let mem: Arc<RwLock<mem_table::MemTable>> = Arc::default();
         let mem_change: Arc<RwLock<Option<mem_table::MemTable>>> = Arc::default();
         let mem_view = Arc::new(mem_table::StepMem::new(Arc::clone(&mem), Arc::clone(&mem_change)));
-        let os_grants: Arc<RwLock<OsGrantTable>> = Arc::new(RwLock::new(OsGrantTable::default()));
+        let os_grants: Arc<RwLock<Arc<OsGrantTable>>> = Arc::default();
         let view_records: Arc<view_record::ViewRecords> = Arc::default();
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = Arc::default();
         let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = Arc::default();
@@ -828,17 +830,17 @@ impl RuntimeKernel {
             event_bus,
             listener_manager,
             registry: Registry {
-                schemas: Arc::new(RwLock::new(HashMap::new())),
+                schemas: Arc::default(),
                 program_values: Arc::new(RwLock::new(HashMap::new())),
-                trait_homes: Arc::new(RwLock::new(HashMap::new())),
-                endpoint_traits: Arc::new(RwLock::new(HashSet::new())),
-                boot_traits: Arc::new(RwLock::new(HashSet::new())),
+                trait_homes: Arc::default(),
+                endpoint_traits: Arc::default(),
+                boot_traits: Arc::default(),
                 trait_definitions,
-                embedded_trait_refs: Arc::new(RwLock::new(HashMap::new())),
+                embedded_trait_refs: Arc::default(),
                 entity_definitions,
-                entity_defaults: Arc::new(RwLock::new(HashMap::new())),
+                entity_defaults: Arc::default(),
                 entity_policies,
-                embed_index: Arc::new(RwLock::new(EmbedIndex::default())),
+                embed_index: Arc::default(),
                 row_shapes: RwLock::new(HashMap::new()),
                 sealed_emit_fields: Arc::default(),
                 browser_reads: RwLock::new(None),
@@ -873,6 +875,7 @@ impl RuntimeKernel {
             inbound_views: Default::default(),
             lane: Arc::default(),
             keyed_parks: Arc::default(),
+            deadlines: Arc::default(),
             #[cfg(feature = "wire-drivers")]
             tls: Arc::default(),
             host_fans_out: std::sync::atomic::AtomicBool::new(false),
@@ -1381,6 +1384,7 @@ mod mount_ledger;
 mod mounted_tree;
 mod view_record;
 mod browser_reads;
+mod deadlines;
 pub use view_record::{FrameWrite, FramesApplied, FramesResync, PROGRAM_SESSION};
 pub use client_leg::MountPlan;
 pub(crate) use client_leg::chain_needs_server;

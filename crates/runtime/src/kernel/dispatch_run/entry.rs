@@ -594,6 +594,7 @@ impl RuntimeKernel {
             ))));
         }
         drop(defs);
+        self.take_due_rows(trait_name, tick_name);
         let run = self.run_of(vec![Self::tick_plan(trait_name, entity_id, tick_name)]);
         self.drive_entry(lane, Self::continuation_of(run))
     }

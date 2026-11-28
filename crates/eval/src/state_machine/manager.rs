@@ -21,7 +21,8 @@ pub struct StateMachineManager {
     core: StateMachineCore,
 
     /// Registered trait definitions by name
-    trait_definitions: HashMap<String, Arc<TraitDefinition>>,
+    /// Program data, shared copy-on-write with a fork's manager ([`Self::share_definitions_from`]).
+    trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
 
     /// Current state for each trait instance
     states: HashMap<TraitInstanceId, TraitState>,
@@ -38,7 +39,7 @@ impl StateMachineManager {
     pub fn new() -> Self {
         Self {
             core: StateMachineCore::new(),
-            trait_definitions: HashMap::new(),
+            trait_definitions: Arc::default(),
             states: HashMap::new(),
         }
     }
@@ -47,20 +48,25 @@ impl StateMachineManager {
     pub fn with_evaluator(evaluator: Evaluator) -> Self {
         Self {
             core: StateMachineCore::with_evaluator(evaluator),
-            trait_definitions: HashMap::new(),
+            trait_definitions: Arc::default(),
             states: HashMap::new(),
         }
     }
 
     /// Register a trait definition
     pub fn register_trait(&mut self, trait_def: TraitDefinition) {
-        self.trait_definitions
-            .insert(trait_def.name.clone(), Arc::new(trait_def));
+        Arc::make_mut(&mut self.trait_definitions).insert(trait_def.name.clone(), Arc::new(trait_def));
     }
 
     /// Register a definition another manager already holds, sharing it rather than copying it (a kernel fork).
     pub fn register_shared_trait(&mut self, trait_def: Arc<TraitDefinition>) {
-        self.trait_definitions.insert(trait_def.name.clone(), trait_def);
+        Arc::make_mut(&mut self.trait_definitions).insert(trait_def.name.clone(), trait_def);
+    }
+
+    /// Hold `other`'s registered definitions as this manager's own, sharing them until either registers another: a
+    /// kernel fork serves its parent's program without registering each trait again.
+    pub fn share_definitions_from(&mut self, other: &StateMachineManager) {
+        self.trait_definitions = Arc::clone(&other.trait_definitions);
     }
 
     /// The registered definition itself, to share with another manager.

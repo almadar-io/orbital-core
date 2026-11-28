@@ -1,0 +1,194 @@
+//! The host's worker threads for deferred asks (EXEC-CONC-3): a deferred ask runs on a worker that is waiting for work
+//! rather than on a thread started for it. A worker starts only when every worker is busy, so an ask that blocks never
+//! holds another back (the order and concurrency of asks are as with a thread each), and a worker idle for a while ends.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<Job>,
+    /// The waiting workers, the one that waited last on top: work goes to it, so a worker left waiting at the bottom
+    /// ends once it has waited `idle_for`.
+    idle: Vec<Arc<Condvar>>,
+    threads: usize,
+}
+
+pub(crate) struct Workers {
+    state: Mutex<State>,
+    idle_for: Duration,
+}
+
+const IDLE_FOR: Duration = Duration::from_secs(30);
+
+impl Workers {
+    pub(crate) fn new(idle_for: Duration) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(State::default()), idle_for })
+    }
+
+    /// The process's workers, shared by every kernel and guest host in it.
+    pub(crate) fn shared() -> &'static Arc<Workers> {
+        static SHARED: OnceLock<Arc<Workers>> = OnceLock::new();
+        SHARED.get_or_init(|| Workers::new(IDLE_FOR))
+    }
+
+    /// Run `job` on a waiting worker, or on a new one when none is waiting.
+    pub(crate) fn submit(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.queue.push_back(Box::new(job));
+        if let Some(waiting) = state.idle.pop() {
+            waiting.notify_one();
+            return Ok(());
+        }
+        state.threads += 1;
+        drop(state);
+        let workers = Arc::clone(self);
+        let started = std::thread::Builder::new().name("os-worker".to_string()).spawn(move || workers.work());
+        if let Err(error) = started {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.threads -= 1;
+            if state.threads == 0 {
+                state.queue.pop_back();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn work(self: Arc<Self>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(job) = state.queue.pop_front() {
+                drop(state);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    tracing::error!("a deferred ask panicked on its worker");
+                }
+                state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            }
+            let mine = Arc::new(Condvar::new());
+            state.idle.push(Arc::clone(&mine));
+            let (woken, wait) = mine.wait_timeout(state, self.idle_for).unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = woken;
+            state.idle.retain(|waiting| !Arc::ptr_eq(waiting, &mine));
+            if wait.timed_out() && state.queue.is_empty() {
+                state.threads -= 1;
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn threads(&self) -> usize {
+        self.state.lock().unwrap().threads
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_job_runs_on_a_worker() {
+        let workers = Workers::new(Duration::from_secs(5));
+        let (tx, rx) = mpsc::channel();
+        workers.submit(move || tx.send(7).unwrap()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+    }
+
+    #[test]
+    fn jobs_one_after_another_reuse_one_worker() {
+        let workers = Workers::new(Duration::from_secs(5));
+        for i in 0..50 {
+            let (tx, rx) = mpsc::channel();
+            workers.submit(move || tx.send(i).unwrap()).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), i);
+            while workers.state.lock().unwrap().idle.is_empty() {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(workers.threads(), 1, "every job found the waiting worker");
+    }
+
+    #[test]
+    fn jobs_that_block_each_get_a_worker_so_none_waits_on_another() {
+        let workers = Workers::new(Duration::from_secs(5));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicUsize::new(0));
+        for _ in 0..8 {
+            let (gate, started) = (Arc::clone(&gate), Arc::clone(&started));
+            workers
+                .submit(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (open, opened) = &*gate;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = opened.wait(open).unwrap();
+                    }
+                })
+                .unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.load(Ordering::SeqCst) < 8 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 8, "eight blocked jobs run at once");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+    }
+
+    #[test]
+    fn an_idle_worker_ends() {
+        let workers = Workers::new(Duration::from_millis(20));
+        let (tx, rx) = mpsc::channel();
+        workers.submit(move || tx.send(()).unwrap()).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while workers.threads() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(workers.threads(), 0);
+    }
+
+    #[test]
+    fn under_steady_light_work_the_workers_beyond_it_end() {
+        let workers = Workers::new(Duration::from_millis(100));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..6 {
+            let gate = Arc::clone(&gate);
+            workers
+                .submit(move || {
+                    let (open, opened) = &*gate;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = opened.wait(open).unwrap();
+                    }
+                })
+                .unwrap();
+        }
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && workers.threads() > 1 {
+            let (tx, rx) = mpsc::channel();
+            workers.submit(move || tx.send(()).unwrap()).unwrap();
+            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(workers.threads(), 1, "a job every 20 ms keeps one worker, the burst's others end");
+    }
+
+    #[test]
+    fn edge_a_job_that_panics_leaves_its_worker_working() {
+        let workers = Workers::new(Duration::from_secs(5));
+        workers.submit(|| panic!("boom")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        workers.submit(move || tx.send(1).unwrap()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    }
+}

@@ -1219,3 +1219,122 @@ fn stage_effects() -> serde_json::Value {
         _ => json!([set, render]),
     }
 }
+
+/// `Notice` (server) emits `NOTED` on GO, heard by no trait; `fillers` server traits each carry 40 effects; `named`
+/// adds a `render-ui` whose pattern prop names `NOTED`, so the browser keeps it.
+fn projection_schema(fillers: usize, named: bool) -> OrbitalSchema {
+    let mut traits = vec![json!({ "name": "Notice", "linkedEntity": "Run",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "NOTED", { "n": 1 }]] }] } })];
+    for i in 0..fillers {
+        let effects: Vec<serde_json::Value> = (0..40)
+            .map(|j| json!(["set", "@entity.note", ["str/concat", "@entity.note", format!("{i}-{j}")]]))
+            .collect();
+        traits.push(json!({ "name": format!("Filler{i}"), "linkedEntity": "Run",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "FILL", "effects": effects }] } }));
+    }
+    if named {
+        traits.push(json!({ "name": "Viewer", "linkedEntity": "Run",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SHOW", "effects": [
+                    ["render-ui", "main", { "type": "guest-view", "guest": "g", "deliver": "NOTED", "children": [] }]] }] } }));
+    }
+    from_json_value(&json!({
+        "name": "projection",
+        "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "persistence": "runtime",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string", "default": "" }] },
+            "traits": traits }]
+    }))
+    .unwrap()
+}
+
+/// The allocations of a warm `client_view` of a GO response over a program with `fillers` filler traits.
+fn projection_allocations(fillers: usize) -> usize {
+    use orbital_core_runtime::effects::response::EventResponse;
+    let k = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+    );
+    k.register_schema(projection_schema(fillers, false)).unwrap();
+    let outcomes = k.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let response = || EventResponse::from_process_results(&outcomes, "Notice", "GO");
+    k.client_view(response());
+    let full = response();
+    let (n, view) = count(|| k.client_view(full));
+    assert!(view.emitted_events.is_empty(), "an emit no browser can use is dropped: {view:?}");
+    n
+}
+
+#[test]
+fn projecting_a_response_for_the_browser_does_not_walk_the_whole_program() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let small = projection_allocations(2);
+    let large = projection_allocations(60);
+    println!("ALLOC_CLIENT_VIEW small {small} large {large}");
+    assert!(large <= small + 8, "client_view's allocations grow with the program: {large} with 60 traits against {small} with 2");
+}
+
+#[test]
+fn control_an_emit_a_render_pattern_names_still_reaches_the_browser() {
+    use orbital_core_runtime::effects::response::EventResponse;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let k = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+    );
+    k.register_schema(projection_schema(2, true)).unwrap();
+    let outcomes = k.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let view = k.client_view(EventResponse::from_process_results(&outcomes, "Notice", "GO"));
+    assert!(view.emitted_events.iter().any(|e| e.event == "NOTED"), "a pattern prop names NOTED, so it stays: {view:?}");
+}
+
+#[test]
+#[ignore = "tool: ORB_MEASURE_PROGRAM=<a resolved app.orb> cargo test -p orbital-core-runtime --test dispatch_alloc_count fork_cost_of_a_program -- --ignored --nocapture"]
+fn fork_cost_of_a_program() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::var("ORB_MEASURE_PROGRAM").expect("ORB_MEASURE_PROGRAM names a resolved program");
+    let schema: OrbitalSchema = orbital_core_base::json_value::program_from_json(&std::fs::read(path).unwrap()).unwrap();
+    let source = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default());
+    k.register_schema(schema).unwrap();
+    let mut forks = Vec::new();
+    let before = alloc_meter::totals().live;
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        forks.push(k.fork_session(source.clone(), KernelConfig::default()).unwrap());
+    }
+    let took = started.elapsed();
+    let held = alloc_meter::totals().live - before;
+    println!("FORK_COST per fork {:.2} ms, {:.1} KB held", took.as_secs_f64() * 1000.0 / 20.0, held as f64 / 20.0 / 1024.0);
+    let mut bare = Vec::new();
+    let before = alloc_meter::totals().live;
+    for _ in 0..20 {
+        bare.push(RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default()));
+    }
+    println!("BARE_KERNEL {:.1} KB held", (alloc_meter::totals().live - before) as f64 / 20.0 / 1024.0);
+}
+
+/// The memory a fork of a program with `traits` filler traits holds.
+fn fork_holds(traits: usize) -> isize {
+    let source = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone(), KernelConfig::default());
+    k.register_schema(projection_schema(traits, true)).unwrap();
+    let before = alloc_meter::totals().live;
+    let fork = k.fork_session(source, KernelConfig::default()).unwrap();
+    let held = alloc_meter::totals().live - before;
+    drop(fork);
+    held
+}
+
+#[test]
+fn a_fork_shares_its_program_so_its_memory_does_not_grow_with_the_program() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let small = fork_holds(2);
+    let large = fork_holds(120);
+    println!("FORK_HOLDS small {small} large {large}");
+    assert!(large - small < 8 * 1024, "a fork copies its program: {large} bytes with 120 traits against {small} with 2");
+}

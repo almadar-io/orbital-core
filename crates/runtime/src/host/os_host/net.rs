@@ -372,12 +372,25 @@ pub(super) fn later_error(op: OsOp, error: RunLaterError, key: &str) -> OsError 
     }
 }
 
-/// `os/recv` under a completion route: the read runs on a thread of its own and the call returns at once.
+/// `os/recv` under a completion route: the call returns at once, and the read waits on the host's socket poller (unix)
+/// until the socket is readable, then runs on a worker.
 pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
     let op = OsOp::Recv;
     let id = arg_i64(args, 0, op)?;
     let want = count_arg(args, 1, op)?.min(MAX_RECV);
     let stream = stream_of(&host.handles.net.socks, id, op)?;
+    #[cfg(unix)]
+    if let (Some(poll), Ok(watched)) = (super::net_poll::NetPoll::shared(), stream.try_clone()) {
+        return Completions::spawn_later_on(
+            &host.handles.completions,
+            key,
+            site,
+            |job| poll.when_readable(watched, job),
+            move |_| recv_on(stream, want),
+            |completions, key, site, outcome| completions.deliver(key, site, outcome),
+        )
+        .map_err(|e| later_error(op, e, key));
+    }
     Completions::run_later(&host.handles.completions, key, site, move || recv_on(stream, want))
         .map_err(|e| later_error(op, e, key))
 }

@@ -257,6 +257,9 @@ pub struct OirTick {
     /// The trait states the tick runs in; empty = every state.
     #[serde(rename = "appliesTo", default, skip_serializing_if = "Vec::is_empty")]
     pub applies_to: Vec<String>,
+    /// A deadline tick's instant, read per row (EXEC-TICK-9); its interval is [`OirInterval::Deadline`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<crate::ir::expr::OirExpr>,
 }
 
 impl OirTick {
@@ -271,6 +274,7 @@ impl OirTick {
             background: false,
             while_visible: false,
             applies_to: vec![],
+            at: None,
         }
     }
 }
@@ -295,6 +299,8 @@ pub enum OirInterval {
     /// `resolve_tick` only produces this variant after confirming the
     /// string is a syntactically valid cron expression.
     Cron { expression: String },
+    /// Due per row at the instant its `at` reads (EXEC-TICK-9), never on a clock.
+    Deadline,
 }
 
 impl OirInterval {
@@ -307,6 +313,7 @@ impl OirInterval {
             Self::Minutes { value } => Some(*value * 60 * 1000),
             Self::Frame => None,
             Self::Cron { .. } => None,
+            Self::Deadline => None,
         }
     }
 }

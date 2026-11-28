@@ -456,7 +456,7 @@ fn test_persist_denied_delete_is_failed_not_executed() {
 
     let executor = EffectExecutor::server()
         .with_persistence(persistence.clone())
-        .with_entity_policies(Arc::new(RwLock::new(policies)));
+        .with_entity_policies(Arc::new(RwLock::new(Arc::new(policies))));
 
     // The viewer is NOT the row's author — the declared `@delete`
     // policy must reject this row.
@@ -964,7 +964,7 @@ mod derived_fields {
         );
         let executor = EffectExecutor::server()
             .with_persistence(persistence.clone())
-            .with_entity_policies(Arc::new(RwLock::new(table)));
+            .with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
         (executor, persistence)
     }
 
@@ -1228,7 +1228,7 @@ mod derived_fields {
             "Person".to_string(),
             EntityAccessPolicies { derived_fields: vec![("emailKey".to_string(), lower_email())], ..Default::default() },
         );
-        EffectExecutor::server().with_persistence(persistence).with_entity_policies(Arc::new(RwLock::new(table)))
+        EffectExecutor::server().with_persistence(persistence).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))))
     }
 
     #[test]
@@ -1336,7 +1336,7 @@ mod in_memory_read_access {
             },
         );
         let persistence =
-            InMemoryPersistence::new().with_entity_policies(Arc::new(RwLock::new(table)));
+            InMemoryPersistence::new().with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
         for (id, owner, status) in rows {
             persistence
                 .create(
@@ -1904,7 +1904,7 @@ mod field_updates {
                 ..Default::default()
             },
         );
-        (EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(table))), store)
+        (EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(Arc::new(table)))), store)
     }
 
     fn viewer(id: &str, role: &str) -> BindingContext {
@@ -2050,7 +2050,7 @@ mod field_updates {
                 ..Default::default()
             },
         );
-        (EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(table))), store)
+        (EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(Arc::new(table)))), store)
     }
 
     fn create_invite(id: &str) -> Effect {
@@ -2115,7 +2115,7 @@ mod field_updates {
                 ..Default::default()
             },
         );
-        let executor = EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(table)));
+        let executor = EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
         let refused = executor.execute(&create_invite("member-made"), &viewer("u1", "member"));
         assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
         assert!(store.find("Invite", "member-made").unwrap().is_none());
@@ -2146,7 +2146,7 @@ mod field_updates {
         );
         let pushed = EffectExecutor::server()
             .with_persistence(Arc::new(super::derived_fields::Pushing(store.clone())))
-            .with_entity_policies(Arc::new(RwLock::new(table)));
+            .with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
         let batch = Effect::PersistBatch { ops: v(json!([["update", "Member", "u1", { "teamId": "t9" }]])), emit: None };
         let denied = pushed.execute(&batch, &viewer("u1", "member"));
         assert!(denied.is_failed(), "{denied:?}");
@@ -2176,7 +2176,7 @@ mod declared_defaults {
                 ..Default::default()
             },
         );
-        EffectExecutor::server().with_persistence(persistence).with_entity_policies(Arc::new(RwLock::new(table)))
+        EffectExecutor::server().with_persistence(persistence).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))))
     }
 
     fn persist(operation: PersistOperation, entity: &str, id: Option<&str>, data: serde_json::Value) -> Effect {

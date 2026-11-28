@@ -265,7 +265,7 @@ fn control_declarations_without_propositions_serialize_no_proposition_keys() {
 #[test]
 fn a_tick_interval_is_a_duration_only_when_it_is_a_number_or_digits_with_a_known_unit() {
     let tick = |interval: StringOrNumber| TickDefinition {
-        interval,
+        interval: Some(interval),
         ..from_json_value(&(serde_json::json!({ "name": "t", "interval": 1, "effects": [] })))
             .unwrap()
     };

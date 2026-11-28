@@ -11,6 +11,7 @@ impl RuntimeKernel {
                 Ok(Flow::More) => {}
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&run, None);
+                    self.rearm_deadlines(&run.outcomes);
                     return Ok(std::mem::take(&mut run.outcomes));
                 }
                 Err(fault) => {
@@ -225,6 +226,7 @@ impl RuntimeKernel {
                 Ok(Flow::More) => {}
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
+                    self.rearm_deadlines(&c.run.outcomes);
                     super::store_park::offer_reply(&c.run.outcomes);
                     return Ok(Progress::Done(std::mem::take(&mut c.run.outcomes)));
                 }

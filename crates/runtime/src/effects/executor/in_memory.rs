@@ -8,7 +8,7 @@ pub struct InMemoryPersistence {
     /// Rows per entity in insertion order, as the JS store's `Map`.
     pub(super) data: orbital_core_base::sync::RwLock<HashMap<String, orbital_core_base::collections::IndexMap<String, Value>>>,
     pub(super) next_id: std::sync::atomic::AtomicU64,
-    pub(super) entity_policies: Option<Arc<RwLock<EntityAccessTable>>>,
+    pub(super) entity_policies: Option<Arc<RwLock<Arc<EntityAccessTable>>>>,
 }
 
 impl InMemoryPersistence {
@@ -16,7 +16,7 @@ impl InMemoryPersistence {
         Self::default()
     }
 
-    pub fn with_entity_policies(mut self, table: Arc<RwLock<EntityAccessTable>>) -> Self {
+    pub fn with_entity_policies(mut self, table: Arc<RwLock<Arc<EntityAccessTable>>>) -> Self {
         self.entity_policies = Some(table);
         self
     }

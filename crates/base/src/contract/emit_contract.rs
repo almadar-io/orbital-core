@@ -232,9 +232,10 @@ pub const KEYED_FETCH_FAILURE_SHAPE: &[ShapeField] =
 /// An agent-port or program-host failure: the message, and a program's validator issues when it has any.
 pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), field("errors", "array")];
 
-/// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it.
+/// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it, and the failure's
+/// `kind` when the host names one (`crashed` when the host's work for the call panicked, EXEC-CONC-3).
 pub const KEYED_SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), field("errors", "array"), field("key", "string")];
+    &[required_field("error", "string"), field("errors", "array"), field("key", "string"), field("kind", "string")];
 
 /// A `persist batch` failure: the persist failure (message and the failing operation's store code, absent for a cause
 /// that has none), the failing operation's position in the batch (absent when no single operation is at fault, such

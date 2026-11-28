@@ -66,9 +66,10 @@ use std::sync::Arc;
 /// Manager for cross-orbital event listeners.
 pub struct ListenerManager {
     event_bus: SharedEventBus,
-    listeners: RwLock<HashMap<String, Vec<ListenerInfo>>>,
+    /// Program data, shared copy-on-write with every fork ([`Self::share_from`]): a registration on one copies it first.
+    listeners: RwLock<Arc<HashMap<String, Vec<ListenerInfo>>>>,
     /// Trait names in first-registration order: fan-out follows declaration order on every path.
-    order: RwLock<Vec<String>>,
+    order: RwLock<Arc<Vec<String>>>,
     trigger_callback: Option<TriggerCallback>,
 }
 
@@ -87,8 +88,8 @@ impl ListenerManager {
     pub fn new(event_bus: SharedEventBus) -> Self {
         Self {
             event_bus,
-            listeners: RwLock::new(HashMap::new()),
-            order: RwLock::new(Vec::new()),
+            listeners: RwLock::new(Arc::default()),
+            order: RwLock::new(Arc::default()),
             trigger_callback: None,
         }
     }
@@ -124,7 +125,9 @@ impl ListenerManager {
         let triggers_clone = triggers.clone();
         let trait_name_clone = trait_name_owned.clone();
 
-        let subscription_id = self.event_bus.on(&event_pattern, move |event| {
+        let subscription_id = match trigger_callback {
+            None => SubscriptionId(0),
+            Some(trigger_callback) => self.event_bus.on(&event_pattern, move |event| {
             let evaluator = Evaluator::new();
             let ctx = BindingContextBuilder::new()
                 .payload(event.payload.clone())
@@ -157,10 +160,9 @@ impl ListenerManager {
                 event.payload.clone()
             };
 
-            if let Some(ref callback) = trigger_callback {
-                callback(&trait_name_clone, &triggers_clone, mapped_payload);
-            }
-        });
+            trigger_callback(&trait_name_clone, &triggers_clone, mapped_payload);
+        }),
+        };
 
         let info = ListenerInfo {
             event_pattern: event_pattern.clone(),
@@ -176,10 +178,9 @@ impl ListenerManager {
 
         let mut order = self.order.write();
         if !order.contains(&trait_name_owned) {
-            order.push(trait_name_owned.clone());
+            Arc::make_mut(&mut *order).push(trait_name_owned.clone());
         }
-        self.listeners
-            .write()
+        Arc::make_mut(&mut *self.listeners.write())
             .entry(trait_name_owned)
             .or_default()
             .push(info);
@@ -202,9 +203,9 @@ impl ListenerManager {
 
     /// Unregister all listeners for a trait.
     pub fn unregister_trait(&self, trait_name: &str) -> usize {
-        self.order.write().retain(|name| name != trait_name);
-        let mut listeners = self.listeners.write();
-        if let Some(infos) = listeners.remove(trait_name) {
+        Arc::make_mut(&mut *self.order.write()).retain(|name| name != trait_name);
+        let mut held = self.listeners.write();
+        if let Some(infos) = Arc::make_mut(&mut *held).remove(trait_name) {
             let count = infos.len();
             for info in infos {
                 self.event_bus.off(info.subscription_id);
@@ -226,7 +227,20 @@ impl ListenerManager {
 
     /// Get all registered listener info.
     pub fn all_listeners(&self) -> HashMap<String, Vec<ListenerInfo>> {
-        self.listeners.read().clone()
+        HashMap::clone(&self.listeners.read())
+    }
+
+    /// Hold `other`'s listeners as this manager's own, sharing them until either registers more: a fork serves its
+    /// parent's program without building the table again. Only a manager with no trigger callback (no bus subscriptions
+    /// to make) shares.
+    pub fn share_from(&self, other: &ListenerManager) {
+        *self.listeners.write() = Arc::clone(&other.listeners.read());
+        *self.order.write() = Arc::clone(&other.order.read());
+    }
+
+    /// Whether this manager subscribes its listeners to the event bus.
+    pub fn has_trigger_callback(&self) -> bool {
+        self.trigger_callback.is_some()
     }
 
     /// Every listener that reacts to `event` emitted by `source_trait` — i.e. the
@@ -253,7 +267,7 @@ impl ListenerManager {
 
     /// The trait names in first-registration order.
     pub fn order(&self) -> Vec<String> {
-        self.order.read().clone()
+        Vec::clone(&self.order.read())
     }
 
     /// Put the registered traits in `order`'s order, those it does not name after them in their own order: a fork's fan-out
@@ -263,7 +277,7 @@ impl ListenerManager {
         let mut next: Vec<String> = order.iter().filter(|n| mine.contains(n)).cloned().collect();
         let rest: Vec<String> = mine.iter().filter(|n| !next.contains(n)).cloned().collect();
         next.extend(rest);
-        *mine = next;
+        *mine = Arc::new(next);
     }
 
     /// Get the total count of registered listeners.
@@ -511,7 +525,11 @@ mod tests {
         let (guard, other) = (first.guard.as_ref().unwrap(), second.guard.as_ref().unwrap());
         assert!(Arc::ptr_eq(guard, other), "a listener info clone must share the guard");
         assert!(Arc::ptr_eq(first.payload_mapping.as_ref().unwrap(), second.payload_mapping.as_ref().unwrap()));
-        assert_eq!(Arc::strong_count(guard), 4, "manager info + bus handler + the two clones, no private copies");
+        assert_eq!(Arc::strong_count(guard), 3, "manager info + the two clones: no trigger callback, so no bus handler and no private copies");
+        let subscribed = ListenerManager::new(shared_bus()).with_trigger_callback(Arc::new(|_, _, _| {}));
+        subscribed.register("Profile", "Orb", &listen).unwrap();
+        let held = subscribed.get_listeners("Profile").remove(0);
+        assert_eq!(Arc::strong_count(held.guard.as_ref().unwrap()), 3, "control: with a callback the bus handler holds the one copy too");
     }
 
     #[test]

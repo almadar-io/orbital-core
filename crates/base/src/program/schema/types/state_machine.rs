@@ -239,8 +239,14 @@ pub struct TickDefinition {
     /// Tick name
     pub name: String,
 
-    /// Interval (milliseconds, "5s", "1m", or cron expression)
-    pub interval: StringOrNumber,
+    /// Interval (milliseconds, "5s", "1m", or cron expression). Absent on a deadline tick (`at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<StringOrNumber>,
+
+    /// A deadline tick (`NAME at <instant>`): the instant a row's tick is due, read again after every step of the
+    /// trait on that row; null leaves the row unarmed (EXEC-TICK-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<SExpression>,
 
     /// Guard condition
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,7 +289,7 @@ impl TickDefinition {
     /// digit string is milliseconds). `None` for a per-frame tick, a cron expression and any other string. The one
     /// duration parser, the Rust twin of `@almadar/runtime`'s `parseDurationString` (`time/duration.ts`).
     pub fn duration_ms(&self) -> Option<u64> {
-        match &self.interval {
+        match self.interval.as_ref()? {
             StringOrNumber::Number(n) => Some(n.max(0.0) as u64),
             StringOrNumber::String(s) => {
                 let s = s.trim();
@@ -301,13 +307,19 @@ impl TickDefinition {
         }
     }
 
+    /// Whether the kernel runs this tick from a per-row deadline instead of an interval clock: an `at` tick, or a
+    /// bounded state's tick (`afterEntryMs`, EXEC-TICK-8), due once its row has been in its state that long.
+    pub fn is_deadline(&self) -> bool {
+        self.at.is_some() || self.after_entry_ms.is_some()
+    }
+
     /// Resolve this tick's interval to milliseconds. `None` = per-frame
     /// (`"frame"`/`"every-frame"`), fired on every client frame. A string that is
     /// neither a duration nor a frame keyword (a cron expression is scheduled by
     /// its caller before this is asked) falls back to 1000ms. Shared by
     /// the runtime kernel's tick path and the client tick scheduler.
     pub fn interval_ms(&self) -> Option<u64> {
-        if let StringOrNumber::String(s) = &self.interval {
+        if let Some(StringOrNumber::String(s)) = &self.interval {
             let s = s.trim();
             if s.eq_ignore_ascii_case("frame") || s.eq_ignore_ascii_case("every-frame") {
                 return None;

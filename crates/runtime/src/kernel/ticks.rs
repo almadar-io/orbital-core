@@ -103,6 +103,54 @@ impl RuntimeKernel {
         self.process_tick_in_turn(None, trait_name, entity_id, tick_name)
     }
 
+    /// The binding context a tick of `trait_def` reads on row `entity_id` in `current_state` at `now`: no payload (drift
+    /// D-2), the session's user, the trait's config and the row's entity. Shared by a tick's step and its deadline.
+    pub(super) fn tick_context(
+        &self,
+        trait_def: &TraitDefinition,
+        current_state: &str,
+        entity_id: &str,
+        now: f64,
+    ) -> Result<(orbital_core_eval::evaluator::BindingContext, SharedEntity), Fault> {
+        let trait_name = trait_def.name.as_str();
+        let user = self.session_user()?;
+        let ctx = BindingContextBuilder::new()
+            .payload(Value::object(ValueMap::default()))
+            .state(Value::string(current_state.to_string()))
+            .user(user.clone())
+            .now(now)
+            .current_theme(Value::String(
+                (self.resolve_current_theme_for_trait(trait_name).key).into(),
+            ))
+            .pages(self.presentation.nav_pages.read().clone());
+        let mut ctx = self.with_viewer_i18n(ctx).build();
+        ctx.set_prob_entropy(self.prob_entropy());
+        ctx.set_sealed_outputs(self.sealed_outputs());
+        ctx.set_kernel_mem(self.kernel_mem());
+        ctx.set_kernel_introspect(self.kernel_introspect());
+        ctx.set_config(bind_user_forwards(self.trait_config_defaults(trait_def), &user));
+        let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
+        let entity_data = self.read_trait_entity(trait_name, entity_type, entity_id);
+        if !entity_data.is_null() {
+            ctx.set_entity_shared(entity_data.clone());
+        }
+        Ok((ctx, entity_data))
+    }
+
+    /// Whether a deadline tick's `at` names an instant at or before `now` (EXEC-TICK-9); null or a value that is no
+    /// instant leaves the row unarmed.
+    pub(super) fn instant_reached(at: &SExpression, ctx: &orbital_core_eval::evaluator::BindingContext, now: f64) -> bool {
+        Self::instant_of(at, ctx).is_some_and(|due| due <= now)
+    }
+
+    /// The epoch milliseconds `at` names on this row, or `None` when it names no instant.
+    pub(super) fn instant_of(at: &SExpression, ctx: &orbital_core_eval::evaluator::BindingContext) -> Option<f64> {
+        match Evaluator::new().evaluate(at, ctx).ok()? {
+            Value::String(text) => orbital_core_eval::evaluator::parse_iso(&text).map(|(ms, _)| ms as f64),
+            _ => None,
+        }
+    }
+
     pub(super) fn process_tick_in_turn(
         &self,
         turn: Option<LaneTurn>,
@@ -208,44 +256,19 @@ impl RuntimeKernel {
             });
         }
 
-        // A tick has no payload (drift D-2).
-        let tick_payload = Value::object(ValueMap::default());
-
-        let user = self.session_user()?;
-        let ctx = BindingContextBuilder::new()
-            .payload(tick_payload)
-            .state(Value::string(current_state.clone()))
-            .user(user.clone())
-            .now(stamp.now)
-            .current_theme(Value::String(
-                (self.resolve_current_theme_for_trait(trait_name).key).into(),
-            ))
-            .pages(self.presentation.nav_pages.read().clone());
-        let mut ctx = self.with_viewer_i18n(ctx).build();
-        ctx.set_prob_entropy(self.prob_entropy());
-        ctx.set_sealed_outputs(self.sealed_outputs());
-        ctx.set_kernel_mem(self.kernel_mem());
-        ctx.set_kernel_introspect(self.kernel_introspect());
         self.note_frame(trait_name, &current_state, tick_name, entity_id, stamp.now);
-        ctx.set_config(bind_user_forwards(
-            self.trait_config_defaults(&trait_def),
-            &user,
-        ));
-
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
-        let entity_data = self.read_trait_entity(trait_name, entity_type, entity_id);
+        let (mut ctx, entity_data) = self.tick_context(&trait_def, &current_state, entity_id, stamp.now)?;
         if self.io.suspended() {
             return Err(Fault::Suspended);
         }
-        if !entity_data.is_null() {
-            ctx.set_entity_shared(entity_data.clone());
-        }
+        let not_due = tick.at.as_ref().is_some_and(|at| !Self::instant_reached(at, &ctx, stamp.now));
 
         // Guard gates the tick exactly like the JS runtime — evaluated through the one
         // canonical evaluator, never a re-implemented predicate.
-        if let Some(guard) = &tick.guard {
-            let evaluator = Evaluator::new();
-            if !matches!(evaluator.evaluate_guard(guard, &ctx), Ok(true)) {
+        let guard_fails = |guard: &SExpression| !matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true));
+        if not_due || tick.guard.as_ref().is_some_and(guard_fails) {
+            {
                 return Ok(ProcessEventResult {
                     cost: None,
                     event: None,

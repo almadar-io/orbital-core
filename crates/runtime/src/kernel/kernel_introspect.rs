@@ -33,7 +33,7 @@ pub(super) struct StepKernel {
     enabled: AtomicBool,
     position: RwLock<Position>,
     io: Arc<IoPort>,
-    grants: Arc<RwLock<OsGrantTable>>,
+    grants: Arc<RwLock<Arc<OsGrantTable>>>,
     /// The kernel's open guests, which `kernel/step` steps (EXEC-METAL-7).
     guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     /// The kernel this is the step reader of, which `kernel/step "self"` steps; set once the kernel is shared.
@@ -49,7 +49,7 @@ impl std::fmt::Debug for StepKernel {
 impl StepKernel {
     pub(super) fn new(
         io: Arc<IoPort>,
-        grants: Arc<RwLock<OsGrantTable>>,
+        grants: Arc<RwLock<Arc<OsGrantTable>>>,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
         Self { enabled: AtomicBool::new(false), position: RwLock::new(Position::default()), io, grants, guests, owner: std::sync::OnceLock::new() }

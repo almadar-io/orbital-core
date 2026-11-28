@@ -31,12 +31,16 @@ struct LaneState {
     parked: Option<String>,
     /// The thread answering the parked holder's ask in place; `None` when no answer is being produced.
     answering_on: Option<ThreadId>,
+    /// The entries waiting their turn, by ticket: a release wakes only the one whose turn it is.
+    waiting: std::collections::HashMap<u64, Arc<Condvar>>,
+    /// Times a waiting entry woke to look at the lane.
+    #[cfg(test)]
+    wakes: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct DispatchLane {
     state: Mutex<LaneState>,
-    turn: Condvar,
 }
 
 impl DispatchLane {
@@ -75,8 +79,17 @@ impl DispatchLane {
         }
         let ticket = s.next;
         s.next += 1;
-        while s.held || s.serving != ticket {
-            self.turn.wait(&mut s);
+        if s.held || s.serving != ticket {
+            let turn = Arc::new(Condvar::default());
+            s.waiting.insert(ticket, turn.clone());
+            while s.held || s.serving != ticket {
+                turn.wait(&mut s);
+                #[cfg(test)]
+                {
+                    s.wakes += 1;
+                }
+            }
+            s.waiting.remove(&ticket);
         }
         s.held = true;
         s.running_on = Some(orbital_core_base::sync::current_thread());
@@ -95,7 +108,9 @@ impl DispatchLane {
         s.parked = None;
         s.answering_on = None;
         s.serving += 1;
-        self.turn.notify_all();
+        if let Some(next) = s.waiting.get(&s.serving) {
+            next.notify_one();
+        }
     }
 }
 
@@ -252,5 +267,56 @@ impl Drop for KeyedHold {
             }
         }
         self.parks.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` entries queue behind a held lane, each taking the next ticket in order; returns the order they ran in and
+    /// the wake-ups the lane caused.
+    fn queue_behind_a_holder(n: usize) -> (Vec<usize>, usize) {
+        let lane = Arc::new(DispatchLane::default());
+        let holder = lane.enter(None).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for i in 0..n {
+            let (entry_lane, order) = (lane.clone(), order.clone());
+            threads.push(std::thread::spawn(move || {
+                let entered = entry_lane.enter(None).unwrap();
+                order.lock().push(i);
+                drop(entered);
+            }));
+            while lane.state.lock().next < (i + 2) as u64 {
+                std::thread::yield_now();
+            }
+        }
+        drop(holder);
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let wakes = lane.state.lock().wakes;
+        let order = order.lock().clone();
+        (order, wakes)
+    }
+
+    #[test]
+    fn queued_entries_take_the_lane_in_arrival_order() {
+        let (order, _) = queue_behind_a_holder(12);
+        assert_eq!(order, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_release_wakes_only_the_entry_whose_turn_it_is() {
+        let (_, wakes) = queue_behind_a_holder(24);
+        assert!(wakes <= 24 * 2, "{wakes} wake-ups for 24 queued entries: every release woke every waiter");
+    }
+
+    #[test]
+    fn control_an_entry_that_arrives_after_the_release_runs_without_waiting() {
+        let lane = Arc::new(DispatchLane::default());
+        drop(lane.enter(None).unwrap());
+        let late = lane.enter(None).unwrap();
+        assert!(late.is_outermost());
+        assert_eq!(lane.state.lock().wakes, 0);
     }
 }

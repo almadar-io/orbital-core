@@ -115,13 +115,13 @@ impl TickClock {
                 let TraitReference::Inline(def) = reference else {
                     continue;
                 };
-                for tick in def.ticks.iter().flatten() {
+                for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline()) {
                     if !seen.insert((def.name.clone(), tick.name.clone())) {
                         continue;
                     }
                     let cron = match &tick.interval {
-                        StringOrNumber::String(s) => parse_cron(s).ok(),
-                        StringOrNumber::Number(_) => None,
+                        Some(StringOrNumber::String(s)) => parse_cron(s).ok(),
+                        Some(StringOrNumber::Number(_)) | None => None,
                     };
                     let schedule = match (cron, tick.interval_ms()) {
                         (Some(fields), _) => Schedule::Cron {
