@@ -10,10 +10,9 @@ use crate::effects::executor::{ServiceCaller, ServiceHandler, SubstrateFailure, 
 use crate::entity_source::EntitySource;
 use crate::secret_source::SecretSource;
 use crate::os_host::{OsGrantTable, OsHandles, OsHost};
-use crate::resumable::{BlockingHost, CallSite, GuestKernel, PortHost, IoAnswer, IoRequest};
+use crate::resumable::{BlockingHost, CallSite, PortHost, IoAnswer, IoRequest};
 use crate::agent_ports::guest_failure;
 use orbital_core_base::os::OsErrorKind;
-use orbital_core_base::os_grants::OsGrants;
 use orbital_core_base::value::Value;
 use std::sync::Arc;
 
@@ -60,20 +59,23 @@ impl SecretSource for NoSecrets {
 /// One guest session dispatch on this host (EXEC-CONC-7): `event` with `payload` to each of `targets` in the session's
 /// kernel, its asks answered by a host over the session's own rows holding exactly `grants`, no credentials and no
 /// substrate host, or by the guest's own host when it is hosted. A wire-detached session (no live kernel) is refused.
-fn run_guest(kernel: &GuestKernel, targets: &[String], event: &str, payload: &Value, grants: &OsGrants, leg: Option<&Value>, reply: Option<&crate::resumable::GuestReply>) -> Result<Value, SubstrateFailure> {
+fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
+    let IoRequest::Guest { kernel, targets, event, payload, row, grants, leg, reply, .. } = request else {
+        return Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: not a guest dispatch"));
+    };
+    let (row, leg, reply) = (row.as_deref(), leg.as_ref(), reply.as_ref());
     let Some(session) = kernel.0.as_ref() else {
         return Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: the guest session is not live on this host"));
     };
-    let ran = match &session.source {
+    match &session.source {
         Some(source) => {
             let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), grants.clone(), Arc::new(OsHandles::default()), Arc::new(|_: Option<&CallSite>, _: Value| {}));
-            crate::kernel::run_guest_session(session, targets, event, payload, leg, reply, &|request: &IoRequest| host.answer(request))
+            crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|request: &IoRequest| host.answer(request))
         }
-        None => crate::kernel::run_guest_session(session, targets, event, payload, leg, reply, &|_: &IoRequest| {
+        None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|_: &IoRequest| {
             IoAnswer::Service(Err("a hosted guest's asks are answered by its own host".to_string()))
         }),
-    };
-    ran
+    }
 }
 
 #[derive(Clone)]
@@ -171,17 +173,15 @@ impl NativeHost {
             let work = work.clone();
             return Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || work.run()));
         }
-        let IoRequest::Guest { kernel, targets, event, payload, grants, leg, key, site, reply, .. } = request else {
+        let IoRequest::Guest { key, site, .. } = request else {
             return None;
         };
         let (Some(key), Some(site)) = (key, site) else {
-            return Some(IoAnswer::Substrate(run_guest(kernel, targets, event, payload, grants, leg.as_ref(), reply.as_ref())));
+            return Some(IoAnswer::Substrate(run_guest(request)));
         };
         self.handles.completions.sink()?;
-        let (kernel, targets, event, payload, grants, leg, reply) = (kernel.clone(), targets.clone(), event.clone(), payload.clone(), grants.clone(), leg.clone(), reply.clone());
-        Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || {
-            run_guest(&kernel, &targets, &event, &payload, &grants, leg.as_ref(), reply.as_ref())
-        }))
+        let request = request.clone();
+        Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || run_guest(&request)))
     }
 
     pub fn answer(&self, request: &IoRequest) -> IoAnswer {
@@ -408,6 +408,8 @@ pub(crate) mod tests {
         assert_eq!(outcome, Ok(object(&[("result", answer)])), "the result once, with no text copy");
     }
 
+    use crate::resumable::GuestKernel;
+
     fn guest_session(program: serde_json::Value) -> GuestKernel {
         let schema: OrbitalSchema = from_json_value(&program).unwrap();
         let source = Arc::new(InMemoryEntityCache::new());
@@ -431,6 +433,7 @@ pub(crate) mod tests {
             targets: vec![target.to_string()],
             event: "GO".to_string(),
             payload: object(&[("n", Value::Int(1))]),
+            row: None,
             grants: Default::default(),
             leg: None,
             key: key.map(str::to_string),
@@ -518,7 +521,7 @@ pub(crate) mod tests {
         fn mount(&self, _route: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
-        fn dispatch(&self, _trait_name: &str, _event: &str, _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
         fn request(&self, _payload: &Value, _options: &orbital_core_base::value::ValueMap) -> Result<Value, SubstrateFailure> {

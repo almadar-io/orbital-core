@@ -22,7 +22,7 @@ fn program() -> OrbitalSchema {
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
                   { "from": "idle", "to": "done", "event": "WORK", "effects": [["set", "@entity.sum",
-                      ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], ["fn", "acc", "x", ["+", "@acc", "@x"]], 0]]] }] } }],
+                      ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]]] }] } }],
         "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
     .unwrap()
 }
@@ -84,7 +84,7 @@ fn served() -> Arc<RuntimeKernel> {
     served_with(program())
 }
 
-fn served_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
+pub(crate) fn served_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
@@ -175,7 +175,7 @@ fn session_program() -> OrbitalSchema {
         "traits": [{ "name": "View", "linkedEntity": "Job",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "HEAVY", "effects": [["set", "@entity.sum",
-                    ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], ["fn", "acc", "x", ["+", "@acc", "@x"]], 0]]] }] } }],
+                    ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]]] }] } }],
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
     .unwrap()
 }
@@ -217,6 +217,50 @@ fn a_served_programs_sessions_run_in_parallel() {
     }
 }
 
+fn guarded_session_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "guarded", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": "View", "linkedEntity": "Job",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "seen" }], "transitions": [
+                { "from": "idle", "to": "seen", "event": "HEAVY", "guard": [">",
+                    ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]], -1] },
+                { "from": "seen", "to": "seen", "event": "HEAVY", "guard": [">",
+                    ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]], -1] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
+    .unwrap()
+}
+
+/// EXEC-CONC-10: a transition's guard is evaluated on its owner's turn without a kernel-wide lock, so sessions whose
+/// guards are heavy still run in parallel, and each commits its own instance's state.
+#[test]
+fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
+    let kernel = served_with(guarded_session_program());
+    let mut n = 20_000;
+    while heavy_in(&kernel, "probe", n) < Duration::from_millis(200) && n < 50_000_000 {
+        n *= 2;
+    }
+    let one = (0..3).map(|_| heavy_in(&kernel, "probe", n)).min().unwrap_or_default();
+    let sessions = ["g1", "g2", "g3", "g4"];
+    let started = Instant::now();
+    let runs: Vec<_> = sessions.iter().map(|session| {
+        let (kernel, session) = (Arc::clone(&kernel), session.to_string());
+        std::thread::spawn(move || heavy_in(&kernel, &session, n))
+    }).collect();
+    for run in runs {
+        run.join().unwrap();
+    }
+    let all = started.elapsed();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores >= 4 {
+        assert!(all < one * 3, "four sessions whose guards take {one:?} each took {all:?}: the guards did not run in parallel");
+    }
+    for session in sessions {
+        let _viewer = kernel.enter_session(session);
+        assert_eq!(kernel.get_state("View", None).map(|s| s.current_state).as_deref(), Some("seen"), "session {session} committed its own state");
+    }
+}
+
 /// Control: on a kernel no host serves owners for, sessions take turns on its one lane.
 #[test]
 fn control_unserved_sessions_take_turns() {
@@ -225,7 +269,7 @@ fn control_unserved_sessions_take_turns() {
     while heavy_in(&kernel, "probe", n) < Duration::from_millis(150) && n < 50_000_000 {
         n *= 2;
     }
-    let one = heavy_in(&kernel, "probe", n);
+    let one = (0..3).map(|_| heavy_in(&kernel, "probe", n)).min().unwrap_or_default();
     let started = Instant::now();
     let runs: Vec<_> = ["s1", "s2"].iter().map(|session| {
         let (kernel, session) = (Arc::clone(&kernel), session.to_string());
@@ -245,4 +289,67 @@ fn control_a_hosts_dispatch_has_its_rows_done_when_it_returns() {
     kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "h1", "n": 1000 })).unwrap()).unwrap();
     assert_eq!(state(&kernel, "h1"), "done");
     assert!(!kernel.owner_work_in_flight(), "nothing was sent");
+}
+
+/// Eight program-wide singletons (boot traits, each one gen_server-like owner) that `Hub` sends heavy work to.
+fn singletons_program() -> OrbitalSchema {
+    let heavy = |name: String| json!({ "name": name, "linkedEntity": "Job",
+        "listens": [{ "event": format!("{name}_GO"), "triggers": "WORK", "source": { "kind": "trait", "trait": "Hub" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": (["idle", "done"].iter().map(|from| json!(
+            { "from": from, "to": "done", "event": "WORK", "effects": [["set", "@entity.sum",
+                ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]]] })).collect::<Vec<_>>()) } });
+    let names: Vec<String> = (0..8).map(|i| format!("S{i}")).collect();
+    let mut traits = vec![json!({ "name": "Hub", "linkedEntity": "Job",
+        "emits": names.iter().map(|n| json!({ "event": format!("{n}_GO"), "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] })).collect::<Vec<_>>(),
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "GO", "effects": names.iter().map(|n| json!(["emit", format!("{n}_GO"), { "n": "@payload.n" }])).collect::<Vec<_>>() }] } })];
+    traits.extend(names.iter().cloned().map(heavy));
+    let refs: Vec<_> = std::iter::once("Hub".to_string()).chain(names.iter().cloned()).map(|n| json!({ "ref": n })).collect();
+    from_json_value(&json!({ "name": "singletons", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
+        "traits": traits,
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": refs }] }] }))
+    .unwrap()
+}
+
+/// EXEC-CONC-10 (owner 2026-11-29): a program-wide singleton is not an owner of its own; every singleton stays on the
+/// program's kernel, so detached work reaching eight of them runs one after the other there and each cascade stays
+/// whole, as std programs rely on (`orb validate` lost its answer when singletons ran apart).
+#[test]
+fn a_served_programs_singletons_stay_on_the_program_kernel_one_after_the_other() {
+    let kernel = served_with(singletons_program());
+    let singleton = |name: &str| kernel.get_state(name, None).map(|s| s.current_state).unwrap_or_default();
+    let one = (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            kernel.dispatch("S0", None, "WORK", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
+            started.elapsed()
+        })
+        .min()
+        .unwrap_or_default();
+    let started = Instant::now();
+    {
+        let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
+        kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
+    }
+    assert!((1..8).all(|i| singleton(&format!("S{i}")) == "done"), "the detached dispatch stepped every singleton in place, none was sent");
+    assert!(started.elapsed() >= one * 5, "eight singletons ran apart: {:?} for {one:?} each", started.elapsed());
+}
+
+/// Control: with no host serving owners the same work runs on the program's one lane.
+#[test]
+fn control_unserved_singletons_run_one_after_the_other() {
+    let kernel = Arc::new(crate::support::TestKernel::server().register(singletons_program()));
+    let one = (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            kernel.dispatch("S0", None, "WORK", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
+            started.elapsed()
+        })
+        .min()
+        .unwrap_or_default();
+    let started = Instant::now();
+    kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
+    assert!(started.elapsed() >= one * 5, "one lane ran seven singletons at once");
 }

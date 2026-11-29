@@ -158,6 +158,8 @@ pub enum IoRequest {
         targets: Vec<String>,
         event: String,
         payload: Value,
+        /// `options.entityId`: the keyed row each target's delivery steps (EXEC-STEP-1a); `None` steps its default row.
+        row: Option<String>,
         grants: OsGrants,
         leg: Option<Value>,
         key: Option<String>,

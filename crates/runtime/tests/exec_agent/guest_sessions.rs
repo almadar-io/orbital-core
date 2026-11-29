@@ -1880,7 +1880,7 @@ mod host_ticks_unwatched_guests {
         fn mount(&self, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn dispatch(&self, _: &str, _: &str, _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
@@ -2850,7 +2850,7 @@ mod hosted_step {
         fn mount(&self, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn dispatch(&self, _: &str, _: &str, _: Value) -> Result<DispatchOutcomes, String> {
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {

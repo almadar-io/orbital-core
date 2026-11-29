@@ -487,9 +487,9 @@ fn allocated_by_loop(blob: &str, steps: usize) -> usize {
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
-    let before = alloc_meter::totals().bytes;
+    let before = alloc_meter::thread_counts().bytes;
     let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
-    let spent = alloc_meter::totals().bytes - before;
+    let spent = alloc_meter::thread_counts().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     spent
 }

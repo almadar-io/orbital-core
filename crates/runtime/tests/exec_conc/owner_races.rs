@@ -1,0 +1,298 @@
+//! EXEC-CONC-10 race twins (P-057 Phase 4): each race runs on a program whose host serves owners (rows and sessions on
+//! scheduler kernels) and, as its twin, on one kernel with no owners (the canonical single-kernel schedule a replay
+//! uses). Both must end in the same state.
+
+use super::owner_kernels::served_with;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::kernel::owners::DetachedScope;
+use orbital_core_runtime::kernel::RuntimeKernel;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn unserved(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
+    Arc::new(crate::support::TestKernel::server().register(schema))
+}
+
+fn payload(value: serde_json::Value) -> Value {
+    from_json_value(&value).unwrap()
+}
+
+/// What `trait_name`'s instance holds in the session `session` (`None`: the program session), read by a no-op `READ`.
+fn field(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, name: &str) -> serde_json::Value {
+    let _viewer = session.map(|session| kernel.enter_session(session));
+    let outcomes = kernel.dispatch(trait_name, None, "READ", payload(json!({}))).unwrap();
+    let (_, result) = outcomes.iter().find(|(t, _)| t == trait_name).unwrap_or_else(|| panic!("{trait_name} did not read"));
+    let entity: serde_json::Value = serde_json::to_value(result.entity_data.to_value()).unwrap();
+    entity[name].clone()
+}
+
+/// A shared `Counter` (a boot trait: one program-wide owner) that every viewer's `View` bumps, and asks a question
+/// whose answer comes back to the asking viewer within the same dispatch.
+fn shared_counter() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "shared", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "answer", "type": "string", "default": "" }] },
+        "traits": [{ "name": "View", "linkedEntity": "Note",
+            "emits": [{ "event": "BUMP", "scope": "external" }, { "event": "Q", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
+            "listens": [{ "event": "A", "triggers": "ANSWERED", "source": { "kind": "orbital", "orbital": "Back", "trait": "Counter" } }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "READ" },
+                { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "BUMP", {}]] },
+                { "from": "idle", "to": "idle", "event": "ASK", "effects": [["emit", "Q", { "who": "@payload.who" }]] },
+                { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.answer", "@payload.who"]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
+    }, {
+        "name": "Back",
+        "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
+        "traits": [{ "name": "Counter", "linkedEntity": "Tally",
+            "emits": [{ "event": "A", "scope": "external", "payloadSchema": [{ "name": "who", "type": "string" }] }],
+            "listens": [
+                { "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
+                { "event": "Q", "triggers": "Q", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "READ" },
+                { "from": "idle", "to": "idle", "event": "BUMP", "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] },
+                { "from": "idle", "to": "idle", "event": "Q", "effects": [["emit", "A", { "who": "@payload.who" }]] }] } }],
+        "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Counter" }] }]
+    }] }))
+    .unwrap()
+}
+
+fn bump_from_sessions(kernel: &Arc<RuntimeKernel>, sessions: usize, hits: usize) {
+    let runs: Vec<_> = (0..sessions)
+        .map(|s| {
+            let kernel = Arc::clone(kernel);
+            std::thread::spawn(move || {
+                let _viewer = kernel.enter_session(&format!("s{s}"));
+                for _ in 0..hits {
+                    kernel.dispatch("View", None, "HIT", payload(json!({}))).unwrap();
+                }
+            })
+        })
+        .collect();
+    for run in runs {
+        run.join().unwrap();
+    }
+}
+
+/// Concurrent sessions reach one shared owner only in its turn, one delivery at a time: no bump is lost.
+#[test]
+fn concurrent_sessions_bumping_one_shared_owner_lose_no_update() {
+    let served = served_with(shared_counter());
+    bump_from_sessions(&served, 8, 40);
+    assert_eq!(field(&served, None, "Counter", "count"), json!(320.0), "every viewer's bump reached the shared owner once");
+    let single = unserved(shared_counter());
+    bump_from_sessions(&single, 8, 40);
+    assert_eq!(field(&single, None, "Counter", "count"), json!(320.0), "twin: one kernel's schedule counts the same");
+}
+
+/// A session asks the shared owner and the answer comes back to that session in the same dispatch, never to another,
+/// while other sessions ask at the same time.
+#[test]
+fn a_session_to_shared_to_session_reply_returns_to_the_asking_session_only() {
+    for kernel in [served_with(shared_counter()), unserved(shared_counter())] {
+        let runs: Vec<_> = (0..8)
+            .map(|s| {
+                let kernel = Arc::clone(&kernel);
+                std::thread::spawn(move || {
+                    let session = format!("s{s}");
+                    let _viewer = kernel.enter_session(&session);
+                    for round in 0..20 {
+                        kernel.dispatch("View", None, "ASK", payload(json!({ "who": format!("{session}-{round}") }))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for run in runs {
+            run.join().unwrap();
+        }
+        for s in 0..8 {
+            let session = format!("s{s}");
+            assert_eq!(field(&kernel, Some(&session), "View", "answer"), json!(format!("{session}-19")), "session {session} holds its own last answer");
+        }
+    }
+}
+
+/// Tickets in the store; `Desk` takes one only while it is unused (`persist delete … { where }`, EXEC-STEP-8).
+fn ticket_desk() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "tickets", "typeContractVersion": 1, "orbitals": [{
+        "name": "Tickets",
+        "entity": { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean", "default": false }] },
+        "traits": [{ "name": "Desk", "linkedEntity": "Ticket",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "TAKE", "effects": [["persist", "delete", "Ticket", "@payload.id", { "where": ["fn", "row", ["=", "@row.used", false]] }]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }]
+    }] }))
+    .unwrap()
+}
+
+fn race_for_the_ticket(kernel: &Arc<RuntimeKernel>, sessions: usize) -> usize {
+    kernel.entity_source().create("Ticket", &payload(json!({ "id": "t1", "used": false }))).unwrap();
+    let runs: Vec<_> = (0..sessions)
+        .map(|s| {
+            let kernel = Arc::clone(kernel);
+            std::thread::spawn(move || {
+                let _viewer = kernel.enter_session(&format!("s{s}"));
+                let outcomes = kernel.dispatch("Desk", None, "TAKE", payload(json!({ "id": "t1" }))).unwrap();
+                outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).filter(|r| matches!(r.effect, orbital_core_base::effect_types::Effect::Persist { .. }) && !r.is_failed()).count()
+            })
+        })
+        .collect();
+    runs.into_iter().map(|run| run.join().unwrap()).sum()
+}
+
+/// Sessions racing a conditional take on one row: exactly one wins, the rest find it gone.
+#[test]
+fn sessions_racing_a_conditional_take_have_exactly_one_winner() {
+    assert_eq!(race_for_the_ticket(&served_with(ticket_desk()), 8), 1, "one session took the ticket");
+    assert_eq!(race_for_the_ticket(&unserved(ticket_desk()), 8), 1, "twin: one kernel's schedule has one winner too");
+}
+
+/// `Desk` sends `WORK` (heavy) then, in a later dispatch, `NEXT` to the row `key`; the row reaches `second` only if
+/// `NEXT` waits for `WORK`, and `early` if it overtakes it. A `WORK` step also emits `FINISH`, which the row handles
+/// itself: a follow-on with no `per` of its own that must step the same row, never the trait's singleton.
+fn ordered_rows() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "ordered", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] },
+                        { "event": "NEXT", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key", "n": "@payload.n" }]] },
+                  { "from": "idle", "to": "idle", "event": "THEN", "effects": [["emit", "NEXT", { "key": "@payload.key" }]] }] } },
+            { "name": "Line", "linkedEntity": "Job",
+              "emits": [{ "event": "FINISH" }],
+              "listens": [
+                  { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
+                  { "event": "NEXT", "triggers": "NEXT", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "working" }, { "name": "done" }, { "name": "second" }, { "name": "early" }], "transitions": [
+                  { "from": "idle", "to": "working", "event": "WORK", "effects": [["set", "@entity.sum",
+                      ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]], ["emit", "FINISH", {}]] },
+                  { "from": "working", "to": "done", "event": "FINISH" },
+                  { "from": "done", "to": "second", "event": "NEXT" },
+                  { "from": "idle", "to": "early", "event": "NEXT" }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+fn line_state(kernel: &RuntimeKernel, row: Option<&str>) -> String {
+    kernel.get_state("Line", row).map(|s| s.current_state).unwrap_or_default()
+}
+
+fn wait_for(kernel: &RuntimeKernel, row: &str, state: &str) {
+    let started = Instant::now();
+    while line_state(kernel, Some(row)) != state {
+        assert!(started.elapsed() < Duration::from_secs(60), "row {row} never reached {state}: {}", line_state(kernel, Some(row)));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Two messages to one busy row owner arrive in the order they were sent: the second waits for the first.
+#[test]
+fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
+    let kernel = served_with(ordered_rows());
+    {
+        let _detached = DetachedScope::enter();
+        kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 2_000_000 }))).unwrap();
+        kernel.dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
+    }
+    wait_for(&kernel, "x", "second");
+    let single = unserved(ordered_rows());
+    single.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 2_000_000 }))).unwrap();
+    single.dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
+    assert_eq!(line_state(&single, Some("x")), "second", "twin: one kernel's schedule ends the same");
+}
+
+/// A row's own follow-on (`FINISH`, which carries no `per`) steps the row that emitted it on that row's owner, never
+/// the trait's singleton, whether it was sent or stepped in place.
+#[test]
+fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
+    let single = unserved(ordered_rows());
+    single.dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+    assert_eq!(line_state(&single, Some("f")), "done", "twin: one kernel's schedule");
+    assert!(matches!(line_state(&single, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&single, None));
+    let hosted = served_with(ordered_rows());
+    hosted.dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+    assert_eq!(line_state(&hosted, Some("f")), "done", "a host's awaited dispatch steps it in place on the row's turn");
+    assert!(matches!(line_state(&hosted, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&hosted, None));
+    let kernel = served_with(ordered_rows());
+    {
+        let _detached = DetachedScope::enter();
+        kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+    }
+    wait_for(&kernel, "f", "done");
+    assert!(matches!(line_state(&kernel, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&kernel, None));
+}
+
+/// A session freed while its scheduler steps it is freed in that owner's turn: the running dispatch ends whole, the
+/// session is gone after, and the other sessions carry on.
+#[test]
+fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on() {
+    let kernel = served_with(shared_counter());
+    let _ = field(&kernel, Some("doomed"), "View", "answer");
+    let running = {
+        let kernel = Arc::clone(&kernel);
+        std::thread::spawn(move || {
+            let _viewer = kernel.enter_session("doomed");
+            (0..200).map(|_| kernel.dispatch("View", None, "HIT", payload(json!({}))).is_ok()).all(|ok| ok)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(5));
+    kernel.free_session("doomed");
+    let ran = running.join().unwrap();
+    assert!(ran, "every dispatch of the freed session ended whole, none torn by the free");
+    kernel.free_session("doomed");
+    assert!(!kernel.frame_sessions().contains(&"doomed".to_string()), "the session is gone once freed");
+    bump_from_sessions(&kernel, 2, 5);
+    assert_eq!(field(&kernel, None, "Counter", "count"), json!(210.0), "the shared owner kept every bump, the freed session's included, and other sessions carry on");
+}
+
+
+/// Viewers' `View` sends heavy `WORK` to a program-wide row: each viewer runs on its session's scheduler and steps the
+/// row on the row's scheduler, so two viewers whose rows sit on each other's schedulers each wait on the other.
+fn viewers_feeding_rows() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "crossed", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": "View", "linkedEntity": "Note",
+            "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "WORK", { "key": "@payload.key", "n": "@payload.n" }]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
+    }, {
+        "name": "Back",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
+        "traits": [{ "name": "Line", "linkedEntity": "Job",
+            "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.sum",
+                    ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]]] }] } }],
+        "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }]
+    }] }))
+    .unwrap()
+}
+
+/// Viewers on every scheduler each step rows on every other scheduler at once: no two of them may wait on each other.
+#[test]
+fn viewers_stepping_rows_on_each_others_schedulers_never_deadlock() {
+    let kernel = served_with(viewers_feeding_rows());
+    let (done, finished) = std::sync::mpsc::channel();
+    for s in 0..16 {
+        let (kernel, done) = (Arc::clone(&kernel), done.clone());
+        std::thread::spawn(move || {
+            let _viewer = kernel.enter_session(&format!("v{s}"));
+            for round in 0..20 {
+                kernel.dispatch("View", None, "HIT", payload(json!({ "key": format!("k{}", (s * 7 + round * 3) % 23), "n": 2_000 }))).unwrap();
+            }
+            done.send(()).unwrap();
+        });
+    }
+    for _ in 0..16 {
+        finished.recv_timeout(Duration::from_secs(60)).expect("a viewer never finished: viewers deadlocked waiting on each other's schedulers");
+    }
+}

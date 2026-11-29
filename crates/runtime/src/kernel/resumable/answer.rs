@@ -244,6 +244,7 @@ pub(crate) fn accept_replies(
             return Err(ResumeError::Duplicate(reply.id));
         }
         if !reply.answer.answers(&pending[at].request) {
+            tracing::warn!(request = ?pending[at].request, answer = ?reply.answer, thread = ?std::thread::current().id(), "an answer is not the kind its request calls for");
             return Err(ResumeError::WrongKind(reply.id));
         }
         answers[at] = Some(check(&pending[at].request, reply.answer));

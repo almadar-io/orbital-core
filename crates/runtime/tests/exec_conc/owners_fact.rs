@@ -60,3 +60,49 @@ fn an_edge_between_owners_is_crossing_and_one_inside_a_session_is_not() {
     assert_eq!(edge(&fact, "Desk", "Line")["keyed"], true);
     assert_eq!(edge(&fact, "Pane", "View")["crossing"], false, "control: two traits of one session");
 }
+
+/// `View` (a session's) asks `Desk` (shared), which sends `WORK` to the row `r1` of `Line` and answers `TOLD` back.
+fn cascade_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "cascade", "typeContractVersion": 1, "orbitals": [{
+        "name": "Shop",
+        "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "View", "linkedEntity": "Cart",
+              "emits": [{ "event": "ASK", "scope": "external" }],
+              "listens": [{ "event": "TOLD", "triggers": "TOLD", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", {}]] }, { "from": "idle", "to": "idle", "event": "TOLD" }] } },
+            { "name": "Desk", "linkedEntity": "Cart",
+              "emits": [{ "event": "TOLD", "scope": "external" }, { "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "listens": [{ "event": "ASK", "triggers": "ASK", "source": { "kind": "trait", "trait": "View" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "ASK", "effects": [["emit", "WORK", { "key": "r1" }], ["emit", "TOLD", {}]] }] } },
+            { "name": "Line", "linkedEntity": "Cart",
+              "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } }
+        ],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] },
+                  { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+/// Each outcome of a dispatch reports its owner class and whether it ran on an owner other than the dispatch's first
+/// step's, as both kernels report them (EXEC-CONC-10).
+#[test]
+fn each_outcome_reports_its_owner_and_whether_it_crossed() {
+    let kernel = crate::support::TestKernel::server().register(cascade_program());
+    let _viewer = kernel.enter_session("s1");
+    let outcomes = kernel.dispatch("View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+    let owners = kernel.outcome_owners(&outcomes);
+    let seen: Vec<(String, String, &str, bool)> = outcomes
+        .iter()
+        .zip(owners.iter())
+        .filter(|((_, r), _)| r.executed)
+        .map(|((t, r), (class, crossing))| (t.clone(), r.event.clone().unwrap_or_default(), *class, *crossing))
+        .collect();
+    let of = |t: &str, e: &str| seen.iter().find(|(tt, ee, _, _)| tt == t && ee == e).map(|(_, _, c, x)| (*c, *x)).unwrap_or_else(|| panic!("no {t}.{e} in {seen:?}"));
+    assert_eq!(of("View", "GO"), ("session", false), "the first step is the dispatch's own owner");
+    assert_eq!(of("Desk", "ASK"), ("shared", true), "the shared trait is another owner");
+    assert_eq!(of("Line", "WORK"), ("row", true), "a row is an owner of its own");
+    assert_eq!(of("View", "TOLD"), ("session", false), "control: back on the session's own owner");
+}

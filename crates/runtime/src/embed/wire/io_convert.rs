@@ -158,12 +158,13 @@ impl From<IoRequestWire> for IoRequest {
                 key,
                 site: CallSite::from(site),
             },
-            IoRequestWire::Guest { guest, targets, event, payload, grants, leg, key, site, reply } => Self::Guest {
+            IoRequestWire::Guest { guest, targets, event, payload, row, grants, leg, key, site, reply } => Self::Guest {
                 guest,
                 kernel: Default::default(),
                 targets,
                 event,
                 payload,
+                row,
                 grants,
                 leg,
                 key,
@@ -315,11 +316,12 @@ impl From<&IoRequest> for IoRequestWire {
                 key: key.clone(),
                 site: site.as_ref().map(CallSiteWire::from),
             },
-            IoRequest::Guest { guest, targets, event, payload, grants, leg, key, site, reply, .. } => Self::Guest {
+            IoRequest::Guest { guest, targets, event, payload, row, grants, leg, key, site, reply, .. } => Self::Guest {
                 guest: guest.clone(),
                 targets: targets.clone(),
                 event: event.clone(),
                 payload: payload.clone(),
+                row: row.clone(),
                 grants: grants.clone(),
                 leg: leg.clone(),
                 key: key.clone(),

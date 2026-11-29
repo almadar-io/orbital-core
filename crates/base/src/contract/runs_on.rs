@@ -200,6 +200,7 @@ pub fn effect_site(
     if is_trace_subscription_sexpr(operator, args)
         || is_mounted_reflection_sexpr(operator, args)
         || is_loaded_reflection_sexpr(operator, args)
+        || is_owners_reflection_sexpr(operator, args)
         || is_local_guest_sexpr(operator, args)
         || operator == "cancel-call"
     {
@@ -298,6 +299,23 @@ pub fn is_loaded_reflection_sexpr(operator: &str, args: &[crate::schema::sexpr::
         && matches!(args.first(), Some(SExpression::Object(options))
             if options.iter().any(|(k, v)| k.as_str() == "loaded" && matches!(v, SExpression::Bool(true)))
                 && !options.iter().any(|(k, _)| k.as_str() == "guest"))
+}
+
+/// A `program/inputs` asking only `owners: true`: the owners fact of the kernel the step runs on (EXEC-CONC-10), answered
+/// by that kernel as `program/self { loaded }` is.
+pub fn is_owners_reflection_sexpr(operator: &str, args: &[crate::schema::sexpr::SExpression]) -> bool {
+    use crate::schema::sexpr::SExpression;
+    operator == "program/inputs"
+        && args.len() <= 2
+        && matches!(args.first(), Some(SExpression::Object(options))
+            if options.len() == 1 && options.iter().all(|(k, v)| k.as_str() == "owners" && matches!(v, SExpression::Bool(true))))
+}
+
+/// [`is_owners_reflection_sexpr`] for an effect whose arguments are evaluated.
+pub fn is_owners_reflection(operator: &str, args: &[crate::value::Value]) -> bool {
+    operator == "program/inputs"
+        && matches!(args.first(), Some(crate::value::Value::Object(options))
+            if options.len() == 1 && options.get("owners").and_then(crate::value::Value::as_bool) == Some(true))
 }
 
 /// [`is_loaded_reflection_sexpr`] for an effect whose arguments are evaluated.
@@ -1125,6 +1143,19 @@ mod tests {
         let evaluated: crate::value::Value = from_json_value(&serde_json::json!({ "loaded": true })).expect("value");
         assert!(is_loaded_reflection("program/self", &[evaluated.clone()]));
         assert!(!is_loaded_reflection("program/inputs", &[evaluated]));
+    }
+
+    #[test]
+    fn an_owners_reflection_is_answered_where_it_runs() {
+        use crate::schema::sexpr::SExpression;
+        let options = |v: serde_json::Value| -> SExpression { from_json_value(&v).expect("sexpr") };
+        assert_eq!(effect_site("program/inputs", &[options(serde_json::json!({ "owners": true }))], &Residence::none()), RunsOn::Any);
+        assert_eq!(effect_site("program/inputs", &[options(serde_json::json!({ "owners": true, "guest": "@entity.g" }))], &Residence::none()), RunsOn::Server, "a guest's owners are the server's");
+        assert_eq!(effect_site("program/inputs", &[options(serde_json::json!({ "owners": true, "stats": true }))], &Residence::none()), RunsOn::Server, "control: other reads stay on the server");
+        assert_eq!(effect_site("program/inputs", &[options(serde_json::json!({ "owners": false }))], &Residence::none()), RunsOn::Server, "control");
+        let evaluated: crate::value::Value = from_json_value(&serde_json::json!({ "owners": true })).expect("value");
+        assert!(is_owners_reflection("program/inputs", &[evaluated.clone()]));
+        assert!(!is_owners_reflection("program/self", &[evaluated]));
     }
 
     #[test]

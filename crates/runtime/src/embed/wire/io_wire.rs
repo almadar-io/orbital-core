@@ -113,6 +113,8 @@ pub enum IoRequestWire {
         targets: Vec<String>,
         event: String,
         payload: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row: Option<String>,
         grants: orbital_core_base::os_grants::OsGrants,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leg: Option<Value>,

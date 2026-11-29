@@ -17,7 +17,7 @@ fn program() -> OrbitalSchema {
         "traits": [{ "name": "Desk", "linkedEntity": "Job",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "HEAVY", "effects": [["set", "@entity.sum",
-                    ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], ["fn", "acc", "x", ["+", "@acc", "@x"]], 0]]] },
+                    ["array/reduce", ["array/map", ["array/range", "@payload.n"], ["fn", "i", ["*", "@i", 2]]], 0, ["fn", ["acc", "x"], ["+", "@acc", "@x"]]]]] },
                 { "from": "idle", "to": "idle", "event": "LIGHT", "effects": [["set", "@entity.sum", 1]] }] } }],
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] }] }))
     .unwrap()

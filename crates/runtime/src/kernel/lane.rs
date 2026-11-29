@@ -44,6 +44,12 @@ pub(crate) struct DispatchLane {
 }
 
 impl DispatchLane {
+    /// Whether a dispatch is running on the lane now (held and not parked on an ask), or one waits for its turn.
+    pub(crate) fn running(&self) -> bool {
+        let s = self.state.lock();
+        (s.held && s.parked.is_none()) || !s.waiting.is_empty()
+    }
+
     /// Take the lane in arrival order, or re-enter it as the holder `turn` names.
     pub(crate) fn enter(
         self: &Arc<Self>,

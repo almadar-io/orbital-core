@@ -62,9 +62,11 @@ pub trait GuestHost: Send + Sync {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
     /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`.
     fn mount(&self, route: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
+    /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row).
     fn dispatch(
         &self,
         trait_name: &str,
+        row: Option<&str>,
         event: &str,
         payload: Value,
     ) -> Result<DispatchOutcomes, String>;
@@ -100,8 +102,8 @@ pub trait GuestHost: Send + Sync {
     /// A plain guest dispatch of `event` to each of `targets` (`program/dispatch ADDRESS payload { guest, lolo:
     /// "begin", plain: true }`) opened as a leg for a `.lolo` kernel to run: `{ leg, run, states }`, the run being
     /// `{ kind: "discover", traits, event, payload, entityId }`, each target its own seed in the guest's program session.
-    fn begin_plain(&self, targets: &[String], event: &str, payload: Value) -> Result<Value, String> {
-        let _ = (targets, event, payload);
+    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>) -> Result<Value, String> {
+        let _ = (targets, event, payload, row);
         Err("this guest's host opens no .lolo leg".to_string())
     }
     /// A plain leg's outcomes, its first target and its event, for the guest's answer; the leg closes.

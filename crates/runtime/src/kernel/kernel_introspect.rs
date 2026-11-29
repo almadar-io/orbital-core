@@ -324,7 +324,7 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn mount(&self, _: Option<&str>, _: &[crate::effects::MountSeed], _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself mounts nothing".to_string())
     }
-    fn dispatch(&self, _: &str, _: &str, _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself runs no whole dispatch".to_string())
     }
     fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {

@@ -397,6 +397,7 @@ pub(crate) fn run_session(
     targets: &[String],
     event: &str,
     payload: &Value,
+    row: Option<&str>,
     leg: Option<&Value>,
     reply: Option<&crate::resumable::GuestReply>,
     answer: &(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync),
@@ -414,14 +415,14 @@ pub(crate) fn run_session(
     for trait_name in targets {
         if let Some(host) = &session.host {
             outcomes.extend(
-                host.dispatch(trait_name, event, payload.clone())
+                host.dispatch(trait_name, row, event, payload.clone())
                     .map_err(|e| io(format!("program/dispatch: {e}")))?,
             );
             continue;
         }
         let progress = session
             .kernel
-            .start_dispatch(trait_name, None, event, payload.clone(), None, None)
+            .start_dispatch(trait_name, row, event, payload.clone(), None, None)
             .map_err(|e| io(format!("program/dispatch: {e}")))?;
         let ran = crate::resumable::drive_concurrent(&session.kernel, progress, answer)
             .map_err(|e| io(format!("program/dispatch: {e}")))?;
@@ -466,6 +467,20 @@ pub(crate) fn run_session(
         fields.insert("reply".into(), Value::object(reply));
     }
     Ok(answer)
+}
+
+/// `options.entityId` of a `program/dispatch` into a guest: the keyed row its delivery steps (EXEC-STEP-1a); absent or
+/// empty, the target's default row.
+fn guest_row(args: &[Value]) -> Result<Option<String>, AgentPortFailure> {
+    let Some(Value::Object(options)) = args.get(2) else {
+        return Ok(None);
+    };
+    match options.get("entityId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(row)) if row.is_empty() => Ok(None),
+        Some(Value::String(row)) => Ok(Some(row.to_string())),
+        Some(_) => Err(failure("program/dispatch: options.entityId names the guest row the delivery steps, as text")),
+    }
 }
 
 /// `options.reply` of a `program/dispatch` into a guest: `{ events, match, timeoutMs }`, every part required, the match
@@ -827,9 +842,11 @@ fn guest_answer(
             ])
         })
         .collect();
+    let owners = kernel.outcome_owners(outcomes);
     let moved: Vec<Value> = outcomes
         .iter()
-        .map(|(trait_name, result)| {
+        .zip(owners.iter())
+        .map(|((trait_name, result), (class, crossing))| {
             let mut fields = vec![
                 ("trait", Value::string(trait_name.clone())),
                 (
@@ -843,6 +860,8 @@ fn guest_answer(
                 ("from", Value::string(result.previous_state.clone())),
                 ("to", Value::string(result.new_state.clone())),
                 ("fired", Value::Bool(result.executed)),
+                ("owner", Value::string(*class)),
+                ("crossing", Value::Bool(*crossing)),
             ];
             if let Some(cost) = result.cost {
                 fields.push(("cost", cost_record(&cost)));
@@ -1929,6 +1948,7 @@ impl RuntimeKernel {
                     Vec::new(),
                     "",
                     Value::Null,
+                    None,
                     Some(Value::object(ask)),
                     args,
                 );
@@ -1976,7 +1996,8 @@ impl RuntimeKernel {
             }
             _ => None,
         };
-        self.run_in_guest(&session, handle, targets, event, payload, leg, args)
+        let row = guest_row(args)?;
+        self.run_in_guest(&session, handle, targets, event, payload, row, leg, args)
     }
 
     /// A plain guest dispatch run by a `.lolo` kernel: `lolo: "begin"` opens it as a leg on the guest's host for the
@@ -1998,7 +2019,7 @@ impl RuntimeKernel {
                 };
                 let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
                 let payload = self.copy_into(session, &given)?;
-                host.begin_plain(&targets, event, payload).map_err(failure)
+                host.begin_plain(&targets, event, payload, guest_row(args)?.as_deref()).map_err(failure)
             }
             Some("finish") => {
                 let leg = options.get("leg").and_then(Value::as_str).ok_or_else(|| failure("program/dispatch: { lolo: \"finish\" } names the leg begin opened"))?;
@@ -2068,7 +2089,7 @@ impl RuntimeKernel {
         };
         let target = ask.completion.map(|c| c.trait_name).unwrap_or_default();
         let payload = self.copy_into(session, &payload)?;
-        self.run_in_guest(session, handle, vec![target], &event, payload, None, args)
+        self.run_in_guest(session, handle, vec![target], &event, payload, None, None, args)
     }
 
     /// Dispatch `event` to `targets` in the guest as its client would, on the lane the call's key decides.
@@ -2079,6 +2100,7 @@ impl RuntimeKernel {
         targets: Vec<String>,
         event: &str,
         payload: Value,
+        row: Option<String>,
         leg: Option<Value>,
         args: &[Value],
     ) -> Result<Value, AgentPortFailure> {
@@ -2104,6 +2126,7 @@ impl RuntimeKernel {
                     targets,
                     event.to_string(),
                     payload,
+                    row,
                     grants,
                     leg,
                     reply,
@@ -2130,9 +2153,9 @@ impl RuntimeKernel {
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         for trait_name in &targets {
             let ran = match &session.host {
-                Some(host) => host.dispatch(trait_name, event, payload.clone()),
+                Some(host) => host.dispatch(trait_name, row.as_deref(), event, payload.clone()),
                 None => guest
-                    .dispatch(trait_name, None, event, payload.clone())
+                    .dispatch(trait_name, row.as_deref(), event, payload.clone())
                     .map_err(|e| e.to_string()),
             }
             .map_err(|e| failure(format!("program/dispatch: {e}")))?;

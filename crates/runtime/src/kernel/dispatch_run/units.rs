@@ -594,12 +594,12 @@ impl RuntimeKernel {
         let mut _owner_turn = None;
         if item.listen_key.is_none() && item.repaint.is_none() {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
-            if let Some((pool, owner)) = self.crossing_owner(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid))) {
-                if !self.viewer_waits() {
+            match self.unit_owner(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid))).map_err(Fault::from)? {
+                super::owners::UnitOwner::Send(pool, owner) => {
                     pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
                     return Ok(true);
                 }
-                _owner_turn = Some(pool.owner_turn(owner).map_err(Fault::from)?);
+                super::owners::UnitOwner::Here(turn) => _owner_turn = turn,
             }
         }
         cascade.settle_pass();
@@ -652,12 +652,12 @@ impl RuntimeKernel {
                     return Ok(true);
                 }
                 Ok(row) => {
-                    if let Some((pool, owner)) = self.crossing_owner(&item.trait_name, Some(&row)) {
-                        if !self.viewer_waits() {
+                    match self.unit_owner(&item.trait_name, Some(&row)).map_err(Fault::from)? {
+                        super::owners::UnitOwner::Send(pool, owner) => {
                             pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
                             return Ok(true);
                         }
-                        _owner_turn = Some(pool.owner_turn(owner).map_err(Fault::from)?);
+                        super::owners::UnitOwner::Here(turn) => _owner_turn = turn,
                     }
                     let missing = self.keyed_instance_missing(&item.trait_name, &row);
                     if missing {

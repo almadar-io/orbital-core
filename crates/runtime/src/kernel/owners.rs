@@ -92,6 +92,30 @@ impl RuntimeKernel {
             .collect();
         Value::object(ValueMap::from_iter([("traits".into(), Value::array(traits)), ("edges".into(), Value::array(edges))]))
     }
+
+    /// Each outcome's `(owner class, crossing)` in one dispatch's outcomes (EXEC-CONC-10), as both kernels report them:
+    /// a session's traits are one owner, a row of a keyed trait is its own, any other trait is its own; a step crosses
+    /// when its owner is not the one the dispatch's first step ran on.
+    pub fn outcome_owners(&self, outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Vec<(&'static str, bool)> {
+        let owner = |trait_name: &str, result: &crate::process_result::ProcessEventResult| {
+            let class = self.owner_class(trait_name);
+            let row = crate::process_result::public_entity_id(&result.entity_id);
+            let id = match class {
+                OwnerClass::Session => "session".to_string(),
+                OwnerClass::Row if !row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
+                _ => trait_name.to_string(),
+            };
+            (class.as_str(), id)
+        };
+        let first = outcomes.first().map(|(trait_name, result)| owner(trait_name, result).1);
+        outcomes
+            .iter()
+            .map(|(trait_name, result)| {
+                let (class, id) = owner(trait_name, result);
+                (class, first.as_ref().is_some_and(|first| *first != id))
+            })
+            .collect()
+    }
 }
 
 /// What one owner sends another (EXEC-CONC-10): deliveries along crossing edges, in the order the sender made them,
@@ -99,6 +123,12 @@ impl RuntimeKernel {
 pub(crate) enum OwnerMessage {
     Deliver(VecDeque<CascadeItem>),
     Tick { trait_name: String, tick: String, rows: Vec<(String, String)> },
+}
+
+/// Where a delivery steps ([`RuntimeKernel::unit_owner`]).
+pub(super) enum UnitOwner {
+    Send(Arc<OwnerPool>, Option<usize>),
+    Here(Option<super::lane::LaneGuard>),
 }
 
 /// Runs a message's dispatch to its end with the host's answers: the host's completion sink, which already keeps the
@@ -138,6 +168,9 @@ struct Mailbox {
 /// ever steps it.
 pub(crate) struct OwnerPool {
     schedulers: Vec<Arc<RuntimeKernel>>,
+    /// Each scheduler's row turn, apart from its lane: a unit on one of its rows holds it for that unit only, so a
+    /// viewer's dispatch, which holds its own scheduler's lane throughout, never waits on another viewer's lane.
+    row_lanes: Vec<Arc<super::lane::DispatchLane>>,
     mailboxes: Vec<Mailbox>,
     program_mailbox: Mailbox,
     program: std::sync::Weak<RuntimeKernel>,
@@ -180,10 +213,13 @@ impl OwnerPool {
         }
     }
 
-    /// Hold `to`'s turn: no other dispatch steps that owner's state until the guard drops.
+    /// Hold `to`'s turn: no other dispatch steps that owner's state until the guard drops. A scheduler's turn is its
+    /// row turn (every delivery another kernel hands it is to a row); the program's is its lane.
     pub(crate) fn owner_turn(&self, to: Option<usize>) -> Result<super::lane::LaneGuard, KernelError> {
-        let kernel = self.kernel(to).ok_or_else(|| KernelError::Internal("an owner kernel ended".to_string()))?;
-        kernel.lane.enter(None)
+        match to {
+            Some(index) => self.row_lanes.get(index).ok_or_else(|| KernelError::Internal("an owner kernel ended".to_string()))?.enter(None),
+            None => self.kernel(None).ok_or_else(|| KernelError::Internal("an owner kernel ended".to_string()))?.lane.enter(None),
+        }
     }
 
     pub(crate) fn send(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
@@ -209,12 +245,14 @@ impl OwnerPool {
         }
     }
 
-    /// Whether any owner has messages waiting or one running: the program has work no open call shows.
+    /// Whether any owner has messages waiting or one running, or a scheduler is running a dispatch it was handed
+    /// directly (a completion of its row's ask): the program has work no open call shows.
     fn busy(&self) -> bool {
         std::iter::once(&self.program_mailbox).chain(self.mailboxes.iter()).any(|mailbox| {
             let held = mailbox.queue.lock();
             held.1 || !held.0.is_empty()
-        })
+        }) || self.schedulers.iter().chain(self.program.upgrade().as_ref()).any(|kernel| kernel.lane.running())
+            || self.row_lanes.iter().any(|lane| lane.running())
     }
 
     fn drain(&self, to: Option<usize>) {
@@ -277,7 +315,7 @@ impl RuntimeKernel {
         let schedulers = (0..count)
             .map(|index| Arc::new(Self::assemble(self.effect_executor.environment(), Arc::clone(&self.entity_source), self.config.clone(), Some(self), Some(index))))
             .collect();
-        let pool = Arc::new(OwnerPool { schedulers, mailboxes: (0..count).map(|_| Mailbox::default()).collect(), program_mailbox: Mailbox::default(), program, runner });
+        let pool = Arc::new(OwnerPool { schedulers, row_lanes: (0..count).map(|_| Arc::default()).collect(), mailboxes: (0..count).map(|_| Mailbox::default()).collect(), program_mailbox: Mailbox::default(), program, runner });
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, schedulers = count, "program-wide rows run on owner kernels (EXEC-CONC-10)");
         let _ = self.owners.set(Arc::clone(&pool));
         Some(Arc::clone(self.owners.get()?))
@@ -302,18 +340,31 @@ impl RuntimeKernel {
         if let Some(row) = row.filter(|row| *row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name)) {
             return Some(pool.scheduler_of(trait_name, row));
         }
-        if self.owner_class(trait_name) == OwnerClass::Session && self.owner_index.is_some() {
+        if self.owner_class(trait_name) == OwnerClass::Session && self.owner_index.is_some() && self.thread_session().is_some() {
             return self.owner_index;
         }
         None
     }
 
-    /// The owner a delivery to `trait_name` on `row` belongs to when it is not this kernel: `Some(Some(i))` a scheduler,
-    /// `Some(None)` the program's kernel. `None` when this kernel owns it or no pool serves the program.
-    pub(super) fn crossing_owner(&self, trait_name: &str, row: Option<&str>) -> Option<(Arc<OwnerPool>, Option<usize>)> {
-        let pool = self.owner_pool()?;
+
+    /// Where a delivery to `trait_name` on `row` steps (EXEC-CONC-10): sent to another owner when nobody waits on this
+    /// cascade, else here holding the turn its owner's state needs for the unit. Turns are taken in one order only:
+    /// a viewer's scheduler lane (held for its whole dispatch), then the program's lane, then a row turn (held for one
+    /// unit, never with another), so no two dispatches wait on each other.
+    pub(super) fn unit_owner(&self, trait_name: &str, row: Option<&str>) -> Result<UnitOwner, KernelError> {
+        let Some(pool) = self.owner_pool() else { return Ok(UnitOwner::Here(None)) };
         let owner = self.owner_of(&pool, trait_name, row);
-        (owner != self.owner_index).then_some((pool, owner))
+        if owner != self.owner_index {
+            if !self.viewer_waits() {
+                return Ok(UnitOwner::Send(pool, owner));
+            }
+            return Ok(UnitOwner::Here(Some(pool.owner_turn(owner)?)));
+        }
+        let own_row = row.is_some_and(|row| row != crate::process_result::RUNTIME_SINGLETON) && self.scheduled_rows(trait_name);
+        match owner {
+            Some(index) if own_row => Ok(UnitOwner::Here(Some(pool.owner_turn(Some(index))?))),
+            _ => Ok(UnitOwner::Here(None)),
+        }
     }
 
     /// The scheduler a dispatch with a viewer runs on, when this is the program's kernel and a pool serves it
