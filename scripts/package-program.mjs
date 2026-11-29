@@ -69,13 +69,15 @@ export function shipsFrom(tree, p, isDir) {
   return isDir || tree.files.has(p);
 }
 
+// Repo-only dev entries never ship; the scaffold generator skips the same names (is_excluded_scaffold_entry, base/src/backend/shell.rs).
+export function repoOnly(name) {
+  return ['node_modules', '.git', 'target', '.turbo', '.gitmodules', '.github', '.githooks', '.vscode', '.idea', '.npmignore', 'pnpm-lock.yaml'].includes(name);
+}
+
 function copyDir(from, to, tree) {
   fs.cpSync(from, to, {
     recursive: true,
-    // Repo-only dev entries never ship; the scaffold generator skips them too (base/src/backend/shell.rs).
-    filter: (p) =>
-      !['node_modules', '.git', 'target', '.turbo', '.gitmodules', '.github', '.githooks', '.vscode', '.idea', '.npmignore'].includes(path.basename(p)) &&
-      shipsFrom(tree, p, fs.statSync(p).isDirectory()),
+    filter: (p) => !repoOnly(path.basename(p)) && shipsFrom(tree, p, fs.statSync(p).isDirectory()),
   });
 }
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PLATFORMS, args, builtBinary, shipsFrom } from './package-program.mjs';
+import { PLATFORMS, args, builtBinary, repoOnly, shipsFrom } from './package-program.mjs';
 
 test('one cargo target dir holds every platform binary at its target triple', () => {
   assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'linux-arm64', 'musl'), '/t/aarch64-unknown-linux-musl/dist/orb-shell-typescript');
@@ -38,4 +38,13 @@ test('a working tree ships its tracked files and its declared generated dirs, ne
 
 test('control: a clean checkout with no tree filter ships everything it holds', () => {
   assert.equal(shipsFrom(undefined, '/r/renderers/web/dist/index.js', false), true);
+});
+
+test('a template lockfile never ships, since generate never copies it into an app', () => {
+  assert.equal(repoOnly('pnpm-lock.yaml'), true);
+  assert.equal(repoOnly('.githooks'), true);
+});
+
+test('control: the files an app is generated from still ship', () => {
+  for (const name of ['package.json', 'pnpm-workspace.yaml', 'Dockerfile', '.gitignore', '.env.example']) assert.equal(repoOnly(name), false);
 });
