@@ -11,6 +11,9 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<ProcessEventResult, KernelError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.process_event(trait_name, entity_id, event_name, payload);
+        }
         let _lane = self.lane.enter(None)?;
         self.process_event_in_dispatch(trait_name, entity_id, event_name, Arc::new(payload), None, false)
             .map_err(Fault::into_kernel)

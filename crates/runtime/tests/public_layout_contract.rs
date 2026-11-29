@@ -561,7 +561,8 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 920: the request the run carries names the orbitals it releases and its crumb (48 bytes, as `ServerProgress` above).
     // 960: +40, re-pinned 2026-11-21 on the owner ruling (all-tests checkpoint), not attributed (G-ORBITAL-CORE-225).
     // 968: +8, the run's boxed asker deliveries, re-pinned 2026-11-25 on the owner ruling (G-ORBITAL-CORE-240).
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 968, "Progress");
+    // 976: +8, the continuation's owner kernel (EXEC-CONC-10, P-057 Phase 4, owner-approved 2026-11-28).
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 976, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
     assert_eq!(size_of::<ResolveProgress>(), 384, "ResolveProgress");

@@ -85,7 +85,7 @@ impl RuntimeKernel {
     /// Create a kernel with a trigger callback for listener events.
     pub fn with_trigger_callback(mut self, callback: TriggerCallback) -> Self {
         self.listener_manager =
-            ListenerManager::new(self.event_bus.clone()).with_trigger_callback(callback);
+            Arc::new(ListenerManager::new(self.event_bus.clone()).with_trigger_callback(callback));
         self
     }
 

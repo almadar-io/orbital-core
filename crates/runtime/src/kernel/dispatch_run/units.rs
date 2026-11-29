@@ -159,7 +159,15 @@ impl RuntimeKernel {
             .as_ref()
             .map_or(crate::process_result::RUNTIME_SINGLETON, |tick| tick.state_entity.as_str())
             .to_string();
-        for row in self.tick_rows(&plan.trait_name, &held, &rows).into_iter().rev() {
+        let rows = self.tick_rows(&plan.trait_name, &held, &rows);
+        let tick_name = plan.tick.as_ref().map(|tick| tick.name.clone()).unwrap_or_default();
+        let kept: std::collections::HashSet<String> = self
+            .send_tick_rows(&plan.trait_name, &tick_name, rows.iter().filter_map(|row| Some((row.state_entity.clone(), row.entity_id.clone()?))).collect())
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
+        let rows: Vec<_> = rows.into_iter().filter(|row| row.entity_id.as_ref().is_none_or(|id| kept.contains(id))).collect();
+        for row in rows.into_iter().rev() {
             plans.push_front(SeedPlan {
                 trait_name: plan.trait_name.clone(),
                 event_name: plan.event_name.clone(),
@@ -581,6 +589,19 @@ impl RuntimeKernel {
             self.step.asker_inbox.write().push_back(item);
             return Ok(true);
         }
+        // EXEC-CONC-10: a delivery to an owner this kernel is not is a message to that owner, sent in step order; one a
+        // viewer waits on steps here, holding that owner's turn for the unit so no other kernel steps the row meanwhile.
+        let mut _owner_turn = None;
+        if item.listen_key.is_none() && item.repaint.is_none() {
+            // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
+            if let Some((pool, owner)) = self.crossing_owner(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid))) {
+                if !self.viewer_waits() {
+                    pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
+                    return Ok(true);
+                }
+                _owner_turn = Some(pool.owner_turn(owner).map_err(Fault::from)?);
+            }
+        }
         cascade.settle_pass();
         if let Some(job) = item.repaint.clone() {
             self.repaint_unit(eid, cascade, item, job, outcomes)?;
@@ -631,6 +652,13 @@ impl RuntimeKernel {
                     return Ok(true);
                 }
                 Ok(row) => {
+                    if let Some((pool, owner)) = self.crossing_owner(&item.trait_name, Some(&row)) {
+                        if !self.viewer_waits() {
+                            pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
+                            return Ok(true);
+                        }
+                        _owner_turn = Some(pool.owner_turn(owner).map_err(Fault::from)?);
+                    }
                     let missing = self.keyed_instance_missing(&item.trait_name, &row);
                     if missing {
                         if let Err(fault) = self.create_keyed_row(&item.trait_name, &row) {

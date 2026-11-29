@@ -35,35 +35,35 @@ pub(crate) struct IoPort {
     /// The `key` of the substrate op being run, stamped on its ask with `site`.
     pub(super) substrate_key: Mutex<Option<String>>,
     /// What the host's query push-down honours, per entity type; an entity not listed is never sent a query.
-    pub(super) query_capabilities: RwLock<HashMap<String, QueryCapabilities>>,
+    pub(super) query_capabilities: Arc<RwLock<HashMap<String, QueryCapabilities>>>,
     /// What the host's conditional writes honour, per entity type; an entity not listed is never sent `WriteRows`.
-    pub(super) write_capabilities: RwLock<HashMap<String, WriteCapabilities>>,
+    pub(super) write_capabilities: Arc<RwLock<HashMap<String, WriteCapabilities>>>,
     /// Fallback notices already logged, one per (kind, entity, reason).
-    pub(super) noticed: Mutex<HashSet<String>>,
+    pub(super) noticed: Arc<Mutex<HashSet<String>>>,
     /// The kernel's configured clock: when set, the time a driver reads (TLS) is this clock's, not a host ask.
     pub(super) clock: Option<crate::config::DispatchClock>,
     /// The stream a guest opened with `drawSeed` draws from (EXEC-CONC-7): `math/random`, `math/randomInt` and
     /// `array/shuffle` take their 32 bytes from it. Every other sealed operator still draws fresh entropy.
-    pub(super) draws: Mutex<Option<rand_chacha::ChaCha20Rng>>,
+    pub(super) draws: Arc<Mutex<Option<rand_chacha::ChaCha20Rng>>>,
     /// `[runtime]` entities live in `memory` and are never a host ask, when the kernel is configured to own them.
     pub(super) runtime_in_kernel: bool,
     /// Entity -> why its driver could not ensure its declared indexes (EXEC-STORE-6).
-    pub(super) index_failures: RwLock<HashMap<String, String>>,
-    pub(super) runtime_types: RwLock<HashSet<String>>,
-    pub(super) memory: crate::entity_source::InMemoryEntityCache,
+    pub(super) index_failures: Arc<RwLock<HashMap<String, String>>>,
+    pub(super) runtime_types: Arc<RwLock<HashSet<String>>>,
+    pub(super) memory: Arc<crate::entity_source::InMemoryEntityCache>,
     /// `[store: Driver]` bindings: entity type -> the driver orbital that answers its row asks.
-    pub(super) store_drivers: RwLock<HashMap<String, String>>,
+    pub(super) store_drivers: Arc<RwLock<HashMap<String, String>>>,
     /// Entity type -> the `[persistent: tbl]` collection it declares; sent to its store driver (EXEC-STORE-4).
-    pub(super) collections: RwLock<HashMap<String, String>>,
+    pub(super) collections: Arc<RwLock<HashMap<String, String>>>,
     /// The `@index` paths each entity declares; a driver verb carries them (EXEC-STORE-6).
-    pub(super) index_paths: RwLock<HashMap<String, Vec<orbital_core_base::schema::types::EntityIndex>>>,
-    pub(super) store_seq: std::sync::atomic::AtomicU64,
+    pub(super) index_paths: Arc<RwLock<HashMap<String, Vec<orbital_core_base::schema::types::EntityIndex>>>>,
+    pub(super) store_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Where a sealed operator's fresh entropy comes from; never journaled.
     pub(super) entropy: Arc<dyn Fn() -> Result<[u8; 32], String> + Send + Sync>,
     /// Who the step in flight asks for, read when a keyed ask is handed to the host ([`Self::host_key`]).
     pub(super) call_scope: Option<CallScope>,
     /// Answers the `os/` asks made with no journal in flight ([`DirectOs`]).
-    pub(super) direct_os: RwLock<Option<Arc<dyn DirectOs>>>,
+    pub(super) direct_os: Arc<RwLock<Option<Arc<dyn DirectOs>>>>,
 }
 
 /// The kernel's view of the step in flight a keyed ask belongs to: the session this thread entered and the trait and
@@ -101,22 +101,55 @@ impl IoPort {
             verdict: Mutex::new(None),
             deferred_call: Mutex::new(None),
             substrate_key: Mutex::new(None),
-            query_capabilities: RwLock::new(HashMap::new()),
-            write_capabilities: RwLock::new(HashMap::new()),
-            noticed: Mutex::new(HashSet::new()),
+            query_capabilities: Arc::default(),
+            write_capabilities: Arc::default(),
+            noticed: Arc::default(),
             clock: None,
-            draws: Mutex::new(None),
+            draws: Arc::default(),
             runtime_in_kernel: false,
-            index_failures: RwLock::new(HashMap::new()),
-            runtime_types: RwLock::new(HashSet::new()),
-            memory: crate::entity_source::InMemoryEntityCache::new(),
-            store_drivers: RwLock::new(HashMap::new()),
-            collections: RwLock::new(HashMap::new()),
-            index_paths: RwLock::new(HashMap::new()),
-            store_seq: std::sync::atomic::AtomicU64::new(0),
+            index_failures: Arc::default(),
+            runtime_types: Arc::default(),
+            memory: Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+            store_drivers: Arc::default(),
+            collections: Arc::default(),
+            index_paths: Arc::default(),
+            store_seq: Arc::default(),
             entropy: Arc::new(fresh_entropy),
             call_scope: None,
-            direct_os: RwLock::new(None),
+            direct_os: Arc::default(),
+        }
+    }
+
+    /// The port of an owner kernel (EXEC-CONC-10): the step in flight, its journal and its call site are its own, and
+    /// every table is the parent's (the rows the kernel holds, its store bindings, its host's answerers), so an
+    /// owner reads and writes the same rows as every other owner, as Erlang processes share ETS tables.
+    pub(crate) fn owner_port(&self, call_scope: CallScope) -> Self {
+        Self {
+            source: Arc::clone(&self.source),
+            service: self.service.clone(),
+            substrate: self.substrate.clone(),
+            ledger: Mutex::new(None),
+            gate: Mutex::new(()),
+            site: Mutex::new(None),
+            verdict: Mutex::new(None),
+            deferred_call: Mutex::new(None),
+            substrate_key: Mutex::new(None),
+            query_capabilities: Arc::clone(&self.query_capabilities),
+            write_capabilities: Arc::clone(&self.write_capabilities),
+            noticed: Arc::clone(&self.noticed),
+            clock: self.clock.clone(),
+            draws: Arc::clone(&self.draws),
+            runtime_in_kernel: self.runtime_in_kernel,
+            index_failures: Arc::clone(&self.index_failures),
+            runtime_types: Arc::clone(&self.runtime_types),
+            memory: Arc::clone(&self.memory),
+            store_drivers: Arc::clone(&self.store_drivers),
+            collections: Arc::clone(&self.collections),
+            index_paths: Arc::clone(&self.index_paths),
+            store_seq: Arc::clone(&self.store_seq),
+            entropy: Arc::clone(&self.entropy),
+            call_scope: Some(call_scope),
+            direct_os: Arc::clone(&self.direct_os),
         }
     }
 
@@ -386,7 +419,7 @@ impl IoPort {
     /// Where the rows of `entity_type` are read and written when no resumable step is in flight.
     pub(super) fn source_for(&self, entity_type: &str) -> &dyn EntitySource {
         if self.local(entity_type) {
-            &self.memory
+            &*self.memory
         } else {
             self.source.as_ref()
         }
@@ -708,7 +741,7 @@ impl IoPort {
                 }
             }
             None if !ledger.blocked && self.local_entity(&request).is_some() => {
-                let answer = BlockingHost { source: &self.memory, service: None, substrate: None }.answer(&request);
+                let answer = BlockingHost { source: &*self.memory, service: None, substrate: None }.answer(&request);
                 ledger.journal.push(Exchange::new(request, answer.clone()));
                 let at = ledger.journal.len() - 1;
                 ledger.claimed.claim(at);

@@ -116,7 +116,7 @@ pub fn reflect_input(input: &ExternalInput, payload: Option<&[PayloadField]>) ->
     Value::object(map)
 }
 
-const INPUTS_OPTIONS: [&str; 5] = ["select", "state", "frames", "stats", "trace"];
+const INPUTS_OPTIONS: [&str; 6] = ["select", "state", "frames", "stats", "trace", "owners"];
 
 /// The runtime reads a `program/inputs` also asks for: the running trait states of one orbital with their entity
 /// (`state`; with `frames`, each entity is the frame that trait's next step reads), the dispatch counters (`stats`)
@@ -127,6 +127,8 @@ pub struct InputsReads {
     pub frames: bool,
     pub stats: bool,
     pub trace: Option<usize>,
+    /// `owners: true`: answer who owns each trait and which listens edges cross owners (P-057).
+    pub owners: bool,
 }
 
 /// The [`InputsReads`] of a `program/inputs`'s options; the options were checked by [`plan_inputs`].
@@ -152,6 +154,11 @@ pub fn inputs_reads(args: &[Value]) -> Result<InputsReads, String> {
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err("program/inputs: stats must be true or false".to_string()),
     };
+    let owners = match options.get("owners") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("program/inputs: owners must be true or false".to_string()),
+    };
     let trace = match options.get("trace") {
         None => None,
         Some(read) => match read.as_int().and_then(|n| usize::try_from(n).ok()) {
@@ -159,7 +166,7 @@ pub fn inputs_reads(args: &[Value]) -> Result<InputsReads, String> {
             None => return Err("program/inputs: trace must be a whole number of steps".to_string()),
         },
     };
-    Ok(InputsReads { state: state.map(|v| v.into_inner()), frames, stats, trace })
+    Ok(InputsReads { state: state.map(|v| v.into_inner()), frames, stats, trace, owners })
 }
 
 const SELECT_SHAPE: &str = "program/inputs: select must be a list of { event, payload? }";
@@ -960,9 +967,10 @@ mod tests {
     #[test]
     fn program_inputs_reads_its_state_stats_and_trace_options() {
         let reads = inputs_reads(&[value(serde_json::json!({ "state": "Desk", "stats": true, "trace": 3 }))]).unwrap();
-        assert_eq!(reads, InputsReads { state: Some("Desk".into()), frames: false, stats: true, trace: Some(3) });
+        assert_eq!(reads, InputsReads { state: Some("Desk".into()), frames: false, stats: true, trace: Some(3), owners: false });
         let framed = inputs_reads(&[value(serde_json::json!({ "state": "Desk", "frames": true }))]).unwrap();
-        assert_eq!(framed, InputsReads { state: Some("Desk".into()), frames: true, stats: false, trace: None });
+        assert_eq!(framed, InputsReads { state: Some("Desk".into()), frames: true, stats: false, trace: None, owners: false });
+        assert!(inputs_reads(&[value(serde_json::json!({ "owners": true }))]).unwrap().owners);
         assert!(inputs_reads(&[value(serde_json::json!({ "frames": true }))]).is_err(), "frames with no state names no orbital");
         assert_eq!(inputs_reads(&[]).unwrap(), InputsReads::default(), "control: no options read nothing");
         let f = fixture();
@@ -971,6 +979,7 @@ mod tests {
         for (bad, why) in [
             (serde_json::json!({ "stats": "yes" }), "stats must be true or false"),
             (serde_json::json!({ "trace": -1 }), "trace must be a whole number"),
+            (serde_json::json!({ "owners": "yes" }), "owners must be true or false"),
             (serde_json::json!({ "trace": 1.5 }), "trace must be a whole number"),
             (serde_json::json!({ "state": "" }), "state must name an orbital"),
             (serde_json::json!({ "states": "Desk" }), "unsupported option \"states\""),

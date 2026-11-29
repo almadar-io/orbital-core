@@ -89,6 +89,9 @@ pub struct DispatchContinuation {
     pub(crate) children: std::collections::VecDeque<DispatchContinuation>,
     /// Every child was parked on a store reply and the front one has been waited for: drive it now.
     pub(crate) child_waited: bool,
+    /// The owner kernel that runs this dispatch when it is not the kernel a host resumes it on (EXEC-CONC-10): a
+    /// session's dispatch started on the program's kernel runs on that session's scheduler.
+    pub(crate) owner: Option<Arc<crate::kernel::RuntimeKernel>>,
 }
 
 impl DispatchContinuation {

@@ -79,6 +79,9 @@ impl RuntimeKernel {
     /// Free `session`'s trait states and frames and mark it ended (EXEC-DIST-9): a request but a mount to it is refused
     /// until a mount revives it.
     pub fn free_session(&self, session: &str) {
+        // A session's scheduler may be stepping it (EXEC-CONC-10): free it in that owner's turn.
+        let owner = self.viewer_owner(session);
+        let _turn = owner.as_ref().and_then(|owner| owner.lane.enter(None).ok());
         self.session_lives.free(session);
     }
 

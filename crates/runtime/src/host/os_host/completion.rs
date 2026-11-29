@@ -31,6 +31,10 @@ pub trait OsCompletionSink: Send + Sync {
     fn ended(&self, _site: &CallSite, _key: &str) {}
 
     /// One event of a keyed stream: the completion of the call's `onMessage` route, the call staying open.
+    /// The sink was installed on a host's completions: a sink that runs a kernel's dispatches may offer to run its
+    /// owners' too (EXEC-CONC-10).
+    fn attached(self: Arc<Self>) {}
+
     fn message(&self, site: &CallSite, key: &str, event: Value) {
         let routed = CallSite {
             emit: CallRoutes {
@@ -73,7 +77,8 @@ impl Completions {
     }
 
     pub fn set_sink(&self, sink: Arc<dyn OsCompletionSink>) {
-        *self.sink.lock() = Some(sink);
+        *self.sink.lock() = Some(Arc::clone(&sink));
+        sink.attached();
     }
 
     pub fn sink(&self) -> Option<Arc<dyn OsCompletionSink>> {
@@ -693,15 +698,56 @@ impl KernelCompletionSink {
     }
 }
 
+impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
+    /// A message an owner was sent runs as the program session's own work: its keyed asks are booked as a completion's
+    /// are, and what it did is reported as a completion's is.
+    fn run_owned(&self, kernel: &RuntimeKernel, first: (&str, &str, &str), progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {
+        let scope = self.scope(Arc::new(Requester::default()));
+        let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
+        let result = crate::resumable::drive_concurrent(kernel, progress, &answer);
+        let (trait_name, row, event) = first;
+        let site = CallSite {
+            orbital: None,
+            trait_name: trait_name.to_string(),
+            follow_on: true,
+            entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
+            emit: crate::resumable::CallRoutes::default(),
+        };
+        (self.done)(&site, event, &Value::Null, None, result);
+    }
+}
+
+impl KernelCompletionSink {
+    /// The kernel that owns `site`'s row (EXEC-CONC-10): a scheduler for a program-wide row, else the program's.
+    fn owner_kernel(&self, site: &CallSite, key: &str) -> Option<Arc<RuntimeKernel>> {
+        let kernel = self.kernel.upgrade()?;
+        let owner = kernel.owner_of_site(&site.trait_name, &site.entity_id);
+        if !Arc::ptr_eq(&owner, &kernel) {
+            return Some(owner);
+        }
+        // An ask a viewer's dispatch made completes on that viewer's scheduler, as the rest of its work runs there.
+        let viewer = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session.clone().or_else(|| requester.asker.clone()));
+        Some(viewer.and_then(|viewer| kernel.viewer_owner(&viewer)).unwrap_or(kernel))
+    }
+}
+
 impl OsCompletionSink for KernelCompletionSink {
+    fn attached(self: Arc<Self>) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = self;
+            kernel.serve_owners(Arc::downgrade(&runner));
+        }
+    }
+
     fn complete(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
+
         // The deferring dispatch parks a TLS operation only after the host deferred its raw ask, and a read whose bytes
         // were already waiting completes at once: the park is read once that dispatch has ended.
         if let Some(kernel) = self.kernel.upgrade() {
             self.wait_for_owner(&kernel, key);
         }
         let outcome = self.finish_tls(key, outcome);
-        let Some(kernel) = self.kernel.upgrade() else { return };
+        let Some(kernel) = self.owner_kernel(site, key) else { return };
         if let Some((event, payload, failed)) = kernel.completion_route(site, key, outcome) {
             self.dispatch_completion(site, key, event, payload, failed);
         }
@@ -715,7 +761,7 @@ impl OsCompletionSink for KernelCompletionSink {
     }
 
     fn ended(&self, site: &CallSite, key: &str) {
-        let Some(kernel) = self.kernel.upgrade() else { return };
+        let Some(kernel) = self.owner_kernel(site, key) else { return };
         self.wait_for_owner(&kernel, key);
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
         let requester = program_wide_requester(&kernel, site, requester);
@@ -780,7 +826,7 @@ impl KernelCompletionSink {
     /// it defers again keeps that requester. The route itself runs through [`RuntimeKernel::dispatch_route`].
     fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool) {
         // A completion that outlives its kernel has nothing to dispatch into.
-        let Some(kernel) = self.kernel.upgrade() else { return };
+        let Some(kernel) = self.owner_kernel(site, key) else { return };
         self.wait_for_owner(&kernel, key);
         let (requester, ticket) = self.requester_of(key);
         let requester = program_wide_requester(&kernel, site, requester);
@@ -803,6 +849,9 @@ impl KernelCompletionSink {
             }
         };
         let _ticket = ticket;
+        // A completion no viewer and no awaiting dispatch asked for is detached: its cascade is nobody's answer.
+        let _detached = (requester.session.is_none() && requester.asker.is_none() && requester.lineage.is_none())
+            .then(crate::kernel::owners::DetachedScope::enter);
         let _lineage = crate::kernel::mount_barrier::enter_lineage(requester.lineage.clone());
         let _session = requester.session.as_ref().map(|session| kernel.enter_session(session));
         // A completion stepping in the program session for a viewer's ask reads that viewer as who asked (EXEC-FIELD-3).

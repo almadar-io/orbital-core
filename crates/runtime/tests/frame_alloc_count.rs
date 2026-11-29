@@ -378,7 +378,7 @@ fn fired_count(f: &orbital_core_runtime::embed::wire::FrameWire) -> usize {
 /// `register_lazy` parses it, then while the kernel registers it. Diagnostic: the program path comes from
 /// `ORB_LOAD_FILE`, so it runs only by name with `--ignored`.
 #[test]
-#[ignore]
+#[ignore = "tool: measures loading the resolved program ORB_LOAD_FILE names"]
 fn load_memory_of_a_resolved_program() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let path = std::env::var("ORB_LOAD_FILE").expect("ORB_LOAD_FILE names a resolved program");
@@ -440,7 +440,7 @@ fn load_memory_of_a_resolved_program() {
 /// Memory of opening a resolved program as a mounted guest of a server kernel (P-049), the way the launchpad's guest
 /// session does (`program/open … { mount: true, split: true }`). Diagnostic: the program comes from `ORB_LOAD_FILE`.
 #[test]
-#[ignore]
+#[ignore = "tool: measures opening the resolved program ORB_LOAD_FILE names as a guest"]
 fn guest_open_memory_of_a_resolved_program() {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::config::KernelConfig;
@@ -481,7 +481,7 @@ fn guest_open_memory_of_a_resolved_program() {
 /// Memory of brotli-compressing one answer body the way std-http-server does (quality 4, window 22), P-049. Diagnostic:
 /// the body comes from `ORB_BROTLI_FILE`.
 #[test]
-#[ignore]
+#[ignore = "tool: measures brotli-compressing the body ORB_BROTLI_FILE names"]
 fn brotli_memory_of_an_answer_body() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let body = std::fs::read(std::env::var("ORB_BROTLI_FILE").expect("ORB_BROTLI_FILE names a body")).expect("reads");

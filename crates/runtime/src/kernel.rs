@@ -205,7 +205,7 @@ struct Sessions {
     /// session (EXEC-IDENTITY-1). `@user` there is the anonymous viewer whichever session holds an identity (set by
     /// [`SeamGuard`](dispatch_scope::SeamGuard)).
     seam_threads: Arc<RwLock<HashSet<orbital_core_base::sync::ThreadKey>>>,
-    scratch_sessions: std::sync::atomic::AtomicU64,
+    scratch_sessions: Arc<std::sync::atomic::AtomicU64>,
     /// `@user` of a session with no bound identity.
     anonymous: Value,
     /// Each session that took part in the identity effects, and who it is now (EXEC-IDENTITY-1). The program session
@@ -427,15 +427,15 @@ struct Registry {
     /// bubble a seed event up an embedded trait's host chain.
     embed_index: Arc<RwLock<Arc<EmbedIndex>>>,
     /// Each entity's declared row shape, built on its first row check and dropped on every registration.
-    row_shapes: RwLock<HashMap<String, Option<Arc<orbital_core_base::ir::types::DeclaredShape>>>>,
+    row_shapes: Arc<RwLock<HashMap<String, Option<Arc<orbital_core_base::ir::types::DeclaredShape>>>>>,
     /// Per emitting trait and event, the payload fields its contract declares as a sealed type (`Verified`) with that
     /// type's name, built when the trait registers: such a field reaches a host as `{ sealed: <type> }` and no more.
     sealed_emit_fields: Arc<RwLock<Arc<HashMap<String, HashMap<String, Vec<(String, String)>>>>>>,
     /// What the browser can use of the program (EXEC-DIST-8): the fields it reads of each frame and the events pattern
     /// props name, built on first use and dropped when a trait registers.
-    browser_reads: RwLock<Option<Arc<browser_reads::BrowserFacts>>>,
+    browser_reads: Arc<RwLock<Option<Arc<browser_reads::BrowserFacts>>>>,
     /// Each trait's `@config` root with its forwards resolved, built on first use and dropped when a trait registers.
-    config_defaults: RwLock<HashMap<String, Value>>,
+    config_defaults: Arc<RwLock<HashMap<String, Value>>>,
     /// The listens of the orbitals a client program leaves out (`_metadata.serverListens`): a client step whose emit
     /// one of them hears owes the host a leg (EXEC-DIST-2). Empty on a server kernel, which registers those orbitals.
     server_listens: Arc<RwLock<Arc<Vec<orbital_core_base::schema::types::ServerListen>>>>,
@@ -451,7 +451,7 @@ struct Grants {
     /// The credentials of the program a host names this kernel the console of ([`Self::set_managed_program`]).
     managed_credentials: Arc<RwLock<Vec<orbital_core_base::secrets::ProgramCredential>>>,
     /// The `denied` answers this kernel's programs were given, deferred ones excepted (those are the host's).
-    denials: orbital_core_base::os::OsDenials,
+    denials: Arc<orbital_core_base::os::OsDenials>,
 }
 
 /// Shared runtime kernel.
@@ -468,7 +468,7 @@ pub struct RuntimeKernel {
     state_manager: Arc<RwLock<StateMachineManager>>,
     effect_executor: Arc<EffectExecutor>,
     event_bus: SharedEventBus,
-    listener_manager: ListenerManager,
+    listener_manager: Arc<ListenerManager>,
     dispatch_observer: RwLock<Option<Arc<crate::dispatch_trace::DispatchObserver>>>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
@@ -483,7 +483,7 @@ pub struct RuntimeKernel {
     /// Each session's client view record: the frames last sent and a version (K5).
     view_records: Arc<view_record::ViewRecords>,
     /// The server sessions' records as this client holds them (K5).
-    inbound_views: view_record::InboundViews,
+    inbound_views: Arc<view_record::InboundViews>,
     /// The host runs an emit's listeners whenever it marks the emit `dispatched`, so a fold runs only the client-only ones.
     host_fans_out: std::sync::atomic::AtomicBool,
     /// Record each step's `@entity` after its effects ([`DeliveryEntry::entity_after`]); off unless a verifier asks.
@@ -508,7 +508,7 @@ pub struct RuntimeKernel {
     /// Referrer trait -> the embedded children to re-render under its payload (`callsite_capture`).
     capture_children: Arc<RwLock<HashMap<String, Vec<String>>>>,
     /// The program's lazy orbitals not loaded yet and the source that loads them (EXEC-LOAD-2).
-    lazy: lazy::LazyOrbitals,
+    lazy: Arc<lazy::LazyOrbitals>,
     /// Trait -> the payload its composer last composed it with: what its own `@callsitePayload` reads.
     composed_callsite: Arc<RwLock<ValueMap>>,
     /// Trait frames (`(set @entity.X)` writes), keyed `(frame key, entity id)`: a `[shared]`
@@ -517,7 +517,7 @@ pub struct RuntimeKernel {
     frames: Arc<RwLock<frame_table::FrameTable>>,
     /// What each rendered instance's `@entity` was read from at the last repaint check: its frame versions, its store
     /// row (a write by the kernel or by anything else holding the store replaces it) and the frame epoch.
-    repaint_seen: RwLock<HashMap<String, HashMap<String, repaint::Seen>>>,
+    repaint_seen: Arc<RwLock<HashMap<String, HashMap<String, repaint::Seen>>>>,
     /// The state a step committed as it suspended on I/O (G-CROSS-259), for the resumable run to carry.
     pub(crate) suspended_commit: Arc<RwLock<Option<ProvisionalCommit>>>,
     /// A store-bound entity's declared `instances`, written through its driver by the next resumable dispatch
@@ -532,14 +532,14 @@ pub struct RuntimeKernel {
     /// The current mount's lifecycle (see [`MountLifecycle`]).
     mount: Arc<RwLock<MountLifecycle>>,
     /// Keyed asks a row's step deferred and the host has not completed, per (trait, session-folded row).
-    deferred_asks: RwLock<HashMap<(String, String), Vec<keyed_rows::DeferredAsk>>>,
+    deferred_asks: Arc<RwLock<HashMap<(String, String), Vec<keyed_rows::DeferredAsk>>>>,
     /// The order the kernel recorded its deferred asks in.
-    deferred_seq: std::sync::atomic::AtomicU64,
+    deferred_seq: Arc<std::sync::atomic::AtomicU64>,
     /// The keys of the store asks a driver is answering now: each is the frame its driver steps in (EXEC-STORE-4), and
     /// a step there reads the key as `@entity.id`. Never persisted; a key leaves once its answer is read.
-    store_ask_frames: RwLock<std::collections::HashSet<String>>,
+    store_ask_frames: Arc<RwLock<std::collections::HashSet<String>>>,
     /// The answered store asks whose frame still holds a trait waiting on deferred I/O: it goes once that settles.
-    retired_store_asks: RwLock<std::collections::HashSet<String>>,
+    retired_store_asks: Arc<RwLock<std::collections::HashSet<String>>>,
     /// The trait that runs this kernel's client dispatches and the traits mounted at load (`dispatchKernel`); `None`
     /// runs each client dispatch's cascade natively.
     dispatch_kernel: RwLock<Option<orbital_core_base::schema::DispatchKernel>>,
@@ -578,6 +578,15 @@ pub struct RuntimeKernel {
     pub(crate) keyed_parks: Arc<lane::KeyedParks>,
     /// The armed rows of the deadline ticks (EXEC-TICK-9).
     deadlines: Arc<deadlines::Deadlines>,
+    /// The scheduler kernels that run program-wide rows (EXEC-CONC-10), made the first time a row needs one; shared by
+    /// the program's kernel and its schedulers.
+    owners: Arc<std::sync::OnceLock<Arc<owners::OwnerPool>>>,
+    /// Which scheduler this kernel is; `None` for the program's own kernel.
+    owner_index: Option<usize>,
+    /// Runs the schedulers' dispatches with the host's answers, once a host offers to ([`Self::serve_owners`]).
+    owner_runner: Arc<RwLock<Option<std::sync::Weak<dyn owners::OwnerRunner>>>>,
+    /// This kernel as its schedulers' program, set when a host offers to run them.
+    self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     #[cfg(feature = "wire-drivers")]
     tls: Arc<tls_sockets::TlsSockets>,
 }
@@ -735,40 +744,63 @@ impl RuntimeKernel {
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
     ) -> Self {
-        let event_bus = shared_bus();
-        let state_manager = Arc::new(RwLock::new(StateMachineManager::new()));
-        let entity_policies: Arc<RwLock<Arc<EntityAccessTable>>> = Arc::default();
-        let session_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>> = Arc::default();
+        Self::assemble(environment, entity_source, config, None, None)
+    }
+
+    /// An owner kernel of this one (EXEC-CONC-10): its own lane, step scope, journal and effect executor, over this
+    /// kernel's program and instance tables. Each owner's state is touched only by the kernel that owns it, so two
+    /// owner kernels run their dispatches in parallel without sharing one.
+    pub fn owner_kernel(&self) -> Self {
+        Self::assemble(self.effect_executor.environment(), Arc::clone(&self.entity_source), self.config.clone(), Some(self), Some(usize::MAX))
+    }
+
+    /// Build a kernel; with `parent`, an owner kernel of it that shares its tables (see [`Self::owner_kernel`]).
+    fn assemble(
+        environment: RuntimeEnvironment,
+        entity_source: Arc<dyn EntitySource>,
+        config: KernelConfig,
+        parent: Option<&Self>,
+        owner_index: Option<usize>,
+    ) -> Self {
+        fn share<T: ?Sized>(parent: Option<&RuntimeKernel>, pick: impl Fn(&RuntimeKernel) -> &Arc<T>, fresh: impl FnOnce() -> Arc<T>) -> Arc<T> {
+            parent.map(|p| Arc::clone(pick(p))).unwrap_or_else(fresh)
+        }
+        let event_bus = parent.map(|p| p.event_bus.clone()).unwrap_or_else(shared_bus);
+        let state_manager = share(parent, |p| &p.state_manager, || Arc::new(RwLock::new(StateMachineManager::new())));
+        let entity_policies: Arc<RwLock<Arc<EntityAccessTable>>> = share(parent, |p| &p.registry.entity_policies, Arc::default);
+        let session_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>> = share(parent, |p| &p.sessions.session_by_thread, Arc::default);
         let step_site: Arc<RwLock<Option<(String, bool)>>> = Arc::new(RwLock::new(None));
         let step_frame: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
-        let io = Arc::new(
-            IoPort::new(
+        let call_scope = crate::resumable::CallScope {
+            sessions: session_by_thread.clone(),
+            step_site: step_site.clone(),
+            step_frame: step_frame.clone(),
+        };
+        let io = Arc::new(match parent {
+            Some(parent) => parent.io.owner_port(call_scope),
+            None => IoPort::new(
                 entity_source,
                 config.service_handler.clone(),
                 config.substrate_handler.clone(),
             )
             .with_clock(config.clock.clone())
             .with_runtime_rows(config.runtime_rows_in_kernel)
-            .with_call_scope(crate::resumable::CallScope {
-                sessions: session_by_thread.clone(),
-                step_site: step_site.clone(),
-                step_frame: step_frame.clone(),
-            }),
-        );
+            .with_call_scope(call_scope),
+        });
         let entity_source: Arc<dyn EntitySource> = io.clone();
         let prob_entropy = entropy_from(Arc::clone(&io));
         let sealed_outputs = sealed_from(Arc::clone(&io));
-        let entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>> = Arc::default();
-        let identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>> = Arc::default();
+        let entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>> = share(parent, |p| &p.registry.entity_definitions, Arc::default);
+        let identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>> = share(parent, |p| &p.sessions.identities, Arc::default);
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
             io: io.clone(),
             entity_policies: entity_policies.clone(),
             entity_definitions: entity_definitions.clone(),
-            written: Arc::default(),
+            written: share(parent, |p| &p.rows.written, Arc::default),
             identities: Arc::clone(&identities),
         });
-        let trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>> = Arc::default();
+        let trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>> = share(parent, |p| &p.registry.trait_definitions, Arc::default);
         let mode_table = Arc::clone(&trait_definitions);
         let mut executor = EffectExecutor::new(environment)
             .with_trait_modes(Arc::new(move |name: &str| {
@@ -796,22 +828,22 @@ impl RuntimeKernel {
         }
         let effect_executor = Arc::new(executor);
 
-        let listener_manager = ListenerManager::new(event_bus.clone());
+        let listener_manager = share(parent, |p| &p.listener_manager, || Arc::new(ListenerManager::new(event_bus.clone())));
 
-        let frames: Arc<RwLock<frame_table::FrameTable>> = Arc::default();
-        let carried_rows: Arc<RwLock<HashMap<(String, String), String>>> = Arc::new(RwLock::new(HashMap::new()));
-        let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = Arc::default();
-        let themes: Arc<RwLock<HashMap<String, Arc<str>>>> = Arc::default();
-        let pages: Arc<RwLock<HashMap<String, Arc<str>>>> = Arc::default();
-        let mem: Arc<RwLock<mem_table::MemTable>> = Arc::default();
+        let frames: Arc<RwLock<frame_table::FrameTable>> = share(parent, |p| &p.frames, Arc::default);
+        let carried_rows: Arc<RwLock<HashMap<(String, String), String>>> = share(parent, |p| &p.carried_rows, Arc::default);
+        let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = share(parent, |p| &p.sessions.ended_sessions, Arc::default);
+        let themes: Arc<RwLock<HashMap<String, Arc<str>>>> = share(parent, |p| &p.sessions.themes, Arc::default);
+        let pages: Arc<RwLock<HashMap<String, Arc<str>>>> = share(parent, |p| &p.sessions.pages, Arc::default);
+        let mem: Arc<RwLock<mem_table::MemTable>> = share(parent, |p| &p.mem, Arc::default);
         let mem_change: Arc<RwLock<Option<mem_table::MemTable>>> = Arc::default();
         let mem_view = Arc::new(mem_table::StepMem::new(Arc::clone(&mem), Arc::clone(&mem_change)));
-        let os_grants: Arc<RwLock<Arc<OsGrantTable>>> = Arc::default();
-        let view_records: Arc<view_record::ViewRecords> = Arc::default();
-        let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = Arc::default();
-        let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = Arc::default();
+        let os_grants: Arc<RwLock<Arc<OsGrantTable>>> = share(parent, |p| &p.grants.os_grants, Arc::default);
+        let view_records: Arc<view_record::ViewRecords> = share(parent, |p| &p.view_records, Arc::default);
+        let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = share(parent, |p| &p.mount_ledger, Arc::default);
+        let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = share(parent, |p| &p.guests, Arc::default);
         let introspect = Arc::new(kernel_introspect::StepKernel::new(Arc::clone(&io), Arc::clone(&os_grants), Arc::downgrade(&guests)));
-        let session_lives = Arc::new(session_life::SessionLives::new(
+        let session_lives = parent.map(|p| Arc::clone(&p.session_lives)).unwrap_or_else(|| Arc::new(session_life::SessionLives::new(
             Arc::clone(&guests),
             Arc::clone(&mount_ledger),
             Arc::clone(&view_records),
@@ -822,33 +854,33 @@ impl RuntimeKernel {
             Arc::clone(&identities),
             Arc::clone(&themes),
             Arc::clone(&pages),
-        ));
-        Self {
+        )));
+        let kernel = Self {
             config,
             state_manager,
             effect_executor,
             event_bus,
             listener_manager,
             registry: Registry {
-                schemas: Arc::default(),
-                program_values: Arc::new(RwLock::new(HashMap::new())),
-                trait_homes: Arc::default(),
-                endpoint_traits: Arc::default(),
-                boot_traits: Arc::default(),
+                schemas: share(parent, |p| &p.registry.schemas, Arc::default),
+                program_values: share(parent, |p| &p.registry.program_values, Arc::default),
+                trait_homes: share(parent, |p| &p.registry.trait_homes, Arc::default),
+                endpoint_traits: share(parent, |p| &p.registry.endpoint_traits, Arc::default),
+                boot_traits: share(parent, |p| &p.registry.boot_traits, Arc::default),
                 trait_definitions,
-                embedded_trait_refs: Arc::default(),
+                embedded_trait_refs: share(parent, |p| &p.registry.embedded_trait_refs, Arc::default),
                 entity_definitions,
-                entity_defaults: Arc::default(),
+                entity_defaults: share(parent, |p| &p.registry.entity_defaults, Arc::default),
                 entity_policies,
-                embed_index: Arc::default(),
-                row_shapes: RwLock::new(HashMap::new()),
-                sealed_emit_fields: Arc::default(),
-                browser_reads: RwLock::new(None),
-                config_defaults: RwLock::new(HashMap::new()),
-                server_listens: Arc::default(),
+                embed_index: share(parent, |p| &p.registry.embed_index, Arc::default),
+                row_shapes: share(parent, |p| &p.registry.row_shapes, Arc::default),
+                sealed_emit_fields: share(parent, |p| &p.registry.sealed_emit_fields, Arc::default),
+                browser_reads: share(parent, |p| &p.registry.browser_reads, Arc::default),
+                config_defaults: share(parent, |p| &p.registry.config_defaults, Arc::default),
+                server_listens: share(parent, |p| &p.registry.server_listens, Arc::default),
             },
-            dispatch_observer: RwLock::new(None),
-            reply_waiters: Arc::default(),
+            dispatch_observer: RwLock::new(parent.and_then(|p| p.dispatch_observer.read().clone())),
+            reply_waiters: share(parent, |p| &p.reply_waiters, Arc::default),
             entity_source,
             io,
             rows: entity_handler,
@@ -856,13 +888,13 @@ impl RuntimeKernel {
             sealed_outputs,
             mem,
             mem_view,
-            gpu: Arc::default(),
+            gpu: share(parent, |p| &p.gpu, Arc::default),
             introspect,
             sessions: Sessions {
                 session_by_thread,
-                asker_by_thread: Arc::default(),
-                seam_threads: Arc::default(),
-                scratch_sessions: std::sync::atomic::AtomicU64::new(0),
+                asker_by_thread: share(parent, |p| &p.sessions.asker_by_thread, Arc::default),
+                seam_threads: share(parent, |p| &p.sessions.seam_threads, Arc::default),
+                scratch_sessions: share(parent, |p| &p.sessions.scratch_sessions, Arc::default),
                 anonymous: identity_session::anonymous_user(),
                 identities,
                 themes,
@@ -872,21 +904,25 @@ impl RuntimeKernel {
             session_lives,
             mount_ledger,
             view_records,
-            inbound_views: Default::default(),
+            inbound_views: share(parent, |p| &p.inbound_views, Arc::default),
             lane: Arc::default(),
-            keyed_parks: Arc::default(),
-            deadlines: Arc::default(),
+            keyed_parks: share(parent, |p| &p.keyed_parks, Arc::default),
+            deadlines: share(parent, |p| &p.deadlines, Arc::default),
+            owners: share(parent, |p| &p.owners, Arc::default),
+            owner_index,
+            owner_runner: share(parent, |p| &p.owner_runner, Arc::default),
+            self_ref: share(parent, |p| &p.self_ref, Arc::default),
             #[cfg(feature = "wire-drivers")]
-            tls: Arc::default(),
-            host_fans_out: std::sync::atomic::AtomicBool::new(false),
-            record_entity_after: std::sync::atomic::AtomicBool::new(false),
-            hop_effects: std::sync::atomic::AtomicBool::new(false),
-            cost_meter: RwLock::new(None),
-            log_tags: RwLock::new(None),
-            stateful: std::sync::atomic::AtomicBool::new(false),
-            runs_client_traits: std::sync::atomic::AtomicBool::new(false),
-            seed_writer: orbital_core_base::sync::Mutex::new(None),
-            i18n: Arc::new(RwLock::new(KernelI18n::default())),
+            tls: share(parent, |p| &p.tls, Arc::default),
+            host_fans_out: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.host_fans_out.load(std::sync::atomic::Ordering::SeqCst))),
+            record_entity_after: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.record_entity_after.load(std::sync::atomic::Ordering::SeqCst))),
+            hop_effects: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.hop_effects.load(std::sync::atomic::Ordering::SeqCst))),
+            cost_meter: RwLock::new(parent.and_then(|p| p.cost_meter.read().clone())),
+            log_tags: RwLock::new(parent.and_then(|p| p.log_tags.read().clone())),
+            stateful: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.stateful.load(std::sync::atomic::Ordering::SeqCst))),
+            runs_client_traits: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.runs_client_traits.load(std::sync::atomic::Ordering::SeqCst))),
+            seed_writer: orbital_core_base::sync::Mutex::new(parent.and_then(|p| p.seed_writer.lock().clone())),
+            i18n: share(parent, |p| &p.i18n, Arc::default),
             step: StepScope {
                 dispatch_now: Arc::new(RwLock::new(None)),
                 dispatch_locale: Arc::new(RwLock::new(None)),
@@ -902,41 +938,46 @@ impl RuntimeKernel {
                 asker_inbox: RwLock::new(VecDeque::new()),
             },
             grants: Grants {
-                egress: Arc::new(RwLock::new(Vec::new())),
+                egress: share(parent, |p| &p.grants.egress, Arc::default),
                 os_grants,
-                managed_credentials: Arc::new(RwLock::new(Vec::new())),
-                denials: Default::default(),
+                managed_credentials: share(parent, |p| &p.grants.managed_credentials, Arc::default),
+                denials: share(parent, |p| &p.grants.denials, Arc::default),
             },
-            deliveries: Arc::default(),
-            capture_children: Arc::new(RwLock::new(HashMap::new())),
-            lazy: lazy::LazyOrbitals::default(),
-            composed_callsite: Arc::new(RwLock::new(ValueMap::default())),
+            deliveries: share(parent, |p| &p.deliveries, Arc::default),
+            capture_children: share(parent, |p| &p.capture_children, Arc::default),
+            lazy: share(parent, |p| &p.lazy, Arc::default),
+            composed_callsite: share(parent, |p| &p.composed_callsite, Arc::default),
             frames,
             carried_rows,
             suspended_commit: Arc::new(RwLock::new(None)),
-            store_seeds: Arc::new(orbital_core_base::sync::Mutex::new(std::collections::VecDeque::new())),
-            shared_reads: Default::default(),
+            store_seeds: share(parent, |p| &p.store_seeds, Arc::default),
+            shared_reads: parent.map(|p| p.shared_reads.clone()).unwrap_or_default(),
             presentation: Presentation {
-                theme_presets: Arc::new(RwLock::new(ThemePresets::new())),
-                theme_mode: Arc::new(RwLock::new(None)),
-                nav_pages: Arc::new(RwLock::new(Value::array(Vec::new()))),
+                theme_presets: share(parent, |p| &p.presentation.theme_presets, || Arc::new(RwLock::new(ThemePresets::new()))),
+                theme_mode: share(parent, |p| &p.presentation.theme_mode, Arc::default),
+                nav_pages: share(parent, |p| &p.presentation.nav_pages, || Arc::new(RwLock::new(Value::array(Vec::new())))),
             },
             mount: Arc::new(RwLock::new(MountLifecycle::default())),
-            deferred_asks: RwLock::new(HashMap::new()),
-            deferred_seq: std::sync::atomic::AtomicU64::new(0),
-            store_ask_frames: RwLock::new(std::collections::HashSet::new()),
-            retired_store_asks: RwLock::new(std::collections::HashSet::new()),
-            repaint_seen: RwLock::new(HashMap::new()),
-            dispatch_kernel: RwLock::new(None),
+            deferred_asks: share(parent, |p| &p.deferred_asks, Arc::default),
+            deferred_seq: share(parent, |p| &p.deferred_seq, Arc::default),
+            store_ask_frames: share(parent, |p| &p.store_ask_frames, Arc::default),
+            retired_store_asks: share(parent, |p| &p.retired_store_asks, Arc::default),
+            repaint_seen: share(parent, |p| &p.repaint_seen, Arc::default),
+            dispatch_kernel: RwLock::new(parent.and_then(|p| p.dispatch_kernel.read().clone())),
             client_run: RwLock::new(None),
             settled_rows: RwLock::new(Vec::new()),
             removed_rows: RwLock::new(Vec::new()),
             guests,
-            guest_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            guest_hosting: RwLock::new(None),
-            memory_settler: RwLock::new(None),
-            renders: Arc::new(RwLock::new(RenderStore::default())),
+            guest_seq: share(parent, |p| &p.guest_seq, Arc::default),
+            guest_hosting: RwLock::new(parent.and_then(|p| p.guest_hosting.read().clone())),
+            memory_settler: RwLock::new(parent.and_then(|p| p.memory_settler.read().clone())),
+            renders: share(parent, |p| &p.renders, Arc::default),
         }
+        ;
+        if let Some(parent) = parent {
+            kernel.copy_kernel_grants(parent);
+        }
+        kernel
     }
 
     /// Tell the render store which entity types the kernel has written since it last heard, so the slots
@@ -1385,6 +1426,7 @@ mod mounted_tree;
 mod view_record;
 mod browser_reads;
 mod deadlines;
+pub mod owners;
 pub use view_record::{FrameWrite, FramesApplied, FramesResync, PROGRAM_SESSION};
 pub use client_leg::MountPlan;
 pub(crate) use client_leg::chain_needs_server;

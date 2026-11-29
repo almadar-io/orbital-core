@@ -78,6 +78,9 @@ impl RuntimeKernel {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        if let (None, Some(owner)) = (turn, self.session_owner()) {
+            return owner.dispatch_entered(None, trait_name, entity_id, event_name, payload, delivery, log);
+        }
         let _lane = self.lane.enter(turn)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
         let run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
@@ -151,6 +154,9 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.dispatch_each(traits, entity_id, event_name, payload);
+        }
         let _lane = self.lane.enter(None)?;
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, None, None);
@@ -167,6 +173,9 @@ impl RuntimeKernel {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.start_dispatch_each(traits, entity_id, event_name, payload, delivery, log).map(|progress| Self::owned_by(progress, &owner));
+        }
         let lane = self.lane.enter(None)?;
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log);
@@ -184,6 +193,9 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.dispatch_mount(seeds, entity_id, payload);
+        }
         self.dispatch_route_mount(None, seeds, entity_id, payload)
     }
 
@@ -214,6 +226,9 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.dispatch_route_mount(route, seeds, entity_id, payload);
+        }
         self.dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
 
@@ -226,6 +241,9 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
+        }
         let payload = self.with_route_params(route, payload);
         let _lane = self.lane.enter(None)?;
         self.require_payload(
@@ -290,6 +308,9 @@ impl RuntimeKernel {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.start_dispatch(trait_name, entity_id, event_name, payload, delivery, log).map(|progress| Self::owned_by(progress, &owner));
+        }
         let lane = self.lane.enter(None)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
         let run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
@@ -303,6 +324,9 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.start_dispatch_mount(seeds, entity_id, payload).map(|progress| Self::owned_by(progress, &owner));
+        }
         self.start_dispatch_route_mount(None, seeds, entity_id, payload)
     }
 
@@ -314,6 +338,9 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.start_dispatch_route_mount(route, seeds, entity_id, payload).map(|progress| Self::owned_by(progress, &owner));
+        }
         self.start_dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
 
@@ -326,6 +353,9 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload).map(|progress| Self::owned_by(progress, &owner));
+        }
         let payload = self.with_route_params(route, payload);
         let lane = self.lane.enter(None)?;
         self.require_payload(
@@ -422,6 +452,9 @@ impl RuntimeKernel {
         mut continuation: DispatchContinuation,
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(owner) = continuation.owner.clone().filter(|owner| !std::ptr::eq(Arc::as_ptr(owner), self)) {
+            return owner.resume(continuation, replies).map(|progress| Self::owned_by(progress, &owner));
+        }
         let lane = match continuation.lane.take() {
             Some(hold) => hold.resume(),
             None => self.lane.enter(None)?,
@@ -525,6 +558,7 @@ impl RuntimeKernel {
             keyed: None,
             children: Default::default(),
             child_waited: false,
+            owner: None,
         }
     }
 
@@ -590,11 +624,30 @@ impl RuntimeKernel {
         };
         drop(defs);
         let due = self.take_due_rows(trait_name, tick_name);
-        // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row.
+        // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row;
+        // a row a scheduler owns fires there (EXEC-CONC-10).
         let plans = match (deadline, entity_id) {
-            (true, None) => due.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect(),
+            (true, None) => self.send_tick_rows(trait_name, tick_name, due).iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect(),
             _ => vec![Self::tick_plan(trait_name, entity_id, tick_name)],
         };
+        let run = self.run_of(plans);
+        self.drive_entry(lane, Self::continuation_of(run))
+    }
+
+    /// Run the deliveries another owner sent this one along crossing edges (EXEC-CONC-10), in the order it sent them,
+    /// in the program session, as a dispatch of their own.
+    pub(crate) fn start_crossing(&self, items: VecDeque<CascadeItem>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let lane = self.lane.enter(None)?;
+        let mut run = self.run_of(Vec::new());
+        run.program_deliveries = items;
+        self.drive_entry(lane, Self::continuation_of(run))
+    }
+
+    /// Fire `tick_name` on the rows of `trait_name` another kernel handed this one, each `(state entity, row)`.
+    pub(crate) fn start_tick_rows(&self, trait_name: &str, tick_name: &str, rows: &[(String, String)]) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let lane = self.lane.enter(None)?;
+        self.ensure_trait_loaded(trait_name)?;
+        let plans = rows.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
         let run = self.run_of(plans);
         self.drive_entry(lane, Self::continuation_of(run))
     }

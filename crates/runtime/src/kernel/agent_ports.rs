@@ -278,6 +278,9 @@ impl RuntimeKernel {
             state.insert("traits".into(), Value::array(traits));
             answer.insert("state".into(), Value::object(state));
         }
+        if reads.owners {
+            answer.insert("owners".into(), self.owners_fact());
+        }
         if reads.stats {
             let stats = self.stats();
             let mut counters = ValueMap::default();

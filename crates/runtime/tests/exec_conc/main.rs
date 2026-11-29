@@ -4,3 +4,6 @@
 mod conformance;
 mod resumable_dispatch;
 mod keyed_store_overlap;
+mod fair_kernels;
+mod owners_fact;
+mod owner_kernels;
