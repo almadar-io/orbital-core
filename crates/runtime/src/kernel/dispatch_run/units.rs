@@ -596,6 +596,7 @@ impl RuntimeKernel {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
             match self.unit_owner(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid))).map_err(Fault::from)? {
                 super::owners::UnitOwner::Send(pool, owner) => {
+                    tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
                     pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
                     return Ok(true);
                 }
@@ -654,10 +655,14 @@ impl RuntimeKernel {
                 Ok(row) => {
                     match self.unit_owner(&item.trait_name, Some(&row)).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
+                            tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
                             pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
                             return Ok(true);
                         }
-                        super::owners::UnitOwner::Here(turn) => _owner_turn = turn,
+                        super::owners::UnitOwner::Here(turn) => {
+                            tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, on = ?self.owner_index, "owner:here");
+                            _owner_turn = turn
+                        }
                     }
                     let missing = self.keyed_instance_missing(&item.trait_name, &row);
                     if missing {
@@ -795,6 +800,9 @@ impl RuntimeKernel {
         };
         if let Some(refusal) = self.emit_rejection(&item.trait_name, result.as_ref()) {
             return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
+        }
+        if let Some(r) = result.as_ref().filter(|r| !r.executed) {
+            debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index, "delivery:no-transition");
         }
         memory.count_delivery();
         if let Some(v) = visit {

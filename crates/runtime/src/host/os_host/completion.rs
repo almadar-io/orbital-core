@@ -135,7 +135,11 @@ impl Completions {
 
     /// Drop the pending completion of `key`: its outcome is never delivered. `false` when none is pending.
     pub fn cancel(&self, key: &str) -> bool {
-        self.live.lock().remove(key).is_some()
+        let cancelled = self.live.lock().remove(key).is_some();
+        if cancelled {
+            tracing::debug!(key, "completion:cancelled");
+        }
+        cancelled
     }
 
     pub(super) fn cancel_current(&self, key: &str, lease: u64) -> bool {
@@ -160,9 +164,17 @@ impl Completions {
 
     pub(super) fn claim_current(&self, key: &str, lease: u64) -> bool {
         let mut live = self.live.lock();
-        if live.get(key) != Some(&lease) { return false; }
+        if live.get(key) != Some(&lease) {
+            tracing::debug!(key, lease, current = ?live.get(key), "completion:outcome-discarded");
+            return false;
+        }
         live.remove(key);
-        *self.delivering.lock().entry(key.to_string()).or_default() += 1;
+        let mut delivering = self.delivering.lock();
+        let count = delivering.entry(key.to_string()).or_default();
+        if *count > 0 {
+            tracing::debug!(key, delivering = *count, "completion:key-already-delivering");
+        }
+        *count += 1;
         true
     }
 
@@ -514,7 +526,9 @@ impl DispatchScope {
         if open {
             let requester = self.requester_of_ask(key, store_leg);
             let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
-            self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
+            if self.requesters.lock().insert(key.clone(), (requester, stream, ticket)).is_some() {
+                tracing::debug!(key = %key, "completion:key-rebooked-while-open");
+            }
         } else if leg_asking.is_some() {
             self.owners.lock().remove(key);
         } else {
@@ -661,7 +675,10 @@ impl KernelCompletionSink {
         match requesters.get(key) {
             Some((requester, true, _)) => (requester.clone(), None),
             Some(_) => requesters.remove(key).map(|(requester, _, ticket)| (requester, ticket)).unwrap_or_default(),
-            None => (Arc::default(), None),
+            None => {
+                tracing::debug!(key, "completion:no-requester");
+                (Arc::default(), None)
+            }
         }
     }
 
@@ -837,6 +854,7 @@ impl KernelCompletionSink {
             let mut held = self.parked.lock();
             match (store_leg_work, held.as_mut()) {
                 (false, Some(parked)) => {
+                    tracing::debug!(key, trait_name = %site.trait_name, event = %event, "completion:parked");
                     let lineage = requester.lineage.clone();
                     parked.push(ParkedCompletion { site: site.clone(), key: key.to_string(), event, payload, failed, requester, ticket: ticket.map(Arc::new) });
                     drop(held);

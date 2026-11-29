@@ -23,7 +23,9 @@ fn schema() -> OrbitalSchema {
                         { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["set", "@entity.seen", "@entity.name"]] },
                         { "from": "idle", "to": "idle", "event": "ASK", "effects": [["call-service", "svc", "work", {}]] },
                         { "from": "idle", "to": "idle", "event": "ASK_LATER", "effects": [["call-service", "svc", "work", {}, { "key": "work", "emit": { "success": "WORKED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "WORKED", "effects": [] }
+                        { "from": "idle", "to": "idle", "event": "WORKED", "effects": [] },
+                        { "from": "idle", "to": "idle", "event": "READ_ENDED", "effects": [["program/inputs", { "ended": ["tab-a", "tab-b"] }, { "emit": { "success": "ENDED_READ" } }]] },
+                        { "from": "idle", "to": "idle", "event": "ENDED_READ", "effects": [["set", "@entity.seen", ["str/join", "@payload.result.ended", ","]]] }
                     ] } }]
         }]
     }))
@@ -332,4 +334,18 @@ fn exec_dist_9_a_fresh_mount_never_seeds_the_carried_state_of_a_trait_it_does_no
     carried.traits = Some(vec![TraitFrom { r#trait: "Editor".to_string(), from: "busy".to_string(), event: Some("INIT".to_string()) }]);
     done(server.start("Main", carried).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"));
+}
+
+/// P-057 (G-CROSS-882): `program/inputs { ended }` answers which of the named client sessions the kernel has freed, so a
+/// host program can drop what it keeps per client once that client's session is gone.
+#[test]
+fn exec_dist_9_the_inputs_read_names_the_sessions_the_kernel_freed() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let stream = server.open_session_stream("tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    assert!(server.close_session_stream(stream));
+    let _held = server.open_session_stream("tab-b");
+    done(server.start("Main", request("SET", "tab-b", Some("cli"))).unwrap());
+    let read = done(server.start("Main", request("READ_ENDED", "tab-b", None)).unwrap());
+    assert_eq!(name_in(&read), json!("tab-a"), "only the freed session is named; the live one (control) is not");
 }

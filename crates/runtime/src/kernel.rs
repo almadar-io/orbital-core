@@ -402,6 +402,9 @@ struct Registry {
     /// The traits mounted on a `boot` endpoint and on no other page: mounted for the program's life with one instance,
     /// in the program session, whichever session's dispatch delivers to them (EXEC-DIST-9). Rebuilt with `trait_homes`.
     boot_traits: Arc<RwLock<Arc<HashSet<String>>>>,
+    /// The traits mounted on a server endpoint (`boot`, `http`, `stdio`: a protocol whose side is not the client's) and on
+    /// no client page: their keyed rows are owners a scheduler runs (EXEC-CONC-10). Rebuilt with `trait_homes`.
+    server_endpoint_traits: Arc<RwLock<Arc<HashSet<String>>>>,
     trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>>,
     /// Each trait's embedded children (`@trait.X` in its config or state machine), read once when it registers;
     /// a definition never changes after registration, so a dispatch never re-walks it.
@@ -583,6 +586,8 @@ pub struct RuntimeKernel {
     owners: Arc<std::sync::OnceLock<Arc<owners::OwnerPool>>>,
     /// Which scheduler this kernel is; `None` for the program's own kernel.
     owner_index: Option<usize>,
+    /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
+    step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(String, String), (u64, u64)>>,
     /// Runs the schedulers' dispatches with the host's answers, once a host offers to ([`Self::serve_owners`]).
     owner_runner: Arc<RwLock<Option<std::sync::Weak<dyn owners::OwnerRunner>>>>,
     /// This kernel as its schedulers' program, set when a host offers to run them.
@@ -867,6 +872,7 @@ impl RuntimeKernel {
                 trait_homes: share(parent, |p| &p.registry.trait_homes, Arc::default),
                 endpoint_traits: share(parent, |p| &p.registry.endpoint_traits, Arc::default),
                 boot_traits: share(parent, |p| &p.registry.boot_traits, Arc::default),
+                server_endpoint_traits: share(parent, |p| &p.registry.server_endpoint_traits, Arc::default),
                 trait_definitions,
                 embedded_trait_refs: share(parent, |p| &p.registry.embedded_trait_refs, Arc::default),
                 entity_definitions,
@@ -910,6 +916,7 @@ impl RuntimeKernel {
             deadlines: share(parent, |p| &p.deadlines, Arc::default),
             owners: share(parent, |p| &p.owners, Arc::default),
             owner_index,
+            step_costs: Default::default(),
             owner_runner: share(parent, |p| &p.owner_runner, Arc::default),
             self_ref: share(parent, |p| &p.self_ref, Arc::default),
             #[cfg(feature = "wire-drivers")]

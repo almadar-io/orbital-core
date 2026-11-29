@@ -142,6 +142,53 @@ fn a_served_program_steps_its_rows_on_their_owners_in_parallel() {
     }
 }
 
+fn http_program() -> OrbitalSchema {
+    let mut schema = serde_json::to_value(program()).unwrap();
+    schema["orbitals"][0]["pages"] = json!([{ "name": "Api", "path": "/", "protocol": "http", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }]);
+    from_json_value(&schema).unwrap()
+}
+
+/// EXEC-CONC-10: a keyed row of a trait on a server endpoint page is an owner a scheduler runs, whether the page is
+/// `boot` or `http` (a server's connection and request rows): a completion of its ask steps on that scheduler, so rows
+/// run in parallel instead of in turn on the program's kernel.
+#[test]
+fn a_served_http_endpoints_keyed_rows_are_owned_by_schedulers_and_run_in_parallel() {
+    let kernel = served_with(http_program());
+    let rows = ["h1", "h2", "h3", "h4"];
+    for row in rows {
+        assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", row), &kernel), "row {row} of an http page's keyed trait is a scheduler's");
+    }
+    assert!(Arc::ptr_eq(&kernel.owner_of_site("Desk", "singleton"), &kernel), "control: a singleton stays on the program's kernel");
+    let mut n = 20_000;
+    let on_owner = |row: &str, n: u64| {
+        let owner = kernel.owner_of_site("Line", row);
+        let started = Instant::now();
+        owner.dispatch("Line", Some(row), "WORK", from_json_value(&json!({ "key": row, "n": n })).unwrap()).unwrap();
+        started.elapsed()
+    };
+    let mut probe = 0;
+    while { probe += 1; on_owner(&format!("p{probe}"), n) } < Duration::from_millis(200) && n < 50_000_000 {
+        n *= 2;
+    }
+    let one = (0..3).map(|i| on_owner(&format!("solo{i}"), n)).min().unwrap_or_default();
+    let started = Instant::now();
+    let runs: Vec<_> = rows.iter().map(|row| {
+        let (owner, row) = (kernel.owner_of_site("Line", row), row.to_string());
+        std::thread::spawn(move || owner.dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": n })).unwrap()).unwrap())
+    }).collect();
+    for run in runs {
+        run.join().unwrap();
+    }
+    let all = started.elapsed();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores >= 4 {
+        assert!(all < one * 3, "four http rows of {one:?} each took {all:?}: they did not run on their owners in parallel");
+    }
+    for row in rows {
+        assert_eq!(state(&kernel, row), "done", "row {row} committed");
+    }
+}
+
 /// A host that ends a program once it is idle counts an owner's mailbox as work in flight (`orb run` ended a load
 /// driver whose rows were still running on their owners, 2026-11-28).
 #[test]
@@ -240,8 +287,8 @@ fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
     while heavy_in(&kernel, "probe", n) < Duration::from_millis(200) && n < 50_000_000 {
         n *= 2;
     }
-    let one = (0..3).map(|_| heavy_in(&kernel, "probe", n)).min().unwrap_or_default();
     let sessions = ["g1", "g2", "g3", "g4"];
+    let serial: Duration = sessions.iter().map(|session| heavy_in(&kernel, &format!("{session}-serial"), n)).sum();
     let started = Instant::now();
     let runs: Vec<_> = sessions.iter().map(|session| {
         let (kernel, session) = (Arc::clone(&kernel), session.to_string());
@@ -253,7 +300,7 @@ fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
     let all = started.elapsed();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     if cores >= 4 {
-        assert!(all < one * 3, "four sessions whose guards take {one:?} each took {all:?}: the guards did not run in parallel");
+        assert!(all * 4 < serial * 3, "four sessions whose guards took {serial:?} one after another took {all:?} at once: the guards did not run in parallel");
     }
     for session in sessions {
         let _viewer = kernel.enter_session(session);

@@ -296,6 +296,39 @@ impl RuntimeKernel {
         *self.self_ref.write() = Some(Arc::downgrade(self));
     }
 
+    /// What each owner's turns have cost (EXEC-CONC-10): the program kernel's, each scheduler's and each scheduler's row
+    /// turn, for the host's report.
+    pub(crate) fn turn_stats(&self) -> Vec<(String, super::lane::TurnStats)> {
+        let mut out = vec![("program".to_string(), self.lane.turn_stats())];
+        if let Some(pool) = self.owners.get() {
+            for (index, scheduler) in pool.schedulers.iter().enumerate() {
+                out.push((format!("scheduler-{index}"), scheduler.lane.turn_stats()));
+            }
+            for (index, lane) in pool.row_lanes.iter().enumerate() {
+                out.push((format!("rows-{index}"), lane.turn_stats()));
+            }
+        }
+        out
+    }
+
+    /// The steps each owner kernel ran, by trait and event: (owner, trait, event, count, wall nanoseconds).
+    pub(crate) fn step_costs(&self) -> Vec<(String, String, String, u64, u64)> {
+        let mut kernels: Vec<(String, &RuntimeKernel)> = vec![("program".to_string(), self)];
+        if let Some(pool) = self.owners.get() {
+            for (index, scheduler) in pool.schedulers.iter().enumerate() {
+                kernels.push((format!("scheduler-{index}"), scheduler.as_ref()));
+            }
+        }
+        let mut out = Vec::new();
+        for (owner, kernel) in kernels {
+            for ((trait_name, event), (count, ns)) in kernel.step_costs.lock().iter() {
+                out.push((owner.clone(), trait_name.clone(), event.clone(), *count, *ns));
+            }
+        }
+        out.sort_by(|a, b| b.4.cmp(&a.4));
+        out
+    }
+
     /// Whether an owner kernel has a message waiting or running (EXEC-CONC-10): a host that ends a program once it is
     /// idle counts this as work in flight, as it counts an open call.
     pub fn owner_work_in_flight(&self) -> bool {
@@ -328,9 +361,10 @@ impl RuntimeKernel {
         !DETACHED.with(std::cell::Cell::get)
     }
 
-    /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait with one program-wide instance per row.
+    /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait mounted on a server endpoint (`boot`,
+    /// `http`, `stdio`), so one instance per row for the program's life.
     fn scheduled_rows(&self, trait_name: &str) -> bool {
-        self.listener_manager.is_keyed(trait_name) && self.program_wide(trait_name)
+        self.listener_manager.is_keyed(trait_name) && self.registry.server_endpoint_traits.read().contains(trait_name)
     }
 
     /// The owner of `trait_name`'s state on `row` as stepped from this thread: a program-wide row's scheduler, the

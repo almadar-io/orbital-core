@@ -116,7 +116,7 @@ pub fn reflect_input(input: &ExternalInput, payload: Option<&[PayloadField]>) ->
     Value::object(map)
 }
 
-const INPUTS_OPTIONS: [&str; 6] = ["select", "state", "frames", "stats", "trace", "owners"];
+const INPUTS_OPTIONS: [&str; 8] = ["select", "state", "frames", "stats", "trace", "owners", "turns", "ended"];
 
 /// The runtime reads a `program/inputs` also asks for: the running trait states of one orbital with their entity
 /// (`state`; with `frames`, each entity is the frame that trait's next step reads), the dispatch counters (`stats`)
@@ -129,6 +129,10 @@ pub struct InputsReads {
     pub trace: Option<usize>,
     /// `owners: true`: answer who owns each trait and which listens edges cross owners (P-057).
     pub owners: bool,
+    /// `turns: true`: answer what each owner's dispatch turns have cost so far (EXEC-CONC-10), wall-clock measurements.
+    pub turns: bool,
+    /// `ended: [session]`: answer which of these client sessions the kernel has freed (EXEC-DIST-9).
+    pub ended: Option<Vec<String>>,
 }
 
 /// The [`InputsReads`] of a `program/inputs`'s options; the options were checked by [`plan_inputs`].
@@ -159,6 +163,23 @@ pub fn inputs_reads(args: &[Value]) -> Result<InputsReads, String> {
         Some(Value::Bool(on)) => *on,
         Some(_) => return Err("program/inputs: owners must be true or false".to_string()),
     };
+    let turns = match options.get("turns") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("program/inputs: turns must be true or false".to_string()),
+    };
+    let ended = match options.get("ended") {
+        None => None,
+        Some(Value::Array(ids)) => Some(
+            ids.iter()
+                .map(|id| match id {
+                    Value::String(id) => Ok(id.to_string()),
+                    _ => Err("program/inputs: ended lists session ids (strings)".to_string()),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err("program/inputs: ended lists session ids (strings)".to_string()),
+    };
     let trace = match options.get("trace") {
         None => None,
         Some(read) => match read.as_int().and_then(|n| usize::try_from(n).ok()) {
@@ -166,7 +187,7 @@ pub fn inputs_reads(args: &[Value]) -> Result<InputsReads, String> {
             None => return Err("program/inputs: trace must be a whole number of steps".to_string()),
         },
     };
-    Ok(InputsReads { state: state.map(|v| v.into_inner()), frames, stats, trace, owners })
+    Ok(InputsReads { state: state.map(|v| v.into_inner()), frames, stats, trace, owners, turns, ended })
 }
 
 const SELECT_SHAPE: &str = "program/inputs: select must be a list of { event, payload? }";
@@ -967,10 +988,12 @@ mod tests {
     #[test]
     fn program_inputs_reads_its_state_stats_and_trace_options() {
         let reads = inputs_reads(&[value(serde_json::json!({ "state": "Desk", "stats": true, "trace": 3 }))]).unwrap();
-        assert_eq!(reads, InputsReads { state: Some("Desk".into()), frames: false, stats: true, trace: Some(3), owners: false });
+        assert_eq!(reads, InputsReads { state: Some("Desk".into()), frames: false, stats: true, trace: Some(3), owners: false, turns: false, ended: None });
         let framed = inputs_reads(&[value(serde_json::json!({ "state": "Desk", "frames": true }))]).unwrap();
-        assert_eq!(framed, InputsReads { state: Some("Desk".into()), frames: true, stats: false, trace: None, owners: false });
+        assert_eq!(framed, InputsReads { state: Some("Desk".into()), frames: true, stats: false, trace: None, owners: false, turns: false, ended: None });
         assert!(inputs_reads(&[value(serde_json::json!({ "owners": true }))]).unwrap().owners);
+        assert!(inputs_reads(&[value(serde_json::json!({ "turns": true }))]).unwrap().turns);
+        assert_eq!(inputs_reads(&[value(serde_json::json!({ "ended": ["a", "b"] }))]).unwrap().ended, Some(vec!["a".to_string(), "b".to_string()]));
         assert!(inputs_reads(&[value(serde_json::json!({ "frames": true }))]).is_err(), "frames with no state names no orbital");
         assert_eq!(inputs_reads(&[]).unwrap(), InputsReads::default(), "control: no options read nothing");
         let f = fixture();
@@ -980,6 +1003,8 @@ mod tests {
             (serde_json::json!({ "stats": "yes" }), "stats must be true or false"),
             (serde_json::json!({ "trace": -1 }), "trace must be a whole number"),
             (serde_json::json!({ "owners": "yes" }), "owners must be true or false"),
+            (serde_json::json!({ "turns": 1 }), "turns must be true or false"),
+            (serde_json::json!({ "ended": [1] }), "ended lists session ids"),
             (serde_json::json!({ "trace": 1.5 }), "trace must be a whole number"),
             (serde_json::json!({ "state": "" }), "state must name an orbital"),
             (serde_json::json!({ "states": "Desk" }), "unsupported option \"states\""),

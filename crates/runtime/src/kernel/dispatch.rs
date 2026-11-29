@@ -49,8 +49,16 @@ impl RuntimeKernel {
         callsite: Option<&Value>,
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
-        let mut result =
-            self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite)?;
+        let began = super::lane::clock_ns();
+        let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
+        let spent = super::lane::clock_ns().saturating_sub(began);
+        {
+            let mut costs = self.step_costs.lock();
+            let entry = costs.entry((trait_name.to_string(), event_name.to_string())).or_default();
+            entry.0 += 1;
+            entry.1 += spent;
+        }
+        let mut result = stepped?;
         result.cost = started.map(orbital_core_base::cost::CostStart::finish);
         Ok(result)
     }
@@ -177,13 +185,16 @@ impl RuntimeKernel {
         // otherwise build from scratch (§157 `identity`: this is what makes
         // `(when ["=", "@user.role", ...])` / `@config.*` guards see real values
         // on the Rust path).
-        // Guards and the transition are evaluated under a shared lock and only the chosen state is written: the
-        // owner's turn keeps every other step off this instance meanwhile (EXEC-CONC-10), and its effects run with no
-        // state lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
-        let result = self
+        // Guards and the transition are evaluated with no state lock and only the chosen state is written: the owner's
+        // turn keeps every other step off this instance meanwhile (EXEC-CONC-10), and its effects run with no state
+        // lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
+        let (machine, definition) = self
             .state_manager
             .read()
-            .evaluate_event_with_ctx(trait_name, &current_state.current_state, &event_payload, &ctx)
+            .evaluator_for(trait_name)
+            .map_err(|e| KernelError::Internal(e.to_string()))?;
+        let result = machine
+            .process_event_shared(&definition, &current_state.current_state, &event_payload, &ctx.child())
             .map_err(|e| KernelError::Internal(e.to_string()))?;
         if result.executed {
             if let Some(new_state) = &result.new_state {

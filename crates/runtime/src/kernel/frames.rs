@@ -232,10 +232,9 @@ impl RuntimeKernel {
     ///
     /// Lock order (documented once, honored by every kernel method that reads
     /// more than one of these): **`state_manager` before `trait_definitions`
-    /// before `entity_source`** — the order `process_event` already
-    /// establishes (its `state_manager.write()` guard is held across the
-    /// `trait_definitions.read()` and `entity_source.read()`/`write()` calls
-    /// inside it). `snapshot_trait`/`restore_trait` never hold more than one
+    /// before `entity_source`** (`process_event` holds the state lock only to
+    /// read the instance's state, to evaluate its guards under a shared lock,
+    /// and to commit the chosen state). `snapshot_trait`/`restore_trait` never hold more than one
     /// of these at a time (each `.read()`/`.write()` call is a temporary,
     /// dropped before the next is taken), so they trivially satisfy the order
     /// and can never deadlock against a concurrent `dispatch`/`process_event`.

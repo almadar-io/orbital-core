@@ -187,20 +187,15 @@ impl StateMachineManager {
         Ok(result)
     }
 
-    /// Evaluate an event's guards and transition from `current_state`, changing nothing: it needs only a shared borrow,
-    /// so owners stepping other instances evaluate at once, and [`Self::commit_transition`] writes the result (P-057).
-    pub fn evaluate_event_with_ctx(
-        &self,
-        trait_name: &str,
-        current_state: &str,
-        payload: &EventPayload,
-        base_ctx: &BindingContext,
-    ) -> Result<TransitionResult, OrbitalError> {
+    /// What evaluating `trait_name`'s guards and transitions needs, held apart from this manager: its caller evaluates
+    /// with no lock on the states, so owners stepping other instances evaluate at once, and
+    /// [`Self::commit_transition`] writes the state chosen (P-057).
+    pub fn evaluator_for(&self, trait_name: &str) -> Result<(StateMachineCore, Arc<TraitDefinition>), OrbitalError> {
         let trait_def = self
             .trait_definitions
             .get(trait_name)
             .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
-        self.core.process_event_shared(trait_def, current_state, payload, &base_ctx.child())
+        Ok((self.core.clone(), Arc::clone(trait_def)))
     }
 
     /// Move an instance to the state [`Self::evaluate_event_with_ctx`] chose.

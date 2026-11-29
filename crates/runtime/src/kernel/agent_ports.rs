@@ -281,6 +281,33 @@ impl RuntimeKernel {
         if reads.owners {
             answer.insert("owners".into(), self.owners_fact());
         }
+        if let Some(sessions) = &reads.ended {
+            let ended: Vec<Value> = sessions.iter().filter(|session| self.session_ended(session)).map(|session| Value::string(session.clone())).collect();
+            answer.insert("ended".into(), Value::array(ended));
+        }
+        if reads.turns {
+            let turns = self.turn_stats().into_iter().map(|(owner, t)| {
+                let mut row = ValueMap::default();
+                row.insert("owner".into(), Value::string(owner));
+                row.insert("entries".into(), Value::Number(t.entries as f64));
+                row.insert("waits".into(), Value::Number(t.waits as f64));
+                row.insert("waitedMs".into(), Value::Number(t.waited_ns as f64 / 1e6));
+                row.insert("heldMs".into(), Value::Number(t.held_ns as f64 / 1e6));
+                row.insert("parkedMs".into(), Value::Number(t.parked_ns as f64 / 1e6));
+                Value::object(row)
+            });
+            answer.insert("turns".into(), Value::array(turns.collect::<Vec<_>>()));
+            let steps = self.step_costs().into_iter().map(|(owner, trait_name, event, count, ns)| {
+                let mut row = ValueMap::default();
+                row.insert("owner".into(), Value::string(owner));
+                row.insert("trait".into(), Value::string(trait_name));
+                row.insert("event".into(), Value::string(event));
+                row.insert("count".into(), Value::Number(count as f64));
+                row.insert("ms".into(), Value::Number(ns as f64 / 1e6));
+                Value::object(row)
+            });
+            answer.insert("steps".into(), Value::array(steps.collect::<Vec<_>>()));
+        }
         if reads.stats {
             let stats = self.stats();
             let mut counters = ValueMap::default();

@@ -442,6 +442,8 @@ impl RuntimeKernel {
         }
         let boot_traits = self.boot_only_traits();
         *self.registry.boot_traits.write() = Arc::new(boot_traits);
+        let server_endpoint_traits = self.server_endpoint_only_traits();
+        *self.registry.server_endpoint_traits.write() = Arc::new(server_endpoint_traits);
         {
             let mut nav = self.presentation.nav_pages.write();
             *nav = merge_nav_items(&nav, nav_items);
@@ -694,6 +696,7 @@ impl RuntimeKernel {
         *fork.registry.trait_homes.write() = self.registry.trait_homes.read().clone();
         *fork.registry.endpoint_traits.write() = self.registry.endpoint_traits.read().clone();
         *fork.registry.boot_traits.write() = self.registry.boot_traits.read().clone();
+        *fork.registry.server_endpoint_traits.write() = self.registry.server_endpoint_traits.read().clone();
         *fork.registry.trait_definitions.write() = self.registry.trait_definitions.read().clone();
         *fork.registry.embedded_trait_refs.write() = self.registry.embedded_trait_refs.read().clone();
         *fork.registry.sealed_emit_fields.write() = self.registry.sealed_emit_fields.read().clone();

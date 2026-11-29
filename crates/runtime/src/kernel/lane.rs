@@ -33,9 +33,34 @@ struct LaneState {
     answering_on: Option<ThreadId>,
     /// The entries waiting their turn, by ticket: a release wakes only the one whose turn it is.
     waiting: std::collections::HashMap<u64, Arc<Condvar>>,
+    /// How long turns took and waited, for the host's report ([`DispatchLane::turn_stats`]).
+    stats: TurnStats,
+    held_at: u64,
+    parked_at: u64,
     /// Times a waiting entry woke to look at the lane.
     #[cfg(test)]
     wakes: usize,
+}
+
+/// What one lane's turns cost: entries, the ones that waited, and nanoseconds waited, held, and held while parked on
+/// an ask (all zero where the host has no monotonic clock).
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct TurnStats {
+    pub(crate) entries: u64,
+    pub(crate) waits: u64,
+    pub(crate) waited_ns: u64,
+    pub(crate) held_ns: u64,
+    pub(crate) parked_ns: u64,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn clock_ns() -> u64 {
+    orbital_core_base::time_util::monotonic_ns()
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn clock_ns() -> u64 {
+    0
 }
 
 #[derive(Default)]
@@ -48,6 +73,11 @@ impl DispatchLane {
     pub(crate) fn running(&self) -> bool {
         let s = self.state.lock();
         (s.held && s.parked.is_none()) || !s.waiting.is_empty()
+    }
+
+    /// What this lane's turns have cost so far.
+    pub(crate) fn turn_stats(&self) -> TurnStats {
+        self.state.lock().stats
     }
 
     /// Take the lane in arrival order, or re-enter it as the holder `turn` names.
@@ -86,6 +116,7 @@ impl DispatchLane {
         let ticket = s.next;
         s.next += 1;
         if s.held || s.serving != ticket {
+            let since = clock_ns();
             let turn = Arc::new(Condvar::default());
             s.waiting.insert(ticket, turn.clone());
             while s.held || s.serving != ticket {
@@ -96,7 +127,11 @@ impl DispatchLane {
                 }
             }
             s.waiting.remove(&ticket);
+            s.stats.waits += 1;
+            s.stats.waited_ns += clock_ns().saturating_sub(since);
         }
+        s.stats.entries += 1;
+        s.held_at = clock_ns();
         s.held = true;
         s.running_on = Some(orbital_core_base::sync::current_thread());
         s.depth = 1;
@@ -108,6 +143,11 @@ impl DispatchLane {
     }
 
     fn release(&self, s: &mut LaneState) {
+        let now = clock_ns();
+        s.stats.held_ns += now.saturating_sub(s.held_at);
+        if s.parked.is_some() {
+            s.stats.parked_ns += now.saturating_sub(s.parked_at);
+        }
         s.held = false;
         s.running_on = None;
         s.depth = 0;
@@ -143,6 +183,7 @@ impl LaneGuard {
         let mut s = lane.state.lock();
         if self.outer && s.depth == 1 {
             s.parked = Some(event);
+            s.parked_at = clock_ns();
             s.running_on = None;
             s.depth = 0;
             drop(s);
@@ -193,6 +234,9 @@ impl LaneHold {
         let mut s = lane.state.lock();
         s.running_on = Some(orbital_core_base::sync::current_thread());
         s.depth = 1;
+        if s.parked.is_some() {
+            s.stats.parked_ns += clock_ns().saturating_sub(s.parked_at);
+        }
         s.parked = None;
         s.answering_on = None;
         drop(s);
@@ -279,6 +323,39 @@ impl Drop for KeyedHold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_counts_its_turns_the_ones_that_waited_and_the_time_held_waited_and_parked() {
+        let lane = Arc::new(DispatchLane::default());
+        let holder = lane.enter(None).unwrap();
+        let waiter = {
+            let lane = lane.clone();
+            std::thread::spawn(move || drop(lane.enter(None).unwrap()))
+        };
+        while lane.state.lock().waiting.is_empty() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let hold = holder.park("ASK".into()).expect("the outermost guard parks");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        drop(hold.resume());
+        waiter.join().unwrap();
+        let t = lane.turn_stats();
+        assert_eq!((t.entries, t.waits), (2, 1), "{t:?}");
+        assert!(t.waited_ns >= 25_000_000, "the second entry waited through the hold: {t:?}");
+        assert!(t.held_ns >= 30_000_000, "held time covers the first turn, its wait and its park: {t:?}");
+        assert!((10_000_000..t.held_ns).contains(&t.parked_ns), "parked time is the park alone: {t:?}");
+    }
+
+    #[test]
+    fn control_an_uncontended_lane_counts_entries_and_no_waits() {
+        let lane = Arc::new(DispatchLane::default());
+        for _ in 0..3 {
+            drop(lane.enter(None).unwrap());
+        }
+        let t = lane.turn_stats();
+        assert_eq!((t.entries, t.waits, t.waited_ns, t.parked_ns), (3, 0, 0, 0), "{t:?}");
+    }
 
     /// `n` entries queue behind a held lane, each taking the next ticket in order; returns the order they ran in and
     /// the wake-ups the lane caused.

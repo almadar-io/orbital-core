@@ -131,6 +131,22 @@ impl RuntimeKernel {
         boot
     }
 
+    /// The traits listed on, or embedded by a trait listed on, a server endpoint page and on no client page.
+    pub(super) fn server_endpoint_only_traits(&self) -> HashSet<String> {
+        use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
+        let mut server = HashSet::new();
+        let mut other = HashSet::new();
+        self.each_inline_page(|page| {
+            let listed: Vec<String> = page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect();
+            let embedded = self.trait_refs_from(&listed);
+            let serves = protocol_after_preflight(page.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client);
+            let into = if serves { &mut server } else { &mut other };
+            into.extend(listed.into_iter().chain(embedded));
+        });
+        server.retain(|name| !other.contains(name));
+        server
+    }
+
     pub(super) fn mounts_of(
         &self,
         keep: impl Fn(&orbital_core_base::schema::types::PageDefinition) -> bool,

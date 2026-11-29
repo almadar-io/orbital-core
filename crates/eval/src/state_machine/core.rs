@@ -15,7 +15,7 @@ use std::sync::Arc;
 ///
 /// Processes events through state machine transitions, evaluating guards
 /// and returning effects without executing them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StateMachineCore {
     /// The evaluator for guard expressions
     evaluator: Evaluator,
