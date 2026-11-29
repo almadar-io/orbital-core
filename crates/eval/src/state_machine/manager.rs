@@ -187,6 +187,37 @@ impl StateMachineManager {
         Ok(result)
     }
 
+    /// Evaluate an event's guards and transition from `current_state`, changing nothing: it needs only a shared borrow,
+    /// so owners stepping other instances evaluate at once, and [`Self::commit_transition`] writes the result (P-057).
+    pub fn evaluate_event_with_ctx(
+        &self,
+        trait_name: &str,
+        current_state: &str,
+        payload: &EventPayload,
+        base_ctx: &BindingContext,
+    ) -> Result<TransitionResult, OrbitalError> {
+        let trait_def = self
+            .trait_definitions
+            .get(trait_name)
+            .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
+        self.core.process_event_shared(trait_def, current_state, payload, &base_ctx.child())
+    }
+
+    /// Move an instance to the state [`Self::evaluate_event_with_ctx`] chose.
+    pub fn commit_transition(
+        &mut self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        new_state: &str,
+        at_millis: i64,
+    ) -> Result<(), OrbitalError> {
+        self.get_or_create_state(trait_name, entity_id)?;
+        if let Some(state) = self.states.get_mut(&TraitInstanceId::new(trait_name, entity_id)) {
+            state.transition_to_at(new_state, at_millis);
+        }
+        Ok(())
+    }
+
     /// Process an event for a trait instance
     ///
     /// Returns the transition result with effects to execute.

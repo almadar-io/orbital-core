@@ -97,13 +97,17 @@ impl RuntimeKernel {
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
 
-        let mut state_manager = self.state_manager.write();
-
         let state_key = self.state_key(Some(entity_id));
-        let current_state = state_manager
-            .get_or_create_state(trait_name, state_key.as_deref())
-            .map_err(|e| KernelError::Internal(e.to_string()))?
-            .clone();
+        let held = self.state_manager.read().get_state(trait_name, state_key.as_deref()).cloned();
+        let current_state = match held {
+            Some(state) => state,
+            None => self
+                .state_manager
+                .write()
+                .get_or_create_state(trait_name, state_key.as_deref())
+                .map_err(|e| KernelError::Internal(e.to_string()))?
+                .clone(),
+        };
 
         // `@payload` is this event's own payload; an absent one reads `{}` (drift D-2).
         let effective_payload = if payload.is_null() {
@@ -173,12 +177,22 @@ impl RuntimeKernel {
         // otherwise build from scratch (§157 `identity`: this is what makes
         // `(when ["=", "@user.role", ...])` / `@config.*` guards see real values
         // on the Rust path).
-        let result = state_manager
-            .process_event_with_ctx(trait_name, state_key.as_deref(), &event_payload, &ctx)
+        // Guards and the transition are evaluated under a shared lock and only the chosen state is written: the
+        // owner's turn keeps every other step off this instance meanwhile (EXEC-CONC-10), and its effects run with no
+        // state lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
+        let result = self
+            .state_manager
+            .read()
+            .evaluate_event_with_ctx(trait_name, &current_state.current_state, &event_payload, &ctx)
             .map_err(|e| KernelError::Internal(e.to_string()))?;
-        // The transition is committed; its effects run without the state lock, so one that reads states (or
-        // dispatches in place) does not wait on its own dispatch (EXEC-QUEUE-11). The lane keeps other dispatches out.
-        drop(state_manager);
+        if result.executed {
+            if let Some(new_state) = &result.new_state {
+                self.state_manager
+                    .write()
+                    .commit_transition(trait_name, state_key.as_deref(), new_state, ctx.now_millis() as i64)
+                    .map_err(|e| KernelError::Internal(e.to_string()))?;
+            }
+        }
 
         if result.executed {
             let new_state = result
