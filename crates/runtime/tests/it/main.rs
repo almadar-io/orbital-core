@@ -4,6 +4,8 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+#[path = "../contracts/main.rs"]
+mod contracts;
 #[path = "../exec_agent/main.rs"]
 mod exec_agent;
 #[path = "../exec_conc/main.rs"]
