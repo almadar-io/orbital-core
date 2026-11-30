@@ -1746,3 +1746,49 @@ fn control_a_pushed_dispatch_nobody_here_listens_to_posts_nothing() {
     assert_eq!(server.sent.lock().len(), before);
     assert_eq!(kernel.snapshot_trait("Reader", None).state, "loading");
 }
+
+/// G-ORB-676: a control's event that its own server-run trait routes to itself (`Panel.ADD -> HIDE`) while another
+/// server-run trait listens too (`Panel.ADD -> PICK`) must reach both (EXEC-SEED-3, EXEC-QUEUE-2). The web client sent
+/// only `HIDE`, so Friday's people picker never opened ("adding people to chat does not work").
+fn self_routed_control_schema() -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": "chat", "typeContractVersion": 1, "orbitals": [{
+            "name": "Chat",
+            "entity": { "name": "Member", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Panel", "linkedEntity": "Member",
+                  "emits": [{ "event": "ADD", "scope": "external" }],
+                  "listens": [{ "event": "ADD", "triggers": "HIDE", "source": { "kind": "trait", "trait": "Panel" } }],
+                  "stateMachine": { "states": [{ "name": "open", "isInitial": true }, { "name": "closed" }],
+                      "transitions": [{ "from": "open", "to": "closed", "event": "HIDE" }] } },
+                { "name": "Picker", "linkedEntity": "Member",
+                  "listens": [{ "event": "ADD", "triggers": "PICK", "source": { "kind": "trait", "trait": "Panel" } }],
+                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                      "transitions": [{ "from": "closed", "to": "open", "event": "PICK", "effects": [["fetch", "Member", {}]] }] } }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+#[test]
+fn g_orb_676_a_self_routed_control_event_reaches_every_listener() {
+    let ok = || Ok(EventResponse { success: true, ..Default::default() });
+    let bridge = Arc::new(ScriptedBridge::new(vec![ok(), ok(), ok()]));
+    let kernel = ClientKernel::new(self_routed_control_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
+    kernel.dispatch("Panel", None, "ADD", Value::Null).unwrap();
+    let calls = bridge.calls.lock();
+    let posted: Vec<(Option<String>, String)> = calls.iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
+    let reaches_picker = posted.iter().any(|(t, e)| (t.as_deref() == Some("Picker") && e == "PICK") || (t.as_deref() == Some("Panel") && e == "ADD"));
+    assert!(reaches_picker, "the picker's PICK must reach the server, directly or as the seed it routes: {posted:?}");
+}
+
+#[test]
+fn control_a_seed_whose_listeners_need_no_server_posts_nothing() {
+    let ok = || Ok(EventResponse { success: true, ..Default::default() });
+    let bridge = Arc::new(ScriptedBridge::new(vec![ok(), ok()]));
+    let kernel = ClientKernel::new(self_routed_control_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
+    kernel.dispatch("Panel", None, "HIDE", Value::Null).unwrap();
+    let posted: Vec<(Option<String>, String)> = bridge.calls.lock().iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
+    assert!(posted.is_empty(), "control: an arm with no server work stays in the browser: {posted:?}");
+}

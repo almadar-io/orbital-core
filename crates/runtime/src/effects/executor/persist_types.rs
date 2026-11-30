@@ -24,6 +24,8 @@ pub(super) struct PersistScope {
     pub(super) create_server: Option<String>,
     /// The declared defaults a `persist create` stores for the fields it does not pass; empty for every other operation.
     pub(super) defaults: Vec<(String, Value)>,
+    /// The declared stamps this write sets when it passes no value: both on a create or upsert, `updatedAt` on an update.
+    pub(super) stamps: Vec<(String, crate::entity_access::StampShape)>,
 }
 
 /// One evaluated persist, ready to be sent to the store as a conditional write.

@@ -153,6 +153,46 @@ pub fn role_satisfying_policy(
         .map(|v| (ROLE_FIELD.to_string(), v.clone()))
 }
 
+/// How a declared `createdAt`/`updatedAt` is written: epoch milliseconds for `number`/`int`, the calendar day for
+/// `date`, ISO text otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StampShape {
+    Millis,
+    Date,
+    Iso,
+}
+
+impl StampShape {
+    pub fn of(field_type: &orbital_core_base::schema::FieldType) -> Self {
+        use orbital_core_base::schema::FieldType;
+        match field_type {
+            FieldType::Number | FieldType::Int => Self::Millis,
+            FieldType::Date => Self::Date,
+            _ => Self::Iso,
+        }
+    }
+
+    pub fn value(self, now_ms: f64) -> Value {
+        match self {
+            Self::Millis => Value::from(now_ms),
+            Self::Date => Value::string(crate::mock_random::date_from_ms(now_ms)),
+            Self::Iso => Value::string(crate::mock_random::iso_from_ms(now_ms)),
+        }
+    }
+}
+
+/// The entity's declared `createdAt` and `updatedAt` (stored, not `@intrinsic` or `@derived`) with their shapes.
+pub fn declared_stamps(def: &EntityDefinition) -> Vec<(String, StampShape)> {
+    def.fields
+        .iter()
+        .filter(|f| f.intrinsic != Some(true) && f.derived.is_none())
+        .filter_map(|f| {
+            let name = f.name.as_deref()?;
+            (name == "createdAt" || name == "updatedAt").then(|| (name.to_string(), StampShape::of(&f.field_type)))
+        })
+        .collect()
+}
+
 /// An entity's four declared access directives, resolved from its schema
 /// definition. Any of the four may be absent — an absent directive means
 /// "no restriction" for that operation, exactly like an absent fetch `filter:`.
@@ -194,6 +234,9 @@ pub struct EntityAccessPolicies {
     /// Whether the entity declares a `createdAt` field: only then does a row carry the stamp an unordered fetch
     /// orders by (EXEC-FETCH-1); otherwise every row lacks it and the default order is `id`.
     pub declares_created_at: bool,
+    /// The entity's declared `createdAt`/`updatedAt`: a create or upsert stamps both and an update refreshes
+    /// `updatedAt` when the write passes no value (EXEC-STEP-8); the store keeps a replaced row's `createdAt`.
+    pub stamps: Vec<(String, StampShape)>,
 }
 
 impl EntityAccessPolicies {

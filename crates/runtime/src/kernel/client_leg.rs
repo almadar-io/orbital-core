@@ -502,6 +502,19 @@ impl RuntimeKernel {
                     };
                     let mut covered: HashSet<&str> = HashSet::new();
                     let mut legs = Vec::new();
+                    // A seed with no arm still acts as its listeners' source (EXEC-SEED-3): when that cascade reaches the
+                    // server, the host replays the seed and routes it to every listener; posting only the first
+                    // listener's step would leave the others unreached (G-ORB-676).
+                    let seed_ran = steps.iter().any(|(t, _, emitter)| *t == trait_name && emitter.is_none());
+                    if !seed_ran
+                        && !client_only(trait_name)
+                        && steps.iter().enumerate().any(|(i, (_, _, emitter))| {
+                            emitter.as_deref() == Some(trait_name) && reaches_server(i)
+                        })
+                    {
+                        covered.insert(trait_name);
+                        legs.push(seed_replay());
+                    }
                     for (i, (t, r, emitter)) in steps.iter().enumerate() {
                         let emitter_covered =
                             emitter.as_deref().is_some_and(|e| covered.contains(e));

@@ -337,6 +337,7 @@ impl RuntimeKernel {
                                     .filter_map(|f| Some((f.name.clone()?, super::field_default(f)?)))
                                     .collect(),
                                 declares_created_at: def.fields.iter().any(|f| f.name.as_deref() == Some("createdAt")),
+                                stamps: crate::entity_access::declared_stamps(def),
                             },
                         );
                     }

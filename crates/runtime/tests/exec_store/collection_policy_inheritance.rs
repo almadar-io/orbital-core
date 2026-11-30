@@ -39,6 +39,7 @@ fn declared(collection: &str, read: &str) -> EntityAccessPolicies {
         create_server: None,
         declared_defaults: Vec::new(),
         declares_created_at: false,
+        stamps: Vec::new(),
     }
 }
 
@@ -58,6 +59,7 @@ fn undeclared(collection: Option<&str>) -> EntityAccessPolicies {
         create_server: None,
         declared_defaults: Vec::new(),
         declares_created_at: false,
+        stamps: Vec::new(),
     }
 }
 
