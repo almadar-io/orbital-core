@@ -252,6 +252,9 @@ pub(crate) enum Turn {
     /// The turn spent its budget at a unit boundary: the dispatch, its lane parked in the continuation, goes on as its
     /// owner's next turn.
     Yielded(DispatchContinuation),
+    /// The dispatch waits on a store call's reply and its turn, armed to park, ended there (P5-4): it goes on as its
+    /// owner's next turn once the reply has landed.
+    Parked(DispatchContinuation),
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -267,6 +270,9 @@ pub(crate) fn drive_turn(
         match progress {
             Progress::Done(outcomes) => return Turn::Ended(Ok(outcomes)),
             Progress::Await { continuation, requests } => {
+                if requests.is_empty() && continuation.parked_on_call().is_some() && crate::kernel::scheduler::turn_parks() {
+                    return Turn::Parked(continuation);
+                }
                 if requests.is_empty() && crate::kernel::scheduler::turn_yielded() {
                     return Turn::Yielded(continuation);
                 }

@@ -21,28 +21,44 @@ pub const UNITS_PER_TURN: usize = 64;
 
 std::thread_local! {
     static BUDGET: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+    static PARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The units this thread's turn may still run before its cascade yields, and whether it yielded: armed by a scheduler
-/// turn that can resume a yielded cascade, off inside a unit and while a host answers, restored when dropped.
+/// turn that can resume a yielded cascade, off inside a unit and while a host answers, restored when dropped. A turn
+/// armed to park (a viewer's dispatch run as its session's message, P5-4) may also end at a call its dispatch waits on.
 #[must_use = "a turn's budget holds only while its guard is held"]
-pub(crate) struct TurnBudget(Option<(usize, bool)>);
+pub(crate) struct TurnBudget(Option<(usize, bool)>, bool);
 
 impl TurnBudget {
+    fn set(budget: Option<(usize, bool)>, parks: bool) -> Self {
+        TurnBudget(BUDGET.with(|held| held.replace(budget)), PARKS.with(|held| held.replace(parks)))
+    }
+
     pub(crate) fn arm(units: usize) -> Self {
-        TurnBudget(BUDGET.with(|budget| budget.replace(Some((units.max(1), false)))))
+        Self::set(Some((units.max(1), false)), false)
+    }
+
+    pub(crate) fn arm_parking(units: usize) -> Self {
+        Self::set(Some((units.max(1), false)), true)
     }
 
     pub(crate) fn off() -> Self {
-        TurnBudget(BUDGET.with(|budget| budget.replace(None)))
+        Self::set(None, false)
     }
 }
 
 impl Drop for TurnBudget {
     fn drop(&mut self) {
-        let outer = self.0;
+        let (outer, parks) = (self.0, self.1);
         BUDGET.with(|budget| budget.set(outer));
+        PARKS.with(|held| held.set(parks));
     }
+}
+
+/// Whether this thread's turn may end at a call its dispatch waits on, the dispatch's rest parked on the call (P5-4).
+pub(crate) fn turn_parks() -> bool {
+    PARKS.with(std::cell::Cell::get)
 }
 
 /// One unit committed at a unit boundary: whether the turn's budget is spent now and its cascade yields here. A turn
@@ -949,6 +965,24 @@ mod tests {
         assert!(spend_unit(), "the third unit did not spend the budget");
         assert!(turn_yielded());
         assert!(!spend_unit(), "a turn yielded twice");
+    }
+
+    // P5-4: only a turn armed to park parks; off inside a unit or a host's answer, and restored after.
+    #[test]
+    fn a_turn_armed_to_park_parks_and_its_units_and_answers_do_not() {
+        assert!(!turn_parks());
+        {
+            let _turn = TurnBudget::arm_parking(3);
+            assert!(turn_parks());
+            {
+                let _unit = TurnBudget::off();
+                assert!(!turn_parks(), "a unit's own nested work may park");
+            }
+            assert!(turn_parks(), "the turn's parking was not restored after its unit");
+        }
+        assert!(!turn_parks());
+        let _plain = TurnBudget::arm(3);
+        assert!(!turn_parks(), "a turn armed only to yield parks");
     }
 
     // Control: with no turn armed no unit yields.

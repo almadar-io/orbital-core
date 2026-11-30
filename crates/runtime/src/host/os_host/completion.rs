@@ -1247,17 +1247,19 @@ impl KernelCompletionSink {
             let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
             crate::resumable::drive_turn(kernel, progress, &answer)
         };
-        let continuation = match turned {
+        let (continuation, parked) = match turned {
             crate::resumable::Turn::Ended(result) => return held.finish(kernel, result),
-            crate::resumable::Turn::Yielded(continuation) => continuation,
+            crate::resumable::Turn::Yielded(continuation) => (continuation, false),
+            crate::resumable::Turn::Parked(continuation) => (continuation, true),
         };
         let mut held = held;
         held.scope.leave_thread();
         let (what, frame, viewer) = (held.what(), held.frame(), matches!(held.end, Some(TurnReport::Viewer(_))));
-        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer };
-        let sent = match frame {
-            Some(frame) => kernel.continue_frame_turn(&frame, turn),
-            None => kernel.continue_owner_turn(turn),
+        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer, session_turn: None, abandoned: false };
+        let sent = match (parked, frame) {
+            (true, _) => kernel.park_turn(turn),
+            (false, Some(frame)) => kernel.continue_frame_turn(&frame, turn),
+            (false, None) => kernel.continue_owner_turn(turn),
         };
         if let Err(turn) = sent {
             let _whole = crate::kernel::scheduler::TurnBudget::off();

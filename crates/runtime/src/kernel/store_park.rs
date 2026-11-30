@@ -44,19 +44,30 @@ fn reply_keys(outcomes: &DispatchOutcomes) -> Vec<&str> {
 /// reply), or why the driver ended before it could reply.
 pub(crate) type CallReply = Result<DispatchOutcomes, String>;
 
-/// Where one asker's reply lands; the first reply stands.
+/// What a parked asker is woken by once its reply lands (P5-4): it puts the asker's rest back in its owner's mailbox.
+pub(crate) type Wake = Box<dyn FnOnce() + Send>;
+
+/// Where one asker's reply lands; the first reply stands, and wakes the asker parked on it.
 #[derive(Default)]
 struct ReplySlot {
     reply: Mutex<Option<CallReply>>,
     ready: Condvar,
+    wake: Mutex<Option<Wake>>,
 }
 
 impl ReplySlot {
     fn fill(&self, reply: CallReply) {
-        let mut held = self.reply.lock();
-        if held.is_none() {
+        {
+            let mut held = self.reply.lock();
+            if held.is_some() {
+                return;
+            }
             *held = Some(reply);
             self.ready.notify_all();
+        }
+        let wake = self.wake.lock().take();
+        if let Some(wake) = wake {
+            wake();
         }
     }
 }
@@ -111,6 +122,17 @@ impl StoreCall {
         let mut reply = self.slot.reply.lock();
         while reply.is_none() {
             self.slot.ready.wait(&mut reply);
+        }
+    }
+
+    /// Run `wake` once the reply has landed, at once when it already has; a later `wake` replaces an earlier one.
+    pub(crate) fn when_ready(&self, wake: Wake) {
+        *self.slot.wake.lock() = Some(wake);
+        if self.ready() {
+            let wake = self.slot.wake.lock().take();
+            if let Some(wake) = wake {
+                wake();
+            }
         }
     }
 
@@ -605,6 +627,45 @@ mod tests {
         follow.give_up();
         assert!(follow.ready());
         assert_eq!(calls.in_flight_count(), 1);
+    }
+
+    fn counting_wake(woken: &Arc<std::sync::atomic::AtomicUsize>) -> Wake {
+        let woken = Arc::clone(woken);
+        Box::new(move || {
+            woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+
+    // P5-4: an asker parked on its call is woken exactly once, by the reply that lands, on every path that ends a call.
+    #[test]
+    fn a_parked_asker_is_woken_once_by_whatever_ends_its_call() {
+        for path in ["reply", "settled", "registered", "dropped"] {
+            let calls = StoreCalls::default();
+            let call = parked_read(&calls, "s1", "Project", "p1");
+            let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            call.when_ready(counting_wake(&woken));
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0, "{path}");
+            match path {
+                "reply" => calls.land("s1", &DispatchOutcomes::default()),
+                "settled" => drop(calls.booked("s1", "w-s1")),
+                "registered" => calls.end_driven_by(&["Rows".to_string()]),
+                _ => drop(calls),
+            }
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1, "{path}");
+            call.give_up();
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1, "a second fill woke the asker again ({path})");
+        }
+    }
+
+    // Control: a wake registered after the reply landed runs at once.
+    #[test]
+    fn control_a_wake_registered_after_the_reply_runs_at_once() {
+        let calls = StoreCalls::default();
+        let call = parked_read(&calls, "s1", "Project", "p1");
+        calls.land("s1", &DispatchOutcomes::default());
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        call.when_ready(counting_wake(&woken));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Calls on a clock the test moves, starting at `start` ms.

@@ -111,6 +111,26 @@ impl DispatchContinuation {
         }
     }
 
+    /// Every store call this dispatch's legs and children have open, each with whether its driver runs here, nested in
+    /// this dispatch, rather than on its frame's mailbox.
+    pub(crate) fn open_store_calls(&self) -> Vec<(crate::kernel::store_park::StoreCall, bool)> {
+        let mut calls = Vec::new();
+        self.collect_store_calls(&mut calls);
+        calls
+    }
+
+    fn collect_store_calls(&self, calls: &mut Vec<(crate::kernel::store_park::StoreCall, bool)>) {
+        if let Some(leg) = &self.store {
+            calls.push((leg.call.clone(), leg.driver.is_some()));
+            if let Some(driver) = &leg.driver {
+                driver.collect_store_calls(calls);
+            }
+        }
+        for child in &self.children {
+            child.collect_store_calls(calls);
+        }
+    }
+
     /// Whether driving this dispatch now goes on: it is not parked on a store call, or the call's reply has come.
     pub(crate) fn reply_ready(&self) -> bool {
         self.parked_on_call().is_none_or(crate::kernel::store_park::StoreCall::ready)

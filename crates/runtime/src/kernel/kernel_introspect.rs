@@ -967,6 +967,7 @@ impl RuntimeKernel {
         counted.push(("unitStepsPeak", usize::try_from(self.unit_steps_peak()).unwrap_or(usize::MAX)));
         let (viewer_open, viewer_queued, viewers_dispatching) = self.viewer_dispatch_counts();
         counted.extend([("viewerDispatchesOpen", viewer_open), ("viewerDispatchesQueued", viewer_queued), ("viewerSessionsDispatching", viewers_dispatching)]);
+        counted.push(("parkedCalls", self.parked_call_count()));
         counted
     }
 

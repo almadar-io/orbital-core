@@ -515,11 +515,22 @@ impl RuntimeKernel {
                     let call = parked.parked_on_call().cloned();
                     if let Some(call) = call {
                         if lane.is_outermost() {
+                            let parks = !call.ready() && self.parks_here();
                             // The session keeps its turn while it waits; the kernel's lane goes to other sessions (owner 2026-11-30, Q1).
-                            let _session = self.keep_session_turn(parked.run.context.session());
+                            let session = if parks {
+                                self.hold_session_turn(parked.run.context.session())
+                            } else {
+                                self.keep_session_turn(parked.run.context.session())
+                            };
                             drop(lane);
                             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                             self.schedule_point("reply-wait");
+                            // A viewer's dispatch run as its session's message ends its turn here and gives the thread back
+                            // (P5-4): its rest goes to the front of the mailbox once the call's reply lands.
+                            if parks {
+                                crate::kernel::owners::stash_parked_session_turn(session);
+                                return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
+                            }
                             {
                                 let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
                                 call.wait();
@@ -577,6 +588,14 @@ impl RuntimeKernel {
             }
             done => Ok(done),
         }
+    }
+
+    /// A dispatch that parked on a call without its lane takes the lane again before it gives back what it kept while it
+    /// waited (P5-4): the lane waits in the continuation, as a yielded dispatch's does, and the next drive resumes it.
+    pub(crate) fn take_parked_lane(&self, continuation: &mut DispatchContinuation) -> Result<(), KernelError> {
+        let lane = self.lane.enter(None)?;
+        continuation.lane = lane.park(continuation.run.parked_event());
+        Ok(())
     }
 
     /// The edge a dispatch nested in place on the program's kernel would wait on: the asking step and the store call.
