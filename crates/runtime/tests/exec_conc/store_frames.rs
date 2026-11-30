@@ -310,7 +310,10 @@ fn control_two_store_asks_whose_frames_share_a_row_kernel_run_one_after_the_othe
     served.kernel.follow_schedule(schedule.clone(), "program");
     let a = look_on_a_thread(&served, "tab-a");
     let b = look_on_a_thread(&served, "tab-b");
-    step_others_until(&schedule, &frames, || held_on_frames(&schedule, &frames).len() == 1 && on.dispatches_waiting() == 1);
+    step_others_until(&schedule, &frames, || {
+        let held = held_on_frames(&schedule, &frames);
+        held.len() == 1 && on.dispatches_waiting() == 0 && schedule.passed().contains(&format!("{}:mailbox-postponed", label(&held[0])))
+    });
     assert_eq!(held_on_frames(&schedule, &frames).len(), 1, "two passes stepped on one row kernel at once");
     schedule.run_free();
     for frame in &frames {

@@ -969,6 +969,7 @@ impl RuntimeKernel {
         counted.extend([("viewerDispatchesOpen", viewer_open), ("viewerDispatchesQueued", viewer_queued), ("viewerSessionsDispatching", viewers_dispatching)]);
         counted.push(("parkedCalls", self.parked_call_count()));
         counted.push(("parkedOwnerCalls", self.parked_owner_call_count()));
+        counted.extend(self.lock_path_tables());
         counted
     }
 

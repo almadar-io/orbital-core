@@ -575,6 +575,15 @@ impl Drop for InMailboxTurn {
     }
 }
 
+/// The lane reservation a mailbox message was picked with, given up when the message ends if it never took the lane.
+struct Unreserve(Arc<RuntimeKernel>);
+
+impl Drop for Unreserve {
+    fn drop(&mut self) {
+        self.0.lane.unreserve();
+    }
+}
+
 /// This thread runs a store ask frame's message on the row kernel the frame's key chose until the guard drops: the
 /// frame's work is the program's own, so what it reaches outside the frame is owned as from the program's kernel.
 pub(super) struct FrameWork(bool);
@@ -744,6 +753,7 @@ pub(crate) struct OwnerPool {
     /// Viewers' dispatches parked on a store call, which gave their scheduler thread back (P5-4): each goes to the front
     /// of its owner's mailbox once its call's reply lands.
     parked: orbital_core_base::sync::Mutex<ParkedTurns>,
+    lock_path: Arc<super::lane::LockPathCounts>,
 }
 
 /// The dispatches parked on calls, by park, each with the owner whose mailbox its rest goes back to.
@@ -1134,6 +1144,24 @@ impl OwnerPool {
         }
     }
 
+    /// Start a drain of every idle frame mailbox with messages that steps on row kernel `index`: its lane was freed.
+    fn wake_frames_on(self: &Arc<Self>, index: usize) {
+        let woken: Vec<String> = {
+            let mut frames = self.frames.lock();
+            frames
+                .iter_mut()
+                .filter(|held| !held.held && !held.queued && !held.queue.is_empty() && self.frame_scheduler(&held.frame) == index)
+                .map(|held| {
+                    held.queued = true;
+                    held.frame.clone()
+                })
+                .collect()
+        };
+        for frame in woken {
+            self.start_frame(&frame);
+        }
+    }
+
     /// Put `frame`'s mailbox, just marked queued, on a scheduler's run queue.
     fn start_frame(self: &Arc<Self>, frame: &str) {
         use std::hash::{Hash, Hasher};
@@ -1157,14 +1185,26 @@ impl OwnerPool {
                     frames[at].queued = false;
                     return TurnEnd::Empty;
                 }
+                // The frame's next message waits in its mailbox while its row kernel's lane is held or reserved by another
+                // message; only the rest of the pass that holds it runs (P-058 slice 1).
+                if frames[at].queue.is_empty() {
+                    frames.remove(at);
+                    return TurnEnd::Empty;
+                }
+                let holder = matches!(frames[at].queue.front(), Some(FrameMessage::Continue(turn)) if turn.continuation.lane.is_some());
+                let ready = holder || self.kernel(on).is_none_or(|kernel| kernel.lane.try_reserve());
+                if !ready {
+                    frames[at].queued = false;
+                    drop(frames);
+                    self.note_postponed(on, true);
+                    return TurnEnd::Empty;
+                }
                 match frames[at].queue.pop_front() {
                     Some(run) => run,
-                    None => {
-                        frames.remove(at);
-                        return TurnEnd::Empty;
-                    }
+                    None => return TurnEnd::Empty,
                 }
             };
+            let _reserved = self.kernel(on).map(Unreserve);
             self.run_frame_message(frame, on, next);
         }
         let mut frames = self.frames.lock();
@@ -1228,21 +1268,38 @@ impl OwnerPool {
     }
 
     /// The first message of `queue` in arrival order that can run now: a completion whose asking dispatch is still open
-    /// is postponed and keeps its place ahead of later arrivals (Erlang's selective receive).
+    /// is postponed and keeps its place ahead of later arrivals (Erlang's selective receive). On a scheduler kernel a
+    /// message that takes the kernel's lane is postponed the same way while another holds the lane, running or parked;
+    /// the lane's release wakes the mailbox (P-058 slice 1).
     fn runnable_at(&self, to: Option<usize>, queue: &VecDeque<OwnerMessage>, runner: Option<&Arc<dyn OwnerRunner>>) -> Option<usize> {
+        let end_free = self.kernel(to).is_none_or(|kernel| kernel.lane.free());
+        let free = to.is_none() || end_free;
         queue.iter().position(|message| match (message, runner) {
-            (OwnerMessage::Completion(completion), Some(runner)) => !runner.completion_waits(&completion.key),
-            (OwnerMessage::Tick { session: Some(session), .. }, _) => !self.session_waits(session),
+            _ if Self::needs_no_lane(message) => true,
+            (OwnerMessage::Completion(completion), Some(runner)) => free && !runner.completion_waits(&completion.key),
+            (OwnerMessage::Tick { session: Some(session), .. }, _) => free && !self.session_waits(session),
             // An end waits while any dispatch holds this kernel's lane, running or parked between yielded turns: it never blocks
             // the worker that must run that dispatch's rest (EXEC-DIST-9).
-            (OwnerMessage::EndSession { session }, _) => !self.session_waits(session) && !self.viewer_dispatches.active(session) && self.kernel(to).is_none_or(|kernel| kernel.lane.free()),
+            (OwnerMessage::EndSession { session }, _) => end_free && !self.session_waits(session) && !self.viewer_dispatches.active(session),
             // A viewer's dispatch waits while another of the same viewer's runs (owner 2026-11-30, Q1).
-            (OwnerMessage::Dispatch(message), _) => !self.session_waits(&message.viewer) && !self.viewer_dispatches.active(&message.viewer),
+            (OwnerMessage::Dispatch(message), _) => free && !self.session_waits(&message.viewer) && !self.viewer_dispatches.active(&message.viewer),
             // The rest of a dispatch that parked on a call without its lane waits for the lane to be free: a cascade that
             // yielded keeps it, and its own rest, behind this one in the mailbox, must run first (P5-4).
-            (OwnerMessage::Continue(turn), _) if turn.viewer && !turn.abandoned && turn.continuation.lane.is_none() => self.kernel(to).is_none_or(|kernel| kernel.lane.free()),
-            _ => true,
+            (OwnerMessage::Continue(turn), _) if turn.viewer && !turn.abandoned && turn.continuation.lane.is_none() => end_free,
+            _ => free,
         })
+    }
+
+    /// A message that never takes its kernel's lane fresh: the rest of the dispatch that holds it, or the rest of an
+    /// abandoned one.
+    fn needs_no_lane(message: &OwnerMessage) -> bool {
+        matches!(message, OwnerMessage::Continue(turn) if turn.continuation.lane.is_some() || turn.abandoned)
+    }
+
+    /// Reserve `to`'s lane for the message about to run from its mailbox when that message takes it: `false` when
+    /// another mailbox's message took or reserved it since the mailbox was read.
+    fn reserve_lane(&self, to: Option<usize>, message: &OwnerMessage) -> bool {
+        to.is_none() || Self::needs_no_lane(message) || self.kernel(to).is_none_or(|kernel| kernel.lane.try_reserve())
     }
 
     /// `message`, taken from its mailbox to run: a viewer's dispatch marks its viewer as running one until it ends.
@@ -1276,16 +1333,22 @@ impl OwnerPool {
     fn drain_turn(&self, to: Option<usize>, budget: usize) -> TurnEnd {
         for _ in 0..budget.max(1) {
             let runner = self.runner.upgrade();
-            let next = {
+            let (next, postponed) = {
                 let mut held = self.mailbox(to).queue.lock();
-                match self.runnable_at(to, &held.0, runner.as_ref()).and_then(|at| held.0.remove(at)) {
-                    Some(message) => self.started(message),
+                let at = self.runnable_at(to, &held.0, runner.as_ref()).filter(|at| self.reserve_lane(to, &held.0[*at]));
+                match at.and_then(|at| held.0.remove(at)) {
+                    Some(message) => (Some(self.started(message)), false),
                     None => {
                         held.1 = false;
-                        return TurnEnd::Empty;
+                        (None, !held.0.is_empty())
                     }
                 }
             };
+            let Some(next) = next else {
+                self.note_postponed(to, postponed);
+                return TurnEnd::Empty;
+            };
+            let _reserved = to.and_then(|_| self.kernel(to)).map(Unreserve);
             let (Some(kernel), Some(runner)) = (self.kernel(to), runner) else { continue };
             super::scheduler::note_message();
             let point = next.point();
@@ -1308,12 +1371,27 @@ impl OwnerPool {
             }
         }
         let runner = self.runner.upgrade();
-        let mut held = self.mailbox(to).queue.lock();
-        if self.runnable_at(to, &held.0, runner.as_ref()).is_some() {
-            return TurnEnd::More;
-        }
-        held.1 = false;
+        let postponed = {
+            let mut held = self.mailbox(to).queue.lock();
+            if self.runnable_at(to, &held.0, runner.as_ref()).is_some() {
+                return TurnEnd::More;
+            }
+            held.1 = false;
+            !held.0.is_empty()
+        };
+        self.note_postponed(to, postponed);
         TurnEnd::Empty
+    }
+
+    /// A scheduler's mailbox went idle holding messages while its lane is not free: recorded in the schedule its kernel
+    /// follows.
+    fn note_postponed(&self, to: Option<usize>, postponed: bool) {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Some(kernel) = self.kernel(to).filter(|kernel| postponed && to.is_some() && !kernel.lane.free()) {
+            kernel.schedule_note("mailbox-postponed");
+        }
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let _ = (to, postponed);
     }
 
     /// Run one message `kernel`'s mailbox handed it.
@@ -1532,6 +1610,7 @@ impl RuntimeKernel {
             Some(outermost) => !(outermost && std::ptr::eq(Arc::as_ptr(&kernel), self)),
         });
         if keeps {
+            pool.lock_path.note(super::lane::LockPath::HeldLaneFallback);
             return Err((pass, Some(pool.hold_frame(&frame))));
         }
         pool.send_to_frame(&frame, FrameMessage::Pass(Box::new(pass)));
@@ -1800,14 +1879,21 @@ impl RuntimeKernel {
         let schedulers = (0..count)
             .map(|index| Arc::new(Self::assemble(self.effect_executor.environment(), Arc::clone(&self.entity_source), self.config.clone(), Some(self), Some(index))))
             .collect();
-        let pool = Arc::new(OwnerPool { schedulers, sessions, row_lanes: (0..count).map(|_| Arc::default()).collect(), mailboxes: (0..count).map(|_| Mailbox::default()).collect(), program_mailbox: Mailbox::default(), frames: Default::default(), program, runner, session_calls: Default::default(), session_free: Default::default(), calls: Default::default(), id: NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), tick_pending: std::sync::atomic::AtomicBool::new(false), viewer_dispatches: Default::default(), parked: Default::default() });
+        let pool = Arc::new(OwnerPool { schedulers, sessions, row_lanes: (0..count).map(|_| Arc::default()).collect(), mailboxes: (0..count).map(|_| Mailbox::default()).collect(), program_mailbox: Mailbox::default(), frames: Default::default(), program, runner, session_calls: Default::default(), session_free: Default::default(), calls: Default::default(), id: NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), tick_pending: std::sync::atomic::AtomicBool::new(false), viewer_dispatches: Default::default(), parked: Default::default(), lock_path: Default::default() });
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, schedulers = count, "program-wide rows run on owner kernels (EXEC-CONC-10)");
-        // An end waits in a session scheduler's mailbox for its lane to be free (EXEC-DIST-9): the lane's release wakes it.
-        for (index, scheduler) in pool.schedulers.iter().enumerate().take(pool.sessions) {
+        self.lane.count_lock_path(Arc::clone(&pool.lock_path));
+        // A scheduler's messages, and a row kernel's frames', wait in their mailboxes for its lane to be free (EXEC-DIST-9,
+        // P-058 slice 1): its release wakes them.
+        for (index, scheduler) in pool.schedulers.iter().enumerate() {
+            scheduler.lane.count_lock_path(Arc::clone(&pool.lock_path));
             let woken = Arc::downgrade(&pool);
+            let rows = index >= pool.sessions;
             scheduler.lane.on_free(Box::new(move || {
                 if let Some(pool) = woken.upgrade() {
                     pool.wake_mailbox(Some(index));
+                    if rows {
+                        pool.wake_frames_on(index);
+                    }
                 }
             }));
         }
@@ -1872,7 +1958,8 @@ impl RuntimeKernel {
                 return Ok(UnitOwner::Send(pool, owner));
             }
             // A thread that holds the callee's own lane (a dispatch it started under it) would wait on itself.
-            if self.calls_owners(&pool) && !pool.lane_held_here(owner) {
+            let calls = self.calls_owners(&pool);
+            if calls && !pool.lane_held_here(owner) {
                 return Ok(UnitOwner::Call(pool, owner));
             }
             if self.nested_in_place(&pool) {
@@ -1880,9 +1967,11 @@ impl RuntimeKernel {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
                 return Err(KernelError::NestedCrossing(edge));
             }
+            pool.lock_path.note(if calls { super::lane::LockPath::HeldLaneFallback } else { super::lane::LockPath::ForeignStep });
             return Ok(UnitOwner::Here(Some(pool.owner_turn(owner)?)));
         }
         if frame_work {
+            pool.lock_path.note(super::lane::LockPath::ForeignStep);
             return Ok(UnitOwner::Here(Some(pool.owner_turn(None)?)));
         }
         let own_row = row.is_some_and(|row| row != crate::process_result::RUNTIME_SINGLETON) && self.scheduled_rows(trait_name);
@@ -1938,6 +2027,14 @@ impl RuntimeKernel {
             (Some(pool), Some(index)) => pool.owner_turn(Some(index)).map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// Each lock path site class's running total for this program (all zero before a pool serves it).
+    pub(crate) fn lock_path_tables(&self) -> Vec<(&'static str, usize)> {
+        super::lane::LockPath::ALL
+            .iter()
+            .map(|site| (site.table(), self.owners.get().map_or(0, |pool| usize::try_from(pool.lock_path.count(*site)).unwrap_or(usize::MAX))))
+            .collect()
     }
 
     /// The calls sent to row kernels and not yet answered, and the callers waiting on one.
@@ -2348,5 +2445,142 @@ mod store_ask_frame_tests {
         assert_eq!(kernel.owner_call_counts(), (0, 1));
         drop(pending);
         assert_eq!(kernel.owner_call_counts(), (0, 0));
+    }
+
+    use super::super::lane::LockPath;
+
+    fn lock_path(kernel: &RuntimeKernel, site: LockPath) -> u64 {
+        kernel.owners.get().map_or(0, |pool| pool.lock_path.count(site))
+    }
+
+    fn until(what: &str, ready: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "never reached: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    // P-058 slice 0: a thread that runs no owner's message taking an owner kernel's lane is a host entry, counted once
+    // however often it re-enters.
+    #[test]
+    fn a_host_threads_entry_into_an_owner_kernels_lane_is_counted_once() {
+        let kernel = keyed_rows();
+        let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
+        let before = lock_path(&kernel, LockPath::HostEntry);
+        {
+            let _outer = owner.lane.enter(None).unwrap();
+            let _inner = owner.lane.enter(None).unwrap();
+        }
+        drop(kernel.lane.enter(None).unwrap());
+        assert_eq!(lock_path(&kernel, LockPath::HostEntry), before + 2);
+    }
+
+    // Slice 0: a row kernel stepping another row kernel's row in place is a foreign step; a session kernel's call to the
+    // row's kernel is none.
+    #[test]
+    fn a_row_kernel_stepping_another_row_kernels_row_counts_a_foreign_step_and_a_call_counts_none() {
+        let kernel = keyed_rows();
+        let row_kernel = kernel.owner_of_site("Line", "k1");
+        let elsewhere = (0..512).map(|i| format!("r{i}")).find(|row| !Arc::ptr_eq(&kernel.owner_of_site("Line", row), &row_kernel)).expect("a row on another row kernel");
+        let (steps, fallbacks) = (lock_path(&kernel, LockPath::ForeignStep), lock_path(&kernel, LockPath::HeldLaneFallback));
+        {
+            let _lane = row_kernel.lane.enter(None).unwrap();
+            assert!(matches!(row_kernel.unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Here(Some(_))));
+        }
+        assert_eq!(lock_path(&kernel, LockPath::ForeignStep), steps + 1);
+        let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
+        {
+            let _lane = owner.lane.enter(None).unwrap();
+            assert!(matches!(owner.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+        }
+        assert_eq!(lock_path(&kernel, LockPath::ForeignStep), steps + 1, "a call counted as a foreign step");
+        assert_eq!(lock_path(&kernel, LockPath::HeldLaneFallback), fallbacks);
+    }
+
+    // Slice 0: a session kernel's outermost turn on a thread that already holds the program's lane steps the program's
+    // singleton in place instead of calling: a held-lane fallback, not a foreign step.
+    #[test]
+    fn a_turn_holding_the_callees_lane_counts_a_held_lane_fallback() {
+        let kernel = keyed_rows();
+        let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
+        let (steps, fallbacks) = (lock_path(&kernel, LockPath::ForeignStep), lock_path(&kernel, LockPath::HeldLaneFallback));
+        let _program = kernel.lane.enter(None).unwrap();
+        let _session = owner.lane.enter(None).unwrap();
+        let turn = owner.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap();
+        assert!(matches!(turn, UnitOwner::Here(Some(_))));
+        assert_eq!(lock_path(&kernel, LockPath::HeldLaneFallback), fallbacks + 1);
+        assert_eq!(lock_path(&kernel, LockPath::ForeignStep), steps);
+    }
+
+    /// A runnable whose one turn takes `kernel`'s lane and lets it go.
+    struct EntersLane {
+        kernel: Arc<RuntimeKernel>,
+        done: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Runnable for EntersLane {
+        fn turn(&self) -> TurnEnd {
+            drop(self.kernel.lane.enter(None));
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            TurnEnd::Empty
+        }
+
+        fn label(&self) -> String {
+            "enters-lane".to_string()
+        }
+
+        fn abandoned(&self) {}
+    }
+
+    // Slice 0: a scheduler thread waiting for an owner kernel's lane another holder has is a lane wait.
+    #[test]
+    fn a_scheduler_thread_waiting_for_an_owner_kernels_lane_counts_a_lane_wait() {
+        let kernel = keyed_rows();
+        let row_kernel = kernel.owner_of_site("Line", "k1");
+        let before = lock_path(&kernel, LockPath::LaneWait);
+        let held = row_kernel.lane.enter(None).unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let run: super::super::scheduler::Ready = Arc::new(EntersLane { kernel: Arc::clone(&row_kernel), done: Arc::clone(&done) });
+        assert!(super::super::scheduler::Schedulers::shared().enqueue(run, 0).is_ok(), "no scheduler thread runs");
+        until("the scheduler thread waits for the lane", || row_kernel.lane.waiting() == 1);
+        assert_eq!(lock_path(&kernel, LockPath::LaneWait), before + 1);
+        drop(held);
+        until("the scheduler thread took the lane and let it go", || done.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(lock_path(&kernel, LockPath::LaneWait), before + 1);
+    }
+
+    fn idle_holding(pool: &OwnerPool, to: Option<usize>, messages: usize) -> bool {
+        let held = pool.mailbox(to).queue.lock();
+        !held.1 && held.0.len() == messages
+    }
+
+    // P-058 slice 1: a row kernel's message whose lane another holds stays in the mailbox, the mailbox idle and no thread
+    // waiting on the lane; the lane's release runs it.
+    #[test]
+    fn a_message_for_a_kernel_whose_lane_is_held_waits_in_its_mailbox_and_runs_once_the_lane_is_free() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(&kernel.owner_pool().expect("a served program has a pool"));
+        let to = Some(pool.sessions);
+        let lane = Arc::clone(&pool.schedulers[pool.sessions].lane);
+        let held = lane.enter(None).unwrap();
+        pool.send(to, tick_message());
+        until("the message is postponed", || idle_holding(&pool, to, 1));
+        assert_eq!(lane.waiting(), 0, "the message waits on the lane, not in its mailbox");
+        drop(held);
+        until("the message ran once the lane was freed", || idle_holding(&pool, to, 0));
+    }
+
+    // Control: the program's mailbox is not postponed by its lane (host threads queue on it in arrival order): its message
+    // is taken and waits on the lane.
+    #[test]
+    fn control_a_program_message_whose_lane_is_held_waits_on_the_lane() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(&kernel.owner_pool().expect("a served program has a pool"));
+        let held = kernel.lane.enter(None).unwrap();
+        pool.send(None, tick_message());
+        until("the program's message waits on its lane", || kernel.lane.waiting() == 1);
+        drop(held);
+        until("the message ran once the lane was freed", || idle_holding(&pool, None, 0) && kernel.lane.waiting() == 0);
     }
 }

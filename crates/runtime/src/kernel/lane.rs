@@ -40,6 +40,49 @@ struct LaneState {
     /// Times a waiting entry woke to look at the lane.
     #[cfg(test)]
     wakes: usize,
+    /// The thread whose mailbox message was picked to take the lane next: other mailboxes postpone theirs until it has
+    /// entered or its message ended.
+    reserved: Option<ThreadId>,
+}
+
+/// One site class of the lock path (P-058), counted per program as a running total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockPath {
+    /// A thread that runs no owner's message (a host's request, worker or timer thread) took an owner kernel's lane.
+    HostEntry,
+    /// One owner's turn stepped another owner's state under that owner's turn.
+    ForeignStep,
+    /// A scheduler thread waited for an owner kernel's lane another holder had.
+    LaneWait,
+    /// A turn that would have called another owner stepped it in place because this thread already held its lane.
+    HeldLaneFallback,
+}
+
+impl LockPath {
+    pub(crate) const ALL: [LockPath; 4] = [LockPath::HostEntry, LockPath::ForeignStep, LockPath::LaneWait, LockPath::HeldLaneFallback];
+
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            LockPath::HostEntry => "lockPathHostEntries",
+            LockPath::ForeignStep => "lockPathForeignSteps",
+            LockPath::LaneWait => "lockPathLaneWaits",
+            LockPath::HeldLaneFallback => "lockPathHeldLaneFallbacks",
+        }
+    }
+}
+
+/// A program's lock path counts, one running total per [`LockPath`].
+#[derive(Default)]
+pub(crate) struct LockPathCounts([std::sync::atomic::AtomicU64; 4]);
+
+impl LockPathCounts {
+    pub(crate) fn note(&self, site: LockPath) {
+        self.0[site as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn count(&self, site: LockPath) -> u64 {
+        self.0[site as usize].load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// What one lane's turns cost: entries, the ones that waited, and nanoseconds waited, held, and held while parked on
@@ -68,9 +111,54 @@ pub(crate) struct DispatchLane {
     state: Mutex<LaneState>,
     /// Told, outside the lane's lock, each time the lane is left free with nobody waiting.
     freed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Set on an owner kernel's lane: where its entries and waits on the lock path are counted.
+    counts: std::sync::OnceLock<Arc<LockPathCounts>>,
 }
 
 impl DispatchLane {
+    /// Count this owner kernel's lane's host entries and scheduler waits in `counts`.
+    pub(crate) fn count_lock_path(&self, counts: Arc<LockPathCounts>) {
+        let _ = self.counts.set(counts);
+    }
+
+    fn note(&self, site: LockPath) {
+        if let Some(counts) = self.counts.get() {
+            counts.note(site);
+        }
+    }
+
+    /// Hold the lane, when it is free now, for the mailbox message this thread is about to run, so another mailbox's
+    /// message does not take it first; never waits. Ends at this thread's next entry or at [`Self::unreserve`].
+    pub(crate) fn try_reserve(&self) -> bool {
+        let mut s = self.state.lock();
+        if s.held || !s.waiting.is_empty() || s.serving != s.next || s.reserved.is_some() {
+            return false;
+        }
+        s.reserved = Some(orbital_core_base::sync::current_thread());
+        true
+    }
+
+    /// The message this thread reserved the lane for has ended: a reservation it never took is given up, and the
+    /// mailboxes it postponed are told the lane is free.
+    pub(crate) fn unreserve(&self) {
+        let mut s = self.state.lock();
+        if s.reserved != Some(orbital_core_base::sync::current_thread()) {
+            return;
+        }
+        s.reserved = None;
+        let free = !s.held && s.waiting.is_empty();
+        drop(s);
+        if free {
+            self.tell_freed();
+        }
+    }
+
+    fn take_reservation(s: &mut LaneState) {
+        if s.reserved == Some(orbital_core_base::sync::current_thread()) {
+            s.reserved = None;
+        }
+    }
+
     /// Run `freed` each time the lane is left free with nobody waiting (an owner's mailbox holding work that waits for it).
     pub(crate) fn on_free(&self, freed: Box<dyn Fn() + Send + Sync>) {
         let _ = self.freed.set(freed);
@@ -112,10 +200,10 @@ impl DispatchLane {
         self.state.lock().stats
     }
 
-    /// Whether no dispatch holds the lane, running or parked, and none waits for it.
+    /// Whether no dispatch holds the lane, running or parked, none waits for it and no mailbox message is picked to take it.
     pub(crate) fn free(&self) -> bool {
         let s = self.state.lock();
-        !s.held && s.waiting.is_empty()
+        !s.held && s.waiting.is_empty() && s.reserved.is_none()
     }
 
     /// Take the lane only when it is free now; never waits.
@@ -123,6 +211,10 @@ impl DispatchLane {
         let mut s = self.state.lock();
         if s.held || !s.waiting.is_empty() || s.serving != s.next {
             return None;
+        }
+        Self::take_reservation(&mut s);
+        if !super::scheduler::on_scheduler_thread() {
+            self.note(LockPath::HostEntry);
         }
         let ticket = s.next;
         s.next += 1;
@@ -176,6 +268,9 @@ impl DispatchLane {
         if s.held || s.serving != ticket {
             let since = clock_ns();
             let turn = Arc::new(Condvar::default());
+            if super::scheduler::on_scheduler_thread() {
+                self.note(LockPath::LaneWait);
+            }
             s.waiting.insert(ticket, turn.clone());
             let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::Lane);
             while s.held || s.serving != ticket {
@@ -188,6 +283,10 @@ impl DispatchLane {
             s.waiting.remove(&ticket);
             s.stats.waits += 1;
             s.stats.waited_ns += clock_ns().saturating_sub(since);
+        }
+        Self::take_reservation(&mut s);
+        if !super::scheduler::on_scheduler_thread() {
+            self.note(LockPath::HostEntry);
         }
         s.stats.entries += 1;
         s.held_at = clock_ns();
