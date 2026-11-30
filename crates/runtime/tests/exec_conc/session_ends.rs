@@ -1,0 +1,246 @@
+//! EXEC-DIST-9 / EXEC-CONC-10 (G-CROSS-686): a session's end is a message to its scheduler's mailbox, run in that owner's
+//! turn after the dispatch in hand; whoever asks for it (a dropped stream, an ended request, the host) returns at once.
+//! Order is decided by a controlled schedule; a bounded wait only says that something which must end did end.
+
+use super::owner_kernels::served_with;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::{RequestSession, RuntimeKernel};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const BOUND: Duration = Duration::from_secs(30);
+
+/// A viewer's `View`: `TOUCH` marks its row.
+fn viewers() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "viewers", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "mark", "type": "string", "default": "" }] },
+        "traits": [{ "name": "View", "linkedEntity": "Note",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "TOUCH", "effects": [["set", "@entity.mark", "touched"]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
+    .unwrap()
+}
+
+fn unserved(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
+    Arc::new(crate::support::TestKernel::server().register(schema))
+}
+
+fn until(what: &str, ready: impl Fn() -> bool) {
+    assert!(within_bound(ready), "never reached: {what}");
+}
+
+fn within_bound(ready: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + BOUND;
+    while !ready() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// `View`'s `TOUCH` in `session`: its row's mark once stepped, `None` when it did not step.
+fn touch(kernel: &RuntimeKernel, session: &str) -> Option<String> {
+    let _viewer = kernel.enter_session(session);
+    let outcomes = kernel.dispatch("View", None, "TOUCH", Value::Null).ok()?;
+    let (_, result) = outcomes.iter().find(|(name, result)| name == "View" && result.executed)?;
+    let entity: serde_json::Value = serde_json::to_value(result.entity_data.to_value()).ok()?;
+    entity["mark"].as_str().map(str::to_string)
+}
+
+fn touch_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<Option<String>> {
+    let (kernel, session) = (Arc::clone(kernel), session.to_string());
+    std::thread::spawn(move || touch(&kernel, &session))
+}
+
+fn free_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<()> {
+    let (kernel, session) = (Arc::clone(kernel), session.to_string());
+    std::thread::spawn(move || kernel.free_session(&session))
+}
+
+fn view_state(kernel: &RuntimeKernel, session: &str) -> Option<String> {
+    let _viewer = kernel.enter_session(session);
+    kernel.get_state("View", None).map(|state| state.current_state)
+}
+
+fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"]
+        .as_f64()
+        .unwrap() as u64
+}
+
+/// A session other than `of` whose dispatches run on `of`'s session kernel.
+fn neighbour_of(kernel: &RuntimeKernel, of: &str) -> String {
+    let owner = kernel.viewer_owner(of).expect("a served program has session kernels");
+    (0..512).map(|i| format!("b{i}")).find(|b| kernel.viewer_owner(b).is_some_and(|other| Arc::ptr_eq(&other, &owner))).expect("a session on the same kernel")
+}
+
+/// `session`'s `TOUCH` held by the schedule inside its unit on its session kernel.
+fn held_in_its_unit(kernel: &Arc<RuntimeKernel>, session: &str) -> (Arc<Schedule>, std::thread::JoinHandle<Option<String>>) {
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    let holder = touch_on_a_thread(kernel, session);
+    let held = schedule.await_parked(1);
+    assert!(held[0].starts_with("scheduler-") && held[0].ends_with(":unit-begin"), "{session}'s dispatch is held inside its unit on its scheduler: {held:?}");
+    (schedule, holder)
+}
+
+fn ended_whole(kernel: &RuntimeKernel, session: &str) {
+    until(&format!("{session}'s end ran"), || !kernel.owner_work_in_flight() && view_state(kernel, session).is_none());
+    assert!(kernel.session_ended(session), "{session} is not marked ended");
+    assert!(!kernel.frame_sessions().contains(&session.to_string()), "{session}'s frames outlived its end");
+    assert!(kernel.admit_request(Some(session), false, true).is_err(), "a request to the ended {session} was admitted");
+}
+
+// G-CROSS-686: ending a session never waits on another session's dispatch that holds their shared scheduler: the caller
+// returns at once, requests to the session are refused from then on, and the end runs once that dispatch's unit is done.
+#[test]
+fn ending_a_session_whose_scheduler_another_sessions_dispatch_holds_returns_at_once_and_ends_it_after_that_dispatch() {
+    let kernel = served_with(viewers());
+    let neighbour = neighbour_of(&kernel, "tab-a");
+    assert_eq!(touch(&kernel, &neighbour).as_deref(), Some("touched"));
+    let (schedule, holder) = held_in_its_unit(&kernel, "tab-a");
+    let freeing = free_on_a_thread(&kernel, &neighbour);
+    let returned = within_bound(|| freeing.is_finished());
+    let refused = returned && kernel.admit_request(Some(neighbour.as_str()), false, true).is_err();
+    schedule.run_free();
+    assert!(returned, "free_session({neighbour}) waited {BOUND:?} on tab-a's unit on their shared scheduler");
+    assert!(refused, "a request to {neighbour} was admitted after its end was asked for");
+    freeing.join().unwrap();
+    assert_eq!(holder.join().unwrap().as_deref(), Some("touched"), "tab-a's dispatch did not end whole");
+    ended_whole(&kernel, &neighbour);
+    assert!(table(&kernel, "endedSessions") >= 1);
+    assert!(!kernel.session_ended("tab-a"), "the other session ended too");
+    assert_eq!(view_state(&kernel, "tab-a").as_deref(), Some("idle"), "the other session lost its state");
+}
+
+// Control: with no owners served there is no mailbox: the session ends in place, before free_session returns.
+#[test]
+fn control_an_unserved_kernel_ends_the_session_in_place() {
+    let kernel = unserved(viewers());
+    assert_eq!(touch(&kernel, "tab-b").as_deref(), Some("touched"));
+    kernel.free_session("tab-b");
+    assert!(kernel.session_ended("tab-b"));
+    assert_eq!(view_state(&kernel, "tab-b"), None, "the session's state outlived free_session");
+}
+
+// Control: on a served kernel with nothing running on the session's scheduler, the end runs promptly.
+#[test]
+fn control_a_session_ended_with_its_scheduler_idle_is_ended_promptly() {
+    let kernel = served_with(viewers());
+    assert_eq!(touch(&kernel, "tab-b").as_deref(), Some("touched"));
+    kernel.free_session("tab-b");
+    ended_whole(&kernel, "tab-b");
+}
+
+// A session's end asked for while its own dispatch is inside a unit waits for that dispatch: the dispatch ends as it would
+// have with no end asked for, and the session ends after it.
+#[test]
+fn a_session_ended_while_its_own_dispatch_is_held_ends_after_that_dispatch_whose_outcome_is_unchanged() {
+    let kernel = served_with(viewers());
+    let (schedule, holder) = held_in_its_unit(&kernel, "tab-a");
+    let freeing = free_on_a_thread(&kernel, "tab-a");
+    let returned = within_bound(|| freeing.is_finished());
+    let still_running = !holder.is_finished();
+    schedule.run_free();
+    assert!(returned, "free_session(tab-a) waited {BOUND:?} on its own held dispatch");
+    assert!(still_running, "the session's held dispatch ended before its unit was let go");
+    freeing.join().unwrap();
+    assert_eq!(holder.join().unwrap().as_deref(), Some("touched"), "the session's dispatch in hand did not end as it would have");
+    ended_whole(&kernel, "tab-a");
+}
+
+// A mount that arrives while a session's end waits for its turn does not overtake it: the end runs, then the mount revives
+// the session with the traits it held, as a mount after an ended session does; the end, already run, frees nothing more.
+#[test]
+fn a_mount_arriving_while_the_sessions_end_waits_runs_after_the_end_and_revives_it() {
+    let kernel = served_with(viewers());
+    let neighbour = neighbour_of(&kernel, "tab-a");
+    assert_eq!(touch(&kernel, &neighbour).as_deref(), Some("touched"));
+    let (schedule, holder) = held_in_its_unit(&kernel, "tab-a");
+    let freeing = free_on_a_thread(&kernel, &neighbour);
+    let returned = within_bound(|| freeing.is_finished());
+    let mount = {
+        let (kernel, session) = (Arc::clone(&kernel), neighbour.clone());
+        std::thread::spawn(move || match kernel.admit_request(Some(session.as_str()), true, true) {
+            Ok(RequestSession::Client { restored, .. }) => Ok(restored.into_iter().collect::<Vec<String>>()),
+            Ok(_) => Err("the mount was not admitted into its client's session".to_string()),
+            Err(ended) => Err(ended.to_string()),
+        })
+    };
+    let owner = kernel.viewer_owner(&neighbour).expect("a served program has session kernels");
+    until("the mount was admitted or waits for the session's turn", || mount.is_finished() || owner.dispatches_waiting() >= 1);
+    let overtook = mount.is_finished();
+    schedule.run_free();
+    assert!(returned, "free_session({neighbour}) waited {BOUND:?} on tab-a's unit");
+    assert!(!overtook, "the mount was admitted into {neighbour} before its end had run");
+    freeing.join().unwrap();
+    holder.join().unwrap();
+    assert_eq!(mount.join().unwrap(), Ok(vec!["View".to_string()]), "the mount did not revive the ended session with the traits it held");
+    until("every message ran", || !kernel.owner_work_in_flight());
+    assert!(!kernel.session_ended(&neighbour), "the end ran after the mount and ended the revived session");
+}
+
+/// A viewer's `Chain`: `GO` starts a chain of `n + 1` steps of `STEP`, each its own unit, so a scheduler turn yields
+/// inside it and keeps the lane between its turns; `POKE` steps once.
+fn chains() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "viewer-chains", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": "Chain", "linkedEntity": "Note",
+            "emits": [{ "event": "STEP", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "running" }, { "name": "finished" }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "POKE" },
+                { "from": "idle", "to": "running", "event": "GO", "effects": [["emit", "STEP", { "n": "@payload.n" }]] },
+                { "from": "running", "to": "running", "event": "STEP", "guard": [">", "@payload.n", 0], "effects": [["emit", "STEP", { "n": ["-", "@payload.n", 1] }]] },
+                { "from": "running", "to": "finished", "event": "STEP", "guard": ["=", "@payload.n", 0] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Chain" }] }] }] }))
+    .unwrap()
+}
+
+fn chain_state(kernel: &RuntimeKernel, session: &str) -> Option<String> {
+    let _viewer = kernel.enter_session(session);
+    kernel.get_state("Chain", None).map(|state| state.current_state)
+}
+
+// EXEC-DIST-9 / P5-1b: a session's end asked for while another session's long chain on the same scheduler is between
+// its yielded turns (the chain keeps the lane; its rest is at the front of the mailbox) waits for the chain, never blocking
+// the worker that must run the chain's rest: the chain finishes, then the session ends, and nothing hangs.
+#[test]
+fn an_end_asked_while_another_sessions_chain_is_between_yielded_turns_runs_after_the_chain_and_nothing_hangs() {
+    use orbital_core_runtime::kernel::owners::UNITS_PER_TURN;
+    let kernel = served_with(chains());
+    let neighbour = neighbour_of(&kernel, "tab-a");
+    {
+        let _viewer = kernel.enter_session(&neighbour);
+        kernel.dispatch("Chain", None, "POKE", Value::Null).expect("the neighbour's session is set up");
+    }
+    let chain = {
+        let kernel = Arc::clone(&kernel);
+        std::thread::spawn(move || {
+            let _viewer = kernel.enter_session("tab-a");
+            kernel.dispatch("Chain", None, "GO", from_json_value(&json!({ "n": 20 * UNITS_PER_TURN })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
+        })
+    };
+    until("tab-a's chain is running", || chain_state(&kernel, "tab-a").as_deref() == Some("running"));
+    let freeing = free_on_a_thread(&kernel, &neighbour);
+    assert!(within_bound(|| freeing.is_finished()), "free_session({neighbour}) waited {BOUND:?} on tab-a's chain");
+    freeing.join().unwrap();
+    let ended_first = chain_state(&kernel, &neighbour).is_none() && chain_state(&kernel, "tab-a").as_deref() == Some("running");
+    assert!(!ended_first, "{neighbour} ended while tab-a's chain still held their scheduler between turns");
+    let chained = within_bound(|| chain.is_finished());
+    assert!(chained, "tab-a's chain never finished after {neighbour}'s end was asked for: the end blocked the worker its rest needs");
+    assert_eq!(chain.join().unwrap(), Ok(()), "tab-a's chain did not end whole");
+    assert_eq!(chain_state(&kernel, "tab-a").as_deref(), Some("finished"));
+    until(&format!("{neighbour}'s end ran"), || !kernel.owner_work_in_flight() && chain_state(&kernel, &neighbour).is_none());
+    assert!(kernel.session_ended(&neighbour));
+    assert!(!kernel.session_ended("tab-a"), "the chain's session ended too");
+}

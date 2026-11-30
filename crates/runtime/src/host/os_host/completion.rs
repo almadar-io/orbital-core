@@ -588,6 +588,7 @@ pub struct ParkedCompletion {
 pub struct ParkedScope {
     _asker: Option<crate::kernel::AskerGuard>,
     _session: Option<crate::kernel::SessionGuard>,
+    _identity: Option<crate::kernel::RunIdentityGuard>,
 }
 
 /// Who asked for a deferred key: the client and session of the dispatch that deferred it.
@@ -604,6 +605,8 @@ pub struct Requester {
     /// The store ask whose driver frame made the ask (EXEC-STORE-4): its completion is that driver's work, a message
     /// to the frame, and answers the ask's call; it reads no viewer.
     pub store_frame: Option<String>,
+    /// Who the dispatch that made the ask steps as (EXEC-FIELD-3): its completion starts as it.
+    pub(crate) identity: Option<Arc<crate::kernel::RunIdentity>>,
 }
 
 /// Each deferred key's requester, whether the key is a stream (kept until a new ask reuses the key), and the lineage
@@ -718,11 +721,12 @@ impl DispatchScope {
             (None, Some(dispatch)) => Some(Arc::clone(dispatch)),
             _ => None,
         };
-        let same = session == self.requester.session && asker.is_none() && self.requester.store_frame.is_none();
+        let identity = self.kernel.upgrade().and_then(|kernel| kernel.ask_identity(key));
+        let same = session == self.requester.session && asker.is_none() && self.requester.store_frame.is_none() && identity.as_ref().map(Arc::as_ptr) == self.requester.identity.as_ref().map(Arc::as_ptr);
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id: self.requester.client_id.clone(), session, lineage: self.requester.lineage.clone(), asker, store_frame: None })
+        Arc::new(Requester { client_id: self.requester.client_id.clone(), session, lineage: self.requester.lineage.clone(), asker, store_frame: None, identity })
     }
 
     /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
@@ -774,6 +778,14 @@ enum TurnReport {
     Owned { site: CallSite, event: String },
     /// A store driver's pass: its call lands, parks or fails.
     StorePass(crate::kernel::owners::PassCall),
+    /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits for the result.
+    Viewer(Box<ViewerTurn>),
+}
+
+/// What a viewer's dispatch keeps across its turns: where its result goes, and the thread state each turn runs in.
+struct ViewerTurn {
+    reply: crate::kernel::viewer_dispatch::ViewerReplyTo,
+    thread: crate::kernel::viewer_dispatch::ViewerThread,
 }
 
 impl HeldTurn {
@@ -788,9 +800,22 @@ impl HeldTurn {
         }
     }
 
+    fn viewer_thread(&self) -> Option<crate::kernel::viewer_dispatch::ViewerThread> {
+        match &self.end {
+            Some(TurnReport::Viewer(turn)) => Some(turn.thread.clone()),
+            _ => None,
+        }
+    }
+
+    /// A viewer's dispatch's scope ends before its caller hears the result, as it does when the caller drives it.
     fn finish(mut self, kernel: &RuntimeKernel, result: Result<DispatchOutcomes, DispatchError>) {
-        if let Some(end) = self.end.take() {
-            self.report(Some(kernel), end, result);
+        match self.end.take() {
+            Some(TurnReport::Viewer(turn)) => {
+                drop(self);
+                turn.reply.send(result);
+            }
+            Some(end) => self.report(Some(kernel), end, result),
+            None => {}
         }
     }
 
@@ -806,6 +831,7 @@ impl HeldTurn {
                     }
                 }
             },
+            TurnReport::Viewer(turn) => turn.reply.send(result),
         }
     }
 }
@@ -828,6 +854,7 @@ impl TurnReport {
         match self {
             TurnReport::Owned { site, event } => format!("{}:{event}", site.trait_name),
             TurnReport::StorePass(call) => format!("store-pass:{}", call.0.key()),
+            TurnReport::Viewer(turn) => format!("viewer:{}", turn.thread.session.as_deref().or(turn.thread.asker.as_deref()).unwrap_or("program")),
         }
     }
 }
@@ -955,7 +982,8 @@ impl KernelCompletionSink {
         let kernel = self.kernel.upgrade()?;
         let session = parked.requester.session.as_ref().map(|session| kernel.enter_session(session));
         let asker = parked.requester.asker.is_some().then(|| kernel.enter_asker(parked.requester.asker.clone()));
-        Some(ParkedScope { _asker: asker, _session: session })
+        let identity = parked.requester.identity.clone().map(|identity| kernel.enter_run_identity(identity));
+        Some(ParkedScope { _asker: asker, _session: session, _identity: identity })
     }
 
     /// A held completion's run, made by its runner: told as a completion this sink dispatched is told.
@@ -984,6 +1012,7 @@ impl KernelCompletionSink {
             lineage,
             asker: None,
             store_frame: None,
+            identity: None,
         }))
     }
 
@@ -1141,8 +1170,23 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
             return;
         };
         let mut held = *held;
+        let _viewer = held.viewer_thread().zip(self.kernel.upgrade()).map(|(thread, program)| program.enter_viewer_thread(&thread));
         held.scope.enter_thread();
         match kernel.resume(continuation, Vec::new()) {
+            Err(error) => held.finish(kernel, Err(error)),
+            Ok(progress) => self.turn(kernel, progress, held),
+        }
+    }
+
+    /// A viewer's dispatch sent to its session's owner (P5-3), started and driven as the host's request thread drove it:
+    /// in the viewer's thread state, in a scope for the viewer's tab and route mount, its asks answered with this sink's
+    /// answerer, one bounded turn at a time.
+    fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo) {
+        let _viewer = self.kernel.upgrade().map(|program| program.enter_viewer_thread(&thread));
+        let crate::kernel::viewer_dispatch::ViewerDispatch { client_id, lineage, start, .. } = dispatch;
+        let scope = self.begin_dispatch_in(client_id.as_deref(), lineage);
+        let held = HeldTurn { scope, end: Some(TurnReport::Viewer(Box::new(ViewerTurn { reply, thread }))), kernel: self.kernel.clone(), done: Arc::clone(&self.done) };
+        match start() {
             Err(error) => held.finish(kernel, Err(error)),
             Ok(progress) => self.turn(kernel, progress, held),
         }
@@ -1209,8 +1253,8 @@ impl KernelCompletionSink {
         };
         let mut held = held;
         held.scope.leave_thread();
-        let (what, frame) = (held.what(), held.frame());
-        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what };
+        let (what, frame, viewer) = (held.what(), held.frame(), matches!(held.end, Some(TurnReport::Viewer(_))));
+        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer };
         let sent = match frame {
             Some(frame) => kernel.continue_frame_turn(&frame, turn),
             None => kernel.continue_owner_turn(turn),
@@ -1400,7 +1444,7 @@ fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Ar
     if requester.session.is_none() || !kernel.program_wide(&site.trait_name) {
         return requester;
     }
-    Arc::new(Requester { client_id: requester.client_id.clone(), session: None, lineage: requester.lineage.clone(), asker: requester.asker.clone().or_else(|| requester.session.clone()), store_frame: requester.store_frame.clone() })
+    Arc::new(Requester { client_id: requester.client_id.clone(), session: None, lineage: requester.lineage.clone(), asker: requester.asker.clone().or_else(|| requester.session.clone()), store_frame: requester.store_frame.clone(), identity: requester.identity.clone() })
 }
 
 impl KernelCompletionSink {
@@ -1477,6 +1521,8 @@ impl KernelCompletionSink {
         let _session = requester.session.as_ref().map(|session| kernel.enter_session(session));
         // A completion stepping in the program session for a viewer's ask reads that viewer as who asked (EXEC-FIELD-3).
         let _asker = requester.asker.is_some().then(|| kernel.enter_asker(requester.asker.clone()));
+        // It starts as the dispatch that made the ask (EXEC-FIELD-3), whoever the session is signed in as now.
+        let _identity = requester.identity.clone().map(|identity| kernel.enter_run_identity(identity));
         let scope = self.scope(requester.clone());
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
         let delivered = kernel.dispatch_route(site, key, event, payload, failed, &answer);
@@ -1668,7 +1714,7 @@ mod tests {
             kernel: std::sync::Weak::new(),
             ended: Arc::default(),
             owners: Arc::default(),
-            requester: Arc::new(Requester { client_id: Some("c".to_string()), session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None }),
+            requester: Arc::new(Requester { client_id: Some("c".to_string()), session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None, identity: None }),
             requesters: Default::default(),
             opened: Default::default(),
             ends: true,
@@ -1707,7 +1753,7 @@ mod tests {
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {
-        Requester { client_id: None, session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None }
+        Requester { client_id: None, session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None, identity: None }
     }
 
     // A session whose viewer a program-session ask is still running for is not quiet: freeing it would drop the identity

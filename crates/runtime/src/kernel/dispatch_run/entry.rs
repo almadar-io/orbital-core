@@ -398,16 +398,16 @@ impl RuntimeKernel {
     /// dispatch of their own, the kernel waits until every ask they deferred, and every ask those asks' completions
     /// and dispatches deferred, has settled, and only then the seeds run. `drive` starts one dispatch and runs it to its
     /// end, begun in the lineage it is given (`None`: the one the caller runs in), so the host's scope for it is open
-    /// before the dispatch steps.
+    /// before the dispatch steps. Each start owns what it reads, so the host may run it on another thread (P5-3).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn run_route_mount<E>(
-        &self,
+        self: &Arc<Self>,
         route: Option<&str>,
         seeds: &[MountSeed],
         entity_id: Option<&str>,
         payload: Value,
         mut drive: impl for<'s> FnMut(
-            Box<dyn FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError> + 's>,
+            crate::kernel::viewer_dispatch::DispatchStart,
             Option<&'s std::sync::Arc<super::mount_barrier::MountLineage>>,
         ) -> Result<DispatchOutcomes, E>,
     ) -> Result<DispatchOutcomes, E> {
@@ -425,17 +425,21 @@ impl RuntimeKernel {
                 Ok(deliveries) => deliveries.unwrap_or_default(),
             },
         };
+        let (seeds, entity_id) = (seeds.to_vec(), entity_id.map(str::to_string));
         if announced.is_empty() {
-            return drive(Box::new(move || self.start_dispatch_mount(seeds, entity_id, payload)), None);
+            let kernel = Arc::clone(self);
+            return drive(Box::new(move || kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None);
         }
         let lineage = std::sync::Arc::new(super::mount_barrier::MountLineage::default());
         let mut outcomes = {
             let _announcing = Announcing::enter(&self.mount);
-            let announced = drive(Box::new(move || self.start_dispatch_announce(announced, entity_id)), Some(&lineage))?;
+            let (kernel, row) = (Arc::clone(self), entity_id.clone());
+            let announced = drive(Box::new(move || kernel.start_dispatch_announce(announced, row.as_deref())), Some(&lineage))?;
             lineage.wait_settled();
             announced
         };
-        outcomes.extend(drive(Box::new(move || self.start_dispatch_mount(seeds, entity_id, payload)), None)?);
+        let kernel = Arc::clone(self);
+        outcomes.extend(drive(Box::new(move || kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None)?);
         Ok(outcomes)
     }
 
@@ -485,6 +489,7 @@ impl RuntimeKernel {
         if let Some(owner) = continuation.owner.clone().filter(|owner| !std::ptr::eq(Arc::as_ptr(owner), self)) {
             return owner.resume(continuation, replies).map(|progress| Self::owned_by(progress, &owner));
         }
+        self.release_ask_identities(&continuation.pending);
         let lane = match continuation.lane.take() {
             Some(hold) => hold.resume(),
             None => self.enter_lane_for(None, continuation.run.context.session())?,
@@ -563,6 +568,8 @@ impl RuntimeKernel {
                     let event = continuation.run.parked_event();
                     continuation.lane = lane.park(event);
                 }
+                // The host answers these asks outside this drive: each keyed one is held as made by this run (EXEC-FIELD-3).
+                self.hold_ask_identities(continuation.run.context.identity(), &requests);
                 Ok(Progress::Await {
                     continuation,
                     requests,

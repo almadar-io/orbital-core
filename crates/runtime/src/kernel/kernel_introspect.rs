@@ -877,6 +877,9 @@ impl RuntimeKernel {
             ("sessionLives", session_lives),
             ("leftWaiting", left_waiting),
             ("unmountedAdmissions", self.session_lives.unmounted_admission_count()),
+            ("sessionsEnding", self.session_lives.ending_count()),
+            ("runIdentities", self.session_lives.run_identity_count()),
+            ("askIdentities", self.session_lives.ask_identity_count()),
             ("sessionThreads", session_threads),
             ("askerThreads", asker_threads),
             ("seamThreads", seam_threads),
@@ -962,6 +965,8 @@ impl RuntimeKernel {
         counted.push(("ownerDecidedLegs", self.owner_decided_legs()));
         counted.push(("yieldedTurns", self.yielded_turn_count()));
         counted.push(("unitStepsPeak", usize::try_from(self.unit_steps_peak()).unwrap_or(usize::MAX)));
+        let (viewer_open, viewer_queued, viewers_dispatching) = self.viewer_dispatch_counts();
+        counted.extend([("viewerDispatchesOpen", viewer_open), ("viewerDispatchesQueued", viewer_queued), ("viewerSessionsDispatching", viewers_dispatching)]);
         counted
     }
 

@@ -258,7 +258,7 @@ fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
 fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on() {
     let kernel = served_with(shared_counter());
     let _ = field(&kernel, Some("doomed"), "View", "answer");
-    let owner = kernel.viewer_owner("doomed").expect("a host serves the program's owners");
+    let _owner = kernel.viewer_owner("doomed").expect("a host serves the program's owners");
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
@@ -275,13 +275,14 @@ fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || kernel.free_session("doomed"))
     };
-    until("the free waits for the session owner's turn", || owner.dispatches_waiting() == 1);
-    assert!(!freeing.is_finished(), "the session was freed while its dispatch was inside a unit");
+    until("the free returns without waiting for the session owner's turn", || freeing.is_finished());
+    assert!({ let _viewer = kernel.enter_session("doomed"); kernel.get_state("View", None).is_some() }, "the session was freed while its dispatch was inside a unit");
     schedule.run_free();
     freeing.join().unwrap();
     let ran = running.join().unwrap();
     assert!(ran, "every dispatch of the freed session ended whole, none torn by the free");
     kernel.free_session("doomed");
+    until("the session's end ran", || !kernel.owner_work_in_flight());
     assert!(!kernel.frame_sessions().contains(&"doomed".to_string()), "the session is gone once freed");
     bump_from_sessions(&kernel, 2, 5);
     assert_eq!(field(&kernel, None, "Counter", "count"), json!(210.0), "the shared owner kept every bump, the freed session's included, and other sessions carry on");

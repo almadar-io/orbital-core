@@ -56,6 +56,10 @@ pub(super) struct SessionLives {
     unmounted_admissions: std::sync::atomic::AtomicUsize,
     /// Sessions whose end was asked for and has not run yet: its message waits for the session's scheduler's turn.
     ending: Mutex<HashSet<String>>,
+    /// Who each thread's run steps as while the thread drives it (EXEC-FIELD-3).
+    pub(super) run_identities: super::identity_session::RunIdentities,
+    /// Who each keyed ask of a parked dispatch was made as, from its park to its resume (EXEC-FIELD-3).
+    pub(super) ask_identities: super::identity_session::AskIdentities,
 }
 
 impl SessionLives {
@@ -67,12 +71,27 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, unmounted_admissions: std::sync::atomic::AtomicUsize::new(0), ending: Mutex::new(HashSet::new()) }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, unmounted_admissions: std::sync::atomic::AtomicUsize::new(0), ending: Mutex::new(HashSet::new()), run_identities: Arc::default(), ask_identities: Arc::default() }
     }
 
     /// Whether `session`'s end was asked for and has not run yet.
     pub(super) fn end_asked(&self, session: &str) -> bool {
         self.ending.lock().contains(session)
+    }
+
+    /// The sessions whose end was asked for and has not run yet.
+    pub(super) fn ending_count(&self) -> usize {
+        self.ending.lock().len()
+    }
+
+    /// The threads driving a run now, each holding its run's identity.
+    pub(super) fn run_identity_count(&self) -> usize {
+        self.run_identities.read().len()
+    }
+
+    /// The keyed asks of parked dispatches holding the identity they were made as.
+    pub(super) fn ask_identity_count(&self) -> usize {
+        self.ask_identities.read().len()
     }
 
     /// Ask for `session`'s end (EXEC-DIST-9): once a host serves owners it is a message to the session's scheduler, run
@@ -88,12 +107,13 @@ impl SessionLives {
     }
 
     /// End `session` if its end is still asked for, under the lives lock so a request is admitted before or after it.
-    pub(super) fn end_asked_for(&self, session: &str) {
+    fn end_asked_for(&self, session: &str) -> bool {
         let _lives = self.lives.lock();
         let asked = self.ending.lock().remove(session);
         if asked {
             self.free(session);
         }
+        asked
     }
 
     pub(super) fn unmounted_admission_count(&self) -> usize {
@@ -155,30 +175,23 @@ impl SessionLives {
         }
     }
 
-    /// Free every quiet session, each in its scheduler's turn (EXEC-CONC-10), taken holding no lock of these tables.
-    /// Inside the turn the session is checked again and freed under the lives lock, so a request is admitted either
-    /// before (it keeps the session) or after (it meets the ended session), never between.
+    /// Ask for the end of every quiet session (EXEC-DIST-9, EXEC-CONC-10): chosen and marked ending under the lives lock,
+    /// so a request is admitted either before (it keeps the session) or after (it is refused), never between. Each end is
+    /// a message to its session's scheduler; the thread that noticed the quiet waits on nothing.
     fn free_quiet(&self) {
         let quiet: Vec<String> = {
             let quiet = self.quiet_now();
-            let lives = self.lives.lock();
-            lives.iter().filter(|(session, life)| quiet(session.as_str(), *life)).map(|(session, _)| session.clone()).collect()
-        };
-        if quiet.is_empty() {
-            return;
-        }
-        let program = self.program.read().as_ref().and_then(std::sync::Weak::upgrade);
-        let served = program.as_ref().filter(|program| program.owners.get().is_some());
-        for session in quiet {
-            let owner = served.and_then(|program| program.viewer_owner(&session));
-            let _turn = owner.as_ref().and_then(|owner| owner.lane.enter(None).ok());
-            let still_quiet = self.quiet_now();
             let mut lives = self.lives.lock();
-            if !lives.get(&session).is_some_and(|life| still_quiet(session.as_str(), life)) {
-                continue;
+            let chosen: Vec<String> = lives.iter().filter(|(session, life)| quiet(session.as_str(), *life)).map(|(session, _)| session.clone()).collect();
+            let mut ending = self.ending.lock();
+            for session in &chosen {
+                lives.remove(session);
+                ending.insert(session.clone());
             }
-            lives.remove(&session);
-            self.free(&session);
+            chosen
+        };
+        for session in quiet {
+            self.request_end(&session);
         }
     }
 
@@ -187,6 +200,9 @@ impl SessionLives {
     /// request but a mount to a session this kernel never admitted is admitted and counted (G-CROSS-706).
     fn admit(&self, client: &str, mounting: bool) -> Result<std::collections::BTreeSet<String>, SessionEnded> {
         let mut lives = self.lives.lock();
+        if !mounting && self.end_asked(client) {
+            return Err(SessionEnded(client.to_string()));
+        }
         let restored = if self.ended.read().contains_key(client) {
             if !mounting {
                 return Err(SessionEnded(client.to_string()));
@@ -283,6 +299,9 @@ impl RuntimeKernel {
         let Some(client) = client else {
             return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session()) } else { RequestSession::Program });
         };
+        if mounting && self.session_lives.end_asked(client) {
+            self.end_session_in_turn(client);
+        }
         let restored = self.session_lives.admit(client, mounting)?;
         Ok(RequestSession::Client {
             active: SessionActive { lives: Arc::clone(&self.session_lives), session: client.to_string() },
@@ -306,6 +325,36 @@ impl RuntimeKernel {
     /// work it reported pending ends, and on each tick pass.
     pub fn free_quiet_sessions(&self) {
         self.session_lives.free_quiet();
+    }
+
+    /// Ask for `session`'s end (EXEC-DIST-9); `false` when it ended here, with no owners served.
+    pub(super) fn request_session_end(&self, session: &str) -> bool {
+        self.session_lives.request_end(session)
+    }
+
+    /// Run `session`'s asked-for end in its scheduler's turn (EXEC-DIST-9): the message its mailbox holds, or a mount that
+    /// must not overtake it. The turn is taken once no dispatch of the session waits on a call and the dispatch holding the
+    /// lane has ended, so the session's dispatch in hand ends first.
+    /// The end message `session`'s mailbox runs on this, its scheduler kernel: it takes the lane only if it is free now and
+    /// no dispatch of the session waits on a call, else answers `false` and is sent again; it never waits on the lane.
+    pub(super) fn end_session_now(&self, session: &str) -> bool {
+        let Some(_turn) = self.lane.try_enter() else { return false };
+        if self.session_waits_on_call(session) {
+            return false;
+        }
+        if self.session_lives.end_asked_for(session) {
+            self.forget_session_deadlines(session);
+        }
+        true
+    }
+
+    pub(super) fn end_session_in_turn(&self, session: &str) {
+        let owner = self.viewer_owner(session);
+        let kernel = owner.as_deref().unwrap_or(self);
+        let _turn = kernel.enter_lane_for(None, Some(session)).ok();
+        if self.session_lives.end_asked_for(session) {
+            self.forget_session_deadlines(session);
+        }
     }
 }
 
@@ -390,9 +439,9 @@ mod tests {
         let stepping = owner.lane.enter(None).unwrap();
         let freeing = std::thread::spawn(move || drop(stream));
         until("the stream's end neither waited for the owner's turn nor freed", || freeing.is_finished() || owner.lane.waiting() == 1);
-        assert!(!freeing.is_finished(), "the quiet path freed the session while its scheduler held its turn");
-        assert!(!kernel.session_ended("ana"), "the session ended inside its scheduler's turn");
+        assert_eq!(kernel.armed_rows(), 1, "the quiet path freed the session while its scheduler held its turn");
         drop(stepping);
+        until("the session's end ran in its scheduler's turn", || !kernel.owner_work_in_flight());
         freeing.join().unwrap();
         assert!(kernel.session_ended("ana"), "the session is freed once its scheduler's turn ends");
         assert_eq!(kernel.armed_rows(), 0);
@@ -547,6 +596,7 @@ mod tests {
         beat_ask_in(&kernel, "ana");
         assert_eq!(beat_in(&kernel, "ana"), (Some("asking".to_string()), None));
         kernel.free_session("ana");
+        until("the session's end ran", || !kernel.owner_work_in_flight());
         assert_eq!(beat_in(&kernel, "ana"), (None, None));
         send_pulse_and_drain(&kernel, "ana");
         assert_eq!(beat_in(&kernel, "ana"), (None, None), "the tick re-created the freed session's state");

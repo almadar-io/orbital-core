@@ -380,6 +380,7 @@ fn a_completion_for_a_freed_session_creates_nothing_for_it() {
     let asked = asked_in_session(&served, "s1");
     assert!(served.kernel.frame_sessions().contains(&"s1".to_string()), "the viewer's ask made its frame");
     served.kernel.free_session("s1");
+    until("the session's end ran", || !served.kernel.owner_work_in_flight());
     assert!(!served.kernel.frame_sessions().contains(&"s1".to_string()), "the free dropped the frame");
     complete_on_a_thread(&served, asked).join().unwrap();
     until("the session's owner drained its mailbox", || !served.kernel.owner_work_in_flight());

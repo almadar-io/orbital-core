@@ -66,9 +66,22 @@ pub(crate) fn clock_ns() -> u64 {
 #[derive(Default)]
 pub(crate) struct DispatchLane {
     state: Mutex<LaneState>,
+    /// Told, outside the lane's lock, each time the lane is left free with nobody waiting.
+    freed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl DispatchLane {
+    /// Run `freed` each time the lane is left free with nobody waiting (an owner's mailbox holding work that waits for it).
+    pub(crate) fn on_free(&self, freed: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.freed.set(freed);
+    }
+
+    fn tell_freed(&self) {
+        if let Some(freed) = self.freed.get() {
+            freed();
+        }
+    }
+
     /// Whether a dispatch is running on the lane now (held and not parked on an ask), or one waits for its turn.
     pub(crate) fn running(&self) -> bool {
         let s = self.state.lock();
@@ -97,6 +110,32 @@ impl DispatchLane {
     /// What this lane's turns have cost so far.
     pub(crate) fn turn_stats(&self) -> TurnStats {
         self.state.lock().stats
+    }
+
+    /// Whether no dispatch holds the lane, running or parked, and none waits for it.
+    pub(crate) fn free(&self) -> bool {
+        let s = self.state.lock();
+        !s.held && s.waiting.is_empty()
+    }
+
+    /// Take the lane only when it is free now; never waits.
+    pub(crate) fn try_enter(self: &Arc<Self>) -> Option<LaneGuard> {
+        let mut s = self.state.lock();
+        if s.held || !s.waiting.is_empty() || s.serving != s.next {
+            return None;
+        }
+        let ticket = s.next;
+        s.next += 1;
+        s.stats.entries += 1;
+        s.held_at = clock_ns();
+        s.held = true;
+        s.running_on = Some(orbital_core_base::sync::current_thread());
+        s.depth = 1;
+        Some(LaneGuard {
+            lane: Some(self.clone()),
+            turn: LaneTurn(ticket),
+            outer: true,
+        })
     }
 
     /// Take the lane in arrival order, or re-enter it as the holder `turn` names.
@@ -225,6 +264,11 @@ impl Drop for LaneGuard {
         s.depth -= 1;
         if s.depth == 0 && s.parked.is_none() {
             lane.release(&mut s);
+            let free = s.waiting.is_empty();
+            drop(s);
+            if free {
+                lane.tell_freed();
+            }
         }
     }
 }
@@ -288,6 +332,11 @@ impl Drop for LaneHold {
         let Some(lane) = self.lane.take() else { return };
         let mut s = lane.state.lock();
         lane.release(&mut s);
+        let free = s.waiting.is_empty();
+        drop(s);
+        if free {
+            lane.tell_freed();
+        }
     }
 }
 

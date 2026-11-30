@@ -194,7 +194,13 @@ impl Drop for Blocking {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use threads::{scheduler_tables, Schedulers};
+pub(crate) use threads::{on_scheduler_thread, scheduler_tables, Schedulers};
+
+/// Whether the calling thread is one of the process's scheduler threads.
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn on_scheduler_thread() -> bool {
+    false
+}
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod threads {
@@ -300,6 +306,11 @@ mod threads {
         }
         schedulers.block(id, kind);
         Held { counted: true, released: Some((schedulers, id)) }
+    }
+
+    /// Whether the calling thread is one of the process's scheduler threads.
+    pub(crate) fn on_scheduler_thread() -> bool {
+        ON.with(|on| on.borrow().is_some())
     }
 
     pub(super) fn unblock(held: &mut Held) {

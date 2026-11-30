@@ -126,6 +126,7 @@ mod guests;
 mod reply_wait;
 pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
+pub(crate) use identity_session::{RunIdentity, RunIdentityGuard};
 pub(crate) use guests::run_session as run_guest_session;
 mod guest_controls;
 pub mod dispatch_run;
@@ -1499,6 +1500,7 @@ mod view_record;
 mod browser_reads;
 mod deadlines;
 pub mod owners;
+pub mod viewer_dispatch;
 pub(crate) mod scheduler;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub mod schedule;

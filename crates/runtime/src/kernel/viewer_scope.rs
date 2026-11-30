@@ -20,6 +20,8 @@ pub(crate) struct RunContext {
     host: Option<super::owners::HostHandle>,
     /// The run steps one unit another owner called this kernel for: it is that owner's dispatch, not one of its own.
     called: bool,
+    /// Who the run steps as, fixed when it starts (EXEC-FIELD-3); a called unit steps as its caller.
+    identity: Arc<super::identity_session::RunIdentity>,
 }
 
 impl std::fmt::Debug for RunContext {
@@ -31,6 +33,7 @@ impl std::fmt::Debug for RunContext {
             .field("peak", &self.peak)
             .field("host", &self.host.is_some())
             .field("called", &self.called)
+            .field("identity", &self.identity)
             .finish()
     }
 }
@@ -73,12 +76,17 @@ impl RunContext {
     }
 
     /// The context of a unit another owner called this kernel for: the caller's viewer and host scope.
-    pub(crate) fn called(session: Option<Arc<str>>, asker: Option<Arc<str>>, host: Option<super::owners::HostHandle>) -> Self {
-        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host, called: true }
+    pub(crate) fn called(session: Option<Arc<str>>, asker: Option<Arc<str>>, host: Option<super::owners::HostHandle>, identity: Arc<super::identity_session::RunIdentity>) -> Self {
+        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host, called: true, identity }
     }
 
     pub(crate) fn is_called(&self) -> bool {
         self.called
+    }
+
+    /// Who the run steps as.
+    pub(crate) fn identity(&self) -> &Arc<super::identity_session::RunIdentity> {
+        &self.identity
     }
 }
 
@@ -91,12 +99,15 @@ pub(crate) struct ContextGuard {
     _viewer: Option<(SessionGuard, AskerGuard)>,
     _carried: CarriedGuard,
     _host: Option<super::owners::HostScopeTicket>,
+    _identity: super::identity_session::RunIdentityGuard,
 }
 
 impl RuntimeKernel {
     /// The context the calling thread starts a dispatch in.
     pub(super) fn starting_context(&self) -> RunContext {
-        RunContext { session: self.thread_session(), asker: self.thread_asker(), carried: std::sync::OnceLock::new(), peak: None, host: self.current_host_scope(), called: false }
+        let (session, asker) = (self.thread_session(), self.thread_asker());
+        let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
+        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host: self.current_host_scope(), called: false, identity }
     }
 
     /// Step in `context` from this thread until the guard drops. A thread already in it (the one that started the
@@ -111,7 +122,8 @@ impl RuntimeKernel {
             (session, self.enter_asker(context.asker.clone()))
         });
         let host = context.host.clone().map(|handle| self.open_host_scope(handle));
-        ContextGuard { _viewer: viewer, _carried: carried, _host: host }
+        let identity = self.enter_run_identity(Arc::clone(&context.identity));
+        ContextGuard { _viewer: viewer, _carried: carried, _host: host, _identity: identity }
     }
 
     /// Dispatch in `session` from this thread until the guard drops (EXEC-DIST-9): the frames this thread's dispatches
@@ -208,19 +220,18 @@ impl RuntimeKernel {
     }
 
     /// Free `session`'s trait states and frames and mark it ended (EXEC-DIST-9): a request but a mount to it is refused
-    /// until a mount revives it.
+    /// until a mount revives it. Once a host serves owners the end is a message to the session's scheduler, run in that
+    /// owner's turn after the dispatch in hand (EXEC-CONC-10); the caller returns at once.
     pub fn free_session(&self, session: &str) {
-        // A session's scheduler may be stepping it (EXEC-CONC-10): free it in that owner's turn.
-        let owner = self.viewer_owner(session);
-        let _turn = owner.as_ref().and_then(|owner| owner.lane.enter(None).ok());
-        self.session_lives.free(session);
-        self.forget_session_deadlines(session);
+        if !self.request_session_end(session) {
+            self.forget_session_deadlines(session);
+        }
     }
 
-    /// Whether `session` was freed and not revived since, or is a scratch session whose guard dropped: a scratch id is
-    /// never reused, so it needs no ended mark.
+    /// Whether `session` was freed and not revived since, or its end was asked for (its messages are dropped from then
+    /// on), or is a scratch session whose guard dropped: a scratch id is never reused, so it needs no ended mark.
     pub fn session_ended(&self, session: &str) -> bool {
-        self.sessions.ended_sessions.read().contains_key(session) || self.scratch_dropped(session)
+        self.sessions.ended_sessions.read().contains_key(session) || self.session_lives.end_asked(session) || self.scratch_dropped(session)
     }
 
     /// Whether `session` is a scratch id this kernel issued whose guard has dropped.

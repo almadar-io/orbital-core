@@ -752,6 +752,7 @@ impl RuntimeKernel {
             now: self.step.dispatch_now.read().unwrap_or_else(|| self.clock_now()),
             locale: self.step.dispatch_locale.read().clone(),
             host: self.current_host_scope(),
+            identity: self.run_identity(),
         };
         match self.call_owner(pool, to, called) {
             Ok(CalledReply { reply, visited: back }) => {
@@ -766,11 +767,12 @@ impl RuntimeKernel {
     /// under this kernel's lane, its asks answered by `runner` in the caller's host scope, and answer `call` with what
     /// it did.
     pub(crate) fn run_called_unit(&self, unit: CalledUnit, call: super::owners::OwnerCall, runner: &dyn super::owners::OwnerRunner) {
-        let CalledUnit { unit, creates, visited, session, asker, program, now, locale, host } = unit;
+        let CalledUnit { unit, creates, visited, session, asker, program, now, locale, host, identity } = unit;
+        let identity = identity.unwrap_or_else(|| self.starting_identity(asker.as_ref().or(session.as_ref())));
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered } = unit;
         let mut run = self.run_of(Vec::new());
-        run.context = Box::new(viewer_scope::RunContext::called(session, asker, host.clone()));
+        run.context = Box::new(viewer_scope::RunContext::called(session, asker, host.clone(), identity));
         run.locale = locale;
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
         run.seed = Some(SeedRun {
@@ -1117,6 +1119,8 @@ pub(crate) struct CalledUnit {
     now: f64,
     locale: Option<String>,
     host: Option<super::owners::HostHandle>,
+    /// Who the sender steps as (EXEC-FIELD-3): the callee steps as its caller.
+    identity: Option<Arc<identity_session::RunIdentity>>,
 }
 
 impl CalledUnit {

@@ -133,6 +133,10 @@ pub(crate) enum OwnerMessage {
     TickPass(TickPassFn, TickPassTicket),
     /// The rest of a cascade this owner's turn yielded (P5-1b): at the front of its mailbox, never refused by the bound.
     Continue(Box<YieldedTurn>),
+    /// The end of a session this scheduler runs (EXEC-DIST-9): run in the owner's turn, never refused by the bound.
+    EndSession { session: String },
+    /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3), run as its session's message; its caller waits.
+    Dispatch(Box<super::viewer_dispatch::ViewerMessage>),
 }
 
 pub use super::scheduler::UNITS_PER_TURN;
@@ -148,6 +152,8 @@ pub struct YieldedTurn {
     pub(crate) held: Box<dyn std::any::Any + Send>,
     /// `<trait>:<event>` of the message that began the cascade, or `store-pass:<key>`: its schedule point's tail.
     pub(crate) what: String,
+    /// The cascade is a viewer's dispatch sent to its session's owner (P5-3): its turns run as its first did.
+    pub(crate) viewer: bool,
 }
 
 impl YieldedTurn {
@@ -227,6 +233,8 @@ impl OwnerMessage {
             OwnerMessage::Call(unit, _) => format!("message:call:{}:{}", unit.trait_name(), unit.event()),
             OwnerMessage::TickPass(..) => "message:tick-pass".to_string(),
             OwnerMessage::Continue(turn) => format!("message:continue:{}", turn.what),
+            OwnerMessage::EndSession { session } => format!("message:end-session:{session}"),
+            OwnerMessage::Dispatch(_) => "message:dispatch".to_string(),
         }
     }
 }
@@ -431,12 +439,57 @@ pub trait OwnerRunner: Send + Sync {
     fn continue_turn(&self, _kernel: &RuntimeKernel, turn: YieldedTurn) {
         drop(turn);
     }
+    /// Run a viewer's dispatch sent to its session's owner (P5-3) as `thread`, its result to `reply`. A runner that drives
+    /// none drops it, which answers its caller with an error.
+    fn run_viewer_dispatch(&self, _kernel: &RuntimeKernel, dispatch: super::viewer_dispatch::ViewerDispatch, _thread: super::viewer_dispatch::ViewerThread, reply: super::viewer_dispatch::ViewerReplyTo) {
+        drop(dispatch);
+        drop(reply);
+    }
 }
 
 thread_local! {
     static DETACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FRAME_WORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    static MAILBOX_TURN: std::cell::Cell<Option<MailboxTurn>> = const { std::cell::Cell::new(None) };
+}
+
+/// The owner's mailbox message this thread runs: which pool's mailbox, whether its message is a viewer's dispatch that
+/// may give the mailbox up while it waits on a call, and whether it has.
+#[derive(Clone, Copy)]
+struct MailboxTurn {
+    pool: usize,
+    to: Option<usize>,
+    lendable: bool,
+    lent: bool,
+}
+
+/// This thread runs a mailbox message until the guard drops.
+struct InMailboxTurn(Option<MailboxTurn>);
+
+impl InMailboxTurn {
+    fn enter(turn: MailboxTurn) -> Self {
+        InMailboxTurn(MAILBOX_TURN.with(|held| held.replace(Some(turn))))
+    }
+
+    fn current() -> bool {
+        MAILBOX_TURN.with(|held| held.get().is_some())
+    }
+
+    /// Whether the message gave its mailbox up: another thread runs the mailbox now.
+    fn lent() -> bool {
+        MAILBOX_TURN.with(|held| held.get().is_some_and(|turn| turn.lent))
+    }
+}
+
+impl Drop for InMailboxTurn {
+    fn drop(&mut self) {
+        let outer = self.0;
+        MAILBOX_TURN.with(|held| held.set(outer));
+    }
 }
 
 /// This thread runs a store ask frame's message on the row kernel the frame's key chose until the guard drops: the
@@ -603,6 +656,8 @@ pub(crate) struct OwnerPool {
     id: u64,
     /// A tick pass is queued on the program's mailbox or running.
     tick_pending: std::sync::atomic::AtomicBool,
+    /// Viewers' dispatches sent to session kernels and not answered, and the viewers with one running (P5-3).
+    viewer_dispatches: super::viewer_dispatch::ViewerBook,
 }
 
 /// Each session's dispatches waiting on a call, and the dispatches waiting for such a session's turn.
@@ -781,8 +836,10 @@ impl OwnerPool {
     /// A message `to`'s full mailbox refuses: reported, and a call answered with the refusal.
     fn refuse(to: Option<usize>, message: OwnerMessage) {
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %message.point(), bound = MAILBOX_BOUND, "an owner's mailbox is full: the message is refused");
-        if let OwnerMessage::Call(_, call) = message {
-            call.answer(Err(refused_call()));
+        match message {
+            OwnerMessage::Call(_, call) => call.answer(Err(refused_call())),
+            OwnerMessage::Dispatch(message) => message.reply.send(Err(crate::resumable::DispatchError::Kernel(refused_call()))),
+            _ => {}
         }
     }
 
@@ -796,6 +853,17 @@ impl OwnerPool {
             if start {
                 self.start(to);
             }
+        }
+    }
+
+    /// Start a drain of `to`'s mailbox when it is idle and holds messages.
+    fn wake_mailbox(self: &Arc<Self>, to: Option<usize>) {
+        let start = {
+            let mut held = self.mailbox(to).queue.lock();
+            !held.0.is_empty() && !std::mem::replace(&mut held.1, true)
+        };
+        if start {
+            self.start(to);
         }
     }
 
@@ -1001,16 +1069,48 @@ impl OwnerPool {
             held.1 || !held.0.is_empty()
         }) || self.schedulers.iter().chain(self.program.upgrade().as_ref()).any(|kernel| kernel.lane.running())
             || self.row_lanes.iter().any(|lane| lane.running())
+            || self.viewer_dispatches.open() > 0
     }
 
     /// The first message of `queue` in arrival order that can run now: a completion whose asking dispatch is still open
     /// is postponed and keeps its place ahead of later arrivals (Erlang's selective receive).
-    fn runnable_at(&self, queue: &VecDeque<OwnerMessage>, runner: Option<&Arc<dyn OwnerRunner>>) -> Option<usize> {
+    fn runnable_at(&self, to: Option<usize>, queue: &VecDeque<OwnerMessage>, runner: Option<&Arc<dyn OwnerRunner>>) -> Option<usize> {
         queue.iter().position(|message| match (message, runner) {
             (OwnerMessage::Completion(completion), Some(runner)) => !runner.completion_waits(&completion.key),
             (OwnerMessage::Tick { session: Some(session), .. }, _) => !self.session_waits(session),
+            // An end waits while any dispatch holds this kernel's lane, running or parked between yielded turns: it never blocks
+            // the worker that must run that dispatch's rest (EXEC-DIST-9).
+            (OwnerMessage::EndSession { session }, _) => !self.session_waits(session) && !self.viewer_dispatches.active(session) && self.kernel(to).is_none_or(|kernel| kernel.lane.free()),
+            // A viewer's dispatch waits while another of the same viewer's runs (owner 2026-11-30, Q1).
+            (OwnerMessage::Dispatch(message), _) => !self.session_waits(&message.viewer) && !self.viewer_dispatches.active(&message.viewer),
             _ => true,
         })
+    }
+
+    /// `message`, taken from its mailbox to run: a viewer's dispatch marks its viewer as running one until it ends.
+    fn started(&self, mut message: OwnerMessage) -> OwnerMessage {
+        if let OwnerMessage::Dispatch(dispatch) = &mut message {
+            dispatch.reply.active = Some(self.viewer_dispatches.activate(&dispatch.viewer, self.program.clone()));
+        }
+        message
+    }
+
+    /// The viewer's dispatch running `to`'s message on this thread waits on a call: the mailbox goes on without it, on
+    /// another scheduler thread, when it holds a message that can run now.
+    fn lend_turn(self: &Arc<Self>, to: Option<usize>) {
+        let runner = self.runner.upgrade();
+        let start = {
+            let mut held = self.mailbox(to).queue.lock();
+            if self.runnable_at(to, &held.0, runner.as_ref()).is_some() {
+                true
+            } else {
+                held.1 = false;
+                false
+            }
+        };
+        if start {
+            self.start(to);
+        }
     }
 
     /// Run up to `budget` of `to`'s messages, each the first that can run now ([`Self::runnable_at`]); answers whether
@@ -1020,8 +1120,8 @@ impl OwnerPool {
             let runner = self.runner.upgrade();
             let next = {
                 let mut held = self.mailbox(to).queue.lock();
-                match self.runnable_at(&held.0, runner.as_ref()).and_then(|at| held.0.remove(at)) {
-                    Some(message) => message,
+                match self.runnable_at(to, &held.0, runner.as_ref()).and_then(|at| held.0.remove(at)) {
+                    Some(message) => self.started(message),
                     None => {
                         held.1 = false;
                         return TurnEnd::Empty;
@@ -1031,14 +1131,22 @@ impl OwnerPool {
             let (Some(kernel), Some(runner)) = (self.kernel(to), runner) else { continue };
             super::scheduler::note_message();
             let point = next.point();
+            let lendable = matches!(&next, OwnerMessage::Dispatch(_)) || matches!(&next, OwnerMessage::Continue(turn) if turn.viewer);
+            let in_turn = InMailboxTurn::enter(MailboxTurn { pool: self as *const Self as usize, to, lendable, lent: false });
             // A message that panics is dropped, a call's caller answered with the crash, and the mailbox goes on (R3).
             if let Err(cause) = contained(|| Self::run_message(&kernel, &*runner, next)) {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, cause = %cause, "crashed: an owner's message panicked; it is dropped and the mailbox goes on");
             }
+            let lent = InMailboxTurn::lent();
+            drop(in_turn);
+            // The message gave its mailbox up while it waited on a call: another thread runs the mailbox now.
+            if lent {
+                return TurnEnd::Empty;
+            }
         }
         let runner = self.runner.upgrade();
         let mut held = self.mailbox(to).queue.lock();
-        if self.runnable_at(&held.0, runner.as_ref()).is_some() {
+        if self.runnable_at(to, &held.0, runner.as_ref()).is_some() {
             return TurnEnd::More;
         }
         held.1 = false;
@@ -1054,6 +1162,27 @@ impl OwnerPool {
                 kernel.schedule_note("message:tick-pass");
                 pass();
                 drop(ticket);
+                return;
+            }
+            // A viewer's dispatch runs as the host's request thread ran it, in the viewer's own thread state: not in place,
+            // its own detachment, bounded turns (P5-3).
+            OwnerMessage::Dispatch(message) => {
+                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                kernel.schedule_note("message:dispatch");
+                let _turn = super::scheduler::TurnBudget::arm(UNITS_PER_TURN);
+                let super::viewer_dispatch::ViewerMessage { dispatch, thread, reply, .. } = *message;
+                runner.run_viewer_dispatch(kernel, dispatch, thread, reply);
+                return;
+            }
+            OwnerMessage::Continue(turn) if turn.viewer => {
+                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                kernel.schedule_note(&format!("message:continue:{}", turn.what));
+                if turn.session_ended(kernel) {
+                    tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of a viewer's dispatch for an ended session dropped");
+                    return;
+                }
+                let _turn = super::scheduler::TurnBudget::arm(UNITS_PER_TURN);
+                runner.continue_turn(kernel, *turn);
                 return;
             }
             other => other,
@@ -1099,7 +1228,13 @@ impl OwnerPool {
                     let started = kernel.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
                 }
-                OwnerMessage::TickPass(..) => return,
+                OwnerMessage::TickPass(..) | OwnerMessage::Dispatch(_) => return,
+                OwnerMessage::EndSession { session } => {
+                    if !kernel.end_session_now(&session) {
+                        kernel.send_end_session(&session);
+                    }
+                    return;
+                }
             };
             match started {
                 ((trait_name, row, event), Ok(progress)) => runner.run_owned(kernel, (&trait_name, &row, &event), progress),
@@ -1264,6 +1399,25 @@ impl RuntimeKernel {
         self.owners.get().is_some_and(|pool| pool.busy())
     }
 
+    /// Send `session`'s end to its scheduler's mailbox (EXEC-DIST-9), past the bound: an end is never refused. `false`
+    /// when no owners are served: it ends where it is.
+    pub(crate) fn send_end_session(&self, session: &str) -> bool {
+        let Some(pool) = self.owner_pool() else { return false };
+        if pool.runner.upgrade().is_none() {
+            return false;
+        }
+        let to = Some(pool.session_scheduler(session));
+        let start = {
+            let mut held = pool.mailbox(to).queue.lock();
+            held.0.push_back(OwnerMessage::EndSession { session: session.to_string() });
+            !std::mem::replace(&mut held.1, true)
+        };
+        if start {
+            pool.start(to);
+        }
+        true
+    }
+
     /// A host's tick timer fired (P-058 P5-2): its `pass` is sent to the program's mailbox and run by a scheduler thread,
     /// so the timer's thread runs no kernel code. A pass still queued or running is not queued again, so a slow pass
     /// never piles passes up. With no owners served the pass runs here, as the timer ran it before.
@@ -1305,7 +1459,65 @@ impl RuntimeKernel {
     pub(crate) fn keep_session_turn(&self, session: Option<&str>) -> Option<SessionCallTurn> {
         let (Some(session), Some(_), Some(pool)) = (session, self.owner_index, self.owners.get()) else { return None };
         *pool.session_calls.lock().waiting.entry(session.to_string()).or_insert(0) += 1;
+        self.lend_mailbox_turn();
         Some(SessionCallTurn { pool: Arc::clone(pool), session: session.to_string() })
+    }
+
+    /// A viewer's dispatch run as this session kernel's message gives the kernel's mailbox up while it waits on a call,
+    /// as it gives the kernel's lane up (owner 2026-11-30, Q1): the mailbox goes on with other sessions' messages on
+    /// another scheduler thread, and this thread finishes the dispatch after the reply.
+    fn lend_mailbox_turn(&self) {
+        let (Some(pool), Some(index)) = (self.owners.get(), self.owner_index) else { return };
+        let Some(mut turn) = MAILBOX_TURN.with(std::cell::Cell::get) else { return };
+        if !turn.lendable || turn.lent || turn.to != Some(index) || turn.pool != Arc::as_ptr(pool) as usize {
+            return;
+        }
+        turn.lent = true;
+        MAILBOX_TURN.with(|held| held.set(Some(turn)));
+        pool.lend_turn(Some(index));
+    }
+
+    /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3, owner 2026-11-30 night, R1): sent to the mailbox
+    /// of the session kernel the viewer's dispatches run on, and run there by a scheduler thread in the viewer's session,
+    /// asker and detachment and in the host's per-thread state; the caller waits on the reply. Answered back to run where
+    /// it is on a kernel no host serves owners for, on a scheduler thread or inside any owner's message, inside a store
+    /// frame's work or a store driver's run, for a thread with no viewer, and for one that holds a lane (a dispatch
+    /// nested in place).
+    pub fn send_viewer_dispatch(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        if self.owner_index.is_some()
+            || super::scheduler::on_scheduler_thread()
+            || InMailboxTurn::current()
+            || StepsInPlace::current()
+            || FrameWork::current()
+            || self.on_seam()
+            || self.lane.holder_here().is_some()
+        {
+            return Err(dispatch);
+        }
+        let (session, asker) = (self.thread_session(), self.thread_asker());
+        let Some(viewer) = session.clone().or_else(|| asker.clone()) else { return Err(dispatch) };
+        let Some(pool) = self.owner_pool() else { return Err(dispatch) };
+        let to = pool.session_scheduler(&viewer);
+        if pool.lane_held_here(Some(to)) {
+            return Err(dispatch);
+        }
+        let thread = super::viewer_dispatch::ViewerThread { session, asker, detached: DetachedScope::current(), host: dispatch.host.take(), identity: self.run_identity() };
+        let (reply, waiting) = pool.viewer_dispatches.reply_to();
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %owner_label(Some(to)), "owner:viewer-dispatch");
+        pool.send(Some(to), OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: viewer.to_string(), reply })));
+        Ok(waiting)
+    }
+
+    /// Viewers' dispatches sent and not answered, those still waiting in a mailbox, and the viewers with one running.
+    pub(crate) fn viewer_dispatch_counts(&self) -> (usize, usize, usize) {
+        self.owners.get().map_or((0, 0, 0), |pool| {
+            let queued = pool
+                .mailboxes
+                .iter()
+                .map(|mailbox| mailbox.queue.lock().0.iter().filter(|message| matches!(message, OwnerMessage::Dispatch(_))).count())
+                .sum();
+            (pool.viewer_dispatches.open(), queued, pool.viewer_dispatches.active_count())
+        })
     }
 
     /// Whether a dispatch of `session` waits on a call: that session's completions and ticks wait in its mailbox.
@@ -1342,8 +1554,17 @@ impl RuntimeKernel {
         let schedulers = (0..count)
             .map(|index| Arc::new(Self::assemble(self.effect_executor.environment(), Arc::clone(&self.entity_source), self.config.clone(), Some(self), Some(index))))
             .collect();
-        let pool = Arc::new(OwnerPool { schedulers, sessions, row_lanes: (0..count).map(|_| Arc::default()).collect(), mailboxes: (0..count).map(|_| Mailbox::default()).collect(), program_mailbox: Mailbox::default(), frames: Default::default(), program, runner, session_calls: Default::default(), session_free: Default::default(), calls: Default::default(), id: NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), tick_pending: std::sync::atomic::AtomicBool::new(false) });
+        let pool = Arc::new(OwnerPool { schedulers, sessions, row_lanes: (0..count).map(|_| Arc::default()).collect(), mailboxes: (0..count).map(|_| Mailbox::default()).collect(), program_mailbox: Mailbox::default(), frames: Default::default(), program, runner, session_calls: Default::default(), session_free: Default::default(), calls: Default::default(), id: NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), tick_pending: std::sync::atomic::AtomicBool::new(false), viewer_dispatches: Default::default() });
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, schedulers = count, "program-wide rows run on owner kernels (EXEC-CONC-10)");
+        // An end waits in a session scheduler's mailbox for its lane to be free (EXEC-DIST-9): the lane's release wakes it.
+        for (index, scheduler) in pool.schedulers.iter().enumerate().take(pool.sessions) {
+            let woken = Arc::downgrade(&pool);
+            scheduler.lane.on_free(Box::new(move || {
+                if let Some(pool) = woken.upgrade() {
+                    pool.wake_mailbox(Some(index));
+                }
+            }));
+        }
         let woken = Arc::downgrade(&pool);
         self.keyed_parks.on_settled(Box::new(move || {
             if let Some(pool) = woken.upgrade() {

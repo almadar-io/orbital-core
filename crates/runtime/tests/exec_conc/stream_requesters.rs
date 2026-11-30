@@ -159,6 +159,7 @@ fn a_freed_sessions_stream_leaves_no_requester_behind() {
     book_stream(&served, Some("v1"), "feed", source);
     assert_eq!(stream_requesters(&served), before + 1, "the viewer's stream is booked");
     served.kernel.free_session("v1");
+    until("the session's end ran", || !served.kernel.owner_work_in_flight());
     assert!(served.kernel.session_ended("v1"));
     assert_eq!(stream_requesters(&served), before, "the ended session's stream requester was kept");
 }
