@@ -32,7 +32,7 @@ pub(crate) struct TlsSockets {
     open: Mutex<HashMap<i64, TlsSocket>>,
     parks: Mutex<HashMap<i64, Parks>>,
     pending: Mutex<HashMap<String, PendingTls>>,
-    overlay: Mutex<Option<Overlay>>,
+    overlays: Mutex<HashMap<std::thread::ThreadId, Overlay>>,
     live: Mutex<HashMap<i64, Live>>,
     rebuilds: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -71,9 +71,9 @@ struct Delta {
     consumed: usize,
 }
 
-/// What one pass of one dispatch step changed.
+/// What one pass of one dispatch step changed, kept per thread: owner kernels run passes on several threads at once.
+#[derive(Default)]
 struct Overlay {
-    thread: std::thread::ThreadId,
     opened: HashMap<i64, TlsSocket>,
     deltas: HashMap<i64, Delta>,
     closed: HashSet<i64>,
@@ -82,20 +82,26 @@ struct Overlay {
 
 impl TlsSockets {
     pub(crate) fn begin_pass(&self) {
-        *self.overlay.lock() = Some(Overlay {
-            thread: std::thread::current().id(),
-            opened: HashMap::new(),
-            deltas: HashMap::new(),
-            closed: HashSet::new(),
-            live: HashMap::new(),
-        });
+        let replaced = self
+            .overlays
+            .lock()
+            .insert(std::thread::current().id(), Overlay::default());
+        tracing::debug!(thread = ?std::thread::current().id(), replaced_open = ?replaced.map(|o| o.opened.keys().copied().collect::<Vec<_>>()), "tls pass begun");
     }
 
     /// End the pass; a pass that ended its step commits what it changed.
     pub(crate) fn end_pass(&self, complete: bool) {
-        let Some(overlay) = self.overlay.lock().take() else {
+        let Some(overlay) = self.overlays.lock().remove(&std::thread::current().id()) else {
             return;
         };
+        tracing::debug!(
+            thread = ?std::thread::current().id(),
+            complete,
+            opened = ?overlay.opened.keys().collect::<Vec<_>>(),
+            changed = ?overlay.deltas.keys().collect::<Vec<_>>(),
+            closed = ?overlay.closed,
+            "tls pass ended"
+        );
         if !complete {
             return;
         }
@@ -121,10 +127,8 @@ impl TlsSockets {
 
     /// The transcript length and delivered byte count of `sock`'s session as this pass sees it.
     fn state(&self, sock: i64) -> Option<(usize, usize)> {
-        let overlay = self.overlay.lock();
-        let mine = overlay
-            .as_ref()
-            .filter(|o| o.thread == std::thread::current().id());
+        let overlays = self.overlays.lock();
+        let mine = overlays.get(&std::thread::current().id());
         if mine.is_some_and(|o| o.closed.contains(&sock)) {
             return None;
         }
@@ -132,7 +136,15 @@ impl TlsSockets {
             Some(socket) => (socket.transcript.len(), socket.consumed),
             None => {
                 let open = self.open.lock();
-                let socket = open.get(&sock)?;
+                let Some(socket) = open.get(&sock) else {
+                    let elsewhere: Vec<_> = overlays
+                        .iter()
+                        .filter(|(_, o)| o.opened.contains_key(&sock))
+                        .map(|(thread, _)| format!("{thread:?}"))
+                        .collect();
+                    tracing::debug!(sock, thread = ?std::thread::current().id(), in_pass = mine.is_some(), ?elsewhere, "tls socket not open here");
+                    return None;
+                };
                 (socket.transcript.len(), socket.consumed)
             }
         };
@@ -145,18 +157,15 @@ impl TlsSockets {
 
     /// The kept session of `sock` when it reflects exactly `len` events and `consumed` bytes.
     fn take_live(&self, sock: i64, len: usize, consumed: usize) -> Option<TlsStream> {
-        let mut overlay = self.overlay.lock();
-        let kept = match overlay
-            .as_mut()
-            .filter(|o| o.thread == std::thread::current().id())
-        {
+        let mut overlays = self.overlays.lock();
+        let in_pass = overlays.contains_key(&std::thread::current().id());
+        let kept = match overlays.get_mut(&std::thread::current().id()) {
             Some(mine) => mine
                 .live
                 .remove(&sock)
                 .or_else(|| self.live.lock().remove(&sock)),
             None => self.live.lock().remove(&sock),
         };
-        let in_pass = overlay.is_some();
         match kept {
             Some(live) if live.len == len && live.consumed == consumed => Some(live.stream),
             other => {
@@ -194,11 +203,8 @@ impl TlsSockets {
         }
         tracing::debug!(sock, len, consumed, "tls session kept");
         let live = Live { stream, len, consumed };
-        let mut overlay = self.overlay.lock();
-        match overlay
-            .as_mut()
-            .filter(|o| o.thread == std::thread::current().id())
-        {
+        let mut overlays = self.overlays.lock();
+        match overlays.get_mut(&std::thread::current().id()) {
             Some(mine) => {
                 mine.live.insert(sock, live);
             }
@@ -233,10 +239,8 @@ impl TlsSockets {
     }
 
     fn snapshot(&self, sock: i64) -> Option<TlsSocket> {
-        let overlay = self.overlay.lock();
-        let mine = overlay
-            .as_ref()
-            .filter(|o| o.thread == std::thread::current().id());
+        let overlays = self.overlays.lock();
+        let mine = overlays.get(&std::thread::current().id());
         if mine.is_some_and(|o| o.closed.contains(&sock)) {
             return None;
         }
@@ -256,27 +260,23 @@ impl TlsSockets {
     }
 
     fn register(&self, sock: i64, socket: TlsSocket) {
-        let mut overlay = self.overlay.lock();
-        match overlay
-            .as_mut()
-            .filter(|o| o.thread == std::thread::current().id())
-        {
+        let mut overlays = self.overlays.lock();
+        match overlays.get_mut(&std::thread::current().id()) {
             Some(mine) => {
+                tracing::debug!(sock, thread = ?std::thread::current().id(), "tls socket opened in the pass");
                 mine.closed.remove(&sock);
                 mine.opened.insert(sock, socket);
             }
             None => {
+                tracing::debug!(sock, thread = ?std::thread::current().id(), "tls socket opened outside a pass");
                 self.open.lock().insert(sock, socket);
             }
         }
     }
 
     fn record(&self, sock: i64, events: &[Recorded], consumed: usize) {
-        let mut overlay = self.overlay.lock();
-        match overlay
-            .as_mut()
-            .filter(|o| o.thread == std::thread::current().id())
-        {
+        let mut overlays = self.overlays.lock();
+        match overlays.get_mut(&std::thread::current().id()) {
             Some(mine) => {
                 let delta = mine.deltas.entry(sock).or_default();
                 delta.events.extend_from_slice(events);
@@ -292,11 +292,8 @@ impl TlsSockets {
     }
 
     fn forget(&self, sock: i64) {
-        let mut overlay = self.overlay.lock();
-        match overlay
-            .as_mut()
-            .filter(|o| o.thread == std::thread::current().id())
-        {
+        let mut overlays = self.overlays.lock();
+        match overlays.get_mut(&std::thread::current().id()) {
             Some(mine) => {
                 mine.opened.remove(&sock);
                 mine.deltas.remove(&sock);
@@ -1174,6 +1171,69 @@ mod tests {
     use crate::resumable::{IoAnswer, IoReply, IoRequest};
     use crate::tls::stream::tests::{FakeServer, CERT, NOW};
     use serde_json::{json, Value as Json};
+
+    fn bare_socket() -> TlsSocket {
+        TlsSocket {
+            host: "example.test".into(),
+            roots: RootCertStore::empty(),
+            alpn: Vec::new(),
+            seed: [0; 32],
+            now: 0,
+            transcript: Vec::new(),
+            consumed: 0,
+        }
+    }
+
+    fn committed_consumed(sockets: &TlsSockets, sock: i64) -> usize {
+        sockets.open.lock().get(&sock).map(|s| s.consumed).unwrap_or(usize::MAX)
+    }
+
+    #[test]
+    fn a_pass_on_another_thread_does_not_drop_this_pass_s_session_changes() {
+        let sockets = TlsSockets::default();
+        sockets.register(7, bare_socket());
+        let start = std::sync::Barrier::new(2);
+        let other_begun = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sockets.begin_pass();
+                sockets.record(7, &[], 5);
+                start.wait();
+                other_begun.wait();
+                sockets.end_pass(true);
+            });
+            start.wait();
+            sockets.begin_pass();
+            other_begun.wait();
+        });
+        assert_eq!(committed_consumed(&sockets, 7), 5);
+        sockets.end_pass(true);
+        assert_eq!(committed_consumed(&sockets, 7), 5);
+    }
+
+    #[test]
+    fn control_an_abandoned_pass_commits_nothing_while_another_thread_s_pass_runs() {
+        let sockets = TlsSockets::default();
+        sockets.register(7, bare_socket());
+        let start = std::sync::Barrier::new(2);
+        let other_begun = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sockets.begin_pass();
+                sockets.record(7, &[], 5);
+                start.wait();
+                other_begun.wait();
+                sockets.end_pass(false);
+            });
+            start.wait();
+            sockets.begin_pass();
+            sockets.record(7, &[], 3);
+            other_begun.wait();
+        });
+        assert_eq!(committed_consumed(&sockets, 7), 0);
+        sockets.end_pass(true);
+        assert_eq!(committed_consumed(&sockets, 7), 3);
+    }
 
     fn pem() -> String {
         let body = codec::base64_encode(CERT);

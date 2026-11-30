@@ -91,6 +91,7 @@ impl RuntimeKernel {
             if let Some(leg) = c.store.take() {
                 let StoreLeg { ask, driver, seed, wait } = *leg;
                 if let Some(key) = wait.shared_key() {
+                    tracing::debug!(ask = %ask.key, shared = %key, ready = wait.ready(), "store-leg: follower driven");
                     if !wait.ready() {
                         if wait.park_follower() {
                             c.store = Some(Box::new(StoreLeg { ask, driver, seed, wait }));
@@ -105,7 +106,11 @@ impl RuntimeKernel {
                     continue;
                 }
                 let outcomes = match driver {
-                    None => wait.take_reply().unwrap_or_default(),
+                    None => {
+                        let reply = wait.take_reply();
+                        tracing::debug!(ask = %ask.key, has_reply = reply.is_some(), open_work = wait.has_open_work(), "store-leg: resumed after its driver's work");
+                        reply.unwrap_or_default()
+                    }
                     Some(driver) => {
                         let driven = {
                             let _leg = wait.enter();
@@ -122,6 +127,7 @@ impl RuntimeKernel {
                                 return Ok(Progress::Await { continuation: c, requests });
                             }
                             Ok(Progress::Done(outcomes)) => {
+                                tracing::debug!(ask = %ask.key, open_work = wait.has_open_work(), replied = super::store_park::carries_reply(&ask.key, &outcomes), "store-leg: driver run done");
                                 if wait.has_open_work() && !super::store_park::carries_reply(&ask.key, &outcomes) {
                                     c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, wait }));
                                     return Ok(Progress::Await { continuation: c, requests: Vec::new() });
@@ -154,8 +160,12 @@ impl RuntimeKernel {
                     .run_step_reading(journal, std::mem::take(&mut c.reads), || {
                         self.unit(&mut c.run)
                     });
+            let pass_committed = end.pending.is_empty() && end.store_asks.is_empty() && end.diverged.is_none();
             #[cfg(feature = "wire-drivers")]
-            self.tls_end_pass(end.pending.is_empty() && end.store_asks.is_empty() && end.diverged.is_none());
+            self.tls_end_pass(pass_committed);
+            if pass_committed {
+                crate::kernel::mount_barrier::release_held();
+            }
             let committed = self.suspended_commit.write().take();
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
             match replay {

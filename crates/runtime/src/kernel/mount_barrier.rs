@@ -116,6 +116,21 @@ impl Drop for LineageTicket {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<MountLineage>>> = const { RefCell::new(None) };
+    static HELD: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `release` once a step pass on the calling thread has committed (or its dispatch has ended): a store leg's
+/// completion may then read what the asking step committed, such as the TLS session it opened.
+pub fn hold_until_pass_commits(release: Box<dyn FnOnce()>) {
+    HELD.with(|held| held.borrow_mut().push(release));
+}
+
+/// A step pass on the calling thread committed, or its dispatch ended: run what was held for it.
+pub fn release_held() {
+    let held = HELD.with(|held| std::mem::take(&mut *held.borrow_mut()));
+    for release in held {
+        release();
+    }
 }
 
 /// The lineage the calling thread runs in.

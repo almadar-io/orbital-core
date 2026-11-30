@@ -101,14 +101,28 @@ mod native {
 
     /// Hand a finished dispatch's outcomes to the store ask whose work this thread runs, when they reply to it.
     pub(crate) fn offer_reply(outcomes: &DispatchOutcomes) {
+        let replies: Vec<&str> = outcomes
+            .iter()
+            .flat_map(|(_, r)| r.effect_results.iter())
+            .filter_map(|er| match &er.effect {
+                Effect::Emit { event, payload } if REPLY_EVENTS.contains(&event.as_str()) => reply_key(payload),
+                _ => None,
+            })
+            .collect();
         let Some(lineage) = thread_lineage() else {
+            if !replies.is_empty() {
+                tracing::debug!(?replies, "store-leg: reply outside any lineage");
+            }
             return;
         };
         if lineage
             .store_ask()
             .is_some_and(|key| carries_reply(key, outcomes))
         {
+            tracing::debug!(key = ?lineage.store_ask(), "store-leg: reply offered");
             lineage.offer_reply(outcomes.clone());
+        } else if !replies.is_empty() {
+            tracing::debug!(?replies, lineage = ?lineage.store_ask(), "store-leg: reply in another lineage");
         }
     }
 

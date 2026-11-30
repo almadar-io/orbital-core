@@ -505,7 +505,8 @@ impl DispatchScope {
             _ => return inner(request),
         };
         // A store leg's work is awaited by the very dispatch that asked it: its completions wait for this ask to be
-        // registered and for the lane (the step that asked it has parked its TLS state by then), not for that dispatch.
+        // registered and for the asking step's pass to commit (its TLS state then holds what the ask used), not for that
+        // dispatch to end.
         let store_leg = crate::kernel::mount_barrier::thread_lineage().filter(|lineage| lineage.store_ask().is_some());
         let leg_asking = store_leg.as_ref().map(|_| Arc::new(Ended::default()));
         match &leg_asking {
@@ -535,8 +536,10 @@ impl DispatchScope {
             self.release(key);
         }
         if let Some(asking) = leg_asking {
-            *asking.over.lock() = true;
-            asking.ended.notify_all();
+            crate::kernel::mount_barrier::hold_until_pass_commits(Box::new(move || {
+                *asking.over.lock() = true;
+                asking.ended.notify_all();
+            }));
         }
         answered
     }
@@ -570,6 +573,7 @@ impl DispatchScope {
 
 impl Drop for DispatchScope {
     fn drop(&mut self) {
+        crate::kernel::mount_barrier::release_held();
         let keys = std::mem::take(&mut *self.ended.keys.lock());
         for key in &keys {
             self.release(key);
@@ -884,6 +888,86 @@ impl KernelCompletionSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn served_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>) {
+        use crate::entity_source::{EntitySource, InMemoryEntityCache};
+        let schema = from_json_value(&serde_json::json!({ "name": "legs", "typeContractVersion": 1, "orbitals": [{
+            "name": "Rows",
+            "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "RowsHttp", "linkedEntity": "Ask",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsHttp" }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default()));
+        kernel.register_schema(schema).unwrap();
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let native = Arc::new(crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+            Arc::new(|_: Option<&CallSite>, _: Value| {}),
+        ));
+        let sink = Arc::new(KernelCompletionSink::new(
+            kernel.clone(),
+            Arc::new(move |request: &IoRequest| native.answer(request)),
+            Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
+        ));
+        handles.completions.set_sink(sink.clone());
+        std::mem::forget(handles);
+        (sink, kernel)
+    }
+
+    fn rows_site() -> CallSite {
+        CallSite {
+            orbital: None,
+            trait_name: "RowsHttp".to_string(),
+            follow_on: false,
+            entity_id: "store-9".to_string(),
+            emit: CallRoutes::default(),
+        }
+    }
+
+    fn recv_ask(key: &str) -> IoRequest {
+        IoRequest::Os { op: orbital_core_base::os::OsOp::Recv, args: vec![Value::Number(3.0), Value::Number(16.0)], key: Some(key.to_string()), site: None, principal: None, orbital: None }
+    }
+
+    fn asked(sink: &KernelCompletionSink, key: &str) -> bool {
+        sink.owners.lock().get(key).is_none_or(|owner| *owner.over.lock())
+    }
+
+    #[test]
+    fn a_store_legs_ask_counts_as_asked_only_once_the_asking_pass_commits() {
+        let (sink, _kernel) = served_sink();
+        let lineage = crate::kernel::mount_barrier::MountLineage::for_store_ask("store-9");
+        let _leg = crate::kernel::mount_barrier::enter_lineage(Some(lineage));
+        let scope = sink.scope(Arc::new(Requester::default()));
+        let answer = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask("k"));
+        assert!(matches!(answer, IoAnswer::ServiceDeferred));
+        assert!(!asked(&sink, "k"));
+        crate::kernel::mount_barrier::release_held();
+        assert!(asked(&sink, "k"));
+    }
+
+    #[test]
+    fn control_an_ask_outside_a_store_leg_is_released_with_its_dispatch_not_its_pass() {
+        let (sink, _kernel) = served_sink();
+        let scope = sink.scope(Arc::new(Requester::default()));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask("k"));
+        crate::kernel::mount_barrier::release_held();
+        assert!(!asked(&sink, "k"));
+        drop(scope);
+        assert!(asked(&sink, "k"));
+    }
+
+    #[test]
+    fn control_a_completion_with_no_store_leg_runs_on_its_sites_owner() {
+        let (sink, kernel) = served_sink();
+        sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
+        let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
+        assert!(Arc::ptr_eq(&ran_on, &kernel));
+    }
     use orbital_core_base::json_value::from_json_value;
     use crate::resumable::CallRoutes;
     use orbital_core_base::value::ValueMap;

@@ -387,6 +387,10 @@ impl RuntimeKernel {
     /// unit, never with another), so no two dispatches wait on each other.
     pub(super) fn unit_owner(&self, trait_name: &str, row: Option<&str>) -> Result<UnitOwner, KernelError> {
         let Some(pool) = self.owner_pool() else { return Ok(UnitOwner::Here(None)) };
+        // A store ask's frame is the asking dispatch's own leg (EXEC-STORE-4): no other owner holds it.
+        if row.is_some_and(|row| self.store_ask_frames.read().contains(row)) {
+            return Ok(UnitOwner::Here(None));
+        }
         let owner = self.owner_of(&pool, trait_name, row);
         if owner != self.owner_index {
             if !self.viewer_waits() {
@@ -461,5 +465,62 @@ impl RuntimeKernel {
             pool.send(Some(owner), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows });
         }
         kept
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod store_ask_frame_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    fn served() -> Arc<RuntimeKernel> {
+        let schema = from_json_value(&json!({ "name": "frames", "typeContractVersion": 1, "orbitals": [{
+            "name": "Rows",
+            "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Driver", "linkedEntity": "Ask",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Driver" }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+        kernel.register_schema(schema).unwrap();
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let native = Arc::new(crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+            Arc::new(|_: Option<&crate::resumable::CallSite>, _: Value| {}),
+        ));
+        let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(
+            kernel.clone(),
+            Arc::new(move |request: &crate::resumable::IoRequest| native.answer(request)),
+            Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
+        ));
+        handles.completions.set_sink(sink.clone());
+        std::mem::forget(sink);
+        std::mem::forget(handles);
+        kernel
+    }
+
+    #[test]
+    fn a_detached_delivery_to_a_store_asks_own_frame_steps_on_the_kernel_running_the_ask() {
+        let kernel = served();
+        let owner = kernel.viewer_owner("viewer").expect("a served program has schedulers");
+        owner.store_ask_frames.write().insert("store-9".to_string());
+        let _detached = DetachedScope::enter();
+        assert!(matches!(owner.unit_owner("Driver", Some("store-9")).unwrap(), UnitOwner::Here(_)));
+    }
+
+    #[test]
+    fn control_a_detached_delivery_to_the_drivers_program_frame_is_sent_to_its_owner() {
+        let kernel = served();
+        let owner = kernel.viewer_owner("viewer").expect("a served program has schedulers");
+        owner.store_ask_frames.write().insert("store-9".to_string());
+        let _detached = DetachedScope::enter();
+        assert!(matches!(owner.unit_owner("Driver", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Send(..)));
     }
 }
