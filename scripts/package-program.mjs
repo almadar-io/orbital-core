@@ -11,11 +11,11 @@
  * (`orbital_core::renderer_packs::shell_template`, `<exe>/../templates`).
  *
  * Usage:
- *   node package-program.mjs platform --name orb-shell-python --binary <path> --platform darwin-arm64 \
- *        --version 18.0.0 --repo <shell repo root> --out <dir> [--shell python]
- *   node package-program.mjs meta --name orb-shell-python --version 18.0.0 --repo <shell repo root> --out <dir> \
- *        --kind shell --shell python --platforms darwin-arm64,darwin-x64,linux-x64,linux-arm64,windows-x64 *   node package-program.mjs stage --name orb-shell-python --from <cargo target dir> --profile dist --version 18.0.0 \
- *        --repo <shell repo root> --out <dir> --kind shell --shell python [--libc musl|gnu] [--generated <dir>,…]
+ *   node package-program.mjs platform --name orb-shell-rust --binary <path> --platform darwin-arm64 \
+ *        --version 18.0.0 --repo <shell repo root> --out <dir> [--shell rust]
+ *   node package-program.mjs meta --name orb-shell-rust --version 18.0.0 --repo <shell repo root> --out <dir> \
+ *        --kind shell --shell rust --describe <host binary> --platforms darwin-arm64,darwin-x64,linux-x64,linux-arm64,windows-x64 *   node package-program.mjs stage --name orb-shell-rust --from <cargo target dir> --profile dist --version 18.0.0 \
+ *        --repo <shell repo root> --out <dir> --kind shell --shell rust [--libc musl|gnu] [--generated <dir>,…]
  *        every platform from one build tree: strips each binary into <out>/symbols, then the platform packages and meta;
  *        templates take only git-tracked files plus the --generated repo-relative dirs (built outputs such as the web client)
  */
@@ -32,6 +32,24 @@ export const PLATFORMS = {
   'linux-arm64': { os: 'linux', cpu: 'arm64', target: (libc) => `aarch64-unknown-linux-${libc}`, exe: '' },
   'windows-x64': { os: 'win32', cpu: 'x64', target: () => 'x86_64-pc-windows-msvc', exe: '.exe' },
 };
+
+/** The package platform a binary built for this machine runs on. */
+export function hostPlatform(os = process.platform, cpu = process.arch) {
+  const found = Object.entries(PLATFORMS).find(([, p]) => p.os === os && p.cpu === cpu);
+  if (!found) throw new Error(`no package platform for ${os}-${cpu}`);
+  return found[0];
+}
+
+/** The IR range a shell accepts, from its own `describe` answer: what `orb update` checks against the orb's `--ir-version`. */
+export function irRange(description) {
+  const ir = description?.irVersions;
+  if (!Number.isInteger(ir?.min) || !Number.isInteger(ir?.max)) throw new Error(`the shell's describe answer has no irVersions { min, max }`);
+  return { min: ir.min, max: ir.max };
+}
+
+function describeShell(binary) {
+  return JSON.parse(execFileSync(binary, ['describe']).toString());
+}
 
 const splitSymbols = path.join(path.dirname(fileURLToPath(import.meta.url)), 'split-symbols.sh');
 
@@ -186,6 +204,7 @@ function meta(a) {
   if (kind !== 'shell' && kind !== 'desktop') throw new Error(`--kind must be shell or desktop, got ${kind}`);
   const program = kind === 'shell' ? { kind, name: need(a, 'shell') } : { kind };
   program.language = languageRange(need(a, 'repo'));
+  if (kind === 'shell') program.ir = a.ir ?? irRange(describeShell(need(a, 'describe')));
   const platforms = need(a, 'platforms').split(',');
   const dir = path.join(need(a, 'out'), 'meta');
   write(path.join(dir, 'package.json'), {
@@ -226,7 +245,8 @@ function stage(a) {
     execFileSync('bash', [splitSymbols, packaged, path.join(symbols, `${name}-${plat}.symbols`)], { stdio: 'inherit' });
     fs.rmSync(path.join(path.dirname(packaged), pdb), { force: true });
   }
-  meta({ ...a, _: 'meta', platforms: Object.keys(PLATFORMS).join(','), out: path.join(out, 'npm') });
+  const ir = a.kind === 'shell' ? irRange(describeShell(builtBinary(from, profile, name, hostPlatform(), libc))) : undefined;
+  meta({ ...a, _: 'meta', ir, platforms: Object.keys(PLATFORMS).join(','), out: path.join(out, 'npm') });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

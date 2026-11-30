@@ -450,13 +450,13 @@ impl RuntimeKernel {
                 if delegating_traits.contains(trait_name) {
                     let mut legs = vec![seed_replay()];
                     // A delivery held for the seed's INIT (EXEC-SEED-2) from a client-only trait is no part of the
-                    // host's cascade from this replay: the host never runs that emitter (EXEC-DIST-10).
+                    // host's cascade from this replay: the host never runs that emitter (EXEC-DIST-10). Nor does it run a
+                    // client-only listener, so that listener's own server work leaves as its own leg (EXEC-DIST-2).
                     legs.extend(
                         outcomes
                             .iter()
                             .filter(|(t, r)| {
                                 delegating_traits.contains(t)
-                                    && (!client_only(t) || self.step_owes_host(t, r))
                                     && r.entry
                                         .as_ref()
                                         .filter(|_| r.executed)
@@ -465,7 +465,12 @@ impl RuntimeKernel {
                                         })
                                         .and_then(|d| d.source.r#trait)
                                         .is_some_and(|emitter| {
-                                            emitter != *t && client_only(&emitter)
+                                            emitter != *t
+                                                && if client_only(t) {
+                                                    self.step_owes_host(t, r)
+                                                } else {
+                                                    client_only(&emitter)
+                                                }
                                         })
                             })
                             .filter_map(|(t, r)| delivery_leg(t, r)),
@@ -505,8 +510,9 @@ impl RuntimeKernel {
                             continue;
                         }
                         // A client-only step is posted only for its own server work (a delegated effect, or an emit
-                        // only a server-only orbital hears, EXEC-DIST-2); the host runs no copy of it otherwise.
-                        let own_server_work = !emitter_covered && self.step_owes_host(t, r);
+                        // only a server-only orbital hears, EXEC-DIST-2); the host runs no copy of it, even from a
+                        // covered emitter's leg (EXEC-DIST-10).
+                        let own_server_work = self.step_owes_host(t, r);
                         if emitter.is_none()
                             && *t == trait_name
                             && !client_only(t)

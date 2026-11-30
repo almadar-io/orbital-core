@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PLATFORMS, args, builtBinary, repoOnly, shipsFrom } from './package-program.mjs';
+import { PLATFORMS, args, builtBinary, hostPlatform, irRange, repoOnly, shipsFrom } from './package-program.mjs';
 
 test('one cargo target dir holds every platform binary at its target triple', () => {
   assert.equal(builtBinary('/t', 'dist', 'orb-shell-typescript', 'linux-arm64', 'musl'), '/t/aarch64-unknown-linux-musl/dist/orb-shell-typescript');
@@ -47,4 +47,19 @@ test('a template lockfile never ships, since generate never copies it into an ap
 
 test('control: the files an app is generated from still ship', () => {
   for (const name of ['package.json', 'pnpm-workspace.yaml', 'Dockerfile', '.gitignore', '.env.example']) assert.equal(repoOnly(name), false);
+});
+
+test('a shell package declares the IR range its own describe answers', () => {
+  assert.deepEqual(irRange({ name: 'rust', version: '18.1.0', irVersions: { min: 3, max: 3 } }), { min: 3, max: 3 });
+});
+
+test('control: a describe without irVersions stops the packaging, so no shell ships without its contract', () => {
+  assert.throws(() => irRange({ name: 'rust', version: '18.1.0' }), /irVersions/);
+  assert.throws(() => irRange({ name: 'rust', irVersions: { min: 3 } }), /irVersions/);
+});
+
+test('the host platform is the package platform of this node process, and an unknown one is refused', () => {
+  assert.equal(hostPlatform('darwin', 'arm64'), 'darwin-arm64');
+  assert.equal(hostPlatform('win32', 'x64'), 'windows-x64');
+  assert.throws(() => hostPlatform('freebsd', 'x64'), /freebsd-x64/);
 });
