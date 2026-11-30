@@ -163,6 +163,7 @@ impl RuntimeKernel {
             let pass_committed = end.pending.is_empty() && end.store_asks.is_empty() && end.diverged.is_none();
             #[cfg(feature = "wire-drivers")]
             self.tls_end_pass(pass_committed);
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             if pass_committed {
                 crate::kernel::mount_barrier::release_held();
             }
