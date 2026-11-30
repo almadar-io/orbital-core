@@ -508,6 +508,21 @@ impl RuntimeKernel {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let driven = loop {
             match self.drive_resumable(continuation)? {
+                // A viewer's dispatch run as its session's message that sent a unit to another owner ends its turn and
+                // gives the thread back; the session keeps its turn and the kernel's lane goes to other sessions, as for
+                // a store call (P5-4). A reply already landed, or a drive that cannot park, goes on and applies it.
+                Progress::Await { continuation: parked, requests } if requests.is_empty() && parked.parked_on_owner_call().is_some() => {
+                    let waits = parked.parked_on_owner_call().is_some_and(|slot| !slot.ready());
+                    if waits && lane.is_outermost() && self.parks_here() {
+                        let session = self.hold_session_turn(parked.run.context.session());
+                        drop(lane);
+                        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                        self.schedule_point("reply-wait");
+                        crate::kernel::owners::stash_parked_session_turn(session);
+                        return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
+                    }
+                    continuation = parked;
+                }
                 Progress::Await {
                     continuation: parked,
                     requests,

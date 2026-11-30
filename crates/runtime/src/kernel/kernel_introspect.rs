@@ -968,6 +968,7 @@ impl RuntimeKernel {
         let (viewer_open, viewer_queued, viewers_dispatching) = self.viewer_dispatch_counts();
         counted.extend([("viewerDispatchesOpen", viewer_open), ("viewerDispatchesQueued", viewer_queued), ("viewerSessionsDispatching", viewers_dispatching)]);
         counted.push(("parkedCalls", self.parked_call_count()));
+        counted.push(("parkedOwnerCalls", self.parked_owner_call_count()));
         counted
     }
 

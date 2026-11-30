@@ -4,7 +4,8 @@ use super::*;
 
 impl RuntimeKernel {
     /// One unit of the run: begin the next seed, or advance the seed in flight by one delivery.
-    pub(super) fn unit(&self, run: &mut DispatchRun) -> Result<Flow, Fault> {
+    /// `parks`: a call to another owner this unit makes ends the unit, parked, instead of waiting for the reply (P5-4).
+    pub(super) fn unit(&self, run: &mut DispatchRun, parks: bool) -> Result<Flow, Fault> {
         let DispatchRun {
             plans,
             preamble,
@@ -90,7 +91,7 @@ impl RuntimeKernel {
         let worked_for = self.thread_asker();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
-        let stepped = self.step_seed(in_flight, outcomes, *isolated);
+        let stepped = self.step_seed(in_flight, outcomes, *isolated, parks);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-end");
         program_deliveries.extend(std::mem::take(&mut *self.step.program_inbox.write()));
@@ -313,6 +314,7 @@ impl RuntimeKernel {
         seed: &mut SeedRun,
         outcomes: &mut DispatchOutcomes,
         isolated: bool,
+        parks: bool,
     ) -> Result<Flow, Fault> {
         let isolated = &isolated;
         let SeedRun {
@@ -329,7 +331,7 @@ impl RuntimeKernel {
         } = seed;
         match stage {
             Stage::Released(cascade) => {
-                if !self.cascade_unit(eid, cascade, visited, memory, outcomes)? {
+                if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks)? {
                     *stage = Stage::Scopes {
                         idx: 0,
                         own: Vec::new(),
@@ -430,7 +432,7 @@ impl RuntimeKernel {
                 Ok(Flow::More)
             }
             Stage::Main(cascade) => {
-                if self.cascade_unit(eid, cascade, visited, memory, outcomes)? {
+                if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks)? {
                     Ok(Flow::More)
                 } else {
                     Ok(Flow::Done)
@@ -462,6 +464,7 @@ impl RuntimeKernel {
                 visited,
                 memory,
                 outcomes,
+                false,
             ) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
@@ -566,7 +569,9 @@ impl RuntimeKernel {
 
     /// Deliver the next item of the worklist. `Ok(true)` when the worklist has more, `Ok(false)` once
     /// it is drained or cut at the cap. A delivery that needs I/O the journal lacks is put back at the
-    /// front of the worklist and the unit returns `Fault::Suspended` with nothing committed.
+    /// front of the worklist and the unit returns `Fault::Suspended` with nothing committed. With `parks`, a delivery
+    /// that is a call to another owner is sent, kept in the worklist as its pending call, and the unit returns
+    /// `Fault::Suspended` with nothing committed; the next unit applies the call's reply first (P5-4).
     pub(super) fn cascade_unit(
         &self,
         eid: &str,
@@ -574,7 +579,12 @@ impl RuntimeKernel {
         visited: &mut DispatchVisits,
         memory: &mut DispatchMemory,
         outcomes: &mut Vec<(String, ProcessEventResult)>,
+        parks: bool,
     ) -> Result<bool, Fault> {
+        if let Some(pending) = cascade.called.take() {
+            let reply = Self::called_reply((*pending).wait(), visited);
+            return self.apply_unit(eid, cascade, visited, memory, outcomes, reply);
+        }
         if let Some(drop) = cascade.drops.front() {
             self.run_row_drop(&[], &cascade.queue, drop)?;
             cascade.drops.pop_front();
@@ -715,6 +725,10 @@ impl RuntimeKernel {
         let unit = UnitStep { item, row, keyed, queued_row, view, at_cap, delivered: memory.delivered() };
         let reply = match call {
             None => self.step_unit(unit, visited, &cascade.queue),
+            Some((pool, to)) if parks => {
+                cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, visited)));
+                return Err(Fault::Suspended);
+            }
             Some((pool, to)) => self.call_unit(&pool, to, unit, creates, visited),
         };
         self.apply_unit(eid, cascade, visited, memory, outcomes, reply)
@@ -742,6 +756,12 @@ impl RuntimeKernel {
     /// steps 4c and 4d). The sender's visits go with it and come back with the reply; the callee steps in the session,
     /// asker, program step, stamp, locale and host scope this thread steps in now.
     fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits) -> Result<UnitReply, UnitFailed> {
+        let pending = self.send_unit_call(pool, to, unit, creates, visited);
+        Self::called_reply(pending.wait(), visited)
+    }
+
+    /// Send `unit` to its owner as [`Self::call_unit`] does, the sender's visits with it, without waiting for the reply.
+    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits) -> super::owners::PendingCall {
         let called = CalledUnit {
             unit,
             creates,
@@ -754,7 +774,12 @@ impl RuntimeKernel {
             host: self.current_host_scope(),
             identity: self.run_identity(),
         };
-        match self.call_owner(pool, to, called) {
+        self.send_call(pool, to, called)
+    }
+
+    /// What a call's reply gives the unit that popped the delivery: the sender's visits come back with it.
+    fn called_reply(replied: Result<CalledReply, KernelError>, visited: &mut DispatchVisits) -> Result<UnitReply, UnitFailed> {
+        match replied {
             Ok(CalledReply { reply, visited: back }) => {
                 *visited = back;
                 reply

@@ -49,11 +49,14 @@ struct Cascade {
     steps: usize,
     wide: bool,
     drops: VecDeque<keyed_rows::RowDrop>,
+    /// The popped delivery's call to another owner, sent and not yet applied (P5-4): the unit that popped it ended with
+    /// [`Fault::Suspended`] and the next unit applies the reply where it was popped.
+    called: Option<Box<super::owners::PendingCall>>,
 }
 
 impl Cascade {
     fn new(queue: VecDeque<CascadeItem>) -> Self {
-        Self { queue, steps: 0, wide: false, drops: VecDeque::new() }
+        Self { queue, steps: 0, wide: false, drops: VecDeque::new(), called: None }
     }
 
     /// Called right after a delivery is taken off the worklist: the worklist draining to empty ends a settle pass that
@@ -180,6 +183,14 @@ impl DispatchRun {
     /// The viewer session the run was started for, `None` for the program session.
     pub(crate) fn session(&self) -> Option<&str> {
         self.context.session()
+    }
+
+    /// The reply slot of the call to another owner the run's seed in flight is parked on (P5-4).
+    pub(crate) fn parked_owner_call(&self) -> Option<&Arc<super::owners::CallSlot>> {
+        match &self.seed.as_ref()?.stage {
+            Stage::Released(cascade) | Stage::Main(cascade) => cascade.called.as_deref().map(super::owners::PendingCall::slot),
+            _ => None,
+        }
     }
 
     /// The event of the seed in flight, which names a dispatch parked on its ask.

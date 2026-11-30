@@ -398,10 +398,9 @@ fn a_session_ended_while_its_dispatch_is_parked_drops_it_and_its_waiter_hears_th
 fn control_a_dispatch_nested_in_place_inside_a_viewers_message_waits_on_its_call_and_gets_the_reply() {
     let served = served();
     let ask = begin(&served.kernel, "nest", "Outer", "ASK");
-    until("the nested look's driver asked and the nested look waits on its call", || {
-        !served.asked.lock().unwrap().is_empty() && table(&served.kernel, "schedulerBlockedStoreCall") >= 1
-    });
+    until("the nested look's driver asked", || !served.asked.lock().unwrap().is_empty() && table(&served.kernel, "sharedReads") == 1);
     assert_eq!(table(&served.kernel, "parkedCalls"), 0, "the nested dispatch parked");
+    assert!(served.nested.lock().unwrap().is_empty(), "the nested look ended before its driver answered");
     complete_asks_until(&served, "the outer ask ended", || !served.nested.lock().unwrap().is_empty());
     ended(&ask, "the outer ask");
     assert_eq!(*served.nested.lock().unwrap(), vec![Ok(Some("seen".to_string()))]);
@@ -431,4 +430,311 @@ fn control_an_unserved_kernel_answers_a_viewers_dispatch_back_and_parks_nothing(
     let start = Box::new(move || program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
     assert!(kernel.send_viewer_dispatch(ViewerDispatch::new(Some("tab-u".to_string()), None, None, start)).is_err(), "an unserved kernel sent a viewer's dispatch to an owner");
     assert_eq!(table(&kernel, "parkedCalls"), 0);
+}
+
+// P5-4, owner calls: a viewer's dispatch run as its session's message whose unit must step another owner's state sends
+// the unit to that owner and parks until the reply, which its next unit applies where it popped the delivery.
+
+/// Every table a dispatch parked on a call to another owner, its session's turn or the call holds.
+const CALL_TABLES: [&str; 9] = [
+    "parkedCalls",
+    "parkedOwnerCalls",
+    "ownerCallsOpen",
+    "ownerCallersWaiting",
+    "sessionsWaitingOnCalls",
+    "dispatchesWaitingOnSessions",
+    "viewerDispatchesOpen",
+    "viewerSessionsDispatching",
+    "yieldedTurns",
+];
+
+fn calls_left(kernel: &RuntimeKernel) -> Vec<(&'static str, u64)> {
+    CALL_TABLES.iter().map(|name| (*name, table(kernel, name))).filter(|(_, entries)| *entries > 0).collect()
+}
+
+fn no_call_left(kernel: &RuntimeKernel, after: &str) {
+    let deadline = Instant::now() + BOUND;
+    while !calls_left(kernel).is_empty() {
+        assert!(Instant::now() < deadline, "after {after} the tables still hold {:?}", calls_left(kernel));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A viewer's `View` sends `WORK`, `HOLDW` and `BOOM` to the keyed row `Line` on `@payload.key`. `WORK` writes the row
+/// and has the row emit `FINISH` to itself, whose step reports `DONE` back to `View` (the row reaching back to its
+/// caller). `HOLDW` asks an unkeyed `call-service` `gate/wait` and leaves the row `held`; `BOOM` asks `gate/boom`.
+fn call_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "parked-owner-calls", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "number", "default": 0 }] },
+        "traits": [{ "name": "View", "linkedEntity": "Note",
+            "emits": [
+                { "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] },
+                { "event": "HOLDW", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] },
+                { "event": "BOOM", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+            "listens": [{ "event": "DONE", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Line" } }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "READ" },
+                { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "WORK", { "key": "@payload.key", "n": "@payload.n" }]] },
+                { "from": "idle", "to": "idle", "event": "GATE", "effects": [["emit", "HOLDW", { "key": "@payload.key" }]] },
+                { "from": "idle", "to": "idle", "event": "CRASH", "effects": [["emit", "BOOM", { "key": "@payload.key" }]] },
+                { "from": "idle", "to": "idle", "event": "SAW", "effects": [["set", "@entity.seen", "@payload.sum"]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
+    }, {
+        "name": "Back",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "sum", "type": "number", "default": 0 }] },
+        "traits": [{ "name": "Line", "linkedEntity": "Job",
+            "emits": [{ "event": "FINISH" }, { "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }] }],
+            "listens": [
+                { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
+                { "event": "HOLDW", "triggers": "HOLDW", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
+                { "event": "BOOM", "triggers": "BOOM", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "working" }, { "name": "held" }], "transitions": [
+                { "from": "idle", "to": "working", "event": "WORK", "effects": [
+                    ["set", "@entity.sum", ["*", "@payload.n", 2]],
+                    ["render-ui", "main", { "type": "stack", "children": [] }],
+                    ["emit", "FINISH", {}]] },
+                { "from": "working", "to": "idle", "event": "FINISH", "effects": [["emit", "DONE", { "sum": "@entity.sum" }]] },
+                { "from": "idle", "to": "held", "event": "HOLDW", "effects": [["call-service", "gate", "wait", {}]] },
+                { "from": "held", "to": "held", "event": "HOLDW", "effects": [["call-service", "gate", "wait", {}]] },
+                { "from": "idle", "to": "idle", "event": "BOOM", "effects": [["call-service", "gate", "boom", {}]] }] } }],
+        "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }]
+    }] }))
+    .unwrap()
+}
+
+/// [`call_program`] on a kernel whose host runs its owners. `gate/wait` waits for `hold` to open (counted in `held`);
+/// `gate/boom` panics.
+struct CallServed {
+    kernel: Arc<RuntimeKernel>,
+    sink: Arc<KernelCompletionSink>,
+    answer: Arc<CompletionAnswerer>,
+    hold: Arc<Gate>,
+    held: Arc<std::sync::atomic::AtomicUsize>,
+    _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+}
+
+/// The tests that hold a callee inside a host answer hold a scheduler thread the scheduler cannot replace: one at a
+/// time, so they never take the threads other tests' owners need.
+fn held_one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: Mutex<()> = Mutex::new(());
+    HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn call_served() -> CallServed {
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let config = orbital_core_runtime::config::KernelConfig {
+        service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
+        ..Default::default()
+    };
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    kernel.register_schema(call_program()).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        handles.clone(),
+        Arc::new(|_: Option<&CallSite>, _: Value| {}),
+    ));
+    let (hold, held) = (Arc::new(Gate::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let answer: Arc<CompletionAnswerer> = {
+        let (hold, held) = (Arc::clone(&hold), Arc::clone(&held));
+        Arc::new(move |request: &IoRequest| match request {
+            IoRequest::CallService { key: None, method, .. } if method == "boom" => panic!("an injected callee crash"),
+            IoRequest::CallService { key: None, .. } => {
+                held.fetch_add(1, Ordering::SeqCst);
+                hold.wait();
+                IoAnswer::Service(Ok(Value::Null))
+            }
+            other => native.answer(other),
+        })
+    };
+    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
+    handles.completions.set_sink(sink.clone());
+    CallServed { kernel, sink, answer, hold, held, _handles: handles }
+}
+
+/// `event` with `body` to `View` for `viewer`, begun as a host's request thread begins it, on a thread of its own.
+fn begin_call(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: serde_json::Value) -> Receiver<Begun> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
+    std::thread::spawn(move || {
+        let _viewer = kernel.enter_session(&viewer);
+        let program = Arc::clone(&kernel);
+        let start = Box::new(move || program.start_dispatch("View", None, event, payload(body), None, None));
+        let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+            Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
+            Err(_) => (false, Err("answered back to run in place".to_string())),
+        };
+        let _ = tx.send(begun);
+    });
+    rx
+}
+
+/// The same dispatch driven to its end by a host's thread in place, never as a message: its call waits in place.
+fn call_in_place(served: &CallServed, session: &str, event: &'static str, body: serde_json::Value) -> Receiver<Result<DispatchOutcomes, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
+    std::thread::spawn(move || {
+        let _viewer = kernel.enter_session(&session);
+        let scope = sink.begin_dispatch();
+        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let result = kernel.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        drop(scope);
+        let _ = tx.send(result.map_err(|e| e.to_string()));
+    });
+    rx
+}
+
+/// Each step a dispatch reported, without the rows' `INIT`, which reports no event (whether a row existed yet, and the
+/// state its `INIT` met, depend on which caller's call the row's owner took first):
+/// trait, event, the state it left the trait in, whether it fired, and its renders and emits.
+fn call_steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String, bool, Vec<String>)> {
+    outcomes
+        .iter()
+        .filter(|(_, r)| r.event.as_deref().is_some_and(|event| event != "INIT"))
+        .map(|(t, r)| {
+            let effects = r.effect_results.iter().filter_map(|e| match &e.effect {
+                Effect::RenderUi { slot, .. } => Some(format!("render:{slot}")),
+                Effect::Emit { event, .. } => Some(format!("emit:{event}")),
+                _ => None,
+            });
+            (t.clone(), r.event.clone().unwrap_or_default(), r.new_state.clone(), r.executed, effects.collect())
+        })
+        .collect()
+}
+
+fn collect(begun: &[Receiver<Begun>], results: &Mutex<Vec<Option<Begun>>>) -> bool {
+    let mut results = results.lock().unwrap();
+    for (look, result) in begun.iter().zip(results.iter_mut()) {
+        if result.is_none() {
+            *result = look.try_recv().ok();
+        }
+    }
+    results.iter().all(Option::is_some)
+}
+
+// More viewers than the process has scheduler threads each call one keyed row whose owner is held inside a step. Each
+// dispatch parks and gives its thread back (none is blocked on its call), each session keeps its turn, and another
+// session's light request still answers. Once the row's owner goes on, every dispatch ends with the steps of the same
+// dispatch whose call waits in place, and nothing is left in the tables.
+#[test]
+fn more_viewers_calling_a_held_row_than_scheduler_threads_park_and_a_light_request_still_answers() {
+    let _one_held = held_one_at_a_time();
+    let served = call_served();
+    ended(&begin_call(&served.kernel, "call-warm", "READ", json!({})), "the warm-up read");
+    let slots = usize::try_from(table(&served.kernel, "schedulerSlots")).unwrap();
+    assert!(slots >= 2, "the scheduler reports {slots} slots");
+    let count = slots + 1;
+    let calls: Vec<Receiver<Begun>> = (0..count).map(|i| begin_call(&served.kernel, &format!("calling-{i}"), "GATE", json!({ "key": "k1" }))).collect();
+    until("every caller is parked on its call and the row's owner is held", || {
+        table(&served.kernel, "parkedOwnerCalls") == count as u64 && served.held.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(table(&served.kernel, "sessionsWaitingOnCalls"), count as u64, "a parked caller's session does not keep its turn");
+    let blocked = table(&served.kernel, "schedulerBlockedOwnerCall");
+    assert!(blocked < count as u64, "{blocked} scheduler threads are blocked on owner calls while {count} dispatches wait on theirs: the waiting dispatches hold their threads");
+    ended(&begin_call(&served.kernel, "call-light", "READ", json!({})), "another session's light request");
+    assert!(calls.iter().all(|call| call.try_recv().is_err()), "a caller ended before the row's owner went on");
+    served.hold.open();
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new((0..count).map(|_| None).collect());
+    until("every parked caller ended", || collect(&calls, &results));
+    no_call_left(&served.kernel, "every parked caller ended");
+    let twin = call_in_place(&served, "call-twin", "GATE", json!({ "key": "k1" })).recv_timeout(BOUND).expect("the call waited out in place ended").expect("the call waited out in place succeeded");
+    assert!(call_steps(&twin).iter().any(|(t, event, state, ..)| t == "Line" && event == "HOLDW" && state == "held"), "{:?}", call_steps(&twin));
+    for (index, result) in results.into_inner().unwrap().into_iter().enumerate() {
+        let (sent, outcomes) = result.expect("every caller ended");
+        assert!(sent, "caller {index} was not sent to its owner");
+        let outcomes = outcomes.unwrap_or_else(|error| panic!("caller {index} failed: {error}"));
+        assert_eq!(call_steps(&outcomes), call_steps(&twin), "caller {index} differs from the same call waited out in place");
+    }
+    no_call_left(&served.kernel, "the call waited out in place");
+}
+
+// Decided by the schedule: every mailbox of the program runs on one picking thread. Two viewers each call a keyed row
+// whose step emits back to the caller, and a third viewer's light request, all run on that thread: a caller that held
+// it while it waited for its reply would leave the callee's step, a message on the same thread, never run (a deadlock
+// before the park). Each caller's outcomes equal the same dispatch on one kernel with no owners.
+#[test]
+fn on_one_picking_thread_two_viewers_calling_rows_and_a_light_request_all_run() {
+    let served = call_served();
+    served.hold.open();
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    let calls = [
+        begin_call(&served.kernel, "pick-call-a", "HIT", json!({ "key": "pa", "n": 2 })),
+        begin_call(&served.kernel, "pick-call-b", "HIT", json!({ "key": "pb", "n": 3 })),
+    ];
+    ended(&begin_call(&served.kernel, "pick-call-light", "READ", json!({})), "the light request");
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None, None]);
+    until("both callers ended", || collect(&calls, &results));
+    for ((key, n), result) in [("pa", 2), ("pb", 3)].into_iter().zip(results.into_inner().unwrap()) {
+        let (sent, outcomes) = result.expect("the caller ended");
+        assert!(sent);
+        let outcomes = outcomes.unwrap_or_else(|error| panic!("the call to {key} failed: {error}"));
+        let unserved = crate::support::TestKernel::server().register(call_program());
+        let in_place = {
+            let _viewer = unserved.enter_session("twin");
+            unserved.dispatch("View", None, "HIT", payload(json!({ "key": key, "n": n }))).expect("the twin ran")
+        };
+        assert_eq!(call_steps(&outcomes), call_steps(&in_place), "the parked call to {key} differs from one kernel stepping the row in place");
+        assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "View" && event == "SAW"), "the row's report back to its caller is missing: {:?}", call_steps(&outcomes));
+    }
+    no_call_left(&served.kernel, "both callers ended");
+}
+
+// A parked caller whose callee panics inside the called step resumes with the crash, as a caller waiting in place ends
+// with it, and nothing is left.
+#[test]
+fn a_parked_caller_whose_callee_panics_ends_with_the_crash_as_in_place() {
+    let served = call_served();
+    served.hold.open();
+    let (sent, parked) = begin_call(&served.kernel, "crash-call", "CRASH", json!({ "key": "kb" })).recv_timeout(BOUND).expect("the parked caller ended");
+    assert!(sent);
+    let parked = parked.expect_err("the parked caller ended with its callee's crash");
+    assert!(parked.contains("crashed"), "{parked}");
+    no_call_left(&served.kernel, "the parked caller's callee crashed");
+    let in_place = call_in_place(&served, "crash-twin", "CRASH", json!({ "key": "kb" })).recv_timeout(BOUND).expect("the caller in place ended");
+    let in_place = in_place.expect_err("the caller in place ended with its callee's crash");
+    assert!(in_place.contains("crashed"), "{in_place}");
+    no_call_left(&served.kernel, "the caller in place's callee crashed");
+}
+
+// A session ended while its dispatch is parked on a call drops the dispatch at once: its waiter hears the error and
+// the session's turn is given back; once the callee replies the call closes and nothing is left.
+#[test]
+fn a_session_ended_while_its_dispatch_is_parked_on_a_call_drops_it() {
+    let _one_held = held_one_at_a_time();
+    let served = call_served();
+    let call = begin_call(&served.kernel, "ending-call", "GATE", json!({ "key": "ke" }));
+    until("the caller is parked and its callee is held", || table(&served.kernel, "parkedOwnerCalls") == 1 && served.held.load(Ordering::SeqCst) == 1);
+    served.kernel.free_session("ending-call");
+    let (sent, result) = call.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the parked caller's waiter heard nothing within {BOUND:?} of its session's end"));
+    assert!(sent);
+    assert!(result.is_err(), "a dispatch whose session ended while it was parked answered {result:?}");
+    until("the session's turn and the viewer's dispatch are given back", || {
+        ["sessionsWaitingOnCalls", "viewerDispatchesOpen", "viewerSessionsDispatching"].iter().all(|name| table(&served.kernel, name) == 0)
+    });
+    served.hold.open();
+    no_call_left(&served.kernel, "the callee replied to a dropped caller");
+    until("the session's end ran", || !served.kernel.owner_work_in_flight());
+    assert!(served.kernel.session_ended("ending-call"));
+}
+
+// Control: a dispatch a host's thread drives, never a message, waits on its call in place: nothing parks, its caller is
+// counted as waiting until the callee replies.
+#[test]
+fn control_a_dispatch_a_hosts_thread_drives_waits_on_its_owner_call_in_place() {
+    let _one_held = held_one_at_a_time();
+    let served = call_served();
+    let call = call_in_place(&served, "host-call", "GATE", json!({ "key": "kh" }));
+    until("the caller waits on its call and its callee is held", || table(&served.kernel, "ownerCallersWaiting") == 1 && served.held.load(Ordering::SeqCst) == 1);
+    assert_eq!(table(&served.kernel, "parkedOwnerCalls"), 0, "a dispatch a host's thread drives parked");
+    served.hold.open();
+    let outcomes = call.recv_timeout(BOUND).expect("the call ended").expect("the call succeeded");
+    assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "Line" && event == "HOLDW"), "{:?}", call_steps(&outcomes));
+    no_call_left(&served.kernel, "the call waited out in place");
 }

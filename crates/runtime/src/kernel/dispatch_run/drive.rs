@@ -8,7 +8,7 @@ impl RuntimeKernel {
         let _context = self.enter_context(&run.context);
         let _cost = self.observed_cost_scope();
         loop {
-            match self.unit(&mut run) {
+            match self.unit(&mut run, false) {
                 Ok(Flow::More) => {}
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&run, None);
@@ -32,6 +32,7 @@ impl RuntimeKernel {
         let _dispatch = c.run.span.clone().entered();
         let _context = self.enter_context(&c.run.context);
         let _cost = self.observed_cost_scope();
+        let parks = self.calls_park_here();
         loop {
             // A store ask the program seed made is answered in the program session too (EXEC-DIST-9).
             let seed_program = c.run.seed.as_ref().is_some_and(|seed| seed.program);
@@ -168,7 +169,7 @@ impl RuntimeKernel {
                 self.io
                     .run_step_reading(journal, std::mem::take(&mut c.reads), || {
                         let _unit = crate::kernel::scheduler::TurnBudget::off();
-                        self.unit(&mut c.run)
+                        self.unit(&mut c.run, parks)
                     });
             let committed = self.suspended_commit.write().take();
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
@@ -231,6 +232,10 @@ impl RuntimeKernel {
                     return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                 }
                 Ok(Flow::More) => {}
+                // The unit sent its delivery to another owner and parks until the reply, which its next unit applies (P5-4).
+                Err(Fault::Suspended) if c.run.parked_owner_call().is_some() => {
+                    return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                }
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
                     self.rearm_deadlines(&c.run.outcomes);

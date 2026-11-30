@@ -358,19 +358,46 @@ impl Drop for HostScopeTicket {
     }
 }
 
-/// Where a called unit's reply lands; the first reply stands.
+/// Where a called unit's reply lands; the first reply stands. A caller parked on it is woken by `wake` (P5-4).
 #[derive(Default)]
 pub(crate) struct CallSlot {
     reply: orbital_core_base::sync::Mutex<Option<Result<super::dispatch_run::CalledReply, KernelError>>>,
     ready: orbital_core_base::sync::Condvar,
+    wake: orbital_core_base::sync::Mutex<Option<super::store_park::Wake>>,
+    /// The reply has landed; it stays set after the caller has taken it.
+    filled: std::sync::atomic::AtomicBool,
 }
 
 impl CallSlot {
     fn fill(&self, reply: Result<super::dispatch_run::CalledReply, KernelError>) {
-        let mut held = self.reply.lock();
-        if held.is_none() {
+        {
+            let mut held = self.reply.lock();
+            if self.filled.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             *held = Some(reply);
+            self.filled.store(true, std::sync::atomic::Ordering::Release);
             self.ready.notify_all();
+        }
+        let wake = self.wake.lock().take();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// Whether the reply has landed.
+    pub(crate) fn ready(&self) -> bool {
+        self.filled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Run `wake` once the reply has landed, at once when it already has.
+    pub(crate) fn when_ready(&self, wake: super::store_park::Wake) {
+        *self.wake.lock() = Some(wake);
+        if self.ready() {
+            let wake = self.wake.lock().take();
+            if let Some(wake) = wake {
+                wake();
+            }
         }
     }
 
@@ -419,6 +446,33 @@ impl Drop for OwnerCall {
                 "the owner ended before it stepped the unit it was called for"
             };
             self.slot.fill(Err(KernelError::Internal(why.to_string())));
+        }
+    }
+}
+
+/// The caller's end of a call it sent: waited on in place, or kept in the caller's worklist while its dispatch is parked
+/// (P5-4). Counted as a caller waiting until it is waited out or dropped.
+pub(crate) struct PendingCall {
+    slot: Arc<CallSlot>,
+    pool: std::sync::Weak<OwnerPool>,
+}
+
+impl PendingCall {
+    pub(crate) fn slot(&self) -> &Arc<CallSlot> {
+        &self.slot
+    }
+
+    /// The reply, waited for in place when it has not landed yet.
+    pub(crate) fn wait(self) -> Result<super::dispatch_run::CalledReply, KernelError> {
+        self.slot.wait()
+    }
+}
+
+impl Drop for PendingCall {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            let mut calls = pool.calls.lock();
+            calls.waiting = calls.waiting.saturating_sub(1);
         }
     }
 }
@@ -855,6 +909,17 @@ impl OwnerPool {
     /// Park `turn`, whose dispatch waits on `call`, for `to`'s mailbox: once the call's reply lands, whatever lands it
     /// puts the turn at the front of that mailbox.
     fn park(self: &Arc<Self>, to: Option<usize>, turn: YieldedTurn, call: &super::store_park::StoreCall) {
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), call = %call.key(), "owner:parked-on-call");
+        self.park_until(to, turn, |wake| call.when_ready(wake));
+    }
+
+    /// Park `turn`, whose dispatch waits on the reply to a call it sent another owner (P5-4), as [`Self::park`] does.
+    fn park_on_owner_call(self: &Arc<Self>, to: Option<usize>, turn: YieldedTurn, slot: &CallSlot) {
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), what = %turn.what, "owner:parked-on-owner-call");
+        self.park_until(to, turn, |wake| slot.when_ready(wake));
+    }
+
+    fn park_until(self: &Arc<Self>, to: Option<usize>, turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
         let id = {
             let mut parked = self.parked.lock();
             let id = parked.next;
@@ -862,9 +927,8 @@ impl OwnerPool {
             parked.turns.push((id, to, turn));
             id
         };
-        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), call = %call.key(), "owner:parked-on-call");
         let pool = Arc::downgrade(self);
-        call.when_ready(Box::new(move || {
+        when_ready(Box::new(move || {
             if let Some(pool) = pool.upgrade() {
                 pool.unpark(id);
             }
@@ -1591,9 +1655,14 @@ impl RuntimeKernel {
     pub(crate) fn park_turn(&self, mut turn: YieldedTurn) -> Result<(), YieldedTurn> {
         turn.session_turn = take_parked_session_turn();
         let call = turn.continuation.parked_on_call().cloned();
-        match (self.owners.get(), self.owner_index, call) {
-            (Some(pool), Some(index), Some(call)) => {
+        let owner_call = turn.continuation.parked_on_owner_call().cloned();
+        match (self.owners.get(), self.owner_index, call, owner_call) {
+            (Some(pool), Some(index), Some(call), _) => {
                 pool.park(Some(index), turn, &call);
+                Ok(())
+            }
+            (Some(pool), Some(index), None, Some(slot)) => {
+                pool.park_on_owner_call(Some(index), turn, &slot);
                 Ok(())
             }
             _ => {
@@ -1633,6 +1702,11 @@ impl RuntimeKernel {
     /// The dispatches parked on calls, abandoned ones waiting to end their calls' frames included.
     pub(crate) fn parked_call_count(&self) -> usize {
         self.owners.get().map_or(0, |pool| pool.parked.lock().turns.len())
+    }
+
+    /// The dispatches parked on a call to another owner, abandoned ones waiting for the reply included.
+    pub(crate) fn parked_owner_call_count(&self) -> usize {
+        self.owners.get().map_or(0, |pool| pool.parked.lock().turns.iter().filter(|(_, _, turn)| turn.continuation.parked_on_owner_call().is_some()).count())
     }
 
     /// A viewer's dispatch run as this session kernel's message gives the kernel's mailbox up while it waits on a call,
@@ -1839,19 +1913,23 @@ impl RuntimeKernel {
         self.sessions.seam_threads.read().contains(&orbital_core_base::sync::current_thread())
     }
 
-    /// Send `unit` to owner `to` (a row kernel, or the program's kernel for `None`) and wait for its reply, holding this
-    /// kernel's lane (owner 2026-11-30 night): the callee never calls, so it never needs a lane a caller holds.
-    pub(super) fn call_owner(&self, pool: &Arc<OwnerPool>, to: Option<usize>, unit: super::dispatch_run::CalledUnit) -> Result<super::dispatch_run::CalledReply, KernelError> {
+    /// Send `unit` to owner `to` (a row kernel, or the program's kernel for `None`); its reply lands in the pending call.
+    /// A caller that waits on it in place holds this kernel's lane meanwhile (owner 2026-11-30 night): the callee never
+    /// calls, so it never needs a lane a caller holds. A parked caller gives the lane up (P5-4).
+    pub(super) fn send_call(&self, pool: &Arc<OwnerPool>, to: Option<usize>, unit: super::dispatch_run::CalledUnit) -> PendingCall {
         let slot = Arc::new(CallSlot::default());
         pool.calls.lock().open += 1;
         let call = OwnerCall { slot: Arc::clone(&slot), pool: Arc::downgrade(pool), answered: false };
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %unit.trait_name(), event = %unit.event(), to = %owner_label(to), from = ?self.owner_index, "owner:call");
         pool.send(to, OwnerMessage::Call(Box::new(unit), call));
         pool.calls.lock().waiting += 1;
-        let reply = slot.wait();
-        let mut calls = pool.calls.lock();
-        calls.waiting = calls.waiting.saturating_sub(1);
-        reply
+        PendingCall { slot, pool: Arc::downgrade(pool) }
+    }
+
+    /// Whether a unit of a dispatch driven here that must call another owner parks instead of waiting (P5-4): the drive
+    /// may park ([`Self::parks_here`]) and nothing [`StepsInPlace`] marks runs.
+    pub(crate) fn calls_park_here(&self) -> bool {
+        !StepsInPlace::current() && self.parks_here()
     }
 
     /// This row kernel's turn on its own rows, held by a unit it was called for.
@@ -2220,6 +2298,55 @@ mod store_ask_frame_tests {
         pool.calls.lock().open += 1;
         drop(OwnerCall { slot: Arc::clone(&slot), pool: Arc::downgrade(&pool), answered: false });
         assert!(slot.wait().is_err(), "the caller was not woken with a failure");
+        assert_eq!(kernel.owner_call_counts(), (0, 0));
+    }
+
+    // P5-4: a caller parked on a call is woken once when the callee's owner ends without answering (its mailbox or its
+    // kernel went), and finds the failure in the slot.
+    #[test]
+    fn a_parked_callers_wake_runs_once_when_its_owner_ends_unanswered() {
+        let kernel = keyed_rows();
+        let _ = kernel.viewer_owner("viewer");
+        let pool = Arc::clone(kernel.owners.get().expect("the pool exists"));
+        let slot = Arc::new(CallSlot::default());
+        pool.calls.lock().open += 1;
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&woken);
+        slot.when_ready(Box::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0, "woken before any reply");
+        drop(OwnerCall { slot: Arc::clone(&slot), pool: Arc::downgrade(&pool), answered: false });
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(slot.ready());
+        assert!(slot.wait().is_err_and(|error| error.to_string().contains("owner ended")));
+        assert!(slot.ready(), "a taken reply reads as not landed");
+        assert_eq!(kernel.owner_call_counts(), (0, 0));
+    }
+
+    // A wake registered after the reply landed runs at once; a second reply does not replace the first.
+    #[test]
+    fn a_wake_registered_after_the_reply_runs_at_once_and_the_first_reply_stands() {
+        let slot = CallSlot::default();
+        slot.fill(Err(KernelError::Internal("first".to_string())));
+        slot.fill(Err(KernelError::Internal("second".to_string())));
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&woken);
+        slot.when_ready(Box::new(move || seen.store(true, std::sync::atomic::Ordering::SeqCst)));
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(slot.wait().is_err_and(|error| error.to_string().contains("first")));
+    }
+
+    // A pending call counts its caller as waiting until it is waited out or dropped unapplied (a parked dispatch dropped).
+    #[test]
+    fn a_pending_call_dropped_unapplied_stops_counting_its_caller() {
+        let kernel = keyed_rows();
+        let _ = kernel.viewer_owner("viewer");
+        let pool = Arc::clone(kernel.owners.get().expect("the pool exists"));
+        pool.calls.lock().waiting += 1;
+        let pending = PendingCall { slot: Arc::new(CallSlot::default()), pool: Arc::downgrade(&pool) };
+        assert_eq!(kernel.owner_call_counts(), (0, 1));
+        drop(pending);
         assert_eq!(kernel.owner_call_counts(), (0, 0));
     }
 }

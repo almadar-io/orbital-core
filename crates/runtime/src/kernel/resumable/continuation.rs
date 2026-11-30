@@ -111,6 +111,11 @@ impl DispatchContinuation {
         }
     }
 
+    /// The reply slot of the call to another owner this dispatch's unit sent and is parked on (P5-4).
+    pub(crate) fn parked_on_owner_call(&self) -> Option<&Arc<crate::kernel::owners::CallSlot>> {
+        self.run.parked_owner_call()
+    }
+
     /// Every store call this dispatch's legs and children have open, each with whether its driver runs here, nested in
     /// this dispatch, rather than on its frame's mailbox.
     pub(crate) fn open_store_calls(&self) -> Vec<(crate::kernel::store_park::StoreCall, bool)> {

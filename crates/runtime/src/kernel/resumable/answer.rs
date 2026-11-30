@@ -270,7 +270,7 @@ pub(crate) fn drive_turn(
         match progress {
             Progress::Done(outcomes) => return Turn::Ended(Ok(outcomes)),
             Progress::Await { continuation, requests } => {
-                if requests.is_empty() && continuation.parked_on_call().is_some() && crate::kernel::scheduler::turn_parks() {
+                if requests.is_empty() && (continuation.parked_on_call().is_some() || continuation.parked_on_owner_call().is_some()) && crate::kernel::scheduler::turn_parks() {
                     return Turn::Parked(continuation);
                 }
                 if requests.is_empty() && crate::kernel::scheduler::turn_yielded() {
