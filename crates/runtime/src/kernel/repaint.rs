@@ -38,8 +38,9 @@ impl RuntimeKernel {
                 let mut kept = ctx.clone();
                 {
                     let mut store = self.renders.write();
-                    *content = store.share_source_with_previous(trait_name, entity_id, &slot, std::mem::take(content));
-                    kept.set_map_memo(store.map_memo(trait_name, entity_id, &slot));
+                    let held_under = self.session_eid(entity_id);
+                    *content = store.share_source_with_previous(trait_name, &held_under, &slot, std::mem::take(content));
+                    kept.set_map_memo(store.map_memo(trait_name, &held_under, &slot));
                 }
                 return resolve_effect_result(result, &kept);
             }
@@ -62,6 +63,8 @@ impl RuntimeKernel {
             return;
         }
         self.flush_row_writes();
+        // A session's renders are its own (state and frames are held under the same session-folded id).
+        let entity_id = &self.session_eid(entity_id);
         {
             let store = self.renders.read();
             for er in resolved.iter_mut() {
@@ -97,9 +100,11 @@ impl RuntimeKernel {
             return Vec::new();
         }
         self.flush_row_writes();
-        let rows_written = self.renders.write().take_rows_written();
+        let mine = |held_under: &str| self.session_instance_id(Some(held_under)).flatten();
+        let rows_written = self.renders.write().take_rows_written(mine);
         let user = self.session_user().ok();
         let stale = self.renders.write().stale(
+            mine,
             |trait_name| {
                 let entity_type = self
                     .registry.trait_definitions
@@ -130,8 +135,9 @@ impl RuntimeKernel {
                         row: self.instance_row_at(&slot, &entity_type, entity_id),
                     }
                 };
+                let held_under = self.session_eid(entity_id);
                 let mut seen = self.repaint_seen.write();
-                let last = seen.get_mut(trait_name).and_then(|by_id| by_id.get_mut(entity_id));
+                let last = seen.get_mut(trait_name).and_then(|by_id| by_id.get_mut(&held_under));
                 let moved = match last {
                     Some(last) => {
                         let moved = !last.same(&now);
@@ -139,12 +145,12 @@ impl RuntimeKernel {
                         moved
                     }
                     None => {
-                        seen.entry(trait_name.to_string()).or_default().insert(entity_id.to_string(), now);
+                        seen.entry(trait_name.to_string()).or_default().insert(held_under, now);
                         true
                     }
                 };
                 drop(seen);
-                (moved || rows_written.contains(&entity_type))
+                (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },
             user.as_ref(),
@@ -200,3 +206,180 @@ impl Seen {
         row && self.frame == now.frame && self.own == now.own && self.epoch == now.epoch
     }
 }
+
+#[cfg(test)]
+mod session_render_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    fn page() -> RuntimeKernel {
+        let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
+            "name": "Home",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Page", "linkedEntity": "View",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": [
+                    { "from": "idle", "to": "shown", "event": "INIT", "effects": [["render-ui", "main", { "type": "stack", "children": [] }]] }] } }],
+            "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn painted(kernel: &RuntimeKernel, session: &str) -> usize {
+        let _session = kernel.enter_session(session);
+        kernel.renders.read().shown("Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
+    }
+
+    #[test]
+    fn a_session_that_painted_nothing_holds_no_render_of_another_sessions_trait() {
+        let kernel = page();
+        {
+            let _session = kernel.enter_session("ana");
+            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        }
+        assert_eq!(painted(&kernel, "ana"), 1, "the session that mounted the page holds its render");
+        assert_eq!(painted(&kernel, "ben"), 0, "a session that never mounted the page reads another session's render as its own");
+    }
+
+    #[test]
+    fn a_freed_session_leaves_no_render_behind() {
+        let kernel = page();
+        {
+            let _session = kernel.enter_session("ana");
+            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        }
+        kernel.free_session("ana");
+        assert_eq!(painted(&kernel, "ana"), 0, "a freed session's renders are still held");
+    }
+
+    fn kept(kernel: &RuntimeKernel, session: &str) -> (Value, Value) {
+        let _session = kernel.enter_session(session);
+        kernel.renders.read().kept("Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the session painted the page")
+    }
+
+    #[test]
+    fn two_sessions_that_painted_the_same_page_hold_one_copy_of_it() {
+        let kernel = page();
+        for session in ["ana", "ben"] {
+            let _session = kernel.enter_session(session);
+            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        }
+        let (ana, ben) = (kept(&kernel, "ana"), kept(&kernel, "ben"));
+        assert!(ana.0.shares_allocation(&ben.0), "each session holds its own copy of the page's source");
+        assert!(ana.1.shares_allocation(&ben.1), "each session holds its own copy of the page's resolved content");
+    }
+
+    fn counter_page() -> RuntimeKernel {
+        let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
+            "name": "Home",
+            "entity": { "name": "View", "persistence": "runtime",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [{ "name": "Page", "linkedEntity": "View",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": [
+                    { "from": "idle", "to": "shown", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "@entity.n" }]] }] } }],
+            "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.register_schema(schema).unwrap();
+        let id = crate::process_result::store_row_id(crate::process_result::RUNTIME_SINGLETON);
+        kernel.entity_source().write("View", id, &from_json_value(&json!({ "id": id, "n": 1 })).unwrap()).unwrap();
+        kernel
+    }
+
+    fn mount(kernel: &RuntimeKernel, session: &str) {
+        let _session = kernel.enter_session(session);
+        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    }
+
+    fn repaint(kernel: &RuntimeKernel, session: &str) -> Vec<Rerender> {
+        let _session = kernel.enter_session(session);
+        kernel.rerender_stale()
+    }
+
+    fn kernel_writes_n(kernel: &RuntimeKernel, n: i64) {
+        let id = crate::process_result::store_row_id(crate::process_result::RUNTIME_SINGLETON);
+        kernel.entity_source().write("View", id, &from_json_value(&json!({ "id": id, "n": n })).unwrap()).unwrap();
+        kernel.rows.note_write("View");
+    }
+
+    #[test]
+    fn a_row_write_repaints_every_session_that_shows_the_row_not_only_the_first_to_repaint() {
+        let kernel = counter_page();
+        mount(&kernel, "ana");
+        mount(&kernel, "ben");
+        kernel.set_runs_client_traits(true);
+        assert!(repaint(&kernel, "ana").is_empty(), "control: nothing changed since ana painted");
+        assert!(repaint(&kernel, "ben").is_empty(), "control: nothing changed since ben painted");
+        kernel_writes_n(&kernel, 2);
+        assert_eq!(repaint(&kernel, "ana").len(), 1, "ana's page reads the written row");
+        assert_eq!(repaint(&kernel, "ben").len(), 1, "ana's repaint took the write, so ben's page never learns the row changed");
+    }
+
+    #[test]
+    fn control_one_session_repaints_a_row_write_once() {
+        let kernel = counter_page();
+        mount(&kernel, "ana");
+        kernel.set_runs_client_traits(true);
+        assert!(repaint(&kernel, "ana").is_empty());
+        kernel_writes_n(&kernel, 2);
+        assert_eq!(repaint(&kernel, "ana").len(), 1);
+        assert!(repaint(&kernel, "ana").is_empty(), "a second repaint with nothing new is empty");
+    }
+
+    fn store_writes_n(kernel: &RuntimeKernel, n: i64) {
+        let id = crate::process_result::store_row_id(crate::process_result::RUNTIME_SINGLETON);
+        kernel.entity_source().write("View", id, &from_json_value(&json!({ "id": id, "n": n })).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_store_write_repaints_every_session_that_shows_the_instance_not_only_the_first_to_repaint() {
+        let kernel = counter_page();
+        mount(&kernel, "ana");
+        mount(&kernel, "ben");
+        kernel.set_runs_client_traits(true);
+        assert!(repaint(&kernel, "ana").is_empty());
+        assert!(repaint(&kernel, "ben").is_empty());
+        store_writes_n(&kernel, 2);
+        assert_eq!(repaint(&kernel, "ana").len(), 1, "ana's page reads the replaced row");
+        assert_eq!(repaint(&kernel, "ben").len(), 1, "ana's repaint recorded what ben saw, so ben's page never learns the row changed");
+    }
+
+    #[test]
+    fn control_one_session_repaints_a_store_write_once() {
+        let kernel = counter_page();
+        mount(&kernel, "ana");
+        kernel.set_runs_client_traits(true);
+        assert!(repaint(&kernel, "ana").is_empty());
+        store_writes_n(&kernel, 2);
+        assert_eq!(repaint(&kernel, "ana").len(), 1);
+        assert!(repaint(&kernel, "ana").is_empty(), "a second repaint with nothing new is empty");
+    }
+
+    #[test]
+    fn a_freed_session_leaves_nothing_it_saw_at_a_repaint() {
+        let kernel = counter_page();
+        mount(&kernel, "ana");
+        kernel.set_runs_client_traits(true);
+        assert!(repaint(&kernel, "ana").is_empty());
+        assert!(!kernel.repaint_seen.read().is_empty(), "control: the repaint recorded what ana saw");
+        kernel.free_session("ana");
+        assert!(kernel.repaint_seen.read().is_empty(), "a freed session's repaint record is still held");
+    }
+
+    #[test]
+    fn control_a_session_holds_the_render_it_painted() {
+        let kernel = page();
+        {
+            let _session = kernel.enter_session("ana");
+            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        }
+        assert_eq!(painted(&kernel, "ana"), 1);
+    }
+}
+

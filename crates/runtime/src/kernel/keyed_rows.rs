@@ -203,7 +203,15 @@ impl RuntimeKernel {
         };
         let queued =
             queue.iter().any(on_row) || queued_in.iter().any(|items| items.iter().any(on_row));
-        if queued || !self.keyed_row_is_quiet(trait_name, row) {
+        if queued {
+            return Ok(());
+        }
+        // The quiet check reads the row; a read the dispatch has not made yet parks the drop like any unit's ask.
+        let quiet = self.keyed_row_is_quiet(trait_name, row);
+        if self.io.suspended() {
+            return Err(Fault::Suspended);
+        }
+        if !quiet {
             return Ok(());
         }
         self.drop_keyed_row(trait_name, row)
@@ -300,6 +308,8 @@ impl RuntimeKernel {
             self.frames.write().remove(&self.own_frame_slot(trait_name, row));
         }
         self.carried_rows.write().remove(&slot);
+        #[cfg(feature = "wire-drivers")]
+        self.end_socket_holder_row(trait_name, row);
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }
@@ -499,7 +509,16 @@ impl RuntimeKernel {
     /// (`quiet`), then each row whose pending ask the step ended. Each is its own unit of the dispatch, so one that
     /// parks on the host replays alone (EXEC-STEP-7).
     pub(super) fn row_drops_after(&self, quiet: Option<(&str, &str)>, default_row: &str) -> VecDeque<RowDrop> {
-        let settled = std::mem::take(&mut *self.settled_rows.write());
+        Self::row_drops_of(quiet, self.take_settled_rows(), default_row)
+    }
+
+    /// The rows whose pending ask the step that just ran ended, taken from the kernel that ran it.
+    pub(super) fn take_settled_rows(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.settled_rows.write())
+    }
+
+    /// [`Self::row_drops_after`] with the `settled` rows the step's kernel gave up.
+    pub(super) fn row_drops_of(quiet: Option<(&str, &str)>, settled: Vec<(String, String)>, default_row: &str) -> VecDeque<RowDrop> {
         quiet
             .map(|(trait_name, row)| (trait_name.to_string(), row.to_string(), false))
             .into_iter()
@@ -553,5 +572,72 @@ impl RuntimeKernel {
                 self.queue_quiet_checks(vec![slot]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_end_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> RuntimeKernel {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+    }
+
+    fn defer_in_thread_session(kernel: &RuntimeKernel, key: &str) {
+        let ask = DeferredAsk {
+            key: key.to_string(),
+            routes: vec!["DONE".to_string()],
+            call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
+            seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        kernel.deferred_asks.write().entry(("Fetch".to_string(), kernel.session_eid("row-1"))).or_default().push(ask);
+    }
+
+    fn defer_in(kernel: &RuntimeKernel, session: &str, key: &str) {
+        let _session = kernel.enter_session(session);
+        defer_in_thread_session(kernel, key);
+    }
+
+    #[test]
+    fn a_freed_sessions_open_keyed_asks_go_with_it() {
+        let kernel = kernel();
+        defer_in(&kernel, "ana", "k1");
+        defer_in(&kernel, "ben", "k2");
+        kernel.free_session("ana");
+        let keys: Vec<String> = kernel.pending_asks().into_iter().map(|ask| ask.key).collect();
+        assert_eq!(keys, vec!["k2".to_string()], "a freed session's keyed ask is still pending");
+    }
+
+    #[test]
+    fn control_a_live_sessions_keyed_asks_stay_pending() {
+        let kernel = kernel();
+        defer_in(&kernel, "ana", "k1");
+        defer_in(&kernel, "ben", "k2");
+        assert_eq!(kernel.pending_asks().len(), 2);
+    }
+
+    #[test]
+    fn a_scratch_sessions_open_keyed_asks_go_with_its_guard() {
+        let kernel = kernel();
+        {
+            let _scratch = kernel.enter_scratch_session();
+            defer_in_thread_session(&kernel, "k1");
+            assert_eq!(kernel.pending_asks().len(), 1, "control: the scratch session deferred its ask");
+        }
+        assert!(kernel.pending_asks().is_empty(), "a dropped scratch session's keyed ask is still pending");
+    }
+
+    #[test]
+    fn the_end_of_a_freed_sessions_keyed_ask_is_a_quiet_drop() {
+        let kernel = kernel();
+        defer_in(&kernel, "ana", "k1");
+        kernel.free_session("ana");
+        let _session = kernel.enter_session("ana");
+        kernel.end_keyed_ask("Fetch", "row-1", "k1").expect("ending a freed session's ask is not an error");
+        assert!(kernel.pending_asks().is_empty());
+        assert!(kernel.get_state("Fetch", Some("row-1")).is_none(), "ending the ask recreated the row's state");
     }
 }

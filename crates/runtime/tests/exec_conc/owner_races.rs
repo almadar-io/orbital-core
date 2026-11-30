@@ -7,6 +7,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::owners::DetachedScope;
+use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use std::sync::Arc;
@@ -184,6 +185,15 @@ fn line_state(kernel: &RuntimeKernel, row: Option<&str>) -> String {
     kernel.get_state("Line", row).map(|s| s.current_state).unwrap_or_default()
 }
 
+/// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn wait_for(kernel: &RuntimeKernel, row: &str, state: &str) {
     let started = Instant::now();
     while line_state(kernel, Some(row)) != state {
@@ -196,14 +206,27 @@ fn wait_for(kernel: &RuntimeKernel, row: &str, state: &str) {
 #[test]
 fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     let kernel = served_with(ordered_rows());
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
     {
         let _detached = DetachedScope::enter();
-        kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 2_000_000 }))).unwrap();
+        kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
+    }
+    let held = schedule.await_parked(1);
+    let work = held[0].clone();
+    assert!(work.starts_with("scheduler-") && work.ends_with(":unit-begin"), "WORK is held on the row's scheduler: {held:?}");
+    {
+        // NEXT is sent while WORK is held inside its unit on the row's owner.
+        let _detached = DetachedScope::enter();
         kernel.dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     }
+    schedule.allow(&work);
+    schedule.await_at(&format!("{}:unit-end", work.strip_suffix(":unit-begin").unwrap()));
+    schedule.run_free();
     wait_for(&kernel, "x", "second");
     let single = unserved(ordered_rows());
-    single.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 2_000_000 }))).unwrap();
+    single.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
     single.dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     assert_eq!(line_state(&single, Some("x")), "second", "twin: one kernel's schedule ends the same");
 }
@@ -235,6 +258,10 @@ fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
 fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on() {
     let kernel = served_with(shared_counter());
     let _ = field(&kernel, Some("doomed"), "View", "answer");
+    let owner = kernel.viewer_owner("doomed").expect("a host serves the program's owners");
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
     let running = {
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || {
@@ -242,8 +269,16 @@ fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on
             (0..200).map(|_| kernel.dispatch("View", None, "HIT", payload(json!({}))).is_ok()).all(|ok| ok)
         })
     };
-    std::thread::sleep(Duration::from_millis(5));
-    kernel.free_session("doomed");
+    let held = schedule.await_parked(1);
+    assert!(held[0].starts_with("scheduler-") && held[0].ends_with(":unit-begin"), "the session's first dispatch is held on its scheduler: {held:?}");
+    let freeing = {
+        let kernel = Arc::clone(&kernel);
+        std::thread::spawn(move || kernel.free_session("doomed"))
+    };
+    until("the free waits for the session owner's turn", || owner.dispatches_waiting() == 1);
+    assert!(!freeing.is_finished(), "the session was freed while its dispatch was inside a unit");
+    schedule.run_free();
+    freeing.join().unwrap();
     let ran = running.join().unwrap();
     assert!(ran, "every dispatch of the freed session ended whole, none torn by the free");
     kernel.free_session("doomed");

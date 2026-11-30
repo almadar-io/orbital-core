@@ -781,6 +781,178 @@ impl RuntimeKernel {
         self.introspect.clone()
     }
 
+    /// `program/inputs { turns }`'s `tables`: `[{ table, entries }]`, how many entries each kernel table holds now. The
+    /// owner kernels share these tables, so the program kernel's are the whole program's. One lock at a time.
+    pub fn tables_fact(&self) -> Value {
+        let (renders, render_maps) = {
+            let store = self.renders.read();
+            (store.instance_count(), store.map_count())
+        };
+        let frames = self.frames.read().len();
+        let states = self.state_manager.read().stats().active_instances;
+        let deferred_asks: usize = self.deferred_asks.read().values().map(Vec::len).sum();
+        let sessions = self.sessions.identities.read().len();
+        let ended_sessions = self.sessions.ended_sessions.read().len();
+        let mailboxes = self.waiting_messages();
+        let deadlines = self.armed_rows();
+        let mut counted: Vec<(&'static str, usize)> = vec![
+            ("renders", renders),
+            ("renderMaps", render_maps),
+            ("frames", frames),
+            ("states", states),
+            ("deferredAsks", deferred_asks),
+            ("sessions", sessions),
+            ("endedSessions", ended_sessions),
+            ("mailboxes", mailboxes),
+            ("deadlines", deadlines),
+        ];
+        counted.extend(self.more_tables());
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        counted.extend(crate::os_host::supervise::supervised_tables());
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        counted.extend(super::scheduler::scheduler_tables());
+        let tables: Vec<Value> = counted
+        .into_iter()
+        .map(|(table, entries)| record([("table", Value::string(table)), ("entries", Value::Number(entries as f64))]))
+        .collect();
+        Value::array(tables)
+    }
+
+    /// The rest of `tables_fact`'s rows: the tables a session, an ask, a row, a thread or a dispatch keys, the shared
+    /// ones read once, each owner kernel's own summed over the program's kernels, then the host's. One lock at a time.
+    fn more_tables(&self) -> Vec<(&'static str, usize)> {
+        let session_lives = self.session_lives.life_count();
+        let left_waiting = self.session_lives.left_waiting_count();
+        let session_threads = self.sessions.session_by_thread.read().len();
+        let asker_threads = self.sessions.asker_by_thread.read().len();
+        let seam_threads = self.sessions.seam_threads.read().len();
+        let themes = self.sessions.themes.read().len();
+        let pages = self.sessions.pages.read().len();
+        let view_records = self.view_records.retained();
+        let view_record_frames = self.view_records.frame_count();
+        let view_record_bytes = usize::try_from(self.view_records.frame_bytes()).unwrap_or(usize::MAX);
+        let scratch_sessions = self.view_records.scratch_count();
+        let inbound_views = self.inbound_views.view_count();
+        let mount_clients = self.mount_ledger.read().client_count();
+        let mounted_traits = self.mount_ledger.read().mounted_count();
+        let deadlines_fired = self.fired_rows();
+        let keyed_parks = self.keyed_parks.open_count();
+        let shared_reads = self.store_calls.in_flight_count();
+        let store_call_bookings = self.store_calls.booking_count();
+        let store_frame_mailboxes = self.frame_mailbox_count();
+        let deliveries_seen = self.deliveries.read().seen_count();
+        let store_ask_frames = self.store_ask_frames.read().len();
+        let retired_store_asks = self.retired_store_asks.read().len();
+        let store_seeds = self.store_seeds.lock().len();
+        let carried_rows = self.carried_rows.read().len();
+        let composed_callsite = self.composed_callsite.read().len();
+        let composed_callsite_bytes = {
+            let mut held = orbital_core_base::held::HeldBytes::default();
+            for value in self.composed_callsite.read().values() {
+                held.value(value);
+            }
+            usize::try_from(held.bytes()).unwrap_or(usize::MAX)
+        };
+        let repaint_seen: usize = self.repaint_seen.read().values().map(HashMap::len).sum();
+        let removed_rows = self.removed_rows.read().len();
+        let capture_children: usize = self.capture_children.read().values().map(Vec::len).sum();
+        let guests = self.guests.read().len();
+        let reply_waiters = self.reply_waiters.lock().len();
+        let render_slots = self.renders.read().slot_count();
+        let render_host_paints = self.renders.read().host_paint_count();
+        let render_rows_written = self.renders.read().rows_written_count();
+        let mem_entries = self.mem.read().entry_count();
+        let gpu_entries = self.gpu.entry_count();
+        let lazy_pending = self.lazy_pending().len();
+        let rows = self.entity_source.count();
+        let mut counted: Vec<(&'static str, usize)> = vec![
+            ("sessionLives", session_lives),
+            ("leftWaiting", left_waiting),
+            ("sessionThreads", session_threads),
+            ("askerThreads", asker_threads),
+            ("seamThreads", seam_threads),
+            ("themes", themes),
+            ("pages", pages),
+            ("viewRecords", view_records),
+            ("viewRecordFrames", view_record_frames),
+            ("viewRecordBytes", view_record_bytes),
+            ("scratchSessions", scratch_sessions),
+            ("inboundViews", inbound_views),
+            ("mountClients", mount_clients),
+            ("mountedTraits", mounted_traits),
+            ("deadlinesFired", deadlines_fired),
+            ("keyedParks", keyed_parks),
+            ("sharedReads", shared_reads),
+            ("storeCallBookings", store_call_bookings),
+            ("storeFrameMailboxes", store_frame_mailboxes),
+            ("deliveriesSeen", deliveries_seen),
+            ("storeAskFrames", store_ask_frames),
+            ("retiredStoreAsks", retired_store_asks),
+            ("storeSeeds", store_seeds),
+            ("carriedRows", carried_rows),
+            ("composedCallsite", composed_callsite),
+            ("composedCallsiteBytes", composed_callsite_bytes),
+            ("repaintSeen", repaint_seen),
+            ("removedRows", removed_rows),
+            ("captureChildren", capture_children),
+            ("guests", guests),
+            ("replyWaiters", reply_waiters),
+            ("renderSlots", render_slots),
+            ("renderHostPaints", render_host_paints),
+            ("renderRowsWritten", render_rows_written),
+            ("memEntries", mem_entries),
+            ("gpuEntries", gpu_entries),
+            ("lazyPending", lazy_pending),
+            ("rows", rows),
+        ];
+        #[cfg(feature = "wire-drivers")]
+        {
+            let tls_sockets = self.tls.open_count();
+            let tls_pending = self.tls.pending_count();
+            let tls_parks = self.tls.parks_count();
+            let tls_tombstones = self.tls.tombstone_count();
+            let plain_socket_holds = self.tls.plain_hold_count();
+            counted.extend([
+                ("tlsSockets", tls_sockets),
+                ("tlsPending", tls_pending),
+                ("tlsParks", tls_parks),
+                ("tlsTombstones", tls_tombstones),
+                ("plainSocketHolds", plain_socket_holds),
+            ]);
+        }
+        let (mut mount_held, mut mount_awaiting, mut program_inbox, mut asker_inbox) = (0, 0, 0, 0);
+        let (mut settled_rows, mut render_scopes, mut client_run, mut step_costs, mut dispatch_peaks) = (0, 0, 0, 0, 0);
+        for kernel in self.program_kernels() {
+            mount_held += kernel.mount.read().held.values().map(Vec::len).sum::<usize>();
+            mount_awaiting += kernel.mount.read().awaiting.len();
+            program_inbox += kernel.step.program_inbox.read().len();
+            asker_inbox += kernel.step.asker_inbox.read().len();
+            settled_rows += kernel.settled_rows.read().len();
+            render_scopes += kernel.step.render_scopes.read().len();
+            client_run += kernel.client_run.read().as_ref().map_or(0, Vec::len);
+            step_costs += kernel.step_costs.lock().len();
+            dispatch_peaks += kernel.dispatch_peaks_count();
+        }
+        counted.extend([
+            ("mountHeld", mount_held),
+            ("mountAwaiting", mount_awaiting),
+            ("programInbox", program_inbox),
+            ("askerInbox", asker_inbox),
+            ("settledRows", settled_rows),
+            ("renderScopes", render_scopes),
+            ("clientRun", client_run),
+            ("stepCosts", step_costs),
+            ("dispatchPeaks", dispatch_peaks),
+        ]);
+        let (sessions_waiting, dispatches_waiting) = self.session_call_counts();
+        counted.extend([("sessionsWaitingOnCalls", sessions_waiting), ("dispatchesWaitingOnSessions", dispatches_waiting)]);
+        let (calls_open, callers_waiting) = self.owner_call_counts();
+        counted.extend([("ownerCallsOpen", calls_open), ("ownerCallersWaiting", callers_waiting), ("hostScopes", self.host_scope_count())]);
+        counted.extend(self.session_lives.pending_tables());
+        counted.push(("storeCallsOldestMs", self.store_calls.oldest_age_ms()));
+        counted
+    }
+
     /// A loaded program declares a `kernel` grant: from now on each step records the position its reads answer from.
     pub(super) fn note_kernel_grants(&self, schema: &OrbitalSchema) {
         let declared = |grants: &Option<OsGrants>| grants.as_ref().is_some_and(|grants| !grants.kernel.is_empty());
@@ -877,12 +1049,6 @@ impl RuntimeKernel {
             Ok(Value::object(ValueMap::default()))
         };
         Some(stage().map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
-    }
-
-    /// Apply what the step that just ran asked of the worklist, after its own emits and listeners are queued.
-    pub(super) fn apply_queue_directives(&self, queue: &mut VecDeque<CascadeItem>) {
-        let directives = self.take_queue_directives();
-        self.reorder_queue(queue, directives);
     }
 
     pub(super) fn take_queue_directives(&self) -> Vec<(String, bool)> {

@@ -15,6 +15,7 @@ mod embed_fold_follow_on;
 mod embed_host_posting;
 mod fold_host_ran_listeners;
 mod frame_versions;
+mod view_record_rows;
 mod mounted_reflection;
 mod dispatch_kernel;
 mod optimistic_local_steps;

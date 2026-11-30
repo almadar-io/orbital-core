@@ -519,6 +519,8 @@ impl RuntimeKernel {
                             Value::Array(named) => named.iter().filter_map(|k| k.as_str()).collect(),
                             single => single.as_str().into_iter().collect(),
                         };
+                        #[cfg(feature = "wire-drivers")]
+                        self.cancel_socket_ops(&keys);
                         self.end_asks_of_keys(&keys);
                     }
                     effect_results.push(result);

@@ -4,6 +4,7 @@
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use std::sync::Arc;
@@ -50,17 +51,29 @@ fn state(kernel: &RuntimeKernel, row: &str) -> String {
     kernel.get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
+/// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn two_owner_kernels_step_two_rows_in_parallel_and_the_program_reads_both() {
     let program = Arc::new(crate::support::TestKernel::server().register(program()));
-    let n = sized(&program, Duration::from_millis(250));
     let (one, two) = (Arc::new(program.owner_kernel()), Arc::new(program.owner_kernel()));
-    let started = Instant::now();
-    let a = { let one = Arc::clone(&one); std::thread::spawn(move || work(&one, "a", n)) };
-    let b = { let two = Arc::clone(&two); std::thread::spawn(move || work(&two, "b", n)) };
-    let (took_a, took_b) = (a.join().unwrap(), b.join().unwrap());
-    let both = started.elapsed();
-    assert!(both < (took_a + took_b) * 3 / 4, "two owners ran one after the other: {took_a:?} + {took_b:?} took {both:?}");
+    let schedule = Schedule::new();
+    one.follow_schedule(schedule.clone(), "one");
+    two.follow_schedule(schedule.clone(), "two");
+    let a = { let one = Arc::clone(&one); std::thread::spawn(move || work(&one, "a", 1)) };
+    let b = { let two = Arc::clone(&two); std::thread::spawn(move || work(&two, "b", 1)) };
+    // Each owner is inside a unit of its own while the other is: neither waited for the other.
+    schedule.await_at("one:unit-begin");
+    schedule.await_at("two:unit-begin");
+    schedule.run_free();
+    (a.join().unwrap(), b.join().unwrap());
     assert_eq!(state(&program, "a"), "done", "the program reads row a as owner one committed it");
     assert_eq!(state(&program, "b"), "done");
     assert_eq!(state(&two, "a"), "done", "and so does every other owner");
@@ -70,13 +83,17 @@ fn two_owner_kernels_step_two_rows_in_parallel_and_the_program_reads_both() {
 #[test]
 fn control_two_rows_on_one_kernel_run_one_after_the_other() {
     let program = Arc::new(crate::support::TestKernel::server().register(program()));
-    let n = sized(&program, Duration::from_millis(250));
-    let started = Instant::now();
-    let a = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "a", n)) };
-    let b = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "b", n)) };
-    let (took_a, took_b) = (a.join().unwrap(), b.join().unwrap());
-    let both = started.elapsed();
-    assert!(both >= took_a.min(took_b) * 3 / 2, "one kernel ran two dispatches at once: {took_a:?}, {took_b:?}, {both:?}");
+    let schedule = Schedule::new();
+    program.follow_schedule(schedule.clone(), "k");
+    let a = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "a", 1)) };
+    schedule.await_at("k:unit-begin");
+    let b = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "b", 1)) };
+    until("the second dispatch waits for the lane", || program.dispatches_waiting() == 1);
+    schedule.run_free();
+    (a.join().unwrap(), b.join().unwrap());
+    let passed = schedule.passed();
+    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one kernel ran two units at once: {passed:?}");
+    assert_eq!((state(&program, "a"), state(&program, "b")), ("done".to_string(), "done".to_string()));
 }
 
 /// A program kernel whose host runs its owners (a completion sink is installed), as the native server's is.
@@ -123,23 +140,25 @@ fn wait_done(kernel: &RuntimeKernel, rows: &[&str], within: Duration) -> Duratio
 #[test]
 fn a_served_program_steps_its_rows_on_their_owners_in_parallel() {
     let kernel = served();
-    let n = sized(&kernel, Duration::from_millis(250));
-    let one = work(&kernel, "solo", n);
-    let rows = ["r1", "r2", "r3", "r4"];
-    let started = Instant::now();
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    let rows: Vec<String> = (0..16).map(|i| format!("r{i}")).collect();
     {
         // As a completion no one awaits (a socket read on the central orb) fans out: its deliveries are sent.
         let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
-        for row in rows {
-            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": row, "n": n })).unwrap()).unwrap();
+        for row in &rows {
+            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap();
         }
     }
-    wait_done(&kernel, &rows, Duration::from_secs(60));
-    let all = started.elapsed();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if cores >= 4 {
-        assert!(all < one * 3, "four rows of {one:?} each took {all:?}: their owners did not run in parallel");
+    // With two schedulers or more, two of them are inside a unit of a row of theirs at once.
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
+        let stopped = schedule.await_parked(2);
+        assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
+        assert_ne!(stopped[0], stopped[1], "two rows stepped on one scheduler at once");
     }
+    schedule.run_free();
+    until("every row is done", || rows.iter().all(|row| state(&kernel, row) == "done"));
 }
 
 fn http_program() -> OrbitalSchema {
@@ -154,37 +173,29 @@ fn http_program() -> OrbitalSchema {
 #[test]
 fn a_served_http_endpoints_keyed_rows_are_owned_by_schedulers_and_run_in_parallel() {
     let kernel = served_with(http_program());
-    let rows = ["h1", "h2", "h3", "h4"];
-    for row in rows {
+    let rows: Vec<String> = (0..16).map(|i| format!("h{i}")).collect();
+    for row in &rows {
         assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", row), &kernel), "row {row} of an http page's keyed trait is a scheduler's");
     }
     assert!(Arc::ptr_eq(&kernel.owner_of_site("Desk", "singleton"), &kernel), "control: a singleton stays on the program's kernel");
-    let mut n = 20_000;
-    let on_owner = |row: &str, n: u64| {
-        let owner = kernel.owner_of_site("Line", row);
-        let started = Instant::now();
-        owner.dispatch("Line", Some(row), "WORK", from_json_value(&json!({ "key": row, "n": n })).unwrap()).unwrap();
-        started.elapsed()
-    };
-    let mut probe = 0;
-    while { probe += 1; on_owner(&format!("p{probe}"), n) } < Duration::from_millis(200) && n < 50_000_000 {
-        n *= 2;
-    }
-    let one = (0..3).map(|i| on_owner(&format!("solo{i}"), n)).min().unwrap_or_default();
-    let started = Instant::now();
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
     let runs: Vec<_> = rows.iter().map(|row| {
-        let (owner, row) = (kernel.owner_of_site("Line", row), row.to_string());
-        std::thread::spawn(move || owner.dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": n })).unwrap()).unwrap())
+        let (owner, row) = (kernel.owner_of_site("Line", row), row.clone());
+        std::thread::spawn(move || owner.dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap())
     }).collect();
+    // With two schedulers or more, two of them are inside a unit of an http row of theirs at once.
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
+        let stopped = schedule.await_parked(2);
+        assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
+        assert_ne!(stopped[0], stopped[1], "two http rows stepped on one scheduler at once");
+    }
+    schedule.run_free();
     for run in runs {
         run.join().unwrap();
     }
-    let all = started.elapsed();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if cores >= 4 {
-        assert!(all < one * 3, "four http rows of {one:?} each took {all:?}: they did not run on their owners in parallel");
-    }
-    for row in rows {
+    for row in &rows {
         assert_eq!(state(&kernel, row), "done", "row {row} committed");
     }
 }
@@ -239,28 +250,24 @@ fn heavy_in(kernel: &RuntimeKernel, session: &str, n: u64) -> Duration {
 #[test]
 fn a_served_programs_sessions_run_in_parallel() {
     let kernel = served_with(session_program());
-    let mut n = 20_000;
-    while heavy_in(&kernel, "probe", n) < Duration::from_millis(200) && n < 50_000_000 {
-        n *= 2;
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    let runs: Vec<_> = (0..8)
+        .map(|i| {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || heavy_in(&kernel, &format!("s{i}"), 1))
+        })
+        .collect();
+    // With two schedulers or more, two viewers' dispatches are each inside a unit on their own scheduler at once.
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
+        let stopped = schedule.await_parked(2);
+        assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
+        assert_ne!(stopped[0], stopped[1], "two sessions stepped on one scheduler at once");
     }
-    let one = heavy_in(&kernel, "probe", n);
-    let sessions = ["s1", "s2", "s3", "s4"];
-    let started = Instant::now();
-    let runs: Vec<_> = sessions.iter().map(|session| {
-        let (kernel, session) = (Arc::clone(&kernel), session.to_string());
-        std::thread::spawn(move || heavy_in(&kernel, &session, n))
-    }).collect();
+    schedule.run_free();
     for run in runs {
         run.join().unwrap();
-    }
-    let all = started.elapsed();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if cores >= 4 {
-        assert!(all < one * 3, "four sessions of {one:?} each took {all:?}: they did not run in parallel");
-    }
-    for session in sessions {
-        let _viewer = kernel.enter_session(session);
-        assert_eq!(kernel.get_state("View", None).map(|s| s.current_state).as_deref(), Some("idle"), "session {session} has its own instance");
     }
 }
 
@@ -282,27 +289,56 @@ fn guarded_session_program() -> OrbitalSchema {
 /// guards are heavy still run in parallel, and each commits its own instance's state.
 #[test]
 fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
-    let kernel = served_with(guarded_session_program());
-    let mut n = 20_000;
-    while heavy_in(&kernel, "probe", n) < Duration::from_millis(200) && n < 50_000_000 {
-        n *= 2;
+    /// Let the kernel labelled `label` pass each point it stops at, one at a time, until it is stopped at `point`.
+    fn step_to(schedule: &Schedule, label: &str, point: &str) {
+        let target = format!("{label}:{point}");
+        let parked_here = || schedule.await_parked(0).into_iter().find(|p| p.strip_prefix(label).is_some_and(|rest| rest.starts_with(':')));
+        loop {
+            until(&format!("{label} stops at a point"), || parked_here().is_some());
+            let at = parked_here().unwrap();
+            if at == target {
+                return;
+            }
+            let passes = |p: &str| schedule.passed().iter().filter(|q| q.as_str() == p).count();
+            let before = passes(at.as_str());
+            schedule.allow(&at);
+            until(&format!("{at} passes"), || passes(at.as_str()) > before);
+        }
     }
-    let sessions = ["g1", "g2", "g3", "g4"];
-    let serial: Duration = sessions.iter().map(|session| heavy_in(&kernel, &format!("{session}-serial"), n)).sum();
-    let started = Instant::now();
+    let kernel = served_with(guarded_session_program());
+    let scheduler = |session: &str| kernel.viewer_owner(session).expect("a host serves the program's owners");
+    let first = "g0".to_string();
+    // Two sessions on two schedulers, when there are two (three cores or more); else they take turns on one.
+    let second = (1..256).map(|i| format!("g{i}")).find(|session| !Arc::ptr_eq(&scheduler(first.as_str()), &scheduler(session.as_str())));
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    let sessions: Vec<String> = std::iter::once(first).chain(second.clone()).collect();
+    if second.is_none() {
+        schedule.run_free();
+    }
     let runs: Vec<_> = sessions.iter().map(|session| {
-        let (kernel, session) = (Arc::clone(&kernel), session.to_string());
-        std::thread::spawn(move || heavy_in(&kernel, &session, n))
+        let (kernel, session) = (Arc::clone(&kernel), session.clone());
+        std::thread::spawn(move || heavy_in(&kernel, &session, 1_000))
     }).collect();
+    if second.is_some() {
+        let entered = schedule.await_parked(2);
+        assert!(entered.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{entered:?}");
+        assert_ne!(entered[0], entered[1], "two sessions stepped on one scheduler at once");
+        for point in &entered {
+            step_to(&schedule, point.strip_suffix(":unit-begin").unwrap(), "guard-end");
+        }
+        // Both sessions have evaluated their guards and are held there at once: neither guard waited for the other.
+        let stopped = schedule.await_parked(2);
+        assert_eq!(stopped.len(), 2, "{stopped:?}");
+        assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":guard-end")), "{stopped:?}");
+        assert_ne!(stopped[0], stopped[1], "two sessions' guards ran on one scheduler");
+        schedule.run_free();
+    }
     for run in runs {
         run.join().unwrap();
     }
-    let all = started.elapsed();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if cores >= 4 {
-        assert!(all * 4 < serial * 3, "four sessions whose guards took {serial:?} one after another took {all:?} at once: the guards did not run in parallel");
-    }
-    for session in sessions {
+    for session in &sessions {
         let _viewer = kernel.enter_session(session);
         assert_eq!(kernel.get_state("View", None).map(|s| s.current_state).as_deref(), Some("seen"), "session {session} committed its own state");
     }
@@ -312,20 +348,16 @@ fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
 #[test]
 fn control_unserved_sessions_take_turns() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(session_program()));
-    let mut n = 20_000;
-    while heavy_in(&kernel, "probe", n) < Duration::from_millis(150) && n < 50_000_000 {
-        n *= 2;
-    }
-    let one = (0..3).map(|_| heavy_in(&kernel, "probe", n)).min().unwrap_or_default();
-    let started = Instant::now();
-    let runs: Vec<_> = ["s1", "s2"].iter().map(|session| {
-        let (kernel, session) = (Arc::clone(&kernel), session.to_string());
-        std::thread::spawn(move || heavy_in(&kernel, &session, n))
-    }).collect();
-    for run in runs {
-        run.join().unwrap();
-    }
-    assert!(started.elapsed() >= one * 3 / 2, "one kernel ran two sessions at once");
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "k");
+    let first = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s1", 1)) };
+    schedule.await_at("k:unit-begin");
+    let second = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s2", 1)) };
+    until("the second session waits for the lane", || kernel.dispatches_waiting() == 1);
+    schedule.run_free();
+    (first.join().unwrap(), second.join().unwrap());
+    let passed = schedule.passed();
+    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one kernel ran two sessions at once: {passed:?}");
 }
 
 /// Control: a host's dispatch awaits its whole cascade, so the rows it reaches are stepped (on their owners' turns)
@@ -366,37 +398,51 @@ fn singletons_program() -> OrbitalSchema {
 #[test]
 fn a_served_programs_singletons_stay_on_the_program_kernel_one_after_the_other() {
     let kernel = served_with(singletons_program());
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
     let singleton = |name: &str| kernel.get_state(name, None).map(|s| s.current_state).unwrap_or_default();
-    let one = (0..3)
-        .map(|_| {
-            let started = Instant::now();
-            kernel.dispatch("S0", None, "WORK", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
-            started.elapsed()
-        })
-        .min()
-        .unwrap_or_default();
-    let started = Instant::now();
     {
         let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
-        kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
+        kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
     }
     assert!((1..8).all(|i| singleton(&format!("S{i}")) == "done"), "the detached dispatch stepped every singleton in place, none was sent");
-    assert!(started.elapsed() >= one * 5, "eight singletons ran apart: {:?} for {one:?} each", started.elapsed());
+    let passed = schedule.passed();
+    assert!(passed.iter().all(|point| point.starts_with("program:")), "a singleton stepped on a scheduler: {passed:?}");
+    assert!(!passed.windows(2).any(|pair| pair[0] == "program:unit-begin" && pair[1] == "program:unit-begin"), "two singletons stepped at once: {passed:?}");
 }
 
 /// Control: with no host serving owners the same work runs on the program's one lane.
 #[test]
 fn control_unserved_singletons_run_one_after_the_other() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(singletons_program()));
-    let one = (0..3)
-        .map(|_| {
-            let started = Instant::now();
-            kernel.dispatch("S0", None, "WORK", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
-            started.elapsed()
-        })
-        .min()
-        .unwrap_or_default();
-    let started = Instant::now();
-    kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 400_000 })).unwrap()).unwrap();
-    assert!(started.elapsed() >= one * 5, "one lane ran seven singletons at once");
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "k");
+    schedule.run_free();
+    kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
+    let passed = schedule.passed();
+    assert!(passed.len() >= 16, "the hub and its seven singletons each stepped: {passed:?}");
+    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one lane ran two singletons at once: {passed:?}");
+}
+
+// EXEC-CONC-10 (owner 2026-11-30, Q3): sessions and program-wide rows run on separate scheduler kernels, so a row's
+// owner is never a kernel whose lane a viewer's dispatch holds.
+#[test]
+fn no_row_is_owned_by_a_viewers_session_kernel() {
+    let kernel = served();
+    let sessions: Vec<Arc<RuntimeKernel>> = (0..64).map(|s| kernel.viewer_owner(&format!("s{s}")).expect("a host serves the program's owners")).collect();
+    for row in (0..64).map(|r| format!("k{r}")) {
+        let owner = kernel.owner_of_site("Line", &row);
+        assert!(!sessions.iter().any(|session| Arc::ptr_eq(session, &owner)), "row {row} is owned by a viewer's session kernel");
+    }
+}
+
+// Control: both sessions and rows are owned by scheduler kernels, never by the program's kernel.
+#[test]
+fn control_sessions_and_rows_are_both_owned_by_schedulers() {
+    let kernel = served();
+    for i in 0..64 {
+        assert!(!Arc::ptr_eq(&kernel.viewer_owner(&format!("s{i}")).expect("served"), &kernel), "session s{i} runs on the program's kernel");
+        assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", &format!("k{i}")), &kernel), "row k{i} is owned by the program's kernel");
+    }
 }

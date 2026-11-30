@@ -47,6 +47,33 @@ struct Stub {
     traits: Vec<orbital_core_base::schema::types::LazyTrait>,
 }
 
+/// One kernel's claim on loading an orbital; dropping it lets the kernels waiting for that orbital look again.
+pub(super) struct Loading<'a> {
+    lazy: &'a LazyOrbitals,
+    orbital: String,
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        self.lazy.loading.lock().remove(&self.orbital);
+        self.lazy.loaded.notify_all();
+    }
+}
+
+impl LazyOrbitals {
+    /// Wait until no kernel is loading `orbital`, then claim it.
+    fn claim(&self, orbital: &str) -> Loading<'_> {
+        let mut loading = self.loading.lock();
+        let mut blocked = None;
+        while loading.contains(orbital) {
+            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(super::scheduler::BlockKind::LazyLoad));
+            self.loaded.wait(&mut loading);
+        }
+        loading.insert(orbital.to_string());
+        Loading { lazy: self, orbital: orbital.to_string() }
+    }
+}
+
 /// What a host does with a lazy program the kernel has just registered (its per-schema declarations).
 pub type LazyObserver = dyn Fn(&RuntimeKernel, &OrbitalSchema) + Send + Sync;
 
@@ -56,6 +83,10 @@ pub(super) struct LazyOrbitals {
     source: RwLock<Option<Arc<dyn LazySource>>>,
     observer: RwLock<Option<Arc<LazyObserver>>>,
     pending: RwLock<Vec<Stub>>,
+    /// The orbitals being loaded now: a second kernel that needs one waits for the first to finish (as Erlang's
+    /// `code:ensure_loaded` lets one process load a module while the others wait).
+    loading: orbital_core_base::sync::Mutex<std::collections::HashSet<String>>,
+    loaded: orbital_core_base::sync::Condvar,
 }
 
 fn joined(importer_file: &str, orb_ref: &str) -> String {
@@ -71,6 +102,8 @@ impl LazyOrbitals {
             source: RwLock::new(self.source.read().clone()),
             observer: RwLock::new(self.observer.read().clone()),
             pending: RwLock::new(self.pending.read().clone()),
+            loading: Default::default(),
+            loaded: Default::default(),
         }
     }
 
@@ -273,6 +306,12 @@ impl RuntimeKernel {
         else {
             return Ok(());
         };
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.schedule_point("lazy-load");
+        let _loading = self.lazy.claim(&stub.orbital);
+        if !self.lazy.pending.read().iter().any(|s| s.orbital == orbital) {
+            return Ok(());
+        }
         let failed = |reason: String| KernelError::LazyLoad {
             orbital: stub.orbital.clone(),
             reason,
@@ -556,6 +595,44 @@ mod tests {
             names(&expected),
             "the same traits step in the same order"
         );
+    }
+
+    /// Two owner kernels that need the lazy trait at the same moment, each held after it saw the orbital still pending;
+    /// answers how many times the file was read.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn reads_when_two_owners_load_at_once() -> usize {
+        let source = files(false, false);
+        let kernel = kernel_with(Some(source.clone()), false);
+        let (a, b) = (Arc::new(kernel.owner_kernel()), Arc::new(kernel.owner_kernel()));
+        let schedule = crate::kernel::schedule::Schedule::new();
+        a.follow_schedule(schedule.clone(), "a");
+        b.follow_schedule(schedule.clone(), "b");
+        let load = |kernel: Arc<RuntimeKernel>| std::thread::spawn(move || kernel.ensure_trait_loaded("Hear").unwrap());
+        let (loading_a, loading_b) = (load(a), load(b));
+        schedule.await_at("a:lazy-load");
+        schedule.await_at("b:lazy-load");
+        schedule.run_free();
+        loading_a.join().unwrap();
+        loading_b.join().unwrap();
+        source.reads.load(Ordering::SeqCst)
+    }
+
+    // G-ORBITAL-CORE-248: a lazy orbital is loaded by one kernel; another that needs it meanwhile waits and finds it loaded.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_lazy_orbital_two_owners_need_at_once_is_loaded_once() {
+        assert_eq!(reads_when_two_owners_load_at_once(), 1, "two owner kernels each loaded and registered the lazy orbital");
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn control_a_lazy_orbital_two_owners_need_one_after_the_other_is_loaded_once() {
+        let source = files(false, false);
+        let kernel = kernel_with(Some(source.clone()), false);
+        let (a, b) = (kernel.owner_kernel(), kernel.owner_kernel());
+        a.ensure_trait_loaded("Hear").unwrap();
+        b.ensure_trait_loaded("Hear").unwrap();
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
     }
 
     #[test]

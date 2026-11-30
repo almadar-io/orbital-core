@@ -307,6 +307,7 @@ impl RuntimeKernel {
                 Value::object(row)
             });
             answer.insert("steps".into(), Value::array(steps.collect::<Vec<_>>()));
+            answer.insert("tables".into(), self.tables_fact());
         }
         if reads.stats {
             let stats = self.stats();

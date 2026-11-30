@@ -158,7 +158,7 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         tick_name: &str,
     ) -> Result<ProcessEventResult, KernelError> {
-        let _lane = self.lane.enter(turn)?;
+        let _lane = self.enter_lane(turn)?;
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
         self.process_tick_in_dispatch(trait_name, entity_id, entity_id, tick_name)
             .map_err(Fault::into_kernel)
@@ -384,7 +384,7 @@ impl RuntimeKernel {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         let mut dispatched =
             self.dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)?;
         if dispatched.outcome.executed {
@@ -404,7 +404,7 @@ impl RuntimeKernel {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         let mut dispatched = self.dispatch_tick_own(trait_name, entity_id, tick_name, client_id)?;
         dispatched.emits = self.dispatch_tick_emits(orbital, trait_name, entity_id, tick_name, client_id, &dispatched.outcome)?;
         Ok(dispatched)
@@ -420,7 +420,7 @@ impl RuntimeKernel {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         self.ensure_trait_loaded(trait_name)?;
         if !self.registry.trait_definitions.read().contains_key(trait_name) {
@@ -505,7 +505,7 @@ impl RuntimeKernel {
         if !outcome.executed || !outcome.effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
             return Ok(Vec::new());
         }
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         let trait_def = self
             .registry.trait_definitions

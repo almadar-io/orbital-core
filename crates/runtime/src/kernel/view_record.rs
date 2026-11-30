@@ -119,6 +119,11 @@ impl ViewRecords {
         self.scratch.lock().insert(session.to_string());
     }
 
+    /// Whether `session` is a scratch session whose guard has not dropped.
+    pub(super) fn scratch_live(&self, session: &str) -> bool {
+        self.scratch.lock().contains(session)
+    }
+
     /// `session` ended: its record goes with it.
     pub(super) fn drop_session(&self, session: &str) {
         self.records.lock().remove(session);
@@ -127,6 +132,25 @@ impl ViewRecords {
 
     pub(super) fn retained(&self) -> usize {
         self.records.lock().len()
+    }
+
+    pub(super) fn frame_count(&self) -> usize {
+        self.records.lock().values().map(|record| record.frames.len()).sum()
+    }
+
+    pub(super) fn frame_bytes(&self) -> u64 {
+        let mut held = orbital_core_base::held::HeldBytes::default();
+        for record in self.records.lock().values() {
+            for (frame, entity) in &record.frames {
+                held.raw(frame.capacity() as u64);
+                held.entity(entity);
+            }
+        }
+        held.bytes()
+    }
+
+    pub(super) fn scratch_count(&self) -> usize {
+        self.scratch.lock().len()
     }
 }
 
@@ -312,6 +336,7 @@ impl RuntimeKernel {
                 .collect();
         }
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
+        let mut gone: Vec<String> = Vec::new();
         let boot = self.registry.boot_traits.read();
         for (trait_name, outcome) in outcomes {
             // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
@@ -338,13 +363,37 @@ impl RuntimeKernel {
                     fields.insert(orbital_core_base::static_key!("id"), id.clone());
                 }
             }
+            // A row dropped before this seal may have had its removal taken by another seal of the session (EXEC-DIST-7).
+            if self.keyed_row_gone(trait_name, &outcome.entity_id) {
+                for key in std::iter::once(&shared_key).chain(own_key.as_ref()) {
+                    if written.contains_key(key) && !gone.contains(key) {
+                        gone.push(key.clone());
+                    }
+                }
+            }
         }
         let mut writes: Vec<(String, FrameWrite)> = written
             .into_iter()
             .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
             .collect();
-        writes.extend(self.take_removed_rows().into_iter().map(|frame| (frame, FrameWrite::Removed)));
+        let mut removed = self.take_removed_rows();
+        for frame in gone {
+            if !removed.contains(&frame) {
+                removed.push(frame);
+            }
+        }
+        writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
         writes
+    }
+
+    /// Whether keyed `row` of `trait_name` no longer exists: no instance in this session or the program session.
+    fn keyed_row_gone(&self, trait_name: &str, row: &str) -> bool {
+        if !self.is_keyed_row(trait_name, row) {
+            return false;
+        }
+        let in_session = self.session_eid(row);
+        let states = self.state_manager.read();
+        states.get_state(trait_name, Some(row)).is_none() && states.get_state(trait_name, Some(in_session.as_str())).is_none()
     }
 
     /// Seal what `outcomes` wrote onto `response`: [`Self::frame_writes`] then [`Self::seal_frames`].
@@ -381,6 +430,12 @@ impl RuntimeKernel {
 #[derive(Default)]
 pub(super) struct InboundViews {
     views: Mutex<HashMap<String, InboundView>>,
+}
+
+impl InboundViews {
+    pub(super) fn view_count(&self) -> usize {
+        self.views.lock().len()
+    }
 }
 
 #[derive(Default, Clone)]

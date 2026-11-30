@@ -192,9 +192,10 @@ pub fn answer_batch(
             .map(|(p, handle)| IoReply {
                 id: p.id,
                 answer: match handle {
-                    Some(handle) => handle
-                        .join()
-                        .unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string()))),
+                    Some(handle) => {
+                        let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::HostAsk);
+                        handle.join().unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string())))
+                    }
                     None => {
                         let started = std::time::Instant::now();
                         let answered = answer(&p.request);
@@ -216,12 +217,12 @@ pub(super) fn drive_with(
         match progress {
             Progress::Done(outcomes) => return Ok(outcomes),
             Progress::Await { continuation, requests } => {
+                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                kernel.schedule_point("asks-out");
                 let context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
-                let leg = continuation.answering_leg().map(|wait| wait.enter());
                 let answering = continuation.answering_lane();
                 let replies = serve(&requests);
                 drop(answering);
-                drop(leg);
                 drop(context);
                 progress = kernel.resume(continuation, replies)?;
             }

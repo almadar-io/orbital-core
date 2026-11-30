@@ -30,6 +30,15 @@ pub(crate) struct StepEnd {
     /// Row asks on store-bound entities, answered by their driver orbital in-kernel (EXEC-STORE-4).
     pub(crate) store_asks: Vec<StoreAsk>,
     pub(crate) diverged: Option<ResumeError>,
+    /// The pending request is an operation on a socket the kernel owns: its connection actor answers it, never the host.
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) socket_call: Option<SocketCall>,
+}
+
+/// The owner of the step that made a pending socket call.
+#[cfg(feature = "wire-drivers")]
+pub(crate) struct SocketCall {
+    pub(crate) owner: Option<OwnerLabel>,
 }
 
 /// A row ask on an entity bound to a store-driver orbital: never sent to the host, answered by the driver's
@@ -89,6 +98,8 @@ pub(super) struct StepLedger {
     pub(super) claimed: Claimed,
     pub(super) pending: Asks,
     pub(super) store_asks: Vec<StoreAsk>,
+    #[cfg(feature = "wire-drivers")]
+    pub(super) socket_call: Option<SocketCall>,
     pub(super) keys: HashSet<String>,
     pub(super) blocked: bool,
     pub(super) diverged: Option<ResumeError>,

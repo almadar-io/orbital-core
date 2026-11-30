@@ -14,7 +14,7 @@ impl RuntimeKernel {
         if let Some(owner) = self.session_owner() {
             return owner.process_event(trait_name, entity_id, event_name, payload);
         }
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         self.process_event_in_dispatch(trait_name, entity_id, event_name, Arc::new(payload), None, false)
             .map_err(Fault::into_kernel)
     }
@@ -106,15 +106,29 @@ impl RuntimeKernel {
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
 
         let state_key = self.state_key(Some(entity_id));
-        let held = self.state_manager.read().get_state(trait_name, state_key.as_deref()).cloned();
-        let current_state = match held {
-            Some(state) => state,
-            None => self
-                .state_manager
-                .write()
-                .get_or_create_state(trait_name, state_key.as_deref())
-                .map_err(|e| KernelError::Internal(e.to_string()))?
-                .clone(),
+        let handed = {
+            let mut slot = self.suspended_commit.write();
+            if slot.as_ref().is_some_and(|c| c.trait_name == trait_name && c.entity_id == entity_id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        let mut replay = handed.map(|commit| Replay { kernel: self, commit: Some(commit) });
+        let current_state = match replay.as_ref().and_then(|r| r.commit.as_ref()) {
+            Some(commit) => commit.from.clone(),
+            None => {
+                let held = self.state_manager.read().get_state(trait_name, state_key.as_deref()).cloned();
+                match held {
+                    Some(state) => state,
+                    None => self
+                        .state_manager
+                        .write()
+                        .get_or_create_state(trait_name, state_key.as_deref())
+                        .map_err(|e| KernelError::Internal(e.to_string()))?
+                        .clone(),
+                }
+            }
         };
 
         // `@payload` is this event's own payload; an absent one reads `{}` (drift D-2).
@@ -149,7 +163,7 @@ impl RuntimeKernel {
         }
         let capture = callsite
             .cloned()
-            .or_else(|| self.composed_callsite.read().get(trait_name).cloned());
+            .or_else(|| self.composed_callsite.read().get(self.session_eid(trait_name).as_str()).cloned());
         if let Some(capture) = &capture {
             ctx.set_callsite_payload(capture.clone());
         }
@@ -188,6 +202,8 @@ impl RuntimeKernel {
         // Guards and the transition are evaluated with no state lock and only the chosen state is written: the owner's
         // turn keeps every other step off this instance meanwhile (EXEC-CONC-10), and its effects run with no state
         // lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.schedule_point("guard-begin");
         let (machine, definition) = self
             .state_manager
             .read()
@@ -196,12 +212,19 @@ impl RuntimeKernel {
         let result = machine
             .process_event_shared(&definition, &current_state.current_state, &event_payload, &ctx.child())
             .map_err(|e| KernelError::Internal(e.to_string()))?;
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.schedule_point("guard-end");
         if result.executed {
-            if let Some(new_state) = &result.new_state {
-                self.state_manager
-                    .write()
-                    .commit_transition(trait_name, state_key.as_deref(), new_state, ctx.now_millis() as i64)
-                    .map_err(|e| KernelError::Internal(e.to_string()))?;
+            match (replay.as_mut().and_then(|r| r.commit.take()), &result.new_state) {
+                (Some(commit), Some(new_state)) => self.commit_replayed(commit, new_state, ctx.now_millis() as i64),
+                (Some(commit), None) => self.return_unmoved(&commit),
+                (None, Some(new_state)) => {
+                    self.state_manager
+                        .write()
+                        .commit_transition(trait_name, state_key.as_deref(), new_state, ctx.now_millis() as i64)
+                        .map_err(|e| KernelError::Internal(e.to_string()))?;
+                }
+                (None, None) => {}
             }
         }
 
@@ -356,7 +379,7 @@ impl RuntimeKernel {
             // EXEC-STEP-5: a step that does not fire repaints the slots the state renders into; each shows what it
             // holds now (EXEC-RENDER-4), and a trait that has painted nothing shows the entering transition's render.
             // What a slot holds is the kernel's own render or, on a client, what the host painted there since.
-            let held = self.renders.read().shown(trait_name, entity_id);
+            let held = self.renders.read().shown(trait_name, &self.session_eid(entity_id));
             let sources = state_render_sources(&trait_def, &current_state.current_state)?
                 .into_iter()
                 .map(|(slot, content)| (slot, content, None))
@@ -539,5 +562,24 @@ impl RuntimeKernel {
             .find(|e| e.key == event)?
             .payload_schema
             .clone()
+    }
+}
+
+/// A step replayed after its transition was committed provisionally (G-CROSS-259): it starts from the state it left
+/// while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256). Ending without its transition, it
+/// hands the commit to the next pass when it suspended again, or puts an unmoved trait back to the state it left.
+struct Replay<'a> {
+    kernel: &'a RuntimeKernel,
+    commit: Option<ProvisionalCommit>,
+}
+
+impl Drop for Replay<'_> {
+    fn drop(&mut self) {
+        let Some(commit) = self.commit.take() else { return };
+        if self.kernel.io.suspended() {
+            *self.kernel.suspended_commit.write() = Some(commit);
+        } else {
+            self.kernel.return_unmoved(&commit);
+        }
     }
 }

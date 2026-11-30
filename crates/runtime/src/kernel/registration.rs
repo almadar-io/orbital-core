@@ -240,7 +240,15 @@ impl RuntimeKernel {
 
     /// [`Self::register_schema`] for a program read from `file` (relative to the booted `.orb`, empty for the booted one): its
     /// lazy orbitals sit beside it.
-    pub(super) fn register_schema_from(&self, mut schema: OrbitalSchema, file: &str) -> Result<(), KernelError> {
+    pub(super) fn register_schema_from(&self, schema: OrbitalSchema, file: &str) -> Result<(), KernelError> {
+        let orbitals: Vec<String> = schema.orbitals.iter().map(|orbital| orbital.name.clone()).collect();
+        self.register_schema_body(schema, file)?;
+        // A store driver registered again answers none of the calls its earlier definition had open (EXEC-STORE-4).
+        self.store_calls.end_driven_by(&orbitals);
+        Ok(())
+    }
+
+    fn register_schema_body(&self, mut schema: OrbitalSchema, file: &str) -> Result<(), KernelError> {
         if schema.resolved.is_none() && schema.type_contract_version.is_none() {
             return Err(KernelError::UnresolvedProgram { program: schema.name });
         }

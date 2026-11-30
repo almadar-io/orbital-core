@@ -2,7 +2,118 @@
 
 use super::*;
 
+const SCRATCH_PREFIX: &str = "scratch-";
+
+/// Who a dispatch runs for: the session it was started in and the viewer that asked for it. The run carries it from
+/// its start and steps in it wherever and whenever it is driven, so a dispatch resumed on another thread, or by a
+/// completion, is still that viewer's (EXEC-DIST-9, EXEC-FIELD-3).
+#[derive(Default)]
+pub(crate) struct RunContext {
+    session: Option<Arc<str>>,
+    asker: Option<Arc<str>>,
+    /// Taken when the run is first driven, not built.
+    carried: std::sync::OnceLock<Carried>,
+    /// The run's open peak window, closed with the run (P-049).
+    peak: Option<super::dispatch_run::DispatchPeak>,
+    /// The host scope open on the thread that started the run ([`RuntimeKernel::open_host_scope`]): a unit the run calls
+    /// another owner for has its asks answered there.
+    host: Option<super::owners::HostHandle>,
+    /// The run steps one unit another owner called this kernel for: it is that owner's dispatch, not one of its own.
+    called: bool,
+}
+
+impl std::fmt::Debug for RunContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunContext")
+            .field("session", &self.session)
+            .field("asker", &self.asker)
+            .field("carried", &self.carried)
+            .field("peak", &self.peak)
+            .field("host", &self.host.is_some())
+            .field("called", &self.called)
+            .finish()
+    }
+}
+
+/// The detachment (EXEC-CONC-10) a run steps in.
+#[derive(Debug, Clone, Default)]
+struct Carried {
+    detached: bool,
+}
+
+impl Carried {
+    fn of_thread() -> Self {
+        Carried { detached: super::owners::DetachedScope::current() }
+    }
+
+    fn enter(&self) -> CarriedGuard {
+        CarriedGuard {
+            _detached: (super::owners::DetachedScope::current() != self.detached).then(|| super::owners::DetachedScope::set(self.detached)),
+        }
+    }
+}
+
+impl RunContext {
+    /// Take the detachment from the calling thread now, for a run first driven on another thread.
+    /// The session the run steps in; `None` for the program session.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    pub(crate) fn carry_detachment(&self) {
+        let _ = self.carried.get_or_init(Carried::of_thread);
+    }
+
+    pub(crate) fn hold_peak(&mut self, peak: super::dispatch_run::DispatchPeak) {
+        self.peak = Some(peak);
+    }
+
+    pub(crate) fn peak_key(&self) -> Option<(usize, u64)> {
+        self.peak.as_ref().map(super::dispatch_run::DispatchPeak::key)
+    }
+
+    /// The context of a unit another owner called this kernel for: the caller's viewer and host scope.
+    pub(crate) fn called(session: Option<Arc<str>>, asker: Option<Arc<str>>, host: Option<super::owners::HostHandle>) -> Self {
+        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host, called: true }
+    }
+
+    pub(crate) fn is_called(&self) -> bool {
+        self.called
+    }
+}
+
+struct CarriedGuard {
+    _detached: Option<super::owners::DetachedScope>,
+}
+
+/// The scopes a drive of a run holds on its thread; each puts back what the thread had when it drops.
+pub(crate) struct ContextGuard {
+    _viewer: Option<(SessionGuard, AskerGuard)>,
+    _carried: CarriedGuard,
+    _host: Option<super::owners::HostScopeTicket>,
+}
+
 impl RuntimeKernel {
+    /// The context the calling thread starts a dispatch in.
+    pub(super) fn starting_context(&self) -> RunContext {
+        RunContext { session: self.thread_session(), asker: self.thread_asker(), carried: std::sync::OnceLock::new(), peak: None, host: self.current_host_scope(), called: false }
+    }
+
+    /// Step in `context` from this thread until the guard drops. A thread already in it (the one that started the
+    /// dispatch and drives it straight on) enters nothing.
+    pub(super) fn enter_context(&self, context: &RunContext) -> ContextGuard {
+        let carried = context.carried.get_or_init(Carried::of_thread).enter();
+        let viewer = (self.thread_session() != context.session || self.thread_asker() != context.asker).then(|| {
+            let session = match &context.session {
+                Some(session) => self.enter_session(session),
+                None => self.enter_program_session(),
+            };
+            (session, self.enter_asker(context.asker.clone()))
+        });
+        let host = context.host.clone().map(|handle| self.open_host_scope(handle));
+        ContextGuard { _viewer: viewer, _carried: carried, _host: host }
+    }
+
     /// Dispatch in `session` from this thread until the guard drops (EXEC-DIST-9): the frames this thread's dispatches
     /// read and write are that session's.
     pub fn enter_session(&self, session: &str) -> SessionGuard {
@@ -14,12 +125,12 @@ impl RuntimeKernel {
     /// A session of its own for one request that names no client: its frames are dropped when the guard drops.
     pub fn enter_scratch_session(&self) -> SessionGuard {
         let id = format!(
-            "scratch-{}",
+            "{SCRATCH_PREFIX}{}",
             self.sessions.scratch_sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let mut guard = self.enter_session(&id);
         self.view_records.mark_scratch(&id);
-        guard.scratch = Some((Arc::clone(&self.frames), Arc::clone(&self.carried_rows), Arc::clone(&self.state_manager), Arc::clone(&self.view_records), id));
+        let mut guard = self.enter_session(&id);
+        guard.scratch = Some((self.session_tables(), Arc::clone(&self.view_records), id));
         guard
     }
 
@@ -68,6 +179,26 @@ impl RuntimeKernel {
         SeamGuard { slot: Arc::clone(&self.sessions.seam_threads), thread, entered }
     }
 
+    /// The tables a session's instances live in, for whatever frees one.
+    pub(super) fn session_tables(&self) -> SessionTables {
+        SessionTables {
+            frames: Arc::clone(&self.frames),
+            carried: Arc::clone(&self.carried_rows),
+            states: Arc::clone(&self.state_manager),
+            renders: Arc::clone(&self.renders),
+            composed: Arc::clone(&self.composed_callsite),
+            deadlines: Arc::clone(&self.deadlines),
+            repaint_seen: Arc::clone(&self.repaint_seen),
+            deferred_asks: Arc::clone(&self.deferred_asks),
+            removed_rows: Arc::clone(&self.removed_rows),
+            identities: Arc::clone(&self.sessions.identities),
+            themes: Arc::clone(&self.sessions.themes),
+            pages: Arc::clone(&self.sessions.pages),
+            #[cfg(feature = "wire-drivers")]
+            sockets: Arc::clone(&self.tls),
+        }
+    }
+
     /// The session this thread entered; `None` is the program session (ticks, boot, hooks, in-program asks).
     pub fn thread_session(&self) -> Option<Arc<str>> {
         self.sessions.session_by_thread
@@ -83,11 +214,22 @@ impl RuntimeKernel {
         let owner = self.viewer_owner(session);
         let _turn = owner.as_ref().and_then(|owner| owner.lane.enter(None).ok());
         self.session_lives.free(session);
+        self.forget_session_deadlines(session);
     }
 
-    /// Whether `session` was freed and not revived since.
+    /// Whether `session` was freed and not revived since, or is a scratch session whose guard dropped: a scratch id is
+    /// never reused, so it needs no ended mark.
     pub fn session_ended(&self, session: &str) -> bool {
-        self.sessions.ended_sessions.read().contains_key(session)
+        self.sessions.ended_sessions.read().contains_key(session) || self.scratch_dropped(session)
+    }
+
+    /// Whether `session` is a scratch id this kernel issued whose guard has dropped.
+    fn scratch_dropped(&self, session: &str) -> bool {
+        let Some(digits) = session.strip_prefix(SCRATCH_PREFIX) else { return false };
+        let canonical = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0'));
+        let issued = canonical
+            && digits.parse::<u64>().is_ok_and(|n| n < self.sessions.scratch_sessions.load(std::sync::atomic::Ordering::Relaxed));
+        issued && !self.view_records.scratch_live(session)
     }
 
     /// Open an ended `session` again: a mount that carries the client's own copy rebuilds it.

@@ -5,6 +5,7 @@
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
+use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use std::sync::Arc;
@@ -27,53 +28,63 @@ fn kernel() -> Arc<RuntimeKernel> {
     Arc::new(crate::support::TestKernel::server().register(program()))
 }
 
-fn heavy(kernel: &RuntimeKernel, n: u64) -> Duration {
-    let started = Instant::now();
+fn heavy(kernel: &RuntimeKernel, n: u64) {
     kernel.dispatch("Desk", None, "HEAVY", from_json_value(&json!({ "n": n })).unwrap()).unwrap();
-    started.elapsed()
 }
 
-fn light(kernel: &RuntimeKernel) -> Duration {
-    let started = Instant::now();
+fn light(kernel: &RuntimeKernel) {
     kernel.dispatch("Desk", None, "LIGHT", Value::Null).unwrap();
-    started.elapsed()
 }
 
-/// A size of HEAVY that takes at least `at_least` on this machine, so the test holds on a fast and a slow host alike.
-fn heavy_size(kernel: &RuntimeKernel, at_least: Duration) -> u64 {
-    let mut n = 20_000;
-    while heavy(kernel, n) < at_least && n < 50_000_000 {
-        n *= 2;
+/// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(Duration::from_millis(2));
     }
-    n
 }
 
 #[test]
-fn a_long_dispatch_in_one_kernel_does_not_hold_a_request_to_another() {
+fn a_held_dispatch_in_one_kernel_does_not_hold_a_request_to_another() {
     let (busy, other) = (kernel(), kernel());
-    let n = heavy_size(&busy, Duration::from_millis(300));
+    let schedule = Schedule::new();
+    busy.follow_schedule(schedule.clone(), "busy");
+    other.follow_schedule(schedule.clone(), "other");
+    schedule.let_pass("other");
     let worker = {
         let busy = Arc::clone(&busy);
-        std::thread::spawn(move || heavy(&busy, n))
+        std::thread::spawn(move || heavy(&busy, 1_000))
     };
-    std::thread::sleep(Duration::from_millis(30));
-    let waited = light(&other);
-    let took = worker.join().unwrap();
-    assert!(took >= Duration::from_millis(200), "the long dispatch ran long ({took:?})");
-    assert!(waited < took / 4, "a light request to another kernel waited {waited:?} behind a {took:?} dispatch");
+    schedule.await_at("busy:unit-begin");
+    light(&other);
+    let passed = schedule.passed();
+    assert!(passed.contains(&"other:unit-end".to_string()), "the light request ran its unit: {passed:?}");
+    assert!(!passed.contains(&"busy:unit-begin".to_string()), "a light request to another kernel waited behind the held dispatch: {passed:?}");
+    schedule.run_free();
+    worker.join().unwrap();
 }
 
-/// Control: inside one kernel the lane runs one dispatch at a time, so a light request waits for the long one.
+/// Control: inside one kernel the lane runs one dispatch at a time, so a light request waits for the held one.
 #[test]
-fn control_inside_one_kernel_a_light_request_waits_for_the_long_dispatch() {
+fn control_inside_one_kernel_a_light_request_waits_for_the_held_dispatch() {
     let busy = kernel();
-    let n = heavy_size(&busy, Duration::from_millis(300));
+    let schedule = Schedule::new();
+    busy.follow_schedule(schedule.clone(), "k");
     let worker = {
         let busy = Arc::clone(&busy);
-        std::thread::spawn(move || heavy(&busy, n))
+        std::thread::spawn(move || heavy(&busy, 1_000))
     };
-    std::thread::sleep(Duration::from_millis(30));
-    let waited = light(&busy);
-    let took = worker.join().unwrap();
-    assert!(waited >= took / 2, "a light request in the same kernel waited {waited:?}, the long dispatch took {took:?}");
+    schedule.await_at("k:unit-begin");
+    let waiter = {
+        let busy = Arc::clone(&busy);
+        std::thread::spawn(move || light(&busy))
+    };
+    until("the light request waits for the lane", || busy.dispatches_waiting() == 1);
+    assert!(!waiter.is_finished(), "a light request in the same kernel ran while the held dispatch was inside its unit");
+    schedule.run_free();
+    worker.join().unwrap();
+    waiter.join().unwrap();
+    let passed = schedule.passed();
+    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one kernel ran two units at once: {passed:?}");
 }

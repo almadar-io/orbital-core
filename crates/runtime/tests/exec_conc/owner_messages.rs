@@ -1,0 +1,596 @@
+//! EXEC-CONC-10 owner messages, pinned to Erlang's guarantees before the message passing changes: an owner handles one
+//! message at a time, messages from one sender to one receiver are handled in the order sent, and a message to an owner
+//! that ended is dropped without effect. Order is decided by a controlled schedule, never by time.
+
+use super::owner_kernels::served_with;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::kernel::owners::DetachedScope;
+use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, DispatchScope, KernelCompletionSink, OsCompletionSink, OsSessionPending};
+use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn payload(value: serde_json::Value) -> Value {
+    from_json_value(&value).unwrap()
+}
+
+/// Wait for a state another thread is about to reach; nothing is asserted on how long it took.
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "never reached: {what}");
+        std::thread::yield_now();
+    }
+}
+
+fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
+    let _detached = DetachedScope::enter();
+    kernel.dispatch(trait_name, None, event, payload(body)).unwrap();
+}
+
+fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
+    kernel.get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+}
+
+fn label_of(point: &str) -> String {
+    point.split(':').next().unwrap_or_default().to_string()
+}
+
+fn only_parked(schedule: &Schedule) -> String {
+    let parked = schedule.await_parked(1);
+    assert_eq!(parked.len(), 1, "one kernel was expected at a point: {parked:?}");
+    parked[0].clone()
+}
+
+/// Let the parked kernels pass one point at a time until `done`, asserting that no two are ever stopped at once.
+fn one_point_at_a_time(schedule: &Schedule, done: impl Fn() -> bool) {
+    while !done() {
+        let point = only_parked(schedule);
+        let seen = schedule.passed().iter().filter(|p| **p == point).count();
+        schedule.allow(&point);
+        until(&format!("{point} passed"), || schedule.passed().iter().filter(|p| **p == point).count() > seen);
+    }
+}
+
+/// Whether `label`'s units never overlap in `passed`: each unit-begin is followed by its unit-end before the next begins.
+fn units_alternate(passed: &[String], label: &str) -> bool {
+    let own: Vec<&str> = passed
+        .iter()
+        .filter_map(|p| p.strip_prefix(label).and_then(|rest| rest.strip_prefix(':')))
+        .filter(|p| *p == "unit-begin" || *p == "unit-end")
+        .collect();
+    own.chunks(2).all(|pair| pair[0] == "unit-begin" && pair.get(1).is_none_or(|end| *end == "unit-end"))
+}
+
+/// A row `<prefix><n>` of `trait_name` whose owner is none of `apart_from`; `None` when the pool has too few schedulers.
+fn row_apart(kernel: &Arc<RuntimeKernel>, trait_name: &str, prefix: &str, apart_from: &[Arc<RuntimeKernel>]) -> Option<String> {
+    (0..512).map(|i| format!("{prefix}{i}")).find(|row| {
+        let owner = kernel.owner_of_site(trait_name, row);
+        apart_from.iter().all(|other| !Arc::ptr_eq(other, &owner))
+    })
+}
+
+/// `Desk` (the program's singleton) sends `ONE` or `TWO` to the row `key` of `Line`, or wakes the row `key` of `Relay`,
+/// which sends `TWO_R` to the row `target`. `Line`'s state records which arrived first.
+fn rows_program() -> OrbitalSchema {
+    let key = json!([{ "name": "key", "type": "string" }]);
+    from_json_value(&json!({ "name": "messages", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "ONE", "scope": "external", "payloadSchema": key },
+                        { "event": "TWO", "scope": "external", "payloadSchema": key },
+                        { "event": "WAKE", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "target", "type": "string" }] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "SEND_ONE", "effects": [["emit", "ONE", { "key": "@payload.key" }]] },
+                  { "from": "idle", "to": "idle", "event": "SEND_TWO", "effects": [["emit", "TWO", { "key": "@payload.key" }]] },
+                  { "from": "idle", "to": "idle", "event": "RELAY", "effects": [["emit", "WAKE", { "key": "@payload.key", "target": "@payload.target" }]] }] } },
+            { "name": "Relay", "linkedEntity": "Job",
+              "emits": [{ "event": "TWO_R", "scope": "external", "payloadSchema": key }],
+              "listens": [{ "event": "WAKE", "triggers": "WAKE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "WAKE", "effects": [["emit", "TWO_R", { "key": "@payload.target" }]] }] } },
+            { "name": "Line", "linkedEntity": "Job",
+              "listens": [
+                  { "event": "ONE", "triggers": "ONE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
+                  { "event": "TWO", "triggers": "TWO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
+                  { "event": "TWO_R", "triggers": "TWO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Relay" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "one" }, { "name": "two" }, { "name": "both12" }, { "name": "both21" }], "transitions": [
+                  { "from": "idle", "to": "one", "event": "ONE" },
+                  { "from": "idle", "to": "two", "event": "TWO" },
+                  { "from": "one", "to": "both12", "event": "TWO" },
+                  { "from": "two", "to": "both21", "event": "ONE" }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Relay" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+// EXEC-CONC-10 (Erlang: one message at a time): deliveries to one row from two owners are stepped whole, one after the other.
+#[test]
+fn two_senders_messages_to_one_row_are_stepped_one_after_the_other_never_interleaved() {
+    let kernel = served_with(rows_program());
+    let relay = kernel.owner_of_site("Relay", "r0");
+    let Some(y) = row_apart(&kernel, "Line", "y", &[relay]) else {
+        eprintln!("skipped: one scheduler cannot hold the relay and the row apart");
+        return;
+    };
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    detached(&kernel, "Desk", "RELAY", json!({ "key": "r0", "target": y }));
+    let relayed = only_parked(&schedule);
+    schedule.let_pass(&label_of(&relayed));
+    schedule.allow(&relayed);
+    until("the relay's unit began", || schedule.passed().contains(&relayed));
+    // The relay's message is held inside a unit of the row's owner; the program's message is sent to that owner meanwhile.
+    let held = only_parked(&schedule);
+    assert_ne!(label_of(&held), label_of(&relayed), "the row's owner is not the relay's");
+    detached(&kernel, "Desk", "SEND_ONE", json!({ "key": y }));
+    one_point_at_a_time(&schedule, || line_state(&kernel, &y).starts_with("both"));
+    schedule.run_free();
+    assert_eq!(line_state(&kernel, &y), "both21", "the relay's message was stepped whole before the program's");
+    assert!(units_alternate(&schedule.passed(), &label_of(&held)), "the row's units overlapped: {:?}", schedule.passed());
+}
+
+// Control: the same two deliveries to two rows on two different owners are inside a unit at once.
+#[test]
+fn control_two_senders_messages_to_rows_on_different_owners_overlap() {
+    let kernel = served_with(rows_program());
+    let relay = kernel.owner_of_site("Relay", "r0");
+    let Some(y1) = row_apart(&kernel, "Line", "y", &[relay.clone()]) else {
+        eprintln!("skipped: too few schedulers");
+        return;
+    };
+    let Some(y2) = row_apart(&kernel, "Line", "z", &[relay, kernel.owner_of_site("Line", &y1)]) else {
+        eprintln!("skipped: three owners need three schedulers");
+        return;
+    };
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    detached(&kernel, "Desk", "SEND_ONE", json!({ "key": y1 }));
+    let first = only_parked(&schedule);
+    detached(&kernel, "Desk", "RELAY", json!({ "key": "r0", "target": y2 }));
+    let relayed = schedule.await_parked(2).into_iter().find(|point| *point != first).expect("the relay stopped");
+    schedule.let_pass(&label_of(&relayed));
+    schedule.allow(&relayed);
+    until("the relay's unit began", || schedule.passed().contains(&relayed));
+    let both = schedule.await_parked(2);
+    assert!(both.contains(&first), "{both:?}");
+    assert!(both.iter().all(|point| point.ends_with(":unit-begin")), "{both:?}");
+    assert_ne!(label_of(&both[0]), label_of(&both[1]), "the two rows' units were stopped on one owner");
+    schedule.run_free();
+    until("both rows stepped", || line_state(&kernel, &y1) == "one" && line_state(&kernel, &y2) == "two");
+}
+
+/// `first` then `second` sent by the program's kernel to one row, the first held inside a unit while the second is sent.
+fn one_sender_two_messages(first: &str, second: &str) -> String {
+    let kernel = served_with(rows_program());
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    detached(&kernel, "Desk", first, json!({ "key": "y" }));
+    let held = only_parked(&schedule);
+    detached(&kernel, "Desk", second, json!({ "key": "y" }));
+    one_point_at_a_time(&schedule, || line_state(&kernel, "y").starts_with("both"));
+    schedule.run_free();
+    assert!(units_alternate(&schedule.passed(), &label_of(&held)), "the row's units overlapped: {:?}", schedule.passed());
+    line_state(&kernel, "y")
+}
+
+// EXEC-CONC-10 (Erlang: FIFO per sender and receiver): one sender's two messages to one row step in the order sent.
+#[test]
+fn one_senders_two_messages_to_one_row_step_in_the_order_sent() {
+    assert_eq!(one_sender_two_messages("SEND_ONE", "SEND_TWO"), "both12");
+}
+
+// Control: reversing the send order reverses the stepped order.
+#[test]
+fn control_reversing_the_send_order_reverses_the_stepped_order() {
+    assert_eq!(one_sender_two_messages("SEND_TWO", "SEND_ONE"), "both21");
+}
+
+/// A program kernel served by a completion sink this test holds: every keyed, routed `os/*` ask defers and is recorded
+/// with its call site, and every completion's dispatch is reported as its event and the traits it stepped.
+struct Served {
+    kernel: Arc<RuntimeKernel>,
+    sink: Arc<KernelCompletionSink>,
+    answer: Arc<CompletionAnswerer>,
+    asked: Arc<Mutex<Vec<(String, CallSite)>>>,
+    ran: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+}
+
+fn served_deferring(schema: OrbitalSchema) -> Served {
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    kernel.register_schema(schema).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        handles.clone(),
+        Arc::new(|_: Option<&CallSite>, _: Value| {}),
+    ));
+    let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
+    let answer: Arc<CompletionAnswerer> = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(key), site: Some(site), .. } => {
+                asked.lock().unwrap().push((key.clone(), site.clone()));
+                IoAnswer::ServiceDeferred
+            }
+            other => native.answer(other),
+        })
+    };
+    let ran: Arc<Mutex<Vec<(String, Vec<String>)>>> = Arc::default();
+    let done: Arc<CompletionDone> = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            let stepped = result
+                .map(|outcomes| outcomes.iter().filter(|(_, step)| step.executed).map(|(name, _)| name.clone()).collect::<Vec<String>>())
+                .unwrap_or_default();
+            ran.lock().unwrap().push((event.to_string(), stepped));
+        })
+    };
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
+    handles.completions.set_sink(sink.clone());
+    Served { kernel, sink, answer, asked, ran, _handles: handles }
+}
+
+fn complete_on_a_thread(served: &Served, (key, site): (String, CallSite)) -> std::thread::JoinHandle<()> {
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 })))))
+}
+
+/// `Line`'s row asks a keyed `os/wait` on `ASK` and is poked by `POKE`; its state says which of the poke and the ask's
+/// completion (`DONE`) stepped it first.
+fn asking_rows_program() -> OrbitalSchema {
+    let key = json!([{ "name": "key", "type": "string" }]);
+    from_json_value(&json!({ "name": "asking", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": key }, { "event": "POKE", "scope": "external", "payloadSchema": key }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "SEND_ASK", "effects": [["emit", "ASK", { "key": "@payload.key" }]] },
+                  { "from": "idle", "to": "idle", "event": "SEND_POKE", "effects": [["emit", "POKE", { "key": "@payload.key" }]] }] } },
+            { "name": "Line", "linkedEntity": "Job",
+              "listens": [
+                  { "event": "ASK", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
+                  { "event": "POKE", "triggers": "POKE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }, { "name": "poked" }, { "name": "answered" }, { "name": "both" }, { "name": "late" }], "transitions": [
+                  { "from": "idle", "to": "asked", "event": "ASK", "effects": [["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]] },
+                  { "from": "asked", "to": "poked", "event": "POKE" },
+                  { "from": "poked", "to": "both", "event": "DONE" },
+                  { "from": "asked", "to": "answered", "event": "DONE" },
+                  { "from": "answered", "to": "late", "event": "POKE" }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+/// The row `y` asked its keyed ask (no schedule followed yet): the deferred key and its call site.
+fn row_asked(served: &Served) -> (String, CallSite) {
+    detached(&served.kernel, "Desk", "SEND_ASK", json!({ "key": "y" }));
+    // The ASK's message ends only after its step is run again with the host's deferral in hand; until then the row can
+    // still read `asked` from the first pass and its owner is still running the message.
+    until("the row deferred its ask and its message ended", || {
+        !served.kernel.owner_work_in_flight() && line_state(&served.kernel, "y") == "asked" && !served.asked.lock().unwrap().is_empty()
+    });
+    served.asked.lock().unwrap()[0].clone()
+}
+
+// EXEC-CONC-10 / EXEC-QUEUE-10 (Erlang: one message at a time): a completion arriving while its row's owner is inside a
+// unit of another message runs only after that unit's message ends, and both effects are in the row's state.
+#[test]
+fn a_completion_arriving_while_its_rows_owner_is_busy_runs_after_the_message_in_hand() {
+    let served = served_deferring(asking_rows_program());
+    let asked = row_asked(&served);
+    let row_owner = served.kernel.owner_of_site("Line", "y");
+    let site_entity = asked.1.entity_id.clone();
+    let routed_to_row_owner = Arc::ptr_eq(&served.kernel.owner_of_site(&asked.1.trait_name, &site_entity), &row_owner);
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    detached(&served.kernel, "Desk", "SEND_POKE", json!({ "key": "y" }));
+    let held = only_parked(&schedule);
+    // Every other owner runs free: a completion stepped anywhere but behind the row's owner finishes and shows.
+    for index in 0..16 {
+        let label = format!("scheduler-{index}");
+        if label != label_of(&held) {
+            schedule.let_pass(&label);
+        }
+    }
+    // The host's call hands the completion to the row's owner and returns: it is in the mailbox once the call ended.
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(
+        line_state(&served.kernel, "y"),
+        "asked",
+        "the completion stepped the row while the poke's unit was held (call site entity `{site_entity}`, routed to the row's owner: {routed_to_row_owner})"
+    );
+    assert!(!served.ran.lock().unwrap().iter().any(|(event, _)| event == "DONE"), "the completion ran while the poke's unit was held: {:?}", served.ran.lock().unwrap());
+    assert!(served.kernel.owner_work_in_flight(), "the held poke and the queued completion are work in flight");
+    assert!(routed_to_row_owner, "the completion's call site `{site_entity}` names an owner other than the row's");
+    one_point_at_a_time(&schedule, || matches!(line_state(&served.kernel, "y").as_str(), "both" | "late"));
+    schedule.run_free();
+    until("the row's owner drained its mailbox", || !served.kernel.owner_work_in_flight());
+    assert_eq!(line_state(&served.kernel, "y"), "both", "the poke stepped whole, then the completion");
+    assert!(units_alternate(&schedule.passed(), &label_of(&held)), "the row's units overlapped: {:?}", schedule.passed());
+}
+
+// Control: with the row's owner idle, it runs the completion without waiting on anything the test holds or releases.
+#[test]
+fn control_a_completion_arriving_while_its_rows_owner_is_idle_runs_without_waiting_for_another_message() {
+    let served = served_deferring(asking_rows_program());
+    let (key, site) = row_asked(&served);
+    served.sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))));
+    until("the idle owner ran the completion", || line_state(&served.kernel, "y") == "answered");
+}
+
+/// A viewer's `View` asks a keyed `os/wait` on `ASK`; its completion `DONE` paints. `TOUCH` is a no-op step.
+fn session_asking_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "viewers", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "mark", "type": "string", "default": "" }] },
+        "traits": [{ "name": "View", "linkedEntity": "Note",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "answered" }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "TOUCH" },
+                { "from": "idle", "to": "waiting", "event": "ASK", "effects": [["set", "@entity.mark", "asked"], ["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]] },
+                { "from": "waiting", "to": "answered", "event": "DONE", "effects": [["set", "@entity.mark", "done"], ["render-ui", "main", { "type": "stack", "children": [] }]] },
+                { "from": "idle", "to": "answered", "event": "DONE", "effects": [["set", "@entity.mark", "done"], ["render-ui", "main", { "type": "stack", "children": [] }]] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
+    .unwrap()
+}
+
+/// `session`'s viewer sends `ASK` as a host serves it: the deferred key and its call site.
+fn asked_in_session(served: &Served, session: &str) -> (String, CallSite) {
+    let _viewer = served.kernel.enter_session(session);
+    let scope = served.sink.begin_dispatch_for(Some(session));
+    let inner = Arc::clone(&served.answer);
+    let answer = |request: &IoRequest| scope.answer(&*inner, request);
+    let started = served.kernel.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
+    drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
+    drop(scope);
+    served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")
+}
+
+fn view_state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
+    let _viewer = kernel.enter_session(session);
+    kernel.get_state("View", None).map(|s| s.current_state)
+}
+
+fn completion_stepped_view(served: &Served) -> bool {
+    served.ran.lock().unwrap().iter().any(|(event, stepped)| event == "DONE" && stepped.iter().any(|name| name == "View"))
+}
+
+// EXEC-DIST-9 / EXEC-CONC-10 (Erlang: a message to a process that ended is dropped): a completion for a freed session
+// steps nothing and leaves no state, frame or render of that session behind.
+#[test]
+fn a_completion_for_a_freed_session_creates_nothing_for_it() {
+    let served = served_deferring(session_asking_program());
+    let asked = asked_in_session(&served, "s1");
+    assert!(served.kernel.frame_sessions().contains(&"s1".to_string()), "the viewer's ask made its frame");
+    served.kernel.free_session("s1");
+    assert!(!served.kernel.frame_sessions().contains(&"s1".to_string()), "the free dropped the frame");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    until("the session's owner drained its mailbox", || !served.kernel.owner_work_in_flight());
+    assert!(!completion_stepped_view(&served), "the completion stepped the freed session's View (a render with it): {:?}", served.ran.lock().unwrap());
+    assert!(!served.kernel.frame_sessions().contains(&"s1".to_string()), "the completion made the freed session's frame again");
+    assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"), "the completion made the freed session's state again");
+}
+
+// EXEC-CONC-10 (a session is freed in its owner's turn): a completion already queued on the session's busy owner when
+// the free is asked for leaves nothing of that session behind once both have run.
+#[test]
+fn a_completion_waiting_on_a_busy_session_owner_when_the_session_is_freed_leaves_nothing_behind() {
+    let served = served_deferring(session_asking_program());
+    let asked = asked_in_session(&served, "s1");
+    let owner = served.kernel.viewer_owner("s1").expect("a served program has schedulers");
+    let neighbour = (0..512)
+        .map(|i| format!("b{i}"))
+        .find(|b| served.kernel.viewer_owner(b).is_some_and(|other| Arc::ptr_eq(&other, &owner)))
+        .expect("a session on the same owner");
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    let busy = {
+        let kernel = Arc::clone(&served.kernel);
+        std::thread::spawn(move || {
+            let _viewer = kernel.enter_session(&neighbour);
+            kernel.dispatch("View", None, "TOUCH", payload(json!({}))).unwrap();
+        })
+    };
+    only_parked(&schedule);
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"), "the completion ran while its owner was busy");
+    let freeing = {
+        let kernel = Arc::clone(&served.kernel);
+        std::thread::spawn(move || kernel.free_session("s1"))
+    };
+    until("the free waits for the session's owner", || owner.dispatches_waiting() >= 1 || freeing.is_finished());
+    schedule.run_free();
+    busy.join().unwrap();
+    freeing.join().unwrap();
+    until("the session's owner drained its mailbox", || !served.kernel.owner_work_in_flight());
+    assert!(!served.kernel.frame_sessions().contains(&"s1".to_string()), "a frame of the freed session was left behind");
+    assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"), "a state of the freed session was left behind");
+}
+
+// Control: without the free, the completion steps the session's own instance and paints it.
+#[test]
+fn control_a_completion_for_a_live_session_steps_its_instance() {
+    let served = served_deferring(session_asking_program());
+    let asked = asked_in_session(&served, "s1");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    until("the session's owner ran the completion", || completion_stepped_view(&served));
+    assert!(served.kernel.frame_sessions().contains(&"s1".to_string()));
+    assert_eq!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"));
+}
+
+/// The row `y` asks its keyed ask in a dispatch the test keeps open: the deferred key, its call site and the open
+/// dispatch, whose end is the ask's asking dispatch ending.
+fn row_asked_held_open(served: &Served) -> ((String, CallSite), DispatchScope) {
+    let scope = served.sink.begin_dispatch();
+    {
+        let inner = Arc::clone(&served.answer);
+        let answer = |request: &IoRequest| scope.answer(&*inner, request);
+        let started = served.kernel.start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
+        drive_blocking(&served.kernel, started, &answer).expect("SEND_ASK ran to its end");
+    }
+    assert_eq!(line_state(&served.kernel, "y"), "asked");
+    let asked = served.asked.lock().unwrap().last().cloned().expect("the row deferred its ask");
+    (asked, scope)
+}
+
+fn ran_events(served: &Served) -> Vec<String> {
+    served.ran.lock().unwrap().iter().map(|(event, _)| event.clone()).collect()
+}
+
+/// Whether `ready` holds within a short bound; a negative is reported, never waited out.
+fn within(ready: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
+// EXEC-CONC-1 / EXEC-CONC-10 (Erlang: selective receive): a completion whose asking dispatch is still open is postponed
+// in its owner's mailbox; a later message to that owner runs meanwhile, and the completion runs once the dispatch ends.
+#[test]
+fn a_completion_postponed_for_its_open_asking_dispatch_lets_a_later_message_to_its_owner_run() {
+    let served = served_deferring(asking_rows_program());
+    let (asked, scope) = row_asked_held_open(&served);
+    complete_on_a_thread(&served, asked).join().unwrap();
+    detached(&served.kernel, "Desk", "SEND_POKE", json!({ "key": "y" }));
+    let poked = within(|| line_state(&served.kernel, "y") == "poked");
+    let state = line_state(&served.kernel, "y");
+    drop(scope);
+    assert!(poked, "the poke waited behind a completion blocked on its asking dispatch: the row is `{state}`");
+    until("the woken completion ran", || line_state(&served.kernel, "y") == "both" && !served.kernel.owner_work_in_flight());
+    assert_eq!(ran_events(&served), ["POKE", "DONE"]);
+}
+
+// Control: with the asking dispatch ended, the completion runs at once.
+#[test]
+fn control_a_completion_whose_asking_dispatch_ended_runs_at_once() {
+    let served = served_deferring(asking_rows_program());
+    let (asked, scope) = row_asked_held_open(&served);
+    drop(scope);
+    complete_on_a_thread(&served, asked).join().unwrap();
+    until("the completion ran", || line_state(&served.kernel, "y") == "answered" && !served.kernel.owner_work_in_flight());
+}
+
+// Selective receive: a woken completion keeps its place in the mailbox, ahead of a message that arrived after it and is
+// still queued when the owner next picks.
+#[test]
+fn a_woken_completion_runs_ahead_of_a_message_that_arrived_after_it() {
+    let served = served_deferring(asking_rows_program());
+    let (asked, scope) = row_asked_held_open(&served);
+    complete_on_a_thread(&served, asked).join().unwrap();
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    detached(&served.kernel, "Desk", "SEND_POKE", json!({ "key": "y" }));
+    let held = only_parked(&schedule);
+    for index in 0..16 {
+        let label = format!("scheduler-{index}");
+        if label != label_of(&held) {
+            schedule.let_pass(&label);
+        }
+    }
+    drop(scope);
+    detached(&served.kernel, "Desk", "SEND_POKE", json!({ "key": "y" }));
+    schedule.run_free();
+    until("the owner drained its mailbox", || ran_events(&served).len() == 3 && !served.kernel.owner_work_in_flight());
+    assert_eq!(ran_events(&served), ["POKE", "DONE", "POKE"]);
+    assert_eq!(line_state(&served.kernel, "y"), "both");
+}
+
+// EXEC-DIST-9: a completion postponed for its open asking dispatch, whose session is freed meanwhile, creates nothing for
+// that session once it runs.
+#[test]
+fn a_postponed_completion_for_a_session_freed_meanwhile_creates_nothing() {
+    let served = served_deferring(session_asking_program());
+    let (asked, scope) = {
+        let _viewer = served.kernel.enter_session("s1");
+        let scope = served.sink.begin_dispatch_for(Some("s1"));
+        {
+            let inner = Arc::clone(&served.answer);
+            let answer = |request: &IoRequest| scope.answer(&*inner, request);
+            let started = served.kernel.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
+            drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
+        }
+        (served.asked.lock().unwrap().last().cloned().expect("the viewer deferred its ask"), scope)
+    };
+    complete_on_a_thread(&served, asked).join().unwrap();
+    served.kernel.free_session("s1");
+    drop(scope);
+    until("the session's owner drained its mailbox", || !served.kernel.owner_work_in_flight());
+    assert!(!completion_stepped_view(&served), "the completion stepped the freed session's View: {:?}", served.ran.lock().unwrap());
+    assert!(!served.kernel.frame_sessions().contains(&"s1".to_string()), "the completion made the freed session's frame again");
+    assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"));
+}
+
+fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"]
+        .as_f64()
+        .unwrap() as u64
+}
+
+// A key cancelled while its completion is postponed: the completion still runs as its asker once woken, and leaves no
+// requester or owner gate behind.
+#[test]
+fn a_cancelled_key_whose_completion_is_postponed_leaves_no_requester_once_it_runs() {
+    let served = served_deferring(asking_rows_program());
+    served.kernel.set_session_pending(Arc::new(OsSessionPending::new(Arc::clone(&served._handles.completions), Arc::clone(&served.sink))));
+    let (requesters, owners) = (table(&served.kernel, "completionRequesters"), table(&served.kernel, "completionOwners"));
+    let (asked, scope) = row_asked_held_open(&served);
+    let key = asked.0.clone();
+    complete_on_a_thread(&served, asked).join().unwrap();
+    served.sink.cancelled(&key);
+    drop(scope);
+    until("the woken completion ran", || line_state(&served.kernel, "y") == "answered" && !served.kernel.owner_work_in_flight());
+    assert_eq!(table(&served.kernel, "completionRequesters"), requesters, "the cancelled key's requester was kept");
+    assert_eq!(table(&served.kernel, "completionOwners"), owners, "the ended dispatch's owner gate was kept");
+}
+
+/// The mailbox messages each owner started, in order, for one row: two deliveries and the completion of its ask.
+fn recorded_messages() -> Vec<String> {
+    let served = served_deferring(asking_rows_program());
+    let schedule = Schedule::new();
+    schedule.run_free();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let asked = row_asked(&served);
+    complete_on_a_thread(&served, asked).join().unwrap();
+    until("the completion ran", || line_state(&served.kernel, "y") == "answered" && !served.kernel.owner_work_in_flight());
+    detached(&served.kernel, "Desk", "SEND_POKE", json!({ "key": "y" }));
+    until("the poke ran", || line_state(&served.kernel, "y") == "late" && !served.kernel.owner_work_in_flight());
+    schedule.passed().into_iter().filter(|point| point.contains(":message:")).collect()
+}
+
+// P-058 recorded schedule: every mailbox message an owner starts is a point naming the owner, the kind and, for a
+// completion, its key; the same program under the same schedule records the same sequence.
+#[test]
+fn a_recorded_sequence_of_mailbox_messages_is_the_same_on_a_second_run() {
+    let first = recorded_messages();
+    let kinds: Vec<&str> = first.iter().map(|point| point.split(':').nth(2).unwrap_or_default()).collect();
+    assert_eq!(kinds, ["deliver", "completion", "deliver"], "{first:?}");
+    assert!(first[0].ends_with(":message:deliver:Line:ASK"), "{first:?}");
+    assert!(first[1].contains(":message:completion:complete:"), "{first:?}");
+    assert!(first[2].ends_with(":message:deliver:Line:POKE"), "{first:?}");
+    assert_eq!(recorded_messages(), first);
+}

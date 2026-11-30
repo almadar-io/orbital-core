@@ -87,41 +87,33 @@ pub struct DispatchContinuation {
     pub(crate) keyed: Option<Box<crate::kernel::lane::KeyedHold>>,
     /// Program deliveries to distinct keyed rows, each its own run, driven whenever one is ready (EXEC-CONC-1a).
     pub(crate) children: std::collections::VecDeque<DispatchContinuation>,
-    /// Every child was parked on a store reply and the front one has been waited for: drive it now.
-    pub(crate) child_waited: bool,
     /// The owner kernel that runs this dispatch when it is not the kernel a host resumes it on (EXEC-CONC-10): a
     /// session's dispatch started on the program's kernel runs on that session's scheduler.
     pub(crate) owner: Option<Arc<crate::kernel::RuntimeKernel>>,
+    /// The socket call this dispatch is parked on: the connection actor's raw asks are this dispatch's (EXEC-HTTP-7).
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) socket: Option<Box<crate::kernel::SocketLeg>>,
 }
 
 impl DispatchContinuation {
     pub fn dispatch_id(&self) -> u64 { self.run.dispatch_id() }
 
-    /// The store ask this dispatch is parked on with no host ask open: its driver has ended and owes a reply.
-    pub(crate) fn parked_on_reply(&self) -> Option<&crate::kernel::store_park::LegWait> {
+    /// The store call this dispatch is parked on with no host ask open: its driver's run has ended and the reply is
+    /// owed by that driver's deferred work, or by the read it follows.
+    pub(crate) fn parked_on_call(&self) -> Option<&crate::kernel::store_park::StoreCall> {
         if self.store.is_none() {
-            return self.children.front().and_then(Self::parked_on_reply);
+            return self.children.front().and_then(Self::parked_on_call);
         }
         let leg = self.store.as_ref()?;
         match &leg.driver {
-            None => Some(&leg.wait),
-            Some(driver) => driver.parked_on_reply(),
+            None => Some(&leg.call),
+            Some(driver) => driver.parked_on_call(),
         }
     }
 
-    /// Whether driving this dispatch now goes on: it is not parked on a store reply, or the reply (or the end of the
-    /// driver's work) has come.
+    /// Whether driving this dispatch now goes on: it is not parked on a store call, or the call's reply has come.
     pub(crate) fn reply_ready(&self) -> bool {
-        self.parked_on_reply().is_none_or(crate::kernel::store_park::LegWait::ready)
-    }
-
-    /// The innermost store leg whose host asks are being answered: what they defer is that ask's work.
-    pub(crate) fn answering_leg(&self) -> Option<&crate::kernel::store_park::LegWait> {
-        if self.store.is_none() {
-            return self.children.front().and_then(Self::answering_leg);
-        }
-        let leg = self.store.as_ref()?;
-        leg.driver.as_ref().and_then(Self::answering_leg).or(Some(&leg.wait))
+        self.parked_on_call().is_none_or(crate::kernel::store_park::StoreCall::ready)
     }
 
     /// Mark this thread as answering the parked dispatch's ask in place: a turnless dispatch it starts re-enters the lane.
@@ -138,12 +130,16 @@ impl DispatchContinuation {
 /// A parked row ask and the driver dispatch that answers it; the driver's own host asks are this dispatch's.
 pub(crate) struct StoreLeg {
     pub(crate) ask: StoreAsk,
-    /// The driver's dispatch; `None` once it has ended and the ask is parked on the reply its deferred work owes.
+    /// The driver's dispatch run here; `None` once it has ended and the ask is parked on its call, for a follower, and
+    /// for a driver whose pass runs on its frame's worker.
     pub(crate) driver: Option<DispatchContinuation>,
-    pub(crate) wait: crate::kernel::store_park::LegWait,
+    /// The call the driver's reply answers (EXEC-STORE-4); a follower's is the read it shares (EXEC-STORE-7).
+    pub(crate) call: crate::kernel::store_park::StoreCall,
     /// A boot seed of declared `instances` (its registered key): no step asked it, so its answer is checked,
     /// never journaled.
     pub(crate) seed: Option<String>,
+    /// The ask's frame mailbox, held while `driver` runs here instead of on the frame's worker.
+    pub(crate) frame: Option<crate::kernel::owners::FrameHold>,
 }
 
 /// Accept `replies` into `c`, or into the driver dispatch it is parked on.
@@ -152,6 +148,13 @@ pub(crate) fn accept_into(
     replies: Vec<IoReply>,
     check: &dyn Fn(&IoRequest, IoAnswer) -> IoAnswer,
 ) -> Result<(), ResumeError> {
+    #[cfg(feature = "wire-drivers")]
+    if let Some(leg) = c.socket.as_mut() {
+        let answered = accept_replies(&c.pending, replies, check)?;
+        leg.take_answer(answered.into_iter().next().map(|exchange| exchange.answer));
+        c.pending.clear();
+        return Ok(());
+    }
     if let Some(leg) = c.store.as_mut() {
         if let Some(driver) = leg.driver.as_mut() {
             accept_into(driver, replies, check)?;

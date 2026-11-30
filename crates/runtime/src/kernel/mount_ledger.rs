@@ -46,6 +46,14 @@ impl MountLedger {
         self.by_client.remove(client);
     }
 
+    pub(super) fn client_count(&self) -> usize {
+        self.by_client.len()
+    }
+
+    pub(super) fn mounted_count(&self) -> usize {
+        self.by_client.values().map(BTreeSet::len).sum()
+    }
+
     pub(super) fn holds(&self, trait_name: &str) -> bool {
         self.by_client
             .values()

@@ -163,6 +163,13 @@ impl TlsStream {
         &self.sock
     }
 
+    /// The established session, the plaintext it decrypted and has not handed on, and whether the peer's end of
+    /// stream was seen: what a socket's connection actor takes over once the handshake is done.
+    pub fn into_session(self) -> Option<(TlsClient, Vec<u8>, bool)> {
+        let client = self.client?;
+        Some((client, self.inbox, self.eof_seen))
+    }
+
     pub fn seed(&self) -> [u8; 32] {
         self.seed
     }

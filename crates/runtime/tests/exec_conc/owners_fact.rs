@@ -106,3 +106,61 @@ fn each_outcome_reports_its_owner_and_whether_it_crossed() {
     assert_eq!(of("Line", "WORK"), ("row", true), "a row is an owner of its own");
     assert_eq!(of("View", "TOLD"), ("session", false), "control: back on the session's own owner");
 }
+
+fn painting_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
+        "name": "Home",
+        "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "boolean" }] },
+        "traits": [{ "name": "Page", "linkedEntity": "View",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": [
+                { "from": "idle", "to": "shown", "event": "INIT", "effects": [["set", "@entity.seen", true], ["render-ui", "main", { "type": "stack", "children": [] }]] }] } }],
+        "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
+    .unwrap()
+}
+
+fn table_entries(tables: &Json, table: &str) -> u64 {
+    tables.as_array().unwrap().iter().find(|t| t["table"] == table).unwrap_or_else(|| panic!("no table {table}: {tables}"))["entries"].as_f64().unwrap() as u64
+}
+
+/// `program/inputs { turns }`'s `tables` counts what each kernel table holds: a session that painted a page holds a
+/// render and a frame.
+#[test]
+fn a_painted_page_shows_in_the_render_and_frame_tables() {
+    let kernel = crate::support::TestKernel::server().register(painting_program());
+    {
+        let _session = kernel.enter_session("ana");
+        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    }
+    let tables = value_to_json(&kernel.tables_fact());
+    assert!(table_entries(&tables, "renders") > 0, "the painted instance is not counted: {tables}");
+    assert!(table_entries(&tables, "frames") > 0, "the written frame is not counted: {tables}");
+    for table in ["renderMaps", "states", "deferredAsks", "sessions", "endedSessions", "mailboxes"] {
+        table_entries(&tables, table);
+    }
+    for table in [
+        "sessionLives", "leftWaiting", "sessionThreads", "askerThreads", "seamThreads", "themes", "pages", "viewRecords",
+        "viewRecordFrames", "viewRecordBytes", "scratchSessions", "inboundViews", "mountClients", "mountedTraits",
+        "deadlinesFired", "keyedParks", "sharedReads", "deliveriesSeen", "storeAskFrames", "retiredStoreAsks", "storeSeeds",
+        "carriedRows", "composedCallsite", "composedCallsiteBytes", "repaintSeen", "removedRows", "captureChildren", "guests",
+        "replyWaiters", "renderSlots", "renderHostPaints", "renderRowsWritten", "memEntries", "gpuEntries", "lazyPending",
+        "rows", "mountHeld", "mountAwaiting", "programInbox", "askerInbox", "settledRows", "renderScopes", "clientRun",
+        "stepCosts", "dispatchPeaks", "storeCallsOldestMs",
+    ] {
+        table_entries(&tables, table);
+    }
+    assert!(table_entries(&tables, "renderSlots") > 0, "the painted slot is not counted: {tables}");
+    #[cfg(feature = "wire-drivers")]
+    for table in ["tlsSockets", "tlsPending", "tlsParks", "tlsTombstones", "plainSocketHolds"] {
+        table_entries(&tables, table);
+    }
+}
+
+#[test]
+fn control_a_fresh_kernel_holds_no_render_or_frame() {
+    let kernel = crate::support::TestKernel::server().register(painting_program());
+    let tables = value_to_json(&kernel.tables_fact());
+    assert_eq!(table_entries(&tables, "renders"), 0, "{tables}");
+    assert_eq!(table_entries(&tables, "frames"), 0, "{tables}");
+    assert_eq!(table_entries(&tables, "renderSlots"), 0, "{tables}");
+    assert_eq!(table_entries(&tables, "mailboxes"), 0, "no owner pool exists: {tables}");
+}

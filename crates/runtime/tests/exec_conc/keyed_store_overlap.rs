@@ -7,6 +7,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::{Condvar, Mutex};
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::KernelCompletionSink;
 use orbital_core_runtime::resumable::DispatchOutcomes;
@@ -72,6 +73,8 @@ fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
 /// The store's I/O: each read enters, then waits until the test opens the gate.
 #[derive(Default)]
 struct Gate {
+    /// Reads asked of the store, counted as each is served and before it is deferred.
+    asked: Mutex<usize>,
     entered: Mutex<usize>,
     permits: Mutex<usize>,
     changed: Condvar,
@@ -116,6 +119,7 @@ impl Gate {
 struct Run {
     gate: Arc<Gate>,
     done: std::sync::mpsc::Receiver<DispatchOutcomes>,
+    schedule: Arc<Schedule>,
 }
 
 fn go(keyed: bool) -> Run {
@@ -130,6 +134,15 @@ fn go_reading(keyed: bool, twice: bool) -> Run {
 
 fn go_with(
     schema: OrbitalSchema,
+    start: impl FnOnce(&RuntimeKernel) -> orbital_core_runtime::resumable::Progress<DispatchOutcomes> + Send + 'static,
+) -> Run {
+    go_following(schema, false, start)
+}
+
+/// `follow`: the program's kernel and its schedulers follow `Run::schedule` from before the dispatch starts.
+fn go_following(
+    schema: OrbitalSchema,
+    follow: bool,
     start: impl FnOnce(&RuntimeKernel) -> orbital_core_runtime::resumable::Progress<DispatchOutcomes> + Send + 'static,
 ) -> Run {
     let gate = Arc::new(Gate::default());
@@ -158,7 +171,8 @@ fn go_with(
         )
         .with_substrate_later(Some({
             let gate = gate.clone();
-            Arc::new(move |_: &str, _: &[Value]| {
+            Arc::new(move |_: &str, _: &[Value], _: Option<std::sync::Arc<orbital_core_runtime::kernel::mount_barrier::MountLineage>>| {
+                *gate.asked.lock() += 1;
                 let gate = gate.clone();
                 Box::new(move || {
                     gate.pass();
@@ -189,6 +203,10 @@ fn go_with(
             ),
         );
     handles.completions.set_sink(sink.clone());
+    let schedule = Schedule::new();
+    if follow {
+        kernel.follow_schedule(schedule.clone(), "program");
+    }
     let (tx, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _viewer = kernel.enter_session("tab-a");
@@ -197,7 +215,42 @@ fn go_with(
             let _ = tx.send(outcomes);
         }
     });
-    Run { gate, done }
+    Run { gate, done, schedule }
+}
+
+/// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Let every kernel pass each point it stops at, one at a time, except a dispatch about to wait for a store leg's
+/// reply: answer that point once a dispatch is held there and `ready` holds.
+fn hold_at_reply_wait(schedule: &Schedule, ready: impl Fn() -> bool) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let parked = schedule.await_parked(0);
+        if let Some(held) = parked.iter().find(|p| p.ends_with(":reply-wait")) {
+            if ready() {
+                return held.clone();
+            }
+        }
+        match parked.iter().find(|p| !p.ends_with(":reply-wait")) {
+            Some(next) => {
+                let passes = |p: &str| schedule.passed().iter().filter(|q| q.as_str() == p).count();
+                let before = passes(next.as_str());
+                schedule.allow(next);
+                until(&format!("{next} passes"), || passes(next.as_str()) > before);
+            }
+            None => {
+                assert!(std::time::Instant::now() < deadline, "no dispatch was held waiting for a store reply: {parked:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
 }
 
 fn worker_answers(outcomes: &DispatchOutcomes) -> usize {
@@ -226,12 +279,16 @@ fn two_keyed_rows_store_reads_are_in_flight_together() {
 
 #[test]
 fn control_an_unkeyed_boot_traits_deliveries_still_read_one_after_another() {
-    let run = go(false);
-    let first = run.gate.entered_within(2, Duration::from_millis(500));
+    let run = go_following(program(false), true, |kernel| {
+        kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap()
+    });
+    let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
+    let asked = *run.gate.asked.lock();
+    run.schedule.run_free();
     run.gate.release();
     assert_eq!(
-        first, 1,
-        "an unkeyed trait's second delivery started before the first was answered"
+        asked, 1,
+        "an unkeyed trait's second delivery asked its read before the first was answered (held at {held})"
     );
     run.done.recv_timeout(SETTLE).expect("GO ran to its end");
 }
@@ -356,19 +413,24 @@ fn a_mounts_seeds_on_two_traits_read_the_store_together() {
 
 #[test]
 fn control_a_mount_of_one_trait_reads_once() {
-    let run = go_with(mount_program(), |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null).unwrap());
-    let entered = run.gate.entered_within(2, Duration::from_millis(500));
+    let run = go_following(mount_program(), true, |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null).unwrap());
+    let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
+    let asked = *run.gate.asked.lock();
+    run.schedule.run_free();
     run.gate.release();
-    assert_eq!(entered, 1);
+    assert_eq!(asked, 1, "held at {held}");
     run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
+    assert_eq!((*run.gate.asked.lock(), *run.gate.entered.lock()), (1, 1), "the one seed read once in all");
 }
 
 #[test]
 fn a_mounts_seeds_reading_the_same_row_share_one_driver_read() {
-    let run = go_with(mount_program_reading("t1"), |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
-    let entered = run.gate.entered_within(2, Duration::from_millis(500));
+    let run = go_following(mount_program_reading("t1"), true, |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
+    let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
+    let asked = *run.gate.asked.lock();
+    run.schedule.run_free();
     run.gate.release();
-    assert_eq!(entered, 1, "two identical reads in flight together each ran the driver");
+    assert_eq!(asked, 1, "two identical reads in flight together each ran the driver (held at {held})");
     let outcomes = run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
     let got: Vec<&str> = outcomes.iter().filter(|(_, r)| r.executed && r.event.as_deref() == Some("GOT")).map(|(t, _)| t.as_str()).collect();
     assert_eq!(got.len(), 2, "each seed's fetch answered on its own route from the one read: {got:?}");

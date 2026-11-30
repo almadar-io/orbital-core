@@ -50,6 +50,10 @@ pub use asks::{
     call_completion_event, call_key_session, completion_event, host_call_key, CallOutcome, program_call_key, substrate_completion_event, CallRoutes, CallSite,
     CallVerdict, GuestKernel, GuestOpenFn, GuestOpenWork, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
 };
+#[cfg(feature = "wire-drivers")]
+pub(crate) use asks::OwnerLabel;
+#[cfg(feature = "wire-drivers")]
+pub(crate) use ledger::SocketCall;
 pub(crate) use continuation::{accept_into, StoreLeg};
 pub use continuation::{
     DispatchContinuation, DispatchError, IoReply, PendingRequest, Progress, ResolveContinuation,

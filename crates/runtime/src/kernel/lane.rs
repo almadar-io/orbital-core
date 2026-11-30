@@ -75,6 +75,25 @@ impl DispatchLane {
         (s.held && s.parked.is_none()) || !s.waiting.is_empty()
     }
 
+    /// Whether the calling thread holds the lane: `Some(true)` when it runs the outermost turn, `Some(false)` when it holds
+    /// a re-entered turn or answers the parked holder's ask in place, `None` when it holds none.
+    pub(crate) fn holder_here(&self) -> Option<bool> {
+        let s = self.state.lock();
+        let here = Some(orbital_core_base::sync::current_thread());
+        if !s.held {
+            return None;
+        }
+        if s.running_on == here {
+            return Some(s.depth == 1);
+        }
+        (s.parked.is_some() && s.answering_on == here).then_some(false)
+    }
+
+    /// How many entries wait for their turn now.
+    pub(crate) fn waiting(&self) -> usize {
+        self.state.lock().waiting.len()
+    }
+
     /// What this lane's turns have cost so far.
     pub(crate) fn turn_stats(&self) -> TurnStats {
         self.state.lock().stats
@@ -119,6 +138,7 @@ impl DispatchLane {
             let since = clock_ns();
             let turn = Arc::new(Condvar::default());
             s.waiting.insert(ticket, turn.clone());
+            let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::Lane);
             while s.held || s.serving != ticket {
                 turn.wait(&mut s);
                 #[cfg(test)]
@@ -278,9 +298,20 @@ impl Drop for LaneHold {
 pub(crate) struct KeyedParks {
     open: Mutex<std::collections::HashMap<String, usize>>,
     changed: Condvar,
+    /// Told when a parked dispatch's keys settle: completions postponed on them may run.
+    settled: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl KeyedParks {
+    pub(crate) fn on_settled(&self, settled: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.settled.set(settled);
+    }
+
+    /// Whether a parked dispatch is waiting on `key`.
+    pub(crate) fn is_open(&self, key: &str) -> bool {
+        self.open.lock().contains_key(key)
+    }
+
     pub(crate) fn hold(self: &Arc<Self>, keys: Vec<String>) -> KeyedHold {
         let mut open = self.open.lock();
         for key in &keys {
@@ -289,10 +320,16 @@ impl KeyedParks {
         KeyedHold { parks: self.clone(), keys }
     }
 
+    pub(crate) fn open_count(&self) -> usize {
+        self.open.lock().len()
+    }
+
     /// Block until no parked dispatch is waiting on `key`.
     pub(crate) fn wait_settled(&self, key: &str) {
         let mut open = self.open.lock();
+        let mut blocked = None;
         while open.contains_key(key) {
+            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(super::scheduler::BlockKind::AskingDispatch));
             self.changed.wait(&mut open);
         }
     }
@@ -307,16 +344,21 @@ pub struct KeyedHold {
 
 impl Drop for KeyedHold {
     fn drop(&mut self) {
-        let mut open = self.parks.open.lock();
-        for key in &self.keys {
-            if let Some(count) = open.get_mut(key) {
-                *count -= 1;
-                if *count == 0 {
-                    open.remove(key);
+        {
+            let mut open = self.parks.open.lock();
+            for key in &self.keys {
+                if let Some(count) = open.get_mut(key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        open.remove(key);
+                    }
                 }
             }
+            self.parks.changed.notify_all();
         }
-        self.parks.changed.notify_all();
+        if let (false, Some(settled)) = (self.keys.is_empty(), self.parks.settled.get()) {
+            settled();
+        }
     }
 }
 

@@ -79,6 +79,8 @@ enum Stage {
         directives: Vec<(String, bool)>,
     },
     Main(Cascade),
+    /// The one unit another owner called this kernel for (EXEC-CONC-10, step 4c).
+    Called(Box<units::CalledStage>),
 }
 
 /// A seed that fires a trait's tick instead of delivering an event.
@@ -157,11 +159,17 @@ pub(crate) struct DispatchRun {
     /// session asked. The driver is the store seam, with no viewer of its own: in the asking session its steps would read
     /// that session's `@user`, a store ask of its own when the identity is store-bound.
     program: bool,
+    /// The run's first seed continues a program-session step a viewer asked for (the completion of a keyed ask that
+    /// step made): it steps as that step did, for the same asker (EXEC-FIELD-3).
+    continues_program_step: bool,
     /// One step and no cascade (`kernel/step` on a hosted guest, EXEC-METAL-7): the seed steps on its trait alone, its asks
     /// parking and resuming as any run's, and nothing it emits, releases or drops is queued.
     isolated: bool,
     /// Open from the run's start to its end, across every ask it parks on.
     span: tracing::Span,
+    /// Who the run steps for, fixed when it starts (the thread that drives it later decides nothing). Boxed: the layout
+    /// pins hold the run's size.
+    context: Box<viewer_scope::RunContext>,
 }
 
 impl DispatchRun {
@@ -196,7 +204,7 @@ impl RuntimeKernel {
     /// verdict is `Accepted` once the dispatch has run, `Duplicate` for an id already accepted from the sender,
     /// `Rejected` for `hop-cap`, `unknown-instance`, or `down` when the dispatch itself failed.
     pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
-        let _lane = match self.lane.enter(None) {
+        let _lane = match self.enter_lane(None) {
             Ok(lane) => lane,
             Err(error) => return Self::envelope_down(&envelope, &error),
         };
@@ -258,7 +266,7 @@ impl RuntimeKernel {
     /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
     pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
-        let lane = match self.lane.enter(None) {
+        let lane = match self.enter_lane(None) {
             Ok(lane) => lane,
             Err(error) => return InboundStart::Admitted(Box::new(Err(error.into()))),
         };
@@ -285,5 +293,7 @@ impl RuntimeKernel {
 use super::lane;
 
 mod entry;
+pub(crate) use entry::DispatchPeak;
 mod drive;
 mod units;
+pub(crate) use units::{CalledReply, CalledUnit};

@@ -34,7 +34,6 @@ pub(crate) struct Deliveries {
     deployment: HashMap<String, String>,
     seen: HashMap<String, HashSet<String>>,
     seq: u64,
-    held: Option<Origin>,
 }
 
 impl Deliveries {
@@ -42,6 +41,10 @@ impl Deliveries {
     /// session's own.
     pub(crate) fn copy_placement(&mut self, from: &Deliveries) {
         self.deployment = from.deployment.clone();
+    }
+
+    pub(crate) fn seen_count(&self) -> usize {
+        self.seen.values().map(HashSet::len).sum()
     }
 }
 
@@ -121,16 +124,16 @@ impl RuntimeKernel {
 
     /// The sequence number of the dispatch whose unit is running, `None` outside one.
     pub(super) fn held_dispatch(&self) -> Option<u64> {
-        self.deliveries.read().held.as_ref().map(|origin| origin.seq)
+        self.step.held_origin.read().as_ref().map(|origin| origin.seq)
     }
 
     pub(super) fn hold_origin(&self, origin: &mut Origin) {
-        self.deliveries.write().held = Some(std::mem::take(origin));
+        *self.step.held_origin.write() = Some(std::mem::take(origin));
     }
 
     /// Give the held origin back to its run. A unit that did not commit hands back the delivery count it began with.
     pub(super) fn release_origin(&self, origin: &mut Origin, committed_from: u32, committed: bool) {
-        let mut held = self.deliveries.write().held.take().unwrap_or_default();
+        let mut held = self.step.held_origin.write().take().unwrap_or_default();
         if !committed {
             held.emits = committed_from;
         }
@@ -141,8 +144,7 @@ impl RuntimeKernel {
     pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
         let instance = self.config.unit.clone().unwrap_or_default();
         let (seq, ordinal) = {
-            let mut deliveries = self.deliveries.write();
-            match deliveries.held.as_mut() {
+            match self.step.held_origin.write().as_mut() {
                 Some(held) => {
                     let at = (held.seq, held.emits);
                     held.emits += 1;
@@ -188,7 +190,8 @@ impl RuntimeKernel {
             if deliveries.deployment.is_empty() {
                 return None;
             }
-            let held = deliveries.held.as_ref()?;
+            let held = self.step.held_origin.read();
+            let held = held.as_ref()?;
             (held.seq, held.emits, held.inbound.clone())
         };
         let source = self.emit_source(trait_name);
@@ -284,7 +287,7 @@ impl RuntimeKernel {
                 }
             }
         }
-        if let Some(held) = self.deliveries.write().held.as_mut() {
+        if let Some(held) = self.step.held_origin.write().as_mut() {
             held.emits = ordinal;
         }
         if refusals.is_empty() {

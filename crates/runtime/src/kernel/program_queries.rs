@@ -204,7 +204,7 @@ impl RuntimeKernel {
         {
             return false;
         }
-        if self.composed_callsite.read().contains_key(trait_name) {
+        if self.composed_callsite.read().contains_key(self.session_eid(trait_name).as_str()) {
             return false;
         }
         let Some(def) = self

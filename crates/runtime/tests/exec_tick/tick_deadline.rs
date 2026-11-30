@@ -202,3 +202,114 @@ fn control_a_deadline_tick_with_no_row_due_steps_nothing() {
     kernel.dispatch("Timer", Some("a"), "ARM", from_json_value(&json!({ "ms": 500 })).unwrap()).unwrap();
     assert!(run_tick_outcomes(&kernel, "fire").is_empty());
 }
+
+// G-ORBITAL-CORE-249: a timer belongs to the row that armed it, whichever session holds that row (P-058: a timer is its
+// owner's). Today the deadline is read in the program session, where a session's row holds no state.
+#[test]
+fn a_deadline_armed_in_a_viewers_session_is_held_for_that_sessions_row() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let kernel = kernel(Arc::clone(&clock));
+    {
+        let _session = kernel.enter_session("ana");
+        arm(&kernel, 500);
+    }
+    assert!(kernel.next_deadline_ms().is_some(), "the row a viewer's session armed holds no deadline");
+}
+
+#[test]
+fn control_a_deadline_armed_in_the_program_session_is_held() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm(&kernel, 500);
+    assert!(kernel.next_deadline_ms().is_some());
+}
+
+
+fn arm_in(kernel: &RuntimeKernel, session: &str, ms: u64) {
+    let _viewer = kernel.enter_session(session);
+    arm(kernel, ms);
+}
+
+fn state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
+    let _viewer = kernel.enter_session(session);
+    kernel.get_state("Timer", None).map(|state| state.current_state)
+}
+
+fn stepped(outcomes: &[(String, bool)]) -> Vec<bool> {
+    outcomes.iter().map(|(_, executed)| *executed).collect()
+}
+
+/// G-ORBITAL-CORE-249: the tick's `appliesTo: armed` steps only an armed instance, so a step that ran proves it ran on
+/// the armed instance of the session that armed it; the program session's and ben's instances are not armed.
+#[test]
+fn a_deadline_armed_in_a_session_fires_in_that_session_and_not_in_another() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm_in(&kernel, "ana", 500);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(due(&kernel), vec![("Timer".to_string(), "fire".to_string())]);
+    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true], "ana's armed instance took the tick");
+    assert_eq!(kernel.next_deadline_ms(), None, "the tick cleared ana's instant, read again in ana's session");
+    assert_eq!(state_in(&kernel, "ana").as_deref(), Some("armed"));
+    assert_ne!(state_in(&kernel, "ben").as_deref(), Some("armed"), "ben never armed");
+}
+
+/// Control: the same deadline armed in the program session fires in the program session.
+#[test]
+fn control_a_deadline_armed_in_the_program_session_fires_there() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm(&kernel, 500);
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true]);
+    assert_eq!(kernel.next_deadline_ms(), None);
+}
+
+#[test]
+fn two_sessions_arm_their_own_instants_and_only_the_due_one_fires() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm_in(&kernel, "ana", 500);
+    arm_in(&kernel, "ben", 2_000);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true], "only ana's row is due");
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_002_000.0), "ben's row is still armed");
+    assert_eq!(state_in(&kernel, "ben").as_deref(), Some("armed"));
+    clock.store(1_800_000_002_000, Ordering::SeqCst);
+    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true], "then ben's row fires");
+    assert_eq!(kernel.next_deadline_ms(), None);
+}
+
+/// Control: two sessions that arm the same instant hold two rows, both fired by one pass.
+#[test]
+fn control_two_sessions_at_one_instant_hold_two_rows() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm_in(&kernel, "ana", 500);
+    arm_in(&kernel, "ben", 500);
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true, true]);
+}
+
+#[test]
+fn a_sessions_row_fires_once_at_its_instant() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    for session in ["ana", "ben"] {
+        let _viewer = kernel.enter_session(session);
+        kernel.dispatch("Timer", None, "ASK", Value::Null).unwrap();
+    }
+    clock.store(1_800_000_001_000, Ordering::SeqCst);
+    assert_eq!(due(&kernel), vec![("Timer".to_string(), "askingStateTimeout".to_string())]);
+    assert_eq!(run_tick_outcomes(&kernel, "askingStateTimeout").len(), 2, "control: each session's row fires");
+    clock.store(1_800_000_001_016, Ordering::SeqCst);
+    assert!(due(&kernel).is_empty(), "neither row fires again at its instant");
+    {
+        let _viewer = kernel.enter_session("ana");
+        kernel.dispatch("Timer", None, "ASK", Value::Null).unwrap();
+    }
+    assert!(due(&kernel).is_empty(), "ana's step leaves its entry and instant unchanged: its row stays fired");
+    assert!(run_tick_outcomes(&kernel, "askingStateTimeout").is_empty());
+}

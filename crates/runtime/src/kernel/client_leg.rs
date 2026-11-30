@@ -94,7 +94,7 @@ impl RuntimeKernel {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatchBegun, KernelError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         let trait_def = self
             .registry
@@ -621,7 +621,7 @@ impl RuntimeKernel {
         pushed: bool,
         host_left: &[String],
     ) -> Result<Vec<EventRequest>, KernelError> {
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         let _ = self.drain_server_leg_collector();
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             self.registry.entity_definitions.read().values(),
@@ -1256,8 +1256,9 @@ impl RuntimeKernel {
             carried
                 .iter()
                 .filter(|name| {
-                    asks.remove(&((*name).clone(), row.clone()))
-                        .is_some_and(|list| !list.is_empty())
+                    let key = ((*name).clone(), row.clone());
+                    let left_waiting = self.session_lives.take_left_waiting(&key);
+                    asks.remove(&key).is_some_and(|list| !list.is_empty()) || left_waiting
                 })
                 .cloned()
                 .collect()
@@ -1423,28 +1424,27 @@ impl RuntimeKernel {
         ))
     }
 
-    /// Get the current state for an entity.
-    /// Put a suspended step's trait back to the state it is replayed from; returns the state another dispatch moved it to
-    /// meanwhile (`None` when it still holds the state the step entered).
-    pub(crate) fn rewind_provisional(&self, commit: &ProvisionalCommit) -> Option<TraitState> {
+    /// Commit a replayed step's transition from the state it left, in one write, unless another dispatch moved the
+    /// trait off the state the step entered (EXEC-QUEUE-11: the moved state stands). Readers never see `from`.
+    pub(crate) fn commit_replayed(&self, commit: ProvisionalCommit, new_state: &str, at_millis: i64) {
         let mut state_manager = self.state_manager.write();
         let state_key = self.state_key(Some(&commit.entity_id));
-        let held = state_manager.get_state_mut(&commit.trait_name, state_key.as_deref())?;
-        let moved = (held.current_state != commit.to).then(|| held.clone());
-        *held = commit.from.clone();
-        moved
+        if let Some(held) = state_manager.get_state_mut(&commit.trait_name, state_key.as_deref()) {
+            if held.current_state == commit.to {
+                *held = commit.from;
+                held.transition_to_at(new_state, at_millis);
+            }
+        }
     }
 
-    /// Hold `state` as `trait_name`'s state under `entity_id`.
-    pub(crate) fn set_held_state(&self, trait_name: &str, entity_id: &str, state: TraitState) {
+    /// Put a trait whose replayed step ended without its transition back to the state the step left, unless another
+    /// dispatch moved it meanwhile.
+    pub(crate) fn return_unmoved(&self, commit: &ProvisionalCommit) {
         let mut state_manager = self.state_manager.write();
-        let state_key = self.state_key(Some(entity_id));
-        if state_manager
-            .get_or_create_state(trait_name, state_key.as_deref())
-            .is_ok()
-        {
-            if let Some(held) = state_manager.get_state_mut(trait_name, state_key.as_deref()) {
-                *held = state;
+        let state_key = self.state_key(Some(&commit.entity_id));
+        if let Some(held) = state_manager.get_state_mut(&commit.trait_name, state_key.as_deref()) {
+            if held.current_state == commit.to {
+                *held = commit.from.clone();
             }
         }
     }

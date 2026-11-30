@@ -5,6 +5,7 @@
 //! the next one begins, so items keep their order and a slow delivery holds back only its own stream.
 
 use super::completion::{Completions, StreamPoll};
+use super::supervise;
 use super::workers::Workers;
 use crate::resumable::CallSite;
 use orbital_core_base::os::{OsError, OsErrorKind};
@@ -39,19 +40,29 @@ struct Pump {
 pub(crate) struct StreamPump {
     pump: Mutex<Pump>,
     signal: Condvar,
+    #[cfg(test)]
+    crash_rounds: std::sync::atomic::AtomicUsize,
 }
 
 impl StreamPump {
     fn shared() -> &'static Arc<StreamPump> {
         static SHARED: OnceLock<Arc<StreamPump>> = OnceLock::new();
-        SHARED.get_or_init(|| {
-            let pump = Arc::new(StreamPump { pump: Mutex::new(Pump::default()), signal: Condvar::new() });
-            let running = Arc::clone(&pump);
-            if let Err(error) = std::thread::Builder::new().name("stream-pump".to_string()).spawn(move || running.run()) {
-                tracing::error!(%error, "the stream pump could not start");
-            }
-            pump
-        })
+        SHARED.get_or_init(|| Self::start("stream-pump".to_string()))
+    }
+
+    /// A pump on a supervised thread named `name`: a crash restarts its loop over the streams it holds.
+    fn start(name: String) -> Arc<StreamPump> {
+        let pump = Arc::new(StreamPump {
+            pump: Mutex::new(Pump::default()),
+            signal: Condvar::new(),
+            #[cfg(test)]
+            crash_rounds: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let running = Arc::clone(&pump);
+        if let Err(error) = supervise::spawn(name, move || running.run()) {
+            tracing::error!(%error, "the stream pump could not start");
+        }
+        pump
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Pump> {
@@ -70,9 +81,13 @@ impl StreamPump {
         self.signal.notify_one();
     }
 
-    fn run(self: Arc<Self>) {
+    fn run(self: &Arc<Self>) -> supervise::Exit {
         let mut pump = self.lock();
         loop {
+            #[cfg(test)]
+            if self.crash_rounds.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                panic!("an injected pump crash");
+            }
             let now = Instant::now();
             let epoch = pump.epoch;
             pump.streams.retain(|stream| !stream.done);
@@ -82,10 +97,9 @@ impl StreamPump {
                     continue;
                 }
                 if stream.woken_at < epoch || stream.due <= now {
-                    stream.busy = true;
                     stream.woken_at = epoch;
                     let job = PollJob {
-                        pump: Arc::clone(&self),
+                        pump: Arc::clone(self),
                         id: stream.id,
                         completions: Arc::clone(&stream.completions),
                         key: stream.key.clone(),
@@ -93,9 +107,7 @@ impl StreamPump {
                         site: stream.site.clone(),
                         source: Arc::clone(&stream.source),
                     };
-                    if Workers::shared().submit(move || job.run()).is_err() {
-                        stream.busy = false;
-                    }
+                    stream.busy = Workers::shared().submit(move || job.run()).is_ok();
                 } else {
                     next = next.min(stream.due);
                 }
@@ -180,7 +192,10 @@ impl PollJob {
 
 /// Run `source` as the keyed stream `key` on the pump.
 pub(crate) fn open(completions: &Arc<Completions>, key: &str, lease: u64, site: &CallSite, source: StreamSource) {
-    let pump = StreamPump::shared();
+    open_on(StreamPump::shared(), completions, key, lease, site, source);
+}
+
+fn open_on(pump: &StreamPump, completions: &Arc<Completions>, key: &str, lease: u64, site: &CallSite, source: StreamSource) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     pump.add(Stream {
         id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -199,4 +214,73 @@ pub(crate) fn open(completions: &Arc<Completions>, key: &str, lease: u64, site: 
 /// A producer has something for some stream that answered `Waiting`: poll the waiting streams again now.
 pub fn wake_streams() {
     StreamPump::shared().wake_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os_host::completion::OsCompletionSink;
+    use orbital_core_base::value::Value;
+    use std::sync::mpsc;
+
+    struct Messages(Mutex<mpsc::Sender<(String, Value)>>);
+    impl OsCompletionSink for Messages {
+        fn complete(&self, _: &CallSite, _: &str, _: Result<Value, OsError>) {}
+        fn message(&self, _: &CallSite, key: &str, event: Value) {
+            let _ = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send((key.to_string(), event));
+        }
+    }
+
+    fn site() -> CallSite {
+        CallSite {
+            orbital: None,
+            trait_name: "Pump".to_string(),
+            follow_on: false,
+            entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(),
+            emit: crate::resumable::CallRoutes { on_message: Some("ITEM".to_string()), ..crate::resumable::CallRoutes::default() },
+        }
+    }
+
+    fn collecting() -> (Arc<Completions>, mpsc::Receiver<(String, Value)>) {
+        let completions = Arc::new(Completions::default());
+        let (tx, rx) = mpsc::channel();
+        completions.set_sink(Arc::new(Messages(Mutex::new(tx))));
+        (completions, rx)
+    }
+
+    fn stream(pump: &StreamPump, completions: &Arc<Completions>, key: &str, source: StreamSource) {
+        let lease = completions.begin_lease(key).expect("a free key");
+        open_on(pump, completions, key, lease, &site(), source);
+    }
+
+    fn one_item(item: f64) -> StreamSource {
+        let mut sent = false;
+        Box::new(move || if std::mem::replace(&mut sent, true) { StreamPoll::Waiting } else { StreamPoll::Item(Value::Number(item)) })
+    }
+
+    #[test]
+    fn a_crash_in_the_pump_restarts_it_and_the_streams_it_held_still_pump() {
+        let name = "stream-pump-test-restart";
+        let pump = StreamPump::start(name.to_string());
+        let (completions, rx) = collecting();
+        stream(&pump, &completions, "first", one_item(1.0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).map(|(k, _)| k), Ok("first".to_string()));
+        assert_eq!(supervise::thread_named(name).map(|t| t.restarts), Some(0), "control: a pump that pumps is no crash");
+        pump.crash_rounds.store(1, std::sync::atomic::Ordering::SeqCst);
+        stream(&pump, &completions, "second", one_item(2.0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(("second".to_string(), Value::Number(2.0))), "the restarted pump kept the stream added before its crash");
+        let row = supervise::thread_named(name).expect("still running");
+        assert!(row.restarts == 1 && !row.given_up && row.last_crash.as_deref() == Some("an injected pump crash"), "{row:?}");
+    }
+
+    #[test]
+    fn a_source_whose_poll_panics_ends_its_own_stream_and_the_pump_pumps_another() {
+        let name = "stream-pump-test-source";
+        let pump = StreamPump::start(name.to_string());
+        let (completions, rx) = collecting();
+        stream(&pump, &completions, "broken", Box::new(|| -> StreamPoll { panic!("a source crash") }));
+        stream(&pump, &completions, "healthy", one_item(3.0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(("healthy".to_string(), Value::Number(3.0))));
+        assert_eq!(supervise::thread_named(name).map(|t| t.restarts), Some(0), "a source's crash is its stream's, not the pump's");
+    }
 }

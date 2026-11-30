@@ -115,6 +115,10 @@ pub enum KernelError {
     /// The installed language data cannot answer a lookup a step needs (an operator table older than this orb).
     #[error("{code}: {0}", code = .0.code())]
     LanguageData(#[from] orbital_core_base::language_data::LanguageDataError),
+
+    /// A viewer's dispatch nested in place would have had to call another owner (EXEC-CONC-10, owner 2026-11-30 Q2).
+    #[error("{0}")]
+    NestedCrossing(owners::NestedCrossing),
 }
 
 pub mod agent_ports;
@@ -364,6 +368,9 @@ struct StepScope {
     /// Deliveries a program-session step made for a viewer (its asker) to a trait that has one instance per session: taken
     /// into the run after each unit and stepped in the asker's session (EXEC-DIST-9, owner ruling 2026-11-25).
     asker_inbox: RwLock<VecDeque<CascadeItem>>,
+    /// The origin of the dispatch whose unit this kernel is running, `None` between units: the running kernel's own,
+    /// never another owner's.
+    held_origin: RwLock<Option<envelope::Origin>>,
 }
 
 /// What the registered programs present with: their theme presets, the viewer's light/dark mode, and the root nav
@@ -527,8 +534,8 @@ pub struct RuntimeKernel {
     /// before its first step (EXEC-STORE-4): one create batch per entity.
     pub(crate) store_seeds:
         Arc<orbital_core_base::sync::Mutex<std::collections::VecDeque<crate::resumable::StoreAsk>>>,
-    /// The row reads in flight an identical read shares (EXEC-STORE-7).
-    pub(crate) shared_reads: crate::kernel::store_park::SharedReads,
+    /// The store asks in flight as calls by reference, and the reads an identical read shares (EXEC-STORE-4, -7).
+    pub(crate) store_calls: crate::kernel::store_park::StoreCalls,
     /// Frame slot -> the id of the row a carried row named: that trait reads that row under its frame,
     /// not the dispatch's address (G-CROSS-256).
     carried_rows: Arc<RwLock<HashMap<(String, String), String>>>,
@@ -551,7 +558,7 @@ pub struct RuntimeKernel {
     /// Keyed rows (trait, row) of this session whose last pending ask ended since the last step ended.
     settled_rows: RwLock<Vec<(String, String)>>,
     /// Keyed rows dropped and not yet reported to their session's client: (session, frame key).
-    removed_rows: RwLock<Vec<(Option<String>, String)>>,
+    removed_rows: Arc<RwLock<Vec<(Option<String>, String)>>>,
     /// The guest programs this kernel opened (`program/open`, EXEC-CONC-7), by handle.
     guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
     /// The last guest handle number this kernel issued.
@@ -586,10 +593,17 @@ pub struct RuntimeKernel {
     owners: Arc<std::sync::OnceLock<Arc<owners::OwnerPool>>>,
     /// Which scheduler this kernel is; `None` for the program's own kernel.
     owner_index: Option<usize>,
+    /// The controlled schedule this kernel stops for, and its label there (tests of interleaving, `kernel/schedule.rs`).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
     step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(String, String), (u64, u64)>>,
+    /// This kernel among the kernels of the process: what an owner's per-step staging is held under.
+    id: u64,
     /// Runs the schedulers' dispatches with the host's answers, once a host offers to ([`Self::serve_owners`]).
     owner_runner: Arc<RwLock<Option<std::sync::Weak<dyn owners::OwnerRunner>>>>,
+    /// The host scopes open on each thread, innermost last ([`Self::open_host_scope`]); shared by every kernel of a program.
+    host_scopes: Arc<owners::HostScopes>,
     /// This kernel as its schedulers' program, set when a host offers to run them.
     self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     #[cfg(feature = "wire-drivers")]
@@ -742,6 +756,8 @@ pub struct TraitSnapshot {
 }
 
 
+static NEXT_KERNEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl RuntimeKernel {
     /// Create a new kernel for the given environment with the supplied entity source.
     pub fn new(
@@ -848,18 +864,39 @@ impl RuntimeKernel {
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = share(parent, |p| &p.mount_ledger, Arc::default);
         let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = share(parent, |p| &p.guests, Arc::default);
         let introspect = Arc::new(kernel_introspect::StepKernel::new(Arc::clone(&io), Arc::clone(&os_grants), Arc::downgrade(&guests)));
-        let session_lives = parent.map(|p| Arc::clone(&p.session_lives)).unwrap_or_else(|| Arc::new(session_life::SessionLives::new(
+        let renders: Arc<RwLock<RenderStore>> = share(parent, |p| &p.renders, Arc::default);
+        let composed_callsite: Arc<RwLock<ValueMap>> = share(parent, |p| &p.composed_callsite, Arc::default);
+        let deadlines: Arc<deadlines::Deadlines> = share(parent, |p| &p.deadlines, Arc::default);
+        let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = share(parent, |p| &p.self_ref, Arc::default);
+        let repaint_seen: Arc<RwLock<HashMap<String, HashMap<String, repaint::Seen>>>> = share(parent, |p| &p.repaint_seen, Arc::default);
+        let deferred_asks: Arc<RwLock<HashMap<(String, String), Vec<keyed_rows::DeferredAsk>>>> = share(parent, |p| &p.deferred_asks, Arc::default);
+        let removed_rows: Arc<RwLock<Vec<(Option<String>, String)>>> = share(parent, |p| &p.removed_rows, Arc::default);
+        #[cfg(feature = "wire-drivers")]
+        let tls: Arc<tls_sockets::TlsSockets> = share(parent, |p| &p.tls, Arc::default);
+        let session_lives =parent.map(|p| Arc::clone(&p.session_lives)).unwrap_or_else(|| Arc::new(session_life::SessionLives::new(
             Arc::clone(&guests),
             Arc::clone(&mount_ledger),
             Arc::clone(&view_records),
-            Arc::clone(&frames),
-            Arc::clone(&carried_rows),
-            Arc::clone(&state_manager),
+            dispatch_scope::SessionTables {
+                frames: Arc::clone(&frames),
+                carried: Arc::clone(&carried_rows),
+                states: Arc::clone(&state_manager),
+                renders: Arc::clone(&renders),
+                composed: Arc::clone(&composed_callsite),
+                deadlines: Arc::clone(&deadlines),
+                repaint_seen: Arc::clone(&repaint_seen),
+                deferred_asks: Arc::clone(&deferred_asks),
+                removed_rows: Arc::clone(&removed_rows),
+                identities: Arc::clone(&identities),
+                themes: Arc::clone(&themes),
+                pages: Arc::clone(&pages),
+                #[cfg(feature = "wire-drivers")]
+                sockets: Arc::clone(&tls),
+            },
             Arc::clone(&ended_sessions),
-            Arc::clone(&identities),
-            Arc::clone(&themes),
-            Arc::clone(&pages),
+            Arc::clone(&self_ref),
         )));
+        let store_calls = parent.map(|p| p.store_calls.clone()).unwrap_or_else(|| crate::kernel::store_park::StoreCalls::clocked(config.clock.clone()));
         let kernel = Self {
             config,
             state_manager,
@@ -913,14 +950,18 @@ impl RuntimeKernel {
             inbound_views: share(parent, |p| &p.inbound_views, Arc::default),
             lane: Arc::default(),
             keyed_parks: share(parent, |p| &p.keyed_parks, Arc::default),
-            deadlines: share(parent, |p| &p.deadlines, Arc::default),
+            deadlines,
             owners: share(parent, |p| &p.owners, Arc::default),
             owner_index,
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            schedule: RwLock::new(None),
             step_costs: Default::default(),
+            id: NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             owner_runner: share(parent, |p| &p.owner_runner, Arc::default),
-            self_ref: share(parent, |p| &p.self_ref, Arc::default),
+            host_scopes: share(parent, |p| &p.host_scopes, Arc::default),
+            self_ref,
             #[cfg(feature = "wire-drivers")]
-            tls: share(parent, |p| &p.tls, Arc::default),
+            tls,
             host_fans_out: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.host_fans_out.load(std::sync::atomic::Ordering::SeqCst))),
             record_entity_after: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.record_entity_after.load(std::sync::atomic::Ordering::SeqCst))),
             hop_effects: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.hop_effects.load(std::sync::atomic::Ordering::SeqCst))),
@@ -943,6 +984,7 @@ impl RuntimeKernel {
                 isolated_directives: RwLock::new(Vec::new()),
                 program_inbox: RwLock::new(VecDeque::new()),
                 asker_inbox: RwLock::new(VecDeque::new()),
+                held_origin: RwLock::new(None),
             },
             grants: Grants {
                 egress: share(parent, |p| &p.grants.egress, Arc::default),
@@ -953,32 +995,32 @@ impl RuntimeKernel {
             deliveries: share(parent, |p| &p.deliveries, Arc::default),
             capture_children: share(parent, |p| &p.capture_children, Arc::default),
             lazy: share(parent, |p| &p.lazy, Arc::default),
-            composed_callsite: share(parent, |p| &p.composed_callsite, Arc::default),
+            composed_callsite,
             frames,
             carried_rows,
             suspended_commit: Arc::new(RwLock::new(None)),
             store_seeds: share(parent, |p| &p.store_seeds, Arc::default),
-            shared_reads: parent.map(|p| p.shared_reads.clone()).unwrap_or_default(),
+            store_calls,
             presentation: Presentation {
                 theme_presets: share(parent, |p| &p.presentation.theme_presets, || Arc::new(RwLock::new(ThemePresets::new()))),
                 theme_mode: share(parent, |p| &p.presentation.theme_mode, Arc::default),
                 nav_pages: share(parent, |p| &p.presentation.nav_pages, || Arc::new(RwLock::new(Value::array(Vec::new())))),
             },
             mount: Arc::new(RwLock::new(MountLifecycle::default())),
-            deferred_asks: share(parent, |p| &p.deferred_asks, Arc::default),
+            deferred_asks,
             deferred_seq: share(parent, |p| &p.deferred_seq, Arc::default),
             store_ask_frames: share(parent, |p| &p.store_ask_frames, Arc::default),
             retired_store_asks: share(parent, |p| &p.retired_store_asks, Arc::default),
-            repaint_seen: share(parent, |p| &p.repaint_seen, Arc::default),
+            repaint_seen,
             dispatch_kernel: RwLock::new(parent.and_then(|p| p.dispatch_kernel.read().clone())),
             client_run: RwLock::new(None),
             settled_rows: RwLock::new(Vec::new()),
-            removed_rows: RwLock::new(Vec::new()),
+            removed_rows,
             guests,
             guest_seq: share(parent, |p| &p.guest_seq, Arc::default),
             guest_hosting: RwLock::new(parent.and_then(|p| p.guest_hosting.read().clone())),
             memory_settler: RwLock::new(parent.and_then(|p| p.memory_settler.read().clone())),
-            renders: share(parent, |p| &p.renders, Arc::default),
+            renders,
         }
         ;
         if let Some(parent) = parent {
@@ -1178,11 +1220,6 @@ impl RuntimeKernel {
     /// runs only after the dispatch that asked it has ended (EXEC-CONC-1).
     pub fn wait_for_parked_key(&self, key: &str) {
         self.keyed_parks.wait_settled(key);
-    }
-
-    /// Wait for the dispatch holding the lane now to commit or park, then step aside.
-    pub(crate) fn wait_for_lane_turn(&self) {
-        drop(self.lane.enter(None));
     }
 
     pub fn config(&self) -> &KernelConfig {
@@ -1398,9 +1435,13 @@ use super::row_query;
 mod source_handler;
 mod registration;
 #[cfg(feature = "wire-drivers")]
+mod conn_actor;
+#[cfg(feature = "wire-drivers")]
 mod tls_sockets;
 #[cfg(feature = "wire-drivers")]
 pub use tls_sockets::TlsCompletion;
+#[cfg(feature = "wire-drivers")]
+pub(crate) use tls_sockets::SocketLeg;
 pub mod lazy;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub mod mount_barrier;
@@ -1434,6 +1475,9 @@ mod view_record;
 mod browser_reads;
 mod deadlines;
 pub mod owners;
+pub(crate) mod scheduler;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub mod schedule;
 pub use view_record::{FrameWrite, FramesApplied, FramesResync, PROGRAM_SESSION};
 pub use client_leg::MountPlan;
 pub(crate) use client_leg::chain_needs_server;

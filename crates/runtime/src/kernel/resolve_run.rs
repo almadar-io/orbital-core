@@ -6,7 +6,7 @@ use std::prelude::v1::*;
 
 use super::*;
 use crate::resumable::{
-    accept_into, accept_replies, number_requests, DispatchError, Exchange, IoAnswer, IoReply, IoRequest, Progress,
+    accept_into, accept_replies, number_requests, DispatchError, DispatchOutcomes, Exchange, IoAnswer, IoReply, IoRequest, Progress,
     ResolveContinuation, ResolveProgress, StoreLeg,
 };
 
@@ -61,11 +61,27 @@ impl RuntimeKernel {
                 }
             }
             let Some(leg) = c.store.take() else { break };
-            let StoreLeg { ask, driver, seed, wait } = *leg;
-            let driver = driver.expect("a resolve's store leg waits inline, never parked on a reply");
-            let driven = {
-                let _leg = wait.enter();
-                self.drive_resumable(driver)?
+            let StoreLeg { ask, driver, seed, call, frame } = *leg;
+            let Some(driver) = driver else {
+                // The driver's pass runs on its frame's worker; a resolve holds no lane, so it waits for the reply here.
+                {
+                    let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
+                    call.wait();
+                }
+                if let Some(error) = call.take_failure() {
+                    return Err(error);
+                }
+                let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
+                self.resolve_answered(&mut c, ask, seed, reply);
+                continue;
+            };
+            let driven = match self.drive_resumable(driver) {
+                Ok(driven) => driven,
+                Err(error) => {
+                    self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                    self.end_store_frame(call.key());
+                    return Err(error);
+                }
             };
             match driven {
                 Progress::Await {
@@ -77,23 +93,28 @@ impl RuntimeKernel {
                         ask,
                         driver: Some(continuation),
                         seed,
-                        wait,
+                        call,
+                        frame,
                     }));
                     return Ok(ResolveProgress::Await {
                         continuation: c,
                         requests,
                     });
                 }
-                Progress::Done(mut outcomes) => {
-                    if wait.has_open_work() && !super::store_park::carries_reply(&ask.key, &outcomes) {
-                        wait.wait();
-                        outcomes = wait.take_reply().unwrap_or_default();
-                    }
-                    let answer = self.store_reply(&ask, &outcomes);
-                    match seed {
-                        Some(origin) => self.seed_landed(&ask, &answer, &origin),
-                        None => c.journal.push(Exchange::new(ask.request, answer)),
-                    }
+                Progress::Done(outcomes) => {
+                    let reply = if super::store_park::carries_reply(call.key(), &outcomes) {
+                        self.store_calls.land(call.key(), &outcomes);
+                        Ok(outcomes)
+                    } else {
+                        self.store_calls.park(&call);
+                        drop(frame);
+                        {
+                            let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
+                            call.wait();
+                        }
+                        call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()))
+                    };
+                    self.resolve_answered(&mut c, ask, seed, reply);
                 }
             }
         }
@@ -113,8 +134,8 @@ impl RuntimeKernel {
             c.journal = end.journal;
             c.store = match self.store_driver_run(&ask) {
                 Ok(driver) => {
-                    let wait = super::store_park::LegWait::new(&ask.key);
-                    Some(Box::new(StoreLeg { ask, driver: Some(driver), seed: None, wait }))
+                    let call = self.store_calls.own(&ask);
+                    Some(Box::new(self.store_leg(ask, driver, None, call)))
                 }
                 Err(message) => {
                     let answer = Self::store_failed(&ask, message);
@@ -141,5 +162,17 @@ impl RuntimeKernel {
         result
             .map(ResolveProgress::Done)
             .map_err(|e| DispatchError::Kernel(KernelError::Internal(e)))
+    }
+
+    /// The driver's reply to a resolve's store ask, journaled as the asking step's answer or checked as a seed's.
+    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, seed: Option<String>, reply: super::store_park::CallReply) {
+        let answer = match reply {
+            Ok(outcomes) => self.store_reply(&ask, &outcomes),
+            Err(ended) => self.store_ended(&ask, ended),
+        };
+        match seed {
+            Some(origin) => self.seed_landed(&ask, &answer, &origin),
+            None => c.journal.push(Exchange::new(ask.request, answer)),
+        }
     }
 }

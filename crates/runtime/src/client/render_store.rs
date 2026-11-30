@@ -38,6 +38,8 @@ struct RenderedSlot {
     rows_dirty: bool,
     /// The `@entity` fields the slot's marker leaves read: a change to any other field leaves it as it is.
     reads: Reads,
+    /// Whether the resolved content holds a `guest-view` node, read once when the slot is painted.
+    guest_view: bool,
 }
 
 /// The `@entity` fields a slot's marker leaves read.
@@ -178,8 +180,9 @@ pub(crate) struct RenderStore {
     host_paints: BTreeMap<(String, String), Value>,
     /// The traits whose shown content holds a `guest-view` node, kept at paint time.
     guest_view_traits: BTreeSet<String>,
-    /// The entity types whose rows were written since the last repaint: an instance of one reads a new `@entity`.
-    rows_written: BTreeSet<String>,
+    /// Per id renders are held under, the entity types whose rows were written since that holder last repainted: an
+    /// instance of one reads a new `@entity`. Each holder takes its own, so one session's repaint leaves another's.
+    rows_written: BTreeMap<String, BTreeSet<String>>,
     /// What each slot kept from its last render's maps (EXEC-RENDER-9), dropped with the slot.
     maps: BTreeMap<(Instance, String), SharedMapMemo>,
 }
@@ -215,17 +218,15 @@ impl RenderStore {
             return;
         }
         let flushed = Arc::new(flushed.clone());
-        let slots = self
-            .instances
-            .entry((trait_name.to_string(), entity_id.to_string()))
-            .or_default();
+        let instance = (trait_name.to_string(), entity_id.to_string());
         for (slot, source, resolved, scope) in renders {
             self.host_paints
                 .remove(&(trait_name.to_string(), slot.clone()));
-            let source = match slots.iter().find(|s| s.slot == slot) {
+            let source = match self.previous(&instance, &slot) {
                 Some(previous) => source.shared_with(&previous.source),
                 None => source,
             };
+            let slots = self.instances.entry(instance.clone()).or_default();
             slots.retain(|s| s.slot != slot);
             if source.is_null() {
                 self.maps.remove(&((trait_name.to_string(), entity_id.to_string()), slot));
@@ -242,38 +243,56 @@ impl RenderStore {
                 entity: flushed.entity.clone(),
                 flushed,
                 row_sets: row_sets_in(&resolved),
+                guest_view: holds_guest_view(&resolved),
                 resolved,
                 rows_dirty: false,
             });
         }
-        if slots.is_empty() {
-            self.instances
-                .remove(&(trait_name.to_string(), entity_id.to_string()));
+        if self.instances.get(&instance).is_some_and(Vec::is_empty) {
+            self.instances.remove(&instance);
         }
         self.refresh_guest_views(trait_name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self, trait_name: &str, entity_id: &str, slot: &str) -> Option<(Value, Value)> {
+        let slots = self.instances.get(&(trait_name.to_string(), entity_id.to_string()))?;
+        slots.iter().find(|s| s.slot == slot).map(|s| (s.source.clone(), s.resolved.clone()))
     }
 
     /// `content` with every subtree equal to what `slot` of this instance last resolved handed back as that
     /// allocation, so a downstream stage can skip an unchanged part by identity.
     pub(crate) fn share_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, content: Value) -> Value {
-        let previous = self
-            .instances
-            .get(&(trait_name.to_string(), entity_id.to_string()))
-            .and_then(|slots| slots.iter().find(|s| s.slot == slot));
+        let instance = (trait_name.to_string(), entity_id.to_string());
+        let previous = self.previous(&instance, slot);
         match previous {
             Some(previous) => content.shared_with(&previous.resolved),
             None => content,
         }
     }
 
+    /// What `slot` last rendered that a new render may share equal parts with: this instance's own, else any other
+    /// instance's of the trait (another session's row). Only allocations are shared, never what an instance holds: a
+    /// part that differs stays the new render's own.
+    fn previous(&self, instance: &Instance, slot: &str) -> Option<&RenderedSlot> {
+        let of = |slots: &'_ Vec<RenderedSlot>| slots.iter().position(|s| s.slot == slot);
+        if let Some(slots) = self.instances.get(instance) {
+            if let Some(at) = of(slots) {
+                return slots.get(at);
+            }
+        }
+        self.instances
+            .range((instance.0.clone(), String::new())..)
+            .take_while(|((held_by, _), _)| *held_by == instance.0)
+            .find_map(|(_, slots)| of(slots).and_then(|at| slots.get(at)))
+    }
+
     /// `source` with every part equal to the source `slot` of this instance last rendered handed back as that
     /// allocation: a step reads its `render-ui` out of the program anew, and what the slot kept is found by
     /// allocation (EXEC-RENDER-9).
     pub(crate) fn share_source_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, source: Value) -> Value {
-        let previous = self
-            .instances
-            .get(&(trait_name.to_string(), entity_id.to_string()))
-            .and_then(|slots| slots.iter().find(|s| s.slot == slot));
+        let instance = (trait_name.to_string(), entity_id.to_string());
+        let previous = self.previous(&instance, slot);
         match previous {
             Some(previous) => source.shared_with(&previous.source),
             None => source,
@@ -283,13 +302,47 @@ impl RenderStore {
     /// What `slot` of this instance kept from its last render's maps, with a render of it begun: the memo the
     /// slot's content resolves under.
     pub(crate) fn map_memo(&mut self, trait_name: &str, entity_id: &str, slot: &str) -> SharedMapMemo {
-        let memo = self
-            .maps
-            .entry(((trait_name.to_string(), entity_id.to_string()), slot.to_string()))
-            .or_default()
-            .clone();
+        let key = ((trait_name.to_string(), entity_id.to_string()), slot.to_string());
+        let memo = match self.maps.get(&key) {
+            Some(memo) => memo.clone(),
+            None => {
+                let memo = SharedMapMemo::default();
+                let other = self
+                    .maps
+                    .range(((trait_name.to_string(), String::new()), String::new())..)
+                    .take_while(|(((held_by, _), _), _)| held_by == trait_name)
+                    .find(|((_, held_slot), _)| held_slot == slot);
+                if let Some((_, other)) = other {
+                    memo.lock().share_calls(&other.lock());
+                }
+                self.maps.insert(key, memo.clone());
+                memo
+            }
+        };
         memo.lock().begin();
         memo
+    }
+
+    /// How many trait instances hold a render.
+    pub(crate) fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    /// How many slots keep a map memo.
+    pub(crate) fn map_count(&self) -> usize {
+        self.maps.len()
+    }
+
+    pub(crate) fn host_paint_count(&self) -> usize {
+        self.host_paints.len()
+    }
+
+    pub(crate) fn rows_written_count(&self) -> usize {
+        self.rows_written.values().map(BTreeSet::len).sum()
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.instances.values().map(Vec::len).sum()
     }
 
     /// Whether `trait_name` shows a `guest-view` on any slot, without allocating.
@@ -303,7 +356,7 @@ impl RenderStore {
             .iter()
             .filter(|((t, _), _)| t == trait_name)
             .flat_map(|(_, slots)| slots.iter())
-            .any(|s| holds_guest_view(&s.resolved))
+            .any(|s| s.guest_view)
             || self
                 .host_paints
                 .iter()
@@ -365,6 +418,13 @@ impl RenderStore {
         self.maps.retain(|((t, _), s), _| !(t == trait_name && s == slot));
     }
 
+    /// Drop every render held under an id that ends with `suffix`: a freed session's.
+    pub(crate) fn forget_held_under(&mut self, suffix: &str) {
+        self.instances.retain(|(_, held_under), _| !held_under.ends_with(suffix));
+        self.maps.retain(|((_, held_under), _), _| !held_under.ends_with(suffix));
+        self.rows_written.retain(|held_under, _| !held_under.ends_with(suffix));
+    }
+
     pub(crate) fn forget_traits<'a>(&mut self, traits: impl IntoIterator<Item = &'a str>) {
         let gone: Vec<&str> = traits.into_iter().collect();
         self.instances
@@ -381,26 +441,41 @@ impl RenderStore {
         self.host_paints.clear();
         self.guest_view_traits.clear();
         self.maps.clear();
+        self.rows_written.clear();
     }
 
     /// A kernel write to each of `entity_types`: the slots holding a row-set reference to one of them repaint
     /// on the next [`Self::stale`], though the reference itself is unchanged, so a renderer re-resolves it.
     pub(crate) fn mark_rows_changed(&mut self, entity_types: &BTreeSet<String>) {
-        self.rows_written.extend(entity_types.iter().cloned());
-        for slot in self.instances.values_mut().flatten() {
-            if slot
-                .row_sets
-                .iter()
-                .any(|r| entity_types.contains(&r.entity_type))
-            {
-                slot.rows_dirty = true;
+        for ((_, held_under), slots) in &mut self.instances {
+            self.rows_written
+                .entry(held_under.clone())
+                .or_default()
+                .extend(entity_types.iter().cloned());
+            for slot in slots.iter_mut() {
+                if slot
+                    .row_sets
+                    .iter()
+                    .any(|r| entity_types.contains(&r.entity_type))
+                {
+                    slot.rows_dirty = true;
+                }
             }
         }
     }
 
-    /// The entity types whose rows were written since the last call.
-    pub(crate) fn take_rows_written(&mut self) -> BTreeSet<String> {
-        std::mem::take(&mut self.rows_written)
+    /// The entity types whose rows were written since the caller's holders last took them, by the entity id `mine`
+    /// answers for each holder; another caller's holders keep theirs.
+    pub(crate) fn take_rows_written(&mut self, mine: impl Fn(&str) -> Option<String>) -> BTreeMap<String, BTreeSet<String>> {
+        let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        self.rows_written.retain(|held_under, types| match mine(held_under) {
+            Some(entity_id) => {
+                taken.entry(entity_id).or_default().append(types);
+                false
+            }
+            None => true,
+        });
+        taken
     }
 
     /// Every instance with a slot whose marker leaves resolve differently now, as
@@ -413,13 +488,17 @@ impl RenderStore {
     /// call with nothing new returns nothing.
     pub(crate) fn stale(
         &mut self,
+        mine: impl Fn(&str) -> Option<String>,
         reads_live: impl Fn(&str) -> bool,
         entity_now: impl Fn(&str, &str) -> Option<Value>,
         user_now: Option<&Value>,
         rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
     ) -> Vec<Stale> {
         let mut out = Vec::new();
-        for ((trait_name, entity_id), slots) in &mut self.instances {
+        for ((trait_name, held_under), slots) in &mut self.instances {
+            // An instance another session holds is not this caller's to repaint.
+            let Some(entity_id) = mine(held_under) else { continue };
+            let entity_id = &entity_id;
             let live_entity = reads_live(trait_name);
             let now: Option<Arc<Value>> = if live_entity { entity_now(trait_name, entity_id).map(Arc::new) } else { None };
             let mut repaints = Vec::new();
@@ -443,7 +522,7 @@ impl RenderStore {
                     };
                     let memo = self
                         .maps
-                        .entry(((trait_name.clone(), entity_id.clone()), slot.slot.clone()))
+                        .entry(((trait_name.clone(), held_under.clone()), slot.slot.clone()))
                         .or_default();
                     memo.lock().begin();
                     live.set_map_memo(memo.clone());
@@ -471,6 +550,7 @@ impl RenderStore {
                 if rows_changed || !same_allocation(&resolved, &slot.resolved) {
                     slot.resolved = resolved.clone();
                     slot.row_sets = row_sets_in(&resolved);
+                    slot.guest_view = holds_guest_view(&resolved);
                     repaints.push(Repaint {
                         slot: slot.slot.clone(),
                         content: resolved,
@@ -709,7 +789,7 @@ mod tests {
         let first = val(json!({ "children": [{ "id": "hud", "content": 1 }, { "id": "logo", "content": "static" }] }));
         store.record("Hud", "e", vec![("main".into(), source, first.clone(), None)], &flushed);
         let now = val(json!({ "n": 2 }));
-        let out = store.stale(|_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone());
+        let out = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone());
         let content = &out[0].2[0].content;
         let kids = |v: &Value| match v.get("children") {
             Some(Value::Array(items)) => items.clone(),
@@ -747,7 +827,7 @@ mod tests {
             &flushed,
         );
         let now = val(json!({ "n": 2 }));
-        let first = store.stale(|_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone());
+        let first = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone());
         assert_eq!(first.len(), 1);
         assert_eq!(
             first[0].2,
@@ -757,7 +837,7 @@ mod tests {
                 rows_changed: false
             }]
         );
-        assert!(store.stale(|_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone()).is_empty());
+        assert!(store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone()).is_empty());
     }
 
     #[test]
@@ -784,7 +864,7 @@ mod tests {
         let mut fields = orbital_core_base::value::value_map_with_capacity(1);
         fields.insert("rows".to_string().into(), Value::array(vec![a, val(json!({ "name": "c" }))]));
         let now = Value::object(fields);
-        let repaints = store.stale(|_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone());
+        let repaints = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, |_, c, _| c.clone());
         assert_eq!(repaints[0].2[0].content, val(json!({ "items": [{ "label": "a!" }, { "label": "c!" }] })));
         assert_eq!(memo.lock().counts(), (1, 3), "the repaint answers row a from the first render and computes only the new row");
 
@@ -835,10 +915,10 @@ mod tests {
         let mut store = RenderStore::default();
         store.record("Hud", "e", vec![("hud".into(), val(json!({ "content": "@entity.n" })), val(json!({ "content": 1 })), None)], &flushed);
         assert!(
-            store.stale(|_| true, |_, _| Some(val(json!({ "n": 1, "scroll": 5 }))), None, |_, c, _| c.clone()).is_empty(),
+            store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 1, "scroll": 5 }))), None, |_, c, _| c.clone()).is_empty(),
             "only a field the slot does not read changed"
         );
-        let out = store.stale(|_| true, |_, _| Some(val(json!({ "n": 2, "scroll": 5 }))), None, |_, c, _| c.clone());
+        let out = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2, "scroll": 5 }))), None, |_, c, _| c.clone());
         assert_eq!(out.len(), 1, "control: the field the slot reads changed, so it repaints");
         assert_eq!(out[0].2[0].content, val(json!({ "content": 2 })));
     }
@@ -859,7 +939,7 @@ mod tests {
             &flushed,
         );
         assert!(
-            store.stale(|_| true, |_, _| None, None, |_, c, _| c.clone()).is_empty(),
+            store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| None, None, |_, c, _| c.clone()).is_empty(),
             "an instance nothing wrote since its paint is not read again"
         );
         let user = val(json!({ "name": "ann" }));
@@ -868,9 +948,9 @@ mod tests {
             c.set_user(u.clone());
             c
         };
-        let out = store.stale(|_| true, |_, _| None, Some(&user), rebind);
+        let out = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| None, Some(&user), rebind);
         assert_eq!(out.len(), 1, "a changed @user repaints an instance nothing wrote");
-        let out = store.stale(|_| true, |_, _| Some(val(json!({ "n": 2 }))), Some(&user), rebind);
+        let out = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2 }))), Some(&user), rebind);
         assert_eq!(out.len(), 1, "control: a written instance whose entity changed repaints");
     }
 
@@ -885,7 +965,7 @@ mod tests {
             &flushed,
         );
         assert!(store
-            .stale(|_| false, |_, _| Some(val(json!({ "n": 2 }))), None, |_, c, _| c.clone())
+            .stale(|held: &str| Some(held.to_string()), |_| false, |_, _| Some(val(json!({ "n": 2 }))), None, |_, c, _| c.clone())
             .is_empty());
     }
 
@@ -906,7 +986,7 @@ mod tests {
             &flushed,
         );
         assert!(store
-            .stale(|_| true, |_, _| Some(val(json!({ "n": 2 }))), None, |_, c, _| c.clone())
+            .stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2 }))), None, |_, c, _| c.clone())
             .is_empty());
     }
 
@@ -923,7 +1003,7 @@ mod tests {
             );
         }
         store.forget_traits(["A"]);
-        let out = store.stale(|_| true, |_, _| Some(val(json!({ "n": 2 }))), None, |_, c, _| c.clone());
+        let out = store.stale(|held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2 }))), None, |_, c, _| c.clone());
         assert_eq!(
             out.iter()
                 .map(|(t, _, _, _)| t.as_str())

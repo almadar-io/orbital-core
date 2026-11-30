@@ -503,7 +503,7 @@ fn an_unchanged_large_field_allocation_per_step_is_pinned() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     const STEPS: usize = 30;
     const BLOB: usize = 64 * 1024;
-    allocated_by_loop("x", 1);
+    allocated_by_loop("x", STEPS);
     let large = allocated_by_loop(&"x".repeat(BLOB), STEPS);
     let small = allocated_by_loop("x", STEPS);
     let extra = large.saturating_sub(small);
@@ -1337,4 +1337,84 @@ fn a_fork_shares_its_program_so_its_memory_does_not_grow_with_the_program() {
     let large = fork_holds(120);
     println!("FORK_HOLDS small {small} large {large}");
     assert!(large - small < 8 * 1024, "a fork copies its program: {large} bytes with 120 traits against {small} with 2");
+}
+
+/// `Page` renders a `stack` of 64 rows on SHOW, each row's text built from `@payload.tag`: the same tag renders equal
+/// content, another tag renders content with nothing equal to share.
+fn page_kernel() -> RuntimeKernel {
+    let pad = "p".repeat(512);
+    let rows: Vec<serde_json::Value> = (0..64)
+        .map(|i| json!({ "type": "typography", "content": ["str/concat", "@payload.tag", format!("-{i}-{pad}")] }))
+        .collect();
+    let k = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        Default::default(),
+    );
+    k.register_schema(
+        from_json_value(&json!({
+            "name": "alloc-page",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Screen", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Page", "linkedEntity": "Screen",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "SHOW",
+                            "effects": [["render-ui", "main", { "type": "stack", "children": rows }]] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    k
+}
+
+/// Bytes this thread still holds once `session` has rendered `Page` with `tag` (the dispatch's answer dropped):
+/// what the kernel keeps of the render, and of the session when it is new.
+fn retained_by_render(k: &RuntimeKernel, session: &str, tag: &str) -> isize {
+    let _in_session = k.enter_session(session);
+    let payload = from_json_value::<Value>(&json!({ "tag": tag })).unwrap();
+    let before = alloc_meter::thread_held().live;
+    let out = k.dispatch("Page", None, "SHOW", payload).unwrap();
+    assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
+    drop(out);
+    alloc_meter::thread_held().live - before
+}
+
+/// A session's first render holds the allocations another session's equal render already holds (`RenderStore::previous`),
+/// so N viewers of one page do not each keep a copy of it. `unshared` is the same first render in a new session with
+/// content nothing else holds, on the same warmed kernel, so both carry the same per-session and per-kernel costs.
+#[test]
+fn a_second_sessions_first_render_shares_what_another_session_rendered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    retained_by_render(&page_kernel(), "ana", "a");
+    let k = page_kernel();
+    // Session names sort ana < ben < warm < zed: a new session shares with the first instance that holds the slot.
+    retained_by_render(&k, "warm", "w");
+    retained_by_render(&k, "ana", "a");
+    // Three renders each: a render's second pass keeps bytes its third lets go, so a session is measured settled.
+    let settled = |session: &str, tag: &str| (0..3).map(|_| retained_by_render(&k, session, tag)).sum::<isize>();
+    let repeat = settled("ana", "a");
+    let first_other = settled("ben", "a");
+    let unshared = settled("zed", "z");
+    println!("RETAINED_RENDER repeat={repeat} first_other={first_other} unshared={unshared}");
+    assert!(
+        first_other * 8 < unshared,
+        "a new session keeps its own copy of a render another session holds: {first_other} bytes, against {unshared} with nothing to share (repeat {repeat})"
+    );
+}
+
+#[test]
+fn control_a_fresh_kernels_first_render_shares_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    retained_by_render(&page_kernel(), "ana", "a");
+    let k = page_kernel();
+    let cold = retained_by_render(&k, "ana", "a");
+    let repeat = retained_by_render(&k, "ana", "a");
+    println!("RETAINED_RENDER cold={cold} repeat={repeat}");
+    assert!(cold > repeat + 16 * 1024, "the render is too small for sharing to show: cold {cold} bytes, repeat {repeat}");
 }

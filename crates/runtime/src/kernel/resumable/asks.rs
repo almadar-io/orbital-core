@@ -331,6 +331,27 @@ pub fn host_call_key(session: Option<&str>, trait_name: &str, row: &str, key: &s
     scoped
 }
 
+/// The owner a step runs for, as a [`host_call_key`] scopes it: the session it entered (none for the program session),
+/// the trait it steps and that trait's row (empty for the singleton frame).
+#[cfg(feature = "wire-drivers")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OwnerLabel {
+    pub(crate) session: Option<Arc<str>>,
+    pub(crate) trait_name: String,
+    pub(crate) row: String,
+}
+
+#[cfg(feature = "wire-drivers")]
+impl std::fmt::Display for OwnerLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let row = if self.row.is_empty() { "singleton" } else { self.row.as_str() };
+        match &self.session {
+            Some(session) => write!(f, "{} row {} in session {}", self.trait_name, row, session),
+            None => write!(f, "{} row {} in the program session", self.trait_name, row),
+        }
+    }
+}
+
 /// The program's key a [`host_call_key`] carries. A key the kernel did not scope (one a host made itself) is
 /// returned as it stands.
 pub fn program_call_key(host_key: &str) -> &str {

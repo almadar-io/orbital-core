@@ -9,6 +9,19 @@ use orbital_core_base::sync::Mutex;
 /// Whether a host still has work in flight for a session (a keyed completion, a stream, a subscription of its own).
 pub trait SessionPending: Send + Sync {
     fn pending(&self, session: &str) -> bool;
+
+    /// The host's per-key tables, `(table, entries)`, for `program/inputs { turns }`'s `tables`.
+    fn tables(&self) -> Vec<(&'static str, usize)> {
+        Vec::new()
+    }
+
+    /// `session` ended: the host drops the work it still holds for it.
+    fn session_freed(&self, _session: &str) {}
+
+    /// Close raw socket `sock` for the kernel outside any step (EXEC-HTTP-7); `None` when this host cannot.
+    fn close_socket(&self, _sock: i64) -> Option<Result<(), OsError>> {
+        None
+    }
 }
 
 /// What an ended session leaves behind: the traits whose state it held, the only ones a reviving mount's carried copy
@@ -32,13 +45,12 @@ pub(super) struct SessionLives {
     guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
     mounts: Arc<RwLock<mount_ledger::MountLedger>>,
     views: Arc<view_record::ViewRecords>,
-    frames: Arc<RwLock<super::frame_table::FrameTable>>,
-    carried_rows: Arc<RwLock<HashMap<(String, String), String>>>,
-    state_manager: Arc<RwLock<StateMachineManager>>,
+    tables: dispatch_scope::SessionTables,
     ended: Arc<RwLock<HashMap<String, EndedSession>>>,
-    identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
-    themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
-    pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
+    /// Rows an ended session left waiting on a keyed ask, until the mount that revives it reads them.
+    left_waiting: Mutex<HashSet<(String, String)>>,
+    /// The program's kernel once a host serves its owners: a session's scheduler is found through it.
+    program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
 }
 
 impl SessionLives {
@@ -46,27 +58,49 @@ impl SessionLives {
         guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
         mounts: Arc<RwLock<mount_ledger::MountLedger>>,
         views: Arc<view_record::ViewRecords>,
-        frames: Arc<RwLock<super::frame_table::FrameTable>>,
-        carried_rows: Arc<RwLock<HashMap<(String, String), String>>>,
-        state_manager: Arc<RwLock<StateMachineManager>>,
+        tables: dispatch_scope::SessionTables,
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
-        identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
-        themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
-        pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
+        program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, frames, carried_rows, state_manager, ended, identities, themes, pages }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program }
     }
 
-    /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it.
+    /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it. A session
+    /// freed again keeps every trait it held in its mark.
     pub(super) fn free(&self, session: &str) {
         self.guests.write().retain(|_, guest| guest.opener_session.as_deref() != Some(session));
-        let held = dispatch_scope::drop_session_instances(&self.frames, &self.carried_rows, &self.state_manager, session);
+        let (mut held, waiting) = dispatch_scope::drop_session_instances(&self.tables, session);
+        self.left_waiting.lock().extend(waiting);
         self.views.drop_session(session);
-        self.identities.write().remove(session);
-        self.themes.write().remove(session);
-        self.pages.write().remove(session);
         self.mounts.write().release(session);
-        self.ended.write().insert(session.to_string(), held.into_iter().map(String::into_boxed_str).collect());
+        let mut ended = self.ended.write();
+        if let Some(before) = ended.get(session) {
+            held.extend(before.iter().map(|name| name.to_string()));
+        }
+        ended.insert(session.to_string(), held.into_iter().map(String::into_boxed_str).collect());
+        drop(ended);
+        let pending = self.pending.read().clone();
+        if let Some(pending) = pending {
+            pending.session_freed(session);
+        }
+    }
+
+    pub(super) fn life_count(&self) -> usize {
+        self.lives.lock().len()
+    }
+
+    pub(super) fn left_waiting_count(&self) -> usize {
+        self.left_waiting.lock().len()
+    }
+
+    pub(super) fn pending_tables(&self) -> Vec<(&'static str, usize)> {
+        let pending = self.pending.read().clone();
+        pending.map(|pending| pending.tables()).unwrap_or_default()
+    }
+
+    /// Whether an ended session left `row` waiting on a keyed ask; read once, by the mount that revives it.
+    pub(super) fn take_left_waiting(&self, row: &(String, String)) -> bool {
+        self.left_waiting.lock().remove(row)
     }
 
     /// Whether every live stream `session` opened has dropped: its tab is gone.
@@ -74,24 +108,40 @@ impl SessionLives {
         self.lives.lock().get(session).is_some_and(|life| life.dropped)
     }
 
-    /// Free every quiet session whose streams have all dropped, or that never opened one and has been quiet past the
-    /// host's expiry. The freeing happens under the lives lock, so a request is admitted either before (it keeps the
-    /// session) or after (it meets the ended session), never between.
-    fn free_quiet(&self) {
+    /// Whether a session is quiet now: its streams have all dropped, or it never opened one and has been quiet past the
+    /// host's expiry, and nothing of its own runs or is pending.
+    fn quiet_now(&self) -> impl Fn(&str, &Life) -> bool {
         let pending = self.pending.read().clone();
         let expiry = *self.unconnected_expiry_ms.read();
         let now = orbital_core_base::time_util::now_millis();
-        let mut lives = self.lives.lock();
-        let quiet: Vec<String> = lives
-            .iter()
-            .filter(|(session, life)| {
-                let ended = life.dropped
-                    || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry));
-                ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session))
-            })
-            .map(|(session, _)| session.clone())
-            .collect();
+        move |session: &str, life: &Life| {
+            let ended = life.dropped || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry));
+            ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session))
+        }
+    }
+
+    /// Free every quiet session, each in its scheduler's turn (EXEC-CONC-10), taken holding no lock of these tables.
+    /// Inside the turn the session is checked again and freed under the lives lock, so a request is admitted either
+    /// before (it keeps the session) or after (it meets the ended session), never between.
+    fn free_quiet(&self) {
+        let quiet: Vec<String> = {
+            let quiet = self.quiet_now();
+            let lives = self.lives.lock();
+            lives.iter().filter(|(session, life)| quiet(session.as_str(), *life)).map(|(session, _)| session.clone()).collect()
+        };
+        if quiet.is_empty() {
+            return;
+        }
+        let program = self.program.read().as_ref().and_then(std::sync::Weak::upgrade);
+        let served = program.as_ref().filter(|program| program.owners.get().is_some());
         for session in quiet {
+            let owner = served.and_then(|program| program.viewer_owner(&session));
+            let _turn = owner.as_ref().and_then(|owner| owner.lane.enter(None).ok());
+            let still_quiet = self.quiet_now();
+            let mut lives = self.lives.lock();
+            if !lives.get(&session).is_some_and(|life| still_quiet(session.as_str(), life)) {
+                continue;
+            }
             lives.remove(&session);
             self.free(&session);
         }
@@ -105,7 +155,8 @@ impl SessionLives {
             if !mounting {
                 return Err(SessionEnded(client.to_string()));
             }
-            self.ended.write().remove(client).map(|held| held.iter().map(|name| name.to_string()).collect()).unwrap_or_default()
+            let ended = self.ended.write().remove(client).unwrap_or_default();
+            ended.iter().map(|name| name.to_string()).collect()
         } else {
             Default::default()
         };
@@ -167,6 +218,8 @@ pub enum RequestSession {
 impl RuntimeKernel {
     /// The host's report of work in flight per session, read before a quiet session is freed.
     pub fn set_session_pending(&self, pending: Arc<dyn SessionPending>) {
+        #[cfg(feature = "wire-drivers")]
+        self.tls.set_host(Arc::clone(&pending));
         *self.session_lives.pending.write() = Some(pending);
     }
 
@@ -215,5 +268,262 @@ pub struct SessionEnded(pub String);
 impl std::fmt::Display for SessionEnded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "session {} ended: mount again with the frames the client holds", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::RuntimeKernel;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::value::Value;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// A session trait whose `asking` state arms a deadline row a minute after entry.
+    fn program() -> Arc<RuntimeKernel> {
+        let schema = from_json_value(&json!({ "name": "lives", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Ask", "linkedEntity": "Item",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asking", "timeBoundMs": 60000 }], "transitions": [
+                    { "from": "idle", "to": "asking", "event": "ASK" }] },
+                "ticks": [{ "name": "late", "interval": 100, "runsInBackground": true, "appliesTo": ["asking"], "afterEntryMs": 60000, "effects": [] }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default()));
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    struct Idle;
+
+    impl crate::kernel::owners::OwnerRunner for Idle {
+        fn run_owned(&self, _: &RuntimeKernel, _: (&str, &str, &str), _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {}
+        fn run_completion(&self, _: &RuntimeKernel, _: crate::kernel::owners::OwnerCompletion, _: bool) {}
+        fn completion_waits(&self, _: &str) -> bool {
+            false
+        }
+        fn run_store_pass(&self, _: &RuntimeKernel, _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+            Ok(Default::default())
+        }
+        fn run_called(&self, _: &RuntimeKernel, _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, _: Option<&crate::kernel::owners::HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+            Ok(Default::default())
+        }
+    }
+
+    fn ask_in(kernel: &RuntimeKernel, session: &str) {
+        let _session = kernel.enter_session(session);
+        kernel.dispatch("Ask", None, "ASK", Value::Null).unwrap();
+    }
+
+    fn tombstone(kernel: &RuntimeKernel, session: &str) -> Option<Vec<String>> {
+        kernel.sessions.ended_sessions.read().get(session).map(|held| held.iter().map(|name| name.to_string()).collect())
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < give_up, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// EXEC-CONC-10: a session whose stream drops while its scheduler holds its turn is freed in that turn, after it.
+    #[test]
+    fn a_quiet_session_is_freed_in_its_schedulers_turn() {
+        let kernel = program();
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = Arc::new(Idle);
+        kernel.serve_owners(Arc::downgrade(&runner));
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
+        let stepping = owner.lane.enter(None).unwrap();
+        let freeing = std::thread::spawn(move || drop(stream));
+        until("the stream's end neither waited for the owner's turn nor freed", || freeing.is_finished() || owner.lane.waiting() == 1);
+        assert!(!freeing.is_finished(), "the quiet path freed the session while its scheduler held its turn");
+        assert!(!kernel.session_ended("ana"), "the session ended inside its scheduler's turn");
+        drop(stepping);
+        freeing.join().unwrap();
+        assert!(kernel.session_ended("ana"), "the session is freed once its scheduler's turn ends");
+        assert_eq!(kernel.armed_rows(), 0);
+    }
+
+    /// Control: with no owners served, the stream's end frees its quiet session at once.
+    #[test]
+    fn control_a_quiet_session_with_no_owners_is_freed_when_its_stream_drops() {
+        let kernel = program();
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        drop(stream);
+        assert!(kernel.session_ended("ana"));
+    }
+
+    /// A session freed on the routine path leaves no armed deadline row behind (EXEC-DIST-9, EXEC-TICK-9).
+    #[test]
+    fn a_quiet_session_leaves_no_armed_deadline() {
+        let kernel = program();
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        assert_eq!(kernel.armed_rows(), 1, "the session armed its row");
+        drop(stream);
+        assert!(kernel.session_ended("ana"));
+        assert_eq!(kernel.armed_rows(), 0, "the freed session's deadline row is still armed");
+        assert_eq!(kernel.next_deadline_ms(), None);
+    }
+
+    /// Control: a session whose stream is open keeps its armed row.
+    #[test]
+    fn control_a_live_sessions_deadline_stays_armed() {
+        let kernel = program();
+        let _stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        kernel.free_quiet_sessions();
+        assert!(!kernel.session_ended("ana"));
+        assert_eq!(kernel.armed_rows(), 1);
+    }
+
+    /// A scratch session's guard drops the deadline rows its request armed with the rest of what it held.
+    #[test]
+    fn a_scratch_sessions_armed_deadline_goes_with_its_guard() {
+        let kernel = program();
+        {
+            let _scratch = kernel.enter_scratch_session();
+            kernel.dispatch("Ask", None, "ASK", Value::Null).unwrap();
+            assert_eq!(kernel.armed_rows(), 1, "the scratch session armed its row");
+        }
+        assert_eq!(kernel.armed_rows(), 0, "the dropped scratch session's deadline row is still armed");
+    }
+
+    /// Control: leaving a named session keeps its row armed; only its end forgets it.
+    #[test]
+    fn control_a_named_sessions_deadline_outlives_its_guard() {
+        let kernel = program();
+        ask_in(&kernel, "ana");
+        assert_eq!(kernel.armed_rows(), 1);
+        kernel.free_session("ana");
+        assert_eq!(kernel.armed_rows(), 0);
+    }
+
+    /// A session freed by its host and then quiet on the routine path keeps, in its ended mark, the traits it held, so a
+    /// reviving mount still restores them.
+    #[test]
+    fn a_session_freed_twice_keeps_what_it_held_in_its_ended_mark() {
+        let kernel = program();
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        kernel.free_session("ana");
+        assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
+        drop(stream);
+        assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]), "the second free emptied the ended mark");
+    }
+
+    /// A session trait whose `pulse` tick, in any state, sets `@entity.n`.
+    fn beat_program() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
+        let schema = from_json_value(&json!({ "name": "beats", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [{ "name": "Beat", "linkedEntity": "Item",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }], "transitions": [
+                    { "from": "idle", "to": "asking", "event": "ASK" }] },
+                "ticks": [{ "name": "pulse", "interval": 100, "runsInBackground": true, "effects": [["set", "@entity.n", 1]] }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new());
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&store) as Arc<dyn EntitySource>, Default::default()));
+        kernel.register_schema(schema).unwrap();
+        (kernel, store)
+    }
+
+    /// Drives each owner message's dispatch to its end, answering row asks from the program's store.
+    struct Drives {
+        store: Arc<InMemoryEntityCache>,
+        failures: orbital_core_base::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::kernel::owners::OwnerRunner for Drives {
+        fn run_owned(&self, kernel: &RuntimeKernel, _: (&str, &str, &str), progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {
+            let answer = |request: &crate::resumable::IoRequest| crate::resumable::BlockingHost { source: &*self.store, service: None, substrate: None }.answer(request);
+            if let Err(error) = crate::resumable::drive_blocking(kernel, progress, &answer) {
+                self.failures.lock().push(error.to_string());
+            }
+        }
+        fn run_completion(&self, _: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _: bool) {
+            self.failures.lock().push(format!("no completion was asked for, got one for {}", completion.key));
+        }
+        fn completion_waits(&self, _: &str) -> bool {
+            false
+        }
+        fn run_store_pass(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+            let answer = |request: &crate::resumable::IoRequest| crate::resumable::BlockingHost { source: &*self.store, service: None, substrate: None }.answer(request);
+            crate::resumable::drive_blocking(kernel, progress, &answer)
+        }
+        fn run_called(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, _: Option<&crate::kernel::owners::HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+            self.run_store_pass(kernel, progress)
+        }
+    }
+
+    fn serve(kernel: &Arc<RuntimeKernel>, store: &Arc<InMemoryEntityCache>) -> Arc<Drives> {
+        let runner = Arc::new(Drives { store: Arc::clone(store), failures: orbital_core_base::sync::Mutex::new(Vec::new()) });
+        let served: Arc<dyn crate::kernel::owners::OwnerRunner> = runner.clone();
+        kernel.serve_owners(Arc::downgrade(&served));
+        runner
+    }
+
+    fn beat_ask_in(kernel: &RuntimeKernel, session: &str) {
+        let _session = kernel.enter_session(session);
+        kernel.dispatch("Beat", None, "ASK", Value::Null).unwrap();
+    }
+
+    fn send_pulse_and_drain(kernel: &Arc<RuntimeKernel>, session: &str) {
+        let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
+        let kept = kernel.send_tick_rows("Beat", "pulse", Some(Arc::from(session)), vec![(singleton.clone(), singleton)]);
+        assert!(kept.is_empty(), "the session's scheduler, not the program kernel, owns its tick");
+        until("the tick message drained", || !kernel.owner_work_in_flight());
+    }
+
+    /// The session's `Beat` state, and the `n` its tick sets.
+    fn beat_in(kernel: &RuntimeKernel, session: &str) -> (Option<String>, Option<f64>) {
+        let _session = kernel.enter_session(session);
+        let state = kernel.get_state("Beat", None).map(|state| state.current_state);
+        let n = kernel.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number);
+        (state, n)
+    }
+
+    /// EXEC-DIST-9: a tick message for a session that ended before it drained is dropped, not stepped into state the
+    /// session no longer has.
+    #[test]
+    fn a_tick_message_for_a_freed_session_recreates_nothing() {
+        let (kernel, store) = beat_program();
+        let runner = serve(&kernel, &store);
+        beat_ask_in(&kernel, "ana");
+        assert_eq!(beat_in(&kernel, "ana"), (Some("asking".to_string()), None));
+        kernel.free_session("ana");
+        assert_eq!(beat_in(&kernel, "ana"), (None, None));
+        send_pulse_and_drain(&kernel, "ana");
+        assert_eq!(beat_in(&kernel, "ana"), (None, None), "the tick re-created the freed session's state");
+        assert!(runner.failures.lock().is_empty(), "{:?}", runner.failures.lock());
+    }
+
+    /// Control: the same message for a session that has not ended steps it there.
+    #[test]
+    fn control_a_tick_message_for_a_live_session_steps_it() {
+        let (kernel, store) = beat_program();
+        let runner = serve(&kernel, &store);
+        beat_ask_in(&kernel, "ben");
+        assert_eq!(beat_in(&kernel, "ben"), (Some("asking".to_string()), None));
+        send_pulse_and_drain(&kernel, "ben");
+        assert_eq!(beat_in(&kernel, "ben"), (Some("asking".to_string()), Some(1.0)), "the tick message never ran");
+        assert!(runner.failures.lock().is_empty(), "{:?}", runner.failures.lock());
+    }
+
+    /// Control: one free on the routine path marks the session ended with the traits it held, as the host's free does.
+    #[test]
+    fn control_one_quiet_free_marks_what_the_session_held() {
+        let kernel = program();
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        drop(stream);
+        assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
     }
 }

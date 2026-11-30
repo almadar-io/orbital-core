@@ -184,7 +184,11 @@ impl RuntimeKernel {
                 }
                 None => INBOUND_OPEN_CHECK,
             };
-            match late.recv_timeout(wait) {
+            let received = {
+                let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::InboundAnswer);
+                late.recv_timeout(wait)
+            };
+            match received {
                 Ok(answer) => return answer,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Self::inbound_answer(route, outcomes)

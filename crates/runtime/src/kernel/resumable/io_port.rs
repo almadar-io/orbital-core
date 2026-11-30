@@ -176,6 +176,81 @@ impl IoPort {
         host_call_key(session.as_deref(), &trait_name, &row, key)
     }
 
+    /// The owner the step in flight runs for, scoped as [`Self::host_key`] scopes its keys; `None` outside a step.
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn step_owner(&self) -> Option<OwnerLabel> {
+        let scope = self.call_scope.as_ref()?;
+        let trait_name = scope.step_site.read().as_ref().map(|(name, _)| name.clone())?;
+        let session = scope.sessions.read().get(&orbital_core_base::sync::current_thread()).cloned();
+        let row = scope.step_frame.read().clone().filter(|frame| frame != crate::process_result::RUNTIME_SINGLETON).unwrap_or_default();
+        Some(OwnerLabel { session, trait_name, row })
+    }
+
+    /// The configured clock's time in epoch milliseconds, when the kernel has one ([`Self::clock`] reads it first).
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn configured_now(&self) -> Option<i64> {
+        self.clock.as_ref().map(|clock| clock() as i64)
+    }
+
+    /// Whether a resumable step runs on this thread, so its asks are journaled.
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn in_step(&self) -> bool {
+        !self.direct()
+    }
+
+    /// An `os/` operation on a socket the kernel owns, journaled as the program asked it. With no answer yet it is the
+    /// step's one pending request, marked as a socket call: the dispatch hands it to the socket's connection actor and
+    /// journals the actor's answer, so the replayed step reads it and never reaches the socket again.
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn socket_os(
+        &self,
+        op: OsOp,
+        args: &[Value],
+        key: Option<&str>,
+        principal: Option<&str>,
+        orbital: Option<&str>,
+        owner: Option<OwnerLabel>,
+    ) -> Result<Value, OsError> {
+        let request = IoRequest::Os {
+            op,
+            args: args.to_vec(),
+            key: key.map(str::to_string),
+            site: self.os_site(op, key),
+            principal: principal.map(str::to_string),
+            orbital: orbital.map(str::to_string),
+        };
+        let answer = match self.ask(|| request.clone()) {
+            Asked::Answer(answer) => answer,
+            Asked::Direct | Asked::Withheld => {
+                if let Some(ledger) = self.ledger.lock().as_mut() {
+                    if ledger.thread == orbital_core_base::sync::current_thread()
+                        && ledger.diverged.is_none()
+                        && ledger.pending.len() == 1
+                        && ledger.pending[0] == request
+                    {
+                        ledger.socket_call = Some(SocketCall { owner });
+                    }
+                }
+                return Err(OsError::new(OsErrorKind::Io, self.withheld_error()));
+            }
+        };
+        match answer {
+            IoAnswer::Os(out) => out
+                .map(Secret::into_inner)
+                .and_then(|answer| orbital_core_base::os::answer_with_declared_bytes(op, answer)),
+            IoAnswer::ServiceDeferred => {
+                *self.verdict.lock() = Some(CallVerdict::Deferred);
+                *self.deferred_call.lock() = Some(DeferredCall { operator: op.name().to_string(), args: args.to_vec() });
+                Ok(Value::Null)
+            }
+            IoAnswer::ServiceCancelled => {
+                *self.verdict.lock() = Some(CallVerdict::Cancelled);
+                Err(OsError::new(OsErrorKind::Closed, CALL_CANCELLED))
+            }
+            _ => Err(OsError::new(OsErrorKind::Io, self.withheld_error())),
+        }
+    }
+
     /// This port draws a sealed operator's entropy from `entropy`.
     #[cfg(test)]
     pub(crate) fn with_entropy(mut self, entropy: impl Fn() -> Result<[u8; 32], String> + Send + Sync + 'static) -> Self {
@@ -608,6 +683,8 @@ impl IoPort {
             journal,
             pending: Asks::new(),
             store_asks: Vec::new(),
+            #[cfg(feature = "wire-drivers")]
+            socket_call: None,
             keys: HashSet::new(),
             blocked: false,
             diverged: None,
@@ -630,6 +707,8 @@ impl IoPort {
                 pending: l.pending,
                 store_asks: l.store_asks,
                 diverged: l.diverged,
+                #[cfg(feature = "wire-drivers")]
+                socket_call: l.socket_call,
             },
             None => StepEnd {
                 reads: Arc::default(),
@@ -637,6 +716,8 @@ impl IoPort {
                 pending: Asks::new(),
                 store_asks: Vec::new(),
                 diverged: None,
+                #[cfg(feature = "wire-drivers")]
+                socket_call: None,
             },
         };
         (result, end)

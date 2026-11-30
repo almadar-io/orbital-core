@@ -26,11 +26,13 @@ impl ReplyWait {
     pub(crate) fn wait(&self, timeout: std::time::Duration) -> Option<(String, Value)> {
         let deadline = std::time::Instant::now() + timeout;
         let mut got = self.waiter.got.lock();
+        let mut blocked = None;
         while got.is_none() {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return None;
             }
+            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(super::scheduler::BlockKind::GuestReply));
             self.waiter.ready.wait_for(&mut got, deadline - now);
         }
         got.clone()

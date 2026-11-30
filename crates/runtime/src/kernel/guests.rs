@@ -80,35 +80,86 @@ fn guest_ticks_now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// A served program's server ticks with no viewer, so a hosted split guest does too: its host ticks it every
-/// [`UNWATCHED_TICK_EVERY`] while no viewer's stream has ticked it for [`VIEWER_TICKS_FOR_MS`], dropping the paints and pushes
-/// no viewer is there to take; the thread ends once the guest is closed.
+/// An unwatched guest's tick pass as a scheduler thread runs it (P-058 P5-2): one pass per turn, at most one queued or
+/// running; a pass that panics is dropped with a `crashed` error and later passes still run.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+struct GuestTickRun {
+    handle: String,
+    host: Arc<dyn super::guest_hosting::GuestHost>,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl super::scheduler::Runnable for GuestTickRun {
+    fn turn(&self) -> super::scheduler::TurnEnd {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::scheduler::note_message();
+            if let Err(error) = self.host.tick_pass() {
+                tracing::error!(guest = %self.handle, %error, "an unwatched guest's tick pass failed");
+            }
+            drop(self.host.take_host_dispatches());
+        }));
+        if ran.is_err() {
+            tracing::error!(guest = %self.handle, "crashed: an unwatched guest's tick pass panicked; it is dropped and later passes still run");
+        }
+        self.pending.store(false, std::sync::atomic::Ordering::Release);
+        super::scheduler::TurnEnd::Empty
+    }
+
+    fn label(&self) -> String {
+        format!("guest-ticks:{}", self.handle)
+    }
+
+    fn abandoned(&self) {
+        self.pending.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A served program's server ticks with no viewer, so a hosted split guest does too: its host fires every
+/// [`UNWATCHED_TICK_EVERY`] while no viewer's stream has ticked it for [`VIEWER_TICKS_FOR_MS`]. The timer thread only
+/// sends: the pass runs on a scheduler thread, a firing while one is queued or running is coalesced, and the paints and
+/// pushes no viewer is there to take are dropped. The timer ends once the guest is closed; it is supervised.
 fn tick_while_unwatched(
     guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
     handle: String,
     host: Arc<dyn super::guest_hosting::GuestHost>,
     viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
 ) {
-    let spawned = std::thread::Builder::new().name(format!("guest-ticks-{handle}")).spawn(move || loop {
-        std::thread::sleep(UNWATCHED_TICK_EVERY);
-        let Some(open) = guests.upgrade() else { return };
-        if !open.read().contains_key(&handle) {
-            return;
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    {
+        use crate::os_host::supervise::{self, Exit};
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        handle.hash(&mut hasher);
+        let home = usize::try_from(hasher.finish() % 1_000_003).unwrap_or_default();
+        let run = Arc::new(GuestTickRun { handle: handle.clone(), host, pending: std::sync::atomic::AtomicBool::new(false) });
+        let spawned = supervise::spawn(format!("guest-ticks-{handle}"), move || loop {
+            std::thread::sleep(UNWATCHED_TICK_EVERY);
+            let Some(open) = guests.upgrade() else { return Exit::Done };
+            if !open.read().contains_key(&handle) {
+                return Exit::Done;
+            }
+            drop(open);
+            let last = viewer_ticked_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS {
+                continue;
+            }
+            if run.pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                continue;
+            }
+            let ready: super::scheduler::Ready = Arc::clone(&run) as super::scheduler::Ready;
+            if let Err(ready) = super::scheduler::Schedulers::shared().enqueue(ready, home) {
+                ready.turn();
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::error!(%error, "the unwatched-guest ticker could not start");
         }
-        drop(open);
-        let last = viewer_ticked_ms.load(std::sync::atomic::Ordering::Relaxed);
-        if last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS {
-            continue;
-        }
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.tick_pass())) {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => tracing::error!(guest = %handle, %error, "an unwatched guest's tick pass failed"),
-            Err(_) => tracing::error!(guest = %handle, "an unwatched guest's tick pass crashed; its ticks go on"),
-        }
-        drop(host.take_host_dispatches());
-    });
-    if let Err(error) = spawned {
-        tracing::error!(%error, "the unwatched-guest ticker could not start");
+    }
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    {
+        drop((guests, handle, host, viewer_ticked_ms));
+        tracing::error!("the unwatched-guest ticker could not start: this target runs no host threads");
     }
 }
 
@@ -2642,5 +2693,85 @@ mod withhold_tests {
         let mut held = before.clone();
         withhold_grants(&mut held, &[]);
         assert_eq!(held, before);
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod tick_supervision_tests {
+    use super::*;
+    use crate::os_host::supervise::thread_named;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    struct CrashesOnce {
+        kernel: Arc<RuntimeKernel>,
+        passes: Arc<AtomicUsize>,
+        threads: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl super::super::guest_hosting::GuestHost for CrashesOnce {
+        fn kernel(&self) -> Arc<RuntimeKernel> {
+            self.kernel.clone()
+        }
+        fn environment_of(&self, _name: &str) -> Option<String> {
+            None
+        }
+        fn credential_of(&self, _name: &str) -> Option<String> {
+            None
+        }
+        fn deferred_denials(&self) -> Vec<(String, u64)> {
+            Vec::new()
+        }
+        fn register(&self, _schema: OrbitalSchema) -> Result<(), String> {
+            Ok(())
+        }
+        fn mount(&self, _route: Option<&str>, _seeds: &[MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+            Ok(Vec::new())
+        }
+        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+            Ok(Vec::new())
+        }
+        fn request(&self, _payload: &Value, _options: &ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {
+            Ok(Value::Null)
+        }
+        fn tick_pass(&self) -> Result<crate::resumable::DispatchOutcomes, String> {
+            self.threads.lock().unwrap().push(std::thread::current().name().unwrap_or("unnamed").to_string());
+            if self.passes.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("an injected guest tick crash");
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn an_unwatched_guests_tick_pass_that_panics_does_not_stop_later_passes_and_closing_ends_its_timer() {
+        let source = Arc::new(InMemoryEntityCache::new());
+        let kernel = Arc::new(RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            source.clone(),
+            KernelConfig { environment: RuntimeEnvironment::Server, runtime_rows_in_kernel: true, ..Default::default() },
+        ));
+        let handle = "guest-supervision-test".to_string();
+        let name = format!("guest-ticks-{handle}");
+        let guests = Arc::new(RwLock::new(std::collections::HashMap::new()));
+        guests.write().insert(handle.clone(), GuestSession::fresh(kernel.clone(), source, None));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let host = Arc::new(CrashesOnce { kernel, passes: passes.clone(), threads: threads.clone() });
+        tick_while_unwatched(Arc::downgrade(&guests), handle.clone(), host, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        wait_until("passes after the one that panicked", || passes.load(Ordering::SeqCst) >= 3);
+        let row = thread_named(&name).expect("the guest's timer is supervised");
+        assert!(row.restarts == 0 && !row.given_up, "the panicking pass reached the timer thread: {row:?}");
+        assert!(threads.lock().unwrap().iter().all(|thread| thread.starts_with("orb-sched-")), "a pass ran off the scheduler threads: {:?}", threads.lock().unwrap());
+        guests.write().remove(&handle);
+        wait_until("control: closing the guest ends its timer on purpose", || thread_named(&name).is_none());
     }
 }

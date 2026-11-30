@@ -7,7 +7,35 @@ use super::*;
 static DISPATCH_PEAKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, u64), (orbital_core_base::alloc_meter::PeakWindow, std::thread::ThreadId)>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Whether runs open a peak window: under a counting allocator, and in this crate's own tests.
+fn peaks_tracked() -> bool {
+    cfg!(test) || orbital_core_base::alloc_meter::installed()
+}
+
+/// A run's open peak window in [`DISPATCH_PEAKS`], keyed by the kernel that built the run: removed when the run is
+/// dropped, however and on whichever kernel it ends.
+#[derive(Debug)]
+pub(crate) struct DispatchPeak((usize, u64));
+
+impl DispatchPeak {
+    pub(crate) fn key(&self) -> (usize, u64) {
+        self.0
+    }
+}
+
+impl Drop for DispatchPeak {
+    fn drop(&mut self) {
+        DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0);
+    }
+}
+
 impl RuntimeKernel {
+    /// The peak windows open for this kernel's dispatches.
+    pub(crate) fn dispatch_peaks_count(&self) -> usize {
+        let me = self as *const Self as usize;
+        DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().filter(|(kernel, _)| *kernel == me).count()
+    }
+
     /// Dispatch an event with full cross-trait listener fan-out, mirroring the canonical
     /// runtime's EventBus. The target trait processes the event; then every trait whose
     /// `listens` matches `(event, source-trait)` processes its triggered event, and any
@@ -81,7 +109,7 @@ impl RuntimeKernel {
         if let (None, Some(owner)) = (turn, self.session_owner()) {
             return owner.dispatch_entered(None, trait_name, entity_id, event_name, payload, delivery, log);
         }
-        let _lane = self.lane.enter(turn)?;
+        let _lane = self.enter_lane(turn)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
         let run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
         self.run_straight_through(run)
@@ -95,7 +123,7 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
         let mut run = self.run_of_dispatch(trait_name, None, event_name, payload, None, None);
         run.program = true;
@@ -109,7 +137,7 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
         let mut run = self.run_of_dispatch(trait_name, None, event_name, payload, None, None);
         run.program = true;
@@ -157,7 +185,7 @@ impl RuntimeKernel {
         if let Some(owner) = self.session_owner() {
             return owner.dispatch_each(traits, entity_id, event_name, payload);
         }
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, None, None);
         self.run_straight_through(run)
@@ -176,7 +204,7 @@ impl RuntimeKernel {
         if let Some(owner) = self.session_owner() {
             return owner.start_dispatch_each(traits, entity_id, event_name, payload, delivery, log).map(|progress| Self::owned_by(progress, &owner));
         }
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log);
         self.drive_entry(lane, Self::continuation_of(run))
@@ -245,7 +273,7 @@ impl RuntimeKernel {
             return owner.dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
         }
         let payload = self.with_route_params(route, payload);
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
             &payload,
@@ -287,7 +315,7 @@ impl RuntimeKernel {
         let Some(first) = deliveries.front().map(|d| d.trait_name.clone()) else {
             return Ok(None);
         };
-        let _lane = self.lane.enter(None)?;
+        let _lane = self.enter_lane(None)?;
         let _announcing = Announcing::enter(&self.mount);
         let mut run = self.run_of_mount(&[], None, Value::Null);
         run.preamble = Some(Box::new(Preamble {
@@ -311,7 +339,7 @@ impl RuntimeKernel {
         if let Some(owner) = self.session_owner() {
             return owner.start_dispatch(trait_name, entity_id, event_name, payload, delivery, log).map(|progress| Self::owned_by(progress, &owner));
         }
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
         let run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
         self.drive_entry(lane, Self::continuation_of(run))
@@ -357,7 +385,7 @@ impl RuntimeKernel {
             return owner.start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload).map(|progress| Self::owned_by(progress, &owner));
         }
         let payload = self.with_route_params(route, payload);
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
             &payload,
@@ -368,7 +396,9 @@ impl RuntimeKernel {
 
     /// EXEC-SEED-7 for a host that settles deferred asks on threads of its own: the `$MOUNT` deliveries run as a
     /// dispatch of their own, the kernel waits until every ask they deferred, and every ask those asks' completions
-    /// and dispatches deferred, has settled, and only then the seeds run. `drive` runs one started dispatch to its end.
+    /// and dispatches deferred, has settled, and only then the seeds run. `drive` starts one dispatch and runs it to its
+    /// end, begun in the lineage it is given (`None`: the one the caller runs in), so the host's scope for it is open
+    /// before the dispatch steps.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn run_route_mount<E>(
         &self,
@@ -376,8 +406,9 @@ impl RuntimeKernel {
         seeds: &[MountSeed],
         entity_id: Option<&str>,
         payload: Value,
-        mut drive: impl FnMut(
-            Result<Progress<DispatchOutcomes>, DispatchError>,
+        mut drive: impl for<'s> FnMut(
+            Box<dyn FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError> + 's>,
+            Option<&'s std::sync::Arc<super::mount_barrier::MountLineage>>,
         ) -> Result<DispatchOutcomes, E>,
     ) -> Result<DispatchOutcomes, E> {
         let payload = self.with_route_params(route, payload);
@@ -385,27 +416,26 @@ impl RuntimeKernel {
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
             &payload,
         ) {
-            Err(error) => return drive(Err(error.into())),
+            Err(error) => return drive(Box::new(move || -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
             Ok(()) => match route
                 .map(|route| self.route_mount_deliveries(route, None))
                 .transpose()
             {
-                Err(error) => return drive(Err(error.into())),
+                Err(error) => return drive(Box::new(move || -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
                 Ok(deliveries) => deliveries.unwrap_or_default(),
             },
         };
         if announced.is_empty() {
-            return drive(self.start_dispatch_mount(seeds, entity_id, payload));
+            return drive(Box::new(move || self.start_dispatch_mount(seeds, entity_id, payload)), None);
         }
         let lineage = std::sync::Arc::new(super::mount_barrier::MountLineage::default());
         let mut outcomes = {
             let _announcing = Announcing::enter(&self.mount);
-            let _lineage = super::mount_barrier::enter_lineage(Some(lineage.clone()));
-            let announced = drive(self.start_dispatch_announce(announced, entity_id))?;
+            let announced = drive(Box::new(move || self.start_dispatch_announce(announced, entity_id)), Some(&lineage))?;
             lineage.wait_settled();
             announced
         };
-        outcomes.extend(drive(self.start_dispatch_mount(seeds, entity_id, payload))?);
+        outcomes.extend(drive(Box::new(move || self.start_dispatch_mount(seeds, entity_id, payload)), None)?);
         Ok(outcomes)
     }
 
@@ -415,7 +445,7 @@ impl RuntimeKernel {
         deliveries: VecDeque<CascadeItem>,
         entity_id: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         let mut run = self.run_of_mount(&[], entity_id, Value::Null);
         run.preamble = Some(Box::new(Preamble {
             row: entity_id.map(str::to_string),
@@ -457,7 +487,7 @@ impl RuntimeKernel {
         }
         let lane = match continuation.lane.take() {
             Some(hold) => hold.resume(),
-            None => self.lane.enter(None)?,
+            None => self.enter_lane_for(None, continuation.run.context.session())?,
         };
         accept_into(&mut continuation, replies, &|request, answer| {
             self.checked_answer(request, answer)
@@ -476,15 +506,34 @@ impl RuntimeKernel {
                 Progress::Await {
                     continuation: parked,
                     requests,
-                } if requests.is_empty() && parked.parked_on_reply().is_some() => {
-                    // An in-place nested dispatch cannot give up its holder's lane: its ask ends with no reply.
-                    if lane.is_outermost() {
-                        let wait = parked.parked_on_reply().cloned();
-                        drop(lane);
-                        if let Some(wait) = wait {
-                            wait.wait();
+                } if requests.is_empty() && parked.parked_on_call().is_some() => {
+                    let call = parked.parked_on_call().cloned();
+                    if let Some(call) = call {
+                        if lane.is_outermost() {
+                            // The session keeps its turn while it waits; the kernel's lane goes to other sessions (owner 2026-11-30, Q1).
+                            let _session = self.keep_session_turn(parked.run.context.session());
+                            drop(lane);
+                            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                            self.schedule_point("reply-wait");
+                            {
+                                let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
+                                call.wait();
+                            }
+                            lane = self.lane.enter(None)?;
+                        } else if self.owner_index.is_some() {
+                            // A driver's work steps on its frame's row kernel, whose lane and the program's this nested
+                            // dispatch does not hold (else the pass ran here, `send_driver_pass`).
+                            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                            self.schedule_point("reply-wait");
+                            {
+                                let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
+                                call.wait();
+                            }
+                        } else {
+                            // Nested in place on the program's kernel, it holds the lane the reply needs: no reply.
+                            tracing::debug!(key = %call.key(), "store-call: nested in place on the program's kernel, given up");
+                            call.give_up();
                         }
-                        lane = self.lane.enter(None)?;
                     }
                     continuation = parked;
                 }
@@ -557,8 +606,9 @@ impl RuntimeKernel {
             lane: None,
             keyed: None,
             children: Default::default(),
-            child_waited: false,
             owner: None,
+            #[cfg(feature = "wire-drivers")]
+            socket: None,
         }
     }
 
@@ -580,14 +630,14 @@ impl RuntimeKernel {
             .then(|| trait_name.to_string())
             .into_iter()
             .collect();
-        // EXEC-FIELD-1: the signed-out program session's own dispatch to one of its `boot` traits is the program acting; a
-        // viewer session's dispatch, a signed-in program session's, or a program-session step a viewer asked for (a
-        // completion, EXEC-DIST-9) stays a viewer step (EXEC-FIELD-3).
-        let program_acting = !self.effect_executor.environment().is_client()
-            && self.thread_session().is_none()
-            && self.thread_asker().is_none()
-            && self.session_identity().is_none()
-            && self.program_wide(trait_name);
+        // EXEC-FIELD-1: the signed-out program session's own dispatch to one of its `boot` traits is the program acting.
+        // A viewer session's dispatch, or a signed-in program session's own, stays a viewer step.
+        let in_program_session = !self.effect_executor.environment().is_client() && self.thread_session().is_none() && self.program_wide(trait_name);
+        let program_acting = in_program_session && self.thread_asker().is_none() && self.session_identity().is_none();
+        // EXEC-FIELD-3: a dispatch to a `boot` trait in the program session for an asker is the continuation of a
+        // program-session step that viewer asked for (the completion of a keyed ask the step made). It comes from the
+        // host, never from a client, and steps as the step that asked did, for the same asker.
+        let continues_program_step = in_program_session && self.thread_asker().is_some();
         let mut run = self.run_of(vec![SeedPlan {
             trait_name: trait_name.to_string(),
             entity_id: entity_id.map(str::to_string),
@@ -599,6 +649,7 @@ impl RuntimeKernel {
             tick: None,
         }]);
         run.program |= program_acting;
+        run.continues_program_step = continues_program_step;
         run
     }
 
@@ -611,7 +662,7 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         tick_name: &str,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         self.ensure_trait_loaded(trait_name)?;
         let defs = self.registry.trait_definitions.read();
         let declared = defs.get(trait_name).ok_or_else(|| {
@@ -624,20 +675,44 @@ impl RuntimeKernel {
         };
         drop(defs);
         let due = self.take_due_rows(trait_name, tick_name);
-        // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row;
-        // a row a scheduler owns fires there (EXEC-CONC-10).
-        let plans = match (deadline, entity_id) {
-            (true, None) => self.send_tick_rows(trait_name, tick_name, due).iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect(),
-            _ => vec![Self::tick_plan(trait_name, entity_id, tick_name)],
-        };
-        let run = self.run_of(plans);
-        self.drive_entry(lane, Self::continuation_of(run))
+        // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
+        // each in the session that armed it; a row a scheduler owns fires there (EXEC-CONC-10).
+        if !(deadline && entity_id.is_none()) {
+            let run = self.run_of(vec![Self::tick_plan(trait_name, entity_id, tick_name)]);
+            return self.drive_entry(lane, Self::continuation_of(run));
+        }
+        let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
+        for (session, state_entity, row) in due {
+            match by_session.iter_mut().find(|(held, _)| *held == session) {
+                Some((_, rows)) => rows.push((state_entity, row)),
+                None => by_session.push((session, vec![(state_entity, row)])),
+            }
+        }
+        let mut runs: Vec<DispatchRun> = Vec::new();
+        for (session, rows) in by_session {
+            let kept = self.send_tick_rows(trait_name, tick_name, session.clone(), rows);
+            if kept.is_empty() {
+                continue;
+            }
+            let _owner = match &session {
+                Some(session) => self.enter_session(session),
+                None => self.enter_program_session(),
+            };
+            runs.push(self.run_of(kept.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect()));
+        }
+        if runs.len() == 1 {
+            let run = runs.remove(0);
+            return self.drive_entry(lane, Self::continuation_of(run));
+        }
+        let mut continuation = Self::continuation_of(self.run_of(Vec::new()));
+        continuation.children.extend(runs.into_iter().map(Self::continuation_of));
+        self.drive_entry(lane, continuation)
     }
 
     /// Run the deliveries another owner sent this one along crossing edges (EXEC-CONC-10), in the order it sent them,
     /// in the program session, as a dispatch of their own.
     pub(crate) fn start_crossing(&self, items: VecDeque<CascadeItem>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         let mut run = self.run_of(Vec::new());
         run.program_deliveries = items;
         self.drive_entry(lane, Self::continuation_of(run))
@@ -645,7 +720,11 @@ impl RuntimeKernel {
 
     /// Fire `tick_name` on the rows of `trait_name` another kernel handed this one, each `(state entity, row)`.
     pub(crate) fn start_tick_rows(&self, trait_name: &str, tick_name: &str, rows: &[(String, String)]) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
+        // A free that landed between the sender's check and this turn ended the session: its tick steps nothing (EXEC-DIST-9).
+        if self.thread_session().is_some_and(|session| self.session_ended(&session)) {
+            return Ok(Progress::Done(Vec::new()));
+        }
         self.ensure_trait_loaded(trait_name)?;
         let plans = rows.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
         let run = self.run_of(plans);
@@ -700,7 +779,7 @@ impl RuntimeKernel {
         payload: Value,
         tick: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let lane = self.lane.enter(None)?;
+        let lane = self.enter_lane(None)?;
         self.ensure_trait_loaded(trait_name)?;
         let mut run = match tick {
             Some(tick) => self.run_of(vec![self.step_tick_plan(trait_name, row, tick)]),
@@ -723,7 +802,7 @@ impl RuntimeKernel {
         if self.client_run.read().is_none() {
             return Err("kernel/step \"self\" runs only inside a client dispatch the program's .lolo kernel runs".to_string());
         }
-        let _lane = self.lane.enter(None).map_err(|e| e.to_string())?;
+        let _lane = self.enter_lane(None).map_err(|e| e.to_string())?;
         self.ensure_trait_loaded(trait_name).map_err(|e| e.to_string())?;
         let mut run = match tick {
             Some(tick) => self.run_of(vec![self.step_tick_plan(trait_name, row, tick)]),
@@ -837,7 +916,7 @@ impl RuntimeKernel {
                 tracing::debug_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "dispatch", targets = 0)
             }
         };
-        let run = DispatchRun {
+        let mut run = DispatchRun {
             trace_seeds: plans
                 .iter()
                 .map(|p| crate::dispatch_trace::TraceSeed {
@@ -856,11 +935,15 @@ impl RuntimeKernel {
             program_deliveries: VecDeque::new(),
             asker_deliveries: None,
             program: false,
+            continues_program_step: false,
             isolated: false,
             span,
+            context: Box::new(self.starting_context()),
         };
-        if orbital_core_base::alloc_meter::installed() {
-            DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((self as *const Self as usize, run.dispatch_id()), (orbital_core_base::alloc_meter::PeakWindow::open(), std::thread::current().id()));
+        if peaks_tracked() {
+            let key = (self as *const Self as usize, run.dispatch_id());
+            DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, (orbital_core_base::alloc_meter::PeakWindow::open(), std::thread::current().id()));
+            run.context.hold_peak(DispatchPeak(key));
         }
         run
     }
@@ -873,9 +956,7 @@ impl RuntimeKernel {
 
     pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {
         self.end_dispatch_mem(run.dispatch_id());
-        let opened = orbital_core_base::alloc_meter::installed()
-            .then(|| DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&(self as *const Self as usize, run.dispatch_id())))
-            .flatten();
+        let opened = run.context.peak_key().and_then(|key| DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key));
         if let Some((window, opened_on)) = opened {
             if opened_on == std::thread::current().id() {
                 let seed = run.trace_seeds.first();
@@ -889,6 +970,9 @@ impl RuntimeKernel {
             }
         }
         self.offer_replies(&run.outcomes);
+        if run.context.is_called() {
+            return;
+        }
         let Some(observer) = self.dispatch_observer.read().clone() else {
             return;
         };
@@ -946,5 +1030,304 @@ impl<'a> Announcing<'a> {
 impl Drop for Announcing<'_> {
     fn drop(&mut self) {
         self.0.write().announcing = false;
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod dispatch_context_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::resumable::{BlockingHost, HostAnswered, IoAnswer, IoReply, IoRequest, PendingRequest};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    type Store = Arc<dyn EntitySource>;
+
+    /// A page trait whose `GO` asks its host (an unkeyed call the step parks on) and then moves to `asked`.
+    fn asking_page() -> (Arc<RuntimeKernel>, Store) {
+        let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
+            "name": "Home",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Page", "linkedEntity": "View",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }], "transitions": [
+                    { "from": "idle", "to": "asked", "event": "GO", "effects": [["call-service", "svc", "work", {}]] }] } }],
+            "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
+        .unwrap();
+        let config = crate::config::KernelConfig {
+            service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+            ..Default::default()
+        };
+        let store = Arc::new(InMemoryEntityCache::new()) as Store;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        kernel.register_schema(schema).unwrap();
+        (kernel, store)
+    }
+
+    fn page_state(kernel: &RuntimeKernel, session: &str) -> String {
+        let _session = kernel.enter_session(session);
+        kernel.get_state("Page", None).map(|state| state.current_state).unwrap_or_default()
+    }
+
+    type Parked = (crate::resumable::DispatchContinuation, Vec<PendingRequest>);
+
+    /// `GO` started in `ana`'s session and parked on its first ask.
+    fn parked_go(kernel: &RuntimeKernel) -> Parked {
+        let _session = kernel.enter_session("ana");
+        match kernel.start_dispatch("Page", None, "GO", Value::Null, None, None).unwrap() {
+            Progress::Await { continuation, requests } => (continuation, requests),
+            Progress::Done(_) => panic!("GO parks on its ask"),
+        }
+    }
+
+    /// Answer the parked dispatch's asks from the calling thread until it ends.
+    fn finish(kernel: &RuntimeKernel, store: &Store, (mut continuation, mut requests): Parked) {
+        loop {
+            let replies = requests
+                .iter()
+                .map(|pending| IoReply {
+                    id: pending.id,
+                    answer: match &pending.request {
+                        IoRequest::CallService { .. } => IoAnswer::Service(Ok(Value::Null)),
+                        other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+                    },
+                })
+                .collect();
+            match kernel.resume(continuation, replies).expect("resumed") {
+                Progress::Done(_) => return,
+                Progress::Await { continuation: next, requests: more } => {
+                    continuation = next;
+                    requests = more;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_resumed_on_another_thread_still_steps_its_own_session() {
+        let (kernel, store) = asking_page();
+        let parked = parked_go(&kernel);
+        let resuming = Arc::clone(&kernel);
+        std::thread::spawn(move || finish(&resuming, &store, parked)).join().unwrap();
+        assert_eq!(page_state(&kernel, "ana"), "asked", "the resumed step ran in another session than the one that started it");
+    }
+
+    #[test]
+    fn control_a_dispatch_resumed_inside_its_session_steps_that_session() {
+        let (kernel, store) = asking_page();
+        let parked = parked_go(&kernel);
+        {
+            let _session = kernel.enter_session("ana");
+            finish(&kernel, &store, parked);
+        }
+        assert_eq!(page_state(&kernel, "ana"), "asked");
+    }
+
+    /// A session trait whose `pulse` tick, in any state, sets `@entity.n`.
+    fn beat() -> (Arc<RuntimeKernel>, Store) {
+        let schema = from_json_value(&json!({ "name": "beats", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [{ "name": "Beat", "linkedEntity": "Item",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }], "transitions": [
+                    { "from": "idle", "to": "asking", "event": "ASK" }] },
+                "ticks": [{ "name": "pulse", "interval": 100, "runsInBackground": true, "effects": [["set", "@entity.n", 1]] }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Store;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+        kernel.register_schema(schema).unwrap();
+        (kernel, store)
+    }
+
+    /// Start `pulse` on the singleton from inside `session`, as an owner's tick message does, and drive it to its end.
+    fn pulse_in(kernel: &RuntimeKernel, store: &Store, session: &str) -> DispatchOutcomes {
+        let _session = kernel.enter_session(session);
+        let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
+        let progress = kernel.start_tick_rows("Beat", "pulse", &[(singleton.clone(), singleton)]).unwrap();
+        let answer = |request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request);
+        crate::resumable::drive_blocking(kernel, progress, &answer).unwrap()
+    }
+
+    fn beat_in(kernel: &RuntimeKernel, session: &str) -> (Option<String>, Option<f64>) {
+        let _session = kernel.enter_session(session);
+        let state = kernel.get_state("Beat", None).map(|state| state.current_state);
+        let n = kernel.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number);
+        (state, n)
+    }
+
+    fn ask_in(kernel: &RuntimeKernel, session: &str) {
+        let _session = kernel.enter_session(session);
+        kernel.dispatch("Beat", None, "ASK", Value::Null).unwrap();
+    }
+
+    /// EXEC-DIST-9: a tick that takes its turn after its session ended (the free landed between the owner's check and
+    /// the turn) steps nothing and recreates no state.
+    #[test]
+    fn a_tick_that_takes_its_turn_in_an_ended_session_recreates_nothing() {
+        let (kernel, store) = beat();
+        ask_in(&kernel, "ana");
+        kernel.free_session("ana");
+        let outcomes = pulse_in(&kernel, &store, "ana");
+        assert!(outcomes.is_empty(), "the tick stepped an ended session");
+        assert_eq!(beat_in(&kernel, "ana"), (None, None), "the tick re-created the ended session's state");
+    }
+
+    #[test]
+    fn control_a_tick_in_a_live_session_steps_it() {
+        let (kernel, store) = beat();
+        ask_in(&kernel, "ben");
+        let outcomes = pulse_in(&kernel, &store, "ben");
+        assert!(!outcomes.is_empty(), "the tick never stepped");
+        assert_eq!(beat_in(&kernel, "ben"), (Some("asking".to_string()), Some(1.0)));
+    }
+
+    use crate::kernel::owners::DetachedScope;
+
+    type Seen = Arc<std::sync::Mutex<Vec<bool>>>;
+
+    /// Whether each dispatch that ends is detached, read while it is still being driven.
+    fn watch_drives(kernel: &RuntimeKernel) -> Seen {
+        let seen: Seen = Arc::default();
+        let record = Arc::clone(&seen);
+        kernel.set_dispatch_observer(Some(Arc::new(crate::dispatch_trace::DispatchObserver {
+            enabled: Box::new(|| true),
+            cost: Box::new(|| false),
+            completed: Box::new(move |_: crate::dispatch_trace::DispatchTraceRecord| {
+                record.lock().unwrap().push(DetachedScope::current());
+            }),
+        })));
+        seen
+    }
+
+    fn driven_detached(seen: &Seen) -> Vec<bool> {
+        seen.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_detached_dispatch_resumed_on_another_thread_is_still_detached() {
+        let (kernel, store) = asking_page();
+        let seen = watch_drives(&kernel);
+        let parked = {
+            let _detached = DetachedScope::enter();
+            parked_go(&kernel)
+        };
+        let resuming = Arc::clone(&kernel);
+        std::thread::spawn(move || finish(&resuming, &store, parked)).join().unwrap();
+        assert_eq!(driven_detached(&seen), vec![true], "the resumed run waited on deliveries a detached run only sends");
+    }
+
+    #[test]
+    fn control_a_dispatch_resumed_on_a_detached_thread_is_not_detached() {
+        let (kernel, store) = asking_page();
+        let seen = watch_drives(&kernel);
+        let parked = parked_go(&kernel);
+        let resuming = Arc::clone(&kernel);
+        std::thread::spawn(move || {
+            let _detached = DetachedScope::enter();
+            finish(&resuming, &store, parked)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(driven_detached(&seen), vec![false]);
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod dispatch_peak_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::resumable::{drive_blocking, IoRequest};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    /// `Desk` in a viewer's page fetches the store-bound `Ticket` t1; the `Rows` driver answers `ROW_READ` in its own step.
+    fn kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+        let schema = from_json_value(&json!({ "name": "peaks", "typeContractVersion": 1, "orbitals": [
+            { "name": "Tickets",
+              "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+                  "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+              "traits": [], "pages": [] },
+            { "name": "Work",
+              "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Desk", "linkedEntity": "Job",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "seen" }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN" } }]] },
+                      { "from": "idle", "to": "seen", "event": "SEEN" }] } }],
+              "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
+            { "name": "Rows",
+              "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+                  "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                      "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
+                      "transitions": [{ "from": "ready", "to": "ready", "event": "ROW_READ",
+                          "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] }] } }],
+              "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+        ] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+        kernel.register_schema(schema).unwrap();
+        (kernel, store)
+    }
+
+    fn served() -> (Arc<RuntimeKernel>, Arc<crate::os_host::completion::KernelCompletionSink>, Arc<crate::os_host::completion::CompletionAnswerer>) {
+        let (kernel, store) = kernel();
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let native = Arc::new(crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+            Arc::new(|_: Option<&crate::resumable::CallSite>, _: Value| {}),
+        ));
+        let answer: Arc<crate::os_host::completion::CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+        let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(
+            kernel.clone(),
+            Arc::clone(&answer),
+            Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
+        ));
+        handles.completions.set_sink(sink.clone());
+        std::mem::forget(handles);
+        (kernel, sink, answer)
+    }
+
+    fn open_peaks(kernel: &RuntimeKernel) -> usize {
+        kernel.program_kernels().iter().map(|owner| owner.dispatch_peaks_count()).sum()
+    }
+
+    fn desk_state(kernel: &RuntimeKernel, session: &str) -> String {
+        let _session = kernel.enter_session(session);
+        kernel.get_state("Desk", None).map(|state| state.current_state).unwrap_or_default()
+    }
+
+    // P-049: a viewer's store ask on a served kernel runs its driver's pass on the frame's worker, on another kernel than
+    // the one that built the pass; every peak window the ask opened is closed once it has ended.
+    #[test]
+    fn a_viewers_store_ask_on_a_served_kernel_leaves_no_peak_window_open() {
+        let (kernel, sink, answer) = served();
+        {
+            let _session = kernel.enter_session("tab-a");
+            let scope = sink.begin_dispatch_for(Some("tab-a"));
+            let progress = kernel.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
+            drive_blocking(&kernel, progress, &|request: &IoRequest| scope.answer(&*answer, request)).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while (kernel.frame_mailbox_count() > 0 || open_peaks(&kernel) > 0) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(desk_state(&kernel, "tab-a"), "seen", "the driver's reply reached the asker");
+        assert_eq!(open_peaks(&kernel), 0, "a dispatch's peak window was left open");
+    }
+
+    // Control: with no owners served the driver's pass runs nested on the asking kernel, and closes its window there.
+    #[test]
+    fn control_a_store_ask_on_an_unserved_kernel_leaves_no_peak_window_open() {
+        let (kernel, store) = kernel();
+        let _session = kernel.enter_session("tab-a");
+        let progress = kernel.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
+        drive_blocking(&kernel, progress, &|request: &IoRequest| crate::resumable::BlockingHost { source: &*store, service: None, substrate: None }.answer(request)).unwrap();
+        assert_eq!(kernel.get_state("Desk", None).map(|state| state.current_state).as_deref(), Some("seen"));
+        assert_eq!(open_peaks(&kernel), 0);
     }
 }

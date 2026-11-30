@@ -13,6 +13,7 @@ pub mod net;
 pub mod process;
 pub mod sys;
 pub mod stream_pump;
+pub mod supervise;
 #[cfg(unix)]
 mod net_poll;
 pub(crate) mod workers;

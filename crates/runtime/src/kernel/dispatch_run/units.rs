@@ -15,6 +15,7 @@ impl RuntimeKernel {
             program_deliveries,
             asker_deliveries,
             program,
+            continues_program_step,
             isolated,
             ..
         } = run;
@@ -35,7 +36,7 @@ impl RuntimeKernel {
                     if *isolated {
                         begun.seed_scopes.truncate(1);
                     }
-                    begun.program |= program_step;
+                    begun.program |= program_step || std::mem::take(continues_program_step);
                     if let Some(deliveries) = preamble.take().map(|preamble| preamble.deliveries) {
                         begun.stage = match begun.stage {
                             Stage::Released(mut released) => {
@@ -87,7 +88,11 @@ impl RuntimeKernel {
             .then(|| asker_deliveries.as_ref().map(|held| self.enter_session(&held.asker)))
             .flatten();
         let worked_for = self.thread_asker();
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.schedule_point("unit-begin");
         let stepped = self.step_seed(in_flight, outcomes, *isolated);
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.schedule_point("unit-end");
         program_deliveries.extend(std::mem::take(&mut *self.step.program_inbox.write()));
         let for_viewer = std::mem::take(&mut *self.step.asker_inbox.write());
         if let (Some(asker), false) = (worked_for, for_viewer.is_empty()) {
@@ -162,7 +167,7 @@ impl RuntimeKernel {
         let rows = self.tick_rows(&plan.trait_name, &held, &rows);
         let tick_name = plan.tick.as_ref().map(|tick| tick.name.clone()).unwrap_or_default();
         let kept: std::collections::HashSet<String> = self
-            .send_tick_rows(&plan.trait_name, &tick_name, rows.iter().filter_map(|row| Some((row.state_entity.clone(), row.entity_id.clone()?))).collect())
+            .send_tick_rows(&plan.trait_name, &tick_name, None, rows.iter().filter_map(|row| Some((row.state_entity.clone(), row.entity_id.clone()?))).collect())
             .into_iter()
             .map(|(_, row)| row)
             .collect();
@@ -431,6 +436,7 @@ impl RuntimeKernel {
                     Ok(Flow::Done)
                 }
             }
+            Stage::Called(called) => self.step_called(called),
         }
     }
 
@@ -483,7 +489,7 @@ impl RuntimeKernel {
         let composed_with = if job.keep_composed {
             self.composed_callsite
                 .read()
-                .get(&child)
+                .get(self.session_eid(&child).as_str())
                 .cloned()
                 .unwrap_or_else(|| job.composed_with.clone())
         } else {
@@ -522,7 +528,7 @@ impl RuntimeKernel {
             (Some(result), Some(def)) => {
                 self.composed_callsite
                     .write()
-                    .insert(child.clone().into(), composed_with.clone());
+                    .insert(self.session_eid(&child).into(), composed_with.clone());
                 let authored: Vec<&SExpression> =
                     result.effect_runs.iter().map(|run| &run.effect).collect();
                 (
@@ -590,8 +596,11 @@ impl RuntimeKernel {
             return Ok(true);
         }
         // EXEC-CONC-10: a delivery to an owner this kernel is not is a message to that owner, sent in step order; one a
-        // viewer waits on steps here, holding that owner's turn for the unit so no other kernel steps the row meanwhile.
+        // viewer's outermost dispatch waits on is a call to that owner; any other a viewer waits on steps here, holding
+        // that owner's turn for the unit so no other kernel steps its state meanwhile.
         let mut _owner_turn = None;
+        let mut call = None;
+        let mut creates = false;
         if item.listen_key.is_none() && item.repaint.is_none() {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
             match self.unit_owner(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid))).map_err(Fault::from)? {
@@ -601,6 +610,7 @@ impl RuntimeKernel {
                     return Ok(true);
                 }
                 super::owners::UnitOwner::Here(turn) => _owner_turn = turn,
+                super::owners::UnitOwner::Call(pool, to) => call = Some((pool, to)),
             }
         }
         cascade.settle_pass();
@@ -653,7 +663,7 @@ impl RuntimeKernel {
                     return Ok(true);
                 }
                 Ok(row) => {
-                    match self.unit_owner(&item.trait_name, Some(&row)).map_err(Fault::from)? {
+                    let here = match self.unit_owner(&item.trait_name, Some(&row)).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
                             tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
                             pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
@@ -661,10 +671,17 @@ impl RuntimeKernel {
                         }
                         super::owners::UnitOwner::Here(turn) => {
                             tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, on = ?self.owner_index, "owner:here");
-                            _owner_turn = turn
+                            _owner_turn = turn;
+                            true
                         }
-                    }
-                    let missing = self.keyed_instance_missing(&item.trait_name, &row);
+                        super::owners::UnitOwner::Call(pool, to) => {
+                            call = Some((pool, to));
+                            // The row's owner creates a missing row in the called unit, under its own turn.
+                            creates = true;
+                            false
+                        }
+                    };
+                    let missing = here && self.keyed_instance_missing(&item.trait_name, &row);
                     if missing {
                         if let Err(fault) = self.create_keyed_row(&item.trait_name, &row) {
                             cascade.queue.push_front(item);
@@ -674,20 +691,7 @@ impl RuntimeKernel {
                     item.listen_key = None;
                     item.row = Some(row.clone());
                     if missing {
-                        let init = CascadeItem {
-                            trait_name: item.trait_name.clone(),
-                            event: keyed_rows::ROW_INIT_EVENT.to_string(),
-                            payload: null_payload(),
-                            payload_digest: None,
-                            delivery: null_payload(),
-                            source_payload: null_payload(),
-                            listen_guard: None,
-                            fans_out: false,
-                            repaint: None,
-                            completion: false,
-                            listen_key: None,
-                            row: Some(row),
-                        };
+                        let init = Self::row_init(&item.trait_name, row);
                         cascade.queue.push_front(item);
                         cascade.queue.push_front(init);
                         return Ok(true);
@@ -695,41 +699,180 @@ impl RuntimeKernel {
                 }
             }
         }
-        let outer_eid = eid;
-        let queued_row = item.row.clone();
         // A queued singleton row is an unkeyed edge from a keyed row's emit (EXEC-STEP-1a), never a keyed row.
         let keyed = match item.row.as_deref() {
             Some(row) => row != crate::process_result::RUNTIME_SINGLETON,
             None => self.is_keyed_row(&item.trait_name, eid),
         };
-        let eid = queued_row.as_deref().unwrap_or(eid);
+        let queued_row = item.row.is_some();
+        let row = item.row.clone().unwrap_or_else(|| eid.to_string());
+        let view = memory.view(&keyed_rows::memory_scope(&item.trait_name, &row, keyed), &item.delivery);
+        let cap = if memory.delivered() >= CROSS_TRAIT_DISPATCH_CAP { CROSS_TRAIT_DISPATCH_CAP } else { CROSS_TRAIT_CASCADE_CAP };
+        let at_cap = (cascade.steps >= CROSS_TRAIT_CASCADE_CAP || memory.delivered() >= CROSS_TRAIT_DISPATCH_CAP).then_some(cap);
+        let unit = UnitStep { item, row, keyed, queued_row, view, at_cap, delivered: memory.delivered() };
+        let reply = match call {
+            None => self.step_unit(unit, visited, &cascade.queue),
+            Some((pool, to)) => self.call_unit(&pool, to, unit, creates, visited),
+        };
+        self.apply_unit(eid, cascade, visited, memory, outcomes, reply)
+    }
+
+    /// The `ROW_INIT` delivery a keyed row gets once it is created, ahead of the delivery that created it.
+    fn row_init(trait_name: &str, row: String) -> CascadeItem {
+        CascadeItem {
+            trait_name: trait_name.to_string(),
+            event: keyed_rows::ROW_INIT_EVENT.to_string(),
+            payload: null_payload(),
+            payload_digest: None,
+            delivery: null_payload(),
+            source_payload: null_payload(),
+            listen_guard: None,
+            fans_out: false,
+            repaint: None,
+            completion: false,
+            listen_key: None,
+            row: Some(row),
+        }
+    }
+
+    /// Step `unit` on its owner, row kernel `to` or the program's kernel (`None`), and wait for what it did (EXEC-CONC-10,
+    /// steps 4c and 4d). The sender's visits go with it and come back with the reply; the callee steps in the session,
+    /// asker, program step, stamp, locale and host scope this thread steps in now.
+    fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits) -> Result<UnitReply, UnitFailed> {
+        let called = CalledUnit {
+            unit,
+            creates,
+            visited: std::mem::take(visited),
+            session: self.thread_session(),
+            asker: self.thread_asker(),
+            program: crate::effects::executor::ProgramStepScope::active(),
+            now: self.step.dispatch_now.read().unwrap_or_else(|| self.clock_now()),
+            locale: self.step.dispatch_locale.read().clone(),
+            host: self.current_host_scope(),
+        };
+        match self.call_owner(pool, to, called) {
+            Ok(CalledReply { reply, visited: back }) => {
+                *visited = back;
+                reply
+            }
+            Err(error) => Err(UnitFailed { fault: Fault::Kernel(error), requeue: None }),
+        }
+    }
+
+    /// Step the one unit `unit` another owner called this kernel for (a row kernel's row, or the program's own state),
+    /// under this kernel's lane, its asks answered by `runner` in the caller's host scope, and answer `call` with what
+    /// it did.
+    pub(crate) fn run_called_unit(&self, unit: CalledUnit, call: super::owners::OwnerCall, runner: &dyn super::owners::OwnerRunner) {
+        let CalledUnit { unit, creates, visited, session, asker, program, now, locale, host } = unit;
+        let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
+        let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered } = unit;
+        let mut run = self.run_of(Vec::new());
+        run.context = Box::new(viewer_scope::RunContext::called(session, asker, host.clone()));
+        run.locale = locale;
+        let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
+        run.seed = Some(SeedRun {
+            eid: row.clone(),
+            event_name: item.event.clone(),
+            payload: Arc::clone(&item.payload),
+            now,
+            seed_scopes: Vec::new(),
+            seed_delivery: Arc::clone(&item.delivery),
+            visited: DispatchVisits::default(),
+            memory: DispatchMemory::default(),
+            stage: Stage::Called(Box::new(CalledStage {
+                item: Some(item),
+                row,
+                keyed,
+                queued_row,
+                view,
+                at_cap,
+                delivered,
+                creates,
+                visited,
+                replied: Arc::clone(&replied),
+            })),
+            tick: None,
+            program,
+            for_asker: false,
+            span,
+        });
+        let driven = self
+            .lane
+            .enter(None)
+            .map_err(DispatchError::from)
+            .and_then(|lane| self.drive_entry(lane, Self::continuation_of(run)))
+            .and_then(|progress| runner.run_called(self, progress, host.as_ref()));
+        let answer = match driven {
+            Err(DispatchError::Kernel(error)) => Err(error),
+            Err(DispatchError::Resume(error)) => Err(KernelError::Internal(error.to_string())),
+            Ok(_) => replied.lock().take().ok_or_else(|| KernelError::Internal("the called unit ended without a reply".to_string())),
+        };
+        call.answer(answer);
+    }
+
+    /// The called unit's one step: create its row first when the call created none and it is missing, else step it as
+    /// [`Self::step_unit`] does. What it did is kept for the reply; only a step that waits on the host stops the pass.
+    fn step_called(&self, called: &mut CalledStage) -> Result<Flow, Fault> {
+        let _turn = self.own_row_turn()?;
+        let Some(item) = called.item.take() else { return Ok(Flow::Done) };
+        let reply = if called.creates && self.keyed_instance_missing(&item.trait_name, &called.row) {
+            match self.create_keyed_row(&item.trait_name, &called.row) {
+                Err(Fault::Suspended) => {
+                    called.item = Some(item);
+                    return Err(Fault::Suspended);
+                }
+                Err(fault) => Err(UnitFailed { fault, requeue: Some(Box::new(item)) }),
+                Ok(()) => {
+                    let init = Self::row_init(&item.trait_name, called.row.clone());
+                    Ok(UnitReply::Requeue(vec![init, item]))
+                }
+            }
+        } else {
+            let unit = UnitStep {
+                item,
+                row: called.row.clone(),
+                keyed: called.keyed,
+                queued_row: called.queued_row,
+                view: called.view.clone(),
+                at_cap: called.at_cap,
+                delivered: called.delivered,
+            };
+            match self.step_unit(unit, &mut called.visited, &VecDeque::new()) {
+                Err(UnitFailed { fault: Fault::Suspended, requeue }) => {
+                    called.item = requeue.map(|item| *item);
+                    return Err(Fault::Suspended);
+                }
+                reply => reply,
+            }
+        };
+        *called.replied.lock() = Some(CalledReply { reply, visited: std::mem::take(&mut called.visited) });
+        Ok(Flow::Done)
+    }
+
+    /// Step one popped delivery on its owner's state: everything of the unit that reads or writes that state, and
+    /// nothing of the dispatch's own worklist, visits record or memory, which [`Self::apply_unit`] updates from the reply.
+    fn step_unit(&self, unit: UnitStep, visited: &mut DispatchVisits, pending: &VecDeque<CascadeItem>) -> Result<UnitReply, UnitFailed> {
+        let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered } = unit;
+        let eid = row.as_str();
         let from = self.current_state_name(&item.trait_name, Some(eid));
         let frame = self.step_frame(&item.trait_name, eid);
         if self.io.suspended() {
-            cascade.queue.push_front(item);
-            return Err(Fault::Suspended);
+            return Err(UnitFailed { fault: Fault::Suspended, requeue: Some(Box::new(item)) });
         }
         let visit = (!item.completion)
             .then(|| visited.visit_digested(&item.trait_name, &item.event, &from, item.payload_digest(), &VisitFrame::of(&frame)));
         if visit.as_ref().is_some_and(|v| visited.seen(v)) {
             tracing::debug!(trait_name = %item.trait_name, event = %item.event, from = %from, "EXEC-QUEUE-4: delivery skipped, an identical (trait, event, from-state, payload, frame) was already processed in this dispatch");
-            if let Some((_, last)) = outcomes.last_mut() {
-                last.collapsed.push(crate::process_result::CollapsedVisit {
-                    trait_name: item.trait_name.clone(),
-                    event: item.event.clone(),
-                    payload: std::sync::Arc::clone(&item.payload),
-                });
-            }
-            return Ok(true);
+            return Ok(UnitReply::Skipped(crate::process_result::CollapsedVisit {
+                trait_name: item.trait_name,
+                event: item.event,
+                payload: item.payload,
+            }));
         }
-        let view = memory.view(&keyed_rows::memory_scope(&item.trait_name, eid, keyed), &item.delivery);
         if let Some(guard) = &item.listen_guard {
             let config = match self.listener_config(&item.trait_name) {
                 Ok(config) => config,
-                Err(fault) => {
-                    cascade.queue.push_front(item);
-                    return Err(fault);
-                }
+                Err(fault) => return Err(UnitFailed { fault, requeue: Some(Box::new(item)) }),
             };
             if !listen_guard_passes(
                 guard,
@@ -739,47 +882,24 @@ impl RuntimeKernel {
                 &view,
             ) {
                 debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked");
-                let quiet = keyed.then_some((item.trait_name.as_str(), eid));
-                cascade.drops = self.row_drops_after(quiet, outer_eid);
-                return Ok(true);
+                let quiet = keyed.then(|| (item.trait_name.clone(), row.clone()));
+                return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows() });
             }
         }
-        let cap = if memory.delivered() >= CROSS_TRAIT_DISPATCH_CAP { CROSS_TRAIT_DISPATCH_CAP } else { CROSS_TRAIT_CASCADE_CAP };
-        if cascade.steps >= CROSS_TRAIT_CASCADE_CAP || memory.delivered() >= CROSS_TRAIT_DISPATCH_CAP {
-            let at_cap = match visit {
+        if let Some(cap) = at_cap {
+            let visit = match visit {
                 Some(v) => v,
                 None => visited.visit_digested(&item.trait_name, &item.event, &from, item.payload_digest(), &VisitFrame::of(&frame)),
             };
-            visited.record(at_cap);
             let cut = crate::process_result::CascadeCut {
                 cap,
-                trait_name: item.trait_name.clone(),
-                event: item.event.clone(),
+                trait_name: item.trait_name,
+                event: item.event,
             };
-            let mut dropped: Vec<String> = Vec::new();
-            for name in std::iter::once(item.trait_name).chain(
-                std::mem::take(&mut cascade.queue)
-                    .into_iter()
-                    .map(|i| i.trait_name),
-            ) {
-                if !dropped.contains(&name) {
-                    dropped.push(name);
-                }
-            }
-            tracing::error!(
-                target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-                cap,
-                dropped = ?dropped,
-                "cascade:truncated",
-            );
-            if let Some((_, last)) = outcomes.last_mut() {
-                last.cascade_dropped = dropped;
-                last.cascade_cut = Some(cut);
-            }
-            return Ok(false);
+            return Ok(UnitReply::Cut { visit, cut });
         }
         self.step.queue_directives.write().clear();
-        self.note_step(&item.trait_name, memory.delivered(), cascade.queue.iter());
+        self.note_step(&item.trait_name, delivered, pending.iter());
         // A source trait may not exist as a processable trait (e.g. a render-only
         // layout that only emits) — skip its own processing but still fan out.
         let result = match self.process_event_in_dispatch(
@@ -792,44 +912,120 @@ impl RuntimeKernel {
         ) {
             Ok(r) => Some(r),
             Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
-            Err(Fault::Suspended) => {
-                cascade.queue.push_front(item);
-                return Err(Fault::Suspended);
-            }
-            Err(fault) => return Err(fault),
+            Err(Fault::Suspended) => return Err(UnitFailed { fault: Fault::Suspended, requeue: Some(Box::new(item)) }),
+            Err(fault) => return Err(UnitFailed { fault, requeue: None }),
         };
         if let Some(refusal) = self.emit_rejection(&item.trait_name, result.as_ref()) {
-            return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
+            return Err(UnitFailed { fault: Fault::Kernel(KernelError::PayloadInvalid(refusal)), requeue: None });
         }
         if let Some(r) = result.as_ref().filter(|r| !r.executed) {
             debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index, "delivery:no-transition");
         }
-        memory.count_delivery();
-        if let Some(v) = visit {
-            visited.record(v);
-        }
         let CascadeItem {
-            trait_name: t,
-            event: ev,
-            payload: pl,
+            trait_name,
+            event,
+            payload,
             delivery,
             fans_out,
             ..
         } = item;
 
-        // Fan out from the trait that just handled this event (source = `t`): the dispatched
+        // Fan out from the trait that just handled this event (source = `trait_name`): the dispatched
         // event itself (unless it is a listener's private trigger), plus any events it emitted.
         let StepFollowups {
             own,
             fanned,
             consumed_emits,
-        } = self.step_followups(&t, &ev, &pl, result.as_ref(), &[], fans_out);
+        } = self.step_followups(&trait_name, &event, &payload, result.as_ref(), &[], fans_out);
         let mut result = result;
         if let Some(result) = result.as_mut() {
             result.consumed_emits = consumed_emits;
         }
-        if let Some(result) = &result {
-            let remembered = keyed_rows::memory_scope(&t, eid, keyed);
+        let memory = result.is_some().then_some((delivery, view));
+        Ok(UnitReply::Stepped(Box::new(SteppedUnit {
+            visit,
+            trait_name,
+            event,
+            row,
+            keyed,
+            queued_row,
+            result,
+            own,
+            fanned,
+            directives: self.take_queue_directives(),
+            settled: self.take_settled_rows(),
+            memory,
+        })))
+    }
+
+    /// Apply what stepping one delivery produced to the dispatch that popped it, in the order the step's effects on
+    /// the worklist are defined (EXEC-QUEUE-1/2/4/5): its outcome, its path memory, the deliveries it released, its own
+    /// cascade to the front and its fan-out to the back, the directives it staged, then the drops it owes.
+    fn apply_unit(
+        &self,
+        outer_eid: &str,
+        cascade: &mut Cascade,
+        visited: &mut DispatchVisits,
+        memory: &mut DispatchMemory,
+        outcomes: &mut Vec<(String, ProcessEventResult)>,
+        reply: Result<UnitReply, UnitFailed>,
+    ) -> Result<bool, Fault> {
+        let stepped = match reply {
+            Err(UnitFailed { fault, requeue }) => {
+                if let Some(item) = requeue {
+                    cascade.queue.push_front(*item);
+                }
+                return Err(fault);
+            }
+            Ok(UnitReply::Requeue(items)) => {
+                for item in items.into_iter().rev() {
+                    cascade.queue.push_front(item);
+                }
+                return Ok(true);
+            }
+            Ok(UnitReply::Skipped(collapsed)) => {
+                if let Some((_, last)) = outcomes.last_mut() {
+                    last.collapsed.push(collapsed);
+                }
+                return Ok(true);
+            }
+            Ok(UnitReply::Blocked { quiet, settled }) => {
+                cascade.drops = Self::row_drops_of(quiet.as_ref().map(|(t, r)| (t.as_str(), r.as_str())), settled, outer_eid);
+                return Ok(true);
+            }
+            Ok(UnitReply::Cut { visit, cut }) => {
+                visited.record(visit);
+                let mut dropped: Vec<String> = Vec::new();
+                for name in std::iter::once(cut.trait_name.clone()).chain(
+                    std::mem::take(&mut cascade.queue)
+                        .into_iter()
+                        .map(|i| i.trait_name),
+                ) {
+                    if !dropped.contains(&name) {
+                        dropped.push(name);
+                    }
+                }
+                tracing::error!(
+                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                    cap = cut.cap,
+                    dropped = ?dropped,
+                    "cascade:truncated",
+                );
+                if let Some((_, last)) = outcomes.last_mut() {
+                    last.cascade_dropped = dropped;
+                    last.cascade_cut = Some(cut);
+                }
+                return Ok(false);
+            }
+            Ok(UnitReply::Stepped(stepped)) => *stepped,
+        };
+        let SteppedUnit { visit, trait_name: t, event: ev, row, keyed, queued_row, result, own, fanned, directives, settled, memory: delivered } = stepped;
+        memory.count_delivery();
+        if let Some(v) = visit {
+            visited.record(v);
+        }
+        if let (Some(result), Some((delivery, view))) = (&result, delivered) {
+            let remembered = keyed_rows::memory_scope(&t, &row, keyed);
             memory.record_delivery(&remembered, &delivery, view);
             if result.executed {
                 memory.record_transition(&remembered, &result.previous_state, &result.new_state);
@@ -848,14 +1044,106 @@ impl RuntimeKernel {
         }
         for mut item in own.into_iter().rev() {
             // A same-trait cascade stays on the row that made it (EXEC-STEP-1a), a queued singleton row included.
-            if keyed || queued_row.is_some() {
-                item.row = Some(eid.to_string());
+            if keyed || queued_row {
+                item.row = Some(row.clone());
             }
             cascade.queue.push_front(item);
         }
         cascade.queue.extend(fanned);
-        self.apply_queue_directives(&mut cascade.queue);
-        cascade.drops = self.row_drops_after(keyed.then_some((t.as_str(), eid)), outer_eid);
+        self.reorder_queue(&mut cascade.queue, directives);
+        cascade.drops = Self::row_drops_of(keyed.then_some((t.as_str(), row.as_str())), settled, outer_eid);
         Ok(true)
     }
+}
+
+/// One popped delivery as its step needs it: the row it steps, whether that row is keyed or was queued with the
+/// delivery, the dispatch memory's view of it, and the cap the dispatch has reached, if any.
+struct UnitStep {
+    item: CascadeItem,
+    row: String,
+    keyed: bool,
+    queued_row: bool,
+    view: DispatchView,
+    at_cap: Option<usize>,
+    delivered: usize,
+}
+
+/// What stepping one delivery produced, for the dispatch that popped it ([`RuntimeKernel::apply_unit`]).
+enum UnitReply {
+    /// EXEC-QUEUE-4: an identical delivery was already processed in this dispatch.
+    Skipped(crate::process_result::CollapsedVisit),
+    /// The listener's `when` guard did not pass: the row's quiet check, if keyed, and the rows whose asks settled.
+    Blocked { quiet: Option<(String, String)>, settled: Vec<(String, String)> },
+    /// The called unit created its row: the row's `ROW_INIT`, then the delivery, go back to the front of the worklist.
+    Requeue(Vec<CascadeItem>),
+    /// The dispatch reached its cap at this delivery.
+    Cut { visit: orbital_core_eval::util::visit_key::Visit, cut: crate::process_result::CascadeCut },
+    Stepped(Box<SteppedUnit>),
+}
+
+/// A delivery that stepped: its visit, its outcome and follow-ups, the queue directives it staged, the rows whose asks
+/// it settled, and the delivery and view its path memory records.
+struct SteppedUnit {
+    visit: Option<orbital_core_eval::util::visit_key::Visit>,
+    trait_name: String,
+    event: String,
+    row: String,
+    keyed: bool,
+    queued_row: bool,
+    result: Option<ProcessEventResult>,
+    own: Vec<CascadeItem>,
+    fanned: Vec<CascadeItem>,
+    directives: Vec<(String, bool)>,
+    settled: Vec<(String, String)>,
+    memory: Option<(Arc<Value>, DispatchView)>,
+}
+
+/// A unit that stopped short, and the delivery to put back at the front of the worklist when it is to run again.
+struct UnitFailed {
+    fault: Fault,
+    requeue: Option<Box<CascadeItem>>,
+}
+
+/// One unit of a viewer's dispatch sent to the owner of the row it steps (EXEC-CONC-10, step 4c): the popped delivery
+/// as the sender resolved it, the sender's visits, and who and when the sender steps for.
+pub(crate) struct CalledUnit {
+    unit: UnitStep,
+    creates: bool,
+    visited: DispatchVisits,
+    session: Option<Arc<str>>,
+    asker: Option<Arc<str>>,
+    program: bool,
+    now: f64,
+    locale: Option<String>,
+    host: Option<super::owners::HostHandle>,
+}
+
+impl CalledUnit {
+    pub(crate) fn trait_name(&self) -> &str {
+        &self.unit.item.trait_name
+    }
+
+    pub(crate) fn event(&self) -> &str {
+        &self.unit.item.event
+    }
+}
+
+/// What a called unit did, and the sender's visits, which went with it.
+pub(crate) struct CalledReply {
+    reply: Result<UnitReply, UnitFailed>,
+    visited: DispatchVisits,
+}
+
+/// A called unit in its callee's run: stepped once, its replay included, its reply kept until the run has ended.
+pub(super) struct CalledStage {
+    item: Option<CascadeItem>,
+    row: String,
+    keyed: bool,
+    queued_row: bool,
+    view: DispatchView,
+    at_cap: Option<usize>,
+    delivered: usize,
+    creates: bool,
+    visited: DispatchVisits,
+    replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>>,
 }
