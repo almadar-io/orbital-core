@@ -11,6 +11,59 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Messages a runnable runs per turn before it goes to the back of its queue (owner 2026-11-30 night, R2).
 pub(crate) const MESSAGES_PER_TURN: usize = 1;
 
+/// Units of one cascade a scheduler turn runs before it yields at a unit boundary (P5-1b, owner 2026-11-30 night: turns
+/// are bounded). The unit is the kernel's atomic step, so state is consistent at every boundary. A viewer's ordinary
+/// dispatch, a delivery or a tick is a few to a few dozen units and ends in one turn; only a long cascade (a fan-out, a
+/// loop, a tick over many rows) yields. At the box's measured step cost (tens to a few hundred microseconds) 64 units
+/// is a few milliseconds, Erlang's slice of about a millisecond within an order of magnitude, while a yield (a lane
+/// park, a requeue, a resume) costs microseconds, well under one unit.
+pub const UNITS_PER_TURN: usize = 64;
+
+std::thread_local! {
+    static BUDGET: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The units this thread's turn may still run before its cascade yields, and whether it yielded: armed by a scheduler
+/// turn that can resume a yielded cascade, off inside a unit and while a host answers, restored when dropped.
+#[must_use = "a turn's budget holds only while its guard is held"]
+pub(crate) struct TurnBudget(Option<(usize, bool)>);
+
+impl TurnBudget {
+    pub(crate) fn arm(units: usize) -> Self {
+        TurnBudget(BUDGET.with(|budget| budget.replace(Some((units.max(1), false)))))
+    }
+
+    pub(crate) fn off() -> Self {
+        TurnBudget(BUDGET.with(|budget| budget.replace(None)))
+    }
+}
+
+impl Drop for TurnBudget {
+    fn drop(&mut self) {
+        let outer = self.0;
+        BUDGET.with(|budget| budget.set(outer));
+    }
+}
+
+/// One unit committed at a unit boundary: whether the turn's budget is spent now and its cascade yields here. A turn
+/// yields once; with no budget armed nothing yields.
+pub(crate) fn spend_unit() -> bool {
+    BUDGET.with(|budget| match budget.get() {
+        Some((left, false)) => {
+            let left = left.saturating_sub(1);
+            budget.set(Some((left, left == 0)));
+            left == 0
+        }
+        _ => false,
+    })
+}
+
+/// Whether this thread's turn yielded a cascade.
+#[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
+pub(crate) fn turn_yielded() -> bool {
+    BUDGET.with(|budget| matches!(budget.get(), Some((_, true))))
+}
+
 /// How a turn left its runnable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnEnd {
@@ -871,6 +924,27 @@ mod tests {
         schedulers.stop();
         assert_eq!(schedulers.threads(), 0);
         assert!(schedulers.enqueue(Fake::new("late", 1, |_, _| {}), 0).is_err(), "a stopped scheduler took work");
+    }
+
+    // P5-1b: an armed turn yields once, at the unit that spends its budget; off inside a unit, and restored after.
+    #[test]
+    fn an_armed_turn_yields_once_at_the_unit_that_spends_its_budget() {
+        let _turn = TurnBudget::arm(3);
+        assert!(!spend_unit() && !spend_unit());
+        {
+            let _unit = TurnBudget::off();
+            assert!(!spend_unit() && !turn_yielded(), "a unit's own nested work spent the turn's budget");
+        }
+        assert!(spend_unit(), "the third unit did not spend the budget");
+        assert!(turn_yielded());
+        assert!(!spend_unit(), "a turn yielded twice");
+    }
+
+    // Control: with no turn armed no unit yields.
+    #[test]
+    fn control_with_no_turn_armed_no_unit_yields() {
+        assert!((0..2 * UNITS_PER_TURN).all(|_| !spend_unit()));
+        assert!(!turn_yielded());
     }
 
     // The table report carries one blocked row per kind; a wait off the scheduler threads changes nothing.

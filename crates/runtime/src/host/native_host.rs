@@ -70,7 +70,9 @@ fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
     };
     match &session.source {
         Some(source) => {
-            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), grants.clone(), Arc::new(OsHandles::default()), Arc::new(|_: Option<&CallSite>, _: Value| {}));
+            let handles = Arc::new(OsHandles::default());
+            session.kernel.set_os_anchors(handles.anchors.clone());
+            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), grants.clone(), handles, Arc::new(|_: Option<&CallSite>, _: Value| {}));
             crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|request: &IoRequest| host.answer(request))
         }
         None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|_: &IoRequest| {

@@ -467,8 +467,16 @@ impl RuntimeKernel {
                         let Some(emitter) = input.emitter else {
                             return Ok(not_delivered(&input, Some(reason)));
                         };
-                        return Ok(match self.refuse_key_of(input.trait_name, &trigger, emitter, &reason, &mut Vec::new()) {
-                            Err(refusal) => rejected(&input, refusal.to_string()),
+                        let refused = self.refuse_key_of(input.trait_name, &trigger, emitter, &reason, &mut Vec::new());
+                        let refusal = self.take_key_refusal();
+                        return Ok(match refused {
+                            Err(failure) => {
+                                let mut answer = rejected(&input, failure.to_string());
+                                if let (Some(refusal), Value::Object(fields)) = (refusal, &mut answer) {
+                                    fields.insert("refusal".into(), refusal);
+                                }
+                                answer
+                            }
                             Ok(payload) => {
                                 let mut answer = not_delivered(&input, Some(reason));
                                 if let Value::Object(fields) = &mut answer {
@@ -868,6 +876,7 @@ impl RuntimeKernel {
         let mut counted: Vec<(&'static str, usize)> = vec![
             ("sessionLives", session_lives),
             ("leftWaiting", left_waiting),
+            ("unmountedAdmissions", self.session_lives.unmounted_admission_count()),
             ("sessionThreads", session_threads),
             ("askerThreads", asker_threads),
             ("seamThreads", seam_threads),
@@ -950,6 +959,9 @@ impl RuntimeKernel {
         counted.extend([("ownerCallsOpen", calls_open), ("ownerCallersWaiting", callers_waiting), ("hostScopes", self.host_scope_count())]);
         counted.extend(self.session_lives.pending_tables());
         counted.push(("storeCallsOldestMs", self.store_calls.oldest_age_ms()));
+        counted.push(("ownerDecidedLegs", self.owner_decided_legs()));
+        counted.push(("yieldedTurns", self.yielded_turn_count()));
+        counted.push(("unitStepsPeak", usize::try_from(self.unit_steps_peak()).unwrap_or(usize::MAX)));
         counted
     }
 

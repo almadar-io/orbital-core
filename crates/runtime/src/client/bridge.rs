@@ -204,6 +204,7 @@ impl KernelBridge {
         handles: std::sync::Arc<crate::os_host::OsHandles>,
         on_event: std::sync::Arc<crate::native_host::StreamEvents>,
     ) -> Self {
+        self.kernel.set_os_anchors(handles.anchors.clone());
         let host = crate::native_host::NativeHost::new(
             std::sync::Arc::clone(&self.entities) as std::sync::Arc<dyn crate::entity_source::EntitySource>,
             secrets,

@@ -1042,6 +1042,7 @@ impl StrictOperator for ArrayRangeOp {
             let mut result = Vec::new();
             let mut current = *start;
             while if *step > 0 { current < *end } else { current > *end } {
+                crate::evaluator::steps::step()?;
                 result.push(Value::Int(current));
                 match current.checked_add(*step) {
                     Some(next) => current = next,
@@ -1065,11 +1066,13 @@ impl StrictOperator for ArrayRangeOp {
 
         if step > 0.0 {
             while current < end {
+                crate::evaluator::steps::step()?;
                 result.push(Value::Number(current));
                 current += step;
             }
         } else {
             while current > end {
+                crate::evaluator::steps::step()?;
                 result.push(Value::Number(current));
                 current += step;
             }
@@ -1292,7 +1295,15 @@ fn indexed<T: Send>(count: usize, f: impl Fn(usize) -> Result<T, OrbitalError> +
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
         use rayon::prelude::*;
-        let results: Vec<Result<T, OrbitalError>> = (0..count).into_par_iter().map(f).collect();
+        let shared = crate::evaluator::steps::share();
+        let results: Vec<Result<T, OrbitalError>> = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let _steps = crate::evaluator::steps::work(&shared);
+                f(i)
+            })
+            .collect();
+        crate::evaluator::steps::rejoin(shared);
         results.into_iter().collect()
     }
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]

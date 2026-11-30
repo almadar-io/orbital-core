@@ -264,6 +264,7 @@ impl RuntimeKernel {
         }
         let not_due = tick.at.as_ref().is_some_and(|at| !Self::instant_reached(at, &ctx, stamp.now));
 
+        let unit_steps = self.enter_unit_steps(trait_name, tick_name, entity_id);
         // Guard gates the tick exactly like the JS runtime — evaluated through the one
         // canonical evaluator, never a re-implemented predicate.
         let guard_fails = |guard: &SExpression| !matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true));
@@ -302,6 +303,7 @@ impl RuntimeKernel {
         *self.step.step_site.write() = Some((trait_name.to_string(), false));
         let executed = self.execute_effects_with_entity(&tick.effects, &ctx);
         *self.step.step_site.write() = None;
+        drop(unit_steps);
         let (effect_results, captured_entity_data, scopes) = executed?;
 
         // Effective entity = base entity with the tick's `set` fields merged in.

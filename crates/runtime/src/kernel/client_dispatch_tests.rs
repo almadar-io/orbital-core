@@ -1786,13 +1786,29 @@ fn control_a_listener_that_needs_the_server_itself_keeps_its_one_leg() {
     );
 }
 
+/// G-CROSS-862: `Mid` is server-run, so the host owns its state and decides the hop even when no step of the chain needs
+/// the server; `Deep` rides it. With `Mid` and `Deep` `[client]` nothing reaches a server-run trait and nothing is posted.
 #[test]
-fn control_a_client_chain_with_no_server_work_posts_nothing() {
+fn control_a_client_chain_with_no_server_work_still_posts_its_first_server_hop() {
     let (kernel, _collector) = client_kernel_with(client_chain_schema(false, false));
     let dispatch = kernel
         .dispatch_with_server_leg("App", "Asker", None, "CLICK", Value::Null, Some("tab-1"))
         .unwrap();
-    assert!(dispatch.server_legs.is_empty());
+    assert_eq!(
+        leg_shapes(&dispatch.server_legs),
+        vec![("GOT".to_string(), Some("Mid".to_string()), Some("Asker".to_string()))]
+    );
+    let mut schema = serde_json::to_value(client_chain_schema(false, false)).unwrap();
+    for t in schema["orbitals"][0]["traits"].as_array_mut().unwrap() {
+        if matches!(t["name"].as_str(), Some("Mid" | "Deep")) {
+            t["dispatch"] = serde_json::json!("client");
+        }
+    }
+    let (all_client, _collector) = client_kernel_with(from_json_value(&schema).unwrap());
+    let dispatch = all_client
+        .dispatch_with_server_leg("App", "Asker", None, "CLICK", Value::Null, Some("tab-1"))
+        .unwrap();
+    assert!(dispatch.server_legs.is_empty(), "{:?}", dispatch.server_legs);
 }
 
 /// The launchpad's CI board: `Board` (`[client]`) asks `Retry` (server, pure), which answers `ATTEMPT` back to `Board`;

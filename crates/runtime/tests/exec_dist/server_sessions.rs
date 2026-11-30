@@ -349,3 +349,94 @@ fn exec_dist_9_the_inputs_read_names_the_sessions_the_kernel_freed() {
     let read = done(server.start("Main", request("READ_ENDED", "tab-b", None)).unwrap());
     assert_eq!(name_in(&read), json!("tab-a"), "only the freed session is named; the live one (control) is not");
 }
+
+/// G-CROSS-706: a request but a mount naming a session this kernel never admitted (a tab left open across a restart) is
+/// refused as an ended session's request is, and makes nothing for it.
+#[test]
+#[ignore = "G-CROSS-706: refused once the owner rules on lifecycle-only mounts and client recovery"]
+fn g_cross_706_a_request_but_a_mount_for_a_session_this_kernel_never_saw_is_refused_and_makes_nothing() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let views = server.kernel().view_records_held();
+    let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("a never-seen session refuses a request");
+    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "the refused request made a frame");
+    assert_eq!(server.kernel().view_records_held(), views, "the refused request made a view record");
+    assert!(!server.kernel().trait_mounted("Editor"), "the refused request mounted a trait");
+}
+
+#[test]
+fn g_cross_706_control_a_mount_sets_up_a_fresh_session_and_a_request_then_runs() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+}
+
+#[test]
+#[ignore = "G-CROSS-706: refused once the owner rules on lifecycle-only mounts and client recovery"]
+fn g_cross_706_a_live_stream_alone_does_not_set_up_a_session() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let _stream = server.open_session_stream("tab-a");
+    let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("a reopened stream is no mount");
+    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()));
+}
+
+#[test]
+fn g_cross_706_control_a_stream_opened_before_the_first_mount_keeps_the_session() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let _stream = server.open_session_stream("tab-a");
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+}
+
+#[test]
+fn g_cross_706_control_a_request_naming_no_client_still_runs() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let mut programs = request("SET", "tab-a", Some("app"));
+    programs.client_id = None;
+    let response = done(server.start("Main", programs).unwrap());
+    assert!(response.success, "{:?}", response.error);
+}
+
+#[test]
+fn g_cross_706_control_a_mounted_live_session_still_runs_a_request() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+}
+
+#[test]
+fn g_cross_706_control_a_session_freed_by_its_host_keeps_refusing_until_a_mount() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    server.kernel().free_session("tab-a");
+    let refused = server.start("Main", request("LOOK", "tab-a", None)).expect_err("an ended session refuses a request");
+    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    done(server.start("Main", mount("tab-a", Some("kept"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("kept"));
+}
+
+#[test]
+#[ignore = "G-CROSS-706: refused once the owner rules on lifecycle-only mounts and client recovery"]
+fn g_cross_706_edge_another_clients_mount_sets_up_only_its_own_session() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    done(server.start("Main", mount("tab-b", None)).unwrap());
+    let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("tab-b's mount is not tab-a's");
+    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+}
+
+/// G-CROSS-706, until the owner rules: a never-seen session's request is still served, and the kernel counts it.
+#[test]
+fn g_cross_706_a_request_for_a_never_seen_session_is_admitted_today_and_counted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    assert_eq!(server.kernel().unmounted_admissions(), 0);
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    assert_eq!(server.kernel().unmounted_admissions(), 1, "the never-seen admission was not counted");
+    done(server.start("Main", request("LOOK", "tab-a", None)).unwrap());
+    done(server.start("Main", mount("tab-b", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-b", Some("cli"))).unwrap());
+    assert_eq!(server.kernel().unmounted_admissions(), 1, "an admitted or mounted session's request was counted");
+}

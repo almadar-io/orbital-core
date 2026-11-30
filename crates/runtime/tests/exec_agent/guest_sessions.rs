@@ -3259,3 +3259,191 @@ fn control_program_self_after_the_program_is_registered_again_answers_the_new_pr
     };
     assert_eq!((fields(&before), fields(&after)), (Some(1), Some(2)));
 }
+
+// EXEC-DIST-9 on a guest: a program/dispatch, program/tick or program/inputs naming a session runs or reads that client
+// session's instances; a deadline tick fires in the session that armed it; a refused keyed delivery answers its reason
+// as data, apart from the envelope id its text names, on a dispatch and a kernel/step alike.
+mod guest_named_session {
+    use super::*;
+
+    fn session_guest() -> serde_json::Value {
+        json!({
+            "name": "Sessions",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }, { "name": "dueAt", "type": "string" }] },
+                "traits": [
+                    { "name": "Ticker", "linkedEntity": "Cell",
+                      "ticks": [
+                          { "name": "beat", "interval": 0, "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] },
+                          { "name": "ring", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.n", ["+", "@entity.n", 10]]] }
+                      ],
+                      "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "stopped" }, { "name": "armed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT" },
+                            { "from": "idle", "to": "stopped", "event": "STOP" },
+                            { "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 0, "ms"]]] }
+                        ] } },
+                    { "name": "Src", "linkedEntity": "Cell",
+                      "emits": [{ "event": "SENT", "payloadSchema": [{ "name": "tag", "type": "string" }] }],
+                      "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["emit", "SENT", { "tag": "@payload.tag" }]] }] } },
+                    { "name": "Keyed", "linkedEntity": "Cell",
+                      "listens": [{ "event": "SENT", "triggers": "GOT", "source": { "kind": "trait", "trait": "Src" }, "key": "@payload.tag" }],
+                      "stateMachine": {
+                        "states": [{ "name": "waiting", "isInitial": true }, { "name": "got" }],
+                        "transitions": [{ "from": "waiting", "to": "got", "event": "GOT" }] } }
+                ],
+                "pages": [{ "name": "Home", "path": "/home", "traits": [{ "ref": "Ticker" }, { "ref": "Src" }, { "ref": "Keyed" }] }]
+            }]
+        })
+    }
+
+    /// The guest open under an opener whose `<event>` runs its effect, `ANSWERED` keeping the answer in `got`.
+    fn named(grants: serde_json::Value, effects: &[(&str, serde_json::Value)]) -> RuntimeKernel {
+        let mut transitions = vec![open_transition()];
+        for (event, effect) in effects {
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": event, "effects": [effect] }));
+        }
+        let kernel = opener_granted(serde_json::Value::Array(transitions), grants);
+        let program: Value = from_json_value(&json!({ "program": session_guest() })).unwrap();
+        kernel.dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        kernel
+    }
+
+    fn in_session(mut options: serde_json::Value, session: Option<&str>) -> serde_json::Value {
+        if let Some(session) = session {
+            options["session"] = json!(session);
+        }
+        options
+    }
+
+    fn dispatch(address: &str, payload: serde_json::Value, session: Option<&str>) -> serde_json::Value {
+        json!(["program/dispatch", address, payload, in_session(json!({ "guest": "@entity.guest", "emit": emit() }), session)])
+    }
+
+    fn tick(session: Option<&str>) -> serde_json::Value {
+        json!(["program/tick", in_session(json!({ "guest": "@entity.guest", "emit": emit() }), session)])
+    }
+
+    fn read(session: Option<&str>) -> serde_json::Value {
+        json!(["program/inputs", in_session(json!({ "state": "G", "frames": true, "guest": "@entity.guest", "emit": emit() }), session)])
+    }
+
+    fn ticker(kernel: &RuntimeKernel, event: &str) -> serde_json::Value {
+        let got = run(kernel, event)["got"].clone();
+        got["state"]["traits"]
+            .as_array()
+            .and_then(|all| all.iter().find(|t| t["trait"] == "Ticker").cloned())
+            .unwrap_or_else(|| panic!("{event} read no Ticker: {got}"))
+    }
+
+    fn n(row: &serde_json::Value) -> f64 {
+        row["entity"]["n"].as_f64().unwrap_or(0.0)
+    }
+
+    #[test]
+    fn a_guest_dispatch_naming_a_session_steps_that_sessions_instance_and_names_its_owner() {
+        let kernel = named(serde_json::Value::Null, &[
+            ("STOP_S1", dispatch("G.Ticker.STOP", json!({}), Some("s1"))),
+            ("READ_S1", read(Some("s1"))),
+            ("READ", read(None)),
+        ]);
+        let got = run(&kernel, "STOP_S1")["got"].clone();
+        let moved = &got["outcomes"][0];
+        assert_eq!(
+            (moved["to"].as_str(), moved["ownerId"].as_str(), moved["session"].as_str()),
+            (Some("stopped"), Some("session:s1"), Some("s1")),
+            "{got}"
+        );
+        assert_eq!(ticker(&kernel, "READ_S1")["state"], "stopped", "s1's instance moved");
+        assert_eq!(ticker(&kernel, "READ")["state"], "idle", "the program session's instance did not");
+    }
+
+    #[test]
+    fn control_a_guest_dispatch_naming_no_session_answers_as_before() {
+        let kernel = named(serde_json::Value::Null, &[("STOP", dispatch("G.Ticker.STOP", json!({}), None)), ("READ", read(None))]);
+        let got = run(&kernel, "STOP")["got"].clone();
+        let moved = &got["outcomes"][0];
+        assert_eq!(moved["to"], "stopped", "{got}");
+        assert!(moved.get("ownerId").is_none() && moved.get("session").is_none(), "{got}");
+        assert_eq!(ticker(&kernel, "READ")["state"], "stopped", "{got}");
+    }
+
+    #[test]
+    fn a_tick_pass_naming_a_session_ticks_that_sessions_instance_and_its_ran_row_names_it() {
+        let kernel = named(serde_json::Value::Null, &[("TICK_S2", tick(Some("s2"))), ("READ_S2", read(Some("s2"))), ("READ", read(None))]);
+        let passes = [run(&kernel, "TICK_S2")["got"].clone(), run(&kernel, "TICK_S2")["got"].clone()];
+        assert!(
+            passes.iter().any(|got| got["ran"] == json!([{ "trait": "Ticker", "tick": "beat", "rows": [""], "session": "s2" }])),
+            "{passes:?}"
+        );
+        assert!(
+            passes.iter().flat_map(|got| got["outcomes"].as_array().cloned().unwrap_or_default()).all(|moved| moved["ownerId"] == "session:s2"),
+            "{passes:?}"
+        );
+        assert!(n(&ticker(&kernel, "READ_S2")) >= 1.0, "s2's instance ticked");
+        assert_eq!(n(&ticker(&kernel, "READ")), 0.0, "the program session's instance did not");
+    }
+
+    #[test]
+    fn a_deadline_tick_fires_in_the_session_that_armed_it_and_its_ran_row_names_that_session() {
+        let kernel = named(serde_json::Value::Null, &[
+            ("ARM_S1", dispatch("G.Ticker.ARM", json!({}), Some("s1"))),
+            ("STOP_S2", dispatch("G.Ticker.STOP", json!({}), Some("s2"))),
+            ("TICK", tick(None)),
+            ("READ_S1", read(Some("s1"))),
+            ("READ_S2", read(Some("s2"))),
+        ]);
+        run(&kernel, "ARM_S1");
+        run(&kernel, "STOP_S2");
+        let got = run(&kernel, "TICK")["got"].clone();
+        assert!(
+            got["ran"].as_array().is_some_and(|ran| ran.contains(&json!({ "trait": "Ticker", "tick": "ring", "rows": [""], "session": "s1" }))),
+            "{got}"
+        );
+        assert_eq!(n(&ticker(&kernel, "READ_S1")), 10.0, "the row s1 armed fired there");
+        assert_eq!(n(&ticker(&kernel, "READ_S2")), 0.0, "s2 armed nothing");
+    }
+
+    #[test]
+    fn a_refused_keyed_delivery_answers_its_reason_as_data_on_a_dispatch_and_a_step_alike() {
+        let request = json!({ "trait": "Keyed", "from": "waiting", "delivery": { "at": 0 }, "payload": { "tag": "" }, "emitter": "Src" });
+        let kernel = named(json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }), &[
+            ("SEND", dispatch("G.Src.SEND", json!({ "tag": "" }), None)),
+            ("STEP", json!(["set", "@entity.got", ["kernel/step", "@entity.guest", request]])),
+        ]);
+        let reason = json!({ "code": "key-invalid", "trait": "Keyed", "event": "GOT" });
+        let refused = run(&kernel, "SEND")["refused"].clone();
+        assert_eq!(refused["errors"], json!([reason.clone()]), "{refused}");
+        assert!(refused["error"].as_str().is_some_and(|text| text.contains("envelope")), "the text a user sees is kept: {refused}");
+        let stepped = run(&kernel, "STEP")["got"].clone();
+        assert_eq!(stepped["refusal"], reason, "{stepped}");
+        assert!(stepped["rejected"].as_str().is_some_and(|text| text.contains("envelope")), "{stepped}");
+    }
+
+    #[test]
+    fn control_a_delivery_with_a_key_answers_no_refusal() {
+        let kernel = named(serde_json::Value::Null, &[("SEND", dispatch("G.Src.SEND", json!({ "tag": "a" }), None))]);
+        let after = run(&kernel, "SEND");
+        assert!(after["refused"].is_null(), "{after}");
+    }
+
+    #[test]
+    fn edge_a_session_that_is_not_text_or_names_no_state_read_is_refused() {
+        let mut bad_tick = tick(None);
+        bad_tick[1]["session"] = json!(7);
+        let kernel = named(serde_json::Value::Null, &[
+            ("TICK", bad_tick),
+            ("READ", json!(["program/inputs", { "owners": true, "session": "s1", "guest": "@entity.guest", "emit": emit() }])),
+        ]);
+        let refused = run(&kernel, "TICK")["refused"].to_string();
+        assert!(refused.contains("session"), "{refused}");
+        let refused = run(&kernel, "READ")["refused"].to_string();
+        assert!(refused.contains("state"), "{refused}");
+    }
+}

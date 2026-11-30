@@ -298,6 +298,51 @@ fn a_nested_in_place_dispatch_whose_store_driver_defers_gets_the_drivers_reply()
     assert_eq!(nested, Some(Ok(Some("seen".to_string()))), "the nested dispatch's store ask did not wait for its driver's deferred reply (driver deferred: {driver_deferred})");
 }
 
+/// `Outer`'s `ASK` in the program session on a thread of its own, its `call-service` answered in place by a nested
+/// `LOOK` on the program's kernel: the outer's end and what the nested `LOOK` ended with.
+fn nested_program_look_on_a_thread(served: &Served) -> Receiver<(Result<(), String>, Option<Looked>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
+    std::thread::spawn(move || {
+        let scope = sink.begin_dispatch();
+        let nested = RefCell::new(None);
+        let held = std::cell::Cell::new(None);
+        let outer = kernel
+            .start_dispatch("Outer", None, "ASK", Value::Null, None, None)
+            .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, request)));
+        drop(scope);
+        let _ = tx.send((outer.map(|_| ()).map_err(|e| e.to_string()), nested.into_inner()));
+    });
+    rx
+}
+
+// EXEC-STORE-4 / EXEC-CONC-10 (owner 2026-11-30 night, Q2): a dispatch nested in place on the program's kernel holds the
+// lane its store driver's deferred reply needs, so it cannot wait: it fails loudly naming the edge (`NestedCrossing`)
+// instead of quietly answering its ask "sent no reply".
+#[test]
+fn a_dispatch_nested_in_place_on_the_program_kernel_whose_store_driver_defers_fails_naming_the_edge() {
+    let served = served_answering_calls();
+    let asker = nested_program_look_on_a_thread(&served);
+    let (outer, nested) = match asker.recv_timeout(BOUND) {
+        Ok(done) => done,
+        Err(_) => {
+            let completer = complete_on_a_thread(&served, deferred(&served));
+            let done = asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the outer dispatch is still blocked {BOUND:?} after its nested driver's ask completed"));
+            completer.join().unwrap();
+            done
+        }
+    };
+    assert_eq!(outer, Ok(()), "the outer dispatch ran to its end (nested: {nested:?})");
+    match nested {
+        Some(Err(text)) => {
+            assert!(text.contains("nested in place on program"), "the nested dispatch did not fail as a nested crossing: {text}");
+            assert!(text.contains("store driver Rows"), "the refusal does not name the store driver it could not wait for: {text}");
+            assert!(text.contains("Desk"), "the refusal does not name the asking trait: {text}");
+        }
+        other => panic!("the nested dispatch on the program's kernel did not fail naming its edge: {other:?}"),
+    }
+}
+
 // Control: the same ask from an outermost dispatch in the same session parks until the driver replies.
 #[test]
 fn control_an_outermost_dispatchs_store_ask_parks_until_the_driver_replies_from_deferred_work() {

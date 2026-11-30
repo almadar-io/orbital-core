@@ -740,6 +740,7 @@ operator_dispatch! {
 /// Core expression evaluator - used by operators. The kernel trusts validated types: an operator raises where it
 /// reads an argument of the wrong kind, and no per-argument signature check runs here.
 pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
+    super::steps::step()?;
     if super::trace::is_active() {
         return super::trace::step(expr, ctx, eval_node);
     }

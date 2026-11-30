@@ -88,23 +88,40 @@ fn machine_entry(def: &TraitDefinition) -> (Value, Value) {
     (Value::array(states), Value::array(transitions))
 }
 
+/// `payload` with each of `params` it does not carry itself.
+fn with_params(params: Value, payload: Value) -> Value {
+    match (params, payload) {
+        (Value::Object(params), Value::Object(mut own)) => {
+            for (key, value) in params.iter() {
+                if !own.contains_key(key) {
+                    own.insert(key.clone(), value.clone());
+                }
+            }
+            Value::Object(own)
+        }
+        (params @ Value::Object(_), Value::Null) => params,
+        (_, payload) => payload,
+    }
+}
+
 impl RuntimeKernel {
     fn page_session_key(&self) -> Arc<str> {
         self.thread_session()
             .unwrap_or_else(|| Arc::from(PROGRAM_SESSION))
     }
 
-    /// This thread's session opened `page` by a route mount.
-    pub(super) fn record_session_page(&self, page: &str) {
+    /// This thread's session opened `page` by a route mount of `route`: the session keeps both, and the route's params.
+    pub(super) fn record_session_page(&self, page: &str, route: &str) {
         let session = self.page_session_key().to_string();
-        self.sessions.pages.write().insert(session, Arc::from(page));
+        let opened = super::dispatch_scope::SessionPage { page: Arc::from(page), route: Arc::from(route), params: self.route_mount_payload(route) };
+        self.sessions.pages.write().insert(session, opened);
     }
 
     /// This thread's session opened `route` by a route mount: record the page it resolves to. A browser kernel calls it
     /// for the route mounts it runs itself, whose `$MOUNT` its host delivers (EXEC-SEED-7).
     pub fn record_route_page(&self, route: &str) -> Result<(), String> {
         if let Some(page) = self.page_circuit(None, Some(route))?.page {
-            self.record_session_page(&page);
+            self.record_session_page(&page, route);
         }
         Ok(())
     }
@@ -115,7 +132,53 @@ impl RuntimeKernel {
             .pages
             .read()
             .get(&*self.page_session_key())
-            .cloned()
+            .map(|opened| Arc::clone(&opened.page))
+    }
+
+    /// The route this thread's session last opened a page by.
+    pub fn session_route(&self) -> Option<Arc<str>> {
+        self.sessions
+            .pages
+            .read()
+            .get(&*self.page_session_key())
+            .map(|opened| Arc::clone(&opened.route))
+    }
+
+    /// The payload a mount or lifecycle request runs with and is checked against (EXEC-SEED-7, EXEC-DIST-15): the params
+    /// of the route it names; for one naming no route, the params this session opened its page with, when it targets a
+    /// trait of that page. A key the payload carries wins. Any other request's payload is its own.
+    pub fn request_payload(&self, request: &EventRequest, payload: Value) -> Value {
+        let mounting = request.mount.as_ref().is_some_and(|seeds| !seeds.is_empty());
+        if !mounting && crate::effects::response::LifecycleEvent::parse(&request.event).is_none() {
+            return payload;
+        }
+        let params = match request.route.as_deref() {
+            Some(route) => self.route_mount_payload(route),
+            None => self.opened_page_params(request),
+        };
+        with_params(params, payload)
+    }
+
+    /// The params this session opened its page with, when `request` targets a trait of that page.
+    fn opened_page_params(&self, request: &EventRequest) -> Value {
+        let Some(opened) = self.sessions.pages.read().get(&*self.page_session_key()).cloned() else {
+            return Value::Null;
+        };
+        let Ok(circuit) = self.page_circuit(Some(&*opened.page), None) else {
+            return Value::Null;
+        };
+        let mut targets = request
+            .mount
+            .iter()
+            .flatten()
+            .map(|seed| seed.r#trait.as_str())
+            .chain(request.target_trait.as_deref())
+            .chain(request.traits.iter().flatten().map(|t| t.r#trait.as_str()));
+        if targets.any(|target| circuit.traits.iter().any(|t| t == target)) {
+            opened.params
+        } else {
+            Value::Null
+        }
     }
 
     fn boot_traits(&self) -> Vec<String> {

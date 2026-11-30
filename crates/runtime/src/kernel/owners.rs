@@ -131,7 +131,34 @@ pub(crate) enum OwnerMessage {
     /// A tick timer's pass, the program's own work (P-058 P5-2): run as the timer's thread ran it, at most one queued or
     /// running per kernel.
     TickPass(TickPassFn, TickPassTicket),
+    /// The rest of a cascade this owner's turn yielded (P5-1b): at the front of its mailbox, never refused by the bound.
+    Continue(Box<YieldedTurn>),
 }
+
+pub use super::scheduler::UNITS_PER_TURN;
+
+/// The rest of a cascade whose scheduler turn spent its budget at a unit boundary (P5-1b): it runs as its owner's next
+/// turn, ahead of the owner's other mail, so the dispatch stays one dispatch. Dropped unrun (its owner's mailbox or
+/// kernel went, its session ended, a panic), what the runner holds for it ends the dispatch with an error to whoever
+/// waits.
+pub struct YieldedTurn {
+    pub(crate) continuation: crate::resumable::DispatchContinuation,
+    /// What the runner keeps for the rest of the dispatch: its scope (so its keyed asks' completions stay postponed) and
+    /// what its end reports.
+    pub(crate) held: Box<dyn std::any::Any + Send>,
+    /// `<trait>:<event>` of the message that began the cascade, or `store-pass:<key>`: its schedule point's tail.
+    pub(crate) what: String,
+}
+
+impl YieldedTurn {
+    /// Whether the session the cascade runs for has ended: the rest of it is dropped, as a message to an ended owner is.
+    fn session_ended(&self, kernel: &RuntimeKernel) -> bool {
+        self.continuation.run.session().is_some_and(|session| kernel.session_ended(session))
+    }
+}
+
+/// The store call a driver's pass answers, carried through the runner that drives the pass.
+pub struct PassCall(pub(crate) super::store_park::StoreCall);
 
 /// What a host's tick timer runs once per firing: its whole tick pass.
 pub type TickPassFn = Arc<dyn Fn() + Send + Sync>;
@@ -199,6 +226,7 @@ impl OwnerMessage {
             OwnerMessage::Completion(completion) => format!("message:completion:{}:{}", completion.kind.as_str(), completion.key),
             OwnerMessage::Call(unit, _) => format!("message:call:{}:{}", unit.trait_name(), unit.event()),
             OwnerMessage::TickPass(..) => "message:tick-pass".to_string(),
+            OwnerMessage::Continue(turn) => format!("message:continue:{}", turn.what),
         }
     }
 }
@@ -393,6 +421,16 @@ pub trait OwnerRunner: Send + Sync {
     /// Drive the one unit another owner called this kernel for to its end, its asks answered in the scope `caller` the
     /// caller's host opened for the caller's dispatch, or as the program's own work when the caller has none.
     fn run_called(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, caller: Option<&HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>;
+    /// Drive a store driver's pass on its frame's turn and end it (P5-1b): a runner that bounds turns may yield it to the
+    /// frame's next turn instead. By default it runs to its end.
+    fn drive_store_pass(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, call: PassCall) {
+        kernel.finish_driver_pass(&call.0, self.run_store_pass(kernel, progress));
+    }
+    /// Run the next turn of a cascade a turn of this runner yielded. A runner that never yields gets none; one it gets
+    /// anyway is dropped, which ends its dispatch.
+    fn continue_turn(&self, _kernel: &RuntimeKernel, turn: YieldedTurn) {
+        drop(turn);
+    }
 }
 
 thread_local! {
@@ -609,6 +647,8 @@ struct FrameMailbox {
 pub(crate) enum FrameMessage {
     Pass(Box<super::store_park::DriverPass>),
     Completion(OwnerCompletion),
+    /// The rest of the frame's pass, which its turn yielded (P5-1b): at the front of the frame's mailbox.
+    Continue(Box<YieldedTurn>),
 }
 
 /// A store ask frame's mailbox held by the thread running its driver's pass in place; dropping it lets a worker drain
@@ -703,6 +743,38 @@ impl OwnerPool {
         };
         if start {
             self.start(to);
+        }
+    }
+
+    /// Put `turn` at the front of `to`'s mailbox, past its bound: it is not new mail but the rest of the message in hand.
+    fn send_front(self: &Arc<Self>, to: Option<usize>, turn: Box<YieldedTurn>) {
+        let start = {
+            let mut held = self.mailbox(to).queue.lock();
+            held.0.push_front(OwnerMessage::Continue(turn));
+            !std::mem::replace(&mut held.1, true)
+        };
+        if start {
+            self.start(to);
+        }
+    }
+
+    /// Put `turn` at the front of `frame`'s mailbox, past its bound.
+    fn send_frame_front(self: &Arc<Self>, frame: &str, turn: Box<YieldedTurn>) {
+        let start = {
+            let mut frames = self.frames.lock();
+            match frames.iter_mut().find(|held| held.frame == frame) {
+                Some(held) => {
+                    held.queue.push_front(FrameMessage::Continue(turn));
+                    !held.held && !std::mem::replace(&mut held.queued, true)
+                }
+                None => {
+                    frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::from([FrameMessage::Continue(turn)]), held: false, queued: true });
+                    true
+                }
+            }
+        };
+        if start {
+            self.start_frame(frame);
         }
     }
 
@@ -805,6 +877,7 @@ impl OwnerPool {
         let what = match &run {
             FrameMessage::Pass(_) => "pass".to_string(),
             FrameMessage::Completion(completion) => format!("completion:{}:{}", completion.kind.as_str(), completion.key),
+            FrameMessage::Continue(turn) => format!("continue:{}", turn.what),
         };
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, message = %what, bound = MAILBOX_BOUND, "a store frame's mailbox is full: the message is refused");
         if let (FrameMessage::Pass(pass), Some(program)) = (run, self.program.upgrade()) {
@@ -891,6 +964,7 @@ impl OwnerPool {
         let (point, call) = match &next {
             FrameMessage::Pass(pass) => (format!("frame:{frame}:pass"), Some(pass.call.clone())),
             FrameMessage::Completion(completion) => (format!("frame:{frame}:completion:{}:{}", completion.kind.as_str(), completion.key), None),
+            FrameMessage::Continue(turn) => (format!("frame:{frame}:continue:{}", turn.what), None),
         };
         let ran = contained(|| {
             let _in_message = StepsInPlace::enter();
@@ -898,13 +972,21 @@ impl OwnerPool {
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             kernel.schedule_note(&point);
             match next {
-                FrameMessage::Pass(pass) => kernel.run_driver_pass(*pass, &*runner),
+                FrameMessage::Pass(pass) => {
+                    let _turn = super::scheduler::TurnBudget::arm(UNITS_PER_TURN);
+                    kernel.run_driver_pass(*pass, &*runner)
+                }
                 FrameMessage::Completion(completion) => runner.run_completion(&kernel, completion, true),
+                FrameMessage::Continue(turn) => {
+                    let _turn = super::scheduler::TurnBudget::arm(UNITS_PER_TURN);
+                    runner.continue_turn(&kernel, *turn)
+                }
             }
         });
         if let Err(cause) = ran {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, message = %point, cause = %cause, "crashed: a store frame's message panicked; it is dropped and the frame's mailbox goes on");
-            if let Some(call) = call {
+            // A pass that panicked inside its runner's turn was already failed when the turn's hold dropped.
+            if let Some(call) = call.filter(|call| !call.ready()) {
                 kernel.fail_driver_pass(&call, crate::resumable::DispatchError::Kernel(KernelError::Internal(format!("crashed: store driver pass for ask {} panicked: {cause}", call.key()))));
             }
         }
@@ -982,7 +1064,18 @@ impl OwnerPool {
             kernel.schedule_note(&next.point());
             // A completion sets its own scope from who asked; every other message is nobody's answer.
             let _detached = (!matches!(next, OwnerMessage::Completion(_))).then(DetachedScope::enter);
+            // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b);
+            // a called unit is one unit and a completion's route is driven whole.
+            let _turn = matches!(next, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_)).then(|| super::scheduler::TurnBudget::arm(UNITS_PER_TURN));
             let started = match next {
+                OwnerMessage::Continue(turn) => {
+                    if turn.session_ended(kernel) {
+                        tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of a cascade for an ended session dropped");
+                        return;
+                    }
+                    runner.continue_turn(kernel, *turn);
+                    return;
+                }
                 OwnerMessage::Completion(completion) => {
                     runner.run_completion(kernel, completion, true);
                     return;
@@ -1093,6 +1186,33 @@ impl RuntimeKernel {
             }
             None => Err(run),
         }
+    }
+
+    /// The rest of a cascade this kernel's turn yielded runs as this owner's next turn, ahead of its other mail (P5-1b).
+    /// Answered back when no owners are served: it goes on where it is.
+    pub(crate) fn continue_owner_turn(&self, turn: YieldedTurn) -> Result<(), YieldedTurn> {
+        let Some(pool) = self.owners.get() else { return Err(turn) };
+        pool.send_front(self.owner_index, Box::new(turn));
+        Ok(())
+    }
+
+    /// The rest of store ask `frame`'s pass, which its turn yielded, runs as the frame's next turn (P5-1b).
+    pub(crate) fn continue_frame_turn(&self, frame: &str, turn: YieldedTurn) -> Result<(), YieldedTurn> {
+        let Some(pool) = self.owners.get() else { return Err(turn) };
+        pool.send_frame_front(frame, Box::new(turn));
+        Ok(())
+    }
+
+    /// The yielded cascades waiting for their owner's or frame's next turn.
+    pub(crate) fn yielded_turn_count(&self) -> usize {
+        self.owners.get().map_or(0, |pool| {
+            let owners: usize = std::iter::once(&pool.program_mailbox)
+                .chain(pool.mailboxes.iter())
+                .map(|mailbox| mailbox.queue.lock().0.iter().filter(|message| matches!(message, OwnerMessage::Continue(_))).count())
+                .sum();
+            let frames: usize = pool.frames.lock().iter().map(|held| held.queue.iter().filter(|message| matches!(message, FrameMessage::Continue(_))).count()).sum();
+            owners + frames
+        })
     }
 
     /// Run the first pass of a store ask's driver as the first message of the ask's frame mailbox (EXEC-STORE-4), so every

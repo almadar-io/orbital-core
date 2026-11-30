@@ -520,6 +520,68 @@ pub(crate) fn run_session(
     Ok(answer)
 }
 
+/// The client session a `program/dispatch`, `program/tick` or `program/inputs` names in its options (EXEC-DIST-9):
+/// absent, the program session.
+pub(super) fn session_option(options: Option<&Value>, op: &str) -> Result<Option<String>, AgentPortFailure> {
+    let Some(Value::Object(options)) = options else {
+        return Ok(None);
+    };
+    match options.get("session") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) if !name.is_empty() => Ok(Some(name.to_string())),
+        Some(_) => Err(failure(format!("{op}: session names a client session, as non-empty text"))),
+    }
+}
+
+/// The outcomes of one tick firing on a guest with no host.
+fn ticked(
+    progress: Result<crate::resumable::Progress<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError>,
+    trait_name: &str,
+    tick: &str,
+) -> Result<crate::resumable::DispatchOutcomes, AgentPortFailure> {
+    match progress {
+        Ok(crate::resumable::Progress::Done(done)) => Ok(done),
+        Ok(crate::resumable::Progress::Await { .. }) => Err(failure(format!(
+            "program/tick: tick {tick} of {trait_name} asked a host, and this guest has none"
+        ))),
+        Err(error) => Err(failure(format!("program/tick: tick {tick} of {trait_name}: {error}"))),
+    }
+}
+
+/// One `ran` row of a guest tick pass: the tick, the rows it ran over and the session it ran in, when one.
+fn ran_row(trait_name: String, tick: String, rows: Vec<Value>, session: Option<&str>) -> Value {
+    let mut row = ValueMap::from_iter([
+        ("trait".to_string().into(), Value::string(trait_name)),
+        ("tick".to_string().into(), Value::string(tick)),
+        ("rows".to_string().into(), Value::array(rows)),
+    ]);
+    if let Some(session) = session {
+        row.insert("session".into(), Value::string(session.to_string()));
+    }
+    Value::object(row)
+}
+
+/// Each outcome of a guest answer with the session it stepped in and its owner id (EXEC-CONC-10): `session:<id>` for a
+/// session trait's instance, a keyed row's `<trait>#<row>`, else the trait.
+fn stamp_owner_ids(answer: &mut Value, outcomes: &[(String, ProcessEventResult)], sessions: &[Option<Arc<str>>]) {
+    let Value::Object(fields) = answer else { return };
+    let Some(Value::Array(moved)) = fields.get_mut("outcomes") else { return };
+    for ((record, (trait_name, result)), session) in moved.iter_mut().zip(outcomes).zip(sessions) {
+        let Value::Object(record) = record else { continue };
+        let row = crate::process_result::public_entity_id(&result.entity_id);
+        let id = match (record.get("owner").and_then(Value::as_str), session) {
+            (Some("session"), Some(session)) => format!("session:{session}"),
+            (Some("session"), None) => "session".to_string(),
+            (Some("row"), _) if !row.is_empty() && row != super::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
+            _ => trait_name.clone(),
+        };
+        if let Some(session) = session {
+            record.insert("session".into(), Value::string(session.to_string()));
+        }
+        record.insert("ownerId".into(), Value::string(id));
+    }
+}
+
 /// `options.entityId` of a `program/dispatch` into a guest: the keyed row its delivery steps (EXEC-STEP-1a); absent or
 /// empty, the target's default row.
 fn guest_row(args: &[Value]) -> Result<Option<String>, AgentPortFailure> {
@@ -2007,6 +2069,9 @@ impl RuntimeKernel {
         }
         // A `.lolo` leg's begin and finish name the leg or held completion they open or answer, not an address.
         if let Some(Value::Object(options)) = args.get(2) {
+            if options.contains_key("lolo") && options.contains_key("session") {
+                return Err(failure("program/dispatch: a leg names its client (clientId), not a session"));
+            }
             if options.get("plain").and_then(Value::as_bool) == Some(true) && options.contains_key("lolo") {
                 return self.plain_leg(&session, args, options);
             }
@@ -2159,6 +2224,12 @@ impl RuntimeKernel {
         let guest = &session.kernel;
         let keyed = self.io.keyed_call();
         let reply = guest_reply(args, &payload, keyed)?;
+        let viewer = session_option(args.get(2), "program/dispatch")?;
+        if viewer.is_some() && (keyed || session.grants.is_some() || session.host.is_some() || leg.is_some()) {
+            return Err(failure(
+                "program/dispatch: session names the client session an unkeyed dispatch into a guest with no host runs in",
+            ));
+        }
         if keyed || session.grants.is_some() {
             if keyed {
                 self.may_spawn_guest("program/dispatch")?;
@@ -2201,21 +2272,28 @@ impl RuntimeKernel {
             _ => false,
         };
         let _cost = cost.then(RuntimeKernel::cost_scope);
+        let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         for trait_name in &targets {
             let ran = match &session.host {
-                Some(host) => host.dispatch(trait_name, row.as_deref(), event, payload.clone()),
-                None => guest
+                Some(host) => host
                     .dispatch(trait_name, row.as_deref(), event, payload.clone())
-                    .map_err(|e| e.to_string()),
-            }
-            .map_err(|e| failure(format!("program/dispatch: {e}")))?;
+                    .map_err(|e| failure(format!("program/dispatch: {e}")))?,
+                // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
+                None => {
+                    guest.take_key_refusal();
+                    guest.dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
+                        error: format!("program/dispatch: {e}"),
+                        errors: guest.take_key_refusal().into_iter().collect(),
+                    })?
+                }
+            };
             outcomes.extend(ran);
         }
         let seed_trait = targets.first().cloned().unwrap_or_default();
         let embedded = session.route.read().embedded.clone();
         let orbitals = painter_orbitals(guest, &outcomes);
-        Ok(guest_answer(
+        let mut answer = guest_answer(
             &session.kernel,
             &orbitals,
             None,
@@ -2226,27 +2304,37 @@ impl RuntimeKernel {
             event,
             None,
             &[],
-        ))
+        );
+        if let Some(name) = viewer.as_deref() {
+            let stepped_in: Arc<str> = Arc::from(name);
+            stamp_owner_ids(&mut answer, &outcomes, &vec![Some(stepped_in); outcomes.len()]);
+        }
+        Ok(answer)
     }
 
     /// `program/tick { guest }`: one tick pass of a guest with no host of its own, on the asking step's clock: each tick
     /// its clock finds due and its kernel runs ([`RuntimeKernel::tick_runs`]) runs over its rows as a host's tick does,
     /// its asks failing in place. The first pass only starts the clock, as a host's does. A hosted guest's ticks are
-    /// its host's (`program/live { kind: "guest" }`), so it is refused.
-    pub(super) fn tick_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
+    /// its host's (`program/live { kind: "guest" }`), so it is refused. With `session` the pass runs in that client
+    /// session (an interval tick of a session trait steps that session's instance); a deadline tick's due rows fire each
+    /// in the session that armed it (EXEC-TICK-9), and each `ran` row names the session it ran in when it has one.
+    pub(super) fn tick_guest(&self, args: &[Value], handle: &Value) -> Result<Value, AgentPortFailure> {
         let session = self.guest(handle, "program/tick")?;
         if session.host.is_some() {
             return Err(failure(
                 "program/tick: a hosted guest is ticked by its host (program/live { kind: \"guest\" }); { guest } ticks a guest with no host of its own",
             ));
         }
+        let viewer: Option<Arc<str>> = session_option(args.first(), "program/tick")?.map(Arc::from);
         let now_ms = (*self.step.dispatch_now.read()).unwrap_or_else(|| self.clock_now()).max(0.0) as u64;
-        let mut due = session.ticks.lock().due(now_ms, crate::tick_clock::Calendar::local_now);
+        let interval = session.ticks.lock().due(now_ms, crate::tick_clock::Calendar::local_now);
         let guest = &session.kernel;
-        due.extend(guest.due_deadline_ticks());
+        let deadlines = guest.due_deadline_ticks();
+        let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
         let mut ran = Vec::new();
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
-        for (trait_name, tick) in due {
+        let mut stepped_in: Vec<Option<Arc<str>>> = Vec::new();
+        for (trait_name, tick) in interval {
             if !guest.tick_runs(&trait_name, &tick) {
                 continue;
             }
@@ -2260,25 +2348,47 @@ impl RuntimeKernel {
                 .into_iter()
                 .map(|row| Value::string(row.entity_id.unwrap_or_default()))
                 .collect::<Vec<_>>();
-            match guest.start_dispatch_tick(&trait_name, None, &tick) {
-                Ok(super::resumable::Progress::Done(done)) => outcomes.extend(done),
-                Ok(super::resumable::Progress::Await { .. }) => {
-                    return Err(failure(format!(
-                        "program/tick: tick {tick} of {trait_name} asked a host, and this guest has none"
-                    )))
-                }
-                Err(error) => return Err(failure(format!("program/tick: tick {tick} of {trait_name}: {error}"))),
+            let done = ticked(guest.start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
+            stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
+            outcomes.extend(done);
+            ran.push(ran_row(trait_name, tick, rows, viewer.as_deref()));
+        }
+        // A deadline tick's due rows fire each in the session that armed it (EXEC-TICK-9), one run per session.
+        for (trait_name, tick) in deadlines {
+            if !guest.tick_runs(&trait_name, &tick) {
+                continue;
             }
-            ran.push(Value::object(ValueMap::from_iter([
-                ("trait".to_string().into(), Value::string(trait_name)),
-                ("tick".to_string().into(), Value::string(tick)),
-                ("rows".to_string().into(), Value::array(rows)),
-            ])));
+            let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
+            for (armed, state_entity, row) in guest.take_due_rows(&trait_name, &tick) {
+                match by_session.iter_mut().find(|(held, _)| *held == armed) {
+                    Some((_, rows)) => rows.push((state_entity, row)),
+                    None => by_session.push((armed, vec![(state_entity, row)])),
+                }
+            }
+            for (armed, rows) in by_session {
+                let done = {
+                    let _owner = match &armed {
+                        Some(armed) => guest.enter_session(armed),
+                        None => guest.enter_program_session(),
+                    };
+                    ticked(guest.start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
+                };
+                stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));
+                outcomes.extend(done);
+                let rows = rows
+                    .into_iter()
+                    .map(|(_, row)| Value::string(if row == super::RUNTIME_SINGLETON { String::new() } else { row }))
+                    .collect::<Vec<_>>();
+                ran.push(ran_row(trait_name.clone(), tick.clone(), rows, armed.as_deref()));
+            }
         }
         let embedded = session.route.read().embedded.clone();
         let orbitals = painter_orbitals(guest, &outcomes);
         let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
         let mut answer = guest_answer(guest, &orbitals, None, None, &embedded, &outcomes, &seed_trait, "", None, &[]);
+        if viewer.is_some() {
+            stamp_owner_ids(&mut answer, &outcomes, &stepped_in);
+        }
         if let Value::Object(fields) = &mut answer {
             fields.insert("ran".into(), Value::array(ran));
         }
@@ -2363,6 +2473,7 @@ impl RuntimeKernel {
                 other => other.clone(),
             })
             .collect();
+        let (own, viewer) = super::agent_ports::inputs_session(&own)?;
         let reflection = orbital_core_base::agent_ports::plan_inputs(
             &own,
             &guest.external_inputs(),
@@ -2370,7 +2481,10 @@ impl RuntimeKernel {
             None,
             "",
         )?;
-        let mut answer = guest.with_runtime_reads(reflection, &own)?;
+        let mut answer = {
+            let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
+            guest.with_runtime_reads(reflection, &own)?
+        };
         if let Some(asked) = environment {
             answer = self.with_guest_environment(answer, &session, &asked)?;
         }

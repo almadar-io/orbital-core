@@ -46,7 +46,14 @@ pub struct KernelConfig {
     /// The rows of `[runtime]` entities live in the kernel's own memory and are never a host ask (the server role
     /// that answers its I/O through `Progress::Await`). `false` (the default) leaves them to the entity source.
     pub runtime_rows_in_kernel: bool,
+
+    /// The evaluation steps one unit (a trait's step, a render, a repaint pass) may take before it fails.
+    pub step_budget: u64,
 }
+
+/// No step, codec render or lint pass of a program in the repo is estimated near it; `program/inputs { turns }`'s
+/// `unitStepsPeak` row reads the highest a unit reached.
+pub const DEFAULT_STEP_BUDGET: u64 = 1_000_000_000;
 
 /// A host-supplied millisecond clock for dispatch stamps.
 pub type DispatchClock = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -70,6 +77,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("clock", &self.clock.is_some())
             .field("unit", &self.unit)
             .field("runtime_rows_in_kernel", &self.runtime_rows_in_kernel)
+            .field("step_budget", &self.step_budget)
             .finish()
     }
 }
@@ -87,6 +95,7 @@ impl Default for KernelConfig {
             clock: None,
             unit: None,
             runtime_rows_in_kernel: false,
+            step_budget: DEFAULT_STEP_BUDGET,
         }
     }
 }

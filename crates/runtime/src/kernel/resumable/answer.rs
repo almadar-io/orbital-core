@@ -217,14 +217,64 @@ pub(super) fn drive_with(
         match progress {
             Progress::Done(outcomes) => return Ok(outcomes),
             Progress::Await { continuation, requests } => {
-                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                kernel.schedule_point("asks-out");
-                let context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
-                let answering = continuation.answering_lane();
-                let replies = serve(&requests);
-                drop(answering);
-                drop(context);
+                let replies = served(kernel, &continuation, &requests, &mut serve);
                 progress = kernel.resume(continuation, replies)?;
+            }
+        }
+    }
+}
+
+/// The host's replies to one parked step's `requests`, answered with no turn budget armed: what a host's answer runs
+/// is not the yielded cascade's work.
+fn served(
+    kernel: &crate::kernel::RuntimeKernel,
+    continuation: &DispatchContinuation,
+    requests: &[PendingRequest],
+    serve: &mut impl FnMut(&[PendingRequest]) -> Vec<IoReply>,
+) -> Vec<IoReply> {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    kernel.schedule_point("asks-out");
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let _ = kernel;
+    let _off = crate::kernel::scheduler::TurnBudget::off();
+    let context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
+    let answering = continuation.answering_lane();
+    let replies = serve(requests);
+    drop(answering);
+    drop(context);
+    replies
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// What one scheduler turn of a cascade came to (P5-1b).
+pub(crate) enum Turn {
+    Ended(Result<DispatchOutcomes, DispatchError>),
+    /// The turn spent its budget at a unit boundary: the dispatch, its lane parked in the continuation, goes on as its
+    /// owner's next turn.
+    Yielded(DispatchContinuation),
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// [`drive_concurrent`] for one scheduler turn: driven until the dispatch ends or the turn's budget is spent at a unit
+/// boundary ([`crate::kernel::scheduler::TurnBudget`]).
+pub(crate) fn drive_turn(
+    kernel: &crate::kernel::RuntimeKernel,
+    mut progress: Progress<DispatchOutcomes>,
+    answer: &(dyn Fn(&IoRequest) -> IoAnswer + Sync),
+) -> Turn {
+    let mut serve = |requests: &[PendingRequest]| answer_batch(requests, answer);
+    loop {
+        match progress {
+            Progress::Done(outcomes) => return Turn::Ended(Ok(outcomes)),
+            Progress::Await { continuation, requests } => {
+                if requests.is_empty() && crate::kernel::scheduler::turn_yielded() {
+                    return Turn::Yielded(continuation);
+                }
+                let replies = served(kernel, &continuation, &requests, &mut serve);
+                progress = match kernel.resume(continuation, replies) {
+                    Ok(progress) => progress,
+                    Err(error) => return Turn::Ended(Err(error)),
+                };
             }
         }
     }

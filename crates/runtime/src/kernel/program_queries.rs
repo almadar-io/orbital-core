@@ -277,7 +277,7 @@ impl RuntimeKernel {
     pub(super) fn route_mount_deliveries(&self, route: &str, crumb: Option<&str>) -> Result<VecDeque<CascadeItem>, KernelError> {
         let (page, deliveries) = self.route_mount_targets(route, crumb)?;
         if let Some(page) = page {
-            self.record_session_page(&page);
+            self.record_session_page(&page, route);
         }
         Ok(deliveries)
     }

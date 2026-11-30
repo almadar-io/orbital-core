@@ -141,9 +141,6 @@ pub struct EmbeddedServer {
     resolves: Mutex<HashMap<u64, ResolveContinuation>>,
     next_flight: Mutex<u64>,
     dispatch_stream: Mutex<Vec<crate::effects::live_push::StreamItem>>,
-    /// Where the host places the program's anchored grants and arguments; none until it says.
-    #[cfg(feature = "std")]
-    os_anchors: Mutex<OsAnchors>,
     /// The `gpu/` asks, answers and completion payloads the server holds for a host that installed a GPU answerer in
     /// it ([`Self::hold_gpu`]): their bytes never cross the host boundary.
     held: Mutex<HeldGpu>,
@@ -282,8 +279,6 @@ impl EmbeddedServer {
             resolves: Mutex::new(HashMap::new()),
             next_flight: Mutex::new(0),
             dispatch_stream: Mutex::new(Vec::new()),
-            #[cfg(feature = "std")]
-            os_anchors: Mutex::new(OsAnchors::default()),
             held: Mutex::new(HeldGpu::default()),
         })
     }
@@ -304,8 +299,6 @@ impl EmbeddedServer {
             resolves: Mutex::new(HashMap::new()),
             next_flight: Mutex::new(0),
             dispatch_stream: Mutex::new(Vec::new()),
-            #[cfg(feature = "std")]
-            os_anchors: Mutex::new(OsAnchors::default()),
             held: Mutex::new(HeldGpu::default()),
         })
     }
@@ -345,8 +338,6 @@ impl EmbeddedServer {
             resolves: Mutex::new(HashMap::new()),
             next_flight: Mutex::new(0),
             dispatch_stream: Mutex::new(Vec::new()),
-            #[cfg(feature = "std")]
-            os_anchors: Mutex::new(OsAnchors::default()),
             held: Mutex::new(HeldGpu::default()),
         })
     }
@@ -730,7 +721,7 @@ impl EmbeddedServer {
             .kernel
             .enter_locale(request.locale.as_deref())
             .map_err(|e| e.to_string())?;
-        let payload = request.payload.clone().unwrap_or(Value::Null);
+        let payload = self.kernel.request_payload(&request, request.payload.clone().unwrap_or(Value::Null));
         let entity_id = self.kernel.seed_carried_request(&request);
         let entity_id = entity_id.as_deref();
         if let Some(run) = request.run_tick.as_ref() {
@@ -1032,7 +1023,7 @@ impl EmbeddedServer {
     /// The program's grants with every anchored entry resolved under the host's anchors.
     #[cfg(feature = "std")]
     pub fn os_grants(&self) -> OsGrants {
-        self.kernel.os_grants().resolve_anchors(&self.os_anchors.lock()).0
+        self.kernel.os_grants().resolve_anchors(&self.kernel.os_anchors()).0
     }
 
     /// The program's grants as declared: a bare-metal host has no filesystem anchors to place.
@@ -1048,7 +1039,7 @@ impl EmbeddedServer {
         let wire: OsAnchorsWire = orbital_core_base::json_value::parse_deep_json(anchors_json, "anchors_json")?;
         let anchors = OsAnchors { home: wire.home, start: wire.start, exe_dir: wire.exe_dir, exe: wire.exe, env: EnvSnapshot::from_pairs(wire.env), tools: Default::default() };
         let (_, problems) = self.kernel.os_grants().resolve_anchors(&anchors);
-        *self.os_anchors.lock() = anchors;
+        self.kernel.set_os_anchors(anchors);
         let problems: Vec<serde_json::Value> =
             problems.into_iter().map(|p| serde_json::json!({ "path": p.path, "message": p.message })).collect();
         to_js_readable_json(&problems)
@@ -1060,7 +1051,7 @@ impl EmbeddedServer {
     pub fn os_resolve_args_json(&self, op: &str, args_json: &str) -> Result<String, String> {
         let op = OsOp::from_name(op).ok_or_else(|| format!("{op} is not an os operation"))?;
         let args: Vec<Value> = orbital_core_base::json_value::parse_deep_json(args_json, "args_json")?;
-        let resolved: Settled<Vec<Value>, OsError> = resolve_anchored_args(op, &args, &self.os_anchors.lock()).into();
+        let resolved: Settled<Vec<Value>, OsError> = resolve_anchored_args(op, &args, &self.kernel.os_anchors()).into();
         to_js_readable_json(&resolved)
     }
 
@@ -1080,7 +1071,7 @@ impl EmbeddedServer {
     /// The grants that answer an ask from `orbital`, with every anchored entry resolved under the host's anchors.
     #[cfg(feature = "std")]
     pub fn os_grants_for(&self, orbital: Option<&str>) -> OsGrants {
-        self.kernel.os_grant_table().resolve_anchors(&self.os_anchors.lock()).0.for_orbital(orbital).clone()
+        self.kernel.os_grant_table().resolve_anchors(&self.kernel.os_anchors()).0.for_orbital(orbital).clone()
     }
 
     /// The grants that answer an ask from `orbital`, as declared: a bare-metal host has no filesystem anchors to place.
@@ -1623,6 +1614,16 @@ mod os_anchor_tests {
         let server = listener();
         assert!(!server.os_allows_json(&listen_on(8080), None).unwrap());
         assert!(server.os_allows_json(&listen_on(3000), None).unwrap());
+    }
+
+    #[test]
+    fn a_host_s_anchors_are_held_by_the_kernel_and_shared_with_its_owner_kernels() {
+        let server = listener();
+        let owner = server.kernel().owner_kernel();
+        server.set_os_anchors_json(&json!({ "start": "/srv/app", "env": { "PORT": "8080" } }).to_string()).unwrap();
+        assert_eq!(server.kernel().os_anchors().start, Some(std::path::PathBuf::from("/srv/app")));
+        assert_eq!(owner.os_anchors().start, Some(std::path::PathBuf::from("/srv/app")), "an owner kernel reads the same anchors");
+        assert!(owner.os_anchors().env.get("PORT").is_some());
     }
 
     #[test]

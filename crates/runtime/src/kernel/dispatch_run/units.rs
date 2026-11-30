@@ -641,6 +641,8 @@ impl RuntimeKernel {
             } else {
                 orbital_core_base::value::Value::Null
             };
+            let key_unit = (item.trait_name.clone(), item.event.clone());
+            let key_steps = self.enter_unit_steps(&key_unit.0, &key_unit.1, eid);
             match self.resolve_listen_key(&listen_key, &item.source_payload, user) {
                 Err(reason) => {
                     if let Some(guard) = &item.listen_guard {
@@ -663,6 +665,7 @@ impl RuntimeKernel {
                     return Ok(true);
                 }
                 Ok(row) => {
+                    drop(key_steps);
                     let here = match self.unit_owner(&item.trait_name, Some(&row)).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
                             tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
@@ -874,13 +877,11 @@ impl RuntimeKernel {
                 Ok(config) => config,
                 Err(fault) => return Err(UnitFailed { fault, requeue: Some(Box::new(item)) }),
             };
-            if !listen_guard_passes(
-                guard,
-                &item.source_payload,
-                &from,
-                config,
-                &view,
-            ) {
+            let passes = {
+                let _steps = self.enter_unit_steps(&item.trait_name, &item.event, eid);
+                listen_guard_passes(guard, &item.source_payload, &from, config, &view)
+            };
+            if !passes {
                 debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked");
                 let quiet = keyed.then(|| (item.trait_name.clone(), row.clone()));
                 return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows() });

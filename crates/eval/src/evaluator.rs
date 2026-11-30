@@ -32,6 +32,7 @@
 pub mod context;
 pub mod map_memo;
 pub mod operators;
+pub mod steps;
 pub mod trace;
 
 #[cfg(test)]

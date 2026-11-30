@@ -167,6 +167,7 @@ impl RuntimeKernel {
             let (result, end) =
                 self.io
                     .run_step_reading(journal, std::mem::take(&mut c.reads), || {
+                        let _unit = crate::kernel::scheduler::TurnBudget::off();
                         self.unit(&mut c.run)
                     });
             let committed = self.suspended_commit.write().take();
@@ -222,6 +223,13 @@ impl RuntimeKernel {
                 });
             }
             match result {
+                // A scheduler turn that spent its budget ends at this unit boundary; the dispatch goes on as its owner's
+                // next turn, its worklist, visits, memory and lane in the continuation (P5-1b).
+                Ok(Flow::More) if crate::kernel::scheduler::spend_unit() => {
+                    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                    self.schedule_note("turn-yield");
+                    return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                }
                 Ok(Flow::More) => {}
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
@@ -413,16 +421,18 @@ impl RuntimeKernel {
     /// on the work it booked, or fails.
     pub(crate) fn run_driver_pass(&self, pass: crate::kernel::store_park::DriverPass, runner: &dyn crate::kernel::owners::OwnerRunner) {
         let crate::kernel::store_park::DriverPass { driver, call } = pass;
-        let driven = self
-            .lane
-            .enter(None)
-            .map_err(DispatchError::from)
-            .and_then(|lane| self.drive_entry(lane, driver))
-            .and_then(|progress| runner.run_store_pass(self, progress));
+        match self.lane.enter(None).map_err(DispatchError::from).and_then(|lane| self.drive_entry(lane, driver)) {
+            Err(error) => self.finish_driver_pass(&call, Err(error)),
+            Ok(progress) => runner.drive_store_pass(self, progress, crate::kernel::owners::PassCall(call)),
+        }
+    }
+
+    /// A store ask's driver pass ended: the call lands with the driver's reply, parks on the work it booked, or fails.
+    pub(crate) fn finish_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, driven: Result<DispatchOutcomes, DispatchError>) {
         match driven {
             Err(error) => {
                 tracing::debug!(ask = %call.key(), error = %error, "store-call: driver run failed");
-                self.fail_driver_pass(&call, error);
+                self.fail_driver_pass(call, error);
             }
             Ok(outcomes) => {
                 let replied = super::store_park::carries_reply(call.key(), &outcomes);
@@ -430,7 +440,7 @@ impl RuntimeKernel {
                 if replied {
                     self.store_calls.land(call.key(), &outcomes);
                 } else {
-                    self.store_calls.park(&call);
+                    self.store_calls.park(call);
                 }
             }
         }

@@ -731,7 +731,8 @@ impl RuntimeKernel {
             }
             _ => (Some(args[..2].to_vec()), &args[2]),
         };
-        let spec = parse_spec(op, spec, self.grants.os_grants.read().for_orbital(orbital))?;
+        let (grants, _) = self.grants.os_grants.read().for_orbital(orbital).resolve_anchors(&self.grants.os_anchors.read());
+        let spec = parse_spec(op, spec, &grants)?;
         Ok(HandshakeRun { op, connect, spec: Some(spec), stream: None, outcome: None })
     }
 
@@ -1492,6 +1493,66 @@ mod tests {
             payload(&response, "BAD").expect("failure")["kind"],
             json!("denied")
         );
+        assert!(wire.ops.is_empty(), "nothing connected");
+    }
+
+    fn env_grants() -> Json {
+        json!({ "anchored": { "net": [{ "host": { "anchor": { "env": "TLS_PEER_HOST" } }, "port": { "literal": "443" }, "kinds": ["tcp"] }] } })
+    }
+
+    fn connect_need(host: &str) -> String {
+        json!({ "need": "net", "host": host, "port": 443, "kinds": ["tcp"] }).to_string()
+    }
+
+    fn anchor_peer(server: &EmbeddedServer, host: &str) {
+        let problems = server.set_os_anchors_json(&json!({ "env": { "TLS_PEER_HOST": host } }).to_string()).expect("anchors");
+        assert_eq!(problems, "[]");
+    }
+
+    #[test]
+    fn a_server_name_an_env_anchored_grant_names_connects_exactly_when_the_plain_connect_is_allowed() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants())).expect("server");
+        anchor_peer(&server, "localhost");
+        assert!(server.os_allows_json(&connect_need("localhost"), Some("Main")).unwrap(), "the plain connect is allowed");
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        assert!(payload(&response, "BAD").is_none(), "{:?}", payload(&response, "BAD"));
+        assert_eq!(payload(&response, "GOT").expect("received")["data"], json!(codec::base64_encode(b"pong")));
+        assert!(payload(&response, "CLOSED").is_some());
+    }
+
+    #[test]
+    fn a_server_name_the_resolved_grants_do_not_name_is_refused_as_the_plain_connect_is() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], env_grants())).expect("server");
+        anchor_peer(&server, "localhost");
+        assert!(!server.os_allows_json(&connect_need("elsewhere.example"), Some("Main")).unwrap(), "the plain connect is refused");
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        let bad = payload(&response, "BAD").expect("failure");
+        assert_eq!(bad["kind"], json!("denied"), "{bad}");
+        let message = bad["error"].as_str().expect("error");
+        assert!(message.starts_with("os/tcp-connect: ") && message.contains("elsewhere.example"), "{message}");
+        assert!(wire.ops.is_empty(), "nothing connected");
+    }
+
+    #[test]
+    fn edge_an_env_anchored_grant_the_host_never_placed_names_no_server() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants())).expect("server");
+        assert!(!server.os_allows_json(&connect_need("localhost"), Some("Main")).unwrap(), "the plain connect is refused");
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        assert_eq!(payload(&response, "BAD").expect("failure")["kind"], json!("denied"));
+        assert!(wire.ops.is_empty(), "nothing connected");
+    }
+
+    #[test]
+    fn control_anchors_never_widen_a_literal_grant() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], grants())).expect("server");
+        anchor_peer(&server, "elsewhere.example");
+        assert!(!server.os_allows_json(&connect_need("elsewhere.example"), Some("Main")).unwrap());
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        assert_eq!(payload(&response, "BAD").expect("failure")["kind"], json!("denied"));
         assert!(wire.ops.is_empty(), "nothing connected");
     }
 

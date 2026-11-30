@@ -35,6 +35,7 @@ struct Life {
     dropped: bool,
     active: usize,
     idle_since_ms: i64,
+    admitted: bool,
 }
 
 /// Every client session's lifetime, and what freeing one drops.
@@ -51,6 +52,10 @@ pub(super) struct SessionLives {
     left_waiting: Mutex<HashSet<(String, String)>>,
     /// The program's kernel once a host serves its owners: a session's scheduler is found through it.
     program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
+    /// Requests but a mount admitted into a session this kernel never admitted before (G-CROSS-706).
+    unmounted_admissions: std::sync::atomic::AtomicUsize,
+    /// Sessions whose end was asked for and has not run yet: its message waits for the session's scheduler's turn.
+    ending: Mutex<HashSet<String>>,
 }
 
 impl SessionLives {
@@ -62,7 +67,37 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, unmounted_admissions: std::sync::atomic::AtomicUsize::new(0), ending: Mutex::new(HashSet::new()) }
+    }
+
+    /// Whether `session`'s end was asked for and has not run yet.
+    pub(super) fn end_asked(&self, session: &str) -> bool {
+        self.ending.lock().contains(session)
+    }
+
+    /// Ask for `session`'s end (EXEC-DIST-9): once a host serves owners it is a message to the session's scheduler, run
+    /// in that owner's turn, and the caller returns at once (`true`); else it ends here (`false`).
+    fn request_end(&self, session: &str) -> bool {
+        self.ending.lock().insert(session.to_string());
+        let program = self.program.read().as_ref().and_then(std::sync::Weak::upgrade);
+        if program.is_some_and(|program| program.send_end_session(session)) {
+            return true;
+        }
+        self.end_asked_for(session);
+        false
+    }
+
+    /// End `session` if its end is still asked for, under the lives lock so a request is admitted before or after it.
+    pub(super) fn end_asked_for(&self, session: &str) {
+        let _lives = self.lives.lock();
+        let asked = self.ending.lock().remove(session);
+        if asked {
+            self.free(session);
+        }
+    }
+
+    pub(super) fn unmounted_admission_count(&self) -> usize {
+        self.unmounted_admissions.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it. A session
@@ -148,7 +183,8 @@ impl SessionLives {
     }
 
     /// Admit one request into `client`'s session, atomically with freeing: `Err` for an ended session unless the
-    /// request is a mount, which revives it and answers the traits whose state the session held when it ended.
+    /// request is a mount, which revives it and answers the traits whose state the session held when it ended. A
+    /// request but a mount to a session this kernel never admitted is admitted and counted (G-CROSS-706).
     fn admit(&self, client: &str, mounting: bool) -> Result<std::collections::BTreeSet<String>, SessionEnded> {
         let mut lives = self.lives.lock();
         let restored = if self.ended.read().contains_key(client) {
@@ -158,9 +194,16 @@ impl SessionLives {
             let ended = self.ended.write().remove(client).unwrap_or_default();
             ended.iter().map(|name| name.to_string()).collect()
         } else {
+            if !mounting && !lives.get(client).is_some_and(|life| life.admitted) {
+                let streaming = lives.get(client).is_some_and(|life| life.streams > 0);
+                self.unmounted_admissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, session = %client, streaming, "a request reached a session this kernel never mounted (G-CROSS-706)");
+            }
             Default::default()
         };
-        lives.entry(client.to_string()).or_default().active += 1;
+        let life = lives.entry(client.to_string()).or_default();
+        life.admitted = true;
+        life.active += 1;
         Ok(restored)
     }
 }
@@ -252,6 +295,11 @@ impl RuntimeKernel {
     pub fn set_unconnected_session_expiry(&self, expiry: Option<std::time::Duration>) {
         *self.session_lives.unconnected_expiry_ms.write() = expiry.map(|expiry| i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX));
         self.session_lives.free_quiet();
+    }
+
+    /// How many requests but a mount this kernel admitted into a session it had never admitted (G-CROSS-706).
+    pub fn unmounted_admissions(&self) -> usize {
+        self.session_lives.unmounted_admission_count()
     }
 
     /// Free every quiet session whose streams have dropped or whose unconnected expiry passed: a host calls it when

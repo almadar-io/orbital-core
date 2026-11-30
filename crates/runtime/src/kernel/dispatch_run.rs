@@ -177,6 +177,11 @@ impl DispatchRun {
         self.origin.seq
     }
 
+    /// The viewer session the run was started for, `None` for the program session.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.context.session()
+    }
+
     /// The event of the seed in flight, which names a dispatch parked on its ask.
     fn parked_event(&self) -> String {
         self.seed

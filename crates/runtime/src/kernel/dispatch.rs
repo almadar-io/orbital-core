@@ -202,6 +202,7 @@ impl RuntimeKernel {
         // Guards and the transition are evaluated with no state lock and only the chosen state is written: the owner's
         // turn keeps every other step off this instance meanwhile (EXEC-CONC-10), and its effects run with no state
         // lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
+        let unit_steps = self.enter_unit_steps(trait_name, event_name, entity_id);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("guard-begin");
         let (machine, definition) = self
@@ -247,6 +248,7 @@ impl RuntimeKernel {
             *self.step.step_site.write() = None;
             *self.step.step_frame.write() = None;
             let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
+            drop(unit_steps);
 
             // Effective entity = read entity with Set-effect fields merged in. Persist
             // the MERGED entity (read-modify-write), never the partial
@@ -379,17 +381,20 @@ impl RuntimeKernel {
             // EXEC-STEP-5: a step that does not fire repaints the slots the state renders into; each shows what it
             // holds now (EXEC-RENDER-4), and a trait that has painted nothing shows the entering transition's render.
             // What a slot holds is the kernel's own render or, on a client, what the host painted there since.
+            drop(unit_steps);
             let held = self.renders.read().shown(trait_name, &self.session_eid(entity_id));
             let sources = state_render_sources(&trait_def, &current_state.current_state)?
                 .into_iter()
                 .map(|(slot, content)| (slot, content, None))
                 .collect();
+            let render_steps = self.enter_unit_steps(trait_name, event_name, entity_id);
             let mut state_effects = self.get_state_render_effects(
                 &trait_def,
                 &current_state.current_state,
                 &ctx,
                 &entity_data,
             )?;
+            drop(render_steps);
             if held.is_empty() {
                 self.record_renders(trait_name, entity_id, sources, &mut state_effects, &ctx);
             } else {

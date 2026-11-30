@@ -679,13 +679,39 @@ fn a_mount_seeds_client_only_cascade_that_reaches_a_server_trait_posts_its_leg()
     }
 }
 
+/// `schema` with each trait in `names` made `[client]`.
+fn with_client_traits(schema: OrbitalSchema, names: &[&str]) -> OrbitalSchema {
+    let mut schema = serde_json::to_value(schema).unwrap();
+    for t in schema["orbitals"][0]["traits"].as_array_mut().unwrap() {
+        if names.contains(&t["name"].as_str().unwrap_or_default()) {
+            t["dispatch"] = json!("client");
+        }
+    }
+    from_json_value(&schema).unwrap()
+}
+
+fn mount_of(schema: OrbitalSchema, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
+    let k = EmbeddedKernel::new(schema, "c1").unwrap();
+    k.mount(order.iter().map(|t| t.to_string()).collect());
+    let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
+    k.dispatch_mount(&seeds, None, Value::Null).unwrap()
+}
+
+fn seed_leg_targets(mount: &orbital_core_runtime::embed::wire::MountWire) -> Vec<String> {
+    mount.seeds.iter().flat_map(|s| s.server_legs.iter()).filter_map(|r| r.leg.target_trait.clone()).collect()
+}
+
+/// G-CROSS-862: `C` is server-run, so the host owns its state and decides the hop even when the browser's run of it
+/// needed no server. A cascade that reaches no server-run trait still posts nothing.
 #[test]
-fn control_a_mount_seeds_client_only_cascade_that_reaches_no_server_trait_posts_nothing() {
+fn control_a_mount_seeds_client_only_cascade_that_reaches_a_pure_server_trait_posts_its_hop() {
     let orders: [&[&str]; 4] = [&["A", "B", "C"], &["C", "B", "A"], &["A"], &["A", "B"]];
     for order in orders {
         let mount = client_cascade_mount(false, order);
-        assert!(mount.legs.is_empty(), "{order:?}: {:?}", mount.legs);
-        assert!(mount.seeds.iter().all(|s| s.server_legs.is_empty()));
+        assert!(seed_leg_targets(&mount).contains(&"C".to_string()), "{order:?}: {:?}", seed_leg_targets(&mount));
+        let all_client = mount_of(with_client_traits(client_cascade_schema(false), &["C"]), order);
+        assert!(all_client.legs.is_empty(), "{order:?}: {:?}", all_client.legs);
+        assert!(all_client.seeds.iter().all(|s| s.server_legs.is_empty()));
     }
 }
 
@@ -756,11 +782,16 @@ fn a_mount_cascade_through_a_client_trait_and_an_optimistic_retry_posts_the_serv
     }
 }
 
+/// G-CROSS-862: `Retry` and `Gh` are server-run with no server effect; the host owns their state, so each hop a `[client]`
+/// step delivers is posted. With both `[client]` the cascade reaches no server-run trait and still posts nothing.
 #[test]
-fn control_a_mount_cascade_through_a_client_trait_and_a_retry_with_no_server_trait_posts_nothing() {
+fn control_a_mount_cascade_through_a_client_trait_and_a_retry_with_a_pure_server_trait_posts_each_hop() {
     for order in [&["Board"][..], &["Board", "Status", "Retry", "Gh"]] {
         let mount = client_retry_mount(false, order);
-        assert!(mount.legs.is_empty(), "{order:?}: {:?}", mount.legs);
+        let targets = seed_leg_targets(&mount);
+        assert!(targets.contains(&"Retry".to_string()) && targets.contains(&"Gh".to_string()), "{order:?}: {targets:?}");
+        let all_client = mount_of(with_client_traits(client_retry_schema(false), &["Retry", "Gh"]), order);
+        assert!(all_client.legs.is_empty(), "{order:?}: {:?}", all_client.legs);
     }
 }
 
@@ -907,14 +938,15 @@ fn a_client_init_that_reaches_a_server_hop_before_an_os_ask_posts_the_hop_as_the
     assert!(wrong.is_empty(), "the server hop is not the leg: {wrong:#?}");
 }
 
+/// G-CROSS-862: `Match` is server-run, so the hop a `[client]` INIT delivers to it is the host's even when its chain does
+/// only pure work. With `Match` `[client]` nothing reaches a server-run trait and nothing is posted.
 #[test]
-fn control_a_client_init_whose_server_hop_chain_does_pure_work_posts_no_leg() {
+fn control_a_client_init_whose_server_hop_chain_does_pure_work_posts_the_hop() {
     for order in permutations(&["Find", "Match", "Sources"]) {
-        let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(false), "c1").unwrap();
-        k.mount(order.iter().map(|t| t.to_string()).collect());
-        let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
-        let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
-        assert!(mount.seeds.iter().all(|s| s.server_legs.is_empty()), "{order:?}: {:?}", mount.legs);
+        let mount = mount_of(client_to_pure_server_hop_schema(false), &order);
+        assert!(seed_leg_targets(&mount).contains(&"Match".to_string()), "{order:?}: {:?}", seed_leg_targets(&mount));
+        let all_client = mount_of(with_client_traits(client_to_pure_server_hop_schema(false), &["Match"]), &order);
+        assert!(all_client.seeds.iter().all(|s| s.server_legs.is_empty()), "{order:?}: {:?}", all_client.legs);
     }
 }
 

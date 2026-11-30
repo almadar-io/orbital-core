@@ -327,15 +327,22 @@ fn a_listener_riding_a_delivery_leg_is_carried_from_the_state_its_step_starts_in
     assert_eq!(carried_from(&d, "Form"), "closed");
 }
 
+/// `Bystander` is server-run, so its hop is the host's too (G-CROSS-862); `Hop`'s leg still carries it where the client
+/// left it, since it is outside `Hop`'s cascade.
 #[test]
-fn control_a_moved_trait_outside_the_legs_cascade_is_carried_where_the_client_left_it() {
+fn control_a_moved_trait_outside_the_legs_cascade_is_carried_where_the_client_left_it_and_posts_its_own_hop() {
     let form = opening("Form", "HOPPED", "Hop", json!([["persist", "create", "Note", { "title": "s" }]]));
     let bystander = opening("Bystander", "EDIT", "Browse", json!([["set", "@entity.title", "x"]]));
     let d = dispatch(schema(vec![client_browse(), bystander, hop(), form]), "Browse", "EDIT_ROW");
-    assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Hop"));
-    assert_eq!(carried_from(&d, "Bystander"), "open");
-    assert_eq!(carried_from(&d, "Form"), "closed");
+    let mut targets: Vec<&str> = d.server_legs.iter().map(|l| l.target_trait.as_deref().unwrap()).collect();
+    targets.sort();
+    assert_eq!(targets, vec!["Bystander", "Hop"], "{:?}", d.server_legs);
+    let hop_leg = d.server_legs.iter().find(|l| l.target_trait.as_deref() == Some("Hop")).unwrap();
+    let carried = |name: &str| {
+        hop_leg.traits.iter().flatten().find(|t| t.r#trait == name).map(|t| t.from.clone())
+    };
+    assert_eq!(carried("Bystander").as_deref(), Some("open"));
+    assert_eq!(carried("Form").as_deref(), Some("closed"));
 }
 
 #[test]

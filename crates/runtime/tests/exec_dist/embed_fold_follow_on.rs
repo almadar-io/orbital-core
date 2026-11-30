@@ -253,10 +253,17 @@ fn a_fold_posts_the_server_listener_a_client_step_reaches_when_only_its_own_late
     assert_eq!(legs, vec![("DRAINED".to_string(), Some("Client".to_string()), Some("Framer".to_string()))]);
 }
 
+/// G-CROSS-862: `Client` is server-run, so the hop the client-run `Framer` delivers to it is the host's to decide even when
+/// its chain needs no server; the deeper step still rides that hop.
 #[test]
-fn control_a_fold_whose_reached_server_chain_needs_no_server_posts_nothing() {
+fn control_a_fold_whose_reached_server_chain_needs_no_server_still_posts_the_hop() {
     let applied = framed(false).apply_server_response(&host_framed(), &HashSet::new()).unwrap();
-    assert!(applied.server_legs.is_empty());
+    let legs: Vec<(String, Option<String>, Option<String>)> = applied
+        .server_legs
+        .iter()
+        .map(|r| (r.leg.event.clone(), r.leg.target_trait.clone(), r.leg.source_trait.clone()))
+        .collect();
+    assert_eq!(legs, vec![("DRAINED".to_string(), Some("Client".to_string()), Some("Framer".to_string()))]);
 }
 
 #[test]

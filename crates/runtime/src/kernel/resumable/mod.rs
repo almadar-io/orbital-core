@@ -45,6 +45,8 @@ use ledger::*;
 use io_port_calls::*;
 use answer::*;
 pub(crate) use answer::{accept_replies, os_completion_cancelled};
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use answer::{drive_turn, Turn};
 pub use answer::{answer_batch, answer_ports, drive_blocking, drive_concurrent};
 pub use asks::{
     call_completion_event, call_key_session, completion_event, host_call_key, CallOutcome, program_call_key, substrate_completion_event, CallRoutes, CallSite,

@@ -33,6 +33,7 @@ impl RuntimeKernel {
         mut result: EffectResult,
         ctx: &BindingContext,
     ) -> EffectResult {
+        let _steps = self.enter_unit_steps(trait_name, "render-ui", entity_id);
         if let Effect::RenderUi { slot, content } = &mut result.effect {
             if let Ok(slot) = resolve_render_slot(slot.clone(), ctx) {
                 let mut kept = ctx.clone();
@@ -100,6 +101,7 @@ impl RuntimeKernel {
             return Vec::new();
         }
         self.flush_row_writes();
+        let _steps = self.enter_unit_steps("repaint", "rerender_stale", "");
         let mine = |held_under: &str| self.session_instance_id(Some(held_under)).flatten();
         let rows_written = self.renders.write().take_rows_written(mine);
         let user = self.session_user().ok();

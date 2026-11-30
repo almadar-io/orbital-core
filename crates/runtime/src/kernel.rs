@@ -219,7 +219,7 @@ struct Sessions {
     /// the session.
     themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
     /// Each session's page, opened by its last route mount (EXEC-DIST-15). Freed with the session.
-    pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
+    pages: Arc<RwLock<HashMap<String, dispatch_scope::SessionPage>>>,
     /// Sessions whose states and frames were freed (EXEC-DIST-9); a request but a mount to one is refused. Never pruned.
     ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>>,
 }
@@ -458,10 +458,26 @@ struct Grants {
     egress: Arc<RwLock<Vec<String>>>,
     /// The `os/` grants the registered programs declare, held per orbital.
     os_grants: Arc<RwLock<Arc<OsGrantTable>>>,
+    /// Where the host places the anchored grants: every check of a resolved grant reads these.
+    #[cfg(feature = "std")]
+    os_anchors: Arc<RwLock<orbital_core_base::os_grants::OsAnchors>>,
     /// The credentials of the program a host names this kernel the console of ([`Self::set_managed_program`]).
     managed_credentials: Arc<RwLock<Vec<orbital_core_base::secrets::ProgramCredential>>>,
     /// The `denied` answers this kernel's programs were given, deferred ones excepted (those are the host's).
     denials: Arc<orbital_core_base::os::OsDenials>,
+}
+
+#[cfg(feature = "std")]
+impl RuntimeKernel {
+    /// Place the program's anchored grants under the host's anchors; owner kernels share them, a guest kernel holds its own.
+    pub fn set_os_anchors(&self, anchors: orbital_core_base::os_grants::OsAnchors) {
+        *self.grants.os_anchors.write() = anchors;
+    }
+
+    /// The anchors the host placed, empty until it does.
+    pub fn os_anchors(&self) -> orbital_core_base::os_grants::OsAnchors {
+        self.grants.os_anchors.read().clone()
+    }
 }
 
 /// Shared runtime kernel.
@@ -598,6 +614,10 @@ pub struct RuntimeKernel {
     schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
     step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(String, String), (u64, u64)>>,
+    /// The most evaluation steps one unit took, over the program's kernels, for `program/inputs { turns }`.
+    unit_steps_peak: Arc<std::sync::atomic::AtomicU64>,
+    /// The trait and event of the unit that took `unit_steps_peak` steps, with that count.
+    heaviest_unit: Arc<orbital_core_base::sync::Mutex<(u64, String, String)>>,
     /// This kernel among the kernels of the process: what an owner's per-step staging is held under.
     id: u64,
     /// Runs the schedulers' dispatches with the host's answers, once a host offers to ([`Self::serve_owners`]).
@@ -855,7 +875,7 @@ impl RuntimeKernel {
         let carried_rows: Arc<RwLock<HashMap<(String, String), String>>> = share(parent, |p| &p.carried_rows, Arc::default);
         let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = share(parent, |p| &p.sessions.ended_sessions, Arc::default);
         let themes: Arc<RwLock<HashMap<String, Arc<str>>>> = share(parent, |p| &p.sessions.themes, Arc::default);
-        let pages: Arc<RwLock<HashMap<String, Arc<str>>>> = share(parent, |p| &p.sessions.pages, Arc::default);
+        let pages: Arc<RwLock<HashMap<String, dispatch_scope::SessionPage>>> = share(parent, |p| &p.sessions.pages, Arc::default);
         let mem: Arc<RwLock<mem_table::MemTable>> = share(parent, |p| &p.mem, Arc::default);
         let mem_change: Arc<RwLock<Option<mem_table::MemTable>>> = Arc::default();
         let mem_view = Arc::new(mem_table::StepMem::new(Arc::clone(&mem), Arc::clone(&mem_change)));
@@ -956,6 +976,8 @@ impl RuntimeKernel {
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             schedule: RwLock::new(None),
             step_costs: Default::default(),
+            unit_steps_peak: share(parent, |p| &p.unit_steps_peak, Arc::default),
+            heaviest_unit: share(parent, |p| &p.heaviest_unit, Arc::default),
             id: NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             owner_runner: share(parent, |p| &p.owner_runner, Arc::default),
             host_scopes: share(parent, |p| &p.host_scopes, Arc::default),
@@ -989,6 +1011,8 @@ impl RuntimeKernel {
             grants: Grants {
                 egress: share(parent, |p| &p.grants.egress, Arc::default),
                 os_grants,
+                #[cfg(feature = "std")]
+                os_anchors: share(parent, |p| &p.grants.os_anchors, Arc::default),
                 managed_credentials: share(parent, |p| &p.grants.managed_credentials, Arc::default),
                 denials: share(parent, |p| &p.grants.denials, Arc::default),
             },
@@ -1547,6 +1571,77 @@ mod set_eval_failure_tests;
 
 #[cfg(test)]
 mod cost_tests;
+
+#[cfg(test)]
+mod step_budget_tests;
+
+/// One unit's step budget on this thread (EXEC-EVAL-13): its peak is kept when it ends, and one that failed on its
+/// budget is logged at error level.
+pub(crate) struct UnitStepScope<'a> {
+    kernel: &'a RuntimeKernel,
+    steps: orbital_core_eval::evaluator::steps::UnitSteps,
+    trait_name: &'a str,
+    event: &'a str,
+    entity_id: &'a str,
+}
+
+impl RuntimeKernel {
+    /// Start the unit of `trait_name` handling `event` on `entity_id` with the kernel's step budget.
+    pub(crate) fn enter_unit_steps<'a>(&'a self, trait_name: &'a str, event: &'a str, entity_id: &'a str) -> UnitStepScope<'a> {
+        UnitStepScope {
+            kernel: self,
+            steps: orbital_core_eval::evaluator::steps::enter(self.config.step_budget, trait_name, event),
+            trait_name,
+            event,
+            entity_id,
+        }
+    }
+
+    /// The most steps one unit of the program took.
+    pub(crate) fn unit_steps_peak(&self) -> u64 {
+        self.unit_steps_peak.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The steps, trait and event of the heaviest unit the program ran.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn heaviest_unit(&self) -> (u64, String, String) {
+        self.heaviest_unit.lock().clone()
+    }
+}
+
+impl Drop for UnitStepScope<'_> {
+    fn drop(&mut self) {
+        let used = self.steps.used();
+        if used > self.kernel.unit_steps_peak.fetch_max(used, std::sync::atomic::Ordering::Relaxed) {
+            let mut heaviest = self.kernel.heaviest_unit.lock();
+            if used > heaviest.0 {
+                heaviest.0 = used;
+                heaviest.1.clear();
+                heaviest.1.push_str(self.trait_name);
+                heaviest.2.clear();
+                heaviest.2.push_str(self.event);
+                tracing::info!(
+                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                    trait_name = %self.trait_name,
+                    event = %self.event,
+                    steps = used,
+                    "kernel: heaviest unit so far"
+                );
+            }
+        }
+        if self.steps.exceeded() {
+            tracing::error!(
+                target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                trait_name = %self.trait_name,
+                event = %self.event,
+                entity_id = %self.entity_id,
+                steps = used,
+                budget = self.steps.budget(),
+                "kernel: unit exceeded its step budget and failed"
+            );
+        }
+    }
+}
 
 orbital_core_base::kernel_local! {
     static COST_SCOPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

@@ -530,9 +530,12 @@ impl RuntimeKernel {
                                 call.wait();
                             }
                         } else {
-                            // Nested in place on the program's kernel, it holds the lane the reply needs: no reply.
-                            tracing::debug!(key = %call.key(), "store-call: nested in place on the program's kernel, given up");
+                            // Nested in place on the program's kernel, it holds the lane the reply needs (owner 2026-11-30 night, Q2).
+                            let edge = Self::nested_store_crossing(&parked, call.key());
+                            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
                             call.give_up();
+                            self.observe_dispatch(&parked.run, Some(edge.to_string()));
+                            return Err(DispatchError::Kernel(KernelError::NestedCrossing(edge)));
                         }
                     }
                     continuation = parked;
@@ -567,6 +570,24 @@ impl RuntimeKernel {
             }
             done => Ok(done),
         }
+    }
+
+    /// The edge a dispatch nested in place on the program's kernel would wait on: the asking step and the store call.
+    fn nested_store_crossing(parked: &DispatchContinuation, key: &str) -> crate::kernel::owners::NestedCrossing {
+        let mut asking = parked;
+        while asking.store.is_none() {
+            match asking.children.front() {
+                Some(child) => asking = child,
+                None => break,
+            }
+        }
+        let (trait_name, row) = match (&asking.run.provisional, asking.run.trace_seeds.first()) {
+            (Some(step), _) => (step.trait_name.clone(), Some(step.entity_id.clone())),
+            (None, Some(seed)) => (seed.trait_name.clone(), seed.entity_id.clone()),
+            (None, None) => (String::new(), None),
+        };
+        let driver = asking.store.as_ref().map_or("", |leg| leg.ask.driver.as_str());
+        crate::kernel::owners::NestedCrossing { trait_name, row, to: format!("store driver {driver} (ask {key})"), from: "program".to_string() }
     }
 
     /// A dispatch parked only on keyed, routed `call-service` asks has reached the declared async boundary: it

@@ -1,0 +1,280 @@
+//! A unit's step budget (EXEC-EVAL-13): a step whose guard or effects evaluate past it fails the way a thrown
+//! evaluation error fails it, a render past it keeps its last paint, and the budget is per unit, never per dispatch.
+use super::*;
+use crate::entity_source::InMemoryEntityCache;
+use orbital_core_base::json_value::from_json_value;
+use serde_json::json;
+
+fn counter(budget: u64) -> RuntimeKernel {
+    let map = json!(["array/len", ["array/map", "@payload.items", ["fn", "x", ["+", "@x", 1]]]]);
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "StepBudget",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Counting",
+            "entity": { "name": "Tally", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Counter",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "counted" }],
+                    "transitions": [
+                        { "from": "idle", "to": "counted", "event": "GO",
+                          "effects": [["set", "@entity.total", map.clone()], ["set", "@entity.after", true]] },
+                        { "from": "idle", "to": "counted", "event": "CHECK", "guard": [">", map, 0],
+                          "effects": [["set", "@entity.after", true]] },
+                        { "from": "idle", "to": "idle", "event": "TICK", "guard": ["<", "@payload.n", 40],
+                          "effects": [["set", "@entity.total", "@payload.n"], ["emit", "TICK", { "n": ["+", "@payload.n", 1] }]] }
+                    ]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { step_budget: budget, ..KernelConfig::default() },
+    );
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn items(n: i64) -> Value {
+    let items: Vec<i64> = (0..n).collect();
+    from_json_value(&json!({ "items": items })).unwrap()
+}
+
+fn step(kernel: &RuntimeKernel, event: &str, payload: Value) -> ProcessEventResult {
+    kernel
+        .dispatch("Counter", None, event, payload)
+        .unwrap()
+        .into_iter()
+        .find(|(t, _)| t == "Counter")
+        .expect("Counter stepped")
+        .1
+}
+
+fn row(result: &ProcessEventResult) -> ValueMap {
+    result.entity_data.to_value().as_object().cloned().unwrap_or_default()
+}
+
+fn state(kernel: &RuntimeKernel) -> String {
+    kernel.current_state_name("Counter", Some(crate::process_result::RUNTIME_SINGLETON))
+}
+
+fn peak(kernel: &RuntimeKernel) -> f64 {
+    let tables = kernel.tables_fact();
+    let rows = tables.as_array().expect("the tables");
+    let row = rows
+        .iter()
+        .find(|row| row.get_path("table").and_then(|t| t.as_str().map(str::to_string)).as_deref() == Some("unitStepsPeak"))
+        .expect("the unitStepsPeak row");
+    row.get_path("entries").expect("its entries").number().unwrap()
+}
+
+#[test]
+fn an_effect_that_maps_past_the_budget_fails_its_step_naming_the_trait_and_event() {
+    let kernel = counter(1_000);
+    let result = step(&kernel, "GO", items(5_000));
+    let failure = result.failure.clone().expect("the step failed");
+    for named in ["Step budget exceeded", "Counter", "GO", "1000"] {
+        assert!(failure.contains(named), "the failure does not name {named}: {failure}");
+    }
+    let row = row(&result);
+    assert!(!row.contains_key("total"), "the failing set wrote: {row:?}");
+    assert!(!row.contains_key("after"), "an effect after the failure ran: {row:?}");
+    assert_eq!(result.new_state, "counted", "EXEC-STEP-7: the new state stands, as for any thrown effect failure");
+    assert_eq!(state(&kernel), "counted");
+    assert_eq!(peak(&kernel), 1_000.0);
+    let (steps, trait_name, event) = kernel.heaviest_unit();
+    assert_eq!((steps, trait_name.as_str(), event.as_str()), (1_000, "Counter", "GO"));
+}
+
+#[test]
+fn control_the_same_effect_within_the_budget_steps_normally() {
+    let kernel = counter(1_000);
+    let result = step(&kernel, "GO", items(10));
+    assert!(result.failure.is_none(), "{:?}", result.failure);
+    let row = row(&result);
+    assert_eq!(row.get("total"), Some(&Value::Int(10)), "{row:?}");
+    assert_eq!(row.get("after"), Some(&Value::Bool(true)), "{row:?}");
+    let peak = peak(&kernel);
+    assert!((20.0..1_000.0).contains(&peak), "the highest unit should be the map's 10 callbacks and its call: {peak}");
+}
+
+#[test]
+fn a_guard_past_the_budget_blocks_its_arm_like_a_guard_that_cannot_evaluate() {
+    let kernel = counter(1_000);
+    let result = step(&kernel, "CHECK", items(5_000));
+    assert!(!result.executed);
+    assert_eq!(state(&kernel), "idle");
+    assert!(!row(&result).contains_key("after"));
+    let error = result.guards.first().and_then(|arm| arm.guard.error.clone()).expect("the guard's error");
+    for named in ["Step budget exceeded", "Counter", "CHECK", "1000"] {
+        assert!(error.contains(named), "the guard error does not name {named}: {error}");
+    }
+}
+
+#[test]
+fn control_the_same_guard_within_the_budget_fires() {
+    let kernel = counter(1_000);
+    let result = step(&kernel, "CHECK", items(10));
+    let peak = peak(&kernel);
+    assert!(peak < 1_000.0, "the guard took {peak} steps");
+    assert!(result.executed, "{:?}", result.guards.first().map(|arm| &arm.guard.error));
+    assert_eq!(state(&kernel), "counted");
+}
+
+fn delivered(budget: u64, n: i64, guard: Option<serde_json::Value>, key: Option<serde_json::Value>) -> Vec<(String, ProcessEventResult)> {
+    let mut edge = json!({ "event": "PING", "triggers": "HEAR",
+        "source": { "kind": "orbital", "orbital": "SendOrbital", "trait": "Sender" } });
+    if let Some(guard) = guard {
+        edge["guard"] = guard;
+    }
+    if let Some(key) = key {
+        edge["key"] = key;
+    }
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "Listening",
+        "typeContractVersion": 1, "orbitals": [
+            { "name": "SendOrbital",
+              "entity": { "name": "Out", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Sender", "linkedEntity": "Out",
+                  "listens": [{ "event": "DELIVERY_REJECTED", "triggers": "REJECTED",
+                      "source": { "kind": "orbital", "orbital": "SendOrbital", "trait": "Sender" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", { "items": "@payload.items" }]] },
+                      { "from": "idle", "to": "idle", "event": "REJECTED", "effects": [["set", "@entity.reason", "@payload.reason"]] }
+                  ] } }] },
+            { "name": "HearOrbital",
+              "entity": { "name": "In", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Hearer", "linkedEntity": "In", "listens": [edge],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "HEAR", "effects": [["set", "@entity.heard", true]] }
+                  ] } }] }
+        ]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { step_budget: budget, ..KernelConfig::default() },
+    );
+    kernel.register_schema(schema).unwrap();
+    kernel.dispatch("Sender", None, "GO", items(n)).unwrap()
+}
+
+fn heard(outcomes: &[(String, ProcessEventResult)]) -> bool {
+    outcomes.iter().any(|(t, r)| t == "Hearer" && r.executed)
+}
+
+fn map_len() -> serde_json::Value {
+    json!(["array/len", ["array/map", "@payload.items", ["fn", "x", ["+", "@x", 1]]]])
+}
+
+#[test]
+fn a_listen_guard_past_the_budget_blocks_the_delivery() {
+    assert!(!heard(&delivered(1_000, 5_000, Some(json!([">", map_len(), 0])), None)));
+}
+
+#[test]
+fn control_the_same_listen_guard_within_the_budget_delivers() {
+    assert!(heard(&delivered(1_000, 10, Some(json!([">", map_len(), 0])), None)));
+}
+
+#[test]
+fn a_per_key_past_the_budget_refuses_the_delivery_like_a_key_that_cannot_evaluate() {
+    let outcomes = delivered(1_000, 5_000, None, Some(json!(["if", [">", map_len(), 0], "row-a", "row-b"])));
+    assert!(!heard(&outcomes));
+    assert!(
+        outcomes.iter().any(|(t, r)| t == "Sender" && r.executed && r.event.as_deref() == Some("REJECTED")),
+        "the sender did not hear DELIVERY_REJECTED"
+    );
+}
+
+#[test]
+fn control_the_same_per_key_within_the_budget_delivers() {
+    assert!(heard(&delivered(1_000, 10, None, Some(json!(["if", [">", map_len(), 0], "row-a", "row-b"])))));
+}
+
+#[test]
+fn the_budget_is_per_unit_so_a_cascade_far_past_it_in_total_succeeds() {
+    let kernel = counter(20);
+    let outcomes = kernel.dispatch("Counter", None, "TICK", from_json_value(&json!({ "n": 0 })).unwrap()).unwrap();
+    let ran = outcomes.iter().filter(|(t, r)| t == "Counter" && r.executed).count();
+    assert_eq!(ran, 40, "forty units of at least one step each, against a budget of 20");
+    assert!(outcomes.iter().all(|(_, r)| r.failure.is_none()));
+    let last = outcomes.iter().rev().find(|(_, r)| r.executed).expect("a unit ran");
+    assert_eq!(row(&last.1).get("total").and_then(|total| total.number().ok()), Some(39.0));
+    let peak = peak(&kernel);
+    assert!(peak >= 1.0 && peak < 20.0, "{peak}");
+}
+
+fn tally_page(budget: u64) -> RuntimeKernel {
+    let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
+        "name": "Home",
+        "entity": { "name": "View", "persistence": "runtime",
+            "fields": [{ "name": "id", "type": "string" }, { "name": "items", "type": "array" }] },
+        "traits": [{ "name": "Page", "linkedEntity": "View",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": [
+                { "from": "idle", "to": "shown", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography",
+                    "content": ["array/len", ["array/map", "@entity.items", ["fn", "x", ["+", "@x", 1]]]] }]] }] } }],
+        "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }] }] }] }))
+    .unwrap();
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig { step_budget: budget, ..KernelConfig::default() });
+    kernel.register_schema(schema).unwrap();
+    write_items(&kernel, 3);
+    kernel
+}
+
+fn write_items(kernel: &RuntimeKernel, n: i64) {
+    let id = crate::process_result::store_row_id(crate::process_result::RUNTIME_SINGLETON);
+    let items: Vec<i64> = (0..n).collect();
+    kernel.entity_source().write("View", id, &from_json_value(&json!({ "id": id, "items": items })).unwrap()).unwrap();
+}
+
+fn painted(kernel: &RuntimeKernel) -> Value {
+    let _session = kernel.enter_session("ana");
+    kernel.renders.read().kept("Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the page is painted").1
+}
+
+fn repaint(kernel: &RuntimeKernel) -> Vec<Rerender> {
+    let _session = kernel.enter_session("ana");
+    kernel.rerender_stale()
+}
+
+fn mounted(budget: u64) -> RuntimeKernel {
+    let kernel = tally_page(budget);
+    {
+        let _session = kernel.enter_session("ana");
+        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    }
+    kernel.set_runs_client_traits(true);
+    assert!(repaint(&kernel).is_empty(), "control: nothing changed since the page painted");
+    kernel
+}
+
+#[test]
+fn a_repaint_past_the_budget_keeps_the_last_paint_and_reports_a_fault() {
+    let kernel = mounted(200);
+    let before = painted(&kernel);
+    write_items(&kernel, 5_000);
+    let rerenders = repaint(&kernel);
+    assert_eq!(rerenders.len(), 1, "{rerenders:?}");
+    assert!(rerenders[0].effects.is_empty(), "a repaint past the budget painted: {:?}", rerenders[0].effects);
+    let fault = rerenders[0].faults.first().expect("the repaint's fault");
+    assert!(fault.error.contains("Step budget exceeded"), "{}", fault.error);
+    assert_eq!(painted(&kernel), before, "the slot lost its last paint");
+}
+
+#[test]
+fn control_a_repaint_within_the_budget_paints() {
+    let kernel = mounted(200);
+    let before = painted(&kernel);
+    write_items(&kernel, 5);
+    let rerenders = repaint(&kernel);
+    assert_eq!(rerenders.len(), 1, "{rerenders:?}");
+    assert!(rerenders[0].faults.is_empty(), "{:?}", rerenders[0].faults);
+    assert_eq!(rerenders[0].effects.len(), 1);
+    assert_ne!(painted(&kernel), before);
+}

@@ -273,6 +273,12 @@ impl RuntimeKernel {
         // A local seed never needs the server for its OWN effects, but the
         // traits its cascade reached (a persistor, a refetching list) may.
         let downstream_needs_server = delegating_traits.iter().any(|t| t != trait_name);
+        // A server-run trait's state is the host's: a delivery a browser-run step makes to it is the host's to decide.
+        let owner_decides = self.effect_executor.environment().is_client()
+            && outcomes
+                .iter()
+                .any(|(t, r)| self.owner_decides_step(t, r) || !self.unheard_deliveries(t, r, outcomes).is_empty());
+        let mut owner_legs = 0usize;
 
         // The client's mount rides every leg so the host holds a seed
         // for a trait this client has not initialized yet.
@@ -291,7 +297,7 @@ impl RuntimeKernel {
         let mut server_legs = if mixed {
             Vec::new()
         } else if self.effect_executor.environment().is_client()
-            && (!drained.is_empty() || viewer_decided)
+            && (!drained.is_empty() || viewer_decided || owner_decides)
         {
             let only_emits = drained.iter().all(|e| matches!(e, Effect::Emit { .. }));
             if hybrid && !downstream_needs_server && !self.all_browser_data(&drained) && !only_emits
@@ -447,29 +453,58 @@ impl RuntimeKernel {
                         ..Default::default()
                     }
                 };
+                // A delivery the browser did not step carries the browser's copy of its target; the steps the browser
+                // ran are carried where it left them.
+                let unheard_leg = |t: &str, unheard: UnheardDelivery| -> EventRequest {
+                    let mut leg = self.unheard_leg(t, unheard, raw_entity_id, client_id);
+                    let target = leg.target_trait.clone();
+                    let mut carried: Vec<TraitFrom> = traits
+                        .iter()
+                        .flatten()
+                        .filter(|c| Some(&c.r#trait) != target.as_ref())
+                        .map(|c| match outcomes.iter().find(|(name, _)| name == &c.r#trait) {
+                            Some((_, ran)) => TraitFrom {
+                                from: ran.new_state.clone(),
+                                ..c.clone()
+                            },
+                            None => c.clone(),
+                        })
+                        .collect();
+                    carried.extend(leg.traits.take().into_iter().flatten());
+                    leg.traits = (!carried.is_empty()).then_some(carried);
+                    leg.tick = tick.map(str::to_string);
+                    leg.payload = with_awaiting(leg.payload.take().unwrap_or(Value::Null));
+                    leg
+                };
                 if delegating_traits.contains(trait_name) {
                     let mut legs = vec![seed_replay()];
                     // A delivery held for the seed's INIT (EXEC-SEED-2) from a client-only trait is no part of the
                     // host's cascade from this replay: the host never runs that emitter (EXEC-DIST-10).
-                    legs.extend(
-                        outcomes
-                            .iter()
-                            .filter(|(t, r)| {
-                                delegating_traits.contains(t)
-                                    && (!client_only(t) || self.step_owes_host(t, r))
-                                    && r.entry
-                                        .as_ref()
-                                        .filter(|_| r.executed)
-                                        .and_then(|entry| {
-                                            DeliveryRecord::from_value(&entry.view.event)
-                                        })
-                                        .and_then(|d| d.source.r#trait)
-                                        .is_some_and(|emitter| {
-                                            emitter != *t && client_only(&emitter)
-                                        })
-                            })
-                            .filter_map(|(t, r)| delivery_leg(t, r)),
-                    );
+                    for (t, r) in outcomes.iter().filter(|(t, r)| {
+                        let emitter = delivery_emitter(r);
+                        (delegating_traits.contains(t)
+                            || (self.owner_decides_step(t, r) && emitter.as_deref() != Some(trait_name)))
+                            && (!client_only(t) || self.step_owes_host(t, r))
+                            && r.executed
+                            && emitter.is_some_and(|emitter| emitter != *t && client_only(&emitter))
+                    }) {
+                        if let Some(leg) = delivery_leg(t, r) {
+                            owner_legs += usize::from(!delegating_traits.contains(t));
+                            legs.push(leg);
+                        }
+                    }
+                    for (t, r) in outcomes.iter().filter(|(t, _)| t != trait_name) {
+                        if legs.iter().any(|leg| leg.target_trait.as_deref() == Some(t.as_str())) {
+                            continue;
+                        }
+                        for unheard in self.unheard_deliveries(t, r, outcomes) {
+                            let leg = unheard_leg(t, unheard);
+                            if !legs.iter().any(|posted| same_hop(posted, &leg)) {
+                                owner_legs += 1;
+                                legs.push(leg);
+                            }
+                        }
+                    }
                     legs
                 } else {
                     // The seed's own effects need no server. A server trait the client ran, the seed included, is
@@ -492,8 +527,17 @@ impl RuntimeKernel {
                         .iter()
                         .map(|(t, _, emitter)| (t.as_str(), emitter.as_deref()))
                         .collect();
-                    let reaches_server = |from: usize| {
+                    let unheard_at: Vec<Vec<UnheardDelivery>> =
+                        steps.iter().map(|(t, r, _)| self.unheard_deliveries(t, r, outcomes)).collect();
+                    let owner_at: Vec<bool> =
+                        steps.iter().map(|(t, r, _)| self.owner_decides_step(t, r)).collect();
+                    let reached_before = |from: usize| {
                         chain_needs_server(&chain, from, |j| delegating_traits.contains(chain[j].0))
+                    };
+                    let reaches_server = |from: usize| {
+                        chain_needs_server(&chain, from, |j| {
+                            delegating_traits.contains(chain[j].0) || owner_at[j] || !unheard_at[j].is_empty()
+                        })
                     };
                     let mut covered: HashSet<&str> = HashSet::new();
                     let mut legs = Vec::new();
@@ -513,6 +557,7 @@ impl RuntimeKernel {
                             && reaches_server(i)
                         {
                             covered.insert(t.as_str());
+                            owner_legs += usize::from(!reached_before(i));
                             legs.push(seed_replay());
                             continue;
                         }
@@ -523,7 +568,22 @@ impl RuntimeKernel {
                             continue;
                         }
                         covered.insert(t.as_str());
-                        legs.extend(delivery_leg(t, r));
+                        if let Some(leg) = delivery_leg(t, r) {
+                            owner_legs += usize::from(!reached_before(i));
+                            legs.push(leg);
+                        }
+                    }
+                    for (i, (t, _, _)) in steps.iter().enumerate() {
+                        if covered.contains(t.as_str()) {
+                            continue;
+                        }
+                        for unheard in unheard_at[i].iter().cloned() {
+                            let leg = unheard_leg(t, unheard);
+                            if !legs.iter().any(|posted| same_hop(posted, &leg)) {
+                                owner_legs += 1;
+                                legs.push(leg);
+                            }
+                        }
                     }
                     legs
                 }
@@ -533,6 +593,9 @@ impl RuntimeKernel {
         };
         for leg in &mut server_legs {
             leg.residence = Some(residence);
+        }
+        if !server_legs.is_empty() {
+            OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
         }
 
         // The host holds the circuit state but not a client-side write into a `[shared]` frame: the leg carries the
@@ -606,6 +669,109 @@ impl RuntimeKernel {
         Value::Array(names.into_iter().map(Value::string).collect())
     }
 
+    /// The legs posted, since the process started, only because the host owns the state of the trait they reach: the
+    /// browser's own run predicted they needed no server (G-CROSS-862, G-CROSS-851).
+    pub fn owner_decided_legs(&self) -> usize {
+        OWNER_DECIDED_LEGS.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn host_owns(&self, trait_name: &str) -> bool {
+        self.trait_dispatch_mode(trait_name) == Some(DispatchMode::PersistedAwaited)
+    }
+
+    /// Whether `result` is a step of a server-run trait that a browser-run trait's emit delivered: the host owns its state,
+    /// so the host decides it, whatever the browser's copy did.
+    fn owner_decides_step(&self, trait_name: &str, result: &ProcessEventResult) -> bool {
+        result.executed
+            && self.host_owns(trait_name)
+            && delivery_emitter(result).is_some_and(|emitter| {
+                emitter != trait_name && self.trait_dispatch_mode(&emitter) == Some(DispatchMode::HybridClientOnly)
+            })
+    }
+
+    /// The deliveries the browser-run step `result` of `trait_name` emitted to server-run traits that the browser did not
+    /// step (its copy had no arm, or a guard read it): the host owns their state, so they are the host's to decide.
+    /// A keyed edge and a delivery held for its listener's lifecycle step (EXEC-SEED-2) stay the browser's.
+    fn unheard_deliveries(
+        &self,
+        trait_name: &str,
+        result: &ProcessEventResult,
+        outcomes: &[(String, ProcessEventResult)],
+    ) -> Vec<UnheardDelivery> {
+        if !result.executed || self.trait_dispatch_mode(trait_name) != Some(DispatchMode::HybridClientOnly) {
+            return Vec::new();
+        }
+        let source = self.emit_source_on(trait_name, &result.entity_id);
+        let mut unheard: Vec<UnheardDelivery> = Vec::new();
+        for effect in result.effect_results.iter().filter(|effect| !effect.is_failed()) {
+            let Effect::Emit { event, payload } = &effect.effect else {
+                continue;
+            };
+            for listener in self.local_only(self.listener_manager.matching(event, &source)) {
+                let stepped = outcomes.iter().any(|(name, ran)| {
+                    *name == listener.trait_name
+                        && ran.executed
+                        && ran.event.as_deref() == Some(listener.triggers.as_str())
+                        && delivery_emitter(ran).as_deref() == Some(trait_name)
+                });
+                let held = self.mount.read().awaiting.iter().any(|name| *name == listener.trait_name);
+                let repeated = unheard.iter().any(|seen| {
+                    seen.listener.trait_name == listener.trait_name && seen.listener.triggers == listener.triggers
+                });
+                if listener.key.is_none() && self.host_owns(&listener.trait_name) && !stepped && !held && !repeated {
+                    unheard.push(UnheardDelivery {
+                        listener,
+                        event: event.clone(),
+                        payload: payload.clone(),
+                        source: source.clone(),
+                    });
+                }
+            }
+        }
+        unheard
+    }
+
+    /// The leg that hands `unheard`, emitted by `emitter`, to the host: its mapped payload, and the browser's copy of
+    /// the target, which a host that holds the state ignores.
+    fn unheard_leg(
+        &self,
+        emitter: &str,
+        unheard: UnheardDelivery,
+        entity_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> EventRequest {
+        let UnheardDelivery { listener, event, payload, source } = unheard;
+        let mapped = match listener.payload_mapping.as_deref() {
+            Some(mapping) => envelope::mapped_listen_payload(
+                &Evaluator::new(),
+                &BindingContextBuilder::new().payload(payload.clone()).build(),
+                Some(mapping),
+                &payload,
+            ),
+            None => payload.clone(),
+        };
+        let held = self.snapshot_trait(&listener.trait_name, entity_id);
+        EventRequest {
+            event: listener.triggers.clone(),
+            payload: (!mapped.is_null()).then_some(mapped),
+            entity_id: entity_id.map(str::to_string),
+            target_trait: Some(listener.trait_name.clone()),
+            client_id: client_id.map(str::to_string),
+            source_trait: Some(emitter.to_string()),
+            traits: (!held.state.is_empty()).then(|| {
+                vec![TraitFrom {
+                    r#trait: listener.trait_name.clone(),
+                    from: held.state.clone(),
+                    event: Some(listener.triggers.clone()),
+                }]
+            }),
+            entity_by_trait: (!held.entity.is_null())
+                .then(|| ValueMap::from_iter([(listener.trait_name.clone().into(), held.entity.clone())])),
+            delivery: DeliveryRecord::from_value(&delivery_record_value(&event, &payload, &source)),
+            ..Default::default()
+        }
+    }
+
     /// The legs a fold's own arms owe the host, one per trait whose arm delegated an effect: a trait
     /// continuing its own unconsumed emit, one whose delegated data lives in the browser store, or a
     /// listener whose emitter ran in this fold and posts no leg (EXEC-DIST-10). Any other listener's server
@@ -673,6 +839,10 @@ impl RuntimeKernel {
                     matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
                 })
         };
+        let unheard_at: Vec<Vec<UnheardDelivery>> =
+            steps.iter().map(|(t, r, _, _)| self.unheard_deliveries(t, r, outcomes)).collect();
+        let owner_at: Vec<bool> = steps.iter().map(|(t, r, _, _)| self.owner_decides_step(t, r)).collect();
+        let mut owner_legs = 0usize;
         // A server trait a client-run step reaches is the leg when it or a step its emits reach later needs the server;
         // the steps of its cascade are the host's from it, never legs of their own (EXEC-DIST-10).
         let mut covered: HashSet<&str> = HashSet::new();
@@ -695,9 +865,13 @@ impl RuntimeKernel {
             } else if emitter == Some(trait_name.as_str()) {
                 self.step_owes_host(trait_name, result)
             } else if emitter.is_some_and(|e| ran_client_side.contains(e)) {
-                self.step_owes_host(trait_name, result)
+                let before = self.step_owes_host(trait_name, result)
                     || (!client_only(trait_name)
-                        && chain_needs_server(&chain, i, |j| self.step_owes_host(steps[j].0, steps[j].1)))
+                        && chain_needs_server(&chain, i, |j| self.step_owes_host(steps[j].0, steps[j].1)));
+                let owned = !client_only(trait_name)
+                    && chain_needs_server(&chain, i, |j| owner_at[j] || !unheard_at[j].is_empty());
+                owner_legs += usize::from(!before && owned);
+                before || owned
             } else if client_only(trait_name) {
                 // The host leaves a browser-run listener to the browser (EXEC-ENDPOINT-3a): its server work is the browser's to post.
                 self.step_owes_host(trait_name, result)
@@ -735,6 +909,19 @@ impl RuntimeKernel {
                 ..Default::default()
             });
         }
+        for (i, (trait_name, _, _, _)) in steps.iter().enumerate() {
+            if covered.contains(trait_name.as_str()) {
+                continue;
+            }
+            for unheard in unheard_at[i].iter().cloned() {
+                let leg = self.unheard_leg(trait_name, unheard, None, client_id);
+                if !legs.iter().any(|posted| same_hop(posted, &leg)) {
+                    owner_legs += 1;
+                    legs.push(leg);
+                }
+            }
+        }
+        OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
         Ok(legs)
     }
 
@@ -1744,6 +1931,30 @@ impl RuntimeKernel {
             payload.clone()
         }
     }
+}
+
+static OWNER_DECIDED_LEGS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// A delivery a browser-run step emitted to a server-run trait that the browser did not step.
+#[derive(Clone)]
+struct UnheardDelivery {
+    listener: crate::listener::ListenerInfo,
+    event: String,
+    payload: Value,
+    source: BusEventSource,
+}
+
+/// The trait whose emit delivered the step `result` ran.
+fn delivery_emitter(result: &ProcessEventResult) -> Option<String> {
+    result
+        .entry
+        .as_ref()
+        .and_then(|entry| DeliveryRecord::from_value(&entry.view.event))
+        .and_then(|delivery| delivery.source.r#trait)
+}
+
+fn same_hop(posted: &EventRequest, leg: &EventRequest) -> bool {
+    posted.target_trait == leg.target_trait && posted.event == leg.event && posted.source_trait == leg.source_trait
 }
 
 /// Whether the cascade from `chain[from]`, a `(trait, emitter)` step list in run order, reaches a step that `needs` the

@@ -741,6 +741,95 @@ impl DispatchScope {
             owners.remove(key);
         }
     }
+
+    /// The dispatch's turn ended with units left (P5-1b): this thread no longer serves it, so a run started here
+    /// carries none of it.
+    fn leave_thread(&mut self) {
+        self._open = None;
+    }
+
+    /// The dispatch's next turn runs on this thread: a run started here carries it again.
+    fn enter_thread(&mut self) {
+        if !self.ends || self._open.is_some() {
+            return;
+        }
+        let handle: crate::kernel::owners::HostHandle = Arc::new(CallerHandle { requester: Arc::clone(&self.requester), ended: Arc::clone(&self.ended) });
+        self._open = self.kernel.upgrade().map(|kernel| kernel.open_host_scope(handle));
+    }
+}
+
+/// What a cascade's yielded turn keeps for the rest of it (P5-1b): the dispatch's scope, so the completions of its keyed
+/// asks stay postponed until the whole cascade ends, and what its end reports. Dropped unrun, it reports the dispatch
+/// ended with an error to whoever waits.
+struct HeldTurn {
+    scope: DispatchScope,
+    end: Option<TurnReport>,
+    kernel: std::sync::Weak<RuntimeKernel>,
+    done: Arc<CompletionDone>,
+}
+
+/// Who hears how a cascade a scheduler turn drove ended.
+enum TurnReport {
+    /// An owner's message: reported as a completion's dispatch is.
+    Owned { site: CallSite, event: String },
+    /// A store driver's pass: its call lands, parks or fails.
+    StorePass(crate::kernel::owners::PassCall),
+}
+
+impl HeldTurn {
+    fn what(&self) -> String {
+        self.end.as_ref().map(TurnReport::what).unwrap_or_default()
+    }
+
+    fn frame(&self) -> Option<String> {
+        match &self.end {
+            Some(TurnReport::StorePass(call)) => Some(call.0.key().to_string()),
+            _ => None,
+        }
+    }
+
+    fn finish(mut self, kernel: &RuntimeKernel, result: Result<DispatchOutcomes, DispatchError>) {
+        if let Some(end) = self.end.take() {
+            self.report(Some(kernel), end, result);
+        }
+    }
+
+    fn report(&self, kernel: Option<&RuntimeKernel>, end: TurnReport, result: Result<DispatchOutcomes, DispatchError>) {
+        match end {
+            TurnReport::Owned { site, event } => (self.done)(&site, &event, &Value::Null, None, result),
+            TurnReport::StorePass(call) => match (kernel, self.kernel.upgrade()) {
+                (Some(kernel), _) => kernel.finish_driver_pass(&call.0, result),
+                (None, Some(program)) => program.finish_driver_pass(&call.0, result),
+                (None, None) => {
+                    if let Err(error) = result {
+                        call.0.fail(error);
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl Drop for HeldTurn {
+    fn drop(&mut self) {
+        let Some(end) = self.end.take() else { return };
+        let why = if std::thread::panicking() {
+            "crashed: a turn of the cascade panicked; the rest of it was dropped"
+        } else {
+            "the rest of the cascade was dropped before it ran: its owner's mailbox, its session or its kernel ended"
+        };
+        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %end.what(), why, "a yielded cascade ended unrun");
+        self.report(None, end, Err(DispatchError::Kernel(crate::kernel::KernelError::Internal(why.to_string()))));
+    }
+}
+
+impl TurnReport {
+    fn what(&self) -> String {
+        match self {
+            TurnReport::Owned { site, event } => format!("{}:{event}", site.trait_name),
+            TurnReport::StorePass(call) => format!("store-pass:{}", call.0.key()),
+        }
+    }
 }
 
 impl Drop for DispatchScope {
@@ -1028,9 +1117,6 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
     /// A message an owner was sent runs as the program session's own work: its keyed asks are booked as a completion's
     /// are, and what it did is reported as a completion's is.
     fn run_owned(&self, kernel: &RuntimeKernel, first: (&str, &str, &str), progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {
-        let scope = self.scope(Arc::new(Requester::default()));
-        let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-        let result = crate::resumable::drive_concurrent(kernel, progress, &answer);
         let (trait_name, row, event) = first;
         let site = CallSite {
             orbital: None,
@@ -1039,7 +1125,27 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        (self.done)(&site, event, &Value::Null, None, result);
+        self.turn(kernel, progress, self.held_turn(TurnReport::Owned { site, event: event.to_string() }));
+    }
+
+    /// A store driver's pass is driven for one turn of its frame and ends there, or goes on as the frame's next turn.
+    fn drive_store_pass(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, call: crate::kernel::owners::PassCall) {
+        self.turn(kernel, progress, self.held_turn(TurnReport::StorePass(call)));
+    }
+
+    /// The next turn of a cascade one of this sink's turns yielded: resumed where it yielded, in its own scope.
+    fn continue_turn(&self, kernel: &RuntimeKernel, turn: crate::kernel::owners::YieldedTurn) {
+        let crate::kernel::owners::YieldedTurn { continuation, held, .. } = turn;
+        let Ok(held) = held.downcast::<HeldTurn>() else {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a yielded cascade this sink did not drive was dropped");
+            return;
+        };
+        let mut held = *held;
+        held.scope.enter_thread();
+        match kernel.resume(continuation, Vec::new()) {
+            Err(error) => held.finish(kernel, Err(error)),
+            Ok(progress) => self.turn(kernel, progress, held),
+        }
     }
 
     fn run_completion(&self, _kernel: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, postponed: bool) {
@@ -1084,6 +1190,37 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
 }
 
 impl KernelCompletionSink {
+    /// A turn's hold on a cascade it drives as the program's own work: a scope of its own and what its end reports.
+    fn held_turn(&self, end: TurnReport) -> HeldTurn {
+        HeldTurn { scope: self.scope(Arc::new(Requester::default())), end: Some(end), kernel: self.kernel.clone(), done: Arc::clone(&self.done) }
+    }
+
+    /// Drive `progress` for the rest of this scheduler turn (P5-1b): ended, it reports; yielded at a unit boundary, the
+    /// rest goes to the front of its owner's or its frame's mailbox, its scope kept open with it.
+    fn turn(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, held: HeldTurn) {
+        let turned = {
+            let scope = &held.scope;
+            let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
+            crate::resumable::drive_turn(kernel, progress, &answer)
+        };
+        let continuation = match turned {
+            crate::resumable::Turn::Ended(result) => return held.finish(kernel, result),
+            crate::resumable::Turn::Yielded(continuation) => continuation,
+        };
+        let mut held = held;
+        held.scope.leave_thread();
+        let (what, frame) = (held.what(), held.frame());
+        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what };
+        let sent = match frame {
+            Some(frame) => kernel.continue_frame_turn(&frame, turn),
+            None => kernel.continue_owner_turn(turn),
+        };
+        if let Err(turn) = sent {
+            let _whole = crate::kernel::scheduler::TurnBudget::off();
+            crate::kernel::owners::OwnerRunner::continue_turn(self, kernel, turn);
+        }
+    }
+
     /// The kernel that owns `site`'s row (EXEC-CONC-10): a scheduler for a program-wide row, else the program's.
     /// A store driver's work belongs to the driver's frame, a program-session row: the row kernel the frame's key chose,
     /// never chosen through the session that asked the store.

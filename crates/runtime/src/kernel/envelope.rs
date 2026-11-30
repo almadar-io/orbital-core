@@ -34,6 +34,8 @@ pub(crate) struct Deliveries {
     deployment: HashMap<String, String>,
     seen: HashMap<String, HashSet<String>>,
     seq: u64,
+    /// The last keyed delivery refused, until a reader takes it.
+    key_refused: Option<DeliveryRefused>,
 }
 
 impl Deliveries {
@@ -154,7 +156,7 @@ impl RuntimeKernel {
             }
         };
         let causal_id = format!("{instance}#{seq}");
-        DeliveryRefused {
+        let refused = DeliveryRefused {
             id: envelope_id(&instance, &causal_id, seq, ordinal),
             to: InstanceRef {
                 instance,
@@ -164,7 +166,20 @@ impl RuntimeKernel {
             event: event.to_string(),
             reason: DeliverRefusalKind::KeyInvalid,
             causal_id,
-        }
+        };
+        self.deliveries.write().key_refused = Some(refused.clone());
+        refused
+    }
+
+    /// The last keyed delivery this kernel refused, taken: `{ code, trait, event }`, the refusal's reason and where it was
+    /// going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
+    pub(super) fn take_key_refusal(&self) -> Option<Value> {
+        let refused = self.deliveries.write().key_refused.take()?;
+        let mut issue = ValueMap::default();
+        issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
+        issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
+        issue.insert("event".into(), Value::string(refused.event));
+        Some(Value::object(issue))
     }
 
     /// Ask the host to deliver each `emit` of the step whose declared listener is placed in another unit, in

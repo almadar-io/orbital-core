@@ -106,9 +106,18 @@ pub(super) struct SessionTables {
     pub(super) removed_rows: Arc<RwLock<Vec<(Option<String>, String)>>>,
     pub(super) identities: Arc<RwLock<HashMap<String, super::identity_session::IdentityBinding>>>,
     pub(super) themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
-    pub(super) pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
+    pub(super) pages: Arc<RwLock<HashMap<String, SessionPage>>>,
     #[cfg(feature = "wire-drivers")]
     pub(super) sockets: Arc<super::tls_sockets::TlsSockets>,
+}
+
+/// The page a session opened by its last route mount, with the route and that route's params it opened it with: what
+/// every later lifecycle run of the page in the session carries again (EXEC-DIST-15).
+#[derive(Clone, Debug)]
+pub(super) struct SessionPage {
+    pub(super) page: Arc<str>,
+    pub(super) route: Arc<str>,
+    pub(super) params: Value,
 }
 
 /// Drop everything `session` owned. Answers the traits whose state it held and the rows it left waiting on a keyed
@@ -190,7 +199,7 @@ mod session_end_tests {
     fn bind_viewer(kernel: &RuntimeKernel) -> String {
         let session = kernel.thread_session().expect("a session is entered").to_string();
         kernel.sessions.themes.write().insert(session.clone(), Arc::from("dark"));
-        kernel.record_session_page("Home");
+        kernel.record_session_page("Home", "/");
         kernel.sessions.identities.write().insert(session.clone(), super::super::identity_session::IdentityBinding::Anonymous);
         session
     }

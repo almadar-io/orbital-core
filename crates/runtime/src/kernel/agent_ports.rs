@@ -58,6 +58,23 @@ fn leaves_unresolved(
     }
 }
 
+/// `program/inputs`'s options without `session`, and the client session it names: its `state` read lists that session's
+/// instances (EXEC-DIST-9), so it needs `state`.
+pub(super) fn inputs_session(args: &[Value]) -> Result<(Vec<Value>, Option<String>), AgentPortFailure> {
+    let viewer = super::guests::session_option(args.first(), "program/inputs")?;
+    let Some(name) = viewer else {
+        return Ok((args.to_vec(), None));
+    };
+    let mut own = args.to_vec();
+    if let Some(Value::Object(options)) = own.first_mut() {
+        if !options.contains_key("state") {
+            return Err(AgentPortFailure::plain("program/inputs: session names whose instances the state read lists; it needs state"));
+        }
+        options.shift_remove("session");
+    }
+    Ok((own, Some(name)))
+}
+
 fn failure_result(effect: &Effect, failure: AgentPortFailure) -> EffectResult {
     let mut result = EffectResult::failed(effect.clone(), &failure.error);
     if !failure.errors.is_empty() {
@@ -153,6 +170,11 @@ impl RuntimeKernel {
             }
             "program/inputs" => {
                 let (caller_orbital, caller_trait) = self.caller_position();
+                let (resolved, viewer) = match inputs_session(&resolved) {
+                    Ok(taken) => taken,
+                    Err(failure) => return failure_result(effect, failure),
+                };
+                let _viewer = viewer.as_deref().map(|name| self.enter_session(name));
                 match plan_inputs(
                     &resolved,
                     &self.external_inputs(),
@@ -169,7 +191,7 @@ impl RuntimeKernel {
             }
             "program/tick" if super::guests::guest_option(name.as_str(), &resolved).is_some() => {
                 let handle = super::guests::guest_option(name.as_str(), &resolved).cloned().unwrap_or(Value::Null);
-                match self.tick_guest(&handle) {
+                match self.tick_guest(&resolved, &handle) {
                     Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
                     Err(failure) => failure_result(effect, failure),
                 }
