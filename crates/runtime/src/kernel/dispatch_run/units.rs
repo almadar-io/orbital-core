@@ -19,6 +19,7 @@ impl RuntimeKernel {
             program,
             continues_program_step,
             isolated,
+            context,
             ..
         } = run;
         let Some(in_flight) = seed.as_mut() else {
@@ -80,19 +81,26 @@ impl RuntimeKernel {
         self.hold_origin(origin);
         let _deliver = in_flight.span.clone().entered();
         let viewerless_tick = in_flight.tick.is_some() && self.thread_session().is_none();
-        let asker = if in_flight.program { self.seed_asker() } else { None };
-        let _program = (in_flight.program || *program).then(|| self.enter_program_session());
-        let _asker = (in_flight.program || *program || viewerless_tick).then(|| self.enter_asker(asker));
+        let asker = if in_flight.program { context.viewer() } else { None };
+        let program_scope = in_flight.program || *program;
+        let for_asker = in_flight.for_asker.then(|| asker_deliveries.as_ref().map(|held| Arc::clone(&held.asker))).flatten();
+        let scope = UnitScope {
+            session: match &for_asker {
+                Some(viewer) => Some(Arc::clone(viewer)),
+                None if program_scope => None,
+                None => context.session_held().cloned(),
+            },
+            asker: if program_scope || viewerless_tick { asker.clone() } else { context.asker().cloned() },
+        };
+        let _program = program_scope.then(|| self.enter_program_session());
+        let _asker = (program_scope || viewerless_tick).then(|| self.enter_asker(asker));
         let _seam = (*program || viewerless_tick).then(|| self.enter_store_seam());
         let _program_step = (in_flight.program || *program || viewerless_tick).then(crate::effects::executor::ProgramStepScope::enter);
-        let _for_asker = in_flight
-            .for_asker
-            .then(|| asker_deliveries.as_ref().map(|held| self.enter_session(&held.asker)))
-            .flatten();
-        let worked_for = self.thread_asker();
+        let _for_asker = for_asker.as_ref().map(|viewer| self.enter_session(viewer));
+        let worked_for = scope.asker.clone();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
-        let stepped = self.step_seed(in_flight, outcomes, *isolated, parks, child);
+        let stepped = self.step_seed(in_flight, outcomes, *isolated, parks, child, &scope);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-end");
         program_deliveries.extend(std::mem::take(&mut *self.step.program_inbox.write()));
@@ -318,6 +326,7 @@ impl RuntimeKernel {
         isolated: bool,
         parks: bool,
         child: bool,
+        scope: &UnitScope,
     ) -> Result<Flow, Fault> {
         let isolated = &isolated;
         let SeedRun {
@@ -334,7 +343,7 @@ impl RuntimeKernel {
         } = seed;
         match stage {
             Stage::Released(cascade) => {
-                if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child)? {
+                if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
                     *stage = Stage::Scopes {
                         idx: 0,
                         own: Vec::new(),
@@ -435,7 +444,7 @@ impl RuntimeKernel {
                 Ok(Flow::More)
             }
             Stage::Main(cascade) => {
-                if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child)? {
+                if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
                     Ok(Flow::More)
                 } else {
                     Ok(Flow::Done)
@@ -460,6 +469,7 @@ impl RuntimeKernel {
         outcomes: &mut Vec<(String, ProcessEventResult)>,
     ) -> Result<(), KernelError> {
         let mut cascade = Cascade::new(queue);
+        let scope = UnitScope::of_thread(self);
         loop {
             match self.cascade_unit(
                 eid,
@@ -469,6 +479,7 @@ impl RuntimeKernel {
                 outcomes,
                 false,
                 false,
+                &scope,
             ) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
@@ -599,6 +610,7 @@ impl RuntimeKernel {
         outcomes: &mut Vec<(String, ProcessEventResult)>,
         parks: bool,
         child: bool,
+        scope: &UnitScope,
     ) -> Result<bool, Fault> {
         if let Some(pending) = cascade.called.take() {
             let reply = Self::called_reply((*pending).wait(), visited);
@@ -612,14 +624,14 @@ impl RuntimeKernel {
         let Some(mut item) = cascade.queue.pop_front() else {
             return Ok(false);
         };
-        if self.thread_session().is_some() && self.registry.boot_traits.read().contains(&item.trait_name) {
+        if scope.session.is_some() && self.registry.boot_traits.read().contains(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:program-session");
             self.step.program_inbox.write().push_back(item);
             return Ok(true);
         }
         // EXEC-DIST-9 (owner ruling 2026-11-25): the program-session step worked for a viewer, so a delivery to a trait
         // with one instance per session steps that viewer's instance.
-        if self.thread_session().is_none() && self.thread_asker().is_some() && self.browser_runs(&item.trait_name) {
+        if scope.session.is_none() && scope.asker.is_some() && self.browser_runs(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:asker-session");
             self.step.asker_inbox.write().push_back(item);
             return Ok(true);
@@ -632,7 +644,7 @@ impl RuntimeKernel {
         let mut creates = false;
         if item.listen_key.is_none() && item.repaint.is_none() {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
-            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), parks).map_err(Fault::from)? {
+            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), parks, scope.session.is_some()).map_err(Fault::from)? {
                 super::owners::UnitOwner::Send(pool, owner) => {
                     tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
                     pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item]), None));
@@ -694,7 +706,7 @@ impl RuntimeKernel {
                 }
                 Ok(row) => {
                     drop(key_steps);
-                    let here = match self.unit_owner_in(&item.trait_name, Some(&row), parks).map_err(Fault::from)? {
+                    let here = match self.unit_owner_in(&item.trait_name, Some(&row), parks, scope.session.is_some()).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
                             tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
                             let at = Box::new((item.trait_name.clone(), row));
@@ -746,10 +758,10 @@ impl RuntimeKernel {
         let reply = match call {
             None => self.step_unit(unit, visited, &cascade.queue),
             Some((pool, to)) if parks || child => {
-                cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, visited)));
+                cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, visited, scope)));
                 return Err(Fault::Suspended);
             }
-            Some((pool, to)) => self.call_unit(&pool, to, unit, creates, visited),
+            Some((pool, to)) => self.call_unit(&pool, to, unit, creates, visited, scope),
         };
         self.apply_unit(eid, cascade, visited, memory, outcomes, reply)
     }
@@ -775,19 +787,19 @@ impl RuntimeKernel {
     /// Step `unit` on its owner, row kernel `to` or the program's kernel (`None`), and wait for what it did (EXEC-CONC-10,
     /// steps 4c and 4d). The sender's visits go with it and come back with the reply; the callee steps in the session,
     /// asker, program step, stamp, locale and host scope this thread steps in now.
-    fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits) -> Result<UnitReply, UnitFailed> {
-        let pending = self.send_unit_call(pool, to, unit, creates, visited);
+    fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> Result<UnitReply, UnitFailed> {
+        let pending = self.send_unit_call(pool, to, unit, creates, visited, scope);
         Self::called_reply(pending.wait(), visited)
     }
 
     /// Send `unit` to its owner as [`Self::call_unit`] does, the sender's visits with it, without waiting for the reply.
-    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits) -> super::owners::PendingCall {
+    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> super::owners::PendingCall {
         let called = CalledUnit {
             unit,
             creates,
             visited: std::mem::take(visited),
-            session: self.thread_session(),
-            asker: self.thread_asker(),
+            session: scope.session.clone(),
+            asker: scope.asker.clone(),
             program: crate::effects::executor::ProgramStepScope::active(),
             now: self.step.dispatch_now.read().unwrap_or_else(|| self.clock_now()),
             locale: self.step.dispatch_locale.read().clone(),
@@ -1292,5 +1304,19 @@ pub(super) struct CalledStage {
 impl CalledStage {
     fn reply(&mut self, reply: Result<UnitReply, UnitFailed>) {
         *self.replied.lock() = Some(CalledReply { reply, visited: std::mem::take(&mut self.visited) });
+    }
+}
+
+/// The session and asker one unit steps in, fixed when the unit begins from the run's context: what the unit reads of
+/// them afterwards never depends on the thread that runs it.
+pub(in crate::kernel) struct UnitScope {
+    session: Option<Arc<str>>,
+    asker: Option<Arc<str>>,
+}
+
+impl UnitScope {
+    /// A cascade begun with no run (a tick's or a client leg's own BFS): what its caller entered.
+    fn of_thread(kernel: &RuntimeKernel) -> Self {
+        UnitScope { session: kernel.thread_session(), asker: kernel.thread_asker() }
     }
 }

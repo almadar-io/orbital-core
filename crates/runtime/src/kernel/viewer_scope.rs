@@ -65,6 +65,21 @@ impl RunContext {
         self.session.as_deref()
     }
 
+    /// The session the run steps in, as held; `None` for the program session.
+    pub(crate) fn session_held(&self) -> Option<&Arc<str>> {
+        self.session.as_ref()
+    }
+
+    /// Who asked for the program-session step the run continues; `None` outside one.
+    pub(crate) fn asker(&self) -> Option<&Arc<str>> {
+        self.asker.as_ref()
+    }
+
+    /// The viewer a program seed of the run steps for: its session, else who asked for it.
+    pub(crate) fn viewer(&self) -> Option<Arc<str>> {
+        self.session.clone().or_else(|| self.asker.clone())
+    }
+
     pub(crate) fn carry_detachment(&self) {
         let _ = self.carried.get_or_init(Carried::of_thread);
     }
@@ -168,12 +183,6 @@ impl RuntimeKernel {
         let thread = orbital_core_base::sync::current_thread();
         let outer = self.sessions.session_by_thread.write().remove(&thread);
         SessionGuard { slot: Arc::clone(&self.sessions.session_by_thread), thread, outer, scratch: None }
-    }
-
-    /// The asker a program seed steps for: the session this thread is in, else the asker an enclosing scope of the same
-    /// seed already holds (a resumed run has left that session by the time its unit steps).
-    pub(super) fn seed_asker(&self) -> Option<Arc<str>> {
-        self.thread_session().or_else(|| self.sessions.asker_by_thread.read().get(&orbital_core_base::sync::current_thread()).cloned())
     }
 
     /// The viewer the program-session step this thread runs works for, when one asked for it.

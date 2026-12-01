@@ -528,3 +528,206 @@ fn g_cross_706_a_lone_lifecycle_event_revives_an_ended_session() {
     assert!(server.kernel().trait_mounted("Editor"));
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"));
 }
+
+/// G-CROSS-686: each routine way a session ends on the embedded server.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    HostFree,
+    StreamDropped,
+    LastRequestEnded,
+    UnconnectedExpiry,
+}
+
+fn answered(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) -> Vec<IoReply> {
+    requests.into_iter().map(|p| IoReply { id: p.id, answer: IoAnswer::Service(Ok(orbital_core_base::value::Value::Null)) }).collect()
+}
+
+fn mounted_name(response: &EventResponse) -> serde_json::Value {
+    let mut frames = std::collections::BTreeMap::new();
+    response.frames.as_ref().expect("the mount answers its frames").fold_into(&mut frames);
+    serde_json::to_value(frames).unwrap()["Editor"]["name"].clone()
+}
+
+/// tab-b mounted on its open stream with `cli` set, then tab-a mounted with `app` set (on a stream of its own unless it
+/// is to expire unconnected) and ended by `ending`. Answers tab-b's stream, which the caller keeps open.
+fn tab_a_ended_beside_tab_b(server: &EmbeddedServer, ending: Option<Ending>) -> u64 {
+    let b_stream = server.open_session_stream("tab-b");
+    done(server.start("Main", mount("tab-b", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-b", Some("cli"))).unwrap());
+    let a_stream = (!matches!(ending, Some(Ending::UnconnectedExpiry))).then(|| server.open_session_stream("tab-a"));
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    match ending {
+        None => {}
+        Some(Ending::HostFree) => server.kernel().free_session("tab-a"),
+        Some(Ending::StreamDropped) => assert!(server.close_session_stream(a_stream.expect("tab-a's stream"))),
+        Some(Ending::LastRequestEnded) => {
+            let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+                panic!("the unkeyed call parks its dispatch");
+            };
+            assert!(server.close_session_stream(a_stream.expect("tab-a's stream")));
+            assert!(!server.kernel().session_ended("tab-a"), "a session serving a request was ended");
+            done(server.resume(flight, answered(requests)).unwrap());
+        }
+        Some(Ending::UnconnectedExpiry) => {
+            server.kernel().set_unconnected_session_expiry(Some(std::time::Duration::ZERO));
+            server.tick_pass(0);
+        }
+    }
+    if let Some(ending) = ending {
+        assert!(server.kernel().session_ended("tab-a"), "{ending:?} did not end tab-a");
+        assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "{ending:?} left tab-a's frame");
+    }
+    b_stream
+}
+
+/// After `ending`, tab-a's request is refused and leaves nothing waiting, its reconnecting mount runs INIT and is answered
+/// with its frame, and both tabs are served after it.
+fn tab_a_reconnects_and_tab_b_is_served(ending: Option<Ending>) {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let _b_stream = tab_a_ended_beside_tab_b(&server, ending);
+    let first = server.start("Main", request("LOOK", "tab-a", None));
+    match ending {
+        Some(ending) => {
+            let refused = first.expect_err("a request to the ended tab-a is refused");
+            assert!(refused.starts_with("SESSION_ENDED"), "{ending:?}: {refused}");
+        }
+        None => assert_eq!(name_in(&done(first.unwrap())), json!("app")),
+    }
+    assert_eq!(server.in_flight(), 0, "{ending:?}: tab-a's request left a dispatch waiting");
+    assert!(server.next().is_none(), "{ending:?}: tab-a's request left work queued");
+    let _a_stream = server.open_session_stream("tab-a");
+    let mounted = done(server.start("Main", mount("tab-a", None)).unwrap());
+    assert!(mounted.success, "{ending:?}: {:?}", mounted.error);
+    assert_eq!(mounted_name(&mounted), json!("fresh"), "{ending:?}: the reconnecting mount's INIT did not run or its frame was not answered");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"), "{ending:?}");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-b", None)).unwrap())), json!("cli"), "{ending:?}: tab-b was not served");
+}
+
+#[test]
+fn g_cross_686_a_tab_its_host_freed_reconnects_and_another_tab_is_still_served() {
+    tab_a_reconnects_and_tab_b_is_served(Some(Ending::HostFree));
+}
+
+#[test]
+fn g_cross_686_a_tab_whose_stream_dropped_reconnects_and_another_tab_is_still_served() {
+    tab_a_reconnects_and_tab_b_is_served(Some(Ending::StreamDropped));
+}
+
+#[test]
+fn g_cross_686_a_tab_freed_when_its_last_request_ended_reconnects_and_another_tab_is_still_served() {
+    tab_a_reconnects_and_tab_b_is_served(Some(Ending::LastRequestEnded));
+}
+
+#[test]
+fn g_cross_686_a_tab_expired_unconnected_reconnects_and_another_tab_is_still_served() {
+    tab_a_reconnects_and_tab_b_is_served(Some(Ending::UnconnectedExpiry));
+}
+
+#[test]
+fn g_cross_686_control_a_tab_never_freed_is_served_mounts_again_and_another_tab_is_served() {
+    tab_a_reconnects_and_tab_b_is_served(None);
+}
+
+/// G-CROSS-686, EXEC-CONC-9a: a host's free of tab-a while tab-a's dispatch is parked holding the lane drops that dispatch
+/// with the lane: tab-a's queued request is refused, tab-b's queued request is served without waiting for tab-a's answer,
+/// the host's late answer to the dropped dispatch is refused and re-creates nothing, and tab-a's reconnecting mount runs.
+#[test]
+fn g_cross_686_a_tab_freed_while_its_dispatch_holds_the_lane_drops_it_and_the_queued_tabs_are_answered() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let _b_stream = tab_a_ended_beside_tab_b(&server, None);
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+        panic!("tab-a's unkeyed call parks holding the lane");
+    };
+    let ServerProgress::Queued { ticket: a_look } = server.start("Main", request("LOOK", "tab-a", None)).unwrap() else {
+        panic!("tab-a's request waits for the lane");
+    };
+    let ServerProgress::Queued { ticket: b_look } = server.start("Main", request("LOOK", "tab-b", None)).unwrap() else {
+        panic!("tab-b's request waits for the lane");
+    };
+    server.kernel().free_session("tab-a");
+    let (ran, a_refused) = server.next().expect("the ended tab-a's parked dispatch still holds the lane");
+    assert_eq!(ran, a_look);
+    let a_refused = a_refused.expect_err("tab-a's queued request ran in its ended session");
+    assert!(a_refused.starts_with("SESSION_ENDED"), "{a_refused}");
+    let (ran, b_served) = server.next().expect("tab-b's queued request was not started");
+    assert_eq!(ran, b_look);
+    assert_eq!(name_in(&done(b_served.unwrap())), json!("cli"));
+    let late = server.resume(flight, answered(requests)).expect_err("the dropped dispatch's waiter was not answered with an error");
+    assert!(late.starts_with("SESSION_ENDED"), "{late}");
+    assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "the dropped dispatch re-created tab-a's frame");
+    assert_eq!(server.in_flight(), 0);
+    let _a_stream = server.open_session_stream("tab-a");
+    assert_eq!(mounted_name(&done(server.start("Main", mount("tab-a", None)).unwrap())), json!("fresh"));
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"));
+    done(server.start("Main", request("SET", "tab-b", Some("again"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-b", None)).unwrap())), json!("again"), "tab-b was not served after tab-a's reconnect");
+}
+
+/// Control: with no free, tab-a's parked dispatch keeps the lane until its answer; then both queued requests run in order.
+#[test]
+fn g_cross_686_control_a_parked_dispatch_of_a_live_tab_keeps_the_lane_until_answered() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let _b_stream = tab_a_ended_beside_tab_b(&server, None);
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+        panic!("tab-a's unkeyed call parks holding the lane");
+    };
+    let ServerProgress::Queued { ticket: a_look } = server.start("Main", request("LOOK", "tab-a", None)).unwrap() else {
+        panic!("tab-a's request waits for the lane");
+    };
+    let ServerProgress::Queued { ticket: b_look } = server.start("Main", request("LOOK", "tab-b", None)).unwrap() else {
+        panic!("tab-b's request waits for the lane");
+    };
+    assert!(server.next().is_none(), "a request started while a live tab's dispatch held the lane");
+    done(server.resume(flight, answered(requests)).unwrap());
+    let (ran, a_served) = server.next().expect("tab-a's queued request");
+    assert_eq!((ran, name_in(&done(a_served.unwrap()))), (a_look, json!("app")));
+    let (ran, b_served) = server.next().expect("tab-b's queued request");
+    assert_eq!((ran, name_in(&done(b_served.unwrap()))), (b_look, json!("cli")));
+}
+
+/// A mount queued behind the lane when its session ended revives the session when it starts, and its mount is recorded
+/// again, since the end released the one recorded when it arrived (EXEC-DIST-9, EXEC-TICK-4).
+#[test]
+fn g_cross_686_a_mount_queued_before_its_session_ended_revives_it_when_it_starts() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-b");
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
+        panic!("tab-b's unkeyed call parks holding the lane");
+    };
+    let ServerProgress::Queued { ticket } = server.start("Main", mount("tab-a", None)).unwrap() else {
+        panic!("tab-a's mount waits for the lane");
+    };
+    server.kernel().free_session("tab-a");
+    assert!(!server.kernel().trait_mounted("Editor"), "control: the end released tab-a's mounts");
+    done(server.resume(flight, answered(requests)).unwrap());
+    let (ran, mounted) = server.next().expect("tab-a's queued mount");
+    assert_eq!(ran, ticket);
+    assert_eq!(mounted_name(&done(mounted.expect("the queued mount revives its ended session"))), json!("fresh"));
+    assert!(!server.kernel().session_ended("tab-a"), "the queued mount did not revive tab-a");
+    assert!(server.kernel().trait_mounted("Editor"), "the reviving mount was not recorded");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"));
+    assert!(done(server.start("Main", request("LOOK", "tab-b", None)).unwrap()).success, "tab-b was not served");
+}
+
+/// Control: a mount queued behind the lane for a live session starts as it was admitted.
+#[test]
+fn g_cross_686_control_a_mount_queued_for_a_live_session_starts_as_admitted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-b");
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
+        panic!("tab-b's unkeyed call parks holding the lane");
+    };
+    let ServerProgress::Queued { ticket } = server.start("Main", mount("tab-a", None)).unwrap() else {
+        panic!("tab-a's mount waits for the lane");
+    };
+    done(server.resume(flight, answered(requests)).unwrap());
+    let (ran, mounted) = server.next().expect("tab-a's queued mount");
+    assert_eq!(ran, ticket);
+    assert_eq!(mounted_name(&done(mounted.unwrap())), json!("fresh"));
+    assert!(server.kernel().trait_mounted("Editor"));
+}

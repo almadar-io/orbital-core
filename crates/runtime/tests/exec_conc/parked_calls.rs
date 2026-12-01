@@ -14,6 +14,7 @@ use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use crate::support::identity;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -154,6 +155,7 @@ struct Served {
     nested: Arc<Mutex<Vec<Looked>>>,
     /// Each owner message's cascade as its runner reported it: its first event and its outcomes or failure.
     reports: Arc<Mutex<Vec<(String, Result<DispatchOutcomes, String>)>>>,
+    store: Arc<dyn EntitySource>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
 
@@ -162,6 +164,11 @@ fn served() -> Served {
 }
 
 fn served_for(program: OrbitalSchema) -> Served {
+    served_with(program, |_| {})
+}
+
+/// [`served_for`] with `also` run on the kernel once `program` is registered, before its host serves owners.
+fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
@@ -169,6 +176,8 @@ fn served_for(program: OrbitalSchema) -> Served {
     };
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
     kernel.register_schema(program).unwrap();
+    also(&kernel);
+    let rows = Arc::clone(&store);
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -212,7 +221,7 @@ fn served_for(program: OrbitalSchema) -> Served {
     };
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, answer, asked, crash, crash_gate, nested, reports, _handles: handles }
+    Served { kernel, sink, answer, asked, crash, crash_gate, nested, reports, store: rows, _handles: handles }
 }
 
 /// What a begun dispatch came to: whether it was sent to its owner, and its outcomes or failure.
@@ -1128,6 +1137,127 @@ fn call_in_place_on(served: &Served, session: &str, event: &'static str) -> Disp
         waited.is_some()
     });
     waited.into_inner().unwrap().unwrap().expect("the call waited out in place succeeded")
+}
+
+/// [`called_store_program`] whose program-session steps create a `Claim` as `@user`: `Peeker` after its store read,
+/// `Counter` with no read. A `Claim` is created only by the viewer it names (`@create owner = @user.id`).
+fn claims_program() -> OrbitalSchema {
+    let claim = json!(["persist", "create", "Claim", { "id": "@payload.claim", "owner": "@payload.owner", "by": "@user.id" }]);
+    let asked = json!({ "claim": "@payload.claim", "owner": "@payload.owner" });
+    from_json_value(&json!({ "name": "parked-claims", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string", "default": "" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "PEEK", "scope": "external" }, { "event": "BUMP", "scope": "external" }],
+              "listens": [{ "event": "PEEKED", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Peeker" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "ASKPEEK", "effects": [["emit", "PEEK", asked.clone()]] },
+                  { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "BUMP", asked]] },
+                  { "from": "idle", "to": "idle", "event": "SAW", "effects": [["set", "@entity.seen", "@payload.outcome"]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "auxiliaryEntities": [{ "name": "Claim", "persistence": "persistent", "collection": "claims",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }, { "name": "by", "type": "string" }],
+              "create_policy": ["=", "@entity.owner", "@user.id"] }],
+          "traits": [
+              { "name": "Peeker", "linkedEntity": "Job",
+                "emits": [{ "event": "PEEKED", "scope": "external", "payloadSchema": [{ "name": "outcome", "type": "string" }] }],
+                "listens": [{ "event": "PEEK", "triggers": "PEEK", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }], claim.clone()] },
+                    { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "PEEKED", { "outcome": "seen" }]] },
+                    { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "PEEKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] }] } },
+              { "name": "Counter", "linkedEntity": "Job",
+                "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "BUMP", "effects": [claim] }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }, { "ref": "Counter" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+          "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// [`claims_program`] served, with `claim-a` signed in as `u1` and `claim-b` as `u2`.
+fn claims_served() -> Served {
+    served_with(claims_program(), |kernel| {
+        identity::enable(kernel, &[]);
+        identity::sign_in_as(kernel, "claim-a", "u1", json!({}));
+        identity::sign_in_as(kernel, "claim-b", "u2", json!({}));
+    })
+}
+
+/// Who created the `Claim` `id`, when one was created.
+fn claimed_by(served: &Served, id: &str) -> Option<Value> {
+    served.store.find("Claim", id).expect("the store answers").and_then(|row| row.get_path("by").cloned())
+}
+
+/// Every failed effect's error in `outcomes`.
+fn refusals(outcomes: &DispatchOutcomes) -> Vec<String> {
+    outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).filter_map(|er| er.error.clone()).collect()
+}
+
+// G-CROSS-675, EXEC-FIELD-3, decided by the schedule (every mailbox on one picking thread): `claim-a`'s delivery to the
+// program's `Peeker` is a program-session step for that viewer; it parks on its store read, and while it is parked
+// `claim-b`'s program-session step for `u2` runs on the same thread. The driver's reply lands from another thread and
+// the resumed step creates its `Claim` as `u1`, the viewer that asked: `@user` is `u1` and the `@create` predicate is
+// evaluated as `u1`.
+#[test]
+fn a_program_session_step_for_a_viewer_resumed_after_its_store_read_creates_as_that_viewer() {
+    let served = claims_served();
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    ended(&begin_call(&served.kernel, "claim-b", "HIT", json!({ "claim": "warm", "owner": "u2" })), "the warm-up");
+    let parks = table(&served.kernel, "parksOnStoreCalls");
+    let peek = begin_call(&served.kernel, "claim-a", "ASKPEEK", json!({ "claim": "c-a", "owner": "u1" }));
+    until("claim-a's called unit is parked on its store read", || {
+        table(&served.kernel, "parkedCalls") == 2 && table(&served.kernel, "parksOnStoreCalls") == parks + 1 && served.asked.lock().unwrap().len() == 1
+    });
+    let other = ended(&begin_call(&served.kernel, "claim-b", "HIT", json!({ "claim": "c-b", "owner": "u2" })), "claim-b's step while claim-a's is parked");
+    assert_eq!(claimed_by(&served, "c-b"), Some(Value::string("u2")), "claim-b's step did not create as u2: {:?}", refusals(&other));
+    assert!(peek.try_recv().is_err(), "claim-a's step ended before its driver answered");
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None]);
+    complete_asks_until(&served, "claim-a's step ended", || collect(std::slice::from_ref(&peek), &results));
+    let (sent, outcomes) = results.into_inner().unwrap().remove(0).expect("claim-a's step ended");
+    assert!(sent);
+    let outcomes = outcomes.unwrap_or_else(|error| panic!("claim-a's parked step failed: {error}"));
+    assert_eq!(peeked(&outcomes), Some("seen".to_string()));
+    assert!(
+        outcomes.iter().any(|(name, step)| name == "View" && step.event.as_deref() == Some("SAW") && step.executed),
+        "the reply to claim-a's session trait did not step in claim-a's dispatch: {:?}",
+        steps_of(&outcomes)
+    );
+    assert_eq!(claimed_by(&served, "c-a"), Some(Value::string("u1")), "the resumed step did not create as the viewer that asked: {:?}", refusals(&outcomes));
+    nothing_left(&served.kernel, "claim-a's step ended");
+}
+
+// Control: the same program-session step with no store read to park on creates as the viewer that asked, and the
+// predicate still refuses a claim the viewer does not own.
+#[test]
+fn control_a_program_session_step_for_a_viewer_that_does_not_park_creates_as_that_viewer() {
+    let served = claims_served();
+    let own = ended(&begin_call(&served.kernel, "claim-a", "HIT", json!({ "claim": "c-a", "owner": "u1" })), "claim-a's own claim");
+    assert_eq!(claimed_by(&served, "c-a"), Some(Value::string("u1")), "{:?}", refusals(&own));
+    let foreign = ended(&begin_call(&served.kernel, "claim-a", "HIT", json!({ "claim": "c-x", "owner": "u2" })), "claim-a's claim for u2");
+    assert_eq!(claimed_by(&served, "c-x"), None, "a claim for another viewer was created: {:?}", refusals(&foreign));
 }
 
 // P-058 L2: a parked called unit holds its own instance strictly. A second viewer's call to the same singleton waits

@@ -819,7 +819,7 @@ impl RuntimeKernel {
                     asks.resumed();
                 }
                 let program_step = continuation.run.program
-                    || continuation.run.seed.as_ref().is_some_and(|seed| seed.program || (seed.tick.is_some() && self.thread_session().is_none()));
+                    || continuation.run.seed.as_ref().is_some_and(|seed| seed.program || (seed.tick.is_some() && continuation.run.context.session().is_none()));
                 let asks = self.hold_ask_identities(continuation.run.context.identity(), program_step, &requests);
                 continuation.run.context.hold_asks(asks);
                 Ok(Progress::Await {

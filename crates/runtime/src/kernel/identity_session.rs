@@ -330,14 +330,10 @@ impl RuntimeKernel {
         self.registry.schemas.read().values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
     }
 
-    /// The session whose identity `@user` reads: who asked for the program-session step this thread runs, else the thread's own session.
+    /// The session whose identity `@user` reads for a host that reads on this thread with no run entered: who it asks
+    /// for, else its own session. A run reads the viewer its identity was fixed for instead (EXEC-FIELD-3).
     fn user_key(&self) -> Arc<str> {
         self.sessions.asker_by_thread.read().get(&orbital_core_base::sync::current_thread()).cloned().unwrap_or_else(|| self.identity_key())
-    }
-
-    /// [`Self::user_key`], `None` for the program session.
-    fn user_key_held(&self) -> Option<Arc<str>> {
-        self.sessions.asker_by_thread.read().get(&orbital_core_base::sync::current_thread()).cloned().or_else(|| self.thread_session())
     }
 
     /// The identity of the run this thread drives, while it drives one.
@@ -421,9 +417,9 @@ impl RuntimeKernel {
         let binding = match &run {
             // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
             Some(run) => {
-                let key = self.user_key_held();
-                let live = || self.sessions.identities.read().get(key.as_deref().unwrap_or(PROGRAM_SESSION)).cloned();
-                match run.fixed(key.as_ref(), live) {
+                let key = run.viewer.as_ref();
+                let live = || self.sessions.identities.read().get(key.map_or(PROGRAM_SESSION, |key| &**key)).cloned();
+                match run.fixed(key, live) {
                     Some(IdentityBinding::Subject { subject, user: None }) => match live() {
                         Some(IdentityBinding::Subject { subject: held, user: Some(user) }) if held == subject => Some(IdentityBinding::Subject { subject, user: Some(user) }),
                         _ => Some(IdentityBinding::Subject { subject, user: None }),
@@ -453,11 +449,18 @@ impl RuntimeKernel {
                 let row = found.map_err(KernelError::Internal)?;
                 let user = subject_user(&subject, row.as_deref());
                 if let (Some(run), true) = (&run, row.is_some()) {
-                    run.keep_user(self.user_key_held().as_ref(), &subject, &user);
+                    run.keep_user(run.viewer.as_ref(), &subject, &user);
                 }
                 if row.is_some() {
-                    let key = self.user_key();
-                    if let Some(IdentityBinding::Subject { subject: held, user: slot }) = self.sessions.identities.write().get_mut(&*key) {
+                    let host_key;
+                    let key: &str = match &run {
+                        Some(run) => run.viewer.as_deref().unwrap_or(PROGRAM_SESSION),
+                        None => {
+                            host_key = self.user_key();
+                            &*host_key
+                        }
+                    };
+                    if let Some(IdentityBinding::Subject { subject: held, user: slot }) = self.sessions.identities.write().get_mut(key) {
                         if *held == subject && slot.is_none() {
                             *slot = Some(user.clone());
                         }

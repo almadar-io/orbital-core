@@ -265,3 +265,73 @@ fn an_end_asked_while_another_sessions_chain_is_between_yielded_turns_runs_after
     assert!(kernel.session_ended(&neighbour));
     assert!(!kernel.session_ended("tab-a"), "the chain's session ended too");
 }
+
+/// A mount of `session` admitted on a thread of its own: the traits it restored, or why it was refused.
+fn mount_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<Result<Vec<String>, String>> {
+    let (kernel, session) = (Arc::clone(kernel), session.to_string());
+    std::thread::spawn(move || match kernel.admit_request(Some(session.as_str()), true, true) {
+        Ok(RequestSession::Client { restored, .. }) => Ok(restored.into_iter().collect()),
+        Ok(_) => Err("the mount was not admitted into its client's session".to_string()),
+        Err(ended) => Err(ended.to_string()),
+    })
+}
+
+/// Whether a request but a mount to `session`, admitted on a thread of its own, was refused.
+fn refused_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<bool> {
+    let (kernel, session) = (Arc::clone(kernel), session.to_string());
+    std::thread::spawn(move || kernel.admit_request(Some(session.as_str()), false, true).is_err())
+}
+
+/// The G-CROSS-686 sequence on a served kernel: `neighbour` touched, `tab-a`'s dispatch held in its unit on their shared
+/// scheduler, then (when `ending`) `neighbour`'s end asked for; meanwhile a request of `neighbour` and its mount arrive.
+/// Answers whether the request was refused and what the mount restored, once everything ran, after which `neighbour`,
+/// `tab-a` and a session mounted afterwards are each served.
+fn reconnect_beside_a_held_unit(ending: bool) -> (bool, Result<Vec<String>, String>) {
+    let kernel = served_with(viewers());
+    let neighbour = neighbour_of(&kernel, "tab-a");
+    assert_eq!(mount_on_a_thread(&kernel, &neighbour).join().unwrap(), Ok(Vec::new()), "{neighbour}'s first mount restored something");
+    assert_eq!(touch(&kernel, &neighbour).as_deref(), Some("touched"));
+    let (schedule, holder) = held_in_its_unit(&kernel, "tab-a");
+    if ending {
+        let freeing = free_on_a_thread(&kernel, &neighbour);
+        assert!(within_bound(|| freeing.is_finished()), "free_session({neighbour}) waited on tab-a's unit");
+        freeing.join().unwrap();
+    }
+    let refused = refused_on_a_thread(&kernel, &neighbour);
+    let answered_at_once = within_bound(|| refused.is_finished());
+    let mount = mount_on_a_thread(&kernel, &neighbour);
+    let waits_or_ran = within_bound(|| mount.is_finished() || kernel.queued_session_ends(&neighbour) == vec![false, true]);
+    schedule.run_free();
+    assert!(answered_at_once, "a request of {neighbour} was left hanging while tab-a's unit held their scheduler");
+    assert!(waits_or_ran, "the mount of {neighbour} was neither admitted nor queued behind its end");
+    let refused = refused.join().unwrap();
+    assert_eq!(holder.join().unwrap().as_deref(), Some("touched"), "tab-a's held dispatch did not end whole");
+    let restored = mount.join().unwrap();
+    until("every message ran", || !kernel.owner_work_in_flight());
+    assert!(!kernel.session_ended(&neighbour), "{neighbour} is still ended after its mount");
+    assert!(kernel.queued_session_ends(&neighbour).is_empty(), "an end outlived its run");
+    assert_eq!(touch(&kernel, &neighbour).as_deref(), Some("touched"), "{neighbour} was not served after its mount");
+    assert_eq!(touch(&kernel, "tab-a").as_deref(), Some("touched"), "tab-a was not served after it");
+    let later = "tab-later";
+    assert_eq!(mount_on_a_thread(&kernel, later).join().unwrap(), Ok(Vec::new()), "a fresh session's mount restored something");
+    assert_eq!(touch(&kernel, later).as_deref(), Some("touched"), "a session mounted after all of it was not served");
+    (refused, restored)
+}
+
+// G-CROSS-686: a session whose end is held behind another session's unit on their shared scheduler refuses its request at
+// once, its mount runs after the end and revives it with the traits it held, and afterwards it, the other session and a
+// session mounted later are each served.
+#[test]
+fn g_cross_686_a_session_reconnecting_while_its_end_waits_is_refused_then_revived_and_every_session_is_served() {
+    let (refused, restored) = reconnect_beside_a_held_unit(true);
+    assert!(refused, "a request to the ending session was admitted");
+    assert_eq!(restored, Ok(vec!["View".to_string()]), "the mount did not revive the ended session with the traits it held");
+}
+
+// Control: the same sequence with no end: the request is admitted, the mount restores nothing, everyone is served.
+#[test]
+fn g_cross_686_control_a_live_session_beside_a_held_unit_is_admitted_and_every_session_is_served() {
+    let (refused, restored) = reconnect_beside_a_held_unit(false);
+    assert!(!refused, "a request to a live session was refused");
+    assert_eq!(restored, Ok(Vec::new()));
+}

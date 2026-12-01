@@ -38,6 +38,13 @@ struct Life {
     admitted: bool,
 }
 
+impl Life {
+    /// No open stream and no request holds this lifetime.
+    fn unheld(&self) -> bool {
+        self.streams == 0 && self.active == 0
+    }
+}
+
 /// Every client session's lifetime, and what freeing one drops.
 pub(super) struct SessionLives {
     lives: Mutex<HashMap<String, Life>>,
@@ -106,12 +113,16 @@ impl SessionLives {
         false
     }
 
-    /// End `session` if its end is still asked for, under the lives lock so a request is admitted before or after it.
+    /// End `session` if its end is still asked for, under the lives lock so a request is admitted before or after it. Its
+    /// lifetime goes with it unless an open stream or a request of it must still find it; the last of those drops it.
     fn end_asked_for(&self, session: &str) -> bool {
-        let _lives = self.lives.lock();
+        let mut lives = self.lives.lock();
         let asked = self.ending.lock().remove(session);
         if asked {
             self.free(session);
+            if lives.get(session).is_some_and(Life::unheld) {
+                lives.remove(session);
+            }
         }
         asked
     }
@@ -249,9 +260,15 @@ impl SessionActive {
 
 impl Drop for SessionActive {
     fn drop(&mut self) {
-        if let Some(life) = self.lives.lives.lock().get_mut(&self.session) {
-            life.active = life.active.saturating_sub(1);
-            life.idle_since_ms = orbital_core_base::time_util::now_millis();
+        {
+            let mut lives = self.lives.lives.lock();
+            if let Some(life) = lives.get_mut(&self.session) {
+                life.active = life.active.saturating_sub(1);
+                life.idle_since_ms = orbital_core_base::time_util::now_millis();
+                if life.unheld() && self.lives.ended.read().contains_key(&self.session) {
+                    lives.remove(&self.session);
+                }
+            }
         }
         self.lives.free_quiet();
     }
@@ -627,6 +644,46 @@ mod tests {
         send_pulse_and_drain(&kernel, "ben");
         assert_eq!(beat_in(&kernel, "ben"), (Some("asking".to_string()), Some(1.0)), "the tick message never ran");
         assert!(runner.failures.lock().is_empty(), "{:?}", runner.failures.lock());
+    }
+
+    /// G-CROSS-686: a session its host freed with no stream open leaves no lifetime behind, and its mount revives it.
+    #[test]
+    fn a_session_its_host_freed_with_no_stream_open_leaves_no_lifetime_behind() {
+        let kernel = program();
+        drop(kernel.admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        ask_in(&kernel, "ana");
+        assert_eq!(kernel.session_lives.life_count(), 1, "control: the mount made the session's lifetime");
+        kernel.free_session("ana");
+        assert_eq!(kernel.session_lives.life_count(), 0, "the ended session's lifetime was left behind");
+        assert!(kernel.admit_request(Some("ana"), false, false).is_err(), "a request to the ended session was admitted");
+        drop(kernel.admit_request(Some("ana"), true, false).expect("a mount revives the session"));
+        assert!(!kernel.session_ended("ana"));
+        assert!(kernel.admit_request(Some("ana"), false, false).is_ok(), "the revived session refused a request");
+    }
+
+    /// A session its host freed while one of its requests runs keeps its lifetime for that request, so a reviving mount's
+    /// count stays whole, and drops it when the request ends.
+    #[test]
+    fn a_session_its_host_freed_while_a_request_runs_drops_its_lifetime_when_the_request_ends() {
+        let kernel = program();
+        drop(kernel.admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        let running = kernel.admit_request(Some("ana"), false, false).expect("the live session admits a request");
+        kernel.free_session("ana");
+        assert_eq!(kernel.session_lives.life_count(), 1, "the running request's lifetime went with the session");
+        drop(running);
+        assert_eq!(kernel.session_lives.life_count(), 0, "the ended session's lifetime outlived its last request");
+    }
+
+    /// Control: a session freed by its host while its stream is open keeps its lifetime until that stream drops.
+    #[test]
+    fn control_a_session_its_host_freed_keeps_its_lifetime_while_its_stream_is_open() {
+        let kernel = program();
+        let stream = kernel.open_session_stream("ana");
+        drop(kernel.admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        kernel.free_session("ana");
+        assert_eq!(kernel.session_lives.life_count(), 1, "the open stream's lifetime went with the session");
+        drop(stream);
+        assert_eq!(kernel.session_lives.life_count(), 0, "the dropped stream's lifetime was left behind");
     }
 
     /// Control: one free on the routine path marks the session ended with the traits it held, as the host's free does.

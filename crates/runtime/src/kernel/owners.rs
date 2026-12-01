@@ -476,7 +476,7 @@ impl Receipt {
     }
 }
 
-/// Where a delivery steps ([`RuntimeKernel::unit_owner`]).
+/// Where a delivery steps (`RuntimeKernel::unit_owner_in`).
 pub(super) enum UnitOwner {
     Send(Arc<OwnerPool>, Option<usize>),
     Here(Option<super::lane::LaneGuard>),
@@ -724,7 +724,6 @@ pub trait OwnerRunner: Send + Sync {
 thread_local! {
     static DETACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static IN_PLACE_CHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FRAME_WORK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static ROUTE_SITE: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
 }
@@ -934,34 +933,29 @@ impl Drop for FrameWork {
 /// What this thread steps on another owner it steps in place, never calls, until the guard drops: a message an owner's
 /// or a store frame's mailbox holds (the thread holds that mailbox, which a call could wait on), and a child run of
 /// EXEC-CONC-1a (a call would wait out its row's I/O, which the child exists to overlap with its siblings').
-pub(super) struct StepsInPlace(bool, bool);
+pub(super) struct StepsInPlace(bool);
 
 impl StepsInPlace {
     /// A child run's (EXEC-CONC-1a), as it stepped before P-058 L7 made a child's crossing a call.
     #[cfg(test)]
     pub(super) fn enter() -> Self {
-        StepsInPlace(IN_PLACE.with(|m| m.replace(true)), IN_PLACE_CHILD.with(|m| m.replace(true)))
+        StepsInPlace(IN_PLACE.with(|m| m.replace(true)))
     }
 
     /// A mailbox message's.
     fn message() -> Self {
-        StepsInPlace(IN_PLACE.with(|m| m.replace(true)), IN_PLACE_CHILD.with(|m| m.replace(false)))
+        StepsInPlace(IN_PLACE.with(|m| m.replace(true)))
     }
 
     fn current() -> bool {
         IN_PLACE.with(std::cell::Cell::get)
     }
-
-    fn child() -> bool {
-        IN_PLACE_CHILD.with(std::cell::Cell::get)
-    }
 }
 
 impl Drop for StepsInPlace {
     fn drop(&mut self) {
-        let (outer, child) = (self.0, self.1);
+        let outer = self.0;
         IN_PLACE.with(|m| m.set(outer));
-        IN_PLACE_CHILD.with(|m| m.set(child));
     }
 }
 
@@ -2945,14 +2939,14 @@ impl RuntimeKernel {
         self.listener_manager.is_keyed(trait_name) && self.registry.server_endpoint_traits.read().contains(trait_name)
     }
 
-    /// The owner of `trait_name`'s state on `row` as stepped from this thread: a program-wide row's scheduler, the
-    /// session's scheduler for a trait with one instance per session while a session is entered, else the program's
-    /// kernel (`None`).
-    fn owner_of(&self, pool: &OwnerPool, trait_name: &str, row: Option<&str>) -> Option<usize> {
+    /// The owner of `trait_name`'s state on `row` as stepped by a unit `in_session` (a viewer's session, not the program
+    /// session): a program-wide row's scheduler, the session's scheduler for a trait with one instance per session while
+    /// the unit steps in a session, else the program's kernel (`None`).
+    fn owner_of(&self, pool: &OwnerPool, trait_name: &str, row: Option<&str>, in_session: bool) -> Option<usize> {
         if let Some(row) = row.filter(|row| *row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name)) {
             return Some(pool.scheduler_of(trait_name, row));
         }
-        if self.owner_class(trait_name) == OwnerClass::Session && self.owner_index.is_some() && self.thread_session().is_some() {
+        if self.owner_class(trait_name) == OwnerClass::Session && self.owner_index.is_some() && in_session {
             return self.owner_index;
         }
         None
@@ -2964,13 +2958,15 @@ impl RuntimeKernel {
     /// here holding the turn its owner's state needs for the unit. Turns are taken in one order only: a viewer's
     /// scheduler lane or a store frame's row kernel lane (held for the whole dispatch or message), then the program's
     /// lane, then a row turn (held for one unit, never with another), so no two dispatches wait on each other.
+    #[cfg(test)]
     pub(super) fn unit_owner(&self, trait_name: &str, row: Option<&str>) -> Result<UnitOwner, KernelError> {
-        self.unit_owner_in(trait_name, row, false)
+        self.unit_owner_in(trait_name, row, false, self.thread_session().is_some())
     }
 
-    /// [`Self::unit_owner`] for a unit of a drive that parks on a call it makes (`parks`): the program's and a row
-    /// kernel's own mailbox turn then calls the owner of what it reaches too (P-058 L6).
-    pub(super) fn unit_owner_in(&self, trait_name: &str, row: Option<&str>, parks: bool) -> Result<UnitOwner, KernelError> {
+    /// Where a unit's delivery steps, for a unit of a drive that parks on a call it makes (`parks`): the program's and a row
+    /// kernel's own mailbox turn then calls the owner of what it reaches too (P-058 L6). `in_session`: the unit steps in a
+    /// viewer's session, as its run's context fixed it.
+    pub(super) fn unit_owner_in(&self, trait_name: &str, row: Option<&str>, parks: bool, in_session: bool) -> Result<UnitOwner, KernelError> {
         let Some(pool) = self.owner_pool() else { return Ok(UnitOwner::Here(None)) };
         // A store ask's frame steps wherever its work runs (EXEC-STORE-4): its mailbox's worker, or the thread holding it.
         if row.is_some_and(|row| self.store_ask_frames.read().contains(row)) {
@@ -2979,7 +2975,7 @@ impl RuntimeKernel {
         // A frame's message on its row kernel is the program's own work: it reaches other owners as the program would.
         let frame_work = self.owner_index.is_some() && FrameWork::current();
         let here = if frame_work { None } else { self.owner_index };
-        let owner = self.owner_of(&pool, trait_name, row);
+        let owner = self.owner_of(&pool, trait_name, row, in_session);
         // A store frame's work that reaches the instance a called unit parked on that very store call holds would wait on
         // its own waiter, or step the state that unit replays (P-058 L2, cycle 4): refused, naming the store edge.
         if frame_work {
@@ -3056,21 +3052,15 @@ impl RuntimeKernel {
     }
 
     /// Why this thread steps another owner's state in place (P-058 L0), the first that applies: a store frame's message,
-    /// a child run, a store driver's pass on its asker's thread, a dispatch nested in place, a host's answer or the tick
-    /// pass run as a mailbox message, else whichever kernel this is.
+    /// a store driver's pass on its asker's thread, a host's answer or the tick pass run as a mailbox message, else
+    /// whichever kernel this is. A child run calls (L7) and a dispatch nested in place is refused, so neither steps here.
     fn foreign_step_reason(&self, pool: &OwnerPool, frame_work: bool) -> super::lane::ForeignStepReason {
         use super::lane::ForeignStepReason as Why;
         if frame_work {
             return Why::FrameRow;
         }
-        if StepsInPlace::child() {
-            return Why::Child;
-        }
         if self.on_seam() {
             return Why::HeldLane;
-        }
-        if self.lane.holder_here() == Some(false) {
-            return Why::Nested;
         }
         match MAILBOX_TURN.with(std::cell::Cell::get).filter(|turn| turn.pool == pool as *const OwnerPool as usize).map(|turn| turn.kind) {
             Some(MessageKind::Completion) => Why::CompletionRow,
@@ -3798,16 +3788,6 @@ mod store_ask_frame_tests {
 
     fn row_elsewhere(kernel: &Arc<RuntimeKernel>, row_kernel: &Arc<RuntimeKernel>) -> String {
         (0..512).map(|i| format!("r{i}")).find(|row| !Arc::ptr_eq(&kernel.owner_of_site("Line", row), row_kernel)).expect("a row on another row kernel")
-    }
-
-    // P-058 L0: a child run's step on a row another kernel owns counts `child`.
-    #[test]
-    fn a_child_runs_foreign_step_counts_child() {
-        let kernel = keyed_rows();
-        let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
-        let _lane = owner.lane.enter(None).unwrap();
-        let _child = StepsInPlace::enter();
-        counts_one_foreign_step(&kernel, ForeignStepReason::Child, || assert!(matches!(owner.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Here(Some(_)))));
     }
 
     // L0: a host's answer run as a row kernel's message stepping another row kernel's row counts `completion-row`.

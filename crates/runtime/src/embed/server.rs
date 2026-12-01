@@ -133,6 +133,9 @@ pub struct EmbeddedServer {
     /// Which declared ticks are due on each pass ([`Self::tick_pass`]), the clock every host runs.
     ticks: Mutex<TickClock>,
     flights: Mutex<HashMap<u64, Flight>>,
+    /// The parked dispatches dropped because their session ended, by flight, with that session: the host's late answer to
+    /// one is refused as `SESSION_ENDED` (EXEC-CONC-9a).
+    ended_flights: Mutex<HashMap<u64, String>>,
     /// The live streams the host reported open, by the id it closes them with: while one is open its session lives.
     streams: Mutex<HashMap<u64, SessionStream>>,
     /// The requests waiting for the lane, in arrival order: the kernel, not the host, decides what runs next.
@@ -291,6 +294,7 @@ impl EmbeddedServer {
             streams: Mutex::new(HashMap::new()),
             queued: Mutex::new(TicketQueue::default()),
             resolves: Mutex::new(HashMap::new()),
+            ended_flights: Mutex::new(HashMap::new()),
             next_flight: Mutex::new(0),
             dispatch_stream: Mutex::new(Vec::new()),
             held: Mutex::new(HeldGpu::default()),
@@ -311,6 +315,7 @@ impl EmbeddedServer {
             streams: Mutex::new(HashMap::new()),
             queued: Mutex::new(TicketQueue::default()),
             resolves: Mutex::new(HashMap::new()),
+            ended_flights: Mutex::new(HashMap::new()),
             next_flight: Mutex::new(0),
             dispatch_stream: Mutex::new(Vec::new()),
             held: Mutex::new(HeldGpu::default()),
@@ -350,6 +355,7 @@ impl EmbeddedServer {
             streams: Mutex::new(HashMap::new()),
             queued: Mutex::new(TicketQueue::default()),
             resolves: Mutex::new(HashMap::new()),
+            ended_flights: Mutex::new(HashMap::new()),
             next_flight: Mutex::new(0),
             dispatch_stream: Mutex::new(Vec::new()),
             held: Mutex::new(HeldGpu::default()),
@@ -539,7 +545,51 @@ impl EmbeddedServer {
     /// Forget a dispatch the host gave up on.
     pub fn abandon(&self, flight: u64) -> bool {
         self.queued.lock().retain(|work| !matches!(work, Waiting::Resume { flight: waiting, .. } if *waiting == flight));
-        self.flights.lock().remove(&flight).is_some() || self.resolves.lock().remove(&flight).is_some()
+        let ended = self.ended_flights.lock().remove(&flight).is_some();
+        self.flights.lock().remove(&flight).is_some() || self.resolves.lock().remove(&flight).is_some() || ended
+    }
+
+    /// Drop every parked dispatch whose session ended while it waited, with the lane it held (EXEC-DIST-9, EXEC-CONC-9a):
+    /// the work queued behind it runs, and the host's later answer to it is refused.
+    fn drop_ended_flights(&self) {
+        let dropped: Vec<(u64, Flight)> = {
+            let mut flights = self.flights.lock();
+            let ended: Vec<u64> = flights
+                .iter()
+                .filter(|(_, flight)| flight.session.as_ref().is_some_and(|active| self.kernel.session_ended(active.session())))
+                .map(|(id, _)| *id)
+                .collect();
+            ended.into_iter().filter_map(|id| flights.remove(&id).map(|flight| (id, flight))).collect()
+        };
+        if dropped.is_empty() {
+            return;
+        }
+        let mut ended = self.ended_flights.lock();
+        for (id, flight) in &dropped {
+            ended.insert(*id, flight.session.as_ref().map(|active| active.session().to_string()).unwrap_or_default());
+        }
+        drop(ended);
+        drop(dropped);
+    }
+
+    /// The error for an answer to `flight`, which no dispatch waits as: `SESSION_ENDED` when its session's end dropped it.
+    fn missing_flight(&self, flight: u64) -> String {
+        match self.ended_flights.lock().remove(&flight) {
+            Some(session) => format!("SESSION_ENDED: session {session} ended while its dispatch (flight {flight}) was parked: mount again with the frames the client holds"),
+            None => format!("no dispatch is waiting as flight {flight}"),
+        }
+    }
+
+    /// `admitted` again if its session ended while the request waited for the lane: a mount revives it and is recorded
+    /// again, any other request is refused (EXEC-DIST-9).
+    fn still_admitted(&self, orbital: &str, request: &EventRequest, admitted: Admitted) -> Result<Admitted, String> {
+        if !admitted.0.as_ref().is_some_and(|active| self.kernel.session_ended(active.session())) {
+            return Ok(admitted);
+        }
+        drop(admitted);
+        let admitted = self.admit(request)?;
+        self.kernel.record_request_mount(orbital, request);
+        Ok(admitted)
     }
 
     /// `reference` resolved for the session `client_id` names (the program session with none) against the
@@ -624,6 +674,7 @@ impl EmbeddedServer {
         if let Some(released) = self.kernel.release_request(orbital, &request) {
             return Ok(ServerProgress::Done(released));
         }
+        self.drop_ended_flights();
         let admitted = self.admit(&request)?;
         self.kernel.record_request_mount(orbital, &request);
         let mut queued = self.queued.lock();
@@ -652,12 +703,15 @@ impl EmbeddedServer {
     /// The oldest queued request, started now that no dispatch holds the lane, with the ticket it was queued under;
     /// `None` while the lane is held or nothing waits. The host calls it after each dispatch ends until it is `None`.
     pub fn next(&self) -> Option<(u64, Result<ServerProgress, String>)> {
+        self.drop_ended_flights();
         if self.lane_held() {
             return None;
         }
         let (ticket, work) = self.queued.lock().pop_front()?;
         Some((ticket, match work {
-            Waiting::Start { orbital, request, admitted } => self.start_now(&orbital, *request, admitted),
+            Waiting::Start { orbital, request, admitted } => {
+                self.still_admitted(&orbital, &request, admitted).and_then(|admitted| self.start_now(&orbital, *request, admitted))
+            }
             Waiting::Resume { flight, replies } => self.resume_now(flight, replies),
         }))
     }
@@ -943,10 +997,11 @@ impl EmbeddedServer {
     /// A dispatch parked without the lane resumes only in its turn: while another holds the lane, or earlier work
     /// waits, its answers are queued and the kernel resumes it from [`Self::next`] (EXEC-CONC-1).
     pub fn resume(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, String> {
+        self.drop_ended_flights();
         let mut queued = self.queued.lock();
         if !self.holds_lane(flight) && (self.lane_held() || !queued.is_empty()) {
             if !self.flights.lock().contains_key(&flight) {
-                return Err(format!("no dispatch is waiting as flight {flight}"));
+                return Err(self.missing_flight(flight));
             }
             let ticket = self.next_id();
             queued.push(ticket, Waiting::Resume { flight, replies });
@@ -966,7 +1021,7 @@ impl EmbeddedServer {
             .flights
             .lock()
             .remove(&flight)
-            .ok_or_else(|| format!("no dispatch is waiting as flight {flight}"))?;
+            .ok_or_else(|| self.missing_flight(flight))?;
         let _in_session = session.as_ref().map(|active| self.kernel.enter_session(active.session()));
         let progress = self
             .kernel
