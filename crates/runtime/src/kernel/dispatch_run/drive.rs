@@ -1,6 +1,7 @@
 //! Driving a run straight through or resumably, and the seeds a store driver answers.
 
 use super::*;
+use crate::kernel::owners::ChildWait;
 
 impl RuntimeKernel {
     /// Run every unit with the host's handlers answering at the I/O point: no suspension, no replay.
@@ -8,7 +9,7 @@ impl RuntimeKernel {
         let _context = self.enter_context(&run.context);
         let _cost = self.observed_cost_scope();
         loop {
-            match self.unit(&mut run, false) {
+            match self.unit(&mut run, false, false) {
                 Ok(Flow::More) => {}
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&run, None);
@@ -27,7 +28,17 @@ impl RuntimeKernel {
     /// Run units until the dispatch is done or one needs an answer the journal lacks.
     pub(crate) fn drive_resumable(
         &self,
+        c: DispatchContinuation,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.drive_resumable_in(c, false)
+    }
+
+    /// [`Self::drive_resumable`] for a run that is a `child` of EXEC-CONC-1a (P-058 L7): a unit of it that calls another
+    /// owner sends the call and parks the child on it, whatever its drive may do, so its siblings go on meanwhile.
+    fn drive_resumable_in(
+        &self,
         mut c: DispatchContinuation,
+        child: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let _dispatch = c.run.span.clone().entered();
         let _context = self.enter_context(&c.run.context);
@@ -77,22 +88,18 @@ impl RuntimeKernel {
                     }
                 }
                 if !c.children.is_empty() {
-                    let Some(ready) = c.children.iter().position(DispatchContinuation::reply_ready) else {
+                    let Some(ready) = c.children.iter().position(Self::parked_reply_ready) else {
                         return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                     };
-                    let child = c.children.remove(ready).expect("a child at the ready index");
-                    let in_place = super::owners::StepsInPlace::enter();
-                    let driven = self.drive_resumable(child);
-                    drop(in_place);
+                    let next = c.children.remove(ready).expect("a child at the ready index");
+                    let driven = self.drive_resumable_in(next, true);
                     match driven {
                         Err(error) => {
                             self.observe_dispatch(&c.run, Some(error.to_string()));
                             return Err(error);
                         }
                         Ok(Progress::Done(outcomes)) => c.run.outcomes.extend(outcomes),
-                        Ok(Progress::Await { continuation, requests }) if requests.is_empty() && continuation.parked_on_call().is_some() => {
-                            c.children.push_back(continuation)
-                        }
+                        Ok(Progress::Await { continuation, requests }) if requests.is_empty() && Self::child_parked(&continuation) => c.children.push_back(continuation),
                         Ok(Progress::Await { continuation, requests }) => {
                             c.pending = requests.clone();
                             c.children.push_front(continuation);
@@ -169,7 +176,7 @@ impl RuntimeKernel {
                 self.io
                     .run_step_reading(journal, std::mem::take(&mut c.reads), || {
                         let _unit = crate::kernel::scheduler::TurnBudget::off();
-                        self.unit(&mut c.run, parks)
+                        self.unit(&mut c.run, parks, child)
                     });
             let committed = self.suspended_commit.write().take();
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
@@ -390,6 +397,98 @@ impl RuntimeKernel {
             c.children.push_back(Self::continuation_of(child_run));
         }
         Ok(())
+    }
+
+    fn runs_children(c: &DispatchContinuation) -> bool {
+        c.store.is_none() && !c.children.is_empty()
+    }
+
+    /// Whether driving `c` now goes on: the store call or the call to another owner it is parked on has its reply; a run
+    /// of children (EXEC-CONC-1a) goes on once any child does.
+    pub(crate) fn parked_reply_ready(c: &DispatchContinuation) -> bool {
+        if Self::runs_children(c) {
+            return c.children.iter().any(Self::parked_reply_ready);
+        }
+        c.reply_ready() && c.parked_on_owner_call().is_none_or(|slot| slot.ready())
+    }
+
+    /// Whether `c` is a run of children every one of which is parked, on its store call, its call to another owner or
+    /// its own children, whether or not the reply has landed (P-058 L7); a child that yielded is not parked.
+    pub(crate) fn parked_on_children(c: &DispatchContinuation) -> bool {
+        Self::runs_children(c) && c.children.iter().all(Self::child_parked)
+    }
+
+    fn child_parked(c: &DispatchContinuation) -> bool {
+        if Self::runs_children(c) {
+            return Self::parked_on_children(c);
+        }
+        c.parked_on_call().is_some() || c.parked_on_owner_call().is_some()
+    }
+
+    /// The replies the children of `c` are parked on, landed or not, when every one is ([`Self::parked_on_children`]);
+    /// none otherwise.
+    pub(crate) fn child_waits(c: &DispatchContinuation) -> Vec<ChildWait> {
+        let mut waits = Vec::new();
+        if Self::parked_on_children(c) {
+            Self::collect_child_waits(c, &mut waits);
+        }
+        waits
+    }
+
+    fn collect_child_waits(c: &DispatchContinuation, waits: &mut Vec<ChildWait>) {
+        if Self::runs_children(c) {
+            for child in &c.children {
+                Self::collect_child_waits(child, waits);
+            }
+            return;
+        }
+        if let Some(call) = c.parked_on_call() {
+            waits.push(ChildWait::Store(call.clone()));
+        }
+        if let Some(slot) = c.parked_on_owner_call() {
+            waits.push(ChildWait::Owner(Arc::clone(slot)));
+        }
+    }
+
+    /// Run `wake` once, when the first of `waits` has its reply: registered once on each.
+    pub(crate) fn when_a_child_ready(waits: &[ChildWait], wake: crate::kernel::store_park::Wake) {
+        let shared = Arc::new(orbital_core_base::sync::Mutex::new(Some(wake)));
+        for wait in waits {
+            let once = Arc::clone(&shared);
+            let wake: crate::kernel::store_park::Wake = Box::new(move || {
+                let wake = once.lock().take();
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+            match wait {
+                ChildWait::Store(call) => call.when_ready(wake),
+                ChildWait::Owner(slot) => slot.when_ready(wake),
+            }
+        }
+    }
+
+    /// Wait in place until the first of `waits` has its reply.
+    pub(crate) fn wait_for_a_child(waits: &[ChildWait]) {
+        let woken = Arc::new((orbital_core_base::sync::Mutex::new(false), orbital_core_base::sync::Condvar::new()));
+        let signal = Arc::clone(&woken);
+        Self::when_a_child_ready(
+            waits,
+            Box::new(move || {
+                *signal.0.lock() = true;
+                signal.1.notify_all();
+            }),
+        );
+        let kind = if waits.iter().any(|wait| matches!(wait, ChildWait::Owner(_))) {
+            crate::kernel::scheduler::BlockKind::OwnerCall
+        } else {
+            crate::kernel::scheduler::BlockKind::StoreCall
+        };
+        let _blocked = crate::kernel::scheduler::Blocking::enter(kind);
+        let mut ready = woken.0.lock();
+        while !*ready {
+            woken.1.wait(&mut ready);
+        }
     }
 
     /// Every registered seed not yet landed, each under a fresh ask key: a run writes them before its first step,

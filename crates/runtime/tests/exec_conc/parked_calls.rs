@@ -930,9 +930,15 @@ fn row_on(kernel: &Arc<RuntimeKernel>, owner: &Arc<RuntimeKernel>, prefix: &str,
     (0..4096).map(|i| format!("{prefix}{i}")).find(|row| !apart_from.contains(&row.as_str()) && Arc::ptr_eq(&kernel.owner_of_site("Line", row), owner)).expect("another row on the same row kernel")
 }
 
-// Control, P-058 L1: a row kernel's delivery that reads a store parks and holds its kernel. A viewer's call to another
-// row on that kernel is answered meanwhile; a delivery to a third row on it, sent before the call, waits behind the
-// parked one and runs once that one's rest has run.
+/// The first events of the owner messages whose cascades ended, among `events`, in the order they ended.
+fn ended_in_order(served: &Served, events: &[&str]) -> Vec<String> {
+    served.reports.lock().unwrap().iter().map(|(first, _)| first.clone()).filter(|first| events.contains(&first.as_str())).collect()
+}
+
+// Control, P-058 L1, narrowed by L6: a row kernel's delivery that reads a store parks and holds its own row only, never
+// its kernel. A viewer's call to another row on that kernel is answered meanwhile, and a delivery to a third row on it
+// runs meanwhile too; a delivery to the parked row itself, sent before both, waits behind the parked one and runs once
+// that one's rest has run.
 #[test]
 fn a_row_kernel_delivery_that_reads_a_store_parks_and_another_rows_call_on_that_kernel_is_answered() {
     let served = served_for(owner_store_program());
@@ -940,18 +946,23 @@ fn a_row_kernel_delivery_that_reads_a_store_parks_and_another_rows_call_on_that_
     let row_kernel = served.kernel.owner_of_site("Line", "y");
     let (z, touched) = (row_on(&served.kernel, &row_kernel, "z", &["y"]), row_on(&served.kernel, &row_kernel, "t", &["y"]));
     detached(&served.kernel, "Sender", "SEND_READ", json!({ "key": "y" }));
-    until("the row's delivery is parked on its store call and holds its kernel", || {
-        table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "ownersHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
+    until("the row's delivery is parked on its store call and holds its row", || {
+        table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "rowInstancesHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
     });
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0, "the parked row turn holds its whole kernel");
+    detached(&served.kernel, "Sender", "SEND_TOUCH", json!({ "key": "y" }));
     detached(&served.kernel, "Sender", "SEND_TOUCH", json!({ "key": touched }));
     ended(&begin_call(&served.kernel, "pr", "POKE_ROW", json!({ "key": z })), "the viewer's call to another row on the held kernel");
     assert_eq!(line_state(&served.kernel, &z), "worked");
-    assert_eq!(line_state(&served.kernel, &touched), "", "a delivery to the held kernel ran ahead of the parked one's rest");
-    complete_asks_until(&served, "the parked delivery and the one behind it ended", || line_state(&served.kernel, &touched) == "touched" && report_of(&served, "POKE_READ").is_some());
+    until("the delivery to another row on the held kernel ran", || line_state(&served.kernel, &touched) == "touched");
+    assert_eq!(ended_in_order(&served, &["TOUCH", "POKE_READ"]), ["TOUCH"], "the delivery to the parked row ran ahead of the parked one's rest");
+    complete_asks_until(&served, "the parked delivery and the one behind it ended", || ended_in_order(&served, &["TOUCH", "POKE_READ"]).len() == 3);
+    assert_eq!(ended_in_order(&served, &["TOUCH", "POKE_READ"]), ["TOUCH", "POKE_READ", "TOUCH"], "the parked row's own delivery did not wait for its rest");
     assert!(report_of(&served, "POKE_READ").unwrap().is_ok());
     assert_eq!(line_state(&served.kernel, "y"), "read");
     nothing_left(&served.kernel, "the parked row delivery ended");
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+    assert_eq!(table(&served.kernel, "rowInstancesHeldByParks"), 0);
     assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0);
 }
 

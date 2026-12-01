@@ -5,7 +5,8 @@ use super::*;
 impl RuntimeKernel {
     /// One unit of the run: begin the next seed, or advance the seed in flight by one delivery.
     /// `parks`: a call to another owner this unit makes ends the unit, parked, instead of waiting for the reply (P5-4).
-    pub(super) fn unit(&self, run: &mut DispatchRun, parks: bool) -> Result<Flow, Fault> {
+    /// `child`: the run is a child of EXEC-CONC-1a, whose call parks the child whether or not its drive parks (P-058 L7).
+    pub(super) fn unit(&self, run: &mut DispatchRun, parks: bool, child: bool) -> Result<Flow, Fault> {
         let DispatchRun {
             plans,
             preamble,
@@ -91,7 +92,7 @@ impl RuntimeKernel {
         let worked_for = self.thread_asker();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
-        let stepped = self.step_seed(in_flight, outcomes, *isolated, parks);
+        let stepped = self.step_seed(in_flight, outcomes, *isolated, parks, child);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-end");
         program_deliveries.extend(std::mem::take(&mut *self.step.program_inbox.write()));
@@ -315,6 +316,7 @@ impl RuntimeKernel {
         outcomes: &mut DispatchOutcomes,
         isolated: bool,
         parks: bool,
+        child: bool,
     ) -> Result<Flow, Fault> {
         let isolated = &isolated;
         let SeedRun {
@@ -331,7 +333,7 @@ impl RuntimeKernel {
         } = seed;
         match stage {
             Stage::Released(cascade) => {
-                if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks)? {
+                if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child)? {
                     *stage = Stage::Scopes {
                         idx: 0,
                         own: Vec::new(),
@@ -432,7 +434,7 @@ impl RuntimeKernel {
                 Ok(Flow::More)
             }
             Stage::Main(cascade) => {
-                if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks)? {
+                if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child)? {
                     Ok(Flow::More)
                 } else {
                     Ok(Flow::Done)
@@ -464,6 +466,7 @@ impl RuntimeKernel {
                 visited,
                 memory,
                 outcomes,
+                false,
                 false,
             ) {
                 Ok(true) => {}
@@ -584,7 +587,8 @@ impl RuntimeKernel {
     /// it is drained or cut at the cap. A delivery that needs I/O the journal lacks is put back at the
     /// front of the worklist and the unit returns `Fault::Suspended` with nothing committed. With `parks`, a delivery
     /// that is a call to another owner is sent, kept in the worklist as its pending call, and the unit returns
-    /// `Fault::Suspended` with nothing committed; the next unit applies the call's reply first (P5-4).
+    /// `Fault::Suspended` with nothing committed; the next unit applies the call's reply first (P5-4). A `child` run's call
+    /// does the same, so its siblings go on while it waits (P-058 L7).
     pub(super) fn cascade_unit(
         &self,
         eid: &str,
@@ -593,6 +597,7 @@ impl RuntimeKernel {
         memory: &mut DispatchMemory,
         outcomes: &mut Vec<(String, ProcessEventResult)>,
         parks: bool,
+        child: bool,
     ) -> Result<bool, Fault> {
         if let Some(pending) = cascade.called.take() {
             let reply = Self::called_reply((*pending).wait(), visited);
@@ -739,7 +744,7 @@ impl RuntimeKernel {
         let unit = UnitStep { item, row, keyed, queued_row, view, at_cap, delivered: memory.delivered(), room };
         let reply = match call {
             None => self.step_unit(unit, visited, &cascade.queue),
-            Some((pool, to)) if parks => {
+            Some((pool, to)) if parks || child => {
                 cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, visited)));
                 return Err(Fault::Suspended);
             }

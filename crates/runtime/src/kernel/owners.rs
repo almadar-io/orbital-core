@@ -602,6 +602,12 @@ impl CallSlot {
     }
 }
 
+/// One reply a parked child of EXEC-CONC-1a waits on (P-058 L7): its store call's or its call to another owner's.
+pub(crate) enum ChildWait {
+    Store(super::store_park::StoreCall),
+    Owner(Arc<CallSlot>),
+}
+
 /// The callee's end of a call: answered once; dropped unanswered (its owner ended, its mailbox went), it answers that.
 pub(crate) struct OwnerCall {
     slot: Arc<CallSlot>,
@@ -888,7 +894,8 @@ impl Drop for FrameWork {
 pub(super) struct StepsInPlace(bool, bool);
 
 impl StepsInPlace {
-    /// A child run's (EXEC-CONC-1a).
+    /// A child run's (EXEC-CONC-1a), as it stepped before P-058 L7 made a child's crossing a call.
+    #[cfg(test)]
     pub(super) fn enter() -> Self {
         StepsInPlace(IN_PLACE.with(|m| m.replace(true)), IN_PLACE_CHILD.with(|m| m.replace(true)))
     }
@@ -2054,7 +2061,7 @@ impl OwnerPool {
                 let began = super::lane::clock_ns();
                 if let Some(resume) = turn.resume.take() {
                     pool.parks.resumed(&resume);
-                    let answered = turn.continuation.parked_on_owner_call().is_none_or(|slot| slot.ready()) && turn.continuation.parked_on_call().is_none_or(|call| call.ready());
+                    let answered = RuntimeKernel::parked_reply_ready(&turn.continuation);
                     if !answered {
                         ParkCounts::note(&pool.parks.not_ready);
                     }
@@ -2095,7 +2102,7 @@ impl OwnerPool {
                     let parked = turn.resume.is_some() || turn.abandoned;
                     if let Some(resume) = turn.resume.take() {
                         pool.parks.resumed(&resume);
-                        let answered = turn.continuation.parked_on_owner_call().is_none_or(|slot| slot.ready()) && turn.continuation.parked_on_call().is_none_or(|call| call.ready());
+                        let answered = RuntimeKernel::parked_reply_ready(&turn.continuation);
                         if !answered {
                             ParkCounts::note(&pool.parks.not_ready);
                         }
@@ -2484,6 +2491,16 @@ impl RuntimeKernel {
     /// holding its lane again, when this kernel has no mailbox to come back to.
     pub(crate) fn park_turn(&self, mut turn: YieldedTurn) -> Result<(), YieldedTurn> {
         turn.session_turn = take_parked_session_turn();
+        // A run whose children are all parked waits on all of their replies with one wake (P-058 L7).
+        let children = RuntimeKernel::child_waits(&turn.continuation);
+        if let (Some(pool), false) = (self.owners.get(), children.is_empty()) {
+            let on_owner = children.iter().any(|wait| matches!(wait, ChildWait::Owner(_)));
+            ParkCounts::note(if on_owner { &pool.parks.on_owner_calls } else { &pool.parks.on_store_calls });
+            pool.log_park(format!("children:{}", children.len()));
+            note_rest(&turn);
+            pool.park_until(self.owner_index, None, turn, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
+            return Ok(());
+        }
         let call = turn.continuation.parked_on_call().cloned();
         let owner_call = turn.continuation.parked_on_owner_call().cloned();
         match (self.owners.get(), call, owner_call) {
@@ -2515,6 +2532,13 @@ impl RuntimeKernel {
     /// Answered back as [`Self::park_turn`] does when it waits on neither.
     pub(crate) fn park_frame_turn(&self, frame: &str, mut turn: YieldedTurn) -> Result<(), YieldedTurn> {
         let Some(pool) = self.owners.get() else { return self.park_turn(turn) };
+        let children = RuntimeKernel::child_waits(&turn.continuation);
+        if !children.is_empty() {
+            turn.session_turn = take_parked_session_turn();
+            pool.log_park(format!("frame:{frame}:children:{}", children.len()));
+            pool.park_frame(frame, self.owner_index, turn, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
+            return Ok(());
+        }
         if let Some(call) = turn.continuation.parked_on_call().cloned() {
             turn.session_turn = take_parked_session_turn();
             ParkCounts::note(&pool.parks.on_store_calls);

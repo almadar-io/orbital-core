@@ -715,6 +715,32 @@ impl RuntimeKernel {
                     }
                     continuation = parked;
                 }
+                // A run whose children (EXEC-CONC-1a) are all parked, each on its store call or its call to another owner,
+                // parks on all of them with one wake, or its outermost drive waits in place for the first reply (P-058 L7).
+                Progress::Await { continuation: parked, requests }
+                    if requests.is_empty() && lane.is_outermost() && self.owners.get().is_some() && Self::parked_on_children(&parked) =>
+                {
+                    let waits = Self::child_waits(&parked);
+                    if !Self::parked_reply_ready(&parked) {
+                        let parks = self.parks_here();
+                        let session = if parks {
+                            self.hold_parked_turn(parked.run.context.session(), Self::called_instance(&parked.run), None)
+                        } else {
+                            self.keep_session_turn(parked.run.context.session())
+                        };
+                        drop(lane);
+                        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                        self.schedule_point("reply-wait");
+                        if parks {
+                            crate::kernel::owners::stash_parked_session_turn(session);
+                            return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
+                        }
+                        Self::wait_for_a_child(&waits);
+                        lane = self.lane.enter(None)?;
+                        drop(session);
+                    }
+                    continuation = parked;
+                }
                 Progress::Await {
                     continuation: parked,
                     requests,
