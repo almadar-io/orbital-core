@@ -200,6 +200,7 @@ fn versioned(from: u64, to: u64, ops: Vec<FrameOp>) -> FrameDelta {
         ops,
         identity: None,
         theme: None,
+        locale: None,
     }
 }
 

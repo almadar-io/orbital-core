@@ -38,6 +38,7 @@ pub(super) struct SessionLives {
     ended: Arc<RwLock<HashMap<String, EndedSession>>>,
     identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
     themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
+    locales: Arc<RwLock<HashMap<String, Arc<str>>>>,
     pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
 }
 
@@ -52,9 +53,10 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
         themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
+        locales: Arc<RwLock<HashMap<String, Arc<str>>>>,
         pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, frames, carried_rows, state_manager, ended, identities, themes, pages }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, frames, carried_rows, state_manager, ended, identities, themes, locales, pages }
     }
 
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it.
@@ -64,6 +66,7 @@ impl SessionLives {
         self.views.drop_session(session);
         self.identities.write().remove(session);
         self.themes.write().remove(session);
+        self.locales.write().remove(session);
         self.pages.write().remove(session);
         self.mounts.write().release(session);
         self.ended.write().insert(session.to_string(), held.into_iter().map(String::into_boxed_str).collect());

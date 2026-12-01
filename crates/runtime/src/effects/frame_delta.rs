@@ -45,6 +45,19 @@ pub struct FrameDelta {
     /// always carries it); absent leaves the client's mirror as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<FrameTheme>,
+    /// The session's bound locale (G-CROSS-941), present when it changed since the last delta of this record (a
+    /// snapshot always carries it); absent leaves the client's mirror as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<FrameLocale>,
+}
+
+/// The locale a session is bound to by `locale/set`: absent when none is bound and the request's locale applies.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameLocale {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// The theme key a session is bound to by `theme/set`: absent when none is bound and the declared themes apply.
@@ -82,6 +95,7 @@ impl FrameDelta {
             ops,
             identity: None,
             theme: None,
+            locale: None,
         }
     }
 

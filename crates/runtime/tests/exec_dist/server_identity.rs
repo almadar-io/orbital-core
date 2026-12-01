@@ -721,7 +721,7 @@ fn exec_identity_4_folding_the_first_identity_frame_repaints_what_read_the_anony
     let reply = EventResponse {
         success: true,
         frames: Some(orbital_core_runtime::effects::frame_delta::FrameDelta {
-            session: Some("tab".into()), from: 0, to: 1, ops: vec![], identity: Some(identity), theme: None,
+            session: Some("tab".into()), from: 0, to: 1, ops: vec![], identity: Some(identity), theme: None, locale: None,
         }),
         ..Default::default()
     };
@@ -738,7 +738,7 @@ fn reply_with_identity(identity: orbital_core_runtime::effects::frame_delta::Fra
     EventResponse {
         success: true,
         frames: Some(orbital_core_runtime::effects::frame_delta::FrameDelta {
-            session: Some("tab".into()), from: to - 1, to, ops: vec![], identity: Some(identity), theme: None,
+            session: Some("tab".into()), from: to - 1, to, ops: vec![], identity: Some(identity), theme: None, locale: None,
         }),
         ..Default::default()
     }

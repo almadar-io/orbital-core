@@ -4,7 +4,7 @@
 //! the version they start from and never merges rows by its own rules.
 
 use super::*;
-use crate::effects::frame_delta::{FrameDelta, FrameIdentity, FrameOp, FrameTheme};
+use crate::effects::frame_delta::{FrameDelta, FrameIdentity, FrameLocale, FrameOp, FrameTheme};
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::sync::Mutex;
 
@@ -29,6 +29,8 @@ struct ViewRecord {
     identity: Option<FrameIdentity>,
     /// The theme the last delta carried; `None` until one did.
     theme: Option<FrameTheme>,
+    /// The locale the last delta carried; `None` until one did.
+    locale: Option<FrameLocale>,
 }
 
 impl ViewRecord {
@@ -96,6 +98,7 @@ impl ViewRecord {
             ops,
             identity: self.identity.clone(),
             theme: self.theme.clone(),
+            locale: self.locale.clone(),
         }
     }
 }
@@ -173,6 +176,7 @@ impl RuntimeKernel {
         let writes = merged;
         let identity = self.mirrored_identity();
         let theme = self.mirrored_theme();
+        let locale = self.mirrored_locale();
         match self.view_cursor() {
             Cursor::None => {
                 let mut ops = Vec::new();
@@ -192,13 +196,15 @@ impl RuntimeKernel {
                 }
                 let identity = identity.filter(|identity| identity.user.is_some());
                 let theme = theme.filter(|theme| theme.key.is_some());
-                (!ops.is_empty() || identity.is_some() || theme.is_some()).then_some(FrameDelta {
+                let locale = locale.filter(|locale| locale.code.is_some());
+                (!ops.is_empty() || identity.is_some() || theme.is_some() || locale.is_some()).then_some(FrameDelta {
                     session: None,
                     from: 0,
                     to: 0,
                     ops,
                     identity,
                     theme,
+                    locale,
                 })
             }
             Cursor::Session(session) => {
@@ -216,8 +222,13 @@ impl RuntimeKernel {
                 // A session that never bound a theme sends none, so it never replaces a theme the client bound itself.
                 let sent_theme = record.theme.clone().unwrap_or_default();
                 let theme_changed = theme.filter(|current| sent_theme != *current);
-                if ops.is_empty() && changed.is_none() && theme_changed.is_none() {
+                let sent_locale = record.locale.clone().unwrap_or_default();
+                let locale_changed = locale.filter(|current| sent_locale != *current);
+                if ops.is_empty() && changed.is_none() && theme_changed.is_none() && locale_changed.is_none() {
                     return None;
+                }
+                if locale_changed.is_some() {
+                    record.locale = locale_changed.clone();
                 }
                 if changed.is_some() {
                     record.identity = changed.clone();
@@ -237,6 +248,7 @@ impl RuntimeKernel {
                     ops,
                     identity: changed,
                     theme: theme_changed,
+                    locale: locale_changed,
                 })
             }
         }
@@ -258,6 +270,7 @@ impl RuntimeKernel {
                 ops: Vec::new(),
                 identity: None,
                 theme: None,
+                locale: None,
             });
         }
         Some(record.snapshot(&session))
@@ -594,6 +607,9 @@ impl RuntimeKernel {
         }
         if let Some(theme) = &delta.theme {
             self.mirror_theme(theme);
+        }
+        if let Some(locale) = &delta.locale {
+            self.mirror_locale(locale);
         }
         let version = if delta.session.is_some() {
             delta.to
