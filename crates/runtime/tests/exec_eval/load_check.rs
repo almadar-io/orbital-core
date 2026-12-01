@@ -130,6 +130,18 @@ fn an_instant_field_with_a_numeric_default_is_refused() {
 }
 
 #[test]
+fn a_now_default_fits_only_a_field_the_kernel_stamps() {
+    let created = json!([{ "name": "id", "type": "string" }, { "name": "createdAt", "type": "datetime", "default": "@now" }]);
+    registers_under_enforce(program(created, json!([])));
+    let seen = json!([{ "name": "id", "type": "string" }, { "name": "seenAt", "type": "datetime", "default": "@now" }]);
+    let refusal = refused(program(seen, json!([])));
+    assert_eq!(codes(&refusal), [load_check::DEFAULT_MISFIT], "no stamp supplies seenAt: the default is the text");
+    assert_eq!(refusal.findings[0].field.as_deref(), Some("seenAt"));
+    let literal = json!([{ "name": "id", "type": "string" }, { "name": "seenAt", "type": "datetime", "default": "1970-01-01T00:00:00Z" }]);
+    registers_under_enforce(program(literal, json!([])));
+}
+
+#[test]
 fn an_unknown_head_is_refused() {
     let refusal = refused(program(id_only(), guarded(json!(["nope/never", "@entity.n"]))));
     assert_eq!(codes(&refusal), [load_check::HEAD_UNKNOWN]);

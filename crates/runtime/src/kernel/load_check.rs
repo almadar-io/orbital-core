@@ -233,10 +233,11 @@ impl<'a> Walk<'a> {
                     format!("{} has {error}; its rows cannot be checked where they arrive (EXEC-EVAL-10)", def.name),
                 );
             }
+            let stamped = crate::entity_access::declared_stamps(def);
             for (index, field) in def.fields.iter().enumerate() {
                 walk.within(Seg::Key("fields"), |walk| {
                     walk.within(Seg::Index(index), |walk| {
-                        if let Some(message) = default_misfit(field) {
+                        if let Some(message) = default_misfit(field, &stamped) {
                             walk.find_on(DEFAULT_MISFIT, Some(def.name.clone()), field.name.clone(), message);
                         }
                         if let Some(derived) = &field.derived {
@@ -545,9 +546,16 @@ impl<'a> Walk<'a> {
 }
 
 /// Why `field`'s declared default does not fit its type, when it does not: the same check a row of the entity meets
-/// where it arrives (a field with no declared shape is the row shape's finding).
-fn default_misfit(field: &orbital_core_base::schema::types::FieldDefinition) -> Option<String> {
-    field.default.as_ref()?;
+/// where it arrives (a field with no declared shape is the row shape's finding). A `@now` default on a field the
+/// kernel stamps on every write (`declared_stamps`) is the value the stamp supplies, not text.
+fn default_misfit(
+    field: &orbital_core_base::schema::types::FieldDefinition,
+    stamped: &[(String, crate::entity_access::StampShape)],
+) -> Option<String> {
+    let default = field.default.as_ref()?;
+    if default.as_str() == Some("@now") && field.name.as_deref().is_some_and(|name| stamped.iter().any(|(stamp, _)| stamp == name)) {
+        return None;
+    }
     let ty = field_shape(field).ok()?;
     let value = super::field_default(field)?;
     let (path, actual) = arg_types::misfit_of_declared(&value, &ty, &std::collections::BTreeMap::new())?;

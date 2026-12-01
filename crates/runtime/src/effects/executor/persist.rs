@@ -133,6 +133,11 @@ impl EffectExecutor {
                 PersistOperation::Create => policies.declared_defaults.clone(),
                 _ => Vec::new(),
             },
+            stamps: match operation {
+                PersistOperation::Create | PersistOperation::Upsert => policies.stamps.clone(),
+                PersistOperation::Update => policies.stamps.iter().filter(|(name, _)| name == "updatedAt").cloned().collect(),
+                _ => Vec::new(),
+            },
             open_to_anyone: match operation {
                 PersistOperation::Create => policies.create_anyone,
                 PersistOperation::Upsert => policies.create_anyone && policies.update_anyone,
@@ -141,6 +146,21 @@ impl EffectExecutor {
                 PersistOperation::Read => true,
             },
             declared: true,
+        }
+    }
+
+    /// `data` with each of `stamps` it does not carry (absent or `null`) set to `now` in its declared shape.
+    pub(super) fn with_stamps(data: Value, stamps: &[(String, crate::entity_access::StampShape)], now_ms: f64) -> Value {
+        match data {
+            Value::Object(mut fields) if !stamps.is_empty() => {
+                for (name, shape) in stamps {
+                    if fields.get(name.as_str()).is_none_or(Value::is_null) {
+                        fields.insert(name.clone().into(), shape.value(now_ms));
+                    }
+                }
+                Value::Object(fields)
+            }
+            other => other,
         }
     }
 
@@ -583,7 +603,7 @@ impl EffectExecutor {
                 self.log_store_failure("Persist", entity_type, &denial);
                 return EffectResult::failed(effect, &denial).with_code(ServerEffectCode::Denied);
             }
-            let data = Self::with_declared_defaults(Self::without_intrinsic(resolved_data, &scope.intrinsic), &scope.defaults);
+            let data = Self::with_declared_defaults(Self::with_stamps(Self::without_intrinsic(resolved_data, &scope.intrinsic), &scope.stamps, ctx.now_millis()), &scope.defaults);
             let data = match self.with_derived(
                 persistence.as_ref(),
                 operation,

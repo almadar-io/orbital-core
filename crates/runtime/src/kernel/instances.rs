@@ -2,7 +2,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use orbital_core_base::schema::{FieldDefinition, FieldType};
+use orbital_core_base::schema::FieldDefinition;
 use orbital_core_base::value::Value;
 use orbital_core_base::value::ValueMap;
 
@@ -40,12 +40,7 @@ pub fn instance_rows(
                     .find(|f| f.name.as_deref() == Some(key))
                     .map(|f| &f.field_type);
                 if let Some(declared) = declared.filter(|_| row.get(key).is_none_or(is_blank)) {
-                    let stamp = match declared {
-                        FieldType::Number | FieldType::Int => Value::from(now_ms),
-                        FieldType::Date => Value::string(crate::mock_random::date_from_ms(now_ms)),
-                        _ => Value::string(crate::mock_random::iso_from_ms(now_ms)),
-                    };
-                    row.insert(key.to_string().into(), stamp);
+                    row.insert(key.to_string().into(), crate::entity_access::StampShape::of(declared).value(now_ms));
                 }
             }
             Value::object(row)

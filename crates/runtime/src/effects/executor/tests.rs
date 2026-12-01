@@ -2246,3 +2246,118 @@ mod declared_defaults {
         assert!(stored(&store, "Other", "o1").get("status").is_none());
     }
 }
+
+
+/// A write stamps the row's declared `createdAt` and `updatedAt` (EXEC-STEP-8, EXEC-FETCH-1): an upsert never stamped,
+/// so an entity that declares `createdAt` held upserted rows no ordered fetch returned (Project Friday 1.2 notification
+/// settings were never read by the delivery gate; G-ORB-675).
+mod stamps {
+    use super::*;
+    use crate::entity_access::{EntityAccessPolicies, StampShape};
+    use serde_json::json;
+
+    const NOW: f64 = 1_764_500_000_000.0;
+
+    fn v(j: serde_json::Value) -> Value {
+        from_json_value(&j).unwrap()
+    }
+
+    fn executor(persistence: Arc<dyn PersistenceHandler>, stamps: Vec<(String, StampShape)>, defaults: Vec<(String, Value)>) -> EffectExecutor {
+        let mut table = EntityAccessTable::new();
+        table.insert("Pref".to_string(), EntityAccessPolicies { stamps, declared_defaults: defaults, declares_created_at: true, ..Default::default() });
+        EffectExecutor::server().with_persistence(persistence).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))))
+    }
+
+    fn both_millis() -> Vec<(String, StampShape)> {
+        vec![("createdAt".to_string(), StampShape::Millis), ("updatedAt".to_string(), StampShape::Millis)]
+    }
+
+    fn ctx_at(ms: f64) -> BindingContext {
+        let mut ctx = BindingContext::new();
+        ctx.now = Some(ms);
+        ctx
+    }
+
+    fn persist(operation: PersistOperation, id: Option<&str>, data: serde_json::Value) -> Effect {
+        Effect::Persist { operation, entity_type: "Pref".to_string(), data: v(data), id: id.map(str::to_string), emit: None, guard: None }
+    }
+
+    fn stored(persistence: &InMemoryPersistence, id: &str) -> serde_json::Value {
+        serde_json::to_value(persistence.read("Pref", id).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_upsert_of_a_new_row_stamps_both() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let made = executor(store.clone(), both_millis(), vec![]).execute(&persist(PersistOperation::Upsert, None, json!({ "id": "u1:all", "level": "nothing" })), &ctx_at(NOW));
+        assert!(made.is_executed(), "{made:?}");
+        let row = stored(&store, "u1:all");
+        assert_eq!((row["createdAt"].clone(), row["updatedAt"].clone()), (json!(NOW), json!(NOW)));
+    }
+
+    #[test]
+    fn an_upsert_over_a_held_row_keeps_its_creation_stamp_and_refreshes_the_update_stamp() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let exec = executor(store.clone(), both_millis(), vec![]);
+        assert!(exec.execute(&persist(PersistOperation::Upsert, None, json!({ "id": "u1:all", "level": "all" })), &ctx_at(NOW)).is_executed());
+        assert!(exec.execute(&persist(PersistOperation::Upsert, None, json!({ "id": "u1:all", "level": "nothing" })), &ctx_at(NOW + 5000.0)).is_executed());
+        let row = stored(&store, "u1:all");
+        assert_eq!((row["createdAt"].clone(), row["updatedAt"].clone(), row["level"].clone()), (json!(NOW), json!(NOW + 5000.0), json!("nothing")));
+    }
+
+    #[test]
+    fn a_create_stamps_both() {
+        let store = Arc::new(InMemoryPersistence::new());
+        assert!(executor(store.clone(), both_millis(), vec![]).execute(&persist(PersistOperation::Create, None, json!({ "id": "p1" })), &ctx_at(NOW)).is_executed());
+        assert_eq!(stored(&store, "p1")["createdAt"], json!(NOW));
+    }
+
+    #[test]
+    fn edge_the_stamp_wins_over_a_declared_default_of_the_stamp_field() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let defaults = vec![("createdAt".to_string(), v(json!(0))), ("updatedAt".to_string(), v(json!(0)))];
+        assert!(executor(store.clone(), both_millis(), defaults).execute(&persist(PersistOperation::Create, None, json!({ "id": "p1" })), &ctx_at(NOW)).is_executed());
+        assert_eq!(stored(&store, "p1")["createdAt"], json!(NOW));
+    }
+
+    #[test]
+    fn control_a_stamp_the_write_passes_is_kept() {
+        let store = Arc::new(InMemoryPersistence::new());
+        assert!(executor(store.clone(), both_millis(), vec![]).execute(&persist(PersistOperation::Create, None, json!({ "id": "p1", "createdAt": 42 })), &ctx_at(NOW)).is_executed());
+        assert_eq!(stored(&store, "p1")["createdAt"], json!(42.0));
+    }
+
+    #[test]
+    fn control_an_entity_that_declares_no_stamp_gets_none() {
+        let store = Arc::new(InMemoryPersistence::new());
+        assert!(executor(store.clone(), vec![], vec![]).execute(&persist(PersistOperation::Upsert, None, json!({ "id": "p1" })), &ctx_at(NOW)).is_executed());
+        let row = stored(&store, "p1");
+        assert!(row.get("createdAt").is_none() && row.get("updatedAt").is_none(), "{row}");
+    }
+
+    #[test]
+    fn an_update_refreshes_only_the_update_stamp() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let exec = executor(store.clone(), both_millis(), vec![]);
+        assert!(exec.execute(&persist(PersistOperation::Create, None, json!({ "id": "p1", "level": "all" })), &ctx_at(NOW)).is_executed());
+        assert!(exec.execute(&persist(PersistOperation::Update, Some("p1"), json!({ "level": "direct" })), &ctx_at(NOW + 9000.0)).is_executed());
+        let row = stored(&store, "p1");
+        assert_eq!((row["createdAt"].clone(), row["updatedAt"].clone()), (json!(NOW), json!(NOW + 9000.0)));
+    }
+
+    #[test]
+    fn a_datetime_stamp_is_an_iso_string() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let shapes = vec![("createdAt".to_string(), StampShape::Iso)];
+        assert!(executor(store.clone(), shapes, vec![]).execute(&persist(PersistOperation::Upsert, None, json!({ "id": "p1" })), &ctx_at(NOW)).is_executed());
+        assert_eq!(stored(&store, "p1")["createdAt"], json!(crate::mock_random::iso_from_ms(NOW)));
+    }
+
+    #[test]
+    fn every_create_and_upsert_of_a_batch_is_stamped() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let batch = Effect::PersistBatch { ops: v(json!([["create", "Pref", { "id": "b1" }], ["upsert", "Pref", { "id": "b2" }]])), emit: None };
+        assert!(executor(store.clone(), both_millis(), vec![]).execute(&batch, &ctx_at(NOW)).is_executed());
+        assert_eq!((stored(&store, "b1")["createdAt"].clone(), stored(&store, "b2")["createdAt"].clone()), (json!(NOW), json!(NOW)));
+    }
+}
