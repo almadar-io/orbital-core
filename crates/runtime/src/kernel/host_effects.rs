@@ -59,13 +59,14 @@ impl RuntimeKernel {
             return fail(format!("`{entity}` is not an entity of this program"));
         };
         let mut viewer_ctx = BindingContext::new();
-        match field("identity") {
-            Some(Value::Null) | None => {}
+        let signed_out = match field("identity") {
+            Some(Value::Null) | None => true,
             Some(identity @ Value::Object(_)) => {
                 viewer_ctx.set_user(identity.clone());
+                false
             }
             Some(_) => return fail("identity must be an [identity] row or null".to_string()),
-        }
+        };
         let allowed = match action {
             PersistOperation::Read => {
                 let mut rows = vec![row];
@@ -73,12 +74,14 @@ impl RuntimeKernel {
                 !rows.is_empty()
             }
             write => {
-                let policy = match write {
-                    PersistOperation::Create => policies.create.as_ref(),
-                    PersistOperation::Update => policies.update.as_ref(),
-                    _ => policies.delete.as_ref(),
+                let (policy, open) = match write {
+                    PersistOperation::Create => (policies.create.as_ref(), policies.create_anyone),
+                    PersistOperation::Update => (policies.update.as_ref(), policies.update_anyone),
+                    _ => (policies.delete.as_ref(), policies.delete_anyone),
                 };
-                super::entity_access::check_mutation_access(
+                // A null identity asks for the signed-out viewer: EXEC-FIELD-4 decides before its predicate.
+                super::entity_access::check_anonymous_write(write, open, self.keeps_roster(), false, signed_out, entity).is_ok()
+                    && super::entity_access::check_mutation_access(
                     write,
                     &row,
                     policy,

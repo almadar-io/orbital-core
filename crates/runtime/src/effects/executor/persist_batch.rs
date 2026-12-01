@@ -31,6 +31,10 @@ impl EffectExecutor {
                 None => failed,
             }))
         };
+        let mut refused_code = None;
+        if let Err(denial) = Self::check_anonymous(operation, &scope, ctx, entity_type, &mut refused_code) {
+            return refuse(effect, denial, refused_code);
+        }
         let data = match self.persistence.as_ref().map(|persistence| {
             self.with_derived(persistence.as_ref(), operation, entity_type, data, id, &scope, ctx, view)
         }) {

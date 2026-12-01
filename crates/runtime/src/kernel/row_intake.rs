@@ -9,8 +9,10 @@ use super::RuntimeKernel;
 use orbital_core_base::ir::types::{
     declared_alias_shape, field_shape, DeclaredShape, OirField, OirType, ShapeError,
 };
-use orbital_core_base::schema::types::EntityDefinition;
+use orbital_core_base::schema::types::{EntityDefinition, OrbitalSchema};
+use orbital_core_base::sync::RwLock;
 use orbital_core_base::value::Value;
+use std::collections::HashMap;
 use orbital_core_eval::evaluator::operators::arg_types::misfit_of_shape;
 use std::sync::Arc;
 
@@ -34,26 +36,85 @@ fn no_shape_misfit(entity_type: &str, error: &ShapeError) -> String {
     format!("store row {entity_type} cannot be checked: {entity_type} has {error}")
 }
 
-impl RuntimeKernel {
+/// The writes made unchecked because their entity's declaration has no checkable shape: counted (the kernel's
+/// `rowChecksSkippedNoShape` table) and warned of once per entity, naming the field.
+#[derive(Default)]
+pub(super) struct UncheckedWrites {
+    count: core::sync::atomic::AtomicUsize,
+    warned: orbital_core_base::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl UncheckedWrites {
+    fn note(&self, entity_type: &str, error: &ShapeError) {
+        self.count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if self.warned.lock().insert(entity_type.to_string()) {
+            tracing::warn!(
+                entity_type,
+                field = %error.path.join("."),
+                error = %error,
+                "persist: the declaration has no checkable shape, so its writes are not checked and its rows cannot be read"
+            );
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.count.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Each entity's declared row shape, built on its first row check and dropped on every registration.
+pub(super) type RowShapes = RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>;
+pub(super) type EntityDefinitions = RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>;
+pub(super) type Schemas = RwLock<Arc<HashMap<String, Arc<OrbitalSchema>>>>;
+
+/// The one row check, over the registry's tables: a row read from a store and a row about to be written to one are
+/// checked by the same declaration (EXEC-EVAL-10).
+pub(super) struct RowCheck<'a> {
+    pub(super) shapes: &'a RowShapes,
+    pub(super) definitions: &'a EntityDefinitions,
+    pub(super) schemas: &'a Schemas,
+}
+
+impl RowCheck<'_> {
     /// The declared shape of a row of `entity_type`, closed over the entities and program types it names; `None` for
     /// an entity no registered program declares.
-    pub(crate) fn row_shape(&self, entity_type: &str) -> Result<Option<Arc<DeclaredShape>>, ShapeError> {
-        if let Some(shape) = self.registry.row_shapes.read().get(entity_type) {
+    pub(super) fn shape(&self, entity_type: &str) -> Result<Option<Arc<DeclaredShape>>, ShapeError> {
+        if let Some(shape) = self.shapes.read().get(entity_type) {
             return Ok(shape.clone());
         }
-        let shape = self.build_row_shape(entity_type)?.map(Arc::new);
-        self.registry
-            .row_shapes
-            .write()
-            .insert(entity_type.to_string(), shape.clone());
+        let shape = self.build(entity_type)?.map(Arc::new);
+        self.shapes.write().insert(entity_type.to_string(), shape.clone());
         Ok(shape)
     }
 
-    fn build_row_shape(&self, entity_type: &str) -> Result<Option<DeclaredShape>, ShapeError> {
-        let definitions = self.registry.entity_definitions.read();
+    /// Why `row` (the row `id` names) does not fit `entity_type`'s declaration, when it does not.
+    pub(super) fn misfit(&self, entity_type: &str, id: &str, row: &Value) -> Option<String> {
+        match self.shape(entity_type) {
+            Ok(Some(shape)) => row_misfit_against(entity_type, id, &shape, row),
+            Ok(None) => None,
+            Err(error) => Some(no_shape_misfit(entity_type, &error)),
+        }
+    }
+
+    /// [`Self::misfit`] for a row about to be written. A declaration with no checkable shape (a field `orb validate`
+    /// refuses as a generic type, reaching the kernel only in an unvalidated JSON program) is written unchecked, counted
+    /// in `unchecked`; its rows are still refused where they are read.
+    pub(super) fn outgoing_misfit(&self, entity_type: &str, id: &str, row: &Value, unchecked: &UncheckedWrites) -> Option<String> {
+        match self.shape(entity_type) {
+            Ok(Some(shape)) => row_misfit_against(entity_type, id, &shape, row),
+            Ok(None) => None,
+            Err(error) => {
+                unchecked.note(entity_type, &error);
+                None
+            }
+        }
+    }
+
+    fn build(&self, entity_type: &str) -> Result<Option<DeclaredShape>, ShapeError> {
+        let definitions = self.definitions.read();
         let Some(definition) = definitions.get(entity_type) else { return Ok(None) };
         let row = entity_struct(definition)?;
-        let schemas = self.registry.schemas.read();
+        let schemas = self.schemas.read();
         DeclaredShape::with_resolver(
             Some(entity_type.to_string()),
             row,
@@ -81,13 +142,25 @@ impl RuntimeKernel {
         )
         .map(Some)
     }
+}
+
+impl RuntimeKernel {
+    fn row_check(&self) -> RowCheck<'_> {
+        RowCheck {
+            shapes: &self.registry.row_shapes,
+            definitions: &self.registry.entity_definitions,
+            schemas: &self.registry.schemas,
+        }
+    }
+
+    /// The declared shape of a row of `entity_type`, closed over the entities and program types it names; `None` for
+    /// an entity no registered program declares.
+    pub(crate) fn row_shape(&self, entity_type: &str) -> Result<Option<Arc<DeclaredShape>>, ShapeError> {
+        self.row_check().shape(entity_type)
+    }
 
     fn row_misfit(&self, entity_type: &str, row: &Value) -> Option<String> {
-        match self.row_shape(entity_type) {
-            Ok(Some(shape)) => row_misfit_against(entity_type, &shape, row),
-            Ok(None) => None,
-            Err(error) => Some(no_shape_misfit(entity_type, &error)),
-        }
+        self.row_check().misfit(entity_type, row_id(row), row)
     }
 
     /// Why one of `rows` does not fit `entity_type`'s declaration, when one does not.
@@ -164,12 +237,16 @@ impl RuntimeKernel {
     }
 }
 
-fn row_misfit_against(entity_type: &str, shape: &DeclaredShape, row: &Value) -> Option<String> {
+/// The `id` a row names, `""` when it names none.
+pub(super) fn row_id(row: &Value) -> &str {
+    row.get_path("id").and_then(Value::as_str).unwrap_or("")
+}
+
+fn row_misfit_against(entity_type: &str, id: &str, shape: &DeclaredShape, row: &Value) -> Option<String> {
     if row.is_null() {
         return None;
     }
     let (path, actual) = misfit_of_shape(row, shape)?;
-    let id = row.get_path("id").and_then(Value::as_str).unwrap_or("");
     Some(format!(
         "store row {entity_type} {id:?} does not fit its declaration: {entity_type}{path} is {actual}"
     ))
@@ -205,9 +282,9 @@ mod shape_tests {
         let pixel = entity(serde_json::json!([{ "name": "id", "type": "string" }, { "name": "r", "type": "u8" }]));
         let shape = DeclaredShape { version: None, name: None, ty: entity_struct(&pixel).unwrap(), named: Default::default() };
         let row = |r: i64| Value::object(orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::string("p".to_string())), ("r".into(), Value::Int(r))]));
-        assert!(row_misfit_against("Pixel", &shape, &row(200)).is_none());
-        let misfit = row_misfit_against("Pixel", &shape, &row(300)).expect("300 is no u8");
+        assert!(row_misfit_against("Pixel", "p", &shape, &row(200)).is_none());
+        let misfit = row_misfit_against("Pixel", "p", &shape, &row(300)).expect("300 is no u8");
         assert!(misfit.contains("Pixel.r"), "{misfit}");
-        assert!(row_misfit_against("Pixel", &shape, &row(-1)).is_some(), "control: a negative is no u8");
+        assert!(row_misfit_against("Pixel", "p", &shape, &row(-1)).is_some(), "control: a negative is no u8");
     }
 }

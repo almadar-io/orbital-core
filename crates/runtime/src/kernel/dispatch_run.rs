@@ -140,6 +140,50 @@ struct Preamble {
     deliveries: VecDeque<CascadeItem>,
 }
 
+/// A step's transition committed while the step waits on the host (EXEC-QUEUE-11), held by its parked run. Dropped
+/// unreached, because its dispatch was dropped or crashed, the state goes back to the one the step left.
+pub(crate) struct ParkedCommit {
+    commit: Option<ProvisionalCommit>,
+    states: Arc<RwLock<StateMachineManager>>,
+}
+
+impl ParkedCommit {
+    pub(crate) fn commit(&self) -> Option<&ProvisionalCommit> {
+        self.commit.as_ref()
+    }
+
+    /// The commit, reached by the replay of its step.
+    pub(crate) fn reach(mut self: Box<Self>) -> Option<ProvisionalCommit> {
+        self.commit.take()
+    }
+}
+
+impl Drop for ParkedCommit {
+    fn drop(&mut self) {
+        if let Some(commit) = self.commit.take() {
+            let key = commit.session.as_deref().map(|session| format!("{}{}", commit.entity_id, super::dispatch_scope::session_suffix(session)));
+            unmove(&mut self.states.write(), Some(key.as_deref().unwrap_or(&commit.entity_id)), &commit);
+        }
+    }
+}
+
+/// Put a trait whose step ended without its transition back to the state the step left, under its state key, unless
+/// another dispatch moved it meanwhile.
+pub(crate) fn unmove(states: &mut StateMachineManager, state_key: Option<&str>, commit: &ProvisionalCommit) {
+    if let Some(held) = states.get_state_mut(&commit.trait_name, state_key) {
+        if held.current_state == commit.to {
+            *held = commit.from.clone();
+        }
+    }
+}
+
+impl RuntimeKernel {
+    /// Hold `commit`, the transition of a step that suspended, in its run.
+    pub(crate) fn park_commit(&self, commit: ProvisionalCommit) -> ParkedCommit {
+        ParkedCommit { commit: Some(commit), states: Arc::clone(&self.state_manager) }
+    }
+}
+
 pub(crate) struct DispatchRun {
     trace_seeds: Vec<crate::dispatch_trace::TraceSeed>,
     plans: VecDeque<SeedPlan>,
@@ -150,7 +194,7 @@ pub(crate) struct DispatchRun {
     locale: Option<String>,
     origin: Origin,
     /// The transition the step in flight committed when it suspended (G-CROSS-259).
-    provisional: Option<Box<ProvisionalCommit>>,
+    provisional: Option<Box<ParkedCommit>>,
     /// The deliveries this run made from a viewer's session to traits of the server's orbitals: stepped as one more
     /// seed, in the program session, when everything else is done (EXEC-DIST-9).
     program_deliveries: VecDeque<CascadeItem>,
@@ -220,24 +264,30 @@ impl RuntimeKernel {
     /// verdict is `Accepted` once the dispatch has run, `Duplicate` for an id already accepted from the sender,
     /// `Rejected` for `hop-cap`, `unknown-instance`, or `down` when the dispatch itself failed.
     pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
+        self.contain_dispatch(|| Ok::<_, KernelError>(self.dispatch_envelope_uncontained(&envelope)))
+            .unwrap_or_else(|error| Self::envelope_down(&envelope, &error))
+    }
+
+    fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
         let _lane = match self.enter_lane(None) {
             Ok(lane) => lane,
-            Err(error) => return Self::envelope_down(&envelope, &error),
+            Err(error) => return Self::envelope_down(envelope, &error),
         };
-        let admitted = match self.admit_envelope(&envelope) {
+        let _restore = self.restore_on_crash(_lane.is_outermost());
+        let admitted = match self.admit_envelope(envelope) {
             Ok(admitted) => admitted,
             Err(verdict) => return verdict,
         };
         // The receiving listener's `when` guard, judged here against the emit it heard (EXEC-QUEUE-9): a guard that
         // does not pass takes the envelope and runs nothing, as a local listen does (owner 2026-11-12, G-ORB-325).
-        if !self.envelope_listen_passes(&envelope) {
+        if !self.envelope_listen_passes(envelope) {
             tracing::debug!(envelope = %envelope.id, event = %envelope.event, "envelope:listen-guard-blocked");
             return EnvelopeVerdict::Accepted;
         }
         let run = self.run_of_envelope(envelope.event.clone(), envelope.payload.clone(), admitted);
         match self.run_straight_through(run) {
             Ok(_) => EnvelopeVerdict::Accepted,
-            Err(error) => Self::envelope_down(&envelope, &error),
+            Err(error) => Self::envelope_down(envelope, &error),
         }
     }
 

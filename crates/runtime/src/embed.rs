@@ -307,6 +307,8 @@ impl EmbeddedKernel {
         &self.kernel
     }
 
+    pub fn kernel_arc(&self) -> Arc<RuntimeKernel> { Arc::clone(&self.kernel) }
+
     pub fn entities(&self) -> &Arc<InMemoryEntityCache> {
         &self.entities
     }
@@ -347,7 +349,7 @@ impl EmbeddedKernel {
         Ok(wire)
     }
 
-    fn unflown_wire(
+    pub(crate) fn unflown_wire(
         &self,
         orbital: &str,
         mut dispatch: ClientDispatch,

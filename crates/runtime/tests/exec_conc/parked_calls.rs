@@ -152,17 +152,23 @@ struct Served {
     crash: Arc<AtomicBool>,
     crash_gate: Arc<Gate>,
     nested: Arc<Mutex<Vec<Looked>>>,
+    /// Each owner message's cascade as its runner reported it: its first event and its outcomes or failure.
+    reports: Arc<Mutex<Vec<(String, Result<DispatchOutcomes, String>)>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
 
 fn served() -> Served {
+    served_for(store_program())
+}
+
+fn served_for(program: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..Default::default()
     };
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
-    kernel.register_schema(store_program()).unwrap();
+    kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -197,10 +203,16 @@ fn served() -> Served {
             other => native.answer(other),
         })
     };
-    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let reports: Arc<Mutex<Vec<(String, Result<DispatchOutcomes, String>)>>> = Arc::default();
+    let done: Arc<CompletionDone> = {
+        let reports = Arc::clone(&reports);
+        Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            reports.lock().unwrap().push((event.to_string(), result.map_err(|e| e.to_string())));
+        })
+    };
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, answer, asked, crash, crash_gate, nested, _handles: handles }
+    Served { kernel, sink, answer, asked, crash, crash_gate, nested, reports, _handles: handles }
 }
 
 /// What a begun dispatch came to: whether it was sent to its owner, and its outcomes or failure.
@@ -741,4 +753,498 @@ fn control_a_dispatch_a_hosts_thread_drives_waits_on_its_owner_call_in_place() {
     let outcomes = call.recv_timeout(BOUND).expect("the call ended").expect("the call succeeded");
     assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "Line" && event == "HOLDW"), "{:?}", call_steps(&outcomes));
     no_call_left(&served.kernel, "the call waited out in place");
+}
+
+// P-058 L1: any mailbox turn parks. A delivery, a tick or the rest of one, on a session, row or program kernel, that must
+// wait on a store call parks as a viewer's dispatch does: its thread goes back and it holds its owner, whose other
+// messages but calls wait until its rest runs.
+
+/// The program's `Sender` pokes the keyed row `Line`: `POKE_BACK` has the row emit `BACK` to the program's singleton
+/// `Reader`, which reads the store-bound `Ticket` t1; `POKE_READ` has the row read t1 itself; `TOUCH` only marks the row.
+/// A viewer's `View` bumps the program's `Counter` (`HIT`), sends `WORK` to a row (`POKE_ROW`), or reads the store-bound
+/// `Fast` f1, whose `Quick` driver answers at once, and then bumps `Counter` (`READ_BUMP`). The `Rows` driver answers
+/// only once its keyed `os/wait` completes.
+fn owner_store_program() -> OrbitalSchema {
+    let key = json!([{ "name": "key", "type": "string" }]);
+    let fetch = |entity: &str, id: &str, success: &str| json!(["fetch", entity, { "id": id, "emit": { "success": success, "failure": "UNSEEN" } }]);
+    from_json_value(&json!({ "name": "parked-owner-turns", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Fasts",
+          "entity": { "name": "Fast", "persistence": "persistent", "store": "Quick",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "number", "default": 0 }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "BUMP", "scope": "external" }, { "event": "WORK", "scope": "external", "payloadSchema": key }],
+              "listens": [{ "event": "BUMPED", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Counter" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "BUMP", {}]] },
+                  { "from": "idle", "to": "idle", "event": "POKE_ROW", "effects": [["emit", "WORK", { "key": "@payload.key" }]] },
+                  { "from": "idle", "to": "idle", "event": "READ_BUMP", "effects": [fetch("Fast", "f1", "GOT")] },
+                  { "from": "idle", "to": "idle", "event": "GOT", "effects": [["emit", "BUMP", {}]] },
+                  { "from": "idle", "to": "idle", "event": "UNSEEN" },
+                  { "from": "idle", "to": "idle", "event": "SAW", "effects": [["set", "@entity.seen", "@payload.count"]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
+          "traits": [
+              { "name": "Sender", "linkedEntity": "Job",
+                "emits": [{ "event": "POKE_BACK", "scope": "external", "payloadSchema": key },
+                          { "event": "POKE_READ", "scope": "external", "payloadSchema": key },
+                          { "event": "TOUCH", "scope": "external", "payloadSchema": key }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "SEND_BACK", "effects": [["emit", "POKE_BACK", { "key": "@payload.key" }]] },
+                    { "from": "idle", "to": "idle", "event": "SEND_READ", "effects": [["emit", "POKE_READ", { "key": "@payload.key" }]] },
+                    { "from": "idle", "to": "idle", "event": "SEND_TOUCH", "effects": [["emit", "TOUCH", { "key": "@payload.key" }]] }] } },
+              { "name": "Line", "linkedEntity": "Job",
+                "emits": [{ "event": "BACK", "scope": "external" }],
+                "listens": [
+                    { "event": "POKE_BACK", "triggers": "POKE_BACK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } },
+                    { "event": "POKE_READ", "triggers": "POKE_READ", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } },
+                    { "event": "TOUCH", "triggers": "TOUCH", "key": "@payload.key", "source": { "kind": "trait", "trait": "Sender" } },
+                    { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "read" }, { "name": "touched" }, { "name": "worked" }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "POKE_BACK", "effects": [["emit", "BACK", {}]] },
+                    { "from": "idle", "to": "read", "event": "POKE_READ", "effects": [fetch("Ticket", "t1", "SEEN")] },
+                    { "from": "read", "to": "read", "event": "SEEN" },
+                    { "from": "read", "to": "read", "event": "UNSEEN" },
+                    { "from": "idle", "to": "touched", "event": "TOUCH" },
+                    { "from": "idle", "to": "worked", "event": "WORK" }] } },
+              { "name": "Reader", "linkedEntity": "Job",
+                "emits": [{ "event": "LOOKED", "scope": "external", "payloadSchema": [{ "name": "outcome", "type": "string" }] }],
+                "listens": [{ "event": "BACK", "triggers": "BACK", "source": { "kind": "trait", "trait": "Line" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "BACK", "effects": [fetch("Ticket", "t1", "SEEN")] },
+                    { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "LOOKED", { "outcome": "seen" }]] },
+                    { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] }] } },
+              { "name": "Counter", "linkedEntity": "Job",
+                "emits": [{ "event": "BUMPED", "scope": "external", "payloadSchema": [{ "name": "count", "type": "number" }] }],
+                "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "BUMP", "effects": [
+                        ["set", "@entity.count", ["+", "@entity.count", 1]],
+                        ["emit", "BUMPED", { "count": "@entity.count" }]] }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Sender" }, { "ref": "Line" }, { "ref": "Reader" }, { "ref": "Counter" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+          "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] },
+        { "name": "Quick",
+          "entity": { "name": "Echo", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "QuickDriver", "linkedEntity": "Echo",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "f1", "title": "at once" } }]] }] } }],
+          "pages": [{ "name": "Quick", "path": "", "protocol": "boot", "traits": [{ "ref": "QuickDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
+    let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
+    kernel.dispatch(trait_name, None, event, payload(body)).unwrap();
+}
+
+fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
+    kernel.get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+}
+
+fn counter(kernel: &RuntimeKernel) -> serde_json::Value {
+    serde_json::to_value(&kernel.snapshot_trait("Counter", None).entity).unwrap()["count"].clone()
+}
+
+/// The report of the owner message whose cascade began with `event`, once there is one.
+fn report_of(served: &Served, event: &str) -> Option<Result<DispatchOutcomes, String>> {
+    served.reports.lock().unwrap().iter().find(|(first, _)| first == event).map(|(_, result)| result.clone())
+}
+
+// P-058 L1, decided by the schedule (every mailbox on one picking thread): the program's singleton `Reader` gets a
+// delivery from a row and reads the store; the program's mailbox message parks instead of holding the only thread, so
+// its driver's pass runs. While it is parked a viewer's unit on the program's `Counter` is a call to the program's
+// mailbox and is answered; the program's own other messages stay behind the parked one. The delivery's cascade ends as
+// the same step waited out in place on a host's thread.
+#[test]
+fn a_program_mailbox_delivery_that_reads_a_store_parks_and_a_viewers_call_to_the_program_is_answered_meanwhile() {
+    let served = served_for(owner_store_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    ended(&begin_call(&served.kernel, "warm-p", "POKE_ROW", json!({ "key": "warm" })), "the warm-up");
+    let parks = table(&served.kernel, "parksOnStoreCalls");
+    detached(&served.kernel, "Sender", "SEND_BACK", json!({ "key": "y" }));
+    until("the program's delivery is parked on its store call and holds the program", || {
+        table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "ownersHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
+    });
+    assert_eq!(table(&served.kernel, "parksOnStoreCalls"), parks + 1);
+    assert!(report_of(&served, "BACK").is_none(), "the delivery ended before its driver answered");
+    ended(&begin_call(&served.kernel, "pv", "HIT", json!({})), "the viewer's call to the program while it is held");
+    assert_eq!(counter(&served.kernel), json!(1.0), "the viewer's call did not reach the program's singleton");
+    assert_eq!(table(&served.kernel, "parkedCalls"), 1, "the parked delivery ran before its reply landed");
+    complete_asks_until(&served, "the parked delivery ended", || report_of(&served, "BACK").is_some());
+    let parked = report_of(&served, "BACK").unwrap().expect("the parked delivery succeeded");
+    assert_eq!(looked(&parked), Some("seen".to_string()));
+    let in_place = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
+        std::thread::spawn(move || {
+            let scope = sink.begin_dispatch();
+            let ask = |request: &IoRequest| scope.answer(&*answer, request);
+            let result = kernel.start_dispatch("Reader", None, "BACK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+            drop(scope);
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+        let waited: Mutex<Option<Result<DispatchOutcomes, String>>> = Mutex::new(None);
+        complete_asks_until(&served, "the step waited out in place ended", || {
+            let mut waited = waited.lock().unwrap();
+            if waited.is_none() {
+                *waited = rx.try_recv().ok();
+            }
+            waited.is_some()
+        });
+        waited.into_inner().unwrap().unwrap().expect("the step waited out in place succeeded")
+    };
+    assert_eq!(steps_of(&parked), steps_of(&in_place), "the parked delivery differs from the same step waited out in place");
+    nothing_left(&served.kernel, "the parked delivery ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+    assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked delivery was resumed before its reply landed");
+}
+
+/// A row `<prefix><n>` of `Line` owned by `owner`, none of `apart_from`.
+fn row_on(kernel: &Arc<RuntimeKernel>, owner: &Arc<RuntimeKernel>, prefix: &str, apart_from: &[&str]) -> String {
+    (0..4096).map(|i| format!("{prefix}{i}")).find(|row| !apart_from.contains(&row.as_str()) && Arc::ptr_eq(&kernel.owner_of_site("Line", row), owner)).expect("another row on the same row kernel")
+}
+
+// Control, P-058 L1: a row kernel's delivery that reads a store parks and holds its kernel. A viewer's call to another
+// row on that kernel is answered meanwhile; a delivery to a third row on it, sent before the call, waits behind the
+// parked one and runs once that one's rest has run.
+#[test]
+fn a_row_kernel_delivery_that_reads_a_store_parks_and_another_rows_call_on_that_kernel_is_answered() {
+    let served = served_for(owner_store_program());
+    ended(&begin_call(&served.kernel, "warm-r", "HIT", json!({})), "the warm-up");
+    let row_kernel = served.kernel.owner_of_site("Line", "y");
+    let (z, touched) = (row_on(&served.kernel, &row_kernel, "z", &["y"]), row_on(&served.kernel, &row_kernel, "t", &["y"]));
+    detached(&served.kernel, "Sender", "SEND_READ", json!({ "key": "y" }));
+    until("the row's delivery is parked on its store call and holds its kernel", || {
+        table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "ownersHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
+    });
+    detached(&served.kernel, "Sender", "SEND_TOUCH", json!({ "key": touched }));
+    ended(&begin_call(&served.kernel, "pr", "POKE_ROW", json!({ "key": z })), "the viewer's call to another row on the held kernel");
+    assert_eq!(line_state(&served.kernel, &z), "worked");
+    assert_eq!(line_state(&served.kernel, &touched), "", "a delivery to the held kernel ran ahead of the parked one's rest");
+    complete_asks_until(&served, "the parked delivery and the one behind it ended", || line_state(&served.kernel, &touched) == "touched" && report_of(&served, "POKE_READ").is_some());
+    assert!(report_of(&served, "POKE_READ").unwrap().is_ok());
+    assert_eq!(line_state(&served.kernel, "y"), "read");
+    nothing_left(&served.kernel, "the parked row delivery ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+    assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0);
+}
+
+// P-058 L1, failure twin: a program's delivery parked on a store call whose driver crashes resumes with the failure, as
+// a step waiting in place fails with it, gives the program's turn back, and leaves nothing.
+#[test]
+fn a_parked_program_delivery_whose_store_driver_crashes_resumes_with_the_failure() {
+    let served = served_for(owner_store_program());
+    ended(&begin_call(&served.kernel, "warm-c", "HIT", json!({})), "the warm-up");
+    served.crash.store(true, Ordering::SeqCst);
+    detached(&served.kernel, "Sender", "SEND_BACK", json!({ "key": "yc" }));
+    until("the delivery is parked and its driver is inside its ask", || table(&served.kernel, "parkedCalls") == 1 && served.asked.lock().unwrap().len() == 1);
+    served.crash_gate.open();
+    until("the parked delivery ended", || report_of(&served, "BACK").is_some());
+    let reported = report_of(&served, "BACK").unwrap();
+    assert!(reported.as_ref().is_err_and(|error| error.contains("crashed")) || reported.as_ref().is_ok_and(|outcomes| looked(outcomes).is_some_and(|outcome| outcome.contains("crashed"))), "{reported:?}");
+    nothing_left(&served.kernel, "the driver crashed");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L1, the lend fix: a viewer's dispatch whose store call has its reply by the time its drive looks at it takes the
+// reply where it stands, never giving its mailbox up, so the call to the program that follows parks. Every one of these
+// dispatches parks on its owner call.
+#[test]
+fn a_viewers_store_read_answered_at_once_and_then_an_owner_call_parks_on_the_call() {
+    let served = served_for(owner_store_program());
+    ended(&begin_call(&served.kernel, "warm-q", "HIT", json!({})), "the warm-up");
+    let calls = table(&served.kernel, "parksOnOwnerCalls");
+    let rounds: u32 = 40;
+    for round in 0..rounds {
+        ended(&begin_call(&served.kernel, &format!("quick-{round}"), "READ_BUMP", json!({})), "a quick read and its call");
+    }
+    assert_eq!(counter(&served.kernel), json!(f64::from(rounds + 1)));
+    assert_eq!(table(&served.kernel, "parksOnOwnerCalls"), calls + u64::from(rounds), "a call that followed a store read waited in place");
+    nothing_left(&served.kernel, "the quick reads ended");
+}
+
+// P-058 L2: a called unit parks. A unit another owner called this kernel for that must wait on a store call parks as a
+// mailbox turn does: its thread goes back, it holds its owner and its own instance, and its caller is answered once its
+// rest has run.
+
+/// A viewer's `View` sends `PEEK` to the program's singleton `Peeker`, which reads the store-bound `Ticket` t1 and reports
+/// `PEEKED` back, and `BUMP` to the program's `Counter` (`HIT`). The `Rows` driver answers only once its keyed `os/wait`
+/// completes.
+fn called_store_program() -> OrbitalSchema {
+    let outcome = json!([{ "name": "outcome", "type": "string" }]);
+    from_json_value(&json!({ "name": "parked-called-units", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string", "default": "" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "PEEK", "scope": "external" }, { "event": "BUMP", "scope": "external" }],
+              "listens": [{ "event": "PEEKED", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Peeker" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["emit", "PEEK", {}]] },
+                  { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "BUMP", {}]] },
+                  { "from": "idle", "to": "idle", "event": "SAW", "effects": [["set", "@entity.seen", "@payload.outcome"]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
+          "traits": [
+              { "name": "Peeker", "linkedEntity": "Job",
+                "emits": [{ "event": "PEEKED", "scope": "external", "payloadSchema": outcome }],
+                "listens": [{ "event": "PEEK", "triggers": "PEEK", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                    { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "PEEKED", { "outcome": "seen" }]] },
+                    { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "PEEKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] }] } },
+              { "name": "Counter", "linkedEntity": "Job",
+                "listens": [{ "event": "BUMP", "triggers": "BUMP", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "BUMP", "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }, { "ref": "Counter" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+          "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// What `Peeker` reported of a `PEEK` in a dispatch's outcomes.
+fn peeked(outcomes: &DispatchOutcomes) -> Option<String> {
+    outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).find_map(|er| match &er.effect {
+        Effect::Emit { event, payload } if event == "PEEKED" => {
+            let value = serde_json::to_value(payload).ok()?;
+            value.get("outcome")?.as_str().map(str::to_string)
+        }
+        _ => None,
+    })
+}
+
+fn calls_to(schedule: &Schedule, point: &str) -> usize {
+    schedule.passed().iter().filter(|passed| passed.as_str() == point).count()
+}
+
+// P-058 L2, decided by the schedule (every mailbox on one picking thread): a viewer's call to the program's singleton
+// `Peeker`, whose unit reads the store, parks instead of holding the only thread, so its driver's pass runs. While it is
+// parked another viewer's call to the program's `Counter` runs; the peek's reply is the same dispatch's waited out in
+// place on a host's thread.
+#[test]
+fn on_one_picking_thread_a_called_unit_that_reads_a_store_parks_and_the_programs_next_call_runs_meanwhile() {
+    let served = served_for(called_store_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    ended(&begin_call(&served.kernel, "warm-l2", "HIT", json!({})), "the warm-up");
+    let parks = table(&served.kernel, "parksOnStoreCalls");
+    let peek = begin_call(&served.kernel, "peek-a", "PEEK", json!({}));
+    until("the called unit is parked on its store call, holding the program, and its caller on the call", || {
+        table(&served.kernel, "parkedCalls") == 2 && table(&served.kernel, "parksOnStoreCalls") == parks + 1 && table(&served.kernel, "ownersHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
+    });
+    ended(&begin_call(&served.kernel, "bump-b", "HIT", json!({})), "another viewer's call to another program singleton");
+    assert_eq!(counter(&served.kernel), json!(2.0), "the call to the program's other singleton did not run while the peek was parked");
+    assert!(peek.try_recv().is_err(), "the peek ended before its driver answered");
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None]);
+    complete_asks_until(&served, "the peek ended", || collect(std::slice::from_ref(&peek), &results));
+    let (sent, outcomes) = results.into_inner().unwrap().remove(0).expect("the peek ended");
+    assert!(sent);
+    let parked = outcomes.unwrap_or_else(|error| panic!("the parked peek failed: {error}"));
+    assert_eq!(peeked(&parked), Some("seen".to_string()));
+    let twin = call_in_place_on(&served, "peek-twin", "PEEK");
+    assert_eq!(steps_of(&parked), steps_of(&twin), "the parked call differs from the same call waited out in place");
+    nothing_left(&served.kernel, "the parked peek ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+    assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked unit was resumed before its reply landed");
+}
+
+/// `event` to `View` in `session` driven to its end by a host's thread, its store asks completed as they come.
+fn call_in_place_on(served: &Served, session: &str, event: &'static str) -> DispatchOutcomes {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
+    std::thread::spawn(move || {
+        let _viewer = kernel.enter_session(&session);
+        let scope = sink.begin_dispatch();
+        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let result = kernel.start_dispatch("View", None, event, Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        drop(scope);
+        let _ = tx.send(result.map_err(|e| e.to_string()));
+    });
+    let waited: Mutex<Option<Result<DispatchOutcomes, String>>> = Mutex::new(None);
+    complete_asks_until(served, "the call waited out in place ended", || {
+        let mut waited = waited.lock().unwrap();
+        if waited.is_none() {
+            *waited = rx.try_recv().ok();
+        }
+        waited.is_some()
+    });
+    waited.into_inner().unwrap().unwrap().expect("the call waited out in place succeeded")
+}
+
+// P-058 L2: a parked called unit holds its own instance strictly. A second viewer's call to the same singleton waits
+// until the first unit's rest has run (else that unit's replay would step state another call moved), and then runs;
+// both callers hear the reply the in-place step gives.
+#[test]
+fn a_call_to_the_instance_a_parked_called_unit_holds_waits_for_its_rest() {
+    let served = served_for(called_store_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    ended(&begin_call(&served.kernel, "warm-h", "HIT", json!({})), "the warm-up");
+    let first = begin_call(&served.kernel, "hold-a", "PEEK", json!({}));
+    until("the first peek's unit is parked on its store call", || table(&served.kernel, "parkedCalls") == 2 && served.asked.lock().unwrap().len() == 1);
+    let second = begin_call(&served.kernel, "hold-b", "PEEK", json!({}));
+    until("the second peek is parked on its call", || table(&served.kernel, "parkedOwnerCalls") == 2);
+    assert_eq!(calls_to(&schedule, "program:message:call:Peeker:PEEK"), 1, "a call to the held instance ran while its unit was parked: {:?}", schedule.passed());
+    let begun = [first, second];
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None, None]);
+    complete_asks_until(&served, "both peeks ended", || collect(&begun, &results));
+    for result in results.into_inner().unwrap() {
+        let (sent, outcomes) = result.expect("the peek ended");
+        assert!(sent);
+        assert_eq!(outcomes.map(|outcomes| peeked(&outcomes)), Ok(Some("seen".to_string())));
+    }
+    assert_eq!(calls_to(&schedule, "program:message:call:Peeker:PEEK"), 2);
+    nothing_left(&served.kernel, "both peeks ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L2, failure twin: a called unit parked on a store call whose driver crashes resumes with the failure, and its
+// caller hears it as it would waiting in place; nothing is left.
+#[test]
+fn a_parked_called_unit_whose_store_driver_crashes_answers_its_caller_with_the_failure() {
+    let served = served_for(called_store_program());
+    ended(&begin_call(&served.kernel, "warm-cc", "HIT", json!({})), "the warm-up");
+    served.crash.store(true, Ordering::SeqCst);
+    let peek = begin_call(&served.kernel, "crash-peek", "PEEK", json!({}));
+    until("the called unit is parked and its driver is inside its ask", || table(&served.kernel, "parkedCalls") == 2 && served.asked.lock().unwrap().len() == 1);
+    served.crash_gate.open();
+    let (sent, result) = peek.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller heard nothing within {BOUND:?} of its callee's driver crashing"));
+    assert!(sent);
+    assert!(
+        result.as_ref().is_err_and(|error| error.contains("crashed")) || result.as_ref().is_ok_and(|outcomes| peeked(outcomes).is_some_and(|outcome| outcome.contains("crashed"))),
+        "{result:?}"
+    );
+    nothing_left(&served.kernel, "the driver crashed");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L2, failure twin: the caller's session ends while its callee is parked. The caller's waiter hears the error at
+// once, the callee (which steps for that session) is dropped with it and gives its owner and instance back, and once the
+// driver answers nothing is left; the next call to the same instance runs.
+#[test]
+fn a_callers_session_ended_while_its_callee_is_parked_drops_both_and_frees_the_instance() {
+    let served = served_for(called_store_program());
+    ended(&begin_call(&served.kernel, "warm-e", "HIT", json!({})), "the warm-up");
+    let peek = begin_call(&served.kernel, "ending-peek", "PEEK", json!({}));
+    until("the called unit is parked", || table(&served.kernel, "parkedCalls") == 2 && served.asked.lock().unwrap().len() == 1);
+    served.kernel.free_session("ending-peek");
+    let (sent, result) = peek.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller's waiter heard nothing within {BOUND:?} of its session's end"));
+    assert!(sent);
+    assert!(result.is_err(), "a dispatch whose session ended while its callee was parked answered {result:?}");
+    until("the callee gave its owner back", || table(&served.kernel, "ownersHeldByParks") == 0 && table(&served.kernel, "sessionsWaitingOnCalls") == 0);
+    complete_asks_until(&served, "the driver answered and the call's frame ended", || left_over(&served.kernel).is_empty());
+    let next = begin_call(&served.kernel, "after-peek", "PEEK", json!({}));
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None]);
+    complete_asks_until(&served, "the next peek ended", || collect(std::slice::from_ref(&next), &results));
+    let (_, outcomes) = results.into_inner().unwrap().remove(0).expect("the next peek ended");
+    assert_eq!(outcomes.map(|outcomes| peeked(&outcomes)), Ok(Some("seen".to_string())), "the instance the dropped callee held was not given back");
+    nothing_left(&served.kernel, "the next peek ended");
+}
+
+/// A viewer's `View` sends `WORK` to the keyed row `Line` on `@payload.key`; the row reads the store-bound `Ticket` t1,
+/// whose `Nudger` driver, asked for it, sends `NUDGE` back to that same row before it replies.
+fn nudge_program() -> OrbitalSchema {
+    let key = json!([{ "name": "key", "type": "string" }]);
+    from_json_value(&json!({ "name": "parked-called-cycle", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Nudger",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": key }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "POKE_ROW", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Line", "linkedEntity": "Job",
+              "listens": [
+                  { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
+                  { "event": "NUDGE", "triggers": "NUDGE", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Nudger", "trait": "NudgeDriver" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }], "transitions": [
+                  { "from": "idle", "to": "reading", "event": "WORK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                  { "from": "reading", "to": "reading", "event": "SEEN" },
+                  { "from": "reading", "to": "reading", "event": "UNSEEN" },
+                  { "from": "idle", "to": "idle", "event": "NUDGE" },
+                  { "from": "reading", "to": "reading", "event": "NUDGE" }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] },
+        { "name": "Nudger",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "NudgeDriver", "linkedEntity": "Mirror",
+              "emits": [{ "event": "NUDGE", "scope": "external", "payloadSchema": key }],
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": [["emit", "NUDGE", { "key": "k1" }]] }] } }],
+          "pages": [{ "name": "Nudger", "path": "", "protocol": "boot", "traits": [{ "ref": "NudgeDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+// P-058 L2, cycle 4: a called unit parked on its store read holds its row, and the store frame it waits on reaches that
+// very row. No park breaks the wait, so it is refused loudly, naming the store edge, and the caller hears the refusal
+// instead of the row's state being stepped under its suspended unit.
+#[test]
+fn a_store_frame_that_reaches_the_row_its_parked_caller_holds_is_refused_naming_the_store_edge() {
+    let served = served_for(nudge_program());
+    // One picking thread: the frame's pass runs only once the called unit's turn has ended, parked.
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    let (sent, result) = begin_call(&served.kernel, "nudged", "POKE_ROW", json!({ "key": "k1" })).recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller heard nothing within {BOUND:?}"));
+    assert!(sent);
+    let error = result.expect_err("the store frame reaching its waiter's row was not refused");
+    assert!(error.contains("store ask") && error.contains("Line"), "the refusal does not name the store edge: {error}");
+    nothing_left(&served.kernel, "the refused frame");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
 }

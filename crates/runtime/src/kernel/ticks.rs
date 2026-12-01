@@ -100,7 +100,7 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         tick_name: &str,
     ) -> Result<ProcessEventResult, KernelError> {
-        self.process_tick_in_turn(None, trait_name, entity_id, tick_name)
+        self.contain_dispatch(move || self.process_tick_in_turn(None, trait_name, entity_id, tick_name))
     }
 
     /// The binding context a tick of `trait_def` reads on row `entity_id` in `current_state` at `now`: no payload (drift
@@ -159,6 +159,7 @@ impl RuntimeKernel {
         tick_name: &str,
     ) -> Result<ProcessEventResult, KernelError> {
         let _lane = self.enter_lane(turn)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
         self.process_tick_in_dispatch(trait_name, entity_id, entity_id, tick_name)
             .map_err(Fault::into_kernel)
@@ -386,13 +387,16 @@ impl RuntimeKernel {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
+        self.contain_dispatch(move || {
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         let mut dispatched =
             self.dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)?;
         if dispatched.outcome.executed {
             dispatched.rerenders = self.rerender_stale();
         }
         Ok(dispatched)
+        })
     }
 
     /// [`Self::dispatch_tick`] without the repaint pass: `rerenders` is empty and the caller owns the
@@ -406,10 +410,13 @@ impl RuntimeKernel {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
+        self.contain_dispatch(move || {
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         let mut dispatched = self.dispatch_tick_own(trait_name, entity_id, tick_name, client_id)?;
         dispatched.emits = self.dispatch_tick_emits(orbital, trait_name, entity_id, tick_name, client_id, &dispatched.outcome)?;
         Ok(dispatched)
+        })
     }
 
     /// The tick's own effects only: no emit of it has run through the cascade yet ([`Self::dispatch_tick_emits`]).
@@ -422,7 +429,18 @@ impl RuntimeKernel {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
+        self.contain_dispatch(move || self.dispatch_tick_own_uncontained(trait_name, entity_id, tick_name, client_id))
+    }
+
+    fn dispatch_tick_own_uncontained(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<TickDispatch, KernelError> {
         let lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(lane.is_outermost());
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         self.ensure_trait_loaded(trait_name)?;
         if !self.registry.trait_definitions.read().contains_key(trait_name) {
@@ -504,10 +522,23 @@ impl RuntimeKernel {
         client_id: Option<&str>,
         outcome: &ProcessEventResult,
     ) -> Result<Vec<TickEmit>, KernelError> {
+        self.contain_dispatch(move || self.dispatch_tick_emits_uncontained(orbital, trait_name, entity_id, tick_name, client_id, outcome))
+    }
+
+    fn dispatch_tick_emits_uncontained(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+        outcome: &ProcessEventResult,
+    ) -> Result<Vec<TickEmit>, KernelError> {
         if !outcome.executed || !outcome.effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
             return Ok(Vec::new());
         }
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         let trait_def = self
             .registry.trait_definitions

@@ -10,11 +10,16 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn program(effects: serde_json::Value) -> serde_json::Value {
+    program_with(effects, false)
+}
+
+/// The program with `Note.title` declared nullable or not.
+fn program_with(effects: serde_json::Value, nullable_title: bool) -> serde_json::Value {
     json!({
         "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [
-                { "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+                { "name": "id", "type": "string" }, { "name": "title", "type": "string", "nullable": nullable_title }] },
             "traits": [{
                 "name": "Notes", "linkedEntity": "Note",
                 "stateMachine": {
@@ -93,10 +98,24 @@ fn a_persist_writes_null_for_a_binding_the_payload_does_not_carry() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = TestKernel::server()
         .source(cache.clone() as Arc<dyn EntitySource>)
-        .build(program(json!([["persist", "create", "Note", { "id": "n1", "title": "@payload.title" }]])));
+        .build(program_with(json!([["persist", "create", "Note", { "id": "n1", "title": "@payload.title" }]]), true));
     kernel.process_event("Notes", Some("singleton"), "GO", value(json!({}))).expect("the step runs");
     let row = cache.read("Note", "n1").expect("the row is written");
     assert_eq!(row.get("title"), Some(&Value::Null), "{row:?}");
+}
+
+/// The null an unset binding writes meets the field's declaration like any value (EXEC-EVAL-10): at a field declared
+/// non-nullable it is a row that does not fit, refused before the write.
+#[test]
+fn a_persist_of_null_into_a_non_nullable_field_is_refused_before_the_write() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = TestKernel::server()
+        .source(cache.clone() as Arc<dyn EntitySource>)
+        .build(program(json!([["persist", "create", "Note", { "id": "n1", "title": "@payload.title" }]])));
+    let result = kernel.process_event("Notes", Some("singleton"), "GO", value(json!({}))).expect("the step runs");
+    let persist = result.effect_results.iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist ran");
+    assert_eq!(persist.error.as_deref(), Some("store row Note \"n1\" does not fit its declaration: Note.title is null"), "{persist:?}");
+    assert!(cache.find("Note", "n1").unwrap().is_none(), "nothing is written");
 }
 
 #[test]

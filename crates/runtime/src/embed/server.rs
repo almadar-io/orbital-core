@@ -696,8 +696,11 @@ impl EmbeddedServer {
             }
         };
         let _in_session = session.as_ref().map(|active| self.kernel.enter_session(active.session()));
+        if request.frames_protocol > 1 {
+            self.kernel.declare_frames_protocol(request.frames_protocol);
+        }
         if let Some(since) = request.frames_since {
-            let frames = self.kernel.frames_since(since);
+            let frames = self.kernel.frames_since_for(since, request.frames_protocol);
             return Ok(ServerProgress::Done(match frames {
                 Some(frames) => EventResponse { success: true, frames: Some(frames), ..Default::default() },
                 None => EventResponse::error("this host keeps no frames for the session: mount again"),

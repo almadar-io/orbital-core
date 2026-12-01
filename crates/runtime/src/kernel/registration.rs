@@ -13,7 +13,60 @@ impl RuntimeKernel {
         let traits: Vec<String> = traits.into_iter().map(Into::into).collect();
         self.start_from_initial(&traits);
         let awaiting = self.awaiting_lifecycle(traits);
-        self.mount.write().awaiting.extend(awaiting);
+        self.with_session_mount(|mount| mount.awaiting.extend(awaiting));
+    }
+
+    /// `f` over the mount of the session this thread's dispatch runs in: the run's own session, entered on the thread
+    /// that drives it, and the program session for a viewer-less one (EXEC-SEED-2).
+    fn with_session_mount<R>(&self, f: impl FnOnce(&mut SessionMount) -> R) -> R {
+        let session = self.thread_session();
+        let mount = self.mount.read();
+        let mut sessions = mount.sessions.write();
+        f(sessions.entry(session).or_default())
+    }
+
+    pub(super) fn mount_holds(&self, item: &CascadeItem) -> bool {
+        let session = self.thread_session();
+        self.mount.read().holds(&session, item)
+    }
+
+    /// Hold `item` for its trait's lifecycle event in this session's mount; answers it back when it is not held.
+    pub(super) fn hold_for_mount(&self, item: CascadeItem) -> Option<CascadeItem> {
+        let session = self.thread_session();
+        self.mount.read().hold(&session, item)
+    }
+
+    /// This session's client posted its mount (`_awaitingInit`): the held deliveries it releases.
+    pub(super) fn sync_mount(&self, awaiting: HashSet<String>, lifecycle_targets: &[&str]) -> Vec<CascadeItem> {
+        let session = self.thread_session();
+        self.mount.read().sync(session, awaiting, lifecycle_targets)
+    }
+
+    /// `trait_name` just ran `event` in this session: when that is its lifecycle step, its held deliveries.
+    pub(super) fn release_mount_after(&self, trait_name: &str, event: &str) -> Vec<CascadeItem> {
+        if !orbital_core_base::events::is_bus_excluded_event(event) {
+            return Vec::new();
+        }
+        let session = self.thread_session();
+        self.mount.read().release_after(&session, trait_name, event)
+    }
+
+    /// Whether `trait_name` awaits its lifecycle event in this session's mount.
+    pub(super) fn mount_awaits(&self, trait_name: &str) -> bool {
+        let session = self.thread_session();
+        self.mount.read().awaits(&session, trait_name)
+    }
+
+    /// The traits awaiting their lifecycle event in this session's mount.
+    pub(super) fn mount_awaiting(&self) -> Vec<String> {
+        let session = self.thread_session();
+        self.mount.read().sessions.read().get(&session).map(|mount| mount.awaiting.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Whether this session's mount holds a delivery for `trait_name` on `row`.
+    pub(super) fn mount_holds_row(&self, trait_name: &str, row: &str) -> bool {
+        let session = self.thread_session();
+        self.mount.read().holds_row(&session, trait_name, row)
     }
 
     /// EXEC-SEED-8: every instance the current session holds of an entering trait is dropped, so it is made again at its
@@ -32,7 +85,7 @@ impl RuntimeKernel {
     /// `trait_name` is held in a state a step seeded (`program/step`'s `from`): it is past its lifecycle event, so a
     /// delivery to it is not held for one (EXEC-SEED-2).
     pub fn seeded_past_lifecycle(&self, trait_name: &str) {
-        self.mount.write().awaiting.remove(trait_name);
+        self.with_session_mount(|mount| mount.awaiting.remove(trait_name));
     }
 
     /// The traits among `traits` that handle a lifecycle event: only those have one to wait for (a mount seeds
@@ -59,11 +112,12 @@ impl RuntimeKernel {
         let traits: Vec<String> = traits.into_iter().map(Into::into).collect();
         self.start_from_initial(&traits);
         let awaiting = self.awaiting_lifecycle(traits);
-        let mut mount = self.mount.write();
-        mount.awaiting.clear();
-        mount.held.clear();
-        self.renders.write().clear();
-        mount.awaiting.extend(awaiting);
+        self.with_session_mount(|mount| {
+            mount.awaiting.clear();
+            mount.held.clear();
+            self.renders.write().clear();
+            mount.awaiting.extend(awaiting);
+        });
     }
 
     /// Traits leaving the mount: nothing stays held for them.
@@ -72,14 +126,15 @@ impl RuntimeKernel {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut mount = self.mount.write();
-        let mut renders = self.renders.write();
-        for t in traits {
-            let t = t.into();
-            mount.awaiting.remove(&t);
-            mount.held.remove(&t);
-            renders.forget_traits([t.as_str()]);
-        }
+        self.with_session_mount(|mount| {
+            let mut renders = self.renders.write();
+            for t in traits {
+                let t = t.into();
+                mount.awaiting.remove(&t);
+                mount.held.remove(&t);
+                renders.forget_traits([t.as_str()]);
+            }
+        });
     }
 
     /// Create a kernel with a trigger callback for listener events.
@@ -252,6 +307,7 @@ impl RuntimeKernel {
         if schema.resolved.is_none() && schema.type_contract_version.is_none() {
             return Err(KernelError::UnresolvedProgram { program: schema.name });
         }
+        self.check_at_load(&schema)?;
         self.registry.row_shapes.write().clear();
         schema.bind_unlinked_traits_to_host_entity();
         if let Some(kernel) = &schema.dispatch_kernel {
@@ -345,6 +401,9 @@ impl RuntimeKernel {
                                     .filter_map(|f| Some((f.name.clone()?, super::field_default(f)?)))
                                     .collect(),
                                 declares_created_at: def.fields.iter().any(|f| f.name.as_deref() == Some("createdAt")),
+                                create_anyone: def.access_waivers.as_ref().is_some_and(|w| w.create_anyone),
+                                update_anyone: def.access_waivers.as_ref().is_some_and(|w| w.update_anyone),
+                                delete_anyone: def.access_waivers.as_ref().is_some_and(|w| w.delete_anyone),
                             },
                         );
                     }

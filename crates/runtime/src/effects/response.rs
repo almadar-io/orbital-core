@@ -242,10 +242,19 @@ pub struct EventRequest {
     /// is a response carrying only `frames`, a snapshot unless the client is current (EXEC-DIST-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_since: Option<u64>,
+    /// The frame protocol the client folds (EXEC-DIST-7): `2` declares it reads a delta's `epoch` and takes a
+    /// `framesSince` answer merged from the record's log; 0 (absent) or 1 is protocol 1, sent exactly what it was
+    /// before epochs.
+    #[serde(default, skip_serializing_if = "frames_protocol_1")]
+    pub frames_protocol: u8,
     /// The payload is one the server holds under this ticket: a deferred `gpu/` completion whose bytes never left the
     /// kernel's memory (`answerGpu`). The server puts it in place of `payload` when the request starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_payload: Option<u64>,
+}
+
+fn frames_protocol_1(protocol: &u8) -> bool {
+    *protocol <= 1
 }
 
 /// The option keys of a `program/dispatch` event request that become request fields as they are named.

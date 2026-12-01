@@ -55,7 +55,20 @@ impl RuntimeKernel {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatch, KernelError> {
+        self.contain_dispatch(move || self.dispatch_with_server_leg_uncontained(orbital, trait_name, entity_id, event, payload, client_id))
+    }
+
+    fn dispatch_with_server_leg_uncontained(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event: &str,
+        payload: Value,
+        client_id: Option<&str>,
+    ) -> Result<ClientDispatch, KernelError> {
         let begun = self.begin_client_dispatch(orbital, trait_name, entity_id, event, payload, client_id)?;
+        let _restore = self.restore_on_crash(begun.lane.is_outermost());
         let through = self
             .dispatch_kernel
             .read()
@@ -202,14 +215,9 @@ impl RuntimeKernel {
             response,
         } = seed;
         let (drained, mut delegating_traits) = self.drain_server_leg_collector();
-        let (residence, mixed) = self.leg_residence(&drained);
         let mut response = response;
-        if mixed {
-            response.success = false;
-            response.error = Some(format!(
-                "residence: one dispatch of {trait_name} on {event} reaches browser-stored data and server data; split it with an emit and a listen"
-            ));
-        }
+        // EXEC-DIST-6: one leg whose own work reaches browser-stored rows and server work refuses the dispatch.
+        let mut mixed = false;
         let hybrid = matches!(mode, DispatchMode::HybridClientOnly);
         // EXEC-DIST-2b: only the host knows the viewer, so a step it does not leave to the browser that guards on `@user` is its to decide.
         let viewer_decided = !hybrid
@@ -294,9 +302,7 @@ impl RuntimeKernel {
             )]))),
             other => Some(other),
         };
-        let mut server_legs = if mixed {
-            Vec::new()
-        } else if self.effect_executor.environment().is_client()
+        let mut server_legs = if self.effect_executor.environment().is_client()
             && (!drained.is_empty() || viewer_decided || owner_decides)
         {
             let only_emits = drained.iter().all(|e| matches!(e, Effect::Emit { .. }));
@@ -312,6 +318,7 @@ impl RuntimeKernel {
                     trait_name = %trait_name, event = %event, drained = drained.len(),
                     "HybridClientOnly trait delegated server-only effects — dropping the server leg",
                 );
+                mixed = self.leg_residence(&drained).1;
                 Vec::new()
             } else {
                 // A trait the browser stepped more than once is carried from its first step: the host replays the
@@ -476,17 +483,36 @@ impl RuntimeKernel {
                     leg.payload = with_awaiting(leg.payload.take().unwrap_or(Value::Null));
                     leg
                 };
-                if delegating_traits.contains(trait_name) {
+                let delegated_by = |name: &str| {
+                    outcomes
+                        .iter()
+                        .filter(|(t, r)| r.executed && t == name)
+                        .flat_map(|(_, r)| r.effect_results.iter())
+                        .filter(|ran| matches!(ran.outcome, EffectOutcome::Delegated(_)))
+                        .map(|ran| &ran.effect)
+                        .collect::<Vec<&Effect>>()
+                };
+                // EXEC-DIST-6, -17: a seed whose own work is browser-stored rows replays against the browser store, which
+                // decides no host-owned state, so a host-owned step its emit delivered leaves as its own leg.
+                let seed_leg_in_browser = self.leg_residence(delegated_by(trait_name)).0 == LegResidence::Browser;
+                let mut legs = if delegating_traits.contains(trait_name) {
                     let mut legs = vec![seed_replay()];
                     // A delivery held for the seed's INIT (EXEC-SEED-2) from a client-only trait is no part of the
-                    // host's cascade from this replay: the host never runs that emitter (EXEC-DIST-10).
+                    // host's cascade from this replay: the host never runs that emitter (EXEC-DIST-10). Nor does it run a
+                    // client-only listener, so that listener's own server work leaves as its own leg (EXEC-DIST-2).
                     for (t, r) in outcomes.iter().filter(|(t, r)| {
                         let emitter = delivery_emitter(r);
                         (delegating_traits.contains(t)
-                            || (self.owner_decides_step(t, r) && emitter.as_deref() != Some(trait_name)))
-                            && (!client_only(t) || self.step_owes_host(t, r))
+                            || (self.owner_decides_step(t, r) && (emitter.as_deref() != Some(trait_name) || seed_leg_in_browser)))
                             && r.executed
-                            && emitter.is_some_and(|emitter| emitter != *t && client_only(&emitter))
+                            && emitter.is_some_and(|emitter| {
+                                emitter != *t
+                                    && if client_only(t) {
+                                        self.step_owes_host(t, r)
+                                    } else {
+                                        client_only(&emitter)
+                                    }
+                            })
                     }) {
                         if let Some(leg) = delivery_leg(t, r) {
                             owner_legs += usize::from(!delegating_traits.contains(t));
@@ -541,6 +567,19 @@ impl RuntimeKernel {
                     };
                     let mut covered: HashSet<&str> = HashSet::new();
                     let mut legs = Vec::new();
+                    // A seed with no arm still acts as its listeners' source (EXEC-SEED-3): when that cascade reaches the
+                    // server, the host replays the seed and routes it to every listener; posting only the first
+                    // listener's step would leave the others unreached (G-ORB-676).
+                    let seed_ran = steps.iter().any(|(t, _, emitter)| *t == trait_name && emitter.is_none());
+                    if !seed_ran
+                        && !client_only(trait_name)
+                        && steps.iter().enumerate().any(|(i, (_, _, emitter))| {
+                            emitter.as_deref() == Some(trait_name) && reaches_server(i)
+                        })
+                    {
+                        covered.insert(trait_name);
+                        legs.push(seed_replay());
+                    }
                     for (i, (t, r, emitter)) in steps.iter().enumerate() {
                         let emitter_covered =
                             emitter.as_deref().is_some_and(|e| covered.contains(e));
@@ -549,8 +588,9 @@ impl RuntimeKernel {
                             continue;
                         }
                         // A client-only step is posted only for its own server work (a delegated effect, or an emit
-                        // only a server-only orbital hears, EXEC-DIST-2); the host runs no copy of it otherwise.
-                        let own_server_work = !emitter_covered && self.step_owes_host(t, r);
+                        // only a server-only orbital hears, EXEC-DIST-2); the host runs no copy of it, even from a
+                        // covered emitter's leg (EXEC-DIST-10).
+                        let own_server_work = self.step_owes_host(t, r);
                         if emitter.is_none()
                             && *t == trait_name
                             && !client_only(t)
@@ -586,13 +626,32 @@ impl RuntimeKernel {
                         }
                     }
                     legs
+                };
+                // EXEC-DIST-6: each leg runs where its own work is: its target's delegated effects and those of the steps
+                // the host cascades from it that post no leg of their own.
+                let posted: Vec<String> = legs.iter().filter_map(|leg| leg.target_trait.clone()).collect();
+                for leg in &mut legs {
+                    let target = leg.target_trait.clone().unwrap_or_else(|| trait_name.to_string());
+                    let work: Vec<&Effect> = rides_leg_of(&target)
+                        .into_iter()
+                        .filter(|t| *t == target || !posted.contains(t))
+                        .flat_map(|t| delegated_by(&t))
+                        .collect();
+                    let (at, mixes) = self.leg_residence(work);
+                    leg.residence = Some(at);
+                    mixed |= mixes;
                 }
+                legs
             }
         } else {
             Vec::new()
         };
-        for leg in &mut server_legs {
-            leg.residence = Some(residence);
+        if mixed {
+            response.success = false;
+            response.error = Some(format!(
+                "residence: one dispatch of {trait_name} on {event} reaches browser-stored data and server data; split it with an emit and a listen"
+            ));
+            server_legs.clear();
         }
         if !server_legs.is_empty() {
             OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
@@ -654,16 +713,13 @@ impl RuntimeKernel {
     pub fn awaiting_init_value(&self) -> Value {
         let defs = self.registry.trait_definitions.read();
         let mut names: Vec<String> = self
-            .mount
-            .read()
-            .awaiting
-            .iter()
+            .mount_awaiting()
+            .into_iter()
             .filter(|name| {
                 defs.get(name.as_str()).is_none_or(|def| {
                     !matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
                 })
             })
-            .cloned()
             .collect();
         names.sort();
         Value::Array(names.into_iter().map(Value::string).collect())
@@ -714,7 +770,7 @@ impl RuntimeKernel {
                         && ran.event.as_deref() == Some(listener.triggers.as_str())
                         && delivery_emitter(ran).as_deref() == Some(trait_name)
                 });
-                let held = self.mount.read().awaiting.iter().any(|name| *name == listener.trait_name);
+                let held = self.mount_awaits(&listener.trait_name);
                 let repeated = unheard.iter().any(|seen| {
                     seen.listener.trait_name == listener.trait_name && seen.listener.triggers == listener.triggers
                 });
@@ -926,22 +982,24 @@ impl RuntimeKernel {
     }
 
     /// Whether every effect is a data effect on a browser-stored entity (the host's store holds the data).
-    /// Where a leg carrying `effects` runs, and whether it mixes browser-stored rows with server work (refused).
-    pub(super) fn leg_residence(&self, effects: &[Effect]) -> (LegResidence, bool) {
+    /// Where a leg whose own work is the delegated `effects` runs, and whether they mix browser-stored rows with server
+    /// work (refused): in the browser only when they reach browser-stored rows alone; a leg with none is posted because
+    /// the host decides, and runs where that state is (EXEC-DIST-6, -17).
+    pub(super) fn leg_residence<'e>(&self, effects: impl IntoIterator<Item = &'e Effect>) -> (LegResidence, bool) {
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             self.registry.entity_definitions.read().values(),
         );
         let touch = effects
-            .iter()
+            .into_iter()
             .fold(orbital_core_base::runs_on::LegTouch::NONE, |acc, e| {
                 acc.then(orbital_core_base::runs_on::LegTouch::of_effect(
                     e, &residence,
                 ))
             });
-        let at = if touch.server_work {
-            LegResidence::Server
-        } else {
+        let at = if touch.browser_rows && !touch.server_work {
             LegResidence::Browser
+        } else {
+            LegResidence::Server
         };
         (at, touch.is_mixed())
     }
@@ -989,7 +1047,7 @@ impl RuntimeKernel {
     /// last drain. Empty when no delegate is configured (e.g. a Server-env
     /// kernel, or a Client-env kernel under test with no delegate wired).
     /// Whether an arm of `trait_name` for `event` guards on the viewer (`@user`).
-    fn guards_read_viewer(&self, trait_name: &str, event: &str) -> bool {
+    pub(super) fn guards_read_viewer(&self, trait_name: &str, event: &str) -> bool {
         self.registry
             .trait_definitions
             .read()
@@ -1627,13 +1685,8 @@ impl RuntimeKernel {
     /// Put a trait whose replayed step ended without its transition back to the state the step left, unless another
     /// dispatch moved it meanwhile.
     pub(crate) fn return_unmoved(&self, commit: &ProvisionalCommit) {
-        let mut state_manager = self.state_manager.write();
         let state_key = self.state_key(Some(&commit.entity_id));
-        if let Some(held) = state_manager.get_state_mut(&commit.trait_name, state_key.as_deref()) {
-            if held.current_state == commit.to {
-                *held = commit.from.clone();
-            }
-        }
+        super::dispatch_run::unmove(&mut self.state_manager.write(), state_key.as_deref(), commit);
     }
 
     /// The browser's view of `response` (EXEC-DIST-8): the one projection a response takes on its way to a browser. An

@@ -34,11 +34,12 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::bridge::{seed_into, ServerBridge};
+use crate::client::bridge::{seed_into, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge};
 use crate::client::http::BridgeError;
-use crate::effects::response::EventResponse;
-use crate::embed::EmbeddedKernel;
-use crate::kernel::{already_delivered_from, ClientDispatch, TraitSnapshot};
+use crate::effects::response::{EventRequest, EventResponse};
+use crate::embed::wire::{MountLegWire, RoutedLeg};
+use crate::embed::{EmbeddedKernel, FoldBase};
+use crate::kernel::{ClientDispatch, TraitSnapshot};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::{Condvar, Mutex};
@@ -185,6 +186,8 @@ pub struct BegunDispatch {
     /// The local response, ready to paint.
     pub local: EventResponse,
     dispatch: ClientDispatch,
+    /// What this dispatch posts to the bridge's host.
+    planned: PlannedDispatch,
     flight: Option<Arc<Flight>>,
 }
 
@@ -199,12 +202,12 @@ impl BegunDispatch {
 
     /// The traits awaiting this dispatch's server legs (empty when nothing will be posted).
     pub fn awaiting(&self) -> &[crate::kernel::AwaitingTrait] {
-        &self.dispatch.awaiting
+        &self.planned.awaiting
     }
 
     /// Whether [`ClientKernel::settle`] has anything to post.
     pub fn has_legs(&self) -> bool {
-        !self.dispatch.server_legs.is_empty()
+        !self.planned.legs.is_empty()
     }
 }
 
@@ -216,6 +219,10 @@ pub struct BegunMount {
     /// its legs are posted before the mount's (EXEC-SEED-7).
     announced: Option<BegunDispatch>,
     seeds: Vec<(crate::effects::response::MountSeed, BegunDispatch)>,
+    /// The mount legs the kernel planned for the bridge's host, one per owning orbital (EXEC-SEED-2, EXEC-DIST-10).
+    groups: Vec<MountLegWire>,
+    /// The hops the host's replay of the mount cannot reach, posted after it.
+    hops: Vec<RoutedLeg>,
     flight: Option<Arc<Flight>>,
     /// The route this mount opens: the first posted leg names it, so the server announces its `$MOUNT` once (EXEC-SEED-7).
     route: Option<String>,
@@ -229,7 +236,7 @@ pub struct BegunMount {
 #[derive(Debug, Clone)]
 pub struct BegunFrame {
     local: Vec<EventResponse>,
-    dispatches: Vec<(String, ClientDispatch)>,
+    dispatches: Vec<(String, ClientDispatch, PlannedDispatch)>,
     flight: Option<Arc<Flight>>,
 }
 
@@ -241,7 +248,7 @@ impl BegunFrame {
     pub fn awaiting(&self) -> Vec<crate::kernel::AwaitingTrait> {
         self.dispatches
             .iter()
-            .flat_map(|(_, dispatch)| dispatch.awaiting.iter().cloned())
+            .flat_map(|(_, _, planned)| planned.awaiting.iter().cloned())
             .collect()
     }
 
@@ -266,7 +273,7 @@ impl BegunMount {
 
     /// Whether [`ClientKernel::settle_mount`] has anything to post.
     pub fn has_legs(&self) -> bool {
-        self.seeds.iter().any(|(_, begun)| begun.has_legs())
+        self.announced.as_ref().is_some_and(BegunDispatch::has_legs) || !self.groups.is_empty() || !self.hops.is_empty()
     }
 }
 
@@ -384,7 +391,8 @@ impl ClientKernel {
         let applied = self.embedded.apply_peer_emit(emitted.clone()).map_err(BridgeError::Server)?;
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(applied.response);
-        let mut settled = self.post_owed(bridge.as_ref(), applied.server_legs.into(), settled)?;
+        let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
+        let mut settled = self.send_legs(bridge.as_ref(), owed, OnRefusal::Fold, settled)?.response();
         settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
         Ok(settled)
     }
@@ -393,7 +401,8 @@ impl ClientKernel {
     /// its effects happen once, on the host. A failed one applies nothing. One the program here does not run (no trait it
     /// names is declared here) still hands its emits to the listeners that are, as the host's answer. The answer goes
     /// through the one server-response fold, and the legs that fold owes the host are posted, so the returned response
-    /// carries the host's paints and emits beside the fold's own.
+    /// carries the host's paints and emits beside the fold's own. A fold that finds the host numbered frames past the
+    /// version held fetches them from `pushed`'s orbital (EXEC-DIST-7).
     pub fn fold_host_dispatch(
         &self,
         pushed: &crate::client::http::PushedDispatch,
@@ -418,8 +427,13 @@ impl ClientKernel {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the bridge it came through".into()));
         };
         let none = std::collections::HashSet::new();
-        let base = EventResponse { success: true, ..Default::default() };
-        let mut settled = self.fold_answer(bridge.as_ref(), &answer, &none, base)?;
+        let mut settled = EventResponse { success: true, ..Default::default() };
+        let (owed, resync) = self.fold(&answer, &none, None, &mut settled)?;
+        let owed = owed.into_iter().map(PlannedLeg::follow_on).collect();
+        let mut settled = self.send_legs(bridge.as_ref(), owed, OnRefusal::Fold, settled)?.response();
+        if let Some(resync) = resync {
+            settled = self.resync_frames(bridge.as_ref(), &pushed.orbital_name, Some(resync.session), resync.since, settled)?;
+        }
         settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
         for trait_name in answer.states.keys().filter(|t| self.declares_trait(t)) {
             let held = self.embedded.kernel().snapshot_trait(trait_name, None);
@@ -511,19 +525,20 @@ impl ClientKernel {
         for emit in &ticked.emits {
             outcomes.extend(emit.dispatch.outcomes.iter().cloned());
         }
-        let flight = ticked
+        let planned = ticked
             .emits
             .iter()
-            .any(|emit| !emit.dispatch.server_legs.is_empty())
-            .then(|| self.flights.open());
+            .map(|emit| self.planned(&emit.dispatch))
+            .collect::<Result<Vec<_>, BridgeError>>()?;
+        let flight = planned.iter().any(|p| !p.legs.is_empty()).then(|| self.flights.open());
         drop(_ordered);
         let _flight = flight.as_ref().map(Flight::claim).transpose()?;
         let mut settled = self.embedded.kernel().response_for(&outcomes, "", "");
         settled.fold_rerenders(&ticked.rerenders);
         settled.emitted_events.clear();
-        for emit in &ticked.emits {
+        for (emit, planned) in ticked.emits.iter().zip(&planned) {
             settled =
-                self.post_legs(trait_name, entity_id, &emit.event, &emit.dispatch, settled)?;
+                self.post_legs(trait_name, entity_id, &emit.event, &emit.dispatch, planned, settled)?;
             if !settled.success {
                 break;
             }
@@ -552,11 +567,12 @@ impl ClientKernel {
         else {
             return Ok(None);
         };
-        let flight = parts
+        let planned = parts
             .dispatches
             .iter()
-            .any(|(_, (_, dispatch))| !dispatch.server_legs.is_empty())
-            .then(|| self.flights.open());
+            .map(|(_, (_, dispatch))| self.planned(dispatch))
+            .collect::<Result<Vec<_>, BridgeError>>()?;
+        let flight = planned.iter().any(|p| !p.legs.is_empty()).then(|| self.flights.open());
         for error in &parts.errors {
             tracing::error!(target: orbital_core_base::logging::ns::BRIDGE, %error, "frame tick failed");
         }
@@ -567,11 +583,11 @@ impl ClientKernel {
         frame.emitted_events.clear();
         let mut local = vec![frame];
         let mut dispatches = Vec::new();
-        for (trait_name, (_, dispatch)) in parts.dispatches {
+        for ((trait_name, (_, dispatch)), planned) in parts.dispatches.into_iter().zip(planned) {
             let mut base = dispatch.response.clone();
             base.emitted_events.clear();
             local.push(base);
-            dispatches.push((trait_name, dispatch));
+            dispatches.push((trait_name, dispatch, planned));
         }
         Ok(Some(BegunFrame {
             local,
@@ -596,7 +612,7 @@ impl ClientKernel {
         } else {
             Vec::new()
         };
-        for (index, (trait_name, dispatch)) in begun.dispatches.iter().enumerate() {
+        for (index, (trait_name, dispatch, planned)) in begun.dispatches.iter().enumerate() {
             let base = if include_local {
                 begun.local[index + 1].clone()
             } else {
@@ -605,7 +621,7 @@ impl ClientKernel {
                     ..Default::default()
                 }
             };
-            let response = self.post_legs(trait_name, None, &dispatch.seed.1, dispatch, base)?;
+            let response = self.post_legs(trait_name, None, &dispatch.seed.1, dispatch, planned, base)?;
             responses.push(response);
         }
         Ok(responses)
@@ -710,6 +726,7 @@ impl ClientKernel {
             begun.entity_id.as_deref(),
             &begun.event,
             &begun.dispatch,
+            &begun.planned,
             base,
         )
     }
@@ -756,14 +773,28 @@ impl ClientKernel {
         // The cascade inside `dispatch_with_server_leg` already delivered every emit to its
         // listeners; the caller's pending-event queue must not replay them to the emitter.
         local.emitted_events.clear();
+        let planned = self.planned(&dispatch)?;
         Ok(BegunDispatch {
             trait_name: trait_name.to_string(),
             entity_id: entity_id.map(str::to_string),
             event: event.to_string(),
             local,
             dispatch,
+            planned,
             flight: None,
         })
+    }
+
+    /// The topology of the bridge's host; an offline kernel posts nothing, so any answer serves it.
+    fn topology(&self) -> HostTopology {
+        self.bridge.as_ref().map(|bridge| bridge.topology()).unwrap_or_default()
+    }
+
+    /// What `dispatch` posts to the bridge's host: the kernel's planned legs, selected by the host's topology.
+    fn planned(&self, dispatch: &ClientDispatch) -> Result<PlannedDispatch, BridgeError> {
+        let orbital = self.owning_orbital(&dispatch.seed.0)?;
+        let wire = self.embedded.unflown_wire(&orbital, dispatch.clone()).map_err(BridgeError::Server)?;
+        Ok(self.topology().dispatch_legs(&wire))
     }
 
     /// The server half: post `begun`'s legs and fold them. The response carries only what the
@@ -825,11 +856,26 @@ impl ClientKernel {
                 ))
             })
             .collect::<Result<Vec<_>, BridgeError>>()?;
-        let flight = seeds
+        // The one mount planner the web posts from, so the hosts cannot differ (EXEC-SEED-2, EXEC-DIST-10).
+        let dispatched: Vec<(crate::effects::response::MountSeed, ClientDispatch)> =
+            seeds.iter().map(|(seed, b)| (seed.clone(), b.dispatch.clone())).collect();
+        let plan = self.embedded.plan_dispatched_mount(&dispatched, route, crumb).map_err(BridgeError::Server)?;
+        let flown: Vec<(String, String, bool)> = seeds
             .iter()
-            .any(|(_, begun)| begun.has_legs())
-            .then(|| self.flights.open());
-        Ok(BegunMount { announced, seeds, flight, route: route.map(str::to_string), crumb: crumb.map(str::to_string), payload })
+            .map(|(_, b)| (b.trait_name.clone(), b.event.clone(), !b.dispatch.server_legs.is_empty() || b.dispatch.stateful_leg.is_some()))
+            .collect();
+        let groups = in_flight_order(self.topology().mount_legs(plan.legs, plan.stateful_legs), &flown);
+        let flight = (!groups.is_empty() || !plan.hops.is_empty()).then(|| self.flights.open());
+        Ok(BegunMount {
+            announced,
+            seeds,
+            groups,
+            hops: plan.hops,
+            flight,
+            route: route.map(str::to_string),
+            crumb: crumb.map(str::to_string),
+            payload,
+        })
     }
 
     fn begin_announce(&self, route: &str, crumb: Option<&str>) -> Result<Option<BegunDispatch>, BridgeError> {
@@ -843,12 +889,14 @@ impl ClientKernel {
         };
         let mut local = dispatch.response.clone();
         local.emitted_events.clear();
+        let planned = self.planned(&dispatch)?;
         let mut begun = BegunDispatch {
             trait_name: dispatch.seed.0.clone(),
             entity_id: None,
             event: dispatch.seed.1.clone(),
             local,
             dispatch,
+            planned,
             flight: None,
         };
         if begun.has_legs() {
@@ -870,14 +918,7 @@ impl ClientKernel {
         }
         let _flight = begun.flight.as_ref().map(Flight::claim).transpose()?;
         self.record_mounted(begun)?;
-        // The one mount planner the web posts from, so the hosts cannot differ (EXEC-SEED-2, EXEC-DIST-10).
-        let dispatched: Vec<(crate::effects::response::MountSeed, ClientDispatch)> =
-            begun.seeds.iter().map(|(seed, b)| (seed.clone(), b.dispatch.clone())).collect();
-        let plan = self
-            .embedded
-            .plan_dispatched_mount(&dispatched, begun.route.as_deref(), begun.crumb.as_deref())
-            .map_err(BridgeError::Server)?;
-        if plan.legs.is_empty() && plan.hops.is_empty() {
+        if begun.groups.is_empty() && begun.hops.is_empty() {
             return Ok(settled);
         }
         let Some(bridge) = &self.bridge else {
@@ -888,7 +929,7 @@ impl ClientKernel {
             );
             return Ok(settled);
         };
-        for group in &plan.legs {
+        for group in &begun.groups {
             let rollback = || {
                 for seed in &group.seeds {
                     let Some((_, b)) = begun.seeds.iter().find(|(s, _)| s.r#trait == seed.trait_name) else { continue };
@@ -897,28 +938,18 @@ impl ClientKernel {
                     }
                 }
             };
-            let response = match self.send_reseeding(bridge.as_ref(), &group.orbital, &group.leg) {
-                Ok(response) => response,
-                Err(e) => {
-                    rollback();
-                    return Err(e);
-                }
+            let leg = PlannedLeg {
+                orbital: group.orbital.clone(),
+                leg: group.leg.clone(),
+                keeps_state: true,
+                already_delivered: group.already_delivered.clone(),
+                fold_seeded: group.fold_seeded.clone(),
             };
-            if !response.success {
-                rollback();
-                let mut rejected = response;
-                rejected.fold_rerenders(&self.embedded.kernel().rerender_stale());
-                return Ok(rejected);
-            }
-            let already = group.already_delivered.iter().cloned().collect();
-            settled = self.fold_answer(bridge.as_ref(), &response, &already, settled)?;
-            settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
+            settled = self.send_legs(bridge.as_ref(), vec![leg], OnRefusal::RollBackAndFold(&rollback), settled)?.response();
         }
         // The hops the host's replay of the mount cannot reach leave after it, each folded as a dispatch's leg (EXEC-DIST-10).
-        for hop in &plan.hops {
-            let response = self.send_reseeding(bridge.as_ref(), &hop.orbital, &hop.leg)?;
-            settled = self.fold_answer(bridge.as_ref(), &response, &std::collections::HashSet::new(), settled)?;
-            settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
+        for hop in &begun.hops {
+            settled = self.send_legs(bridge.as_ref(), vec![PlannedLeg::follow_on(hop.clone())], OnRefusal::Fold, settled)?.response();
         }
         Ok(settled)
     }
@@ -998,7 +1029,9 @@ impl ClientKernel {
             .filter(|m| !m.seeds.is_empty() && orbital.is_none_or(|o| o == m.orbital))
             .map(|m| {
                 let mut leg = self.embedded.reseed_leg(&m.seeds, None);
-                leg.payload = Some(m.payload.clone());
+                if !m.payload.is_null() {
+                    leg.payload = Some(m.payload.clone());
+                }
                 leg.route = m.route.clone();
                 leg.crumb = m.crumb.clone();
                 (m.orbital.clone(), leg)
@@ -1012,63 +1045,119 @@ impl ClientKernel {
         Ok(!held.is_empty())
     }
 
-    /// Fold a posted answer, then post and fold each leg the fold itself owes the host (an own continuation such as
-    /// a refetch after a persist's success), in order, until none is owed (EXEC-DIST-10).
-    fn fold_answer(
+    /// Fold `answer` against `base` into `settled`: the host's own renders and undelivered emits, then the fold's cascade.
+    /// The legs the fold owes the host and the frame resync it asks for are handed back.
+    fn fold(
         &self,
-        bridge: &dyn ServerBridge,
         answer: &EventResponse,
         already: &std::collections::HashSet<(String, String)>,
-        mut settled: EventResponse,
-    ) -> Result<EventResponse, BridgeError> {
+        base: Option<&FoldBase>,
+        settled: &mut EventResponse,
+    ) -> Result<(Vec<RoutedLeg>, Option<crate::kernel::FramesResync>), BridgeError> {
         let applied = self
             .embedded
-            .apply_server_response(answer, already)
+            .apply_server_response_since(answer, already, base)
             .map_err(BridgeError::Server)?;
-        settled.append_fold(server_own(answer, already));
+        settled.append_fold(server_own(answer, already, applied.host_paints));
         settled.append_fold(applied.response);
-        self.post_owed(bridge, applied.server_legs.into(), settled)
+        Ok((applied.server_legs, applied.resync))
     }
 
-    /// Post each leg a fold owed the host, folding every answer (and the legs it owes in turn) into `settled`.
-    fn post_owed(
+    /// The host numbered frames past the version this kernel holds: its frames since that version are fetched and
+    /// folded (EXEC-DIST-7, the web's `resyncFrames`).
+    fn resync_frames(
         &self,
         bridge: &dyn ServerBridge,
-        mut owed: std::collections::VecDeque<crate::embed::wire::RoutedLeg>,
+        orbital: &str,
+        client_id: Option<String>,
+        since: u64,
         mut settled: EventResponse,
     ) -> Result<EventResponse, BridgeError> {
-        while let Some(routed) = owed.pop_front() {
-            let next = self.send_reseeding(bridge, &routed.orbital, &routed.leg)?;
-            let none = std::collections::HashSet::new();
-            let applied = self
-                .embedded
-                .apply_server_response(&next, &none)
-                .map_err(BridgeError::Server)?;
-            owed.extend(applied.server_legs);
-            settled.append_fold(server_own(&next, &none));
-            settled.append_fold(applied.response);
+        let Some(client_id) = client_id else {
+            return Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into()));
+        };
+        let request = EventRequest {
+            event: "$FRAMES".to_string(),
+            client_id: Some(client_id),
+            frames_since: Some(since),
+            ..Default::default()
+        };
+        let answer = self.send_reseeding(bridge, orbital, &request)?;
+        if answer.success {
+            self.fold(&answer, &std::collections::HashSet::new(), None, &mut settled)?;
         }
         Ok(settled)
     }
 
-    /// Post `dispatch`'s server legs and fold the responses, per the dispatch's
-    /// [`DispatchMode`]. Each leg goes to the orbital owning its `target_trait`. `base` is the
-    /// response presented when nothing is posted; server effect results are appended to it.
+    /// Post each planned leg, shaped for the host it goes to, and fold its answer against the rows it carried; the legs
+    /// a fold owes the host follow in order, and a fold that finds a frame gap resyncs (the web's `sendLegs`).
+    /// `on_refusal` is what a planned leg the host fails or refuses does; a leg a fold owed folds its answer as is.
+    fn send_legs(
+        &self,
+        bridge: &dyn ServerBridge,
+        legs: Vec<PlannedLeg>,
+        on_refusal: OnRefusal<'_>,
+        mut settled: EventResponse,
+    ) -> Result<Sent, BridgeError> {
+        let mut queue: std::collections::VecDeque<(PlannedLeg, bool)> = legs.into_iter().map(|leg| (leg, true)).collect();
+        while let Some((planned, owned)) = queue.pop_front() {
+            let on_refusal = if owned { on_refusal } else { OnRefusal::Fold };
+            let sent = if planned.keeps_state { planned.leg } else { self.embedded.stateful_leg(planned.leg) };
+            let base = self.embedded.fold_base(sent.entity_by_trait.as_ref(), &planned.fold_seeded, sent.entity_id.as_deref());
+            let answer = match self.send_reseeding(bridge, &planned.orbital, &sent) {
+                Ok(answer) => answer,
+                Err(e) => {
+                    if let OnRefusal::RollBack(undo) | OnRefusal::RollBackAndFold(undo) = on_refusal {
+                        undo();
+                    }
+                    return Err(e);
+                }
+            };
+            if !answer.success {
+                match on_refusal {
+                    OnRefusal::RollBack(undo) => {
+                        undo();
+                        let mut refused = answer;
+                        refused.fold_rerenders(&self.embedded.kernel().rerender_stale());
+                        return Ok(Sent::Refused(refused));
+                    }
+                    OnRefusal::RollBackAndFold(undo) => {
+                        undo();
+                        settled.success = false;
+                        if answer.error.is_some() {
+                            settled.error = answer.error.clone();
+                        }
+                    }
+                    OnRefusal::Fold => {}
+                }
+            }
+            let already: std::collections::HashSet<(String, String)> = planned.already_delivered.into_iter().collect();
+            let (owed, resync) = self.fold(&answer, &already, base.as_ref(), &mut settled)?;
+            queue.extend(owed.into_iter().map(|routed| (PlannedLeg::follow_on(routed), false)));
+            if let Some(resync) = resync {
+                settled = self.resync_frames(bridge, &planned.orbital, sent.client_id.clone(), resync.since, settled)?;
+            }
+            settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
+        }
+        Ok(Sent::Folded(settled))
+    }
+
+    /// Post `planned`, `dispatch`'s legs, and fold the answers, per the dispatch's [`DispatchMode`]. `base` is the
+    /// response presented when nothing is posted; server effect results are appended to it. A `[client]` seed's leg
+    /// belongs to a downstream listener that needs the server and is awaited like `PersistedAwaited`; an optimistic
+    /// dispatch the host fails or refuses is restored to its pre-dispatch snapshot.
     fn post_legs(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,
         event: &str,
         dispatch: &ClientDispatch,
+        planned: &PlannedDispatch,
         base: EventResponse,
     ) -> Result<EventResponse, BridgeError> {
-        // A `local` seed never produces a leg for its OWN effects (`orbital-core` drops that
-        // bug case), so a leg on a `HybridClientOnly` dispatch belongs to a downstream listener
-        // that needs the server and is awaited like `PersistedAwaited`.
-        if dispatch.server_legs.is_empty() {
+        if planned.legs.is_empty() {
             return Ok(base);
         }
-
         let Some(bridge) = &self.bridge else {
             tracing::warn!(
                 target: orbital_core_base::logging::ns::BRIDGE,
@@ -1077,64 +1166,73 @@ impl ClientKernel {
             );
             return Ok(base);
         };
-
-        let already = already_delivered_from(dispatch);
-        let mut settled = base;
-        let repainted = |settled: &mut EventResponse| {
-            settled.fold_rerenders(&self.embedded.kernel().rerender_stale())
-        };
-        for leg in &dispatch.server_legs {
-            let leg_orbital =
-                self.owning_orbital(leg.target_trait.as_deref().unwrap_or_default())?;
-            let posted = self.send_reseeding(bridge.as_ref(), &leg_orbital, leg);
-            match dispatch.mode {
-                DispatchMode::RuntimeOptimistic => match posted {
-                    Ok(server_response) if server_response.success => {
-                        settled =
-                            self.fold_answer(bridge.as_ref(), &server_response, &already, settled)?;
-                        repainted(&mut settled);
-                    }
-                    Ok(mut server_response) => {
-                        if let Some(snapshot) = dispatch.snapshot.clone() {
-                            self.embedded
-                                .kernel()
-                                .restore_trait(trait_name, entity_id, snapshot);
-                            repainted(&mut server_response);
-                        }
-                        return Ok(server_response);
-                    }
-                    Err(e) => {
-                        if let Some(snapshot) = dispatch.snapshot.clone() {
-                            self.embedded
-                                .kernel()
-                                .restore_trait(trait_name, entity_id, snapshot);
-                        }
-                        return Err(e);
-                    }
-                },
-                DispatchMode::PersistedAwaited | DispatchMode::HybridClientOnly => {
-                    // Awaited: a transport/server failure here means the event this
-                    // trait fundamentally depends on the server for did not happen —
-                    // propagate rather than silently presenting the unconfirmed local
-                    // response.
-                    let server_response = posted?;
-                    settled =
-                        self.fold_answer(bridge.as_ref(), &server_response, &already, settled)?;
-                    repainted(&mut settled);
-                }
+        let restore = || {
+            if let Some(snapshot) = dispatch.snapshot.clone() {
+                self.embedded.kernel().restore_trait(trait_name, entity_id, snapshot);
             }
+        };
+        let on_refusal = match dispatch.mode {
+            DispatchMode::RuntimeOptimistic => OnRefusal::RollBack(&restore),
+            DispatchMode::PersistedAwaited | DispatchMode::HybridClientOnly => OnRefusal::Fold,
+        };
+        Ok(self.send_legs(bridge.as_ref(), planned.legs.clone(), on_refusal, base)?.response())
+    }
+}
+
+/// `groups` in the order of their oldest seed's flight, as the web posts them (a group folds under that flight). `seeds`
+/// are the mount's seeds in the order their flights opened, each with whether it opened one (it owed a server or stateful
+/// leg); a group none of whose seeds opened a flight goes by its first seed, a group of no seed last.
+fn in_flight_order(mut groups: Vec<MountLegWire>, seeds: &[(String, String, bool)]) -> Vec<MountLegWire> {
+    groups.sort_by_key(|group| {
+        let answered: Vec<(usize, bool)> = seeds
+            .iter()
+            .enumerate()
+            .filter(|(_, (t, e, _))| group.seeds.iter().any(|s| &s.trait_name == t && &s.event == e))
+            .map(|(at, (_, _, flown))| (at, *flown))
+            .collect();
+        let oldest_flown = answered.iter().filter(|(_, flown)| *flown).map(|(at, _)| *at).min();
+        oldest_flown.or_else(|| answered.iter().map(|(at, _)| *at).min()).unwrap_or(usize::MAX)
+    });
+    groups
+}
+
+/// What a planned leg the host fails or refuses does (the web's `sendLegs` flags).
+#[derive(Clone, Copy)]
+enum OnRefusal<'a> {
+    /// Its answer folds as any other.
+    Fold,
+    /// It rolls back and its refusal is the answer: an optimistic dispatch.
+    RollBack(&'a dyn Fn()),
+    /// It rolls back, its refusal folds and the next leg goes: a mount group.
+    RollBackAndFold(&'a dyn Fn()),
+}
+
+/// What posting a dispatch's legs came to: every answer folded, or a planned leg's refusal after its rollback.
+enum Sent {
+    Folded(EventResponse),
+    Refused(EventResponse),
+}
+
+impl Sent {
+    fn response(self) -> EventResponse {
+        match self {
+            Sent::Folded(response) | Sent::Refused(response) => response,
         }
-        Ok(settled)
     }
 }
 
 /// What a server answer carries for the host beyond the fold: the kernel reconciles the server's states and rows but
-/// hands back only the cascade it ran, so the server's own renders and the emits this client has not already delivered
-/// ride along, before the fold's own (the same rule the browser host applies to the answers it posts).
-fn server_own(answer: &EventResponse, already: &std::collections::HashSet<(String, String)>) -> EventResponse {
+/// hands back only the cascade it ran, so the server's renders that still apply (`host_paints`, never the answer's raw
+/// renders, EXEC-DIST-4) and the emits this client has not already delivered ride along, before the fold's own (the
+/// same rule the browser host applies to the answers it posts).
+fn server_own(
+    answer: &EventResponse,
+    already: &std::collections::HashSet<(String, String)>,
+    host_paints: Vec<crate::effects::response::ClientEffectByTrait>,
+) -> EventResponse {
     EventResponse {
         success: true,
-        client_effects_by_trait: answer.client_effects_by_trait.clone(),
+        client_effects_by_trait: answer.client_effects_by_trait.as_ref().map(|_| host_paints),
         emitted_events: answer
             .emitted_events
             .iter()

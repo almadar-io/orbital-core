@@ -52,6 +52,7 @@ pub use asks::{
     call_completion_event, call_key_session, completion_event, host_call_key, CallOutcome, program_call_key, substrate_completion_event, CallRoutes, CallSite,
     CallVerdict, GuestKernel, GuestOpenFn, GuestOpenWork, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
 };
+pub(crate) use asks::host_call_parts;
 #[cfg(feature = "wire-drivers")]
 pub(crate) use asks::OwnerLabel;
 #[cfg(feature = "wire-drivers")]

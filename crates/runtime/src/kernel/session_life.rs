@@ -58,6 +58,8 @@ pub(super) struct SessionLives {
     pub(super) run_identities: super::identity_session::RunIdentities,
     /// Who each keyed ask of a parked dispatch was made as, from its park to its resume (EXEC-FIELD-3).
     pub(super) ask_identities: super::identity_session::AskIdentities,
+    /// The deferred asks a dropped parked dispatch ended, whose late answers are refused.
+    pub(super) dropped_asks: super::identity_session::DroppedAsks,
 }
 
 impl SessionLives {
@@ -69,7 +71,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, ending: Mutex::new(HashSet::new()), run_identities: Arc::default(), ask_identities: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, ending: Mutex::new(HashSet::new()), run_identities: Arc::default(), ask_identities: Arc::default(), dropped_asks: Arc::default() }
     }
 
     /// Whether `session`'s end was asked for and has not run yet.

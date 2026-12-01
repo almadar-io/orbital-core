@@ -217,6 +217,15 @@ impl StepKernel {
             Some(Value::String(name)) => Some(name.to_string()),
             Some(_) => return Err(format!("{op}: the request's `session` names a client session, as non-empty text")),
         };
+        let requested = match (request.get("request"), request.get("route")) {
+            (None | Some(Value::Null) | Some(Value::Bool(false)), None | Some(Value::Null)) => None,
+            (Some(Value::Bool(true)), None | Some(Value::Null)) if session.is_some() => Some(None),
+            (Some(Value::Bool(true)), Some(Value::String(route))) if session.is_some() => Some(Some(route.to_string())),
+            (Some(Value::Bool(true)), _) if session.is_none() => {
+                return Err(format!("{op}: `request` steps a client session's request; name its `session`"))
+            }
+            _ => return Err(format!("{op}: a request's step is `request: true`, with the `route` its mount opens when it names one")),
+        };
         if !matches!(request.get("commit"), None | Some(Value::Null)) {
             return Err(format!("{op}: a request names no `commit`: kernel/step never keeps a step and kernel/commit always does"));
         }
@@ -242,6 +251,11 @@ impl StepKernel {
             Some(Value::Bool(flag)) if !*flag || delivery.is_none() => *flag,
             Some(Value::Bool(_)) => return Err(format!("{op}: a delivery is not an entry; `entry` names a dispatch's own event")),
             Some(_) => return Err(format!("{op}: the request's `entry` must be a boolean")),
+        };
+        let facts = match request.get("facts") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(format!("{op}: the request's `facts` must be a boolean")),
         };
         let mount = match request.get("mount") {
             None | Some(Value::Null) => None,
@@ -273,6 +287,24 @@ impl StepKernel {
         let payload = request.get("payload").cloned().unwrap_or(Value::Null);
         let entity = request.get("entity").cloned();
         let _session = session.as_deref().map(|name| step_kernel.enter_session(name));
+        // A client request's lifecycle step runs with the payload the host's request runs with (EXEC-DIST-18): the params
+        // of the `route` its mount opens, which the session keeps; with none, those of the page the session opened.
+        let payload = match &requested {
+            Some(route) => {
+                if let Some(route) = route {
+                    step_kernel.record_route_page(route)?;
+                }
+                let asked = crate::effects::response::EventRequest {
+                    event: event.clone(),
+                    target_trait: Some(trait_name.clone()),
+                    client_id: session.clone(),
+                    route: route.clone(),
+                    ..Default::default()
+                };
+                step_kernel.request_payload(&asked, payload)
+            }
+            None => payload,
+        };
         let kernel = step_kernel;
         let host = step_host;
         let in_leg_host = host.clone();
@@ -287,6 +319,7 @@ impl StepKernel {
                 embedded,
                 delivery,
                 entry,
+                facts,
                 mount,
                 tick: tick.as_deref(),
                 emitter: emitter.as_deref(),
@@ -369,6 +402,8 @@ pub(super) struct IsolatedStep<'a> {
     /// The step is a dispatch's own event entering the kernel: its payload is checked against the event the trait
     /// declares first, as a dispatch's entry does (EXEC-EVAL-10), and a misfit runs nothing.
     entry: bool,
+    /// The answer also reports what a client's leg planner decides from (`facts: true`), as this kernel computed it.
+    facts: bool,
     /// The delivery is a route mount's `$MOUNT` (EXEC-SEED-7): its payload is the announcement of this route (and crumb),
     /// built by the guest as a native route mount builds it, in place of `payload`.
     mount: Option<(String, Option<String>)>,
@@ -455,19 +490,25 @@ impl RuntimeKernel {
             trigger = listen.triggers.clone().unwrap_or_else(|| listen.event.clone());
             let passes = |guard: &SExpression| -> Result<bool, String> {
                 let config = self.listener_config(input.trait_name).map_err(|fault| fault.into_kernel().to_string())?;
+                // EXEC-EVAL-13: a listen's guard and its `per` key are units on the step budget, as the native cascade runs them.
+                let _steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
                 Ok(listen_guard_passes(guard, &input.payload, input.from, config, &DispatchView::default()))
             };
             if let Some(expr) = &listen.key {
                 let user = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                 let key = ListenKey { expr: Arc::new(expr.clone()), emitter: String::new() };
+                let key_steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
                 match self.resolve_listen_key(&key, &input.payload, user) {
-                    Ok(row) => match input.entity_id {
+                    Ok(row) => {
+                        drop(key_steps);
+                        match input.entity_id {
                         None => return Ok(key_required(&input, &row)),
                         Some(named) if named != row => {
                             return Err(format!("the delivery's per key names row \"{row}\", not the row \"{named}\" the request names"))
                         }
                         Some(_) => keyed = Some(row),
-                    },
+                        }
+                    }
                     Err(reason) => {
                         let blocked = match &listen.guard {
                             Some(guard) => {
@@ -636,7 +677,19 @@ impl RuntimeKernel {
             self.renders.write().forget_traits([input.trait_name]);
         }
         let result = ran.map_err(|fault| fault.into_kernel().to_string())?;
-        let mut answer = step_answer(&result, keyed.as_deref(), before);
+        let residence = input
+            .facts
+            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.registry.entity_definitions.read().values()));
+        let mut answer = step_answer(&result, keyed.as_deref(), before, residence.as_ref());
+        if let (true, Value::Object(fields)) = (input.facts, &mut answer) {
+            fields.insert("owesHost".into(), Value::Bool(self.step_owes_host(input.trait_name, &result)));
+            fields.insert("entryBefore".into(), result.entry.as_ref().map_or(Value::Null, |entry| entry.entity_before.to_value()));
+            fields.insert("payload".into(), Value::clone(&result.payload));
+            fields.insert("trait".into(), Value::string(input.trait_name));
+            fields.insert("event".into(), Value::string(event));
+            fields.insert("emitter".into(), input.emitter.map_or(Value::Null, Value::string));
+            fields.insert("viewerGuarded".into(), Value::Bool(self.guards_read_viewer(input.trait_name, event)));
+        }
         let repainted = self.step_repaints(input.trait_name, row, &result, commit)?;
         if let Value::Object(fields) = &mut answer {
             let repaints = repainted.iter().map(|(child, ran)| {
@@ -804,17 +857,26 @@ fn not_delivered(input: &IsolatedStep<'_>, key_refused: Option<String>) -> Value
     ])
 }
 
-fn step_answer(result: &ProcessEventResult, key: Option<&str>, before: Value) -> Value {
+fn step_answer(
+    result: &ProcessEventResult,
+    key: Option<&str>,
+    before: Value,
+    facts: Option<&orbital_core_base::runs_on::Residence>,
+) -> Value {
     let emits = result
         .effect_results
         .iter()
         .filter(|ran| !ran.is_failed())
         .filter_map(|ran| match &ran.effect {
-            Effect::Emit { event, payload } => Some(record([
-                ("event", Value::string(event.as_str())),
-                ("payload", payload.clone()),
-                ("completion", Value::Bool(ran.completion)),
-            ])),
+            Effect::Emit { event, payload } => Some(with_outcome(
+                record([
+                    ("event", Value::string(event.as_str())),
+                    ("payload", payload.clone()),
+                    ("completion", Value::Bool(ran.completion)),
+                ]),
+                ran,
+                facts,
+            )),
             _ => None,
         })
         .collect::<Vec<Value>>();
@@ -831,7 +893,8 @@ fn step_answer(result: &ProcessEventResult, key: Option<&str>, before: Value) ->
             other => serde_json::to_value(other)
                 .ok()
                 .and_then(|json| orbital_core_base::json_value::from_json_value::<Value>(&json).ok()),
-        })
+        }
+        .map(|entry| with_outcome(entry, ran, facts)))
         .collect::<Vec<Value>>();
     let guards = result
         .guards
@@ -857,6 +920,28 @@ fn step_answer(result: &ProcessEventResult, key: Option<&str>, before: Value) ->
         ("keyRequired", Value::Bool(false)),
         ("rejected", Value::Null),
     ])
+}
+
+/// An effect's entry with what became of it (`facts: true`): ran, skipped, delegated, asked or failed; a delegated one
+/// also says where its leg runs and whether it touches browser-stored rows (`LegTouch::of_effect`, EXEC-DIST-6).
+fn with_outcome(mut entry: Value, ran: &EffectResult, facts: Option<&orbital_core_base::runs_on::Residence>) -> Value {
+    let Some(residence) = facts else { return entry };
+    if let Value::Object(fields) = &mut entry {
+        let outcome = match &ran.outcome {
+            EffectOutcome::Executed => "ran",
+            EffectOutcome::NoOp(_) => "skipped",
+            EffectOutcome::Delegated(_) => "delegated",
+            EffectOutcome::HostAsked => "asked",
+            EffectOutcome::Failed => "failed",
+        };
+        fields.insert("outcome".into(), Value::string(outcome));
+        if matches!(ran.outcome, EffectOutcome::Delegated(_)) {
+            let touch = orbital_core_base::runs_on::LegTouch::of_effect(&ran.effect, residence);
+            fields.insert("residence".into(), Value::string(if touch.server_work { "server" } else { "browser" }));
+            fields.insert("browserRows".into(), Value::Bool(touch.browser_rows));
+        }
+    }
+    entry
 }
 
 /// `queue` with every item whose event is `event` moved to the front (or back), keeping their relative order.
@@ -1014,11 +1099,10 @@ impl RuntimeKernel {
                 ("plainSocketHolds", plain_socket_holds),
             ]);
         }
-        let (mut mount_held, mut mount_awaiting, mut program_inbox, mut asker_inbox) = (0, 0, 0, 0);
+        let (mount_held, mount_awaiting) = self.mount.read().counts();
+        let (mut program_inbox, mut asker_inbox) = (0, 0);
         let (mut settled_rows, mut render_scopes, mut client_run, mut step_costs, mut dispatch_peaks) = (0, 0, 0, 0, 0);
         for kernel in self.program_kernels() {
-            mount_held += kernel.mount.read().held.values().map(Vec::len).sum::<usize>();
-            mount_awaiting += kernel.mount.read().awaiting.len();
             program_inbox += kernel.step.program_inbox.read().len();
             asker_inbox += kernel.step.asker_inbox.read().len();
             settled_rows += kernel.settled_rows.read().len();
@@ -1055,6 +1139,14 @@ impl RuntimeKernel {
         counted.extend(self.park_tables());
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         counted.extend(super::scheduler::run_next_tables());
+        counted.push(("dispatchesCrashed", self.dispatches_crashed()));
+        counted.extend(self.lock_path_reason_tables());
+        counted.push(("ownersHeldByParks", self.owner_hold_count()));
+        counted.push(("rowChecksSkippedNoShape", self.rows.unchecked.count()));
+        counted.push(("viewRecordLogEntries", self.view_records.log_entries()));
+        counted.push(("viewRecordLogBytes", usize::try_from(self.view_records.log_bytes()).unwrap_or(usize::MAX)));
+        counted.extend(self.load_check_tables());
+        counted.extend(self.due_tick_tables());
         counted
     }
 

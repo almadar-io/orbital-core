@@ -12,11 +12,102 @@ use crate::client::http::BridgeError;
 use crate::row_query::RowPage;
 use orbital_core_base::row_set::RowSetRef;
 use crate::effects::response::{EventRequest, EventResponse};
+use crate::embed::wire::{DispatchWire, MountLegWire, RoutedLeg};
+use crate::kernel::AwaitingTrait;
+use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::value::Value;
+
+/// Whether a host keeps the circuit state between requests: the one declared fact of a connection that picks which of
+/// the kernel's planned legs a client posts (EXEC-DIST-2, -5, -11). The web reads it from the host's `/register` answer
+/// (`topology`, absent meaning stateless); a native bridge is told it by whoever builds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostTopology {
+    /// Each leg carries the circuit state the host runs it against.
+    #[default]
+    CarriesCircuitState,
+    /// The host holds the circuit state (`orb serve`).
+    HoldsCircuitState,
+}
+
+/// One request a client posts and what folding its answer needs (the web's `PlannedLeg`).
+#[derive(Debug, Clone)]
+pub struct PlannedLeg {
+    pub orbital: String,
+    pub leg: EventRequest,
+    /// Posted as planned; otherwise shaped for a host that holds the circuit state (`EmbeddedKernel::stateful_leg`).
+    pub keeps_state: bool,
+    pub already_delivered: Vec<(String, String)>,
+    /// The traits whose row as the client shows it now is the fold base (`EmbeddedKernel::fold_base`).
+    pub fold_seeded: Vec<String>,
+}
+
+impl PlannedLeg {
+    /// A leg a fold owes the host, posted as the kernel planned it.
+    pub fn follow_on(routed: RoutedLeg) -> Self {
+        Self { orbital: routed.orbital, leg: routed.leg, keeps_state: true, already_delivered: Vec::new(), fold_seeded: Vec::new() }
+    }
+}
+
+/// What a dispatch posts to a host of one topology, and the traits awaiting it.
+#[derive(Debug, Clone, Default)]
+pub struct PlannedDispatch {
+    pub legs: Vec<PlannedLeg>,
+    pub awaiting: Vec<AwaitingTrait>,
+}
+
+impl HostTopology {
+    /// The legs `wire` posts: its server legs when it has any (a client-only seed's keep the state they carry, since no
+    /// host holds it), else its stateful leg on a host that holds the circuit state, so that host advances its copy.
+    pub fn dispatch_legs(self, wire: &DispatchWire) -> PlannedDispatch {
+        if !wire.server_legs.is_empty() {
+            let keeps_state = self == Self::CarriesCircuitState || matches!(wire.mode, DispatchMode::HybridClientOnly);
+            return PlannedDispatch {
+                legs: wire
+                    .server_legs
+                    .iter()
+                    .map(|routed| PlannedLeg {
+                        orbital: routed.orbital.clone(),
+                        leg: routed.leg.clone(),
+                        keeps_state,
+                        already_delivered: wire.already_delivered.clone(),
+                        fold_seeded: wire.fold_seeded.clone(),
+                    })
+                    .collect(),
+                awaiting: wire.awaiting.clone(),
+            };
+        }
+        match (self, &wire.stateful_leg) {
+            (Self::HoldsCircuitState, Some(stateful)) => PlannedDispatch {
+                legs: vec![PlannedLeg {
+                    orbital: stateful.orbital.clone(),
+                    leg: stateful.leg.clone(),
+                    keeps_state: true,
+                    already_delivered: wire.already_delivered.clone(),
+                    fold_seeded: Vec::new(),
+                }],
+                awaiting: stateful.awaiting.clone(),
+            },
+            _ => PlannedDispatch::default(),
+        }
+    }
+
+    /// The mount legs a host of this topology is posted, of the two the kernel plans.
+    pub fn mount_legs(self, legs: Vec<MountLegWire>, stateful_legs: Vec<MountLegWire>) -> Vec<MountLegWire> {
+        match self {
+            Self::CarriesCircuitState => legs,
+            Self::HoldsCircuitState => stateful_legs,
+        }
+    }
+}
 
 /// Abstract event transport. `Send + Sync` so the desktop/game clients can move an
 /// `Arc<dyn ServerBridge>` into their background request thread.
 pub trait ServerBridge: Send + Sync {
+    /// Whether the host behind this bridge holds the circuit state, as declared by whoever built the bridge.
+    fn topology(&self) -> HostTopology {
+        HostTopology::CarriesCircuitState
+    }
+
     fn send_event_with_options(
         &self,
         orbital: &str,
@@ -97,6 +188,10 @@ pub trait ServerBridge: Send + Sync {
 
 #[cfg(feature = "client-http")]
 impl ServerBridge for crate::client::http::SyncServerBridge {
+    fn topology(&self) -> HostTopology {
+        crate::client::http::SyncServerBridge::topology(self)
+    }
+
     fn send_event_with_options(
         &self,
         orbital: &str,

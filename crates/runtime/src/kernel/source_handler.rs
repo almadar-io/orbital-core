@@ -13,9 +13,35 @@ pub(super) struct EntitySourceHandler {
     pub(super) written: Arc<orbital_core_base::sync::Mutex<BTreeSet<String>>>,
     /// The sessions' identity bindings: a write to the persistent `[identity]` entity drops each held row (EXEC-IDENTITY-1).
     pub(super) identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
+    /// The registry's row shapes and programs: a row is checked against its declaration before it is written.
+    pub(super) row_shapes: Arc<super::row_intake::RowShapes>,
+    pub(super) schemas: Arc<super::row_intake::Schemas>,
+    /// The writes made unchecked because their entity's declaration has no checkable shape.
+    pub(super) unchecked: Arc<super::row_intake::UncheckedWrites>,
 }
 
 impl EntitySourceHandler {
+    /// Why the row a write would leave does not fit its entity's declaration: the check a store's answer is read
+    /// through, made before the store is asked. An update's `data` is checked as the fields it sets.
+    fn outgoing_misfit(&self, entity_type: &str, id: &str, data: &Value) -> Option<String> {
+        let misfit = super::row_intake::RowCheck { shapes: &self.row_shapes, definitions: &self.entity_definitions, schemas: &self.schemas }
+            .outgoing_misfit(entity_type, id, data, &self.unchecked);
+        if let Some(message) = &misfit {
+            tracing::warn!(entity_type, id, error = %message, "persist refused before the write: the row does not fit its declaration");
+        }
+        misfit
+    }
+
+    fn op_misfit(&self, op: &RowWriteOp) -> Option<String> {
+        match op {
+            RowWriteOp::Create { entity_type, data } | RowWriteOp::Upsert { entity_type, data } => {
+                self.outgoing_misfit(entity_type, super::row_intake::row_id(data), data)
+            }
+            RowWriteOp::Update { entity_type, id, data, .. } => self.outgoing_misfit(entity_type, id, data),
+            RowWriteOp::Delete { .. } | RowWriteOp::Rekey { .. } => None,
+        }
+    }
+
     pub(super) fn note_write(&self, entity_type: &str) {
         self.written.lock().insert(entity_type.to_string());
         let persistent_identity = self
@@ -38,6 +64,9 @@ impl PersistenceHandler for EntitySourceHandler {
         self.io.awaiting_host()
     }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+        if let Some(misfit) = self.outgoing_misfit(entity_type, super::row_intake::row_id(data), data) {
+            return Err(misfit);
+        }
         let created = self.source.create(entity_type, data)?;
         self.note_write(entity_type);
         Ok(created)
@@ -51,6 +80,9 @@ impl PersistenceHandler for EntitySourceHandler {
             .map(|row| row.map(|r| (*r).clone()))
     }
     fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+        if let Some(misfit) = self.outgoing_misfit(entity_type, id, data) {
+            return Err(misfit);
+        }
         let written = self.source.write(entity_type, id, data)?;
         self.note_write(entity_type);
         Ok(written)
@@ -66,6 +98,9 @@ impl PersistenceHandler for EntitySourceHandler {
             .map(|rows| rows.iter().map(|row| (**row).clone()).collect())
     }
     fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
+        if let Some(misfit) = self.op_misfit(op) {
+            return Some(Err(misfit));
+        }
         let written = self.source.write_where(op);
         if let Some(Ok(outcome)) = &written {
             if outcome.applied() {
@@ -75,6 +110,9 @@ impl PersistenceHandler for EntitySourceHandler {
         written
     }
     fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
+        if let Some(misfit) = batch.ops.iter().find_map(|op| self.op_misfit(op)) {
+            return Some(Err(misfit));
+        }
         let written = self.source.write_batch(batch);
         if let Some(Ok(outcomes)) = &written {
             for (op, outcome) in batch.ops.iter().zip(outcomes) {

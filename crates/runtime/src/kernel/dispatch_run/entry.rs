@@ -29,11 +29,127 @@ impl Drop for DispatchPeak {
     }
 }
 
+/// The dispatches that crashed on each kernel, by kernel id (owner 2026-12-01).
+static DISPATCHES_CRASHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> = std::sync::LazyLock::new(Default::default);
+
+thread_local! {
+    static CONTAINING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The dispatch whose unit a panic unwound through on this thread, for its containment to report.
+    static CRASHED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread runs a contained dispatch until the guard drops: a dispatch it starts meanwhile is nested in that one.
+struct Containing(bool);
+
+impl Containing {
+    fn enter() -> Self {
+        Containing(CONTAINING.with(|held| held.replace(true)))
+    }
+}
+
+impl Drop for Containing {
+    fn drop(&mut self) {
+        let outer = self.0;
+        CONTAINING.with(|held| held.set(outer));
+    }
+}
+
+/// Held by the outermost turn of a kernel's lane: a panic unwinding through it puts back what a step sets and unsets
+/// with no guard of its own, while the lane is still held.
+pub(crate) struct RestoreOnCrash<'a>(Option<&'a RuntimeKernel>);
+
+impl Drop for RestoreOnCrash<'_> {
+    fn drop(&mut self) {
+        if let Some(kernel) = self.0.filter(|_| unwinding()) {
+            kernel.restore_after_crash();
+        }
+    }
+}
+
+#[allow(clippy::let_and_return)]
+fn unwinding() -> bool {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let unwinding = std::thread::panicking();
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let unwinding = false;
+    unwinding
+}
+
 impl RuntimeKernel {
     /// The peak windows open for this kernel's dispatches.
     pub(crate) fn dispatch_peaks_count(&self) -> usize {
         let me = self as *const Self as usize;
         DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().filter(|(kernel, _)| *kernel == me).count()
+    }
+
+    /// Run a dispatch a host entered on its own thread, a panic in it contained (owner 2026-12-01, "contain per
+    /// dispatch"): it answers `crashed` and the kernel serves the next one. A dispatch nested in one this thread runs, or
+    /// run by a scheduler thread as a mailbox message, is contained by what encloses it.
+    pub(crate) fn contain_dispatch<T, E: From<KernelError>>(&self, run: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        if CONTAINING.with(std::cell::Cell::get) || crate::kernel::scheduler::on_scheduler_thread() {
+            return run();
+        }
+        let _outermost = Containing::enter();
+        match crate::kernel::owners::contained(run) {
+            Ok(ran) => ran,
+            Err(cause) => Err(self.dispatch_crashed(&cause).into()),
+        }
+    }
+
+    fn dispatch_crashed(&self, cause: &str) -> KernelError {
+        // A lane this thread still holds is an outer turn of its own, so no other dispatch steps while it is restored.
+        if self.lane.holder_here().is_some() {
+            self.restore_after_crash();
+        }
+        *DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(self.id).or_default() += 1;
+        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "crashed: a dispatch panicked; it is dropped and the kernel serves the next one");
+        let error = KernelError::Internal(format!("crashed: the dispatch panicked and was dropped: {cause}"));
+        let observer = self.dispatch_observer.read().clone();
+        if let (Some(dispatch_id), Some(observer)) = (CRASHED.with(std::cell::Cell::take), observer) {
+            let record = crate::dispatch_trace::DispatchTraceRecord { dispatch_id, seeds: Vec::new(), outcomes: Vec::new(), error: Some(error.to_string()) };
+            if let Err(again) = crate::kernel::owners::contained(|| if (observer.enabled)() { (observer.completed)(record) }) {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %again, "crashed: the dispatch observer panicked on a crashed dispatch's record");
+            }
+        }
+        error
+    }
+
+    /// The dispatches that crashed on the program's kernels.
+    pub(crate) fn dispatches_crashed(&self) -> usize {
+        let crashed = DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.program_kernels().iter().map(|kernel| crashed.get(&kernel.id).copied().unwrap_or(0)).sum()
+    }
+
+    pub(crate) fn restore_on_crash(&self, outermost: bool) -> RestoreOnCrash<'_> {
+        RestoreOnCrash(outermost.then_some(self))
+    }
+
+    /// Put back what the step a panic unwound through set and never unset: its call site, its staged identity, theme,
+    /// `mem/*`, gpu and worklist changes are dropped as an uncommitted step's are, the deliveries it held for later are
+    /// dropped, and a provisional transition it had not reached goes back to the state it left.
+    fn restore_after_crash(&self) {
+        self.io.set_call_site(None);
+        *self.step.step_site.write() = None;
+        *self.step.step_frame.write() = None;
+        self.step.render_scopes.write().clear();
+        self.step.program_inbox.write().clear();
+        self.step.asker_inbox.write().clear();
+        self.step.isolated_directives.write().clear();
+        if let Some(dispatch) = self.held_dispatch() {
+            self.end_dispatch_mem(dispatch);
+            CRASHED.with(|crashed| crashed.set(Some(dispatch)));
+        }
+        *self.step.held_origin.write() = None;
+        self.settle_identity(false);
+        self.settle_theme(false);
+        self.settle_mem(false);
+        self.settle_gpu(false);
+        self.settle_kernel_step();
+        *self.client_run.write() = None;
+        let unreached = self.suspended_commit.write().take();
+        if let Some(commit) = unreached {
+            self.return_unmoved(&commit);
+        }
     }
 
     /// Dispatch an event with full cross-trait listener fan-out, mirroring the canonical
@@ -106,10 +222,25 @@ impl RuntimeKernel {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.contain_dispatch(move || self.dispatch_entered_uncontained(turn, trait_name, entity_id, event_name, payload, delivery, log))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_entered_uncontained(
+        &self,
+        turn: Option<super::LaneTurn>,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let (None, Some(owner)) = (turn, self.session_owner()) {
             return owner.dispatch_entered(None, trait_name, entity_id, event_name, payload, delivery, log);
         }
         let _lane = self.enter_lane(turn)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         self.require_payload([(trait_name, event_name)], &payload)?;
         let run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
         self.run_straight_through(run)
@@ -123,7 +254,17 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.contain_dispatch(move || self.dispatch_program_uncontained(trait_name, event_name, payload))
+    }
+
+    fn dispatch_program_uncontained(
+        &self,
+        trait_name: &str,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         self.require_payload([(trait_name, event_name)], &payload)?;
         let mut run = self.run_of_dispatch(trait_name, None, event_name, payload, None, None);
         run.program = true;
@@ -182,10 +323,21 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.contain_dispatch(move || self.dispatch_each_uncontained(traits, entity_id, event_name, payload))
+    }
+
+    fn dispatch_each_uncontained(
+        &self,
+        traits: &[String],
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             return owner.dispatch_each(traits, entity_id, event_name, payload);
         }
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, None, None);
         self.run_straight_through(run)
@@ -269,11 +421,23 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.contain_dispatch(move || self.dispatch_route_mount_uncontained(route, crumb, seeds, entity_id, payload))
+    }
+
+    fn dispatch_route_mount_uncontained(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             return owner.dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
         }
         let payload = self.with_route_params(route, payload);
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
             &payload,
@@ -306,6 +470,14 @@ impl RuntimeKernel {
         route: &str,
         crumb: Option<&str>,
     ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
+        self.contain_dispatch(move || self.announce_browser_run_mount_uncontained(route, crumb))
+    }
+
+    fn announce_browser_run_mount_uncontained(
+        &self,
+        route: &str,
+        crumb: Option<&str>,
+    ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
         let browser_run = self.browser_run_traits();
         let deliveries: VecDeque<CascadeItem> = self
             .route_mount_deliveries(route, crumb)?
@@ -316,6 +488,7 @@ impl RuntimeKernel {
             return Ok(None);
         };
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
         let _announcing = Announcing::enter(&self.mount);
         let mut run = self.run_of_mount(&[], None, Value::Null);
         run.preamble = Some(Box::new(Preamble {
@@ -483,13 +656,23 @@ impl RuntimeKernel {
     /// Go on with a dispatch that returned [`Progress::Await`], given an answer to each of its requests.
     pub fn resume(
         &self,
+        continuation: DispatchContinuation,
+        replies: Vec<IoReply>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.contain_dispatch(move || self.resume_uncontained(continuation, replies))
+    }
+
+    fn resume_uncontained(
+        &self,
         mut continuation: DispatchContinuation,
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = continuation.owner.clone().filter(|owner| !std::ptr::eq(Arc::as_ptr(owner), self)) {
             return owner.resume(continuation, replies).map(|progress| Self::owned_by(progress, &owner));
         }
-        self.release_ask_identities(&continuation.pending);
+        if let Some(asks) = continuation.run.context.take_asks() {
+            asks.resumed();
+        }
         let lane = match continuation.lane.take() {
             Some(hold) => hold.resume(),
             None => self.enter_lane_for(None, continuation.run.context.session())?,
@@ -503,9 +686,18 @@ impl RuntimeKernel {
     /// Drive a dispatch entered on `lane`: a dispatch parked on an ask keeps the lane until it commits.
     pub(super) fn drive_entry(
         &self,
+        lane: super::lane::LaneGuard,
+        continuation: DispatchContinuation,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.contain_dispatch(move || self.drive_entry_uncontained(lane, continuation))
+    }
+
+    fn drive_entry_uncontained(
+        &self,
         mut lane: super::lane::LaneGuard,
         mut continuation: DispatchContinuation,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let _restore = self.restore_on_crash(lane.is_outermost());
         let driven = loop {
             match self.drive_resumable(continuation)? {
                 // A viewer's dispatch run as its session's message that sent a unit to another owner ends its turn and
@@ -514,7 +706,7 @@ impl RuntimeKernel {
                 Progress::Await { continuation: parked, requests } if requests.is_empty() && parked.parked_on_owner_call().is_some() => {
                     let waits = parked.parked_on_owner_call().is_some_and(|slot| !slot.ready());
                     if waits && lane.is_outermost() && self.parks_here() {
-                        let session = self.hold_session_turn(parked.run.context.session());
+                        let session = self.hold_parked_turn(parked.run.context.session(), Self::called_instance(&parked.run), None);
                         drop(lane);
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                         self.schedule_point("reply-wait");
@@ -541,13 +733,14 @@ impl RuntimeKernel {
                     continuation: parked,
                     requests,
                 } if requests.is_empty() && parked.parked_on_call().is_some() => {
-                    let call = parked.parked_on_call().cloned();
+                    // A reply already in is taken where the outermost drive stands: nothing is lent or given up (P-058 L1).
+                    let call = parked.parked_on_call().cloned().filter(|call| !(call.ready() && lane.is_outermost()));
                     if let Some(call) = call {
                         if lane.is_outermost() {
                             let parks = !call.ready() && self.parks_here();
                             // The session keeps its turn while it waits; the kernel's lane goes to other sessions (owner 2026-11-30, Q1).
                             let session = if parks {
-                                self.hold_session_turn(parked.run.context.session())
+                                self.hold_parked_turn(parked.run.context.session(), Self::called_instance(&parked.run), Some(call.key()))
                             } else {
                                 self.keep_session_turn(parked.run.context.session())
                             };
@@ -609,7 +802,13 @@ impl RuntimeKernel {
                     continuation.lane = lane.park(event);
                 }
                 // The host answers these asks outside this drive: each keyed one is held as made by this run (EXEC-FIELD-3).
-                self.hold_ask_identities(continuation.run.context.identity(), &requests);
+                if let Some(asks) = continuation.run.context.take_asks() {
+                    asks.resumed();
+                }
+                let program_step = continuation.run.program
+                    || continuation.run.seed.as_ref().is_some_and(|seed| seed.program || (seed.tick.is_some() && self.thread_session().is_none()));
+                let asks = self.hold_ask_identities(continuation.run.context.identity(), program_step, &requests);
+                continuation.run.context.hold_asks(asks);
                 Ok(Progress::Await {
                     continuation,
                     requests,
@@ -636,7 +835,7 @@ impl RuntimeKernel {
                 None => break,
             }
         }
-        let (trait_name, row) = match (&asking.run.provisional, asking.run.trace_seeds.first()) {
+        let (trait_name, row) = match (asking.run.provisional.as_deref().and_then(super::ParkedCommit::commit), asking.run.trace_seeds.first()) {
             (Some(step), _) => (step.trait_name.clone(), Some(step.entity_id.clone())),
             (None, Some(seed)) => (seed.trait_name.clone(), seed.entity_id.clone()),
             (None, None) => (String::new(), None),
@@ -733,6 +932,15 @@ impl RuntimeKernel {
     /// every row of the trait's entity (the kernel asks the host to list them); the trait's state is held
     /// under `entity_id`, else the singleton. JS twin: `OrbitalServerRuntime.executeTick`.
     pub fn start_dispatch_tick(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.contain_dispatch(move || self.start_dispatch_tick_uncontained(trait_name, entity_id, tick_name))
+    }
+
+    fn start_dispatch_tick_uncontained(
         &self,
         trait_name: &str,
         entity_id: Option<&str>,

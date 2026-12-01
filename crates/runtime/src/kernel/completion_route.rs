@@ -44,6 +44,12 @@ impl RuntimeKernel {
         failed: bool,
         answer: &dyn Fn(&IoRequest) -> IoAnswer,
     ) -> DeliveredCompletion {
+        let terminal = site.emit.on_message.as_deref() != Some(event.as_str());
+        if self.refuses_dropped_ask(key, terminal) {
+            tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, "completion:dispatch-dropped");
+            let refusal = format!("the dispatch that asked `{}` was dropped while parked: its answer is refused", program_call_key(key));
+            return DeliveredCompletion { event, payload, failed, result: Err(DispatchError::Kernel(KernelError::Internal(refusal))) };
+        }
         let run = |event: &str, payload: &Value| {
             self.start_dispatch(
                 &site.trait_name,

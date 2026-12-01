@@ -209,6 +209,7 @@ fn read_frames(
 pub struct SyncServerBridge {
     base_url: String,
     bearer: Bearer,
+    topology: crate::client::bridge::HostTopology,
 }
 
 /// The bearer the native host holds for its viewer, shared by every clone of a bridge and read at each request, so a
@@ -253,7 +254,17 @@ impl SyncServerBridge {
         let base_url = base_url.into();
         info!(url = %base_url, "Creating SyncServerBridge");
 
-        Self { base_url, bearer: Bearer::default() }
+        Self { base_url, bearer: Bearer::default(), topology: Default::default() }
+    }
+
+    /// Declare whether the host at this url holds the circuit state (`orb serve` does).
+    pub fn with_topology(mut self, topology: crate::client::bridge::HostTopology) -> Self {
+        self.topology = topology;
+        self
+    }
+
+    pub fn topology(&self) -> crate::client::bridge::HostTopology {
+        self.topology
     }
 
     /// Hold `bearer` for every later request of this bridge and its clones; `None` sends none (signed out).
@@ -448,17 +459,24 @@ fn stream_once(
 #[derive(Debug, Default)]
 pub struct ServerBridgeBuilder {
     base_url: Option<String>,
+    topology: crate::client::bridge::HostTopology,
 }
 
 impl ServerBridgeBuilder {
     /// Create a new builder
     pub fn new() -> Self {
-        Self { base_url: None }
+        Self::default()
     }
 
     /// Set the server URL
     pub fn url(mut self, url: impl Into<String>) -> Self {
         self.base_url = Some(url.into());
+        self
+    }
+
+    /// Declare whether the host holds the circuit state.
+    pub fn topology(mut self, topology: crate::client::bridge::HostTopology) -> Self {
+        self.topology = topology;
         self
     }
 
@@ -469,7 +487,7 @@ impl ServerBridgeBuilder {
             .base_url
             .ok_or_else(|| BridgeError::InvalidRequest("Server URL is required".to_string()))?;
 
-        Ok(SyncServerBridge { base_url, bearer: Bearer::default() })
+        Ok(SyncServerBridge { base_url, bearer: Bearer::default(), topology: self.topology })
     }
 }
 
@@ -481,6 +499,16 @@ mod tests {
     fn the_builder_keeps_the_url() {
         let bridge = ServerBridgeBuilder::new().url("http://localhost:3030").build_sync().unwrap();
         assert_eq!(bridge.base_url, "http://localhost:3030");
+    }
+
+    #[test]
+    fn the_builder_keeps_the_declared_topology_and_a_bridge_declared_none_carries_the_state() {
+        use crate::client::bridge::HostTopology;
+        let held = ServerBridgeBuilder::new().url("http://localhost:3030").topology(HostTopology::HoldsCircuitState).build_sync().unwrap();
+        assert_eq!(held.topology(), HostTopology::HoldsCircuitState);
+        let declared = SyncServerBridge::new("http://localhost:3030").with_topology(HostTopology::HoldsCircuitState);
+        assert_eq!(declared.topology(), HostTopology::HoldsCircuitState);
+        assert_eq!(SyncServerBridge::new("http://localhost:3030").topology(), HostTopology::CarriesCircuitState);
     }
 
     #[test]

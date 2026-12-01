@@ -68,6 +68,8 @@ impl FixedBindings {
 #[derive(Default)]
 pub(crate) struct RunIdentity {
     bindings: orbital_core_base::sync::Mutex<FixedBindings>,
+    /// The session the run steps for: who asked for it, else its own session; `None` is the program session.
+    viewer: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for RunIdentity {
@@ -99,6 +101,15 @@ impl RunIdentity {
         }
     }
 
+    /// EXEC-FIELD-4: whether no identity is bound for the session the run steps for, so its `@user` is the anonymous
+    /// viewer. The binding the run holds decides (its own committed sign-in or sign-out included), never `@user`.
+    pub(crate) fn unbound(&self) -> bool {
+        let key = self.viewer.as_deref().unwrap_or(PROGRAM_SESSION);
+        let held = self.bindings.lock();
+        let binding = held.first.iter().chain(held.more.iter()).find(|(session, _)| session.as_deref().unwrap_or(PROGRAM_SESSION) == key);
+        !matches!(binding, Some((_, Some(IdentityBinding::Subject { .. }))))
+    }
+
     /// A persistent identity's row, read once for the subject the run holds.
     fn keep_user(&self, key: Option<&Arc<str>>, subject: &Arc<str>, user: &Value) {
         if let Some(Some(IdentityBinding::Subject { subject: held, user: slot @ None })) = self.bindings.lock().slot(key.map_or(PROGRAM_SESSION, |key| &**key)) {
@@ -112,9 +123,44 @@ impl RunIdentity {
 /// Each thread's run identity while it drives a run, for the kernels that share one session table.
 pub(super) type RunIdentities = Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<RunIdentity>>>>;
 
-/// Each keyed ask a parked dispatch made, by its key, with who the dispatch steps as: the host answers a parked
-/// dispatch's asks outside its drive, where no run identity is entered on the thread.
-pub(super) type AskIdentities = Arc<RwLock<HashMap<String, Arc<RunIdentity>>>>;
+/// Each keyed ask a parked dispatch made, by its key, with who the dispatch steps as and whether the step that made
+/// it was a program-session step: the host answers a parked dispatch's asks outside its drive, where no run identity
+/// or program step is entered on the thread.
+pub(super) type AskIdentities = Arc<RwLock<HashMap<String, (Arc<RunIdentity>, bool)>>>;
+
+/// The host keys of deferred asks a parked dispatch's drop ended: a late answer to one is refused, until its terminal
+/// answer or its stream's end arrives.
+pub(super) type DroppedAsks = Arc<RwLock<std::collections::HashSet<String>>>;
+
+/// The keyed asks a parked dispatch holds its identity for: dropped, when the dispatch resumes or is dropped, they go.
+pub(crate) struct AskHold {
+    held: AskIdentities,
+    keys: Vec<String>,
+    /// The deferred asks table, until the dispatch resumes: dropped unresumed, its keyed asks end there too.
+    deferred: Option<Arc<RwLock<HashMap<(String, String), Vec<super::keyed_rows::DeferredAsk>>>>>,
+    dropped: DroppedAsks,
+}
+
+impl AskHold {
+    /// The dispatch resumed: its keyed asks go on, their identities let go.
+    pub(crate) fn resumed(mut self) {
+        self.deferred = None;
+    }
+}
+
+impl Drop for AskHold {
+    fn drop(&mut self) {
+        let mut held = self.held.write();
+        for key in &self.keys {
+            held.remove(key);
+        }
+        drop(held);
+        if let Some(deferred) = self.deferred.take() {
+            let ended = super::keyed_rows::end_asks_of_host_keys(&mut deferred.write(), &self.keys);
+            self.dropped.write().extend(ended);
+        }
+    }
+}
 
 /// The key of a keyed host ask.
 fn ask_key(request: &crate::resumable::IoRequest) -> Option<&str> {
@@ -125,11 +171,25 @@ fn ask_key(request: &crate::resumable::IoRequest) -> Option<&str> {
     }
 }
 
+thread_local! {
+    /// The run this thread steps, for the effect executor, which holds no kernel: its write rule reads whether the run
+    /// is the anonymous viewer's (EXEC-FIELD-4) here, as it reads a program step from its scope.
+    static STEPPING: std::cell::RefCell<Option<Arc<RunIdentity>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl RunIdentity {
+    /// Whether the run this thread steps has no identity bound ([`Self::unbound`]); `false` when no run steps here.
+    pub(crate) fn stepping_unbound() -> bool {
+        STEPPING.with(|stepping| stepping.borrow().as_ref().is_some_and(|run| run.unbound()))
+    }
+}
+
 /// A run's identity entered on a thread; dropping it puts back what the thread had.
 pub(crate) struct RunIdentityGuard {
     slot: RunIdentities,
     thread: orbital_core_base::sync::ThreadKey,
     outer: Option<Arc<RunIdentity>>,
+    stepping: Option<Arc<RunIdentity>>,
 }
 
 impl Drop for RunIdentityGuard {
@@ -139,6 +199,8 @@ impl Drop for RunIdentityGuard {
             Some(outer) => held.insert(self.thread, outer),
             None => held.remove(&self.thread),
         };
+        let stepping = self.stepping.take();
+        STEPPING.with(|slot| *slot.borrow_mut() = stepping);
     }
 }
 
@@ -248,6 +310,11 @@ impl RuntimeKernel {
         })
     }
 
+    /// The `@user.roster` fact [`Self::session_user`] stamps: the program keeps an `[identity]` roster.
+    pub(super) fn keeps_roster(&self) -> bool {
+        self.identity_decl().is_some()
+    }
+
     /// The session whose identity `@user` reads: who asked for the program-session step this thread runs, else the thread's own session.
     fn user_key(&self) -> Arc<str> {
         self.sessions.asker_by_thread.read().get(&orbital_core_base::sync::current_thread()).cloned().unwrap_or_else(|| self.identity_key())
@@ -263,42 +330,40 @@ impl RuntimeKernel {
         self.session_lives.run_identities.read().get(&orbital_core_base::sync::current_thread()).cloned()
     }
 
-    /// A dispatch parked on `requests`, stepping as `identity`: each keyed ask is held as made by it until the dispatch
-    /// resumes ([`Self::release_ask_identities`]), so its completion starts as it.
-    pub(crate) fn hold_ask_identities(&self, identity: &Arc<RunIdentity>, requests: &[crate::resumable::PendingRequest]) {
-        let keys: Vec<&str> = requests.iter().filter_map(|pending| ask_key(&pending.request)).collect();
+    /// A dispatch parked on `requests`, stepping as `identity`: each keyed ask is held as made by it until the hold drops,
+    /// when the dispatch resumes or is dropped, so its completion starts as it.
+    pub(crate) fn hold_ask_identities(&self, identity: &Arc<RunIdentity>, program_step: bool, requests: &[crate::resumable::PendingRequest]) -> Option<AskHold> {
+        let keys: Vec<String> = requests.iter().filter_map(|pending| ask_key(&pending.request)).map(str::to_string).collect();
         if keys.is_empty() {
-            return;
+            return None;
         }
         let mut held = self.session_lives.ask_identities.write();
-        for key in keys {
-            held.insert(key.to_string(), Arc::clone(identity));
+        for key in &keys {
+            held.insert(key.clone(), (Arc::clone(identity), program_step));
         }
-    }
-
-    /// The parked dispatch that asked `requests` resumes: its asks have been answered.
-    pub(crate) fn release_ask_identities(&self, requests: &[crate::resumable::PendingRequest]) {
-        let keys: Vec<&str> = requests.iter().filter_map(|pending| ask_key(&pending.request)).collect();
-        if keys.is_empty() {
-            return;
-        }
-        let mut held = self.session_lives.ask_identities.write();
-        for key in keys {
-            held.remove(key);
-        }
+        drop(held);
+        Some(AskHold { held: Arc::clone(&self.session_lives.ask_identities), keys, deferred: Some(Arc::clone(&self.deferred_asks)), dropped: Arc::clone(&self.session_lives.dropped_asks) })
     }
 
     /// Who the keyed ask `key` was made as: the run this thread drives, else the parked dispatch that made it.
     pub(crate) fn ask_identity(&self, key: &str) -> Option<Arc<RunIdentity>> {
-        self.run_identity().or_else(|| self.session_lives.ask_identities.read().get(key).cloned())
+        self.run_identity().or_else(|| self.session_lives.ask_identities.read().get(key).map(|(identity, _)| Arc::clone(identity)))
+    }
+
+    /// Whether the keyed ask `key` was made by a program-session step (EXEC-FIELD-3): the step this thread runs, else
+    /// the parked dispatch that made it. Its completion continues that step as one.
+    pub(crate) fn ask_by_program_step(&self, key: &str) -> bool {
+        crate::effects::executor::ProgramStepScope::active()
+            || self.session_lives.ask_identities.read().get(key).is_some_and(|(_, program_step)| *program_step)
     }
 
     /// Step as `identity` from this thread until the guard drops: a run being driven, or a completion of an ask that
     /// run made, which starts its own run as it.
     pub(crate) fn enter_run_identity(&self, identity: Arc<RunIdentity>) -> RunIdentityGuard {
         let thread = orbital_core_base::sync::current_thread();
+        let stepping = STEPPING.with(|slot| slot.borrow_mut().replace(Arc::clone(&identity)));
         let outer = self.session_lives.run_identities.write().insert(thread, identity);
-        RunIdentityGuard { slot: Arc::clone(&self.session_lives.run_identities), thread, outer }
+        RunIdentityGuard { slot: Arc::clone(&self.session_lives.run_identities), thread, outer, stepping }
     }
 
     /// Who a dispatch started now for `viewer` (`None`: the program session) steps as: what the run this thread drives
@@ -310,12 +375,17 @@ impl RuntimeKernel {
             let live = self.sessions.identities.read().get(key).cloned();
             fixed.insert(viewer.cloned(), live);
         }
-        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed) })
+        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), viewer: viewer.cloned() })
     }
 
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
     /// row, so a store read may suspend the run), else the anonymous viewer.
     pub(super) fn session_user(&self) -> Result<Value, Fault> {
+        let roster = self.identity_decl().is_some();
+        self.session_user_unstamped().map(|user| with_roster(user, roster))
+    }
+
+    fn session_user_unstamped(&self) -> Result<Value, Fault> {
         let asked = self.sessions.asker_by_thread.read().contains_key(&orbital_core_base::sync::current_thread());
         if !asked && self.sessions.seam_threads.read().contains(&orbital_core_base::sync::current_thread()) {
             return Ok(self.sessions.anonymous.clone());
@@ -562,8 +632,7 @@ fn object_of<const N: usize>(fields: [(&str, Value); N]) -> Value {
 
 /// The anonymous viewer's `@user`.
 pub(super) fn anonymous_user() -> Value {
-    let anonymous = orbital_core_base::viewer::ANONYMOUS;
-    object_of([("id", Value::string(anonymous)), ("role", Value::string(anonymous))])
+    orbital_core_base::viewer::anonymous_user()
 }
 
 /// `@user` for `subject`: its row's fields, `id` the subject; the subject alone when it has no row.
@@ -574,6 +643,18 @@ fn subject_user(subject: &str, row: Option<&Value>) -> Value {
     };
     user.insert("id".into(), Value::string(subject));
     Value::object(user)
+}
+
+/// `user` with the kernel's `roster` fact: whether the program keeps an `[identity]` roster.
+fn with_roster(user: Value, roster: bool) -> Value {
+    match &user {
+        Value::Object(fields) => {
+            let mut map = (**fields).clone();
+            map.insert("roster".into(), Value::Bool(roster));
+            Value::object(map)
+        }
+        _ => user,
+    }
 }
 
 #[cfg(test)]
@@ -819,5 +900,61 @@ mod run_identity_tests {
             let asked = ask_in(&served, "ana");
             assert_eq!(completed_mark(&served, asked), "u1");
         }
+    }
+}
+
+#[cfg(test)]
+mod unbound_viewer_tests {
+    use super::{with_roster, RunIdentity};
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::RuntimeKernel;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::value::Value;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn kernel() -> RuntimeKernel {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel
+            .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "People",
+                "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [] }] }))
+            .unwrap())
+            .unwrap();
+        kernel
+    }
+
+    /// Whether a run started now in `session` steps unbound, and the `@user` it reads.
+    fn stepping(kernel: &RuntimeKernel, session: &str) -> (bool, Value) {
+        let _session = kernel.enter_session(session);
+        let run = kernel.starting_identity(Some(&Arc::from(session)));
+        let _entered = kernel.enter_run_identity(run);
+        (RunIdentity::stepping_unbound(), kernel.session_viewer().expect("a user"))
+    }
+
+    /// EXEC-FIELD-4: the signed-out viewer is the run's declared fact; the `@user` value it reads is a copy (stamped with
+    /// the roster, or copied again), so no reading of the value could say it.
+    #[test]
+    fn a_signed_out_run_is_unbound_whatever_copy_of_its_user_it_reads() {
+        let kernel = kernel();
+        let (unbound, user) = stepping(&kernel, "s1");
+        assert!(unbound, "no identity is bound for s1");
+        assert_eq!(user.get("roster"), Some(&Value::Bool(true)), "the user read is the roster-stamped copy: {user:?}");
+        let rebuilt = with_roster(user.clone(), true);
+        assert_eq!(rebuilt.get("id"), Some(&Value::string("anonymous")));
+        assert!(!RunIdentity::stepping_unbound(), "no run steps on this thread once the run's guard dropped");
+    }
+
+    #[test]
+    fn control_a_bound_subject_whose_id_is_anonymous_is_not_unbound() {
+        let kernel = kernel();
+        {
+            let _session = kernel.enter_session("s1");
+            kernel.bind_test_identity(from_json_value(&json!({ "id": "anonymous", "role": "anonymous" })).unwrap());
+        }
+        let (unbound, user) = stepping(&kernel, "s1");
+        assert!(!unbound, "s1 is bound to a subject, whatever its id: {user:?}");
     }
 }

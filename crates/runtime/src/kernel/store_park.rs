@@ -511,6 +511,96 @@ mod tests {
         assert!(!calls.call_for(&ask("s3", read("Project", "p1"))).follows());
     }
 
+    fn reply(key: &str) -> DispatchOutcomes {
+        use orbital_core_base::effect_types::{Effect, EffectResult};
+        let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(key.into()))]));
+        let emit = EffectResult::executed(Effect::Emit { event: crate::store_driver::STORE_FAILED.to_string(), payload });
+        let result = crate::process_result::ProcessEventResult {
+            cost: None,
+            event: Some("TIMER_DUE".to_string()),
+            executed: true,
+            previous_state: "running".to_string(),
+            new_state: "idle".to_string(),
+            effects_executed: 1,
+            effect_results: vec![emit],
+            entity_data: crate::shared_entity::SharedEntity::null(),
+            linked_entity: "Rows".to_string(),
+            payload: std::sync::Arc::new(Value::Null),
+            entry: None,
+            fired_arm: None,
+            transition_index: None,
+            entity_id: key.into(),
+            state_entity_id: key.into(),
+            guards: Vec::new(),
+            effect_runs: Vec::new(),
+            cascade_dropped: Vec::new(),
+            cascade_cut: None,
+            collapsed: Vec::new(),
+            consumed_emits: Vec::new(),
+            emit_source: Default::default(),
+            failure: None,
+            callsite_payload: None,
+            written: crate::shared_entity::SharedEntity::null(),
+        };
+        vec![("RowsDriver".to_string(), result)]
+    }
+
+    fn one_reply(call: &StoreCall) -> bool {
+        call.reply().is_some_and(|reply| reply.is_ok_and(|outcomes| outcomes.len() == 1))
+    }
+
+    // G-CROSS-922: a deadline tick runs outside the ask's lineage; the reply it emits still answers the ask by key.
+    #[test]
+    fn a_reply_emitted_outside_the_asks_lineage_reaches_the_ask_by_its_key() {
+        let calls = StoreCalls::default();
+        let leg = calls.call_for(&ask("s1", read("Person", "p1")));
+        calls.offer(&reply("s1"));
+        assert!(one_reply(&leg));
+    }
+
+    #[test]
+    fn a_reply_outside_the_lineage_reaches_an_unshared_ask_and_its_followers() {
+        let calls = StoreCalls::default();
+        let own = calls.own(&ask("w1", read("Person", "p2")));
+        let lead = parked_read(&calls, "s1", "Person", "p1");
+        let follow = calls.call_for(&ask("s2", read("Person", "p1")));
+        assert!(follow.follows());
+        calls.offer(&reply("w1"));
+        calls.offer(&reply("s1"));
+        assert!(one_reply(&own));
+        assert!(follow.ready());
+        drop(lead);
+        assert!(one_reply(&follow));
+    }
+
+    #[test]
+    fn control_a_reply_naming_another_ask_leaves_the_ask_waiting() {
+        let calls = StoreCalls::default();
+        let leg = calls.call_for(&ask("s1", read("Person", "p1")));
+        calls.offer(&reply("s9"));
+        assert!(!leg.ready());
+    }
+
+    #[test]
+    fn edge_a_reply_for_an_ask_already_ended_is_dropped() {
+        let calls = StoreCalls::default();
+        let ended = calls.own(&ask("w1", read("Person", "p1")));
+        calls.park(&ended);
+        calls.offer(&reply("w1"));
+        assert_eq!(ended.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
+        assert!(!calls.own(&ask("w2", read("Person", "p2"))).ready());
+    }
+
+    #[test]
+    fn edge_the_first_reply_stands_when_the_lineage_and_the_key_both_offer() {
+        let calls = StoreCalls::default();
+        let leg = calls.own(&ask("w1", read("Person", "p1")));
+        calls.offer(&reply("w1"));
+        calls.land("w1", &DispatchOutcomes::default());
+        calls.offer(&reply("w1"));
+        assert!(one_reply(&leg));
+    }
+
     #[test]
     fn a_write_never_shares() {
         let calls = StoreCalls::default();

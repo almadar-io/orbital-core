@@ -243,3 +243,78 @@ fn served_keyed() {
         kernel.dispatch("Desk", None, "SEND", bodies[i % ROWS.len()].clone()).unwrap();
     });
 }
+
+/// A clean mid-size program: 24 traits, each with four guarded transitions of a `let`, two `set`s, an `if` and a
+/// `render-ui` of a small tree, over one entity of eight fields.
+fn mid_size_program() -> OrbitalSchema {
+    let card = |label: &str| json!({ "type": "stack", "children": [
+        { "type": "typography", "content": ["str/concat", label, ": ", "@entity.n"] },
+        { "type": "button", "label": "Next", "event": "STEP", "disabled": ["<", "@entity.n", 0] },
+        { "type": "badge", "content": ["if", [">", ["array/len", "@entity.tags"], 2], "many", "few"] }] });
+    let transition = |event: &str| json!({ "from": "idle", "to": "idle", "event": event,
+        "guard": ["and", ["not", ["=", "@payload.q", ""]], [">=", "@entity.n", 0]],
+        "effects": [
+            ["let", [["next", ["+", "@entity.n", 1]]], ["set", "@entity.n", "@next"]],
+            ["set", "@entity.tags", ["array/append", "@entity.tags", "@payload.q"]],
+            ["if", [">", "@entity.n", 10], ["emit", "BIG", { "n": "@entity.n" }], ["emit", "SMALL", { "n": "@entity.n" }]],
+            ["render-ui", "main", card(event)]] });
+    let transitions: Vec<serde_json::Value> = ["A", "B", "C", "D"].into_iter().map(transition).collect();
+    let traits: Vec<serde_json::Value> = (0..24)
+        .map(|i| json!({ "name": format!("T{i}"), "linkedEntity": "Count", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": transitions.clone() } }))
+        .collect();
+    from_json_value(&json!({ "name": "bench-load", "typeContractVersion": 1, "orbitals": [{
+        "name": "Main",
+        "entity": { "name": "Count", "persistence": "runtime", "fields": [
+            { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 },
+            { "name": "tags", "type": "array", "items": { "type": "string" }, "default": [] },
+            { "name": "label", "type": "string", "default": "" }, { "name": "on", "type": "boolean", "default": false },
+            { "name": "at", "type": "instant", "default": "1970-01-01T00:00:00Z" }, { "name": "score", "type": "number", "default": 1 },
+            { "name": "kind", "type": "string", "values": ["a", "b"], "default": "a" }] },
+        "traits": traits }] }))
+    .unwrap()
+}
+
+/// Registration of `mid_size_program` in a fresh kernel, with the check at load off and on (`BENCH` lines in the same
+/// format; fewer operations, a registration being far costlier than a step), and the walk alone.
+#[test]
+#[ignore = "G-ORBITAL-CORE-259: benchmark, run by name"]
+fn load_check_register() {
+    use orbital_core_runtime::config::{KernelConfig, LoadCheck};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let program = mid_size_program();
+    assert!(orbital_core_runtime::kernel::load_check::check(&program).is_empty(), "the bench program is clean");
+    let time = |name: &str, op: &dyn Fn()| {
+        const WARM: usize = 20;
+        const BATCH: usize = 200;
+        for _ in 0..WARM {
+            op();
+        }
+        let mut per_op: Vec<u128> = (0..BATCHES)
+            .map(|_| {
+                let started = Instant::now();
+                for _ in 0..BATCH {
+                    op();
+                }
+                started.elapsed().as_nanos() / BATCH as u128
+            })
+            .collect();
+        per_op.sort_unstable();
+        println!("BENCH {name} {} {}", per_op[BATCHES / 2], BATCH * BATCHES);
+    };
+    let register = |mode: LoadCheck| {
+        let program = program.clone();
+        move || {
+            let kernel = RuntimeKernel::new(
+                RuntimeEnvironment::Server,
+                Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+                KernelConfig { load_check: mode, ..KernelConfig::default() },
+            );
+            kernel.register_schema(program.clone()).unwrap();
+        }
+    };
+    time("load_check_register_off", &register(LoadCheck::Off));
+    time("load_check_register_report", &register(LoadCheck::Report));
+    time("load_check_walk", &|| assert!(orbital_core_runtime::kernel::load_check::check(&program).is_empty()));
+}

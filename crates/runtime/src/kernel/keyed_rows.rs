@@ -6,6 +6,30 @@ use crate::step_replay::PendingAsk;
 use orbital_core_base::envelope::DELIVERY_REJECTED;
 use std::collections::BTreeMap;
 
+/// End the deferred asks `host_keys` name, each in the slot of the session, trait and row its key carries: the asks of a
+/// dispatch dropped while parked, which no completion answers. The host keys whose ask ended are returned.
+pub(super) fn end_asks_of_host_keys(asks: &mut HashMap<(String, String), Vec<DeferredAsk>>, host_keys: &[String]) -> Vec<String> {
+    let mut ended = Vec::new();
+    for host_key in host_keys {
+        let Some(([session, trait_name, row], key)) = crate::resumable::host_call_parts(host_key) else { continue };
+        // A host key names the singleton frame as the empty row; the table keeps it under its reserved key.
+        let row = if row.is_empty() { RUNTIME_SINGLETON } else { row };
+        let eid = if session.is_empty() { row.to_string() } else { format!("{row}{}", super::dispatch_scope::session_suffix(session)) };
+        let slot = (trait_name.to_string(), eid);
+        if let Some(list) = asks.get_mut(&slot) {
+            let before = list.len();
+            list.retain(|ask| ask.key != key);
+            if list.len() < before {
+                ended.push(host_key.clone());
+            }
+            if list.is_empty() {
+                asks.remove(&slot);
+            }
+        }
+    }
+    ended
+}
+
 /// A keyed ask the row's step deferred and the host has not completed yet: the routes that end it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct DeferredAsk {
@@ -165,7 +189,7 @@ impl RuntimeKernel {
         if initial != Some(state) {
             return false;
         }
-        if self.mount.read().held.get(&def.name).is_some_and(|held| held.iter().any(|i| i.row.as_deref() == Some(row))) {
+        if self.mount_holds_row(&def.name, row) {
             return false;
         }
         if self.deferred_asks.read().get(&(def.name.clone(), self.session_eid(row))).is_some_and(|asks| !asks.is_empty()) {
@@ -445,6 +469,9 @@ impl RuntimeKernel {
     /// A keyed ask of `row` ended outside any dispatch, as a stream does when its source ends and the host closes the
     /// key: its record goes, and the row is dropped if that leaves it quiet (EXEC-STEP-1b).
     pub fn end_keyed_ask(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {
+        if self.refuses_dropped_ask(key, true) {
+            return Ok(());
+        }
         let _lane = self
             .lane
             .enter(None)
@@ -457,6 +484,16 @@ impl RuntimeKernel {
                     "the end of a keyed ask suspended outside a dispatch".to_string(),
                 ),
             })
+    }
+
+    /// Whether host key `key` names a deferred ask a dropped parked dispatch ended: its late answer is refused and steps
+    /// nothing, as an ended session's is. A terminal answer lets the record go; a stream's message keeps it.
+    pub(super) fn refuses_dropped_ask(&self, key: &str, terminal: bool) -> bool {
+        if self.session_lives.dropped_asks.read().is_empty() {
+            return false;
+        }
+        let mut dropped = self.session_lives.dropped_asks.write();
+        if terminal { dropped.remove(key) } else { dropped.contains(key) }
     }
 
     /// The row of `trait_name` named `row` lost its last deferred ask outside a step of its own.

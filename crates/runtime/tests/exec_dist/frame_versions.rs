@@ -200,6 +200,7 @@ fn frame_of(k: &EmbeddedKernel) -> serde_json::Value {
 fn versioned(from: u64, to: u64, ops: Vec<FrameOp>) -> FrameDelta {
     FrameDelta {
         session: Some("tab".into()),
+        epoch: None,
         from,
         to,
         ops,

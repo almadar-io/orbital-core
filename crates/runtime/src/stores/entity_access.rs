@@ -194,6 +194,10 @@ pub struct EntityAccessPolicies {
     /// Whether the entity declares a `createdAt` field: only then does a row carry the stamp an unordered fetch
     /// orders by (EXEC-FETCH-1); otherwise every row lacks it and the default order is `id`.
     pub declares_created_at: bool,
+    /// `@create anyone` / `@update anyone` / `@delete anyone`: the anonymous viewer may make that write (EXEC-FIELD-4).
+    pub create_anyone: bool,
+    pub update_anyone: bool,
+    pub delete_anyone: bool,
 }
 
 impl EntityAccessPolicies {
@@ -207,7 +211,10 @@ impl EntityAccessPolicies {
                 || self.create.is_some()
                 || self.create_server.is_some()
                 || self.update.is_some()
-                || self.delete.is_some())
+                || self.delete.is_some()
+                || self.create_anyone
+                || self.update_anyone
+                || self.delete_anyone)
     }
 }
 
@@ -265,8 +272,43 @@ pub fn resolve_collection_inheritance(table: &mut EntityAccessTable) {
         policies.create_server = source.create_server.clone();
         policies.update = source.update.clone();
         policies.delete = source.delete.clone();
+        policies.create_anyone = source.create_anyone;
+        policies.update_anyone = source.update_anyone;
+        policies.delete_anyone = source.delete_anyone;
         policies.inherited = true;
     }
+}
+
+/// The kernel's `@user.roster` fact: the program keeps an `[identity]` roster (P-061).
+pub fn keeps_roster(user: &Value) -> bool {
+    matches!(user.get("roster"), Some(Value::Bool(true)))
+}
+
+/// EXEC-FIELD-4: in a program that keeps an `[identity]` roster, the anonymous viewer's own step makes a write only
+/// where `@<op> anyone` opens it; a predicate, `none` or no directive refuses it whatever the predicate says. A
+/// program-session step and the declared seed writer are the program acting, not the anonymous viewer. `unbound` is
+/// the run's declared fact that no identity is bound for it, never a reading of `@user`.
+pub fn check_anonymous_write(
+    operation: PersistOperation,
+    open_to_anyone: bool,
+    roster: bool,
+    program_acting: bool,
+    unbound: bool,
+    entity_type: &str,
+) -> Result<(), AccessDenied> {
+    if program_acting || !roster || open_to_anyone || !unbound {
+        return Ok(());
+    }
+    let line = match operation {
+        PersistOperation::Create => "`@create anyone`",
+        PersistOperation::Upsert => "`@create anyone` and `@update anyone`",
+        PersistOperation::Update => "`@update anyone`",
+        PersistOperation::Delete => "`@delete anyone`",
+        PersistOperation::Read => return Ok(()),
+    };
+    Err(AccessDenied(format!(
+        "@{operation:?} denied: the anonymous viewer may not write `{entity_type}` rows; {line} on `{entity_type}` allows it"
+    )))
 }
 
 /// Schema-derived policy table, `entity name -> its four directives`. Built

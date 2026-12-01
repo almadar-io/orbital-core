@@ -589,6 +589,7 @@ pub struct ParkedScope {
     _asker: Option<crate::kernel::AskerGuard>,
     _session: Option<crate::kernel::SessionGuard>,
     _identity: Option<crate::kernel::RunIdentityGuard>,
+    _program: Option<crate::effects::executor::ProgramStepScope>,
 }
 
 /// Who asked for a deferred key: the client and session of the dispatch that deferred it.
@@ -607,6 +608,9 @@ pub struct Requester {
     pub store_frame: Option<String>,
     /// Who the dispatch that made the ask steps as (EXEC-FIELD-3): its completion starts as it.
     pub(crate) identity: Option<Arc<crate::kernel::RunIdentity>>,
+    /// The ask was made by a program-session step (a viewerless tick, an inbound hook, a boot trait's step): its
+    /// completion continues that step as one, never as the anonymous viewer (EXEC-FIELD-3, EXEC-FIELD-4).
+    pub(crate) program_step: bool,
 }
 
 /// Each deferred key's requester, whether the key is a stream (kept until a new ask reuses the key), and the lineage
@@ -722,11 +726,12 @@ impl DispatchScope {
             _ => None,
         };
         let identity = self.kernel.upgrade().and_then(|kernel| kernel.ask_identity(key));
-        let same = session == self.requester.session && asker.is_none() && self.requester.store_frame.is_none() && identity.as_ref().map(Arc::as_ptr) == self.requester.identity.as_ref().map(Arc::as_ptr);
+        let program_step = self.kernel.upgrade().is_some_and(|kernel| kernel.ask_by_program_step(key));
+        let same = session == self.requester.session && asker.is_none() && self.requester.store_frame.is_none() && program_step == self.requester.program_step && identity.as_ref().map(Arc::as_ptr) == self.requester.identity.as_ref().map(Arc::as_ptr);
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id: self.requester.client_id.clone(), session, lineage: self.requester.lineage.clone(), asker, store_frame: None, identity })
+        Arc::new(Requester { client_id: self.requester.client_id.clone(), session, lineage: self.requester.lineage.clone(), asker, store_frame: None, identity, program_step })
     }
 
     /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
@@ -780,7 +785,21 @@ enum TurnReport {
     StorePass(crate::kernel::owners::PassCall),
     /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits for the result.
     Viewer(Box<ViewerTurn>),
+    /// A unit another owner called this kernel for, driven through bounded turns (P-058 L2).
+    Called(Box<CalledEnd>),
+    /// A host's answer's route, driven through bounded turns (P-058 L3).
+    #[allow(dead_code)]
+    Completion(Box<CompletionEnd>),
 }
+
+/// What a called unit's turns keep for its end: its caller, answered with what the unit did.
+struct CalledEnd {
+    answer: crate::kernel::owners::CalledAnswer,
+}
+
+/// What a completion's turns keep for its end (P-058 L3 fills it).
+#[allow(dead_code)]
+struct CompletionEnd;
 
 /// What a viewer's dispatch keeps across its turns: where its result goes, and the thread state each turn runs in.
 struct ViewerTurn {
@@ -832,6 +851,11 @@ impl HeldTurn {
                 }
             },
             TurnReport::Viewer(turn) => turn.reply.send(result),
+            TurnReport::Called(end) => {
+                let CalledEnd { answer } = *end;
+                answer.finish(result);
+            }
+            TurnReport::Completion(_) => {}
         }
     }
 }
@@ -855,6 +879,8 @@ impl TurnReport {
             TurnReport::Owned { site, event } => format!("{}:{event}", site.trait_name),
             TurnReport::StorePass(call) => format!("store-pass:{}", call.0.key()),
             TurnReport::Viewer(turn) => format!("viewer:{}", turn.thread.session.as_deref().or(turn.thread.asker.as_deref()).unwrap_or("program")),
+            TurnReport::Called(end) => format!("called:{}", end.answer.what()),
+            TurnReport::Completion(_) => "completion".to_string(),
         }
     }
 }
@@ -983,7 +1009,8 @@ impl KernelCompletionSink {
         let session = parked.requester.session.as_ref().map(|session| kernel.enter_session(session));
         let asker = parked.requester.asker.is_some().then(|| kernel.enter_asker(parked.requester.asker.clone()));
         let identity = parked.requester.identity.clone().map(|identity| kernel.enter_run_identity(identity));
-        Some(ParkedScope { _asker: asker, _session: session, _identity: identity })
+        let program = parked.requester.program_step.then(crate::effects::executor::ProgramStepScope::enter);
+        Some(ParkedScope { _asker: asker, _session: session, _identity: identity, _program: program })
     }
 
     /// A held completion's run, made by its runner: told as a completion this sink dispatched is told.
@@ -1013,6 +1040,7 @@ impl KernelCompletionSink {
             asker: None,
             store_frame: None,
             identity: None,
+            program_step: false,
         }))
     }
 
@@ -1214,6 +1242,17 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
         };
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
         crate::resumable::drive_concurrent(kernel, progress, &answer)
+    }
+
+    /// A called unit driven one bounded turn at a time in the same scope as [`Self::run_called`]: one that waits on a store
+    /// call parks there, and its caller is answered when its run ends (P-058 L2).
+    fn drive_called(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, caller: Option<&crate::kernel::owners::HostHandle>, called: crate::kernel::owners::CalledAnswer) {
+        let scope = match caller.and_then(|handle| handle.downcast_ref::<CallerHandle>()) {
+            Some(caller) => self.borrowed(caller),
+            None => self.scope(Arc::new(Requester::default())),
+        };
+        let held = HeldTurn { scope, end: Some(TurnReport::Called(Box::new(CalledEnd { answer: called }))), kernel: self.kernel.clone(), done: Arc::clone(&self.done) };
+        self.turn(kernel, progress, held);
     }
 
     /// The dispatch that deferred `key` has not ended, a dispatch parked on it without the lane is still parked, or a
@@ -1446,7 +1485,7 @@ fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Ar
     if requester.session.is_none() || !kernel.program_wide(&site.trait_name) {
         return requester;
     }
-    Arc::new(Requester { client_id: requester.client_id.clone(), session: None, lineage: requester.lineage.clone(), asker: requester.asker.clone().or_else(|| requester.session.clone()), store_frame: requester.store_frame.clone(), identity: requester.identity.clone() })
+    Arc::new(Requester { client_id: requester.client_id.clone(), session: None, lineage: requester.lineage.clone(), asker: requester.asker.clone().or_else(|| requester.session.clone()), store_frame: requester.store_frame.clone(), identity: requester.identity.clone(), program_step: requester.program_step })
 }
 
 impl KernelCompletionSink {
@@ -1525,6 +1564,8 @@ impl KernelCompletionSink {
         let _asker = requester.asker.is_some().then(|| kernel.enter_asker(requester.asker.clone()));
         // It starts as the dispatch that made the ask (EXEC-FIELD-3), whoever the session is signed in as now.
         let _identity = requester.identity.clone().map(|identity| kernel.enter_run_identity(identity));
+        // The completion of a program-session step's ask continues that step as one (EXEC-FIELD-3).
+        let _program = requester.program_step.then(crate::effects::executor::ProgramStepScope::enter);
         let scope = self.scope(requester.clone());
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
         let delivered = kernel.dispatch_route(site, key, event, payload, failed, &answer);
@@ -1716,7 +1757,7 @@ mod tests {
             kernel: std::sync::Weak::new(),
             ended: Arc::default(),
             owners: Arc::default(),
-            requester: Arc::new(Requester { client_id: Some("c".to_string()), session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None, identity: None }),
+            requester: Arc::new(Requester { client_id: Some("c".to_string()), session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None, identity: None, program_step: false }),
             requesters: Default::default(),
             opened: Default::default(),
             ends: true,
@@ -1754,8 +1795,27 @@ mod tests {
         assert_eq!(next.asker, None);
     }
 
+    // G-CROSS-922: a store driver steps with no viewer (EXEC-STORE-4). Were its completions to step for the viewer whose
+    // request asked, a stale @user would be re-read through the very read the driver is answering, and wait on itself.
+    #[test]
+    fn a_store_legs_ask_made_in_a_viewer_dispatch_has_no_asker() {
+        let key = crate::resumable::host_call_key(None, "RowsHttp", "store-9", "send");
+        let next = scope_of(Some("viewer-4"), None).requester_of_ask(&key, Some("store-9".to_string()));
+        assert_eq!(next.session, None);
+        assert_eq!(next.asker, None);
+        assert_eq!(next.store_frame.as_deref(), Some("store-9"));
+    }
+
+    #[test]
+    fn edge_a_store_legs_ask_made_by_a_completion_stepping_for_a_viewer_has_no_asker() {
+        let key = crate::resumable::host_call_key(None, "RowsHttp", "store-9", "read");
+        let mut scope = scope_of(None, Some("viewer-5"));
+        scope.requester = Arc::new(Requester { store_frame: Some("store-9".to_string()), ..(*scope.requester).clone() });
+        assert_eq!(scope.requester_of_ask(&key, Some("store-9".to_string())).asker, None);
+    }
+
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {
-        Requester { client_id: None, session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None, identity: None }
+        Requester { client_id: None, session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from), store_frame: None, identity: None, program_step: false }
     }
 
     // A session whose viewer a program-session ask is still running for is not quiet: freeing it would drop the identity
@@ -2022,15 +2082,22 @@ mod tests {
         (Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, asked)
     }
 
+    /// The anonymous viewer as a step reads it: stamped with the kernel's `roster` fact (these programs keep none).
     fn anonymous() -> Value {
         Value::object(ValueMap::from_iter([
             ("id".into(), Value::String("anonymous".into())),
             ("role".into(), Value::String("anonymous".into())),
+            ("roster".into(), Value::Bool(false)),
         ]))
     }
 
     fn viewer(id: &str) -> Value {
         Value::object(ValueMap::from_iter([("id".into(), Value::String(id.to_string().into()))]))
+    }
+
+    /// [`viewer`] as a step reads it once bound: stamped with the kernel's `roster` fact (these programs keep none).
+    fn viewer_read(id: &str) -> Value {
+        Value::object(ValueMap::from_iter([("id".into(), Value::String(id.to_string().into())), ("roster".into(), Value::Bool(false))]))
     }
 
     #[test]
@@ -2048,7 +2115,7 @@ mod tests {
         let (event, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(event, "DONE");
         assert_eq!(client.as_deref(), Some("tab-1"));
-        assert_eq!(ran_as, Some(viewer("ada")), "the deferring session's identity");
+        assert_eq!(ran_as, Some(viewer_read("ada")), "the deferring session's identity");
         complete_on_a_thread(&sink, "k1", "AGAIN").join().expect("k1 again");
         let (_, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!((client, ran_as), (None, Some(anonymous())), "control: a finite key's requester is used once");
@@ -2086,7 +2153,7 @@ mod tests {
         std::thread::spawn(move || completing.complete(&at, "k1", Ok(exited(0.0)))).join().expect("k1");
         let (event, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!((event.as_str(), client.as_deref()), ("DONE", Some("tab-1")));
-        assert_eq!(ran_as, Some(viewer("ada")), "the asking session's identity, not the program session's");
+        assert_eq!(ran_as, Some(viewer_read("ada")), "the asking session's identity, not the program session's");
     }
 
     /// A page trait `Panel` (routed, one instance per session) sends `GO` to the program-wide `Bg`, which parks on a keyed
@@ -2435,7 +2502,7 @@ mod tests {
         for _ in 0..2 {
             complete_on_a_thread(&sink, "s1", "MSG").join().expect("s1");
             let (_, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
-            assert_eq!((client.as_deref(), ran_as), (Some("tab-1"), Some(viewer("ada"))));
+            assert_eq!((client.as_deref(), ran_as), (Some("tab-1"), Some(viewer_read("ada"))));
         }
     }
 
@@ -2766,5 +2833,83 @@ mod tests {
         for seen in chain.seen_while_delivering.lock().iter() {
             assert!(!seen.is_empty(), "a completion in delivery is still an open call: {seen:?}");
         }
+    }
+
+    /// A program with an `[identity]` entity whose page trait `Bg` persists a `Note` (no write rule) when its keyed ask
+    /// completes; the kernel's store answers its row asks; what `Bg` was refused in each completion it ran.
+    #[allow(clippy::type_complexity)]
+    fn writing_completion_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, Arc<crate::entity_source::InMemoryEntityCache>, std::sync::mpsc::Receiver<Vec<String>>) {
+        use crate::config::KernelConfig;
+        use crate::entity_source::{EntitySource, InMemoryEntityCache};
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let cache = Arc::new(InMemoryEntityCache::new());
+        let config = KernelConfig {
+            service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+            ..KernelConfig::default()
+        };
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config));
+        kernel
+            .register_schema(from_json_value(&serde_json::json!({
+                "name": "App", "typeContractVersion": 1,
+                "orbitals": [{
+                    "name": "People",
+                    "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": []
+                }, {
+                    "name": "Jobs",
+                    "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] },
+                    "traits": [{ "name": "Bg", "linkedEntity": "Note",
+                        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                            { "from": "idle", "to": "idle", "event": "DONE", "effects": [["persist", "create", "Note", { "id": "n1", "body": "x" }]] }] } }],
+                    "pages": [{ "name": "Jobs", "path": "/jobs", "traits": [{ "ref": "Bg" }] }]
+                }]
+            }))
+            .expect("a program"))
+            .expect("registered");
+        let store = cache.clone();
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
+            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+        });
+        let (told, ran) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, _, _, _, result| {
+            let _ = told.lock().send(result.map(|outcomes| bg_refusals(&outcomes)).unwrap_or_else(|error| vec![error.to_string()]));
+        });
+        (Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, cache, ran)
+    }
+
+    /// EXEC-FIELD-3/-4: a keyed ask a program-session step made (a viewerless tick, an inbound hook) completes as a
+    /// program-session step, so its write is the program's, not the anonymous viewer's.
+    #[test]
+    fn a_program_steps_ask_completes_as_a_program_step_and_its_write_is_the_programs() {
+        let (sink, _kernel, cache, ran) = writing_completion_sink();
+        {
+            let _step = crate::effects::executor::ProgramStepScope::enter();
+            let scope = sink.begin_dispatch();
+            assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        }
+        complete_bg(&sink, "k1".to_string());
+        let refused = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert!(refused.is_empty(), "the program step's completion was refused nothing: {refused:?}");
+        assert!(crate::entity_source::EntitySource::find(&*cache, "Note", "n1").unwrap().is_some(), "the program step's completion wrote the row");
+    }
+
+    #[test]
+    fn control_an_anonymous_viewers_ask_completes_as_that_viewer_and_its_write_is_refused() {
+        let (sink, kernel, cache, ran) = writing_completion_sink();
+        {
+            let _session = kernel.enter_session("tab-1");
+            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        }
+        complete_bg(&sink, "k1".to_string());
+        let refused = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert!(
+            refused.iter().any(|error| error.contains("the anonymous viewer may not write `Note` rows")),
+            "the signed-out viewer's completion is refused by EXEC-FIELD-4, not by a host that never answered: {refused:?}"
+        );
+        assert!(crate::entity_source::EntitySource::find(&*cache, "Note", "n1").unwrap().is_none(), "a signed-out viewer's completion writes nothing no `anyone` opens");
     }
 }

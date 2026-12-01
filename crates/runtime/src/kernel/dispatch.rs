@@ -11,10 +11,26 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<ProcessEventResult, KernelError> {
+        self.contain_dispatch(move || self.process_event_uncontained(trait_name, entity_id, event_name, payload))
+    }
+
+    fn process_event_uncontained(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<ProcessEventResult, KernelError> {
         if let Some(owner) = self.session_owner() {
             return owner.process_event(trait_name, entity_id, event_name, payload);
         }
         let _lane = self.enter_lane(None)?;
+        let _restore = self.restore_on_crash(_lane.is_outermost());
+        // It steps as who it started as (EXEC-FIELD-3), so its writes know whether that is the anonymous viewer (EXEC-FIELD-4).
+        let _identity = self
+            .run_identity()
+            .is_none()
+            .then(|| self.enter_run_identity(self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref()))));
         self.process_event_in_dispatch(trait_name, entity_id, event_name, Arc::new(payload), None, false)
             .map_err(Fault::into_kernel)
     }
@@ -314,6 +330,7 @@ impl RuntimeKernel {
                     entity_id: entity_id.to_string(),
                     from: current_state,
                     to: new_state,
+                    session: self.thread_session(),
                 });
                 return Err(Fault::Suspended);
             }

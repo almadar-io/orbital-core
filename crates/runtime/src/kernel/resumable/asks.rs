@@ -355,14 +355,21 @@ impl std::fmt::Display for OwnerLabel {
 /// The program's key a [`host_call_key`] carries. A key the kernel did not scope (one a host made itself) is
 /// returned as it stands.
 pub fn program_call_key(host_key: &str) -> &str {
+    host_call_parts(host_key).map_or(host_key, |(_, key)| key)
+}
+
+/// The session (empty for the program session), trait and row a [`host_call_key`] names, and the program's key; `None`
+/// for a key the kernel did not scope.
+pub(crate) fn host_call_parts(host_key: &str) -> Option<([&str; 3], &str)> {
+    let mut parts = [""; 3];
     let mut rest = host_key;
-    for _ in 0..3 {
-        let Some((len, tail)) = rest.split_once(':') else { return host_key };
-        let Ok(len) = len.parse::<usize>() else { return host_key };
-        let Some(after) = tail.get(len..) else { return host_key };
-        rest = after;
+    for part in &mut parts {
+        let (len, tail) = rest.split_once(':')?;
+        let len = len.parse::<usize>().ok()?;
+        *part = tail.get(..len)?;
+        rest = tail.get(len..)?;
     }
-    rest
+    Some((parts, rest))
 }
 
 /// The session of the step that made a [`host_call_key`] ask: `Some(None)` for the program session, `Some(Some(session))`

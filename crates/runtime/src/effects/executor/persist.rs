@@ -133,7 +133,35 @@ impl EffectExecutor {
                 PersistOperation::Create => policies.declared_defaults.clone(),
                 _ => Vec::new(),
             },
+            open_to_anyone: match operation {
+                PersistOperation::Create => policies.create_anyone,
+                PersistOperation::Upsert => policies.create_anyone && policies.update_anyone,
+                PersistOperation::Update => policies.update_anyone,
+                PersistOperation::Delete => policies.delete_anyone,
+                PersistOperation::Read => true,
+            },
+            declared: true,
         }
+    }
+
+    /// EXEC-FIELD-4, before any other check of a write: the anonymous viewer's own step is refused a write no
+    /// `@<op> anyone` opens. The declared seed writer is the program seeding, as a program-session step is the program.
+    pub(super) fn check_anonymous(
+        operation: PersistOperation,
+        scope: &PersistScope,
+        ctx: &BindingContext,
+        entity_type: &str,
+        code: &mut Option<ServerEffectCode>,
+    ) -> Result<(), String> {
+        crate::entity_access::check_anonymous_write(
+            operation,
+            scope.open_to_anyone,
+            scope.declared && crate::entity_access::keeps_roster(&ctx.user),
+            ProgramStepScope::active() || SeedWriteScope::active(),
+            crate::kernel::RunIdentity::stepping_unbound(),
+            entity_type,
+        )
+        .map_err(|denied| Self::refused(denied, code))
     }
 
     /// `data` with each of `defaults` it does not carry (absent or `null`) set to its declared value.
@@ -550,6 +578,11 @@ impl EffectExecutor {
     ) -> EffectResult {
         if let Some(persistence) = &self.persistence {
             let scope = self.persist_scope(entity_type, operation);
+            let mut refused = None;
+            if let Err(denial) = Self::check_anonymous(operation, &scope, ctx, entity_type, &mut refused) {
+                self.log_store_failure("Persist", entity_type, &denial);
+                return EffectResult::failed(effect, &denial).with_code(ServerEffectCode::Denied);
+            }
             let data = Self::with_declared_defaults(Self::without_intrinsic(resolved_data, &scope.intrinsic), &scope.defaults);
             let data = match self.with_derived(
                 persistence.as_ref(),

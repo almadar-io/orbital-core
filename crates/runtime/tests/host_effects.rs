@@ -2557,6 +2557,31 @@ mod access_check_effects {
         );
     }
 
+    /// EXEC-FIELD-4 through `access-check`: in a program with an `[identity]` entity, a null identity (the signed-out
+    /// viewer) may write only what `@<op> anyone` opens, as a persist would find.
+    #[test]
+    fn a_null_identity_may_write_only_what_anyone_opens_in_a_program_with_an_identity_entity() {
+        let mut program = serde_json::to_value(schema(check("Open", "create", "u9", Json::Null))).unwrap();
+        program["orbitals"][0]["auxiliaryEntities"] = json!([
+            { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            { "name": "Open", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
+            { "name": "Form", "persistence": "runtime", "access_waivers": { "create_anyone": true },
+                "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] }
+        ]);
+        let run_check = |effect: Json| {
+            let mut program = program.clone();
+            program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([effect]);
+            run_on(EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap(), go(None), |request| panic!("asked {request:?}")).0
+        };
+        assert_eq!(payload_of(&run_check(check("Open", "create", "u9", Json::Null)), "OK"), json!({ "allowed": false }));
+        assert_eq!(payload_of(&run_check(check("Form", "create", "u9", Json::Null)), "OK"), json!({ "allowed": true }));
+        assert_eq!(
+            payload_of(&run_check(check("Open", "create", "u9", json!({ "id": "anonymous" }))), "OK"),
+            json!({ "allowed": true }),
+            "control: a named identity row is a signed-in subject, whatever its id"
+        );
+    }
+
     #[test]
     fn the_request_bindings_resolve_before_the_check() {
         let effect = json!(["access-check",

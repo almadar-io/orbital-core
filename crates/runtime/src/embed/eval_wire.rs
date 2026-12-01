@@ -45,6 +45,20 @@ pub struct EvalContextWire {
     /// Local bindings (`@name`), as a `let` would bind them.
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject", optional))]
     pub locals: Option<serde_json::Map<String, serde_json::Value>>,
+    /// No identity is bound for the step: `@user` is the anonymous viewer the kernel binds, whatever `user` says.
+    pub unbound: bool,
+    /// The write rule of the entity a mutation check is asked for (EXEC-FIELD-4); absent, no anonymous-viewer rule.
+    pub write_rule: Option<WriteRuleWire>,
+}
+
+/// What a mutation check needs to apply EXEC-FIELD-4: whether `@<op> anyone` opens the operation, and the kernel's
+/// `@user.roster` fact (the program keeps an `[identity]` roster).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WriteRuleWire {
+    pub open_to_anyone: bool,
+    pub roster: bool,
 }
 
 impl EvalContextWire {
@@ -59,7 +73,9 @@ impl EvalContextWire {
         if let Some(config) = self.config {
             builder = builder.config(config);
         }
-        if let Some(user) = self.user {
+        if self.unbound {
+            builder = builder.user(orbital_core_base::viewer::anonymous_user());
+        } else if let Some(user) = self.user {
             builder = builder.user(user);
         }
         if let Some(theme) = self.current_theme {
@@ -374,10 +390,15 @@ pub fn check_mutation_json(
         MutationOpWire::Update => PersistOperation::Update,
         MutationOpWire::Delete => PersistOperation::Delete,
     };
-    let ctx = context_of(bindings_json)?;
+    let wire = parse::<EvalContextWire>(bindings_json, "context")?;
+    let rule = wire.write_rule.unwrap_or_default();
+    let unbound = wire.unbound;
+    let ctx = wire.into_context()?;
     let row: Value = parse(row_json, "row")?;
     let policy = optional_value(policy_json, "policy")?;
-    let verdict = match check_mutation_access(operation, &row, policy.as_ref(), &ctx, entity_type) {
+    let checked = crate::entity_access::check_anonymous_write(operation, rule.open_to_anyone, rule.roster, false, unbound, entity_type)
+        .and_then(|()| check_mutation_access(operation, &row, policy.as_ref(), &ctx, entity_type));
+    let verdict = match checked {
         Ok(()) => MutationVerdictWire {
             allowed: true,
             message: None,
@@ -949,5 +970,31 @@ mod field_update_wire_tests {
         assert!(refused["message"].as_str().unwrap().contains("Member.teamId"));
         assert_eq!(verdict(json!({ "teamId": "t9" }), true)["allowed"], json!(true));
         assert_eq!(verdict(json!({ "teamId": "", "name": "A" }), false)["allowed"], json!(true), "control: an unchanged server field is not asked");
+    }
+}
+
+#[cfg(test)]
+mod anonymous_write_wire_tests {
+    use super::check_mutation_json;
+    use serde_json::{json, Value as Json};
+
+    fn allowed(unbound: bool, open_to_anyone: bool) -> bool {
+        let bindings = json!({ "user": { "id": "anonymous" }, "unbound": unbound,
+            "writeRule": { "openToAnyone": open_to_anyone, "roster": true } });
+        let row = json!({ "id": "m1", "sender": "anonymous" });
+        let policy = json!(["=", "@entity.sender", "@user.id"]);
+        let verdict: Json = orbital_core_base::json_value::from_json_str(
+            &check_mutation_json("create", &bindings.to_string(), &row.to_string(), Some(&policy.to_string()), "Message").unwrap(),
+        )
+        .unwrap();
+        verdict["allowed"].as_bool().unwrap()
+    }
+
+    /// EXEC-FIELD-4 through the host wire: the same rule a kernel persist applies.
+    #[test]
+    fn the_wire_refuses_the_unbound_viewer_a_write_no_anyone_opens() {
+        assert!(!allowed(true, false), "the anonymous viewer satisfies the owner predicate, and is still refused");
+        assert!(allowed(true, true), "`@create anyone` opens it");
+        assert!(allowed(false, false), "control: a bound subject whose id is \"anonymous\" is not the anonymous viewer");
     }
 }

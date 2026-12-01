@@ -71,9 +71,60 @@ impl LockPath {
     }
 }
 
-/// A program's lock path counts, one running total per [`LockPath`].
+/// Where a [`LockPath::ForeignStep`] came from (P-058 L0), so each later slice proves its own zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForeignStepReason {
+    /// A child run of EXEC-CONC-1a.
+    Child,
+    /// A host's answer run as an owner's mailbox message.
+    CompletionRow,
+    /// A store frame's message stepping the program's state.
+    FrameProgram,
+    /// A store frame's message stepping a row another kernel owns.
+    FrameRow,
+    /// The program's tick pass.
+    ProgramTick,
+    /// Any other turn on the program's kernel: a host's thread.
+    ProgramHost,
+    /// Any other turn on a scheduler kernel.
+    RowKernel,
+    /// A dispatch nested in place (its kernel's lane re-entered).
+    Nested,
+    /// A store driver's pass run in place on its asker's thread.
+    HeldLane,
+}
+
+impl ForeignStepReason {
+    pub(crate) const ALL: [ForeignStepReason; 9] = [
+        ForeignStepReason::Child,
+        ForeignStepReason::CompletionRow,
+        ForeignStepReason::FrameProgram,
+        ForeignStepReason::FrameRow,
+        ForeignStepReason::ProgramTick,
+        ForeignStepReason::ProgramHost,
+        ForeignStepReason::RowKernel,
+        ForeignStepReason::Nested,
+        ForeignStepReason::HeldLane,
+    ];
+
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            ForeignStepReason::Child => "lockPathForeignChild",
+            ForeignStepReason::CompletionRow => "lockPathForeignCompletionRow",
+            ForeignStepReason::FrameProgram => "lockPathForeignFrameProgram",
+            ForeignStepReason::FrameRow => "lockPathForeignFrameRow",
+            ForeignStepReason::ProgramTick => "lockPathForeignProgramTick",
+            ForeignStepReason::ProgramHost => "lockPathForeignProgramHost",
+            ForeignStepReason::RowKernel => "lockPathForeignRowKernel",
+            ForeignStepReason::Nested => "lockPathForeignNested",
+            ForeignStepReason::HeldLane => "lockPathForeignHeldLane",
+        }
+    }
+}
+
+/// A program's lock path counts, one running total per [`LockPath`] and one per [`ForeignStepReason`].
 #[derive(Default)]
-pub(crate) struct LockPathCounts([std::sync::atomic::AtomicU64; 4]);
+pub(crate) struct LockPathCounts([std::sync::atomic::AtomicU64; 4], [std::sync::atomic::AtomicU64; 9]);
 
 impl LockPathCounts {
     pub(crate) fn note(&self, site: LockPath) {
@@ -82,6 +133,16 @@ impl LockPathCounts {
 
     pub(crate) fn count(&self, site: LockPath) -> u64 {
         self.0[site as usize].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A foreign step, counted in the total and under its reason.
+    pub(crate) fn note_foreign(&self, reason: ForeignStepReason) {
+        self.note(LockPath::ForeignStep);
+        self.1[reason as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn foreign_count(&self, reason: ForeignStepReason) -> u64 {
+        self.1[reason as usize].load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

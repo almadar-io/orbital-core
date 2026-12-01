@@ -545,8 +545,9 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 424: plus `FrameDelta.identity` (`Option<FrameIdentity>`, 16 bytes, the client identity mirror, EXEC-IDENTITY-4).
     // 448: a route mount names its route (`EventRequest.route`, EXEC-SEED-7).
     // 496: a request names the orbitals it releases and its crumb (`EventRequest.unmount`, `EventRequest.crumb`).
-    assert_eq!(size_of::<ServerProgress>(), 496, "ServerProgress");
-    assert_eq!(size_of::<ServerProgressWire>(), 496, "ServerProgressWire");
+    // 504: a frame delta names its record's epoch (`FrameDelta.epoch`, one box, sent only to frame protocol 2; K5).
+    assert_eq!(size_of::<ServerProgress>(), 504, "ServerProgress");
+    assert_eq!(size_of::<ServerProgressWire>(), 504, "ServerProgressWire");
     // 704: a dispatch continuation keeps the rows the host has answered for it (`ReadCache`, one `Arc`: a row is asked
     // once) (its viewer, one `Arc`, is gone: `@user` is the session's bound identity, EXEC-IDENTITY-1). 712: plus the
     // transition its suspended step committed (one `Box`, G-CROSS-259). 720: plus the store ask it is parked on and its

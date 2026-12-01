@@ -24,6 +24,10 @@ pub(super) struct PersistScope {
     pub(super) create_server: Option<String>,
     /// The declared defaults a `persist create` stores for the fields it does not pass; empty for every other operation.
     pub(super) defaults: Vec<(String, Value)>,
+    /// `@<op> anyone` opens this operation to the anonymous viewer (an upsert needs create and update).
+    pub(super) open_to_anyone: bool,
+    /// The kernel's access table holds the entity: only a declared entity's write is under EXEC-FIELD-4.
+    pub(super) declared: bool,
 }
 
 /// One evaluated persist, ready to be sent to the store as a conditional write.

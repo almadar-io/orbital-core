@@ -50,6 +50,21 @@ pub struct KernelConfig {
     /// The evaluation steps one unit (a trait's step, a render, a repaint pass) may take before it fails: a serving
     /// host sets [`SERVED_STEP_BUDGET`]; every other run keeps the default, [`COMMAND_LINE_STEP_BUDGET`].
     pub step_budget: u64,
+
+    /// What registration does with the program check at load (EXEC-LOAD-3); [`LoadCheck::Report`] by default.
+    pub load_check: LoadCheck,
+}
+
+/// What registration does with a program's check at load (EXEC-LOAD-3, `kernel/load_check.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoadCheck {
+    /// No check runs.
+    Off,
+    /// Each finding is logged at warn and counted (`loadCheckFindings`); the program registers as before.
+    #[default]
+    Report,
+    /// A program with a finding is refused (`KernelError::LoadRefused`, every finding in it) and nothing of it is loaded.
+    Enforce,
 }
 
 /// A served program's unit budget (owner 2026-12-01): the heaviest served unit measured took 4,249 steps.
@@ -82,6 +97,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("unit", &self.unit)
             .field("runtime_rows_in_kernel", &self.runtime_rows_in_kernel)
             .field("step_budget", &self.step_budget)
+            .field("load_check", &self.load_check)
             .finish()
     }
 }
@@ -100,6 +116,7 @@ impl Default for KernelConfig {
             unit: None,
             runtime_rows_in_kernel: false,
             step_budget: COMMAND_LINE_STEP_BUDGET,
+            load_check: LoadCheck::default(),
         }
     }
 }

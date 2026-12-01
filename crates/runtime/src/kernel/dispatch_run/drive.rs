@@ -163,7 +163,7 @@ impl RuntimeKernel {
             }
             // The step committed its transition when it suspended: the replay takes the state it left from this slot
             // while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256).
-            *self.suspended_commit.write() = c.run.provisional.take().map(|p| *p);
+            *self.suspended_commit.write() = c.run.provisional.take().and_then(|p| p.reach());
             let journal = std::mem::take(&mut c.journal);
             let (result, end) =
                 self.io
@@ -174,7 +174,7 @@ impl RuntimeKernel {
             let committed = self.suspended_commit.write().take();
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
             match committed {
-                Some(commit) if suspended => c.run.provisional = Some(Box::new(commit)),
+                Some(commit) if suspended => c.run.provisional = Some(Box::new(self.park_commit(commit))),
                 Some(unreached) => self.return_unmoved(&unreached),
                 None => {}
             }

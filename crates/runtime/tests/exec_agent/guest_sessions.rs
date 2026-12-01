@@ -3619,4 +3619,242 @@ mod guest_named_session {
             outcomes(&got).iter().map(|o| (o["ownerId"].as_str().unwrap_or_default().to_string(), o["crossing"].as_bool())).collect();
         assert_eq!(moved, [("session:s2".to_string(), Some(false)), ("session:s1".to_string(), Some(false))], "{got}");
     }
+
+    /// [`session_guest`] with `Tag` on the route page `/items/:id`: its `INIT` keeps the `id` it is handed, `CLEAR` empties it.
+    fn routed_guest() -> serde_json::Value {
+        let mut program = session_guest();
+        let orbital = &mut program["orbitals"][0];
+        orbital["entity"]["fields"].as_array_mut().unwrap().push(json!({ "name": "tag", "type": "string" }));
+        orbital["traits"].as_array_mut().unwrap().push(json!(
+            { "name": "Tag", "linkedEntity": "Cell",
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.tag", "@payload.id"]] },
+                  { "from": "idle", "to": "idle", "event": "CLEAR", "effects": [["set", "@entity.tag", ""]] }
+              ] } }
+        ));
+        orbital["pages"].as_array_mut().unwrap().push(json!({ "name": "Item", "path": "/items/:id", "traits": [{ "ref": "Tag" }] }));
+        program
+    }
+
+    /// A client's request for `session` (EXEC-DIST-9): its payload, `mount` and `route` read from the step's payload.
+    fn request(address: &str, session: &str) -> serde_json::Value {
+        json!(["program/dispatch", address, "@payload.body", {
+            "guest": "@entity.guest", "emit": emit(), "session": session, "request": true, "mount": "@payload.mount", "route": "@payload.route"
+        }])
+    }
+
+    fn end(session: &str) -> serde_json::Value {
+        json!(["program/dispatch", "", {}, { "guest": "@entity.guest", "emit": emit(), "session": session, "end": true }])
+    }
+
+    /// Run the opener's `event` with `step` as its payload (`body` the request's payload, `{}` when not given).
+    fn send(kernel: &RuntimeKernel, event: &str, mut step: serde_json::Value) -> serde_json::Value {
+        if step.get("body").is_none() {
+            step["body"] = json!({});
+        }
+        kernel.dispatch("Opener", None, event, from_json_value(&step).unwrap()).unwrap();
+        entity(kernel)
+    }
+
+    fn first_to(after: &serde_json::Value) -> Option<String> {
+        outcomes(&after["got"]).first().and_then(|o| o["to"].as_str().map(str::to_string))
+    }
+
+    #[test]
+    fn g_cross_706_a_guest_request_for_a_session_never_mounted_is_refused_and_a_mount_sets_it_up() {
+        let kernel = named(serde_json::Value::Null, &[("STOP", request("G.Ticker.STOP", "s1")), ("MOUNT", request("", "s1"))]);
+        let refused = send(&kernel, "STOP", json!({}))["refused"].clone();
+        assert_eq!(refused["errors"][0], json!({ "code": "SESSION_ENDED", "trait": "Ticker", "event": "STOP" }), "{refused}");
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("SESSION_ENDED") && e.contains("never mounted")), "{refused}");
+        let mounted = send(&kernel, "MOUNT", json!({ "mount": [{ "trait": "Ticker", "event": "INIT" }], "route": "/home" }));
+        assert!(outcomes(&mounted["got"]).iter().any(|o| o["trait"] == "Ticker" && o["event"] == "INIT"), "{mounted}");
+        let served = send(&kernel, "STOP", json!({}));
+        let moved = outcomes(&served["got"]);
+        assert_eq!((moved[0]["to"].as_str(), moved[0]["ownerId"].as_str()), (Some("stopped"), Some("session:s1")), "{served}");
+    }
+
+    #[test]
+    fn g_cross_706_a_lone_lifecycle_request_sets_a_guest_session_up() {
+        let kernel = named(serde_json::Value::Null, &[("INIT", request("G.Ticker.INIT", "s1")), ("STOP", request("G.Ticker.STOP", "s1"))]);
+        assert!(send(&kernel, "INIT", json!({}))["refused"].is_null());
+        let served = send(&kernel, "STOP", json!({}));
+        assert!(served["refused"].is_null(), "{served}");
+        assert_eq!(first_to(&served).as_deref(), Some("stopped"), "{served}");
+    }
+
+    #[test]
+    fn g_cross_706_an_empty_mount_request_sets_a_guest_session_up_and_runs_nothing() {
+        let kernel = named(serde_json::Value::Null, &[("MOUNT", request("", "s1")), ("STOP", request("G.Ticker.STOP", "s1"))]);
+        let mounted = send(&kernel, "MOUNT", json!({ "mount": [] }));
+        assert!(mounted["refused"].is_null() && outcomes(&mounted["got"]).is_empty(), "{mounted}");
+        assert_eq!(first_to(&send(&kernel, "STOP", json!({}))).as_deref(), Some("stopped"));
+    }
+
+    #[test]
+    fn a_guest_request_for_an_ended_session_is_refused_until_a_mount_revives_it() {
+        let kernel = named(serde_json::Value::Null, &[
+            ("INIT", request("G.Ticker.INIT", "s1")),
+            ("STOP", request("G.Ticker.STOP", "s1")),
+            ("END", end("s1")),
+        ]);
+        send(&kernel, "INIT", json!({}));
+        let ended = send(&kernel, "END", json!({}));
+        assert!(ended["refused"].is_null() && outcomes(&ended["got"]).is_empty(), "{ended}");
+        let refused = send(&kernel, "STOP", json!({}))["refused"].clone();
+        assert_eq!(refused["errors"][0]["code"], "SESSION_ENDED", "{refused}");
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("ended")), "{refused}");
+        assert_eq!(first_to(&send(&kernel, "INIT", json!({}))).as_deref(), Some("idle"), "the mount revives the session");
+        assert_eq!(first_to(&send(&kernel, "STOP", json!({}))).as_deref(), Some("stopped"));
+    }
+
+    #[test]
+    fn a_tick_pass_named_for_an_ended_guest_session_steps_nothing_in_it() {
+        let kernel = named(serde_json::Value::Null, &[("INIT", request("G.Ticker.INIT", "s1")), ("END", end("s1")), ("TICK_S1", tick(Some("s1")))]);
+        send(&kernel, "INIT", json!({}));
+        send(&kernel, "END", json!({}));
+        let passes = [run(&kernel, "TICK_S1")["got"].clone(), run(&kernel, "TICK_S1")["got"].clone()];
+        assert!(passes.iter().all(|got| got["ran"] == json!([]) && outcomes(got).is_empty()), "{passes:?}");
+    }
+
+    fn tag(kernel: &RuntimeKernel) -> String {
+        let got = run(kernel, "READ")["got"].clone();
+        got["state"]["traits"]
+            .as_array()
+            .and_then(|all| all.iter().find(|t| t["trait"] == "Tag"))
+            .and_then(|t| t["entity"]["tag"].as_str().map(str::to_string))
+            .unwrap_or_else(|| panic!("no Tag row with a tag: {got}"))
+    }
+
+    // G-ORB-668: EXEC-DIST-18 through a guest request, on the host's own `request_payload`.
+    #[test]
+    fn a_guest_remount_naming_no_route_carries_the_params_its_session_opened_the_page_with_and_a_payload_key_wins() {
+        let kernel = named_with(routed_guest(), serde_json::Value::Null, &[
+            ("OPEN", request("", "s1")),
+            ("CLEAR", request("G.Tag.CLEAR", "s1")),
+            ("REMOUNT", request("G.Tag.INIT", "s1")),
+            ("READ", read(Some("s1"))),
+        ]);
+        send(&kernel, "OPEN", json!({ "mount": [{ "trait": "Tag", "event": "INIT" }], "route": "/items/7" }));
+        assert_eq!(tag(&kernel), "7", "the route mount runs with its route's params");
+        send(&kernel, "CLEAR", json!({}));
+        assert_eq!(tag(&kernel), "");
+        send(&kernel, "REMOUNT", json!({}));
+        assert_eq!(tag(&kernel), "7", "a remount naming no route carries the params the session opened its page with");
+        send(&kernel, "CLEAR", json!({}));
+        send(&kernel, "REMOUNT", json!({ "body": { "id": "9" } }));
+        assert_eq!(tag(&kernel), "9", "a key the payload carries wins");
+    }
+
+    #[test]
+    fn edge_a_request_or_an_end_names_its_session_and_a_route_needs_a_request() {
+        let kernel = named(serde_json::Value::Null, &[
+            ("NO_SESSION", json!(["program/dispatch", "G.Ticker.STOP", {}, { "guest": "@entity.guest", "emit": emit(), "request": true }])),
+            ("ROUTE_ONLY", json!(["program/dispatch", "G.Ticker.INIT", {}, { "guest": "@entity.guest", "emit": emit(), "session": "s1", "route": "/home" }])),
+        ]);
+        let refused = run(&kernel, "NO_SESSION")["refused"]["error"].to_string();
+        assert!(refused.contains("name its `session`"), "{refused}");
+        let refused = run(&kernel, "ROUTE_ONLY")["refused"]["error"].to_string();
+        assert!(refused.contains("need `request: true`"), "{refused}");
+    }
+}
+
+// EXEC-EVAL-13 on a guest: `program/open { stepBudget }` gives the guest's kernel its unit step budget, and kernel/step
+// runs a delivery's listen guard and `per` key on it, as the native cascade does.
+mod guest_step_budget {
+    use super::*;
+
+    fn map_len() -> serde_json::Value {
+        json!(["array/len", ["array/map", "@payload.items", ["fn", "x", ["+", "@x", 1]]]])
+    }
+
+    fn budgeted_guest() -> serde_json::Value {
+        let listener = |name: &str, edge: serde_json::Value| {
+            let mut listen = json!({ "event": "X", "triggers": "GOT", "source": { "kind": "trait", "trait": "Src" } });
+            for (key, value) in edge.as_object().unwrap() {
+                listen[key] = value.clone();
+            }
+            json!({ "name": name, "linkedEntity": "Cell", "listens": [listen],
+                    "stateMachine": { "states": [{ "name": "waiting", "isInitial": true }, { "name": "got" }],
+                                      "transitions": [{ "from": "waiting", "to": "got", "event": "GOT" }] } })
+        };
+        json!({
+            "name": "Budgeted",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Src", "linkedEntity": "Cell", "emits": [{ "event": "X" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "SEND" }] } },
+                    listener("Guarded", json!({ "guard": [">", map_len(), 0] })),
+                    listener("Keyed", json!({ "key": ["if", [">", map_len(), 0], "row-a", "row-b"] }))
+                ],
+                "pages": [{ "name": "Home", "path": "/home", "traits": [{ "ref": "Src" }] }]
+            }]
+        })
+    }
+
+    /// A guest opened with `budget` (none: its host's), whose `STEP` runs kernel/step of `listener`'s delivery with
+    /// `n` items in its payload.
+    fn stepped(budget: Option<u64>, listener: &str, n: usize) -> serde_json::Value {
+        let options = budget.map_or(json!({}), |budget| json!({ "stepBudget": budget }));
+        let kernel = opener_granted(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] },
+            { "from": "idle", "to": "idle", "event": "STEP", "effects": [
+                ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": listener, "from": "waiting", "delivery": { "at": 0 }, "payload": "@payload.body" }]]
+            ] }
+        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
+        let program: Value = from_json_value(&json!({ "program": budgeted_guest() })).unwrap();
+        kernel.dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        let body: Value = from_json_value(&json!({ "body": { "items": (0..n).collect::<Vec<usize>>() } })).unwrap();
+        kernel.dispatch("Opener", None, "STEP", body).unwrap();
+        entity(&kernel)["got"].clone()
+    }
+
+    #[test]
+    fn a_listen_guard_past_the_guests_step_budget_blocks_the_delivery_kernel_step_runs() {
+        let got = stepped(Some(1_000), "Guarded", 5_000);
+        assert_eq!((got["delivered"].as_bool(), got["fired"].as_bool()), (Some(false), Some(false)), "{got}");
+    }
+
+    #[test]
+    fn control_the_same_listen_guard_within_the_guests_budget_delivers() {
+        let got = stepped(Some(1_000), "Guarded", 10);
+        assert_eq!((got["delivered"].as_bool(), got["to"].as_str()), (Some(true), Some("got")), "{got}");
+    }
+
+    #[test]
+    fn control_a_guest_opened_with_no_step_budget_keeps_its_hosts() {
+        let got = stepped(None, "Guarded", 5_000);
+        assert_eq!(got["delivered"].as_bool(), Some(true), "{got}");
+    }
+
+    #[test]
+    fn a_per_key_past_the_guests_step_budget_refuses_the_delivery_kernel_step_runs() {
+        let got = stepped(Some(1_000), "Keyed", 5_000);
+        assert_eq!(got["delivered"].as_bool(), Some(false), "{got}");
+        assert_ne!(got["keyRequired"].as_bool(), Some(true), "the key did not resolve: {got}");
+    }
+
+    #[test]
+    fn control_the_same_per_key_within_the_guests_budget_names_its_row() {
+        let got = stepped(Some(1_000), "Keyed", 10);
+        assert_eq!((got["keyRequired"].as_bool(), got["key"].as_str()), (Some(true), Some("row-a")), "{got}");
+    }
+
+    #[test]
+    fn edge_a_step_budget_is_a_whole_number_above_zero() {
+        let kernel = opener(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", { "stepBudget": 0 }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] }
+        ]));
+        let program: Value = from_json_value(&json!({ "program": budgeted_guest() })).unwrap();
+        kernel.dispatch("Opener", None, "GO", program).unwrap();
+        let refused = entity(&kernel)["refused"]["error"].to_string();
+        assert!(refused.contains("`stepBudget`"), "{refused}");
+    }
 }

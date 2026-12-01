@@ -22,6 +22,8 @@ pub(crate) struct RunContext {
     called: bool,
     /// Who the run steps as, fixed when it starts (EXEC-FIELD-3); a called unit steps as its caller.
     identity: Arc<super::identity_session::RunIdentity>,
+    /// The keyed asks the run is parked on, held as its own until it resumes or is dropped.
+    asks: Option<super::identity_session::AskHold>,
 }
 
 impl std::fmt::Debug for RunContext {
@@ -71,13 +73,21 @@ impl RunContext {
         self.peak = Some(peak);
     }
 
+    pub(crate) fn hold_asks(&mut self, asks: Option<super::identity_session::AskHold>) {
+        self.asks = asks;
+    }
+
+    pub(crate) fn take_asks(&mut self) -> Option<super::identity_session::AskHold> {
+        self.asks.take()
+    }
+
     pub(crate) fn peak_key(&self) -> Option<(usize, u64)> {
         self.peak.as_ref().map(super::dispatch_run::DispatchPeak::key)
     }
 
     /// The context of a unit another owner called this kernel for: the caller's viewer and host scope.
     pub(crate) fn called(session: Option<Arc<str>>, asker: Option<Arc<str>>, host: Option<super::owners::HostHandle>, identity: Arc<super::identity_session::RunIdentity>) -> Self {
-        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host, called: true, identity }
+        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host, called: true, identity, asks: None }
     }
 
     pub(crate) fn is_called(&self) -> bool {
@@ -107,7 +117,7 @@ impl RuntimeKernel {
     pub(super) fn starting_context(&self) -> RunContext {
         let (session, asker) = (self.thread_session(), self.thread_asker());
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
-        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host: self.current_host_scope(), called: false, identity }
+        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host: self.current_host_scope(), called: false, identity, asks: None }
     }
 
     /// Step in `context` from this thread until the guard drops. A thread already in it (the one that started the
@@ -206,6 +216,7 @@ impl RuntimeKernel {
             identities: Arc::clone(&self.sessions.identities),
             themes: Arc::clone(&self.sessions.themes),
             pages: Arc::clone(&self.sessions.pages),
+            mounts: Arc::clone(&self.mount.read().sessions),
             #[cfg(feature = "wire-drivers")]
             sockets: Arc::clone(&self.tls),
         }

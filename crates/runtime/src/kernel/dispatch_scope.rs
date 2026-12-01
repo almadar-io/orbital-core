@@ -107,6 +107,7 @@ pub(super) struct SessionTables {
     pub(super) identities: Arc<RwLock<HashMap<String, super::identity_session::IdentityBinding>>>,
     pub(super) themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
     pub(super) pages: Arc<RwLock<HashMap<String, SessionPage>>>,
+    pub(super) mounts: super::SessionMounts,
     #[cfg(feature = "wire-drivers")]
     pub(super) sockets: Arc<super::tls_sockets::TlsSockets>,
 }
@@ -123,7 +124,7 @@ pub(super) struct SessionPage {
 /// Drop everything `session` owned. Answers the traits whose state it held and the rows it left waiting on a keyed
 /// ask, `(trait, row)`: an ended session's mark keeps both (EXEC-DIST-9).
 pub(super) fn drop_session_instances(tables: &SessionTables, session: &str) -> (std::collections::BTreeSet<String>, Vec<(String, String)>) {
-    let SessionTables { frames, carried, states, renders, composed, deadlines, repaint_seen, deferred_asks, removed_rows, identities, themes, pages, .. } = tables;
+    let SessionTables { frames, carried, states, renders, composed, deadlines, repaint_seen, deferred_asks, removed_rows, identities, themes, pages, mounts, .. } = tables;
     #[cfg(feature = "wire-drivers")]
     tables.sockets.end_session(session);
     deadlines.forget_session(session);
@@ -148,6 +149,7 @@ pub(super) fn drop_session_instances(tables: &SessionTables, session: &str) -> (
     identities.write().remove(session);
     themes.write().remove(session);
     pages.write().remove(session);
+    mounts.write().remove(&Some(Arc::<str>::from(session)));
     let mut held = std::collections::BTreeSet::new();
     states.write().retain_instances(|state| {
         let mine = state.entity_id.as_deref().is_some_and(|eid| eid.ends_with(&suffix));

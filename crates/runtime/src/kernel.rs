@@ -119,6 +119,10 @@ pub enum KernelError {
     /// A viewer's dispatch nested in place would have had to call another owner (EXEC-CONC-10, owner 2026-11-30 Q2).
     #[error("{0}")]
     NestedCrossing(owners::NestedCrossing),
+
+    /// The program failed its check at load under `LoadCheck::Enforce` (EXEC-LOAD-3): nothing of it was loaded.
+    #[error("{0}")]
+    LoadRefused(Box<load_check::LoadRefusal>),
 }
 
 pub mod agent_ports;
@@ -231,26 +235,79 @@ struct Sessions {
 /// that trait's lifecycle step. JS twin: `evaluation/mount-lifecycle.ts`.
 #[derive(Default)]
 struct MountLifecycle {
-    awaiting: HashSet<String>,
-    held: HashMap<String, Vec<CascadeItem>>,
+    /// Each session's mount, shared with the owner kernels and dropped with the session.
+    sessions: SessionMounts,
     /// A route mount's `$MOUNT` work is running: it precedes every seed's lifecycle step (EXEC-SEED-7), so nothing is held.
     announcing: bool,
 }
 
+/// Every session's mount by its session (`None` is the program session): one session's mount never moves what another
+/// session's traits receive.
+type SessionMounts = Arc<RwLock<HashMap<Option<Arc<str>>, SessionMount>>>;
+
+/// One session's mount: the traits awaiting their lifecycle event and the deliveries held for them.
+#[derive(Default)]
+struct SessionMount {
+    awaiting: HashSet<String>,
+    held: HashMap<String, Vec<CascadeItem>>,
+}
+
 impl MountLifecycle {
-    fn holds(&self, item: &CascadeItem) -> bool {
+    fn holds(&self, session: &Option<Arc<str>>, item: &CascadeItem) -> bool {
         !self.announcing
             && !orbital_core_base::events::is_bus_excluded_event(&item.event)
-            && self.awaiting.contains(&item.trait_name)
+            && self.sessions.read().get(session).is_some_and(|mount| mount.awaiting.contains(&item.trait_name))
     }
 
-    fn hold(&mut self, item: CascadeItem) {
-        self.held
-            .entry(item.trait_name.clone())
-            .or_default()
-            .push(item);
+    /// Hold `item` in `session`'s mount; answers it back when its trait no longer awaits its lifecycle event.
+    fn hold(&self, session: &Option<Arc<str>>, item: CascadeItem) -> Option<CascadeItem> {
+        if !self.holds(session, &item) {
+            return Some(item);
+        }
+        let mut sessions = self.sessions.write();
+        match sessions.get_mut(session) {
+            Some(mount) if mount.awaiting.contains(&item.trait_name) => {
+                mount.held.entry(item.trait_name.clone()).or_default().push(item);
+                None
+            }
+            _ => Some(item),
+        }
     }
 
+    fn sync(&self, session: Option<Arc<str>>, awaiting: HashSet<String>, lifecycle_targets: &[&str]) -> Vec<CascadeItem> {
+        self.sessions.write().entry(session).or_default().sync(awaiting, lifecycle_targets)
+    }
+
+    fn release_after(&self, session: &Option<Arc<str>>, trait_name: &str, event: &str) -> Vec<CascadeItem> {
+        if !orbital_core_base::events::is_bus_excluded_event(event)
+            || !self.sessions.read().get(session).is_some_and(|mount| mount.awaiting.contains(trait_name))
+        {
+            return Vec::new();
+        }
+        self.sessions.write().get_mut(session).map(|mount| mount.release_after(trait_name, event)).unwrap_or_default()
+    }
+
+    fn awaits(&self, session: &Option<Arc<str>>, trait_name: &str) -> bool {
+        self.sessions.read().get(session).is_some_and(|mount| mount.awaiting.contains(trait_name))
+    }
+
+    fn holds_row(&self, session: &Option<Arc<str>>, trait_name: &str, row: &str) -> bool {
+        self.sessions
+            .read()
+            .get(session)
+            .and_then(|mount| mount.held.get(trait_name))
+            .is_some_and(|held| held.iter().any(|i| i.row.as_deref() == Some(row)))
+    }
+
+    /// The held deliveries and the awaiting traits, summed over every session.
+    fn counts(&self) -> (usize, usize) {
+        self.sessions.read().values().fold((0, 0), |(held, awaiting), mount| {
+            (held + mount.held.values().map(Vec::len).sum::<usize>(), awaiting + mount.awaiting.len())
+        })
+    }
+}
+
+impl SessionMount {
     /// A server host follows the client's mount: `awaiting` is what the client
     /// still awaits when it posts. Held deliveries for a trait the client has
     /// since initialized are released (its INIT may never reach this host),
@@ -450,6 +507,8 @@ struct Registry {
     /// The listens of the orbitals a client program leaves out (`_metadata.serverListens`): a client step whose emit
     /// one of them hears owes the host a leg (EXEC-DIST-2). Empty on a server kernel, which registers those orbitals.
     server_listens: Arc<RwLock<Arc<Vec<orbital_core_base::schema::types::ServerListen>>>>,
+    /// What this kernel's checks at load found and the last one's time (EXEC-LOAD-3); a fork keeps its own.
+    load_tally: load_check::LoadTally,
 }
 
 /// What the program may reach outside the kernel: its egress origins, its os grants, and the credentials of
@@ -678,6 +737,8 @@ pub(crate) struct ProvisionalCommit {
     pub(crate) entity_id: String,
     pub(crate) from: TraitState,
     pub(crate) to: String,
+    /// The session the step committed in: its state key.
+    pub(crate) session: Option<Arc<str>>,
 }
 
 /// The leg of a server-backed dispatch that delegated nothing: the host holds the circuit state,
@@ -834,6 +895,8 @@ impl RuntimeKernel {
         let sealed_outputs = sealed_from(Arc::clone(&io));
         let entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>> = share(parent, |p| &p.registry.entity_definitions, Arc::default);
         let identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>> = share(parent, |p| &p.sessions.identities, Arc::default);
+        let schemas: Arc<row_intake::Schemas> = share(parent, |p| &p.registry.schemas, Arc::default);
+        let row_shapes: Arc<row_intake::RowShapes> = share(parent, |p| &p.registry.row_shapes, Arc::default);
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
             io: io.clone(),
@@ -841,6 +904,9 @@ impl RuntimeKernel {
             entity_definitions: entity_definitions.clone(),
             written: share(parent, |p| &p.rows.written, Arc::default),
             identities: Arc::clone(&identities),
+            row_shapes: Arc::clone(&row_shapes),
+            schemas: Arc::clone(&schemas),
+            unchecked: share(parent, |p| &p.rows.unchecked, Arc::default),
         });
         let trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>> = share(parent, |p| &p.registry.trait_definitions, Arc::default);
         let mode_table = Arc::clone(&trait_definitions);
@@ -892,6 +958,7 @@ impl RuntimeKernel {
         let repaint_seen: Arc<RwLock<HashMap<String, HashMap<String, repaint::Seen>>>> = share(parent, |p| &p.repaint_seen, Arc::default);
         let deferred_asks: Arc<RwLock<HashMap<(String, String), Vec<keyed_rows::DeferredAsk>>>> = share(parent, |p| &p.deferred_asks, Arc::default);
         let removed_rows: Arc<RwLock<Vec<(Option<String>, String)>>> = share(parent, |p| &p.removed_rows, Arc::default);
+        let session_mounts: SessionMounts = parent.map(|p| Arc::clone(&p.mount.read().sessions)).unwrap_or_default();
         #[cfg(feature = "wire-drivers")]
         let tls: Arc<tls_sockets::TlsSockets> = share(parent, |p| &p.tls, Arc::default);
         let session_lives =parent.map(|p| Arc::clone(&p.session_lives)).unwrap_or_else(|| Arc::new(session_life::SessionLives::new(
@@ -911,6 +978,7 @@ impl RuntimeKernel {
                 identities: Arc::clone(&identities),
                 themes: Arc::clone(&themes),
                 pages: Arc::clone(&pages),
+                mounts: Arc::clone(&session_mounts),
                 #[cfg(feature = "wire-drivers")]
                 sockets: Arc::clone(&tls),
             },
@@ -925,7 +993,7 @@ impl RuntimeKernel {
             event_bus,
             listener_manager,
             registry: Registry {
-                schemas: share(parent, |p| &p.registry.schemas, Arc::default),
+                schemas,
                 program_values: share(parent, |p| &p.registry.program_values, Arc::default),
                 trait_homes: share(parent, |p| &p.registry.trait_homes, Arc::default),
                 endpoint_traits: share(parent, |p| &p.registry.endpoint_traits, Arc::default),
@@ -937,11 +1005,12 @@ impl RuntimeKernel {
                 entity_defaults: share(parent, |p| &p.registry.entity_defaults, Arc::default),
                 entity_policies,
                 embed_index: share(parent, |p| &p.registry.embed_index, Arc::default),
-                row_shapes: share(parent, |p| &p.registry.row_shapes, Arc::default),
+                row_shapes,
                 sealed_emit_fields: share(parent, |p| &p.registry.sealed_emit_fields, Arc::default),
                 browser_reads: share(parent, |p| &p.registry.browser_reads, Arc::default),
                 config_defaults: share(parent, |p| &p.registry.config_defaults, Arc::default),
                 server_listens: share(parent, |p| &p.registry.server_listens, Arc::default),
+                load_tally: Default::default(),
             },
             dispatch_observer: RwLock::new(parent.and_then(|p| p.dispatch_observer.read().clone())),
             reply_waiters: share(parent, |p| &p.reply_waiters, Arc::default),
@@ -1031,7 +1100,7 @@ impl RuntimeKernel {
                 theme_mode: share(parent, |p| &p.presentation.theme_mode, Arc::default),
                 nav_pages: share(parent, |p| &p.presentation.nav_pages, || Arc::new(RwLock::new(Value::array(Vec::new())))),
             },
-            mount: Arc::new(RwLock::new(MountLifecycle::default())),
+            mount: Arc::new(RwLock::new(MountLifecycle { sessions: session_mounts, announcing: false })),
             deferred_asks,
             deferred_seq: share(parent, |p| &p.deferred_seq, Arc::default),
             store_ask_frames: share(parent, |p| &p.store_ask_frames, Arc::default),
@@ -1517,6 +1586,7 @@ mod config_forward;
 mod effect_bindings;
 mod completion;
 mod row_intake;
+pub mod load_check;
 use source_handler::*;
 use dispatch_scope::*;
 use values::*;

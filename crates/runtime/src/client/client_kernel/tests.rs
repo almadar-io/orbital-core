@@ -1856,3 +1856,455 @@ fn control_a_pushed_dispatch_nobody_here_listens_to_posts_nothing() {
     assert_eq!(server.sent.lock().len(), before);
     assert_eq!(kernel.snapshot_trait("Reader", None).state, "loading");
 }
+
+fn remount_payload(payload: Value) -> Option<serde_json::Value> {
+    let server = Arc::new(EndingServer {
+        server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
+        sent: Mutex::new(Vec::new()),
+        end_after: Some(1),
+    });
+    let kernel = ClientKernel::new(mount_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    let mounted = kernel.begin_mount(&[seed("List", "INIT"), seed("Stats", "LOAD")], payload).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    let begun = kernel.begin("Stats", None, "LOAD", Value::Null).unwrap();
+    kernel.settle(&begun).unwrap();
+    let sent = server.sent.lock();
+    let mounts: Vec<&crate::effects::response::EventRequest> = sent.iter().filter(|r| r.mount.is_some()).collect();
+    assert_eq!(mounts.len(), 2, "the mount, then the one that revives the session: {sent:?}");
+    mounts[1].payload.as_ref().map(|p| serde_json::to_value(p).unwrap())
+}
+
+/// A mount that revives an ended session sends no payload when the page was mounted with none, as the web's `remount`.
+#[test]
+fn a_remount_of_a_page_mounted_without_a_payload_sends_none() {
+    assert_eq!(remount_payload(Value::Null), None);
+}
+
+#[test]
+fn control_a_remount_carries_the_payload_the_page_was_mounted_with() {
+    let payload: Value = from_json_value(&serde_json::json!({ "page": 2.0 })).unwrap();
+    assert_eq!(remount_payload(payload), Some(serde_json::json!({ "page": 2.0 })));
+}
+
+/// A host of a declared topology that answers each request with `answer` and records it.
+struct TopologyHost {
+    topology: HostTopology,
+    sent: Mutex<Vec<crate::effects::response::EventRequest>>,
+    answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
+}
+impl ServerBridge for TopologyHost {
+    fn topology(&self) -> HostTopology {
+        self.topology
+    }
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        panic!("TopologyHost only answers send_request");
+    }
+    fn send_request(&self, _orbital: &str, request: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
+        self.sent.lock().push(request.clone());
+        Ok((self.answer)(request))
+    }
+}
+
+fn answered(_: &crate::effects::response::EventRequest) -> EventResponse {
+    EventResponse { success: true, ..Default::default() }
+}
+
+fn topology_kernel(
+    schema: OrbitalSchema,
+    topology: HostTopology,
+    answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
+) -> (ClientKernel, Arc<TopologyHost>) {
+    let host = Arc::new(TopologyHost { topology, sent: Mutex::new(Vec::new()), answer });
+    let kernel = ClientKernel::new(schema, Some(Arc::clone(&host) as Arc<dyn ServerBridge>)).unwrap();
+    (kernel, host)
+}
+
+/// `Lister`'s `OPEN` is server-backed and delegates nothing; `LOAD` fetches; `Badge` is client-only.
+fn shop_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "shop", "typeContractVersion": 1, "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Lister", "linkedEntity": "Item", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "open" }],
+                    "transitions": [
+                        { "from": "idle", "to": "open", "event": "INIT", "effects": [] },
+                        { "from": "idle", "to": "open", "event": "OPEN", "effects": [] },
+                        { "from": "open", "to": "open", "event": "LOAD", "effects": [["fetch", "Item", {}]] }] } },
+                { "name": "Loader", "linkedEntity": "Item", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                    "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Item", {}]] }] } },
+                { "name": "Badge", "linkedEntity": "Scratch", "dispatch": "client", "stateMachine": {
+                    "states": [{ "name": "off", "isInitial": true }, { "name": "on" }],
+                    "transitions": [
+                        { "from": "off", "to": "on", "event": "INIT", "effects": [] },
+                        { "from": "off", "to": "on", "event": "FLIP", "effects": [] }] } }
+            ]
+        }, {
+            "name": "Scratchpad",
+            "entity": { "name": "Scratch", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": []
+        }]
+    }))
+    .unwrap()
+}
+
+fn posted_events(host: &TopologyHost) -> Vec<(String, Option<String>)> {
+    host.sent.lock().iter().map(|r| (r.event.clone(), r.target_trait.clone())).collect()
+}
+
+/// A host that holds the circuit state is posted the event of a server-backed dispatch that delegated nothing, so its
+/// copy moves (EXEC-DIST-11, the web's `planDispatch`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_stateful_leg_of_a_dispatch_that_delegated_nothing() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
+    assert!(begun.has_legs());
+    assert_eq!(begun.awaiting().iter().map(|a| a.trait_name.as_str()).collect::<Vec<_>>(), ["Lister"]);
+    kernel.settle(&begun).unwrap();
+    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string()))]);
+}
+
+/// Control: a host that carries the circuit state is posted nothing for it, as before, and a client-only dispatch posts
+/// nothing on either topology.
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_nothing_for_a_dispatch_that_delegated_nothing() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::CarriesCircuitState, answered);
+    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
+    assert!(!begun.has_legs());
+    kernel.settle(&begun).unwrap();
+    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
+    assert!(host.sent.lock().is_empty());
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
+    assert!(host.sent.lock().is_empty());
+}
+
+fn posted_load(topology: HostTopology) -> (crate::effects::response::EventRequest, serde_json::Value, ClientKernel) {
+    let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
+    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
+    let begun = kernel.begin("Lister", None, "LOAD", Value::Null).unwrap();
+    let planned = begun.planned.legs[0].leg.clone();
+    kernel.settle(&begun).unwrap();
+    let sent = serde_json::to_value(host.sent.lock().last().unwrap()).unwrap();
+    (planned, sent, kernel)
+}
+
+/// A server leg posted to a host that holds the circuit state is shaped for it: no carried states (`stateful_leg`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_server_leg_without_the_states_it_carries() {
+    let (planned, sent, kernel) = posted_load(HostTopology::HoldsCircuitState);
+    assert_eq!(sent, serde_json::to_value(kernel.embedded.stateful_leg(planned)).unwrap());
+    assert!(sent.get("traits").is_none_or(serde_json::Value::is_null), "{sent}");
+}
+
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_the_server_leg_as_planned() {
+    let (planned, sent, _) = posted_load(HostTopology::CarriesCircuitState);
+    assert_eq!(sent, serde_json::to_value(planned).unwrap());
+}
+
+fn mounted_traits(topology: HostTopology) -> Vec<Vec<String>> {
+    let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
+    let seeds = [seed("Lister", "INIT"), seed("Loader", "INIT"), seed("Badge", "INIT")];
+    let begun = kernel.begin_mount(&seeds, Value::Null).unwrap();
+    kernel.settle_mount(&begun).unwrap();
+    let sent = host.sent.lock();
+    sent.iter()
+        .filter_map(|r| r.mount.as_ref())
+        .map(|seeds| seeds.iter().map(|s| s.r#trait.clone()).collect())
+        .collect()
+}
+
+/// A host that holds the circuit state is posted the mount of every server-backed seed, the one that delegated nothing
+/// included (`MountWire.stateful_legs`, the web's `settleMount`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_mount_of_the_seed_that_delegated_nothing() {
+    assert_eq!(mounted_traits(HostTopology::HoldsCircuitState), [vec!["Lister".to_string(), "Loader".to_string()]]);
+}
+
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_the_mount_of_the_seed_that_delegated() {
+    assert_eq!(mounted_traits(HostTopology::CarriesCircuitState), [vec!["Loader".to_string()]]);
+}
+
+/// `Editor`'s `SAVE` writes the note locally and fetches, so its leg carries the row it was dispatched from.
+fn editor_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "EditApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [
+                { "name": "id", "type": "string" }, { "name": "note", "type": "string" }, { "name": "count", "type": "number" }] },
+            "traits": [{ "name": "Editor", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE",
+                    "effects": [["set", "@entity.note", "@payload.note"], ["fetch", "Item", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host answers with the row the leg carried, one field changed: a late echo of what the client sent.
+fn echo_carried(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let rows = serde_json::to_value(&request.entity_by_trait).unwrap();
+    let mut row = rows["Editor"].clone();
+    assert!(row.is_object(), "the leg carries the row it was dispatched from: {rows}");
+    row["count"] = serde_json::json!(4.0);
+    EventResponse {
+        success: true,
+        frames: Some(crate::effects::FrameDelta::absolute([("Editor".to_string(), from_json_value::<ValueMap>(&row).unwrap())])),
+        ..Default::default()
+    }
+}
+
+/// A host's echo of the row a leg carried is not a write: it does not overwrite the newer value the client shows, while
+/// the field the host changed folds (the web's `foldBase`, EXEC-DIST-10).
+#[test]
+fn a_late_echo_of_the_carried_row_does_not_overwrite_the_newer_value_the_client_shows() {
+    let (kernel, _) = topology_kernel(editor_schema(), HostTopology::CarriesCircuitState, echo_carried);
+    kernel.restore_trait(
+        "Editor",
+        None,
+        TraitSnapshot { state: "idle".into(), entity: from_json_value(&serde_json::json!({ "id": "i1", "note": "old", "count": 1.0 })).unwrap() },
+    );
+    let note: Value = from_json_value(&serde_json::json!({ "note": "new" })).unwrap();
+    kernel.dispatch("Editor", None, "SAVE", note).unwrap();
+    let row = serde_json::to_value(kernel.snapshot_trait("Editor", None).entity).unwrap();
+    assert_eq!(row["note"], serde_json::json!("new"), "the echoed carried note is not a write: {row}");
+    assert_eq!(row["count"].as_f64(), Some(4.0), "the field the host changed folds: {row}");
+}
+
+/// `Writer`'s `LOAD` fetches, so it posts a leg whose answer carries a frame delta.
+fn writer_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "WriteApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Doc", "persistence": "persistent", "collection": "docs", "fields": [
+                { "name": "id", "type": "string" }, { "name": "v", "type": "string" }] },
+            "traits": [{ "name": "Writer", "linkedEntity": "Doc", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "LOAD", "effects": [["fetch", "Doc", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The leg's answer starts past the version held (frames 1 and 2 were lost); `$FRAMES` answers the snapshot.
+fn gap_then_snapshot(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let fields = |v: &str| from_json_value::<ValueMap>(&serde_json::json!({ "v": v })).unwrap();
+    let frames = if request.event == "$FRAMES" {
+        crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 0,
+            to: 3,
+            ops: vec![crate::effects::FrameOp::Clear, crate::effects::FrameOp::Put { frame: "Writer".into(), fields: fields("three") }],
+            ..Default::default()
+        }
+    } else {
+        crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 2,
+            to: 3,
+            ops: vec![crate::effects::FrameOp::Set { frames: vec![("Writer".into(), fields("three"))] }],
+            ..Default::default()
+        }
+    };
+    EventResponse { success: true, frames: Some(frames), ..Default::default() }
+}
+
+/// A fold that finds the host numbered frames past the version held posts `$FRAMES` for the frames since that version
+/// under the leg's client id and folds the snapshot (EXEC-DIST-7, the web's `resyncFrames`).
+#[test]
+fn a_fold_past_the_version_held_resyncs_the_frames_since_it() {
+    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, gap_then_snapshot);
+    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
+    let sent = host.sent.lock();
+    assert_eq!(sent.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(), ["LOAD", "$FRAMES"]);
+    assert_eq!(sent[1].frames_since, Some(0));
+    assert_eq!(sent[1].client_id.as_deref(), Some(kernel.embedded.client_id()));
+    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
+    assert_eq!(row["v"], serde_json::json!("three"));
+}
+
+/// Control: an answer at the version held is folded and nothing more is posted.
+#[test]
+fn control_a_fold_at_the_version_held_posts_no_resync() {
+    fn in_order(_: &crate::effects::response::EventRequest) -> EventResponse {
+        let fields = from_json_value::<ValueMap>(&serde_json::json!({ "v": "one" })).unwrap();
+        let frames = crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 0,
+            to: 1,
+            ops: vec![crate::effects::FrameOp::Set { frames: vec![("Writer".into(), fields)] }],
+            ..Default::default()
+        };
+        EventResponse { success: true, frames: Some(frames), ..Default::default() }
+    }
+    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, in_order);
+    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
+    assert_eq!(host.sent.lock().iter().map(|r| r.event.clone()).collect::<Vec<_>>(), ["LOAD"]);
+    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
+    assert_eq!(row["v"], serde_json::json!("one"));
+}
+
+/// `Alpha` (optimistic, orbital `First`) and `Beta` (orbital `Second`) each fetch on `INIT`: one mount group each.
+fn two_group_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "TwoGroups", "typeContractVersion": 1, "orbitals": [{
+            "name": "First",
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Alpha", "linkedEntity": "Item", "dispatch": "optimistic", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Item", {}]] }] } }]
+        }, {
+            "name": "Second",
+            "entity": { "name": "Thing", "persistence": "persistent", "collection": "things", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Beta", "linkedEntity": "Thing", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Thing", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host refuses the mount that carries `Alpha`.
+fn refuses_alpha(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let alpha = request.mount.iter().flatten().any(|s| s.r#trait == "Alpha");
+    EventResponse { success: !alpha, error: alpha.then(|| "refused".to_string()), ..Default::default() }
+}
+
+/// A mount group the host refuses rolls its optimistic seeds back, its refusal is folded and the next group still goes
+/// (the web's `sendLegs` for a mount): the mount reports the failure.
+#[test]
+fn a_refused_mount_group_rolls_back_and_the_next_group_is_still_posted() {
+    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, refuses_alpha);
+    // A snapshot of a trait not held yet has no state to restore (`restore_trait` keeps the state), on the web as here.
+    kernel.restore_trait(
+        "Alpha",
+        None,
+        TraitSnapshot { state: "idle".into(), entity: from_json_value(&serde_json::json!({ "id": "a1" })).unwrap() },
+    );
+    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
+    let settled = kernel.settle_mount(&begun).unwrap();
+    let mounted: Vec<Vec<String>> =
+        host.sent.lock().iter().filter_map(|r| r.mount.as_ref()).map(|m| m.iter().map(|s| s.r#trait.clone()).collect()).collect();
+    assert_eq!(mounted, [vec!["Alpha".to_string()], vec!["Beta".to_string()]]);
+    assert!(!settled.success);
+    assert_eq!(settled.error.as_deref(), Some("refused"));
+    assert_eq!(kernel.snapshot_trait("Alpha", None).state, "idle", "the optimistic seed is rolled back");
+}
+
+#[test]
+fn control_a_mount_the_host_takes_posts_every_group_and_keeps_its_steps() {
+    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, answered);
+    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
+    let settled = kernel.settle_mount(&begun).unwrap();
+    assert_eq!(host.sent.lock().iter().filter(|r| r.mount.is_some()).count(), 2);
+    assert!(settled.success);
+    assert_eq!(kernel.snapshot_trait("Alpha", None).state, "ready");
+}
+
+fn group(orbital: &str, seeds: &[&str]) -> MountLegWire {
+    MountLegWire {
+        orbital: orbital.to_string(),
+        seeds: seeds
+            .iter()
+            .map(|t| crate::embed::wire::SeedWire { trait_name: t.to_string(), event: "INIT".to_string() })
+            .collect(),
+        leg: Default::default(),
+        already_delivered: Vec::new(),
+        awaiting: Vec::new(),
+        fold_seeded: Vec::new(),
+    }
+}
+
+fn orbitals(groups: &[MountLegWire]) -> Vec<&str> {
+    groups.iter().map(|g| g.orbital.as_str()).collect()
+}
+
+/// Mount groups go in the order of their oldest seed's flight, as the web posts them: a group whose first seed opened
+/// no flight goes by its oldest seed that did.
+#[test]
+fn mount_groups_go_in_the_order_of_their_oldest_flight() {
+    let seeds = [("Quiet", false), ("Early", true), ("Late", true)].map(|(t, flown)| (t.to_string(), "INIT".to_string(), flown));
+    let groups = in_flight_order(vec![group("A", &["Quiet", "Late"]), group("B", &["Early"]), group("C", &[])], &seeds);
+    assert_eq!(orbitals(&groups), ["B", "A", "C"]);
+}
+
+#[test]
+fn control_groups_already_in_flight_order_keep_it() {
+    let seeds = [("One", true), ("Two", true)].map(|(t, flown)| (t.to_string(), "INIT".to_string(), flown));
+    let groups = in_flight_order(vec![group("A", &["One"]), group("B", &["Two"])], &seeds);
+    assert_eq!(orbitals(&groups), ["A", "B"]);
+}
+
+/// `Machine` (optimistic) steps past `describing` on its own mount; `List` is a plain server-backed trait.
+fn stepped_past_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "docs", "typeContractVersion": 1, "orbitals": [{
+            "name": "Page",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "List", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "loading", "isInitial": true }, { "name": "ready" }],
+                    "transitions": [
+                        { "from": "loading", "to": "loading", "event": "INIT", "effects": [] },
+                        { "from": "loading", "to": "ready", "event": "LOADED", "effects": [] }] } },
+                { "name": "Machine", "linkedEntity": "View", "dispatch": "optimistic",
+                  "emits": [{ "event": "DESCRIBED", "scope": "internal" }],
+                  "stateMachine": {
+                    "states": [{ "name": "describing", "isInitial": true }, { "name": "idle" }],
+                    "transitions": [
+                        { "from": "describing", "to": "describing", "event": "INIT", "effects": [["emit", "DESCRIBED", {}]] },
+                        { "from": "describing", "to": "idle", "event": "DESCRIBED", "effects": [] }] } }
+            ]
+        }, {
+            "name": "Views",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": []
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host's answer after it replayed `Machine`'s `INIT` from `machine_from`, painting both traits; the paints the
+/// folded host dispatch hands back.
+fn painted_after_host_answer(machine_from: &str) -> Vec<String> {
+    let (kernel, _) = topology_kernel(stepped_past_schema(), HostTopology::CarriesCircuitState, answered);
+    let mounted = kernel.begin_mount(&[seed("List", "INIT"), seed("Machine", "INIT")], Value::Null).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    assert_eq!(kernel.snapshot_trait("Machine", None).state, "idle");
+    let response: EventResponse = serde_json::from_value(serde_json::json!({
+        "success": true, "emittedEvents": [],
+        "states": { "List": "ready", "Machine": "describing" },
+        "transitions": [
+            { "trait": "List", "from": "loading", "to": "ready", "event": "LOADED", "effects": [] },
+            { "trait": "Machine", "from": machine_from, "to": "describing", "event": "INIT", "effects": [] }],
+        "clientEffectsByTrait": [
+            { "traitName": "Machine", "effect": ["render-ui", "main", { "type": "typography", "content": "loading" }] },
+            { "traitName": "List", "effect": ["render-ui", "main", { "type": "typography", "content": "rows" }] }]
+    }))
+    .unwrap();
+    let request = crate::effects::response::EventRequest { event: "LOADED".into(), target_trait: Some("List".into()), ..Default::default() };
+    let settled = kernel
+        .fold_host_dispatch(&crate::client::http::PushedDispatch { orbital_name: "Page".into(), request, response })
+        .unwrap();
+    settled.client_effects_by_trait.iter().flatten().map(|p| p.trait_name.clone()).collect()
+}
+
+/// A host paint of an optimistic trait the client stepped past is not handed back: the settled response carries the
+/// fold's filtered host paints, never the answer's raw renders (EXEC-DIST-4, the web's `hostPaints`).
+#[test]
+fn a_host_paint_of_a_trait_the_client_stepped_past_is_not_handed_back() {
+    let painted = painted_after_host_answer("describing");
+    assert!(!painted.iter().any(|t| t == "Machine"), "{painted:?}");
+    assert!(painted.iter().any(|t| t == "List"), "{painted:?}");
+}
+
+#[test]
+fn control_a_host_paint_from_the_state_the_client_holds_is_handed_back() {
+    let painted = painted_after_host_answer("idle");
+    assert!(painted.iter().any(|t| t == "Machine"), "{painted:?}");
+}

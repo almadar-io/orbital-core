@@ -1,12 +1,17 @@
-//! The client view record (K5, EXEC-DIST-7): per session, the frames the kernel last sent and a version. A response
-//! carries the diff of what its dispatch wrote against the record, then the record advances; `frames_since` answers
-//! a client that fell behind with a snapshot. The record is the one reconciliation owner: a client applies ops only at
-//! the version they start from and never merges rows by its own rules.
+//! The client view record (K5, EXEC-DIST-7): per session, the frames the kernel last sent, a version and the record's
+//! epoch, and for a client of frame protocol 2 a bounded log of its last deltas. A response carries the diff of what its
+//! dispatch wrote against the record, then the record advances; `frames_since` answers a client that fell behind with a
+//! snapshot, or a protocol 2 client with the log merged from its version while the log reaches it. A protocol 1 client
+//! is sent exactly what it was sent before epochs. The record is the one reconciliation owner: a client applies ops
+//! only at the version they start from and never merges rows by its own rules.
 
 use super::*;
-use crate::effects::frame_delta::{FrameDelta, FrameIdentity, FrameOp, FrameTheme};
+use crate::effects::frame_delta::{FrameDelta, FrameEpoch, FrameIdentity, FrameOp, FrameTheme};
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::sync::Mutex;
+
+mod frame_log;
+use frame_log::FrameLog;
 
 /// The session of dispatches that name no client (ticks, boot, the client-role kernel's own responses).
 pub const PROGRAM_SESSION: &str = "$program";
@@ -21,23 +26,96 @@ pub enum FrameWrite {
     Removed,
 }
 
-#[derive(Default)]
 struct ViewRecord {
+    epoch: FrameEpoch,
+    /// The frame protocol its client declared (`EventRequest.framesProtocol`): from 2 the record keeps its log and its
+    /// deltas name the epoch; below, it sends exactly what it sent before epochs.
+    protocol: u8,
     version: u64,
-    frames: IndexMap<String, SharedEntity>,
+    frames: IndexMap<String, HeldFrame>,
+    /// What a snapshot of `frames` holds, in held bytes, measured from protocol 2: the bound of `log`.
+    bytes: u64,
+    log: FrameLog,
     /// The identity the last delta carried; `None` until one did.
     identity: Option<FrameIdentity>,
     /// The theme the last delta carried; `None` until one did.
     theme: Option<FrameTheme>,
 }
 
+/// A frame as the record last sent it, and its held bytes (0 below protocol 2, which keeps no log).
+struct HeldFrame {
+    entity: SharedEntity,
+    bytes: u64,
+}
+
+fn frame_held_bytes(frame: &str, entity: &SharedEntity) -> u64 {
+    let mut held = orbital_core_base::held::HeldBytes::default();
+    held.raw(frame.len() as u64);
+    held.entity(entity);
+    held.bytes()
+}
+
+/// The frame protocol whose clients are sent a delta's epoch and the merged log (EXEC-DIST-7).
+const FRAMES_PROTOCOL_LOG: u8 = 2;
+
 impl ViewRecord {
+    fn new(epoch: FrameEpoch) -> Self {
+        Self {
+            epoch,
+            protocol: 1,
+            version: 0,
+            frames: IndexMap::default(),
+            bytes: 0,
+            log: FrameLog::default(),
+            identity: None,
+            theme: None,
+        }
+    }
+
+    fn logs(&self) -> bool {
+        self.protocol >= FRAMES_PROTOCOL_LOG
+    }
+
+    /// The epoch a delta of this record names on the wire: only to a client that reads it.
+    fn wire_epoch(&self) -> Option<Box<FrameEpoch>> {
+        self.logs().then(|| Box::new(self.epoch))
+    }
+
+    /// The client declared `protocol`; a record that starts logging measures what it holds from here on.
+    fn declare(&mut self, protocol: u8) {
+        let measure = protocol >= FRAMES_PROTOCOL_LOG && !self.logs();
+        self.protocol = protocol;
+        if measure {
+            self.bytes = 0;
+            for (frame, held) in self.frames.iter_mut() {
+                held.bytes = frame_held_bytes(frame, &held.entity);
+                self.bytes += held.bytes;
+            }
+        } else if !self.logs() {
+            self.log = FrameLog::default();
+        }
+    }
+
+    fn hold(&mut self, frame: String, entity: SharedEntity) -> bool {
+        let bytes = if self.logs() { frame_held_bytes(&frame, &entity) } else { 0 };
+        self.bytes += bytes;
+        match self.frames.insert(frame, HeldFrame { entity, bytes }) {
+            Some(gone) => {
+                self.bytes -= gone.bytes;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn diff(&mut self, writes: Vec<(String, FrameWrite)>) -> Vec<FrameOp> {
+        let logs = self.logs();
         let mut ops = Vec::new();
         for (frame, write) in writes {
             match write {
                 FrameWrite::Removed => {
-                    if self.frames.shift_remove(&frame).is_some() {
+                    if let Some(gone) = self.frames.shift_remove(&frame) {
+                        self.bytes -= gone.bytes;
                         ops.push(FrameOp::Del { frame });
                     }
                 }
@@ -46,9 +124,9 @@ impl ViewRecord {
                     let same = self
                         .frames
                         .get(&frame)
-                        .is_some_and(|held| held.to_value() == whole.to_value());
+                        .is_some_and(|held| held.entity.to_value() == whole.to_value());
                     if !same {
-                        if self.frames.insert(frame.clone(), whole).is_some() {
+                        if self.hold(frame.clone(), whole) {
                             ops.push(FrameOp::Del {
                                 frame: frame.clone(),
                             });
@@ -58,7 +136,7 @@ impl ViewRecord {
                 }
                 FrameWrite::Fields(fields) => match self.frames.get_mut(&frame) {
                     None => {
-                        self.frames.insert(
+                        self.hold(
                             frame.clone(),
                             SharedEntity::from_value_ref(&Value::object(fields.clone())),
                         );
@@ -67,10 +145,15 @@ impl ViewRecord {
                     Some(held) => {
                         let mut changed = ValueMap::default();
                         for (field, value) in fields {
-                            if held.get(&field) != Some(&value) {
-                                held.set_field(field.clone(), value.clone());
+                            if held.entity.get(&field) != Some(&value) {
+                                held.entity.set_field(field.clone(), value.clone());
                                 changed.insert(field, value);
                             }
+                        }
+                        if logs && !changed.is_empty() {
+                            let bytes = frame_held_bytes(&frame, &held.entity);
+                            self.bytes = self.bytes - held.bytes + bytes;
+                            held.bytes = bytes;
                         }
                         FrameOp::push_set(&mut ops, frame, changed);
                     }
@@ -80,10 +163,24 @@ impl ViewRecord {
         ops
     }
 
+    /// Number the delta `ops` the record just diffed (the record's first starts from nothing) and, from protocol 2,
+    /// keep it in the log; answers the version it starts from.
+    fn advance(&mut self, ops: &mut Vec<FrameOp>, identity: Option<&FrameIdentity>, theme: Option<&FrameTheme>) -> u64 {
+        if self.version == 0 {
+            ops.insert(0, FrameOp::Clear);
+        }
+        let from = self.version;
+        self.version += 1;
+        if self.logs() {
+            self.log.push(from, ops, identity, theme, self.bytes);
+        }
+        from
+    }
+
     fn snapshot(&self, session: &str) -> FrameDelta {
         let mut ops = vec![FrameOp::Clear];
         for (frame, held) in &self.frames {
-            let fields = held.to_value().as_object().cloned().unwrap_or_default();
+            let fields = held.entity.to_value().as_object().cloned().unwrap_or_default();
             ops.push(FrameOp::Put {
                 frame: frame.clone(),
                 fields,
@@ -91,12 +188,61 @@ impl ViewRecord {
         }
         FrameDelta {
             session: Some(session.to_string()),
+            epoch: self.wire_epoch(),
             from: 0,
             to: self.version,
             ops,
             identity: self.identity.clone(),
             theme: self.theme.clone(),
         }
+    }
+
+    /// What a client at `since` of this record needs: nothing when it is current, else a snapshot; with `from_log` (a
+    /// protocol 2 client), the log merged from `since` while the log reaches it, unless the client names another epoch.
+    fn since(&self, session: &str, since: u64, from_log: bool, epoch: Option<FrameEpoch>) -> FrameDelta {
+        if epoch.is_some_and(|epoch| epoch != self.epoch) {
+            return self.snapshot(session);
+        }
+        if since == self.version {
+            return FrameDelta {
+                session: Some(session.to_string()),
+                epoch: self.wire_epoch(),
+                from: since,
+                to: since,
+                ops: Vec::new(),
+                identity: None,
+                theme: None,
+            };
+        }
+        let log = if from_log && self.logs() { self.log.merged_since(since, self.version) } else { None };
+        match log {
+            Some(merged) => FrameDelta {
+                session: Some(session.to_string()),
+                epoch: self.wire_epoch(),
+                from: since,
+                to: self.version,
+                ops: merged.ops,
+                identity: merged.identity,
+                theme: merged.theme,
+            },
+            None => self.snapshot(session),
+        }
+    }
+}
+
+/// Where each new record's epoch comes from: this kernel's boot id and its count of records made. The boot id is the
+/// host's when it declares one, else the kernel's dispatch clock in ms when the first record is made: the wall clock in
+/// a host, so a restarted server is another boot; the pinned clock of a fixture, so two kernels built alike agree.
+#[derive(Default)]
+struct Epochs {
+    boot: Mutex<Option<u64>>,
+    lives: std::sync::atomic::AtomicU32,
+}
+
+impl Epochs {
+    fn next(&self, clock_ms: impl FnOnce() -> f64) -> FrameEpoch {
+        let boot = *self.boot.lock().get_or_insert_with(|| clock_ms() as u64);
+        FrameEpoch { boot, life: self.lives.fetch_add(1, std::sync::atomic::Ordering::SeqCst) }
     }
 }
 
@@ -107,6 +253,7 @@ pub(super) struct ViewRecords {
     records: Mutex<HashMap<String, ViewRecord>>,
     scratch: Mutex<HashSet<String>>,
     unversioned: std::sync::atomic::AtomicBool,
+    epochs: Epochs,
 }
 
 impl ViewRecords {
@@ -143,7 +290,7 @@ impl ViewRecords {
         for record in self.records.lock().values() {
             for (frame, entity) in &record.frames {
                 held.raw(frame.capacity() as u64);
-                held.entity(entity);
+                held.entity(&entity.entity);
             }
         }
         held.bytes()
@@ -151,6 +298,40 @@ impl ViewRecords {
 
     pub(super) fn scratch_count(&self) -> usize {
         self.scratch.lock().len()
+    }
+
+    /// The deltas every record's log keeps, summed over sessions.
+    pub(super) fn log_entries(&self) -> usize {
+        self.records.lock().values().map(|record| record.log.len()).sum()
+    }
+
+    /// The held bytes every record's log keeps, summed over sessions.
+    pub(super) fn log_bytes(&self) -> u64 {
+        self.records.lock().values().map(|record| record.log.bytes()).sum()
+    }
+}
+
+thread_local! {
+    /// The frame slot a seal reads a written field's current value under, reused so a seal builds no key.
+    static SEAL_SLOT: std::cell::RefCell<(String, String)> = const { std::cell::RefCell::new((String::new(), String::new())) };
+}
+
+/// `slot` set to the frame slot of `trait_name`'s row `entity_id` in `session`, as [`RuntimeKernel::frame_slot`] keys it
+/// (the `[shared]` entity's group frame, else the trait's own), into the buffer's own capacity.
+fn seal_slot_into(slot: &mut (String, String), trait_name: &str, entity_type: &str, entity_id: &str, session: Option<&str>, shared: bool) {
+    let (key, eid) = slot;
+    key.clear();
+    if shared {
+        key.push_str("$shared::");
+        key.push_str(entity_type);
+    } else {
+        key.push_str(trait_name);
+    }
+    eid.clear();
+    eid.push_str(entity_id);
+    if let Some(session) = session {
+        eid.push(SESSION_SEPARATOR);
+        eid.push_str(session);
     }
 }
 
@@ -218,6 +399,7 @@ impl RuntimeKernel {
                 let theme = theme.filter(|theme| theme.key.is_some());
                 (!ops.is_empty() || identity.is_some() || theme.is_some()).then_some(FrameDelta {
                     session: None,
+                    epoch: None,
                     from: 0,
                     to: 0,
                     ops,
@@ -233,7 +415,9 @@ impl RuntimeKernel {
                     writes.into_iter().filter(|(frame, _)| !endpoint.contains(frame)).collect()
                 };
                 let mut records = self.view_records.records.lock();
-                let record = records.entry(session.clone()).or_default();
+                let record = records
+                    .entry(session.clone())
+                    .or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
                 let mut ops = record.diff(writes);
                 let sent = record.identity.clone().or_else(|| ops.is_empty().then(FrameIdentity::default));
                 let changed = identity.filter(|current| sent.as_ref() != Some(current));
@@ -249,13 +433,10 @@ impl RuntimeKernel {
                 if theme_changed.is_some() {
                     record.theme = theme_changed.clone();
                 }
-                if record.version == 0 {
-                    ops.insert(0, FrameOp::Clear);
-                }
-                let from = record.version;
-                record.version += 1;
+                let from = record.advance(&mut ops, changed.as_ref(), theme_changed.as_ref());
                 Some(FrameDelta {
                     session: Some(session),
+                    epoch: record.wire_epoch(),
                     from,
                     to: record.version,
                     ops,
@@ -267,24 +448,49 @@ impl RuntimeKernel {
     }
 
     /// What a client at version `since` of this session's record needs: nothing when it is current, else a snapshot
-    /// (`from` 0, `clear` and every frame). `None` when this session keeps no record.
+    /// (`from` 0, `clear` and every frame). `None` when this session keeps no record. The answer a protocol 1 client
+    /// gets; [`Self::frames_since_at`] is protocol 2's.
     pub fn frames_since(&self, since: u64) -> Option<FrameDelta> {
+        self.with_record(|session, record| record.since(session, since, false, None))
+    }
+
+    /// [`Self::frames_since`] for a client of frame protocol 2: the record's log merged from `since` while the log
+    /// reaches it, the missing deltas and not a snapshot (EXEC-DIST-7). A client that names the epoch its version
+    /// counts in and names another one, or a version the log no longer reaches, is sent the snapshot.
+    pub fn frames_since_at(&self, since: u64, epoch: Option<FrameEpoch>) -> Option<FrameDelta> {
+        self.with_record(|session, record| record.since(session, since, true, epoch))
+    }
+
+    /// The `framesSince` answer a client of frame `protocol` (0 or 1: protocol 1) is owed.
+    pub fn frames_since_for(&self, since: u64, protocol: u8) -> Option<FrameDelta> {
+        if protocol >= FRAMES_PROTOCOL_LOG {
+            self.frames_since_at(since, None)
+        } else {
+            self.frames_since(since)
+        }
+    }
+
+    /// The client of this session declared frame `protocol` (`EventRequest.framesProtocol`): from 2 its record keeps a
+    /// log and names its epoch on every delta.
+    pub fn declare_frames_protocol(&self, protocol: u8) {
+        self.with_record(|_, record| record.declare(protocol));
+    }
+
+    /// The boot id every record this kernel makes from now on counts its epochs under; a host declares one so its
+    /// restarts are told apart by something other than its clock.
+    pub fn set_frames_boot(&self, boot: u64) {
+        *self.view_records.epochs.boot.lock() = Some(boot);
+    }
+
+    fn with_record<R>(&self, f: impl FnOnce(&str, &mut ViewRecord) -> R) -> Option<R> {
         let Cursor::Session(session) = self.view_cursor() else {
             return None;
         };
         let mut records = self.view_records.records.lock();
-        let record = records.entry(session.clone()).or_default();
-        if since == record.version {
-            return Some(FrameDelta {
-                session: Some(session),
-                from: since,
-                to: since,
-                ops: Vec::new(),
-                identity: None,
-                theme: None,
-            });
-        }
-        Some(record.snapshot(&session))
+        let record = records
+            .entry(session.clone())
+            .or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
+        Some(f(&session, record))
     }
 
     /// The frames of the current session a dispatch wrote, as [`FrameWrite`]s by frame key: each executed step's
@@ -338,6 +544,7 @@ impl RuntimeKernel {
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
         let boot = self.registry.boot_traits.read();
+        let session = self.thread_session();
         for (trait_name, outcome) in outcomes {
             // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
             if !outcome.executed || boot.contains(trait_name) {
@@ -345,17 +552,35 @@ impl RuntimeKernel {
             }
             let intrinsic = self.trait_shared_intrinsic(trait_name);
             let shared_key = self.row_frame_key(trait_name, &outcome.entity_id);
-            let fields = written.entry(shared_key.clone()).or_default();
-            match &intrinsic {
-                None => fields.extend(outcome.written_values().map(|(k, v)| (k.clone(), v.clone()))),
-                Some(names) => {
-                    let own_key = self.own_row_frame_key(trait_name, &outcome.entity_id);
-                    for (k, v) in outcome.written_values() {
-                        let key = if names.iter().any(|n| n == k.as_str()) { own_key.clone() } else { shared_key.clone() };
-                        written.entry(key).or_default().insert(k.clone(), v.clone());
+            // Each written field is sealed as its frame holds it now: a dispatch that parked after writing must not send
+            // a value a later dispatch of the session has since replaced (EXEC-DIST-7).
+            let shared_slot = self.registry.entity_definitions.read().get(&outcome.linked_entity).is_some_and(|d| d.shared);
+            SEAL_SLOT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let frames = self.frames.read();
+                let look = |slot: &mut (String, String), own: bool, field: &str, wrote: &Value| -> Value {
+                    seal_slot_into(slot, trait_name, &outcome.linked_entity, &outcome.entity_id, session.as_deref(), shared_slot && !own);
+                    frames.get(&*slot).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone()
+                };
+                match &intrinsic {
+                    Some(names) => {
+                        let own_key = self.own_row_frame_key(trait_name, &outcome.entity_id);
+                        for (k, v) in outcome.written_values() {
+                            let own = names.iter().any(|n| n == k.as_str());
+                            let key = if own { own_key.clone() } else { shared_key.clone() };
+                            let now = look(&mut *slot, own, k.as_str(), v);
+                            written.entry(key).or_default().insert(k.clone(), now);
+                        }
+                    }
+                    None => {
+                        let fields = written.entry(shared_key.clone()).or_default();
+                        for (k, v) in outcome.written_values() {
+                            let now = look(&mut *slot, false, k.as_str(), v);
+                            fields.insert(k.clone(), now);
+                        }
                     }
                 }
-            }
+            });
             let id = outcome.entity_data.get("id").filter(|id| !id.is_null());
             let own_key = intrinsic.as_ref().map(|_| self.own_row_frame_key(trait_name, &outcome.entity_id));
             for key in std::iter::once(&shared_key).chain(own_key.as_ref()) {

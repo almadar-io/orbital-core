@@ -258,8 +258,20 @@ pub struct AccessWaivers {
     pub create_server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<String>,
+    /// Held as `Box<str>` (16 bytes, not 24): the room the three `anyone` flags below take, so an inline
+    /// `EntityDefinition` (and `EntityRef`) keeps its measured size. The `.orb` text is the same string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delete: Option<String>,
+    pub delete: Option<Box<str>>,
+    /// `@create anyone`: every viewer, the anonymous one included, may create these rows (EXEC-FIELD-4). A rule, not
+    /// a waiver: it stands alone for its operation and states no reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_anyone: bool,
+    /// `@update anyone` (EXEC-FIELD-4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_anyone: bool,
+    /// `@delete anyone` (EXEC-FIELD-4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_anyone: bool,
 }
 
 /// Persistence type for entities

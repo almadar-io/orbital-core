@@ -1,0 +1,163 @@
+// EXEC-LOAD-3 (K2-0, K2-1): a program is checked once, when it is registered. Report mode logs and counts each
+// finding and registers the program; Enforce refuses a program with a finding and loads nothing of it.
+
+use crate::support::{schema, TestKernel};
+use orbital_core_runtime::config::{KernelConfig, LoadCheck};
+use orbital_core_runtime::kernel::load_check::{self, LoadRefusal};
+use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
+use serde_json::{json, Value as Json};
+
+fn program(fields: Json, transitions: Json) -> orbital_core_base::schema::types::OrbitalSchema {
+    schema(json!({
+        "name": "Loaded", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": fields },
+            "traits": [{ "name": "Flow", "linkedEntity": "Note", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": transitions
+            } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Flow" }] }]
+        }]
+    }))
+}
+
+fn id_only() -> Json {
+    json!([{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }])
+}
+
+fn on_go(effects: Json) -> Json {
+    json!([{ "from": "idle", "to": "idle", "event": "GO", "effects": effects }])
+}
+
+fn guarded(guard: Json) -> Json {
+    json!([{ "from": "idle", "to": "idle", "event": "GO", "guard": guard, "effects": [["set", "@entity.n", 1]] }])
+}
+
+fn table(kernel: &RuntimeKernel, name: &str) -> f64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no {name} table"))["entries"].as_f64().unwrap()
+}
+
+fn kernel(mode: LoadCheck) -> RuntimeKernel {
+    RuntimeKernel::new(
+        orbital_core_base::effect_types::RuntimeEnvironment::Server,
+        std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
+        KernelConfig { load_check: mode, ..KernelConfig::default() },
+    )
+}
+
+/// The refusal an Enforce registration of `program` answers.
+fn refused(program: orbital_core_base::schema::types::OrbitalSchema) -> LoadRefusal {
+    let kernel = kernel(LoadCheck::Enforce);
+    match kernel.register_schema(program) {
+        Err(KernelError::LoadRefused(refusal)) => {
+            assert!(kernel.registered_schema("Loaded").is_none(), "a refused program is not loaded");
+            *refusal
+        }
+        other => panic!("expected LoadRefused, got {other:?}"),
+    }
+}
+
+fn registers_under_enforce(program: orbital_core_base::schema::types::OrbitalSchema) {
+    let kernel = kernel(LoadCheck::Enforce);
+    kernel.register_schema(program).expect("a clean program registers under Enforce");
+    assert!(kernel.registered_schema("Loaded").is_some());
+}
+
+fn codes(refusal: &LoadRefusal) -> Vec<&str> {
+    refusal.findings.iter().map(|finding| finding.code.as_str()).collect()
+}
+
+#[test]
+fn the_default_is_report_mode() {
+    assert_eq!(KernelConfig::default().load_check, LoadCheck::Report);
+}
+
+#[test]
+fn a_report_mode_registration_counts_one_finding_and_still_registers() {
+    let kernel = TestKernel::server().register(program(id_only(), on_go(json!([["emit"]]))));
+    assert!(kernel.registered_schema("Loaded").is_some(), "report mode registers the program");
+    assert_eq!(table(&kernel, "loadCheckFindings"), 1.0);
+    let clean = TestKernel::server().register(program(id_only(), on_go(json!([["emit", "DONE"]]))));
+    assert_eq!(table(&clean, "loadCheckFindings"), 0.0, "control: a clean program reports none");
+}
+
+#[test]
+fn an_off_kernel_runs_no_check() {
+    let kernel = kernel(LoadCheck::Off);
+    kernel.register_schema(program(id_only(), on_go(json!([["emit"]])))).expect("off registers");
+    assert_eq!(table(&kernel, "loadCheckFindings"), 0.0);
+}
+
+#[test]
+fn an_unparseable_effect_is_refused_at_registration() {
+    let refusal = refused(program(id_only(), on_go(json!([["emit"]]))));
+    assert_eq!(codes(&refusal), [load_check::EFFECT_UNPARSEABLE]);
+    assert_eq!(refusal.findings[0].path, "Main.Flow.transitions[0].effects[0]");
+    assert!(refusal.to_string().contains(load_check::EFFECT_UNPARSEABLE), "the error names the finding: {refusal}");
+    registers_under_enforce(program(id_only(), on_go(json!([["emit", "DONE"]]))));
+}
+
+#[test]
+fn an_as_with_an_inline_shape_is_refused_at_registration() {
+    let refusal = refused(program(id_only(), on_go(json!([["set", "@entity.n", ["as", "@payload.n", ["number"]]]]))));
+    assert_eq!(codes(&refusal), [load_check::SHAPE_TEXT]);
+    let unreadable = refused(program(id_only(), on_go(json!([["set", "@entity.n", ["as", "@payload.n", "{ n: number }"]]]))));
+    assert_eq!(codes(&unreadable), [load_check::SHAPE_TEXT], "declared-shape text that is not a type");
+    registers_under_enforce(program(id_only(), on_go(json!([["set", "@entity.n", ["as", "@payload.n", "number"]]]))));
+}
+
+#[test]
+fn an_instant_field_with_a_numeric_default_is_refused() {
+    let numeric = json!([{ "name": "id", "type": "string" }, { "name": "at", "type": "instant", "default": 0 }]);
+    let refusal = refused(program(numeric, json!([])));
+    assert_eq!(codes(&refusal), [load_check::DEFAULT_MISFIT]);
+    assert_eq!((refusal.findings[0].entity.as_deref(), refusal.findings[0].field.as_deref()), (Some("Note"), Some("at")));
+    let stamped = json!([{ "name": "id", "type": "string" }, { "name": "at", "type": "instant", "default": "1970-01-01T00:00:00Z" }]);
+    registers_under_enforce(program(stamped, json!([])));
+}
+
+#[test]
+fn an_unknown_head_is_refused() {
+    let refusal = refused(program(id_only(), guarded(json!(["nope/never", "@entity.n"]))));
+    assert_eq!(codes(&refusal), [load_check::HEAD_UNKNOWN]);
+    assert_eq!(refusal.findings[0].path, "Main.Flow.transitions[0].guard");
+    let concat = refused(program(id_only(), guarded(json!(["=", ["concat", "a", "b"], "ab"]))));
+    assert_eq!(codes(&concat), [load_check::HEAD_UNKNOWN], "bare concat is refused by the evaluator");
+    registers_under_enforce(program(id_only(), on_go(json!([["set", "@entity.n", ["array/len", ["alpha", "beta"]]]]))));
+}
+
+#[test]
+fn a_call_outside_its_declared_arity_is_refused() {
+    let refusal = refused(program(id_only(), guarded(json!(["not", true, false]))));
+    assert_eq!(codes(&refusal), [load_check::ARITY]);
+    let short = refused(program(id_only(), guarded(json!(["=", ["+", 1], 1]))));
+    assert_eq!(codes(&short), [load_check::ARITY]);
+    registers_under_enforce(program(id_only(), guarded(json!(["not", ["=", ["+", 1, 2], 4]]))));
+}
+
+#[test]
+fn an_entity_whose_row_shape_cannot_be_built_is_refused_naming_the_field() {
+    let shapeless = json!([{ "name": "id", "type": "string" }, { "name": "meta", "type": "object" }]);
+    let refusal = refused(program(shapeless, json!([])));
+    assert_eq!(codes(&refusal), [load_check::ROW_SHAPE]);
+    assert_eq!(refusal.findings[0].field.as_deref(), Some("meta"));
+    let shaped = json!([{ "name": "id", "type": "string" }, { "name": "meta", "type": "object", "properties": { "tag": { "type": "string" } } }]);
+    registers_under_enforce(program(shaped, json!([])));
+}
+
+#[test]
+fn a_literal_record_with_a_field_its_closed_parameter_does_not_declare_is_refused() {
+    let refusal = refused(program(id_only(), on_go(json!([["set", "@entity.n", ["format/number", 3, { "decimals": 2, "bogus": 1 }]]]))));
+    assert_eq!(codes(&refusal), [load_check::OPTION_SHAPE]);
+    registers_under_enforce(program(id_only(), on_go(json!([["set", "@entity.n", ["format/number", 3, { "decimals": 2 }]]]))));
+}
+
+#[test]
+fn every_finding_of_a_program_is_reported_in_one_pass_in_program_order() {
+    let effects = json!([["emit"], ["set", "@entity.n", ["nope/never"]], ["set", "@entity.n", ["not"]]]);
+    let refusal = refused(program(id_only(), on_go(effects)));
+    assert_eq!(codes(&refusal), [load_check::EFFECT_UNPARSEABLE, load_check::HEAD_UNKNOWN, load_check::ARITY]);
+    assert_eq!(load_check::check(&program(id_only(), on_go(json!([["emit"], ["set", "@entity.n", ["nope/never"]], ["set", "@entity.n", ["not"]]])))).len(), 3, "the pure walk finds what registration finds");
+}

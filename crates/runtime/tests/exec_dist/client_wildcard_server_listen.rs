@@ -466,3 +466,93 @@ fn control_a_listener_step_that_reads_no_viewer_and_only_emits_is_the_hosts_when
     let client_keeper = viewer_guard_listener_legs_with(false, Some("client"));
     assert!(client_keeper.is_empty(), "{client_keeper:?}");
 }
+
+/// The kflow delete shape (G-CROSS-894): a confirmation (`[optimistic]`) answers its own button, and a `[client]` grid
+/// that listens to that answer asks a worker only the host hears. The grid's ask is server work of its own and leaves as
+/// a leg beside the confirmation's, never dropped (EXEC-DIST-2).
+fn confirmed_schema(server_source: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1,
+        "_metadata": { "serverListens": [{ "orbital": "Paths", "listen": {
+            "event": "ASK_DELETE", "triggers": "DELETE", "source": server_source
+        } }] },
+        "orbitals": [{
+            "name": "Dash",
+            "entity": { "name": "Board", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Confirm", "linkedEntity": "Board", "dispatch": "optimistic",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "CONFIRM", "effects": [["render-ui", "modal", null]] }]
+                },
+                "emits": [{ "event": "CONFIRM", "payloadSchema": [{ "name": "id", "type": "string" }] }]
+            }, {
+                "name": "Grid", "linkedEntity": "Board", "dispatch": "client",
+                "listens": [{ "event": "CONFIRM", "triggers": "CONFIRMED", "source": { "kind": "trait", "trait": "Confirm" } }],
+                "stateMachine": {
+                    "states": [{ "name": "ready", "isInitial": true }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "CONFIRMED", "effects": [["emit", "ASK_DELETE", { "graphId": "@payload.id" }]] }]
+                },
+                "emits": [{ "event": "ASK_DELETE", "scope": "external", "payloadSchema": [{ "name": "graphId", "type": "string" }] }]
+            }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Confirm" }, { "ref": "Grid" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn confirmed_legs(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
+    let kernel = crate::support::TestKernel::client().register(confirmed_schema(server_source));
+    kernel.mount_traits(["Confirm", "Grid"]);
+    let payload: Value = from_json_value(&json!({ "id": "p1" })).unwrap();
+    kernel
+        .dispatch_with_server_leg("Dash", "Confirm", None, "CONFIRM", payload, Some("c1"))
+        .unwrap()
+        .server_legs
+        .iter()
+        .map(|l| (l.event.clone(), l.target_trait.clone()))
+        .collect()
+}
+
+#[test]
+fn a_client_traits_ask_heard_from_an_optimistic_step_leaves_as_its_own_leg() {
+    let legs = confirmed_legs(any());
+    assert!(legs.iter().any(|(_, target)| target.as_deref() == Some("Grid")), "the grid's ask must reach the host: {legs:?}");
+}
+
+#[test]
+fn control_an_optimistic_step_whose_listener_asks_nothing_the_host_hears_leaves_only_its_own_leg() {
+    let legs = confirmed_legs(json!({ "kind": "trait", "trait": "Elsewhere" }));
+    assert!(legs.iter().all(|(_, target)| target.as_deref() != Some("Grid")), "{legs:?}");
+}
+
+fn confirmed_writing_legs(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
+    let mut schema = serde_json::to_value(confirmed_schema(server_source)).unwrap();
+    schema["orbitals"][0]["auxiliaryEntities"] = json!([{ "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }] }]);
+    schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] =
+        json!([["persist", "create", "Note", { "id": "@payload.id" }], ["render-ui", "modal", null]]);
+    let kernel = crate::support::TestKernel::client().register(from_json_value(&schema).unwrap());
+    kernel.mount_traits(["Confirm", "Grid"]);
+    let payload: Value = from_json_value(&json!({ "id": "p1" })).unwrap();
+    kernel
+        .dispatch_with_server_leg("Dash", "Confirm", None, "CONFIRM", payload, Some("c1"))
+        .unwrap()
+        .server_legs
+        .iter()
+        .map(|l| (l.event.clone(), l.target_trait.clone()))
+        .collect()
+}
+
+#[test]
+fn a_client_traits_ask_heard_from_a_seed_the_host_replays_leaves_as_its_own_leg() {
+    let legs = confirmed_writing_legs(any());
+    assert!(legs.iter().any(|(_, target)| target.as_deref() == Some("Confirm")), "the seed's own write goes to the host: {legs:?}");
+    assert!(legs.iter().any(|(_, target)| target.as_deref() == Some("Grid")), "the grid's ask must reach the host: {legs:?}");
+}
+
+#[test]
+fn control_a_seed_the_host_replays_whose_listener_asks_nothing_the_host_hears_leaves_only_its_own_leg() {
+    let legs = confirmed_writing_legs(json!({ "kind": "trait", "trait": "Elsewhere" }));
+    assert!(legs.iter().all(|(_, target)| target.as_deref() != Some("Grid")), "{legs:?}");
+}
