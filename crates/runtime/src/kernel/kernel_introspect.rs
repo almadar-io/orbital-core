@@ -1006,6 +1006,7 @@ impl RuntimeKernel {
         let asker_threads = self.sessions.asker_by_thread.read().len();
         let seam_threads = self.sessions.seam_threads.read().len();
         let themes = self.sessions.themes.read().len();
+        let locales = self.sessions.locales.read().len();
         let pages = self.sessions.pages.read().len();
         let view_records = self.view_records.retained();
         let view_record_frames = self.view_records.frame_count();
@@ -1054,6 +1055,7 @@ impl RuntimeKernel {
             ("askerThreads", asker_threads),
             ("seamThreads", seam_threads),
             ("themes", themes),
+            ("locales", locales),
             ("pages", pages),
             ("viewRecords", view_records),
             ("viewRecordFrames", view_record_frames),

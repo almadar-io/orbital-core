@@ -38,6 +38,7 @@ mod server_persist_success_mark;
 mod server_sessions;
 mod session_route_params;
 mod server_theme;
+mod server_locale;
 mod server_transitions;
 mod client_kv_host_ask;
 mod client_browser_host_ask;

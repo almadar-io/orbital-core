@@ -223,6 +223,9 @@ struct Sessions {
     /// Each session's theme key bound by `theme/set` (G-CROSS-395); the program session is the empty key. Freed with
     /// the session.
     themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
+    /// Each session's locale bound by `locale/set` (G-CROSS-941); the program session is the empty key. Freed with
+    /// the session.
+    locales: Arc<RwLock<HashMap<String, Arc<str>>>>,
     /// Each session's page, opened by its last route mount (EXEC-DIST-15). Freed with the session.
     pages: Arc<RwLock<HashMap<String, dispatch_scope::SessionPage>>>,
     /// Sessions whose states and frames were freed (EXEC-DIST-9); a request but a mount to one is refused. Never pruned.
@@ -412,6 +415,8 @@ struct StepScope {
     /// The theme change the running step made (session key, bound key or `None` for cleared), settled with the step
     /// like `identity_change`.
     theme_change: RwLock<Option<(String, Option<Arc<str>>)>>,
+    /// The locale the running step bound (session key, locale), settled with the step like `theme_change`.
+    locale_change: RwLock<Option<(String, Arc<str>)>>,
     /// The step's working copy of the `mem/*` table, cloned from the committed one on its first `mem/*` effect and
     /// swapped in when the step commits (EXEC-METAL-4); shared with the reads the step's expressions make.
     mem_change: Arc<RwLock<Option<mem_table::MemTable>>>,
@@ -942,6 +947,7 @@ impl RuntimeKernel {
         let carried_rows: Arc<RwLock<HashMap<(String, String), String>>> = share(parent, |p| &p.carried_rows, Arc::default);
         let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = share(parent, |p| &p.sessions.ended_sessions, Arc::default);
         let themes: Arc<RwLock<HashMap<String, Arc<str>>>> = share(parent, |p| &p.sessions.themes, Arc::default);
+        let locales: Arc<RwLock<HashMap<String, Arc<str>>>> = share(parent, |p| &p.sessions.locales, Arc::default);
         let pages: Arc<RwLock<HashMap<String, dispatch_scope::SessionPage>>> = share(parent, |p| &p.sessions.pages, Arc::default);
         let mem: Arc<RwLock<mem_table::MemTable>> = share(parent, |p| &p.mem, Arc::default);
         let mem_change: Arc<RwLock<Option<mem_table::MemTable>>> = Arc::default();
@@ -977,6 +983,7 @@ impl RuntimeKernel {
                 removed_rows: Arc::clone(&removed_rows),
                 identities: Arc::clone(&identities),
                 themes: Arc::clone(&themes),
+                locales: Arc::clone(&locales),
                 pages: Arc::clone(&pages),
                 mounts: Arc::clone(&session_mounts),
                 #[cfg(feature = "wire-drivers")]
@@ -1031,6 +1038,7 @@ impl RuntimeKernel {
                 anonymous: identity_session::anonymous_user(),
                 identities,
                 themes,
+                locales,
                 pages,
                 ended_sessions,
             },
@@ -1071,6 +1079,7 @@ impl RuntimeKernel {
                 render_scopes: Arc::new(RwLock::new(Vec::new())),
                 identity_change: RwLock::new(None),
                 theme_change: RwLock::new(None),
+                locale_change: RwLock::new(None),
                 mem_change,
                 queue_directives: RwLock::new(Vec::new()),
                 isolated_directives: RwLock::new(Vec::new()),
@@ -1560,6 +1569,7 @@ mod viewer_scope;
 mod session_life;
 mod identity_session;
 mod theme_session;
+mod locale_session;
 mod mem_table;
 mod audio_decode;
 mod ffi_call;

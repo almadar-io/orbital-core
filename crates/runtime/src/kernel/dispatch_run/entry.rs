@@ -142,6 +142,7 @@ impl RuntimeKernel {
         *self.step.held_origin.write() = None;
         self.settle_identity(false);
         self.settle_theme(false);
+        self.settle_locale(false);
         self.settle_mem(false);
         self.settle_gpu(false);
         self.settle_kernel_step();

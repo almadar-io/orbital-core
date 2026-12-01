@@ -225,6 +225,9 @@ pub const IDENTITY_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), fi
 /// What `theme/set` and `theme/clear` emit on success: the theme key now in effect for the session.
 pub const THEME_SHAPE: &[ShapeField] = &[field("theme", "string")];
 
+/// `locale/set` hands back the locale it bound.
+pub const LOCALE_SHAPE: &[ShapeField] = &[field("locale", "string")];
+
 /// A host effect's failure: the message.
 pub const HOST_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string")];
 
@@ -399,6 +402,7 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
         "access-check" => ProducedPayload::Shape(ACCESS_CHECK_SHAPE),
         "identity/sign-in" | "identity/sign-out" => ProducedPayload::Shape(IDENTITY_SHAPE),
         "theme/set" | "theme/clear" => ProducedPayload::Shape(THEME_SHAPE),
+        "locale/set" => ProducedPayload::Shape(LOCALE_SHAPE),
         // `call-service` and `set` declare `any`; nothing to compare against.
         _ => ProducedPayload::Opaque,
     }
@@ -421,7 +425,7 @@ pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> Pro
             ProducedPayload::Shape(HOST_FAILURE_SHAPE)
         }
         "identity/sign-in" | "identity/sign-out" => ProducedPayload::Shape(IDENTITY_FAILURE_SHAPE),
-        "credential-connect" | "theme/set" | "theme/clear" => ProducedPayload::Shape(OS_FAILURE_SHAPE),
+        "credential-connect" | "theme/set" | "theme/clear" | "locale/set" => ProducedPayload::Shape(OS_FAILURE_SHAPE),
         "credential-list" | "credential-set" | "credential-remove" | "credential-test" | "credential-mode"
         | "credential-rotate" => ProducedPayload::Shape(CREDENTIAL_ADMIN_FAILURE_SHAPE),
         "persist" => match variant {
@@ -601,6 +605,13 @@ mod tests {
             assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "{op}");
         }
         assert_eq!(success_payload("theme/other", CallVariant::Plain), ProducedPayload::Opaque, "control: another name is not a theme effect");
+    }
+
+    #[test]
+    fn locale_set_emits_the_bound_locale_and_fails_with_a_kind() {
+        assert_eq!(success_payload("locale/set", CallVariant::Plain), ProducedPayload::Shape(LOCALE_SHAPE));
+        assert_eq!(failure_payload("locale/set", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE));
+        assert_eq!(success_payload("locale/clear", CallVariant::Plain), ProducedPayload::Opaque, "control: no other locale effect exists");
     }
 
     #[test]

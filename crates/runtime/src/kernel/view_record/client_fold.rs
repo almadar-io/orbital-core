@@ -84,7 +84,7 @@ pub enum Paint {
 }
 
 /// One fold's result: the new acknowledged record and layers, the resync owed, the paints, the state each trait instance
-/// is now shown in, and the deltas applied in version order (their identity and theme are the kernel's to adopt).
+/// is now shown in, and the deltas applied in version order (their identity, theme and locale are the kernel's to adopt).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Folded {
     pub confirmed: Confirmed,

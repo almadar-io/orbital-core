@@ -511,6 +511,9 @@ impl RuntimeKernel {
             Effect::Custom { name, .. } if orbital_core_base::viewer::is_theme_effect(name) => {
                 self.exec_theme(&effect, ctx, effect_results)
             }
+            Effect::Custom { name, .. } if orbital_core_base::viewer::is_locale_effect(name) => {
+                self.exec_locale(&effect, ctx, effect_results)
+            }
             Effect::Custom { name, emit, .. }
                 if orbital_core_base::agent_ports::is_agent_port_operator(name) =>
             {

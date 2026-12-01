@@ -106,6 +106,7 @@ pub(super) struct SessionTables {
     pub(super) removed_rows: Arc<RwLock<Vec<(Option<String>, String)>>>,
     pub(super) identities: Arc<RwLock<HashMap<String, super::identity_session::IdentityBinding>>>,
     pub(super) themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
+    pub(super) locales: Arc<RwLock<HashMap<String, Arc<str>>>>,
     pub(super) pages: Arc<RwLock<HashMap<String, SessionPage>>>,
     pub(super) mounts: super::SessionMounts,
     #[cfg(feature = "wire-drivers")]
@@ -124,7 +125,7 @@ pub(super) struct SessionPage {
 /// Drop everything `session` owned. Answers the traits whose state it held and the rows it left waiting on a keyed
 /// ask, `(trait, row)`: an ended session's mark keeps both (EXEC-DIST-9).
 pub(super) fn drop_session_instances(tables: &SessionTables, session: &str) -> (std::collections::BTreeSet<String>, Vec<(String, String)>) {
-    let SessionTables { frames, carried, states, renders, composed, deadlines, repaint_seen, deferred_asks, removed_rows, identities, themes, pages, mounts, .. } = tables;
+    let SessionTables { frames, carried, states, renders, composed, deadlines, repaint_seen, deferred_asks, removed_rows, identities, themes, locales, pages, mounts, .. } = tables;
     #[cfg(feature = "wire-drivers")]
     tables.sockets.end_session(session);
     deadlines.forget_session(session);
@@ -148,6 +149,7 @@ pub(super) fn drop_session_instances(tables: &SessionTables, session: &str) -> (
     removed_rows.write().retain(|(owner, _)| owner.as_deref() != Some(session));
     identities.write().remove(session);
     themes.write().remove(session);
+    locales.write().remove(session);
     pages.write().remove(session);
     mounts.write().remove(&Some(Arc::<str>::from(session)));
     let mut held = std::collections::BTreeSet::new();
@@ -197,18 +199,20 @@ mod session_end_tests {
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
 
-    /// Binds a theme, a page and an identity to the session this thread is in; answers that session.
+    /// Binds a theme, a locale, a page and an identity to the session this thread is in; answers that session.
     fn bind_viewer(kernel: &RuntimeKernel) -> String {
         let session = kernel.thread_session().expect("a session is entered").to_string();
         kernel.sessions.themes.write().insert(session.clone(), Arc::from("dark"));
+        kernel.sessions.locales.write().insert(session.clone(), Arc::from("ar"));
         kernel.record_session_page("Home", "/");
         kernel.sessions.identities.write().insert(session.clone(), super::super::identity_session::IdentityBinding::Anonymous);
         session
     }
 
-    fn holds_viewer(kernel: &RuntimeKernel, session: &str) -> [bool; 3] {
+    fn holds_viewer(kernel: &RuntimeKernel, session: &str) -> [bool; 4] {
         [
             kernel.sessions.themes.read().contains_key(session),
+            kernel.sessions.locales.read().contains_key(session),
             kernel.sessions.pages.read().contains_key(session),
             kernel.sessions.identities.read().contains_key(session),
         ]
@@ -220,10 +224,10 @@ mod session_end_tests {
         let session = {
             let _scratch = kernel.enter_scratch_session();
             let session = bind_viewer(&kernel);
-            assert_eq!(holds_viewer(&kernel, &session), [true; 3], "control: the scratch session bound them");
+            assert_eq!(holds_viewer(&kernel, &session), [true; 4], "control: the scratch session bound them");
             session
         };
-        assert_eq!(holds_viewer(&kernel, &session), [false; 3], "a dropped scratch session's theme, page or identity is still held");
+        assert_eq!(holds_viewer(&kernel, &session), [false; 4], "a dropped scratch session's theme, page or identity is still held");
     }
 
     #[test]
@@ -233,7 +237,7 @@ mod session_end_tests {
             let _session = kernel.enter_session("ana");
             bind_viewer(&kernel);
         }
-        assert_eq!(holds_viewer(&kernel, "ana"), [true; 3]);
+        assert_eq!(holds_viewer(&kernel, "ana"), [true; 4]);
     }
 
     #[test]
@@ -244,7 +248,7 @@ mod session_end_tests {
             bind_viewer(&kernel);
         }
         kernel.free_session("ana");
-        assert_eq!(holds_viewer(&kernel, "ana"), [false; 3]);
+        assert_eq!(holds_viewer(&kernel, "ana"), [false; 4]);
     }
 
     fn removed_for(kernel: &RuntimeKernel) -> Vec<Option<String>> {

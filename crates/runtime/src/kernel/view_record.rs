@@ -6,7 +6,7 @@
 //! only at the version they start from and never merges rows by its own rules.
 
 use super::*;
-use crate::effects::frame_delta::{FrameDelta, FrameEpoch, FrameIdentity, FrameOp, FrameTheme};
+use crate::effects::frame_delta::{FrameDelta, FrameEpoch, FrameIdentity, FrameLocale, FrameOp, FrameTheme};
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::sync::Mutex;
 
@@ -47,6 +47,8 @@ struct ViewRecord {
     identity: Option<FrameIdentity>,
     /// The theme the last delta carried; `None` until one did.
     theme: Option<FrameTheme>,
+    /// The locale the last delta carried; `None` until one did.
+    locale: Option<FrameLocale>,
 }
 
 /// A frame as the record last sent it, and its held bytes (0 below protocol 2, which keeps no log).
@@ -78,6 +80,7 @@ impl ViewRecord {
             log: FrameLog::default(),
             identity: None,
             theme: None,
+            locale: None,
         }
     }
 
@@ -182,14 +185,20 @@ impl ViewRecord {
 
     /// Number the delta `ops` the record just diffed (the record's first starts from nothing) and, from protocol 2,
     /// keep it in the log; answers the version it starts from.
-    fn advance(&mut self, ops: &mut Vec<FrameOp>, identity: Option<&FrameIdentity>, theme: Option<&FrameTheme>) -> u64 {
+    fn advance(
+        &mut self,
+        ops: &mut Vec<FrameOp>,
+        identity: Option<&FrameIdentity>,
+        theme: Option<&FrameTheme>,
+        locale: Option<&FrameLocale>,
+    ) -> u64 {
         if self.version == 0 {
             ops.insert(0, FrameOp::Clear);
         }
         let from = self.version;
         self.version += 1;
         if self.logs() {
-            self.log.push(from, ops, identity, theme, self.bytes);
+            self.log.push(from, ops, identity, theme, locale, self.bytes);
         }
         from
     }
@@ -214,6 +223,7 @@ impl ViewRecord {
             ops,
             identity: self.identity.clone(),
             theme: self.theme.clone(),
+            locale: self.locale.clone(),
         }
     }
 
@@ -232,6 +242,7 @@ impl ViewRecord {
                 ops: Vec::new(),
                 identity: None,
                 theme: None,
+                locale: None,
             };
         }
         let log = if from_log && self.logs() { self.log.merged_since(since, self.version) } else { None };
@@ -244,6 +255,7 @@ impl ViewRecord {
                 ops: merged.ops,
                 identity: merged.identity,
                 theme: merged.theme,
+                locale: merged.locale,
             },
             None => self.snapshot(session),
         }
@@ -379,6 +391,7 @@ impl RuntimeKernel {
         let writes = merged;
         let identity = self.mirrored_identity();
         let theme = self.mirrored_theme();
+        let locale = self.mirrored_locale();
         match self.view_cursor() {
             Cursor::None => {
                 let mut ops = Vec::new();
@@ -399,7 +412,8 @@ impl RuntimeKernel {
                 }
                 let identity = identity.filter(|identity| identity.user.is_some());
                 let theme = theme.filter(|theme| theme.key.is_some());
-                (!ops.is_empty() || identity.is_some() || theme.is_some()).then_some(FrameDelta {
+                let locale = locale.filter(|locale| locale.code.is_some());
+                (!ops.is_empty() || identity.is_some() || theme.is_some() || locale.is_some()).then_some(FrameDelta {
                     session: None,
                     epoch: None,
                     from: 0,
@@ -407,6 +421,7 @@ impl RuntimeKernel {
                     ops,
                     identity,
                     theme,
+                    locale,
                 })
             }
             Cursor::Session(session) => {
@@ -426,8 +441,13 @@ impl RuntimeKernel {
                 // A session that never bound a theme sends none, so it never replaces a theme the client bound itself.
                 let sent_theme = record.theme.clone().unwrap_or_default();
                 let theme_changed = theme.filter(|current| sent_theme != *current);
-                if ops.is_empty() && changed.is_none() && theme_changed.is_none() {
+                let sent_locale = record.locale.clone().unwrap_or_default();
+                let locale_changed = locale.filter(|current| sent_locale != *current);
+                if ops.is_empty() && changed.is_none() && theme_changed.is_none() && locale_changed.is_none() {
                     return None;
+                }
+                if locale_changed.is_some() {
+                    record.locale = locale_changed.clone();
                 }
                 if changed.is_some() {
                     record.identity = changed.clone();
@@ -435,7 +455,7 @@ impl RuntimeKernel {
                 if theme_changed.is_some() {
                     record.theme = theme_changed.clone();
                 }
-                let from = record.advance(&mut ops, changed.as_ref(), theme_changed.as_ref());
+                let from = record.advance(&mut ops, changed.as_ref(), theme_changed.as_ref(), locale_changed.as_ref());
                 Some(FrameDelta {
                     session: Some(session),
                     epoch: record.wire_epoch(),
@@ -444,6 +464,7 @@ impl RuntimeKernel {
                     ops,
                     identity: changed,
                     theme: theme_changed,
+                    locale: locale_changed,
                 })
             }
         }
@@ -816,8 +837,8 @@ impl RuntimeKernel {
     }
 
     /// Fold a server's frame delta (or an answer that carried none) into this kernel's frames through the one client fold
-    /// (EXEC-DIST-7, EXEC-DIST-7a), closing the layer of the flight it answers, then adopt the `state` ops, identity and
-    /// theme of every delta it applied in version order. A frame only traits the client keeps its own copy of read, and
+    /// (EXEC-DIST-7, EXEC-DIST-7a), closing the layer of the flight it answers, then adopt the `state` ops, identity,
+    /// theme and locale of every delta it applied in version order. A frame only traits the client keeps its own copy of read, and
     /// a field only `[client]` traits set, keep the client's value (EXEC-DIST-4).
     pub fn apply_server_frames(
         &self,
@@ -841,6 +862,9 @@ impl RuntimeKernel {
             }
             if let Some(theme) = &applied.theme {
                 self.mirror_theme(theme);
+            }
+            if let Some(locale) = &applied.locale {
+                self.mirror_locale(locale);
             }
         }
         Ok(FramesApplied {

@@ -2,7 +2,7 @@
 //! missed, merged into one net delta, rather than a snapshot. Entries hold the ops the record sent; their values are
 //! the same shared allocations the response and the record hold.
 
-use crate::effects::frame_delta::{FrameIdentity, FrameOp, FrameTheme};
+use crate::effects::frame_delta::{FrameIdentity, FrameLocale, FrameOp, FrameTheme};
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::held::HeldBytes;
 use orbital_core_base::value::ValueMap;
@@ -15,6 +15,7 @@ struct Entry {
     ops: Vec<FrameOp>,
     identity: Option<FrameIdentity>,
     theme: Option<FrameTheme>,
+    locale: Option<FrameLocale>,
     bytes: u64,
 }
 
@@ -26,11 +27,13 @@ pub(super) struct FrameLog {
     bytes: u64,
 }
 
-/// The log merged from a version: the net ops to the record's version, and the last identity and theme it carried.
+/// The log merged from a version: the net ops to the record's version, and the last identity, theme and locale it
+/// carried.
 pub(super) struct Merged {
     pub(super) ops: Vec<FrameOp>,
     pub(super) identity: Option<FrameIdentity>,
     pub(super) theme: Option<FrameTheme>,
+    pub(super) locale: Option<FrameLocale>,
 }
 
 impl FrameLog {
@@ -54,6 +57,7 @@ impl FrameLog {
         ops: &[FrameOp],
         identity: Option<&FrameIdentity>,
         theme: Option<&FrameTheme>,
+        locale: Option<&FrameLocale>,
         bound: u64,
     ) {
         if from != self.end() {
@@ -62,7 +66,7 @@ impl FrameLog {
             self.from = from;
         }
         let bytes = ops_bytes(ops);
-        self.entries.push_back(Entry { ops: ops.to_vec(), identity: identity.cloned(), theme: theme.cloned(), bytes });
+        self.entries.push_back(Entry { ops: ops.to_vec(), identity: identity.cloned(), theme: theme.cloned(), locale: locale.cloned(), bytes });
         self.bytes += bytes;
         while self.entries.len() > LOG_DELTAS || (self.bytes > bound && !self.entries.is_empty()) {
             if let Some(gone) = self.entries.pop_front() {
@@ -136,7 +140,7 @@ fn sighted<'n>(net: &'n mut IndexMap<String, Net>, frame: &str, made_here: bool,
 /// made and removed inside the window does not come out, and a `clear` comes first; each instance's last `state` comes
 /// after the frames.
 fn merge<'e>(entries: impl Iterator<Item = &'e Entry>) -> Merged {
-    let (mut cleared, mut identity, mut theme) = (false, None, None);
+    let (mut cleared, mut identity, mut theme, mut locale) = (false, None, None, None);
     let mut net: IndexMap<String, Net> = IndexMap::default();
     let mut states: IndexMap<String, String> = IndexMap::default();
     for entry in entries {
@@ -171,6 +175,9 @@ fn merge<'e>(entries: impl Iterator<Item = &'e Entry>) -> Merged {
         if entry.theme.is_some() {
             theme = entry.theme.clone();
         }
+        if entry.locale.is_some() {
+            locale = entry.locale.clone();
+        }
     }
     let mut ops = Vec::new();
     if cleared {
@@ -190,7 +197,7 @@ fn merge<'e>(entries: impl Iterator<Item = &'e Entry>) -> Merged {
         }
     }
     ops.extend(states.into_iter().map(|(frame, state)| FrameOp::State { frame, state }));
-    Merged { ops, identity, theme }
+    Merged { ops, identity, theme, locale }
 }
 
 #[cfg(test)]
@@ -239,12 +246,12 @@ mod tests {
                 continue;
             }
             if bounded {
-                record.advance(&mut ops, None, None);
+                record.advance(&mut ops, None, None, None);
             } else {
                 if record.version == 0 {
                     ops.insert(0, FrameOp::Clear);
                 }
-                record.log.push(record.version, &ops, None, None, u64::MAX);
+                record.log.push(record.version, &ops, None, None, None, u64::MAX);
                 record.version += 1;
             }
             let mut next = at.last().cloned().unwrap_or_default();

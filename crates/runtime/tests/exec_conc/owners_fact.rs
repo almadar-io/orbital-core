@@ -138,8 +138,8 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
         table_entries(&tables, table);
     }
     for table in [
-        "sessionLives", "leftWaiting", "sessionThreads", "askerThreads", "seamThreads", "themes", "pages", "viewRecords",
-        "viewRecordFrames", "viewRecordBytes", "scratchSessions", "inboundViews", "mountClients", "mountedTraits",
+        "sessionLives", "leftWaiting", "sessionThreads", "askerThreads", "seamThreads", "themes", "locales", "pages",
+        "viewRecords", "viewRecordFrames", "viewRecordBytes", "scratchSessions", "inboundViews", "mountClients", "mountedTraits",
         "deadlinesFired", "keyedParks", "sharedReads", "deliveriesSeen", "storeAskFrames", "retiredStoreAsks", "storeSeeds",
         "carriedRows", "composedCallsite", "composedCallsiteBytes", "repaintSeen", "removedRows", "captureChildren", "guests",
         "replyWaiters", "renderSlots", "renderHostPaints", "renderRowsWritten", "memEntries", "gpuEntries", "lazyPending",

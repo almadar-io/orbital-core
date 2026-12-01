@@ -1159,6 +1159,7 @@
     "str/upper": "str/upper",
     "str/uri-component-valid": "str/uri-component-valid",
     "tar/entries": "tar/entries",
+    "locale/set": "locale/set",
     "theme/clear": "theme/clear",
     "theme/set": "theme/set",
     "time/add": "time/add",

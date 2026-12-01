@@ -113,6 +113,15 @@ pub fn is_theme_effect(operator: &str) -> bool {
     operator == THEME_SET || operator == THEME_CLEAR
 }
 
+/// The viewer locale effect (G-CROSS-941): bind one of the program's declared locales to the session, as `theme/set`
+/// binds a theme; `@locale` and `i18n/t` then read it ahead of the request's locale.
+pub const LOCALE_SET: &str = "locale/set";
+
+/// Whether `operator` is the viewer locale effect.
+pub fn is_locale_effect(operator: &str) -> bool {
+    operator == LOCALE_SET
+}
+
 const NAMED: [&str; 6] = ["id", "email", "name", "role", "permissions", "roster"];
 
 impl Viewer {

@@ -215,6 +215,7 @@ impl RuntimeKernel {
             removed_rows: Arc::clone(&self.removed_rows),
             identities: Arc::clone(&self.sessions.identities),
             themes: Arc::clone(&self.sessions.themes),
+            locales: Arc::clone(&self.sessions.locales),
             pages: Arc::clone(&self.sessions.pages),
             mounts: Arc::clone(&self.mount.read().sessions),
             #[cfg(feature = "wire-drivers")]
@@ -396,13 +397,13 @@ impl RuntimeKernel {
         })
     }
 
-    /// The locale `i18n/t` and `@locale` resolve to now: the dispatch's, else the viewer's, else the first declared.
+    /// The locale `i18n/t` and `@locale` resolve to now: the session's bound locale (`locale/set`), else the dispatch's,
+    /// else the viewer's, else the first declared.
     pub fn effective_locale(&self) -> Option<String> {
         let i18n = self.i18n.read();
-        self.step
-            .dispatch_locale
-            .read()
-            .clone()
+        self.session_locale()
+            .map(|locale| locale.to_string())
+            .or_else(|| self.step.dispatch_locale.read().clone())
             .or_else(|| i18n.viewer.clone())
             .or_else(|| i18n.locales.first().cloned())
     }
