@@ -110,6 +110,7 @@ fn frames(response: &EventResponse) -> serde_json::Value {
 
 struct Rig {
     server: EmbeddedServer,
+    mounted: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Rig {
@@ -118,11 +119,21 @@ impl Rig {
     }
 
     fn with(schema: OrbitalSchema) -> Rig {
-        Rig { server: EmbeddedServer::new(schema).unwrap() }
+        Rig { server: EmbeddedServer::new(schema).unwrap(), mounted: Default::default() }
+    }
+
+    /// Run `request` to its end; a client's first request is preceded by the mount that sets its session up.
+    fn finish(&self, orbital: &str, request: EventRequest) -> EventResponse {
+        if let Some(client) = request.client_id.as_deref() {
+            if self.mounted.lock().unwrap().insert(client.to_string()) {
+                crate::support::mount_session(&self.server, orbital, client);
+            }
+        }
+        finish(&self.server, orbital, request)
     }
 
     fn respond(&self, event: &str, client: &str, payload: serde_json::Value) -> EventResponse {
-        finish(&self.server, "Main", request("Picker", event, client, payload))
+        self.finish("Main", request("Picker", event, client, payload))
     }
 
     fn outcome(&self, event: &str, client: &str, payload: serde_json::Value) -> serde_json::Value {
@@ -134,7 +145,7 @@ impl Rig {
     }
 
     fn pinned_theme(&self, client: &str) -> serde_json::Value {
-        frames(&finish(&self.server, "Pinned", request("PinnedReader", "READ", client, json!({}))))["PinnedReader"]["seen"].clone()
+        frames(&self.finish("Pinned", request("PinnedReader", "READ", client, json!({}))))["PinnedReader"]["seen"].clone()
     }
 }
 
@@ -212,7 +223,7 @@ fn a_freed_session_forgets_its_theme() {
     rig.respond("SET", "tab-a", json!({ "key": "ink-wash-dark" }));
     assert!(rig.server.close_session_stream(stream));
     assert!(rig.server.kernel().session_ended("tab-a"));
-    rig.server.kernel().revive_session("tab-a");
+    crate::support::mount_session(&rig.server, "Main", "tab-a");
     assert_eq!(rig.theme("tab-a"), json!("gazette-light"), "the revived session starts with its declared theme");
 }
 

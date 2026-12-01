@@ -64,6 +64,7 @@ fn held(frames: &BTreeMap<String, orbital_core_base::value::ValueMap>) -> serde_
 #[test]
 fn a_session_numbers_its_deltas_and_ops_are_absolute() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let first = send(&server, request("SET_V", "tab", "v", "one"));
     let first = delta(&first);
     assert_eq!(
@@ -86,6 +87,7 @@ fn a_session_numbers_its_deltas_and_ops_are_absolute() {
 #[test]
 fn an_empty_diff_is_no_delta_and_no_version_bump() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     let repeat = send(&server, request("SET_V", "tab", "v", "one"));
     assert!(repeat.frames.is_none(), "{:?}", repeat.frames);
@@ -100,6 +102,7 @@ fn an_empty_diff_is_no_delta_and_no_version_bump() {
 #[test]
 fn frames_since_the_current_version_is_empty_and_any_other_is_a_snapshot() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     send(&server, request("SET_W", "tab", "w", "two"));
     let ask = |since| {
@@ -137,6 +140,7 @@ fn a_fork_keeps_no_record_and_its_delta_has_no_cursor() {
         .unwrap()
         .fork_session()
         .unwrap();
+    crate::support::mount_session(&fork, "Main", "tab");
     let anonymous = send(&fork, request("SET_V", "tab", "v", "x"));
     assert_eq!(
         delta(&anonymous).session,
@@ -165,6 +169,7 @@ fn a_fork_keeps_no_record_and_its_delta_has_no_cursor() {
 #[test]
 fn an_ended_sessions_record_is_freed_with_it() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let stream = server.open_session_stream("tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     assert_eq!(server.kernel().view_records_held(), 1);
@@ -356,6 +361,7 @@ fn what_a_client_paints_is_its_own_sealed_delta_of_what_the_server_wrote() {
 #[test]
 fn one_set_op_carries_every_frame_and_field_a_dispatch_changed() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     let first = send(&server, request("SET_V", "tab", "v", "two"));
     assert_eq!(delta(&first).ops.len(), 1, "{:?}", delta(&first).ops);
@@ -383,6 +389,7 @@ fn a_server_tick_writes_the_program_sessions_frame_and_no_clients_view() {
     }))
     .unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(
         &server,
         EventRequest { event: "TOUCH".into(), target_trait: Some("Ticker".into()), client_id: Some("tab".into()), ..Default::default() },
@@ -455,6 +462,7 @@ fn an_unchanged_identity_is_not_resent_and_a_snapshot_carries_it() {
 fn another_sessions_identity_never_reaches_this_client() {
     let server = identity_server();
     identity::sign_in_server(&server, "tab-a", "u1", json!({ "role": "admin" }));
+    crate::support::mount_session(&server, "Main", "tab-b");
     let other = send(&server, request("SET_V", "tab-b", "v", "x"));
     let mirrored = delta(&other).identity.clone().expect("the first delta tells the identity");
     assert!(mirrored.user.is_none(), "tab-b never signed in: {mirrored:?}");
@@ -498,6 +506,7 @@ fn hosted_send(server: &EmbeddedServer, orbital: &str, target: &str, event: &str
 #[test]
 fn a_host_endpoint_orbitals_write_never_enters_the_clients_view_record() {
     let server = EmbeddedServer::new(hosted_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let first = hosted_send(&server, "Main", "Writer", "SET_V", "one");
     let first_to = delta(&first).to;
     hosted_send(&server, "Host", "Binder", "BIND", "u1");

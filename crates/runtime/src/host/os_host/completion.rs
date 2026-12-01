@@ -1255,7 +1255,7 @@ impl KernelCompletionSink {
         let mut held = held;
         held.scope.leave_thread();
         let (what, frame, viewer) = (held.what(), held.frame(), matches!(held.end, Some(TurnReport::Viewer(_))));
-        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer, session_turn: None, abandoned: false };
+        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer, session_turn: None, abandoned: false, resume: None, parked_ns: 0 };
         let sent = match (parked, frame) {
             (true, _) => kernel.park_turn(turn),
             (false, Some(frame)) => kernel.continue_frame_turn(&frame, turn),

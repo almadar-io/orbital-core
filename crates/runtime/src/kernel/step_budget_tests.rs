@@ -209,6 +209,57 @@ fn the_budget_is_per_unit_so_a_cascade_far_past_it_in_total_succeeds() {
     assert!(peak >= 1.0 && peak < 20.0, "{peak}");
 }
 
+fn spender(config: KernelConfig) -> RuntimeKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "Spend",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Spending",
+            "entity": { "name": "Spent", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Spender", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SPEND",
+                    "effects": [["set", "@entity.len", ["str/len", ["str/repeat", "x", "@payload.n"]]]] }]
+            } }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn spend(config: KernelConfig, n: i64) -> Option<String> {
+    spender(config)
+        .dispatch("Spender", None, "SPEND", from_json_value(&json!({ "n": n })).unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|(t, _)| t == "Spender")
+        .expect("Spender stepped")
+        .1
+        .failure
+}
+
+fn served() -> KernelConfig {
+    KernelConfig { step_budget: crate::config::SERVED_STEP_BUDGET, ..KernelConfig::default() }
+}
+
+#[test]
+fn a_served_kernel_fails_a_unit_past_ten_million_steps() {
+    let failure = spend(served(), 10_000_001).expect("the unit failed");
+    assert!(failure.contains("Step budget exceeded") && failure.contains("10000000"), "{failure}");
+}
+
+#[test]
+fn control_a_served_kernel_runs_a_unit_under_ten_million_steps() {
+    assert_eq!(spend(served(), 9_000_000), None);
+}
+
+#[test]
+fn control_a_default_kernel_runs_the_unit_a_served_one_fails() {
+    assert_eq!(KernelConfig::default().step_budget, crate::config::COMMAND_LINE_STEP_BUDGET);
+    assert_eq!(spend(KernelConfig::default(), 10_000_001), None);
+}
+
 fn tally_page(budget: u64) -> RuntimeKernel {
     let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
         "name": "Home",

@@ -8,9 +8,14 @@ use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply};
 use orbital_core_base::schema::types::OrbitalSchema;
 use serde_json::json;
+use crate::support::mount_session;
 
 fn schema() -> OrbitalSchema {
-    from_json_value(&json!({
+    from_json_value(&schema_json()).unwrap()
+}
+
+fn schema_json() -> serde_json::Value {
+    json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
@@ -28,8 +33,7 @@ fn schema() -> OrbitalSchema {
                         { "from": "idle", "to": "idle", "event": "ENDED_READ", "effects": [["set", "@entity.seen", ["str/join", "@payload.result.ended", ","]]] }
                     ] } }]
         }]
-    }))
-    .unwrap()
+    })
 }
 
 fn request(event: &str, client: &str, name: Option<&str>) -> EventRequest {
@@ -61,6 +65,8 @@ fn name_in(response: &EventResponse) -> serde_json::Value {
 #[test]
 fn exec_dist_9_a_clients_frame_is_its_own_session_and_another_client_does_not_overwrite_it() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    mount_session(&server, "Main", "tab-b");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     done(server.start("Main", request("SET", "tab-b", Some("cli"))).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
@@ -70,6 +76,7 @@ fn exec_dist_9_a_clients_frame_is_its_own_session_and_another_client_does_not_ov
 #[test]
 fn exec_dist_9_a_session_is_freed_once_its_live_stream_drops_and_a_later_request_is_refused() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert!(server.kernel().frame_sessions().contains(&"tab-a".to_string()));
@@ -82,6 +89,7 @@ fn exec_dist_9_a_session_is_freed_once_its_live_stream_drops_and_a_later_request
 #[test]
 fn exec_dist_9_control_a_session_with_an_open_stream_keeps_its_frame() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     let _stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert!(server.kernel().frame_sessions().contains(&"tab-a".to_string()));
@@ -91,6 +99,7 @@ fn exec_dist_9_control_a_session_with_an_open_stream_keeps_its_frame() {
 #[test]
 fn exec_dist_9_a_parked_dispatch_keeps_its_session_until_it_ends() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
@@ -109,6 +118,7 @@ fn exec_dist_9_a_parked_dispatch_keeps_its_session_until_it_ends() {
 #[test]
 fn exec_dist_9_control_a_session_whose_stream_never_opened_is_never_freed_without_a_host_expiry() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     std::thread::sleep(std::time::Duration::from_millis(40));
     server.tick_pass(1000);
@@ -128,6 +138,7 @@ fn past_the_expiry(server: &EmbeddedServer) {
 #[test]
 fn exec_dist_9_a_session_whose_stream_never_opened_is_freed_once_quiet_past_the_hosts_expiry() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert!(server.kernel().frame_sessions().contains(&"tab-a".to_string()), "kept while inside the expiry");
@@ -140,6 +151,7 @@ fn exec_dist_9_a_session_whose_stream_never_opened_is_freed_once_quiet_past_the_
 #[test]
 fn exec_dist_9_control_a_session_with_an_open_stream_outlives_the_unconnected_expiry() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     let _stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -150,6 +162,7 @@ fn exec_dist_9_control_a_session_with_an_open_stream_outlives_the_unconnected_ex
 #[test]
 fn edge_a_session_whose_stream_opened_and_dropped_keeps_the_stream_rule_not_the_expiry() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(std::time::Duration::from_secs(3600)));
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
@@ -160,6 +173,7 @@ fn edge_a_session_whose_stream_opened_and_dropped_keeps_the_stream_rule_not_the_
 #[test]
 fn edge_a_request_inside_the_expiry_restarts_its_quiet_time() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(std::time::Duration::from_millis(120)));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     std::thread::sleep(std::time::Duration::from_millis(80));
@@ -172,6 +186,7 @@ fn edge_a_request_inside_the_expiry_restarts_its_quiet_time() {
 #[test]
 fn edge_a_parked_request_keeps_its_unconnected_session_past_the_expiry() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
@@ -190,6 +205,7 @@ fn edge_a_parked_request_keeps_its_unconnected_session_past_the_expiry() {
 #[test]
 fn edge_an_expired_session_is_revived_by_a_mount_carrying_its_copy() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     past_the_expiry(&server);
@@ -211,6 +227,7 @@ fn mount(client: &str, carried: Option<&str>) -> EventRequest {
 #[test]
 fn exec_dist_9_a_mount_reviving_an_ended_session_keeps_the_carried_copy_and_runs_no_lifecycle_for_it() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     server.close_session_stream(stream);
@@ -225,6 +242,7 @@ fn exec_dist_9_a_mount_reviving_an_ended_session_keeps_the_carried_copy_and_runs
 #[test]
 fn exec_dist_9_control_a_mount_reviving_with_no_carried_copy_runs_the_lifecycle_from_defaults() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     server.close_session_stream(stream);
@@ -237,6 +255,7 @@ fn exec_dist_9_control_a_mount_reviving_with_no_carried_copy_runs_the_lifecycle_
 #[test]
 fn exec_dist_9_a_revived_trait_whose_deferred_ask_died_with_its_session_hears_its_lifecycle() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK_LATER", "tab-a", None)).unwrap() else {
@@ -267,6 +286,8 @@ fn exec_dist_9_a_mount_reviving_a_session_that_held_no_state_runs_the_lifecycle_
 #[test]
 fn exec_dist_9_a_request_waiting_for_the_lane_keeps_its_session() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    mount_session(&server, "Main", "tab-b");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
@@ -341,6 +362,8 @@ fn exec_dist_9_a_fresh_mount_never_seeds_the_carried_state_of_a_trait_it_does_no
 #[test]
 fn exec_dist_9_the_inputs_read_names_the_sessions_the_kernel_freed() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    mount_session(&server, "Main", "tab-b");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert!(server.close_session_stream(stream));
@@ -353,7 +376,6 @@ fn exec_dist_9_the_inputs_read_names_the_sessions_the_kernel_freed() {
 /// G-CROSS-706: a request but a mount naming a session this kernel never admitted (a tab left open across a restart) is
 /// refused as an ended session's request is, and makes nothing for it.
 #[test]
-#[ignore = "G-CROSS-706: refused once the owner rules on lifecycle-only mounts and client recovery"]
 fn g_cross_706_a_request_but_a_mount_for_a_session_this_kernel_never_saw_is_refused_and_makes_nothing() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let views = server.kernel().view_records_held();
@@ -373,7 +395,6 @@ fn g_cross_706_control_a_mount_sets_up_a_fresh_session_and_a_request_then_runs()
 }
 
 #[test]
-#[ignore = "G-CROSS-706: refused once the owner rules on lifecycle-only mounts and client recovery"]
 fn g_cross_706_a_live_stream_alone_does_not_set_up_a_session() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let _stream = server.open_session_stream("tab-a");
@@ -420,7 +441,6 @@ fn g_cross_706_control_a_session_freed_by_its_host_keeps_refusing_until_a_mount(
 }
 
 #[test]
-#[ignore = "G-CROSS-706: refused once the owner rules on lifecycle-only mounts and client recovery"]
 fn g_cross_706_edge_another_clients_mount_sets_up_only_its_own_session() {
     let server = EmbeddedServer::new(schema()).unwrap();
     done(server.start("Main", mount("tab-b", None)).unwrap());
@@ -428,15 +448,83 @@ fn g_cross_706_edge_another_clients_mount_sets_up_only_its_own_session() {
     assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
 }
 
-/// G-CROSS-706, until the owner rules: a never-seen session's request is still served, and the kernel counts it.
+/// G-CROSS-706 (owner 2026-12-01): a never-seen session's request is refused every time until a mount sets it up.
 #[test]
-fn g_cross_706_a_request_for_a_never_seen_session_is_admitted_today_and_counted() {
+fn g_cross_706_a_never_seen_session_keeps_refusing_until_a_mount_sets_it_up() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    assert_eq!(server.kernel().unmounted_admissions(), 0);
+    for event in ["SET", "LOOK"] {
+        let refused = server.start("Main", request(event, "tab-a", Some("app"))).expect_err("a never-seen session refuses a request");
+        assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    }
+    assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "a refused request made a frame");
+    done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
-    assert_eq!(server.kernel().unmounted_admissions(), 1, "the never-seen admission was not counted");
-    done(server.start("Main", request("LOOK", "tab-a", None)).unwrap());
-    done(server.start("Main", mount("tab-b", None)).unwrap());
-    done(server.start("Main", request("SET", "tab-b", Some("cli"))).unwrap());
-    assert_eq!(server.kernel().unmounted_admissions(), 1, "an admitted or mounted session's request was counted");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+}
+
+/// A lone lifecycle event (no mount batch) is a mount by the one test the mount ledger uses (EXEC-TICK-6), so it sets a
+/// fresh session up and records the trait it targets.
+#[test]
+fn g_cross_706_a_lone_lifecycle_event_sets_a_fresh_session_up() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    done(server.start("Main", request("INIT", "tab-a", None)).unwrap());
+    assert!(server.kernel().trait_mounted("Editor"), "the lifecycle event mounted its trait");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"));
+}
+
+fn paged_schema() -> OrbitalSchema {
+    let mut paged = schema_json();
+    paged["orbitals"][0]["pages"] = json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Editor" }] }]);
+    from_json_value(&paged).unwrap()
+}
+
+/// An empty mount batch that names a route sets a fresh session up and seeds nothing.
+#[test]
+fn g_cross_706_an_empty_route_mount_sets_a_fresh_session_up() {
+    let server = EmbeddedServer::new(paged_schema()).unwrap();
+    let route_mount = EventRequest { event: "$MOUNT".to_string(), client_id: Some("tab-a".to_string()), mount: Some(Vec::new()), route: Some("/".to_string()), ..Default::default() };
+    done(server.start("Main", route_mount).unwrap());
+    assert!(!server.kernel().trait_mounted("Editor"), "an empty mount mounts no trait");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+}
+
+/// Control: an empty mount naming no route sets the session up too (the tests' `mount_session`).
+#[test]
+fn g_cross_706_control_an_empty_mount_naming_no_route_sets_a_fresh_session_up() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
+}
+
+/// Admission runs before the mount ledger records: a refused request for a never-seen session leaves no entry.
+#[test]
+fn g_cross_706_a_refused_request_for_a_never_seen_session_leaves_no_mount_ledger_entry() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.start("Main", request("LOOK", "tab-a", None)).expect_err("refused");
+    assert!(!server.kernel().trait_mounted("Editor"), "the refused request left a mount-ledger entry");
+}
+
+/// The same for an ended session: once its end released its mounts, a refused request records none again.
+#[test]
+fn g_cross_706_a_refused_request_for_an_ended_session_leaves_no_mount_ledger_entry() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    assert!(server.kernel().trait_mounted("Editor"), "control: the mount recorded its trait");
+    server.kernel().free_session("tab-a");
+    assert!(!server.kernel().trait_mounted("Editor"), "control: the end released it");
+    server.start("Main", request("LOOK", "tab-a", None)).expect_err("an ended session refuses a request");
+    assert!(!server.kernel().trait_mounted("Editor"), "the refused request left a mount-ledger entry");
+}
+
+/// A lone lifecycle event into an ended session is a mount, so it revives the session as a mount batch does.
+#[test]
+fn g_cross_706_a_lone_lifecycle_event_revives_an_ended_session() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    done(server.start("Main", mount("tab-a", None)).unwrap());
+    server.kernel().free_session("tab-a");
+    done(server.start("Main", request("INIT", "tab-a", None)).unwrap());
+    assert!(server.kernel().trait_mounted("Editor"));
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("fresh"));
 }

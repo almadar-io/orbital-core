@@ -123,6 +123,7 @@ fn control_rows_sealed_by_their_own_dispatch_leave_no_frame_in_the_program_recor
 #[test]
 fn control_a_client_sent_a_keyed_rows_frame_receives_its_del_when_the_row_ends() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "CallerOrbital", "tab");
     let sent = send(&server, request("GO", "A", Some("tab")));
     let put = sent.frames.expect("the row's frame is sent").ops;
     assert!(

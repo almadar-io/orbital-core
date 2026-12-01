@@ -637,6 +637,7 @@ fn held_drive(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
 }
 
 fn shown_after_a_leg(server: &EmbeddedServer, carried_row: Json) -> Json {
+    crate::support::mount_session(server, "Held", "tab-1");
     let fill = EventRequest { event: "FILL".to_string(), client_id: Some("tab-1".to_string()), ..Default::default() };
     assert!(held_drive(server, fill).success);
     let show = EventRequest {

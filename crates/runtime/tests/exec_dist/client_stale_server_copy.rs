@@ -117,6 +117,7 @@ enum Held {
 fn approve(copy: Held) -> (Vec<(String, Option<String>)>, Option<String>) {
     let host = EmbeddedServer::new(bench()).unwrap();
     host.set_stateful(true);
+    crate::support::mount_session(&host, "Bench", "tab");
     let client = EmbeddedKernel::new(bench(), "tab").unwrap();
     if copy != Held::None {
         let traits = ["Page", "Gate", "Workflow"];
@@ -210,6 +211,7 @@ fn setup(page_dispatch: Option<&str>) -> OrbitalSchema {
 fn measure(page_dispatch: Option<&str>) -> (Vec<(String, Option<String>)>, Option<String>) {
     let host = EmbeddedServer::new(setup(page_dispatch)).unwrap();
     host.set_stateful(true);
+    crate::support::mount_session(&host, "Setup", "tab");
     let client = EmbeddedKernel::new(setup(page_dispatch), "tab").unwrap();
     let checked = client.dispatch("Page", None, "CHECK", Value::Null).unwrap();
     assert_eq!(client.get_state("Fit", None), "measuring");

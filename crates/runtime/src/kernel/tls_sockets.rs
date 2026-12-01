@@ -1299,6 +1299,10 @@ mod tests {
             client_id: wire.viewer.as_ref().and_then(|user| user["id"].as_str().map(str::to_string)),
             ..Default::default()
         };
+        if let Some(client) = request.client_id.clone() {
+            let mount = EventRequest { client_id: Some(client), mount: Some(Vec::new()), ..Default::default() };
+            server.start("Main", mount).expect("an empty mount sets the viewer's session up");
+        }
         let mut progress = server.start("Main", request).expect("start");
         loop {
             match progress {

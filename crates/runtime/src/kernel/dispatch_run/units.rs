@@ -567,6 +567,19 @@ impl RuntimeKernel {
         Ok(())
     }
 
+    /// The call-site repaints `result`, a step of `trait_name`, calls for, run as the cascade runs them: at the front
+    /// of the worklist right after the step, each child's walk before the next child (EXEC-RENDER-8). A repaint only
+    /// renders, so it queues nothing else.
+    pub(in crate::kernel) fn repaint_walk(&self, eid: &str, trait_name: &str, result: &ProcessEventResult) -> Result<DispatchOutcomes, Fault> {
+        let mut cascade = Cascade::new(self.first_repaints(trait_name, result).into());
+        let mut outcomes = Vec::new();
+        while let Some(item) = cascade.queue.pop_front() {
+            let Some(job) = item.repaint.clone() else { continue };
+            self.repaint_unit(eid, &mut cascade, item, job, &mut outcomes)?;
+        }
+        Ok(outcomes)
+    }
+
     /// Deliver the next item of the worklist. `Ok(true)` when the worklist has more, `Ok(false)` once
     /// it is drained or cut at the cap. A delivery that needs I/O the journal lacks is put back at the
     /// front of the worklist and the unit returns `Fault::Suspended` with nothing committed. With `parks`, a delivery

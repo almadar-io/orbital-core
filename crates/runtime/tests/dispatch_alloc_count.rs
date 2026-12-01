@@ -1080,6 +1080,7 @@ fn an_ended_session_retains_only_its_tombstone() {
     let cycle = |i: usize| {
         let client = format!("tab-{i:05}");
         let stream = server.open_session_stream(&client);
+        support::mount_session(&server, "Main", &client);
         let request = orbital_core_runtime::effects::response::EventRequest {
             event: "SET".to_string(),
             target_trait: Some("Editor".to_string()),

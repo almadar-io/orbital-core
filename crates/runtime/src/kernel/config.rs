@@ -47,13 +47,17 @@ pub struct KernelConfig {
     /// that answers its I/O through `Progress::Await`). `false` (the default) leaves them to the entity source.
     pub runtime_rows_in_kernel: bool,
 
-    /// The evaluation steps one unit (a trait's step, a render, a repaint pass) may take before it fails.
+    /// The evaluation steps one unit (a trait's step, a render, a repaint pass) may take before it fails: a serving
+    /// host sets [`SERVED_STEP_BUDGET`]; every other run keeps the default, [`COMMAND_LINE_STEP_BUDGET`].
     pub step_budget: u64,
 }
 
-/// No step, codec render or lint pass of a program in the repo is estimated near it; `program/inputs { turns }`'s
-/// `unitStepsPeak` row reads the highest a unit reached.
-pub const DEFAULT_STEP_BUDGET: u64 = 1_000_000_000;
+/// A served program's unit budget (owner 2026-12-01): the heaviest served unit measured took 4,249 steps.
+pub const SERVED_STEP_BUDGET: u64 = 10_000_000;
+
+/// The unit budget of every run that is not serving (validate, goldens, lower, compile, test, evaluate) and the
+/// default (owner 2026-12-01): the heaviest measured unit, a lint atom under `orb validate`, took 133,278,942 steps.
+pub const COMMAND_LINE_STEP_BUDGET: u64 = 3_000_000_000;
 
 /// A host-supplied millisecond clock for dispatch stamps.
 pub type DispatchClock = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -95,7 +99,7 @@ impl Default for KernelConfig {
             clock: None,
             unit: None,
             runtime_rows_in_kernel: false,
-            step_budget: DEFAULT_STEP_BUDGET,
+            step_budget: COMMAND_LINE_STEP_BUDGET,
         }
     }
 }

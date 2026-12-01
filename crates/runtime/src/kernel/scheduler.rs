@@ -19,6 +19,12 @@ pub(crate) const MESSAGES_PER_TURN: usize = 1;
 /// park, a requeue, a resume) costs microseconds, well under one unit.
 pub const UNITS_PER_TURN: usize = 64;
 
+/// Turns in a row a scheduler thread may give its run-next slot, or a mailbox its resumes at its front, before the
+/// thread's own queue gets one (Go's `runnext` inherits its time slice for the same reason). A viewer's request parks
+/// about five times, so eight covers one request's chain of resumes, while a ping-pong of two owners delays the rest of
+/// the queue by at most eight short turns.
+pub(crate) const RUN_NEXT_STREAK: usize = 8;
+
 std::thread_local! {
     static BUDGET: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
     static PARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -101,6 +107,30 @@ pub(crate) trait Runnable: Send + Sync {
 }
 
 pub(crate) type Ready = std::sync::Arc<dyn Runnable>;
+
+/// One timed leg's running totals: microseconds summed, times, and the longest; atomics only.
+#[derive(Default)]
+pub(crate) struct Timing {
+    sum_us: AtomicU64,
+    count: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl Timing {
+    /// The leg that began at `start_ns` (the kernel's monotonic clock) ended now.
+    pub(crate) fn since(&self, start_ns: u64) {
+        let us = super::lane::clock_ns().saturating_sub(start_ns) / 1_000;
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// Its rows, named `<name>Us`, `<name>Count` and `<name>MaxUs` by `names`.
+    pub(crate) fn rows(&self, names: [&'static str; 3]) -> [(&'static str, usize); 3] {
+        let count = |n: &AtomicU64| usize::try_from(n.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        [(names[0], count(&self.sum_us)), (names[1], count(&self.count)), (names[2], count(&self.max_us))]
+    }
+}
 
 static MESSAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -210,7 +240,7 @@ impl Drop for Blocking {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use threads::{on_scheduler_thread, scheduler_tables, Schedulers};
+pub(crate) use threads::{on_scheduler_thread, run_next_tables, scheduler_tables, Schedulers};
 
 /// Whether the calling thread is one of the process's scheduler threads.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -220,7 +250,15 @@ pub(crate) fn on_scheduler_thread() -> bool {
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod threads {
-    use super::{BlockKind, Ready, TurnEnd, KINDS, MESSAGES};
+    use super::{BlockKind, Ready, Timing, TurnEnd, KINDS, MESSAGES, RUN_NEXT_STREAK};
+    use crate::kernel::lane::clock_ns;
+
+    /// A runnable on a queue or in a run-next slot, with when it was put there.
+    type Queued = (Ready, u64);
+
+    fn queued(ready: Ready) -> Queued {
+        (ready, clock_ns())
+    }
     use crate::os_host::supervise::{self, Exit, Supervised};
     use orbital_core_base::logging::ns::RUNTIME_KERNEL;
     use orbital_core_base::sync::{Condvar, Mutex, MutexGuard};
@@ -259,10 +297,16 @@ mod threads {
         blocked: Option<BlockKind>,
         in_hand: Option<Ready>,
         wake: Arc<Condvar>,
+        /// The runnable a reply landed in this thread's turn made ready: run as soon as the turn ends.
+        next: Option<Queued>,
+        /// Turns in a row taken from `next`.
+        streak: usize,
+        /// When it was last signalled awake, read once it runs again.
+        signalled_at: Option<u64>,
     }
 
     struct State {
-        queues: Vec<VecDeque<Ready>>,
+        queues: Vec<VecDeque<Queued>>,
         holders: Vec<Option<u64>>,
         workers: Vec<Worker>,
         next_id: u64,
@@ -278,7 +322,7 @@ mod threads {
             self.holders.iter().position(Option::is_none)
         }
 
-        fn steal(&mut self, home: usize) -> Option<Ready> {
+        fn steal(&mut self, home: usize) -> Option<Queued> {
             let slots = self.queues.len();
             (1..slots).map(|step| (home + step) % slots).find_map(|from| self.queues[from].pop_front())
         }
@@ -293,6 +337,18 @@ mod threads {
         queued: AtomicUsize,
         stolen: AtomicU64,
         capped: AtomicU64,
+        run_next_used: AtomicU64,
+        run_next_bypassed: AtomicU64,
+        woken: AtomicU64,
+        /// From a runnable being queued to a thread starting its turn: taken by its queue's holder, stolen by another
+        /// thread, or taken from a run-next slot.
+        to_run_own: Timing,
+        to_run_stolen: Timing,
+        to_run_next: Timing,
+        idle_sleeps: AtomicU64,
+        idle_wakes: AtomicU64,
+        /// From a sleeping thread being signalled to it running again.
+        wake_latency: Timing,
     }
 
     static SHARED: OnceLock<Arc<Schedulers>> = OnceLock::new();
@@ -356,6 +412,15 @@ mod threads {
                 queued: AtomicUsize::new(0),
                 stolen: AtomicU64::new(0),
                 capped: AtomicU64::new(0),
+                run_next_used: AtomicU64::new(0),
+                run_next_bypassed: AtomicU64::new(0),
+                woken: AtomicU64::new(0),
+                to_run_own: Timing::default(),
+                to_run_stolen: Timing::default(),
+                to_run_next: Timing::default(),
+                idle_sleeps: AtomicU64::new(0),
+                idle_wakes: AtomicU64::new(0),
+                wake_latency: Timing::default(),
             });
             {
                 let mut state = schedulers.state.lock();
@@ -374,16 +439,39 @@ mod threads {
                 return Err(ready);
             }
             let home = home % self.slots;
-            state.queues[home].push_back(ready);
+            state.queues[home].push_back(queued(ready));
             self.queued.fetch_add(1, Ordering::AcqRel);
             self.kick(&mut state, home);
+            Ok(())
+        }
+
+        /// Run `ready` on the calling thread as soon as its turn ends, ahead of its queue (Go's `runnext`): for a mailbox a
+        /// reply landed in this turn made ready. A runnable already in the slot goes to the front of this thread's queue,
+        /// where another thread may steal it. Answered back when the caller is not one of these threads holding a slot.
+        pub(crate) fn run_next(self: &Arc<Self>, ready: Ready) -> Result<(), Ready> {
+            let on = ON.with(|on| on.borrow().as_ref().filter(|(schedulers, _)| Arc::ptr_eq(schedulers, self)).map(|(_, id)| *id));
+            let Some(id) = on else { return Err(ready) };
+            let mut state = self.state.lock();
+            if state.stopping {
+                return Err(ready);
+            }
+            let Some(at) = state.at(id) else { return Err(ready) };
+            let slot = match (state.workers[at].slot, state.workers[at].blocked) {
+                (Some(slot), None) => slot,
+                _ => return Err(ready),
+            };
+            if let Some((earlier, _)) = state.workers[at].next.replace(queued(ready)) {
+                state.queues[slot].push_front(queued(earlier));
+                self.queued.fetch_add(1, Ordering::AcqRel);
+                self.kick(&mut state, slot);
+            }
             Ok(())
         }
 
         fn spawn(self: &Arc<Self>, state: &mut State, slot: Option<usize>) -> bool {
             let id = state.next_id;
             state.next_id += 1;
-            state.workers.push(Worker { id, slot, released: None, sleeping: false, blocked: None, in_hand: None, wake: Arc::new(Condvar::new()) });
+            state.workers.push(Worker { id, slot, released: None, sleeping: false, blocked: None, in_hand: None, wake: Arc::new(Condvar::new()), next: None, streak: 0, signalled_at: None });
             if let Some(slot) = slot {
                 state.holders[slot] = Some(id);
             }
@@ -461,9 +549,11 @@ mod threads {
                         None => {
                             let wake = Arc::clone(&state.workers[at].wake);
                             state.workers[at].sleeping = true;
+                            self.idle_sleeps.fetch_add(1, Ordering::Relaxed);
                             let idle = wake.wait_for(&mut state, SPARE_IDLE).timed_out();
                             let at = state.at(id)?;
                             state.workers[at].sleeping = false;
+                            self.note_woken(&mut state, at);
                             if idle && state.workers[at].slot.is_none() && !state.stopping {
                                 self.leave(&mut state, id);
                                 return None;
@@ -472,15 +562,42 @@ mod threads {
                         }
                     },
                 };
-                let mut taken = state.queues[slot].pop_front();
+                if state.workers[at].streak < RUN_NEXT_STREAK {
+                    if let Some((ready, since)) = state.workers[at].next.take() {
+                        state.workers[at].streak += 1;
+                        self.run_next_used.fetch_add(1, Ordering::Relaxed);
+                        self.to_run_next.since(since);
+                        state.workers[at].in_hand = Some(Arc::clone(&ready));
+                        return Some((ready, slot));
+                    }
+                }
+                let mut taken = state.queues[slot].pop_front().map(|(ready, since)| (ready, since, false));
                 if taken.is_none() {
-                    taken = state.steal(slot);
+                    taken = state.steal(slot).map(|(ready, since)| (ready, since, true));
                     if taken.is_some() {
                         self.stolen.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if let Some(ready) = taken {
+                if let Some((ready, since, stolen)) = taken {
                     self.queued.fetch_sub(1, Ordering::AcqRel);
+                    let leg = if stolen { &self.to_run_stolen } else { &self.to_run_own };
+                    leg.since(since);
+                    state.workers[at].streak = 0;
+                    // The run-next streak is spent: what waits in the slot goes to the front of the queue, next in line
+                    // here and stealable meanwhile.
+                    if let Some(waiting) = state.workers[at].next.take() {
+                        self.run_next_bypassed.fetch_add(1, Ordering::Relaxed);
+                        state.queues[slot].push_front(waiting);
+                        self.queued.fetch_add(1, Ordering::AcqRel);
+                        self.kick(&mut state, slot);
+                    }
+                    state.workers[at].in_hand = Some(Arc::clone(&ready));
+                    return Some((ready, slot));
+                }
+                if let Some((ready, since)) = state.workers[at].next.take() {
+                    state.workers[at].streak = 0;
+                    self.run_next_used.fetch_add(1, Ordering::Relaxed);
+                    self.to_run_next.since(since);
                     state.workers[at].in_hand = Some(Arc::clone(&ready));
                     return Some((ready, slot));
                 }
@@ -492,10 +609,20 @@ mod threads {
                 spun = false;
                 let wake = Arc::clone(&state.workers[at].wake);
                 state.workers[at].sleeping = true;
+                self.idle_sleeps.fetch_add(1, Ordering::Relaxed);
                 wake.wait(&mut state);
                 if let Some(at) = state.at(id) {
                     state.workers[at].sleeping = false;
+                    self.note_woken(&mut state, at);
                 }
+            }
+        }
+
+        /// A sleeping thread runs again: a wake it was signalled counts, with how long it took to run.
+        fn note_woken(&self, state: &mut State, at: usize) {
+            if let Some(signalled) = state.workers[at].signalled_at.take() {
+                self.idle_wakes.fetch_add(1, Ordering::Relaxed);
+                self.wake_latency.since(signalled);
             }
         }
 
@@ -517,7 +644,7 @@ mod threads {
                 None => None,
             };
             if end == TurnEnd::More {
-                state.queues[slot].push_back(ready);
+                state.queues[slot].push_back(queued(ready));
                 self.queued.fetch_add(1, Ordering::AcqRel);
                 if holds.is_none() || state.queues[slot].len() > 1 {
                     self.kick(&mut state, slot);
@@ -535,7 +662,9 @@ mod threads {
                 .or_else(|| state.workers.iter().position(sleeping_holder));
             if let Some(at) = woken {
                 state.workers[at].sleeping = false;
+                state.workers[at].signalled_at = Some(clock_ns());
                 state.workers[at].wake.notify_one();
+                self.woken.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             if let Some(slot) = state.free_slot() {
@@ -549,9 +678,11 @@ mod threads {
                 let worker = &mut state.workers[at];
                 worker.slot = Some(slot);
                 worker.sleeping = false;
+                worker.signalled_at = Some(clock_ns());
                 worker.wake.notify_one();
                 let id = worker.id;
                 state.holders[slot] = Some(id);
+                self.woken.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let spares = state.workers.len().saturating_sub(self.slots);
@@ -571,6 +702,11 @@ mod threads {
             state.workers[at].released = released;
             if let Some(slot) = released {
                 state.holders[slot] = None;
+                // A runnable waiting to run next on this thread must not wait out its block.
+                if let Some(waiting) = state.workers[at].next.take() {
+                    state.queues[slot].push_front(waiting);
+                    self.queued.fetch_add(1, Ordering::AcqRel);
+                }
                 if self.queued.load(Ordering::Acquire) > 0 {
                     self.kick(&mut state, slot);
                 }
@@ -592,6 +728,10 @@ mod threads {
         fn leave(self: &Arc<Self>, state: &mut State, id: u64) {
             let Some(at) = state.at(id) else { return };
             let worker = state.workers.remove(at);
+            if let Some(waiting) = worker.next {
+                state.queues[worker.slot.unwrap_or_default() % self.slots].push_front(waiting);
+                self.queued.fetch_add(1, Ordering::AcqRel);
+            }
             if let Some(slot) = worker.slot {
                 state.holders[slot] = None;
                 if !state.stopping && self.queued.load(Ordering::Acquire) > 0 {
@@ -646,6 +786,23 @@ mod threads {
             self.stolen.load(Ordering::Relaxed)
         }
 
+        #[cfg(test)]
+        pub(crate) fn run_next_counts(&self) -> (u64, u64) {
+            (self.run_next_used.load(Ordering::Relaxed), self.run_next_bypassed.load(Ordering::Relaxed))
+        }
+
+        /// Sleeping threads woken to run queued work.
+        #[cfg(test)]
+        pub(crate) fn woken(&self) -> u64 {
+            self.woken.load(Ordering::Relaxed)
+        }
+
+        /// Slot holders asleep now.
+        #[cfg(test)]
+        pub(crate) fn sleeping(&self) -> usize {
+            self.state.lock().workers.iter().filter(|worker| worker.sleeping && worker.slot.is_some()).count()
+        }
+
         /// End every thread once its turn in hand is over, for a test's own scheduler.
         #[cfg(test)]
         pub(crate) fn stop(&self) {
@@ -682,6 +839,23 @@ mod threads {
             ("schedulerSpareCapReached", count(capped)),
         ];
         rows.extend(BlockKind::ALL.iter().map(|kind| (kind.table(), blocked[kind.index()])));
+        rows
+    }
+
+    /// The process's run-next running totals: turns taken from a thread's run-next slot, and slots that waited one queue
+    /// turn because the streak was spent.
+    /// Then the process's queue-to-run legs (by its queue's holder, stolen, from a run-next slot), its threads' idle
+    /// sleeps and signalled wakes, and how long a signalled thread took to run.
+    pub(crate) fn run_next_tables() -> Vec<(&'static str, usize)> {
+        let idle = Schedulers { name: String::new(), slots: 0, state: Mutex::new(State { queues: Vec::new(), holders: Vec::new(), workers: Vec::new(), next_id: 0, stopping: true }), left: Condvar::new(), queued: AtomicUsize::new(0), stolen: AtomicU64::new(0), capped: AtomicU64::new(0), run_next_used: AtomicU64::new(0), run_next_bypassed: AtomicU64::new(0), woken: AtomicU64::new(0), to_run_own: Timing::default(), to_run_stolen: Timing::default(), to_run_next: Timing::default(), idle_sleeps: AtomicU64::new(0), idle_wakes: AtomicU64::new(0), wake_latency: Timing::default() };
+        let schedulers = SHARED.get().map_or(&idle, |shared| shared.as_ref());
+        let count = |n: &AtomicU64| usize::try_from(n.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        let mut rows = vec![("runNextUsed", count(&schedulers.run_next_used)), ("runNextBypassed", count(&schedulers.run_next_bypassed))];
+        rows.extend(schedulers.to_run_own.rows(["mailboxWakeToRunOwnUs", "mailboxWakeToRunOwnCount", "mailboxWakeToRunOwnMaxUs"]));
+        rows.extend(schedulers.to_run_stolen.rows(["mailboxWakeToRunStolenUs", "mailboxWakeToRunStolenCount", "mailboxWakeToRunStolenMaxUs"]));
+        rows.extend(schedulers.to_run_next.rows(["mailboxWakeToRunNextUs", "mailboxWakeToRunNextCount", "mailboxWakeToRunNextMaxUs"]));
+        rows.extend([("idleSleeps", count(&schedulers.idle_sleeps)), ("idleWakes", count(&schedulers.idle_wakes))]);
+        rows.extend(schedulers.wake_latency.rows(["wakeLatencyUs", "wakeLatencyCount", "wakeLatencyMaxUs"]));
         rows
     }
 }
@@ -998,5 +1172,185 @@ mod tests {
         let _blocked = Blocking::enter(BlockKind::HostAsk);
         let tables = scheduler_tables();
         assert!(tables.iter().any(|(table, _)| *table == "schedulerBlockedHostAsk"), "{tables:?}");
+    }
+
+    /// A runnable with no mail of its own: each turn runs `work` once and ends it.
+    struct Once {
+        name: String,
+        work: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Runnable for Once {
+        fn turn(&self) -> TurnEnd {
+            (self.work)();
+            TurnEnd::Empty
+        }
+
+        fn label(&self) -> String {
+            self.name.clone()
+        }
+
+        fn abandoned(&self) {}
+    }
+
+    fn once(name: &str, work: impl Fn() + Send + Sync + 'static) -> Ready {
+        Arc::new(Once { name: name.to_string(), work: Box::new(work) })
+    }
+
+    fn thread_name() -> String {
+        std::thread::current().name().unwrap_or_default().to_string()
+    }
+
+    type Ran = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn recorded(ran: &Ran, name: &str) -> Ready {
+        let (ran, label) = (ran.clone(), name.to_string());
+        once(name, move || ran.lock().unwrap().push((label.clone(), thread_name())))
+    }
+
+    fn thread_of(ran: &Ran, name: &str) -> String {
+        ran.lock().unwrap().iter().find(|(ran, _)| ran == name).map(|(_, thread)| thread.clone()).unwrap_or_else(|| panic!("{name} never ran"))
+    }
+
+    // Run next: a runnable a turn on thread T makes ready runs on T as soon as that turn ends, though another thread sleeps.
+    #[test]
+    fn a_runnable_made_ready_in_a_turn_runs_next_on_the_same_thread() {
+        let schedulers = Schedulers::start("orb-sched-test-next", 2);
+        let ran: Ran = Arc::default();
+        let resumed = recorded(&ran, "resumed");
+        let lander = {
+            let (ran, schedulers) = (ran.clone(), Arc::clone(&schedulers));
+            once("lander", move || {
+                ran.lock().unwrap().push(("lander".to_string(), thread_name()));
+                assert!(schedulers.run_next(Arc::clone(&resumed)).is_ok(), "a scheduler thread in a turn has no run-next slot");
+            })
+        };
+        schedulers.enqueue(lander, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
+        until("the resumed runnable ran", || ran.lock().unwrap().len() == 2);
+        schedulers.stop();
+        assert_eq!(thread_of(&ran, "resumed"), thread_of(&ran, "lander"), "the runnable made ready did not run next on the thread that made it ready");
+        assert_eq!(schedulers.run_next_counts().0, 1);
+    }
+
+    // A taken run-next slot keeps its newest runnable; the one it displaced goes to the front of the queue and another
+    // thread steals it while the first is still in its turn.
+    #[test]
+    fn a_displaced_run_next_runnable_is_not_lost_and_another_thread_steals_it() {
+        let schedulers = Schedulers::start("orb-sched-test-next-displaced", 2);
+        let ran: Ran = Arc::default();
+        let (first, second) = (recorded(&ran, "first"), recorded(&ran, "second"));
+        let lander = {
+            let (ran, schedulers) = (ran.clone(), Arc::clone(&schedulers));
+            once("lander", move || {
+                ran.lock().unwrap().push(("lander".to_string(), thread_name()));
+                assert!(schedulers.run_next(Arc::clone(&first)).is_ok());
+                assert!(schedulers.run_next(Arc::clone(&second)).is_ok());
+                until("the displaced runnable was stolen", || ran.lock().unwrap().iter().any(|(name, _)| name == "first"));
+            })
+        };
+        schedulers.enqueue(lander, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
+        until("every runnable ran", || ran.lock().unwrap().len() == 3);
+        schedulers.stop();
+        assert_ne!(thread_of(&ran, "first"), thread_of(&ran, "lander"), "the displaced runnable waited for the busy thread");
+        assert_eq!(thread_of(&ran, "second"), thread_of(&ran, "lander"), "the newest runnable did not run next");
+    }
+
+    /// Bounces turns with its partner through the run-next slot until it has run `left` turns; its first turn queues
+    /// `third`.
+    struct Bounce {
+        name: String,
+        left: Mutex<usize>,
+        partner: std::sync::OnceLock<Ready>,
+        third: Mutex<Option<Ready>>,
+        schedulers: Arc<Schedulers>,
+        order: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Runnable for Bounce {
+        fn turn(&self) -> TurnEnd {
+            {
+                let mut left = self.left.lock().unwrap();
+                if *left == 0 {
+                    return TurnEnd::Empty;
+                }
+                *left -= 1;
+            }
+            self.order.lock().unwrap().push(self.name.clone());
+            if let Some(third) = self.third.lock().unwrap().take() {
+                self.schedulers.enqueue(third, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
+            }
+            if let Some(partner) = self.partner.get() {
+                assert!(self.schedulers.run_next(Arc::clone(partner)).is_ok());
+            }
+            TurnEnd::Empty
+        }
+
+        fn label(&self) -> String {
+            self.name.clone()
+        }
+
+        fn abandoned(&self) {}
+    }
+
+    // The streak bound: two runnables handing each other the run-next slot on a one-slot scheduler do not starve a third
+    // queued behind them; it runs within RUN_NEXT_STREAK + 1 turns of being queued.
+    #[test]
+    fn a_run_next_ping_pong_does_not_starve_the_queue() {
+        let schedulers = Schedulers::start("orb-sched-test-next-streak", 1);
+        let order: Arc<Mutex<Vec<String>>> = Arc::default();
+        let turns = 4 * RUN_NEXT_STREAK;
+        let bounce = |name: &str, third: Option<Ready>| {
+            Arc::new(Bounce { name: name.to_string(), left: Mutex::new(turns), partner: std::sync::OnceLock::new(), third: Mutex::new(third), schedulers: Arc::clone(&schedulers), order: order.clone() })
+        };
+        let third = {
+            let order = order.clone();
+            once("third", move || order.lock().unwrap().push("third".to_string()))
+        };
+        let (ping, pong) = (bounce("ping", Some(third)), bounce("pong", None));
+        let _ = ping.partner.set(pong.clone());
+        let _ = pong.partner.set(ping.clone());
+        schedulers.enqueue(ping, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
+        until("every turn ran", || order.lock().unwrap().len() == 2 * turns + 1);
+        schedulers.stop();
+        let order = order.lock().unwrap().clone();
+        let at = order.iter().position(|name| name == "third").expect("the third ran");
+        assert!(at <= RUN_NEXT_STREAK + 1, "the queued runnable waited {at} turns behind a run-next ping-pong: {order:?}");
+        assert!(schedulers.run_next_counts().1 >= 1, "the streak bound was never applied");
+    }
+
+    // A thread that is not one of the scheduler's has no run-next slot; what it queues wakes exactly one sleeping thread.
+    #[test]
+    fn work_queued_off_the_scheduler_threads_wakes_exactly_one_sleeping_thread() {
+        let schedulers = Schedulers::start("orb-sched-test-wake-one", 3);
+        until("every thread sleeps", || schedulers.sleeping() == 3);
+        let ran = Arc::new(AtomicBool::new(false));
+        assert!(schedulers.run_next(once("off", || {})).is_err(), "a thread off the scheduler took a run-next slot");
+        let before = schedulers.woken();
+        let seen = ran.clone();
+        schedulers.enqueue(once("late", move || seen.store(true, Ordering::SeqCst)), 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
+        until("it ran", || ran.load(Ordering::SeqCst));
+        let woken = schedulers.woken() - before;
+        schedulers.stop();
+        assert_eq!(woken, 1, "one queued runnable woke {woken} threads");
+    }
+
+    // A thread that blocks after filling its run-next slot gives the runnable up with its slot: a spare runs it meanwhile.
+    #[test]
+    fn a_run_next_runnable_does_not_wait_out_its_threads_block() {
+        let schedulers = Schedulers::start("orb-sched-test-next-block", 1);
+        let ran: Ran = Arc::default();
+        let resumed = recorded(&ran, "resumed");
+        let lander = {
+            let (ran, schedulers) = (ran.clone(), Arc::clone(&schedulers));
+            once("lander", move || {
+                assert!(schedulers.run_next(Arc::clone(&resumed)).is_ok());
+                let _blocked = Blocking::enter(BlockKind::OwnerCall);
+                until("the resumed runnable ran while this thread was blocked", || ran.lock().unwrap().iter().any(|(name, _)| name == "resumed"));
+            })
+        };
+        schedulers.enqueue(lander, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
+        until("the resumed runnable ran", || !ran.lock().unwrap().is_empty());
+        until("the block ended", || schedulers.blocked(BlockKind::OwnerCall) == 0);
+        schedulers.stop();
     }
 }

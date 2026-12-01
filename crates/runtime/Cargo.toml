@@ -111,3 +111,7 @@ path = "tests/frame_alloc_count.rs"
 [[test]]
 name = "public_layout_contract"
 path = "tests/public_layout_contract.rs"
+
+[[test]]
+name = "kernel_bench"
+path = "tests/kernel_bench.rs"

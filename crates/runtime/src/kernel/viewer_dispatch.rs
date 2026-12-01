@@ -73,18 +73,50 @@ impl RuntimeKernel {
 
 type Reply = Result<DispatchOutcomes, DispatchError>;
 
+/// A result and when it was sent, by the kernel's monotonic clock.
+type Sent = (u64, Reply);
+
+/// The legs of viewers' dispatches sent to their owners, as running totals (P-058 park cost).
+#[derive(Default)]
+pub(crate) struct ViewerTimes {
+    /// From the message being sent to its first turn starting.
+    pub(crate) queue: super::scheduler::Timing,
+    /// Each turn of a viewer's dispatch, its first and its resumes.
+    pub(crate) run: super::scheduler::Timing,
+    /// From a park to the reply it waits on landing.
+    pub(crate) parked: super::scheduler::Timing,
+    /// From the result being sent to the waiting thread having it.
+    reply: super::scheduler::Timing,
+    /// From the message being sent to the waiting thread having the result.
+    total: super::scheduler::Timing,
+}
+
+impl ViewerTimes {
+    pub(crate) fn tables(&self) -> Vec<(&'static str, usize)> {
+        let mut rows = Vec::with_capacity(15);
+        rows.extend(self.queue.rows(["viewerQueueUs", "viewerQueueCount", "viewerQueueMaxUs"]));
+        rows.extend(self.run.rows(["viewerRunUs", "viewerRunCount", "viewerRunMaxUs"]));
+        rows.extend(self.parked.rows(["viewerParkedUs", "viewerParkedCount", "viewerParkedMaxUs"]));
+        rows.extend(self.reply.rows(["viewerReplyUs", "viewerReplyCount", "viewerReplyMaxUs"]));
+        rows.extend(self.total.rows(["viewerTotalUs", "viewerTotalCount", "viewerTotalMaxUs"]));
+        rows
+    }
+}
+
 /// Where a viewer's dispatch's result goes: answered once; dropped unanswered (its mailbox, its kernel or its turn went),
 /// it answers that.
 pub struct ViewerReplyTo {
-    tx: Option<std::sync::mpsc::SyncSender<Reply>>,
+    tx: Option<std::sync::mpsc::SyncSender<Sent>>,
     pub(crate) active: Option<ActiveViewer>,
     _open: OpenDispatch,
+    /// When the dispatch was sent to its owner.
+    pub(crate) sent_ns: u64,
 }
 
 impl ViewerReplyTo {
     pub(crate) fn send(mut self, result: Reply) {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(result);
+            let _ = tx.send((super::lane::clock_ns(), result));
         }
     }
 }
@@ -98,20 +130,29 @@ impl Drop for ViewerReplyTo {
                 "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended"
             };
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, why, "a viewer's dispatch ended unrun");
-            let _ = tx.send(Err(DispatchError::Kernel(KernelError::Internal(why.to_string()))));
+            let _ = tx.send((super::lane::clock_ns(), Err(DispatchError::Kernel(KernelError::Internal(why.to_string())))));
         }
     }
 }
 
 /// The caller's end of a viewer's dispatch sent to its owner.
-pub struct ViewerReply(std::sync::mpsc::Receiver<Reply>);
+pub struct ViewerReply {
+    rx: std::sync::mpsc::Receiver<Sent>,
+    sent_ns: u64,
+    times: Arc<ViewerTimes>,
+}
 
 impl ViewerReply {
     /// Wait for the dispatch's result.
     pub fn wait(self) -> Reply {
-        self.0
-            .recv()
-            .unwrap_or_else(|_| Err(DispatchError::Kernel(KernelError::Internal("the viewer's dispatch ended with no reply".to_string()))))
+        match self.rx.recv() {
+            Ok((replied_ns, result)) => {
+                self.times.reply.since(replied_ns);
+                self.times.total.since(self.sent_ns);
+                result
+            }
+            Err(_) => Err(DispatchError::Kernel(KernelError::Internal("the viewer's dispatch ended with no reply".to_string()))),
+        }
     }
 }
 
@@ -153,13 +194,15 @@ impl Drop for ActiveViewer {
 pub(crate) struct ViewerBook {
     open: Arc<std::sync::atomic::AtomicUsize>,
     active: Arc<orbital_core_base::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    pub(crate) times: Arc<ViewerTimes>,
 }
 
 impl ViewerBook {
     pub(crate) fn reply_to(&self) -> (ViewerReplyTo, ViewerReply) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        (ViewerReplyTo { tx: Some(tx), active: None, _open: OpenDispatch(Arc::clone(&self.open)) }, ViewerReply(rx))
+        let sent_ns = super::lane::clock_ns();
+        (ViewerReplyTo { tx: Some(tx), active: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { rx, sent_ns, times: Arc::clone(&self.times) })
     }
 
     pub(crate) fn activate(&self, viewer: &str, program: std::sync::Weak<RuntimeKernel>) -> ActiveViewer {

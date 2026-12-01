@@ -73,6 +73,29 @@ impl RuntimeKernel {
             .mount(client, orbital, traits.into_iter().map(Into::into));
     }
 
+    /// Whether `request` mounts (EXEC-TICK-6): a mount batch, an empty one included, or a lone lifecycle event. The one
+    /// test the mount ledger records by and session admission sets a session up by (EXEC-DIST-9).
+    pub fn request_mounts(request: &crate::effects::response::EventRequest) -> bool {
+        request.mount.is_some() || crate::effects::response::LifecycleEvent::parse(&request.event).is_some()
+    }
+
+    /// The client's mount ledger follows its requests (EXEC-TICK-4): a request that mounts ([`Self::request_mounts`])
+    /// mounts the traits it names for the client. A request naming no client is no client's mount (the host's own boot
+    /// mount). A host calls it once the request is admitted, so a refused request leaves no entry.
+    pub fn record_request_mount(&self, orbital: &str, request: &crate::effects::response::EventRequest) {
+        let Some(client) = request.client_id.as_deref() else {
+            return;
+        };
+        if !Self::request_mounts(request) {
+            return;
+        }
+        let traits: Vec<String> = match request.mount.as_ref() {
+            Some(seeds) => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
+            None => request.target_trait.iter().cloned().collect(),
+        };
+        self.mount_client(client, orbital, traits);
+    }
+
     /// `client` has unmounted `traits` of `orbital`.
     pub fn unmount_client<I, S>(&self, client: &str, orbital: &str, traits: I)
     where

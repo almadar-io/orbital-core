@@ -1599,6 +1599,116 @@ fn control_a_live_session_posts_the_leg_once() {
     assert_eq!(posted(&server), ["mount List,Stats", "LOAD"]);
 }
 
+/// A host that sets a client's session up only on a mount (G-CROSS-706): a request but a mount before one is refused
+/// `SESSION_ENDED`; with `always`, every request but a mount is, as a host whose session never takes.
+struct AdmittingServer {
+    server: crate::client::bridge::KernelBridge,
+    sent: Mutex<Vec<crate::effects::response::EventRequest>>,
+    set_up: Mutex<bool>,
+    always: bool,
+}
+impl ServerBridge for AdmittingServer {
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        panic!("AdmittingServer only answers send_request");
+    }
+    fn send_request(&self, orbital: &str, request: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
+        self.sent.lock().push(request.clone());
+        if crate::kernel::RuntimeKernel::request_mounts(request) {
+            *self.set_up.lock() = true;
+        } else if self.always || !*self.set_up.lock() {
+            return Err(BridgeError::SessionEnded("session never set up: mount first".into()));
+        }
+        self.server.send_request(orbital, request)
+    }
+}
+
+/// `Saver`'s `SAVE` (no lifecycle event) fetches a server-held row, so it posts a leg; `/` is its page.
+fn saving_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "SaveApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "PageOrbital",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Saver", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT" },
+                    { "from": "idle", "to": "idle", "event": "SAVE", "effects": [["fetch", "Item", {}]] }
+                ] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Saver" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn admitting_kernel(always: bool) -> (ClientKernel, Arc<AdmittingServer>) {
+    let server = Arc::new(AdmittingServer {
+        server: crate::client::bridge::KernelBridge::new(saving_schema()).unwrap(),
+        sent: Mutex::new(Vec::new()),
+        set_up: Mutex::new(false),
+        always,
+    });
+    let kernel = ClientKernel::new(saving_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    (kernel, server)
+}
+
+fn admitted_posts(server: &AdmittingServer) -> Vec<String> {
+    server
+        .sent
+        .lock()
+        .iter()
+        .map(|r| match (&r.mount, &r.route) {
+            (Some(seeds), route) => format!("{} mount [{}] {}", r.event, seeds.iter().map(|s| s.r#trait.as_str()).collect::<Vec<_>>().join(","), route.as_deref().unwrap_or("-")),
+            (None, _) => r.event.clone(),
+        })
+        .collect()
+}
+
+/// G-CROSS-706: a client holding nothing to mount whose first leg the host refuses sets its session up with an empty
+/// `$MOUNT` and posts the leg once more.
+#[test]
+fn g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg() {
+    let (kernel, server) = admitting_kernel(false);
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    let settled = kernel.settle(&begun).expect("the leg lands once the session is set up");
+    assert!(settled.success, "{settled:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// The empty mount names the route the client last opened, so the host announces the page it is on.
+#[test]
+fn g_cross_706_the_empty_mount_names_the_route_the_client_last_opened() {
+    let (kernel, server) = admitting_kernel(false);
+    let opened = kernel.begin_route_mount(Some("/"), &[], Value::Null).unwrap();
+    kernel.settle_mount(&opened).unwrap();
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    kernel.settle(&begun).expect("the leg lands once the session is set up");
+    let posts = admitted_posts(&server);
+    assert_eq!(posts[posts.len() - 3..], ["SAVE", "$MOUNT mount [] /", "SAVE"]);
+}
+
+/// A second refusal is the caller's: the leg is posted twice, never in a loop.
+#[test]
+fn g_cross_706_a_second_refusal_surfaces_after_one_retry() {
+    let (kernel, server) = admitting_kernel(true);
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    let refused = kernel.settle(&begun).expect_err("a host that refuses again is answered as is");
+    assert!(matches!(refused, BridgeError::SessionEnded(_)), "{refused:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Control: a client that mounted seeds there mounts them again, not an empty mount.
+#[test]
+fn g_cross_706_control_a_client_holding_seeds_mounts_them_again() {
+    let (kernel, server) = admitting_kernel(false);
+    let mounted = kernel.begin_mount(&[seed("Saver", "INIT")], Value::Null).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    *server.set_up.lock() = false;
+    server.sent.lock().clear();
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    kernel.settle(&begun).expect("the leg lands after the remount");
+    assert_eq!(admitted_posts(&server), ["SAVE", "INIT mount [Saver] -", "SAVE"]);
+}
+
 /// A bridge that counts the live streams it opens and how many are still held.
 struct FeedCounter {
     opened: Arc<std::sync::atomic::AtomicUsize>,

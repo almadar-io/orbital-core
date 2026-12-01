@@ -36,7 +36,7 @@ fn introduction() -> OrbitalSchema {
 }
 
 fn server() -> EmbeddedServer {
-    EmbeddedServer::new(program(
+    let server = EmbeddedServer::new(program(
         "Site",
         vec![
             orbital("Home", "HomeDoc", "HomeWriter"),
@@ -44,7 +44,9 @@ fn server() -> EmbeddedServer {
             orbital("IntroductionPage", "IntroductionDoc", "IntroductionWriter"),
         ],
     ))
-    .unwrap()
+    .unwrap();
+    crate::support::mount_session(&server, "Home", "tab");
+    server
 }
 
 fn send(server: &EmbeddedServer, orbital: &str, trait_name: &str) -> EventResponse {

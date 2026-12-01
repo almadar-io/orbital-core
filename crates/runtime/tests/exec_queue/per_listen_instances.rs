@@ -964,6 +964,7 @@ mod keyed_completion {
     fn a_keyed_row_belongs_to_the_session_that_made_it_and_goes_with_it() {
         let server = EmbeddedServer::new(support_schema(schema(per_payload_key(), false))).unwrap();
         let stream = server.open_session_stream("tab-a");
+        crate::support::mount_session(&server, "CallerOrbital", "tab-a");
         let go = orbital_core_runtime::effects::response::EventRequest {
             event: "GO".to_string(),
             target_trait: Some("Caller".to_string()),

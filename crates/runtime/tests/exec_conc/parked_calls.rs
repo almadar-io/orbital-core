@@ -321,6 +321,7 @@ fn more_viewers_waiting_on_store_calls_than_scheduler_threads_park_and_a_light_r
         assert_eq!(steps_of(&outcomes), steps_of(&twin), "look {index} differs from the same look waited out in place");
     }
     nothing_left(&served.kernel, "the look waited out in place");
+    assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked dispatch was resumed before its reply landed");
 }
 
 // P5-4, decided by the schedule: every mailbox of the program runs on one picking thread. Two viewers' looks waiting
@@ -352,6 +353,7 @@ fn on_one_picking_thread_two_looks_waiting_on_store_calls_and_a_light_request_al
         assert_eq!(outcomes.map(|outcomes| looked(&outcomes)), Ok(Some("seen".to_string())));
     }
     nothing_left(&served.kernel, "both looks ended");
+    assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked dispatch was resumed before its reply landed");
 }
 
 // P5-4: a parked dispatch whose store driver crashes resumes with the failure, as a dispatch waiting in place fails with
@@ -650,6 +652,7 @@ fn more_viewers_calling_a_held_row_than_scheduler_threads_park_and_a_light_reque
         assert_eq!(call_steps(&outcomes), call_steps(&twin), "caller {index} differs from the same call waited out in place");
     }
     no_call_left(&served.kernel, "the call waited out in place");
+    assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked dispatch was resumed before its reply landed");
 }
 
 // Decided by the schedule: every mailbox of the program runs on one picking thread. Two viewers each call a keyed row
@@ -684,6 +687,7 @@ fn on_one_picking_thread_two_viewers_calling_rows_and_a_light_request_all_run() 
         assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "View" && event == "SAW"), "the row's report back to its caller is missing: {:?}", call_steps(&outcomes));
     }
     no_call_left(&served.kernel, "both callers ended");
+    assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked dispatch was resumed before its reply landed");
 }
 
 // A parked caller whose callee panics inside the called step resumes with the crash, as a caller waiting in place ends

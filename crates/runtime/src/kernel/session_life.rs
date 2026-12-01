@@ -52,8 +52,6 @@ pub(super) struct SessionLives {
     left_waiting: Mutex<HashSet<(String, String)>>,
     /// The program's kernel once a host serves its owners: a session's scheduler is found through it.
     program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
-    /// Requests but a mount admitted into a session this kernel never admitted before (G-CROSS-706).
-    unmounted_admissions: std::sync::atomic::AtomicUsize,
     /// Sessions whose end was asked for and has not run yet: its message waits for the session's scheduler's turn.
     ending: Mutex<HashSet<String>>,
     /// Who each thread's run steps as while the thread drives it (EXEC-FIELD-3).
@@ -71,7 +69,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, unmounted_admissions: std::sync::atomic::AtomicUsize::new(0), ending: Mutex::new(HashSet::new()), run_identities: Arc::default(), ask_identities: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, ending: Mutex::new(HashSet::new()), run_identities: Arc::default(), ask_identities: Arc::default() }
     }
 
     /// Whether `session`'s end was asked for and has not run yet.
@@ -114,10 +112,6 @@ impl SessionLives {
             self.free(session);
         }
         asked
-    }
-
-    pub(super) fn unmounted_admission_count(&self) -> usize {
-        self.unmounted_admissions.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it. A session
@@ -195,25 +189,23 @@ impl SessionLives {
         }
     }
 
-    /// Admit one request into `client`'s session, atomically with freeing: `Err` for an ended session unless the
-    /// request is a mount, which revives it and answers the traits whose state the session held when it ended. A
-    /// request but a mount to a session this kernel never admitted is admitted and counted (G-CROSS-706).
+    /// Admit one request into `client`'s session, atomically with freeing: a mount sets the session up, and revives an
+    /// ended one, answering the traits whose state it held when it ended. Any other request is `Err` for an ended
+    /// session and for one this kernel never set up (G-CROSS-706), and makes nothing for it.
     fn admit(&self, client: &str, mounting: bool) -> Result<std::collections::BTreeSet<String>, SessionEnded> {
         let mut lives = self.lives.lock();
         if !mounting && self.end_asked(client) {
-            return Err(SessionEnded(client.to_string()));
+            return Err(SessionEnded::ended(client));
         }
         let restored = if self.ended.read().contains_key(client) {
             if !mounting {
-                return Err(SessionEnded(client.to_string()));
+                return Err(SessionEnded::ended(client));
             }
             let ended = self.ended.write().remove(client).unwrap_or_default();
             ended.iter().map(|name| name.to_string()).collect()
         } else {
             if !mounting && !lives.get(client).is_some_and(|life| life.admitted) {
-                let streaming = lives.get(client).is_some_and(|life| life.streams > 0);
-                self.unmounted_admissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, session = %client, streaming, "a request reached a session this kernel never mounted (G-CROSS-706)");
+                return Err(SessionEnded { session: client.to_string(), never_mounted: true });
             }
             Default::default()
         };
@@ -293,7 +285,8 @@ impl RuntimeKernel {
     }
 
     /// Admit a request into its session (EXEC-DIST-9): a request naming `client` runs in that client's session, held
-    /// active until the returned hold drops; to an ended session only a mount is admitted, and it revives the session.
+    /// active until the returned hold drops. `mounting` is [`Self::request_mounts`]: a mount sets the session up and
+    /// revives an ended one; any other request to an ended session, or to one this kernel never set up, is refused.
     /// A request from a client (`wire`) naming none gets a scratch session; any other runs in the program session.
     pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
         let Some(client) = client else {
@@ -314,11 +307,6 @@ impl RuntimeKernel {
     pub fn set_unconnected_session_expiry(&self, expiry: Option<std::time::Duration>) {
         *self.session_lives.unconnected_expiry_ms.write() = expiry.map(|expiry| i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX));
         self.session_lives.free_quiet();
-    }
-
-    /// How many requests but a mount this kernel admitted into a session it had never admitted (G-CROSS-706).
-    pub fn unmounted_admissions(&self) -> usize {
-        self.session_lives.unmounted_admission_count()
     }
 
     /// Free every quiet session whose streams have dropped or whose unconnected expiry passed: a host calls it when
@@ -358,13 +346,27 @@ impl RuntimeKernel {
     }
 }
 
-/// A request but a mount to an ended session (EXEC-DIST-9, `SESSION_ENDED`).
+/// A request but a mount to a session that ended, or that this kernel never set up (EXEC-DIST-9, G-CROSS-706): both are
+/// `SESSION_ENDED`; the text says which.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionEnded(pub String);
+pub struct SessionEnded {
+    pub session: String,
+    pub never_mounted: bool,
+}
+
+impl SessionEnded {
+    fn ended(session: &str) -> Self {
+        Self { session: session.to_string(), never_mounted: false }
+    }
+}
 
 impl std::fmt::Display for SessionEnded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "session {} ended: mount again with the frames the client holds", self.0)
+        if self.never_mounted {
+            write!(f, "session {} was never mounted here: mount first", self.session)
+        } else {
+            write!(f, "session {} ended: mount again with the frames the client holds", self.session)
+        }
     }
 }
 

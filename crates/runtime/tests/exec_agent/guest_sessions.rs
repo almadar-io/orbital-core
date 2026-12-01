@@ -2246,6 +2246,72 @@ mod kernel_step {
         assert_eq!((got["fired"].clone(), got["queue"].clone()), (json!(true), json!([])), "{got}");
     }
 
+    /// Host composes Label (which reads `@callsitePayload`) on SHOW, Frame (a pass-through to Label) on FRAME, and
+    /// nothing on PLAIN.
+    fn composing_guest() -> serde_json::Value {
+        let shows = |child: &str| json!([["render-ui", "main", { "type": "stack", "children": [format!("@trait.{child}")] }]]);
+        json!({
+            "name": "Composing",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Host", "linkedEntity": "Cell",
+                      "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "SHOW", "effects": shows("Label") },
+                            { "from": "idle", "to": "idle", "event": "FRAME", "effects": shows("Frame") },
+                            { "from": "idle", "to": "idle", "event": "PLAIN", "effects": [["render-ui", "main", { "type": "typography", "content": "plain" }]] }
+                        ] } },
+                    { "name": "Frame", "linkedEntity": "Cell",
+                      "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": shows("Label") }] } },
+                    { "name": "Label", "linkedEntity": "Cell",
+                      "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "@callsitePayload.label" }]] }] } }
+                ],
+                "pages": [{ "name": "HomePage", "path": "/home", "traits": [{ "ref": "Host" }] }]
+            }]
+        })
+    }
+
+    fn composed(event: &str) -> serde_json::Value {
+        let req = json!({ "trait": "Host", "from": "idle", "event": event, "payload": { "label": "hello" }, "entity": {} });
+        let got = step(&stepping_over(composing_guest(), step_grant(), &[req]), 0);
+        assert_eq!(got["fired"], true, "{got}");
+        got
+    }
+
+    fn repaint(child: &str) -> serde_json::Value {
+        json!({ "trait": child, "event": "INIT", "from": "idle", "to": "idle", "fired": true, "callsite": { "label": "hello" } })
+    }
+
+    // EXEC-RENDER-8 (G-CROSS-927): a native dispatch re-runs a composed call-site child's lifecycle arm under the
+    // composing payload right after the step; a kernel stepping the guest is told, to report the same outcomes.
+    #[test]
+    fn a_step_composing_a_callsite_child_answers_its_repaint_with_the_composing_payload() {
+        let got = composed("SHOW");
+        assert_eq!(got["repaints"], json!([repaint("Label")]), "{got}");
+        let painted = got["rendered"].as_array().cloned().unwrap_or_default();
+        assert!(painted.iter().any(|p| p["trait"] == "Label" && p.to_string().contains("hello")), "the repaint's paint reads the composing payload: {got}");
+    }
+
+    #[test]
+    fn control_a_step_composing_no_child_answers_no_repaint() {
+        let got = composed("PLAIN");
+        assert_eq!(got["repaints"], json!([]), "{got}");
+    }
+
+    #[test]
+    fn edge_a_pass_through_child_is_repainted_before_the_child_it_composes() {
+        let got = composed("FRAME");
+        assert_eq!(got["repaints"], json!([repaint("Frame"), repaint("Label")]), "{got}");
+    }
+
     fn step(kernel: &RuntimeKernel, n: usize) -> serde_json::Value {
         run(kernel, &format!("STEP_{n}"))["got"].clone()
     }
@@ -3302,14 +3368,30 @@ mod guest_named_session {
         })
     }
 
+    /// [`session_guest`] with a boot trait `Clock` (one program-wide instance) that ticks `chime` while idle.
+    fn two_owner_guest() -> serde_json::Value {
+        let mut program = session_guest();
+        program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!(
+            { "name": "Clock", "linkedEntity": "Cell",
+              "ticks": [{ "name": "chime", "interval": 0, "runsInBackground": true, "appliesTo": ["idle"], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }
+        ));
+        program["orbitals"][0]["pages"].as_array_mut().unwrap().push(json!({ "name": "Start", "path": "", "protocol": "boot", "traits": [{ "ref": "Clock" }] }));
+        program
+    }
+
     /// The guest open under an opener whose `<event>` runs its effect, `ANSWERED` keeping the answer in `got`.
     fn named(grants: serde_json::Value, effects: &[(&str, serde_json::Value)]) -> RuntimeKernel {
+        named_with(session_guest(), grants, effects)
+    }
+
+    fn named_with(guest: serde_json::Value, grants: serde_json::Value, effects: &[(&str, serde_json::Value)]) -> RuntimeKernel {
         let mut transitions = vec![open_transition()];
         for (event, effect) in effects {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": event, "effects": [effect] }));
         }
         let kernel = opener_granted(serde_json::Value::Array(transitions), grants);
-        let program: Value = from_json_value(&json!({ "program": session_guest() })).unwrap();
+        let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
         kernel.dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         kernel
@@ -3445,5 +3527,96 @@ mod guest_named_session {
         assert!(refused.contains("session"), "{refused}");
         let refused = run(&kernel, "READ")["refused"].to_string();
         assert!(refused.contains("state"), "{refused}");
+    }
+
+    fn stepping() -> serde_json::Value {
+        json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] })
+    }
+
+    /// `kernel/commit` of Ticker's `event` from `from`, in `session` when one is named; `KEPT` keeps its answer in `got`.
+    fn commit(event: &str, from: &str, session: Option<&str>) -> serde_json::Value {
+        let request = in_session(json!({ "trait": "Ticker", "from": from, "event": event, "payload": {} }), session);
+        json!(["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }])
+    }
+
+    fn kept() -> (&'static str, serde_json::Value) {
+        ("KEPT", json!(["set", "@entity.got", "@payload.step"]))
+    }
+
+    fn outcomes(got: &serde_json::Value) -> Vec<serde_json::Value> {
+        got["outcomes"].as_array().cloned().unwrap_or_default()
+    }
+
+    // G-ORBITAL-CORE-266: a step the .lolo kernel commits for a session lands on that session's instance in the guest.
+    #[test]
+    fn a_commit_naming_a_session_moves_that_sessions_instance_and_not_the_program_sessions() {
+        let kernel = named(stepping(), &[("STOP_S1", commit("STOP", "idle", Some("s1"))), kept(), ("READ_S1", read(Some("s1"))), ("READ", read(None))]);
+        let after = run(&kernel, "STOP_S1");
+        assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+        assert_eq!(after["got"]["to"], "stopped", "{after}");
+        assert_eq!(ticker(&kernel, "READ_S1")["state"], "stopped", "s1's instance moved");
+        assert_eq!(ticker(&kernel, "READ")["state"], "idle", "the program session's instance did not");
+    }
+
+    #[test]
+    fn control_a_commit_naming_no_session_moves_the_program_sessions_instance() {
+        let kernel = named(stepping(), &[("STOP", commit("STOP", "idle", None)), kept(), ("READ", read(None))]);
+        let after = run(&kernel, "STOP");
+        assert_eq!(after["got"]["to"], "stopped", "{after}");
+        assert_eq!(ticker(&kernel, "READ")["state"], "stopped", "{after}");
+    }
+
+    #[test]
+    fn a_second_sessions_commit_does_not_see_the_first_sessions_state() {
+        let kernel = named(stepping(), &[
+            ("STOP_S1", commit("STOP", "idle", Some("s1"))),
+            ("ARM_S2", commit("ARM", "idle", Some("s2"))),
+            kept(),
+            ("READ_S1", read(Some("s1"))),
+            ("READ_S2", read(Some("s2"))),
+        ]);
+        run(&kernel, "STOP_S1");
+        let after = run(&kernel, "ARM_S2");
+        assert_eq!(
+            (after["got"]["fired"].as_bool(), after["got"]["to"].as_str()),
+            (Some(true), Some("armed")),
+            "s2 stepped from its own idle, not from s1's stopped: {after}"
+        );
+        assert_eq!(ticker(&kernel, "READ_S2")["state"], "armed");
+        assert_eq!(ticker(&kernel, "READ_S1")["state"], "stopped");
+    }
+
+    #[test]
+    fn edge_a_commit_whose_session_is_not_text_is_refused() {
+        let mut bad = commit("STOP", "idle", None);
+        bad[2]["session"] = json!(7);
+        let kernel = named(stepping(), &[("STOP", bad), kept()]);
+        let refused = run(&kernel, "STOP")["refused"].to_string();
+        assert!(refused.contains("session"), "{refused}");
+    }
+
+    // G-ORBITAL-CORE-265: each tick of a pass is a run of its own (EXEC-CONC-10), so its first outcome is never crossing.
+    #[test]
+    fn one_tick_pass_over_two_owners_starts_each_ticks_run_uncrossed() {
+        let kernel = named_with(two_owner_guest(), serde_json::Value::Null, &[("TICK_S2", tick(Some("s2")))]);
+        let passes = [run(&kernel, "TICK_S2")["got"].clone(), run(&kernel, "TICK_S2")["got"].clone()];
+        let owners = |got: &serde_json::Value| {
+            let mut ids: Vec<String> = outcomes(got).iter().map(|o| o["ownerId"].as_str().unwrap_or_default().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        assert!(passes.iter().any(|got| owners(got) == ["Clock", "session:s2"]), "{passes:?}");
+        assert!(passes.iter().flat_map(outcomes).all(|o| o["crossing"] == false), "{passes:?}");
+    }
+
+    #[test]
+    fn one_tick_pass_over_two_sessions_starts_each_sessions_run_uncrossed() {
+        let kernel = named(serde_json::Value::Null, &[("TICK_S2", tick(Some("s2"))), ("ARM_S1", dispatch("G.Ticker.ARM", json!({}), Some("s1")))]);
+        run(&kernel, "TICK_S2");
+        run(&kernel, "ARM_S1");
+        let got = run(&kernel, "TICK_S2")["got"].clone();
+        let moved: Vec<(String, Option<bool>)> =
+            outcomes(&got).iter().map(|o| (o["ownerId"].as_str().unwrap_or_default().to_string(), o["crossing"].as_bool())).collect();
+        assert_eq!(moved, [("session:s2".to_string(), Some(false)), ("session:s1".to_string(), Some(false))], "{got}");
     }
 }

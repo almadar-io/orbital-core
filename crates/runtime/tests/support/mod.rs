@@ -67,6 +67,17 @@ impl TestKernel {
     }
 }
 
+/// Set `client`'s session up on an embedded server the way a client does before its first request that is no mount
+/// (EXEC-DIST-9, G-CROSS-706): an empty mount batch, which runs nothing.
+pub fn mount_session(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, client: &str) {
+    let request = orbital_core_runtime::effects::response::EventRequest {
+        client_id: Some(client.to_string()),
+        mount: Some(Vec::new()),
+        ..Default::default()
+    };
+    server.start(orbital, request).expect("an empty mount sets the session up");
+}
+
 /// Signing a session in under test: a program fragment holding a `[runtime]` `[identity]` entity and a trait whose
 /// `SIGN_IN` runs `jws/verify` over an unsigned emulator token (EXEC-IDENTITY-5) into `identity/sign-in`. The token
 /// names any subject, and each claim named by `fields` becomes the identity row's field of that name.
@@ -142,13 +153,15 @@ pub mod identity {
         sign_in(kernel, subject, claims);
     }
 
-    /// Sign the client session `client` of an embedded server in as `subject`; the server must have run [`enable`] on its kernel. Answers the sign-in's response.
+    /// Sign the client session `client` of an embedded server in as `subject`, once a mount set the session up; the
+    /// server must have run [`enable`] on its kernel. Answers the sign-in's response.
     pub fn sign_in_server(
         server: &orbital_core_runtime::embed::EmbeddedServer,
         client: &str,
         subject: &str,
         claims: Json,
     ) -> orbital_core_runtime::effects::response::EventResponse {
+        super::mount_session(server, "TestIdentityOrbital", client);
         signer_request(
             server,
             client,

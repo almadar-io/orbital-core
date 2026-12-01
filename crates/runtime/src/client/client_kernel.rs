@@ -161,6 +161,9 @@ pub struct ClientKernel {
     /// Per orbital, the seeds this client mounted there and the request they were mounted with: a leg the host refuses
     /// because the session ended is resent after a mount of them (EXEC-DIST-9; the web's `mountedSeeds`/`mountedBase`).
     mounted: Mutex<Vec<MountedOrbital>>,
+    /// The route this client last opened and its crumb: a client that holds nothing to mount sets its session up with an
+    /// empty mount of it (G-CROSS-706).
+    opened: Mutex<Option<(String, Option<String>)>>,
 }
 
 /// What a client mounted on one orbital, for the mount that revives its ended session.
@@ -297,6 +300,7 @@ impl ClientKernel {
             flights: Arc::new(FlightOrder::default()),
             feed: Mutex::new(None),
             mounted: Mutex::new(Vec::new()),
+            opened: Mutex::new(None),
         })
     }
 
@@ -921,6 +925,9 @@ impl ClientKernel {
 
     /// Keep what `begun` mounts on each orbital, so a mount can revive the session if the host ends it.
     fn record_mounted(&self, begun: &BegunMount) -> Result<(), BridgeError> {
+        if let Some(route) = &begun.route {
+            *self.opened.lock() = Some((route.clone(), begun.crumb.clone()));
+        }
         let mut mounted = self.mounted.lock();
         for (seed, _) in &begun.seeds {
             let orbital = self.owning_orbital(&seed.r#trait)?;
@@ -942,9 +949,10 @@ impl ClientKernel {
         Ok(())
     }
 
-    /// Post `leg`; when the host ended this client's session, mount again with the frames this client holds and post it
-    /// once more (EXEC-DIST-9; the web's `sendReseeding`). An orbital this client never mounted is sent again as is, and
-    /// if the session is still ended every orbital it did mount is mounted again first.
+    /// Post `leg`; when the host refuses it because this client's session ended or was never set up there (EXEC-DIST-9,
+    /// G-CROSS-706), mount again and post it once more (the web's `sendReseeding`): the seeds this client mounted on
+    /// `orbital` with the frames it holds, else those of every orbital it mounted, else an empty mount of the route it
+    /// last opened. A second refusal is answered as is.
     fn send_reseeding(
         &self,
         bridge: &dyn ServerBridge,
@@ -953,22 +961,31 @@ impl ClientKernel {
     ) -> Result<EventResponse, BridgeError> {
         match bridge.send_request(orbital, leg) {
             Err(BridgeError::SessionEnded(reason)) => {
-                tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, %orbital, %reason, "session ended: mounting again");
-                if self.revive_session(bridge, Some(orbital))? {
-                    return bridge.send_request(orbital, leg);
+                tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, %orbital, %reason, "session refused: mounting again");
+                if !self.revive_session(bridge, Some(orbital))? && !self.revive_session(bridge, None)? {
+                    self.mount_opened_route(bridge, orbital)?;
                 }
-                match bridge.send_request(orbital, leg) {
-                    Err(BridgeError::SessionEnded(again)) => {
-                        if !self.revive_session(bridge, None)? {
-                            return Err(BridgeError::SessionEnded(again));
-                        }
-                        bridge.send_request(orbital, leg)
-                    }
-                    other => other,
-                }
+                bridge.send_request(orbital, leg)
             }
             other => other,
         }
+    }
+
+    /// Set this client's session up on `orbital` when it holds nothing to mount (G-CROSS-706): a `$MOUNT` of no traits
+    /// naming the route it last opened, its answer folded.
+    fn mount_opened_route(&self, bridge: &dyn ServerBridge, orbital: &str) -> Result<(), BridgeError> {
+        let mut leg = self.embedded.reseed_leg(&[], None);
+        leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
+        if let Some((route, crumb)) = self.opened.lock().clone() {
+            leg.route = Some(route);
+            leg.crumb = crumb;
+        }
+        let answer = bridge.send_request(orbital, &leg)?;
+        if answer.success {
+            let none = std::collections::HashSet::new();
+            self.embedded.apply_server_response(&answer, &none).map_err(BridgeError::Server)?;
+        }
+        Ok(())
     }
 
     /// Mount again what this client mounted on `orbital` (every orbital when `None`), folding each answer; whether any

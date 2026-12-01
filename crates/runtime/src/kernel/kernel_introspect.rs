@@ -202,6 +202,21 @@ impl StepKernel {
             Some(Value::String(_)) => return Err(format!("{op}: a held completion's `run` is stepped inside the leg settle handed it to; name `leg`")),
             Some(_) => return Err(format!("{op}: the request's `run` must be the handle program/dispatch {{ lolo: \"settle\" }} answered")),
         };
+        // EXEC-DIST-9: the step runs in that client session, as a guest dispatch naming it does (G-ORBITAL-CORE-266).
+        let session = match request.get("session") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) if name.is_empty() => {
+                return Err(format!("{op}: the request's `session` names a client session, as non-empty text"))
+            }
+            Some(Value::String(_)) if !committing => {
+                return Err(format!("{op}: a step names its session only to keep it there; step it with kernel/commit"))
+            }
+            Some(Value::String(_)) if stepping_self || step_host.is_some() => {
+                return Err(format!("{op}: `session` names the client session a step runs in on a guest with no host"))
+            }
+            Some(Value::String(name)) => Some(name.to_string()),
+            Some(_) => return Err(format!("{op}: the request's `session` names a client session, as non-empty text")),
+        };
         if !matches!(request.get("commit"), None | Some(Value::Null)) {
             return Err(format!("{op}: a request names no `commit`: kernel/step never keeps a step and kernel/commit always does"));
         }
@@ -257,6 +272,7 @@ impl StepKernel {
         };
         let payload = request.get("payload").cloned().unwrap_or(Value::Null);
         let entity = request.get("entity").cloned();
+        let _session = session.as_deref().map(|name| step_kernel.enter_session(name));
         let kernel = step_kernel;
         let host = step_host;
         let in_leg_host = host.clone();
@@ -621,7 +637,21 @@ impl RuntimeKernel {
         }
         let result = ran.map_err(|fault| fault.into_kernel().to_string())?;
         let mut answer = step_answer(&result, keyed.as_deref(), before);
-        let ran = [(input.trait_name.to_string(), result.clone())];
+        let repainted = self.step_repaints(input.trait_name, row, &result, commit)?;
+        if let Value::Object(fields) = &mut answer {
+            let repaints = repainted.iter().map(|(child, ran)| {
+                record([
+                    ("trait", Value::string(child.as_str())),
+                    ("event", ran.event.as_deref().map_or(Value::Null, Value::string)),
+                    ("from", Value::string(ran.previous_state.as_str())),
+                    ("to", Value::string(ran.new_state.as_str())),
+                    ("fired", Value::Bool(ran.executed)),
+                    ("callsite", ran.callsite_payload.clone().unwrap_or(Value::Null)),
+                ])
+            });
+            fields.insert("repaints".into(), Value::array(repaints.collect::<Vec<Value>>()));
+        }
+        let ran: Vec<(String, ProcessEventResult)> = std::iter::once((input.trait_name.to_string(), result.clone())).chain(repainted).collect();
         let response = crate::effects::response::EventResponse::from_process_results(&ran, input.trait_name, event);
         let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self, &ran), &input.embedded);
         if let Value::Object(fields) = &mut answer {
@@ -652,6 +682,59 @@ impl RuntimeKernel {
             fields.insert("rejected".into(), Value::string(message));
         }
         Ok(answer)
+    }
+
+    /// The call-site repaints a step's composition calls for (EXEC-RENDER-8), run on this guest as a native dispatch
+    /// runs them right after the step; a step that is not kept leaves every child it repainted as it was.
+    fn step_repaints(&self, trait_name: &str, row: &str, result: &ProcessEventResult, commit: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
+        if !result.executed || !self.capture_children.read().contains_key(trait_name) {
+            return Ok(Vec::new());
+        }
+        let mut reached: Vec<String> = Vec::new();
+        let mut walk = vec![trait_name.to_string()];
+        while let Some(name) = walk.pop() {
+            for child in self.capture_children.read().get(&name).cloned().unwrap_or_default() {
+                if !reached.contains(&child) {
+                    reached.push(child.clone());
+                    walk.push(child);
+                }
+            }
+        }
+        let entity_id = (row != crate::process_result::RUNTIME_SINGLETON).then_some(row);
+        let held: Vec<(String, TraitSnapshot, Option<Value>)> = if commit {
+            Vec::new()
+        } else {
+            reached
+                .iter()
+                .map(|child| {
+                    let composed = self.composed_callsite.read().get(self.session_eid(child).as_str()).cloned();
+                    (child.clone(), self.snapshot_trait(child, entity_id), composed)
+                })
+                .collect()
+        };
+        let walked = self.repaint_walk(row, trait_name, result).map_err(|fault| fault.into_kernel().to_string());
+        for (child, mut snapshot, composed) in held {
+            let unmounted = snapshot.state.is_empty();
+            if unmounted {
+                snapshot.state = self.get_initial_state(&child).unwrap_or_default();
+            }
+            self.restore_trait(&child, entity_id, snapshot);
+            if unmounted {
+                let state_key = self.state_key(Some(row));
+                self.state_manager.write().remove_trait_instance(&child, state_key.as_deref());
+            }
+            let key = self.session_eid(&child);
+            match composed {
+                Some(value) => {
+                    self.composed_callsite.write().insert(key.into(), value);
+                }
+                None => {
+                    self.composed_callsite.write().shift_remove(key.as_str());
+                }
+            }
+            self.renders.write().forget_traits([child.as_str()]);
+        }
+        walked
     }
 }
 
@@ -876,7 +959,6 @@ impl RuntimeKernel {
         let mut counted: Vec<(&'static str, usize)> = vec![
             ("sessionLives", session_lives),
             ("leftWaiting", left_waiting),
-            ("unmountedAdmissions", self.session_lives.unmounted_admission_count()),
             ("sessionsEnding", self.session_lives.ending_count()),
             ("runIdentities", self.session_lives.run_identity_count()),
             ("askIdentities", self.session_lives.ask_identity_count()),
@@ -970,6 +1052,9 @@ impl RuntimeKernel {
         counted.push(("parkedCalls", self.parked_call_count()));
         counted.push(("parkedOwnerCalls", self.parked_owner_call_count()));
         counted.extend(self.lock_path_tables());
+        counted.extend(self.park_tables());
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        counted.extend(super::scheduler::run_next_tables());
         counted
     }
 

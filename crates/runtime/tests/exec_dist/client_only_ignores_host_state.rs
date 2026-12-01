@@ -618,7 +618,9 @@ fn front_schema() -> OrbitalSchema {
 }
 
 fn front_server() -> orbital_core_runtime::embed::EmbeddedServer {
-    orbital_core_runtime::embed::EmbeddedServer::new(front_schema()).unwrap()
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(front_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
+    server
 }
 
 fn front_send(server: &orbital_core_runtime::embed::EmbeddedServer, request: serde_json::Value) -> EventResponse {
@@ -725,6 +727,7 @@ fn worker_schema(keyed: bool) -> OrbitalSchema {
 
 fn leg_frames(keyed: bool) -> Vec<String> {
     let server = orbital_core_runtime::embed::EmbeddedServer::new(worker_schema(keyed)).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let request: orbital_core_runtime::effects::response::EventRequest = from_json_value(&json!({ "event": "ASK", "targetTrait": "Front", "clientId": "tab",
         "traits": [{ "trait": "Front", "from": "idle", "event": "ASK" }] })).unwrap();
     let response = match server.start("Main", request).unwrap() {

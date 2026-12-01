@@ -521,6 +521,20 @@ impl RuntimeKernel {
                         crate::kernel::owners::stash_parked_session_turn(session);
                         return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                     }
+                    // A host's answer run as this kernel's message cannot park (its route is driven whole): it waits for
+                    // the reply here with the lane given up, as for a store call, and its session keeps its turn (P-058
+                    // slice 2).
+                    if waits && lane.is_outermost() && self.waits_on_calls_unlaned() {
+                        let session = self.hold_session_turn(parked.run.context.session());
+                        drop(lane);
+                        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                        self.schedule_point("reply-wait");
+                        if let Some(slot) = parked.parked_on_owner_call() {
+                            slot.wait_landed();
+                        }
+                        lane = self.lane.enter(None)?;
+                        drop(session);
+                    }
                     continuation = parked;
                 }
                 Progress::Await {

@@ -17,7 +17,7 @@ use crate::config::KernelConfig;
 use crate::tick_clock::{Calendar, TickClock};
 use crate::kernel::{EntryError, FrameWrite, KernelError, RequestSession, RuntimeKernel, SessionActive, SessionStream};
 use crate::entity_source::EntitySource;
-use crate::effects::response::{EventRequest, EventResponse, LifecycleEvent};
+use crate::effects::response::{EventRequest, EventResponse};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::os::{OsError, OsOp};
@@ -227,6 +227,7 @@ fn host_answered() -> (Arc<dyn EntitySource>, KernelConfig) {
         service_handler: Some(host.clone() as Arc<dyn ServiceHandler>),
         substrate_handler: Some(host.clone() as Arc<dyn SubstrateHandler>),
         runtime_rows_in_kernel: true,
+        step_budget: crate::config::SERVED_STEP_BUDGET,
         ..KernelConfig::default()
     };
     (host as Arc<dyn EntitySource>, config)
@@ -610,8 +611,8 @@ impl EmbeddedServer {
         if let Some(released) = self.kernel.release_request(orbital, &request) {
             return Ok(ServerProgress::Done(released));
         }
-        self.record_mount(orbital, &request);
         let admitted = self.admit(&request)?;
+        self.kernel.record_request_mount(orbital, &request);
         let mut queued = self.queued.lock();
         if self.lane_held() || !queued.is_empty() {
             let ticket = self.next_id();
@@ -622,24 +623,9 @@ impl EmbeddedServer {
         self.start_now(orbital, request, admitted)
     }
 
-    /// The client's mount ledger follows its requests (EXEC-TICK-4): a mount batch or a lifecycle event mounts the traits
-    /// it names for the client. A request naming no client is no client's mount (the host's own boot mount).
-    fn record_mount(&self, orbital: &str, request: &EventRequest) {
-        let Some(client) = request.client_id.as_deref() else {
-            return;
-        };
-        let traits: Vec<String> = match request.mount.as_ref() {
-            Some(seeds) => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
-            None => request.target_trait.iter().cloned().collect(),
-        };
-        if request.mount.is_some() || LifecycleEvent::parse(&request.event).is_some() {
-            self.kernel.mount_client(client, orbital, traits);
-        }
-    }
-
     /// Admit `request` into its session as it arrives (EXEC-DIST-9), so a request waiting for the lane holds it.
     fn admit(&self, request: &EventRequest) -> Result<Admitted, String> {
-        let mounting = request.mount.as_ref().is_some_and(|seeds| !seeds.is_empty());
+        let mounting = RuntimeKernel::request_mounts(request);
         match self
             .kernel
             .admit_request(request.client_id.as_deref(), mounting, false)

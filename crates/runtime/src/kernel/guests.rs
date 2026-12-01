@@ -568,17 +568,47 @@ fn stamp_owner_ids(answer: &mut Value, outcomes: &[(String, ProcessEventResult)]
     let Some(Value::Array(moved)) = fields.get_mut("outcomes") else { return };
     for ((record, (trait_name, result)), session) in moved.iter_mut().zip(outcomes).zip(sessions) {
         let Value::Object(record) = record else { continue };
-        let row = crate::process_result::public_entity_id(&result.entity_id);
-        let id = match (record.get("owner").and_then(Value::as_str), session) {
-            (Some("session"), Some(session)) => format!("session:{session}"),
-            (Some("session"), None) => "session".to_string(),
-            (Some("row"), _) if !row.is_empty() && row != super::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
-            _ => trait_name.clone(),
-        };
+        let id = owner_id(record.get("owner").and_then(Value::as_str), trait_name, result, session.as_ref());
         if let Some(session) = session {
             record.insert("session".into(), Value::string(session.to_string()));
         }
         record.insert("ownerId".into(), Value::string(id));
+    }
+}
+
+/// The owner id of one outcome stepped in `session` (EXEC-CONC-10), its `class` the owner class the answer reports.
+fn owner_id(class: Option<&str>, trait_name: &str, result: &ProcessEventResult, session: Option<&Arc<str>>) -> String {
+    let row = crate::process_result::public_entity_id(&result.entity_id);
+    match (class, session) {
+        (Some("session"), Some(session)) => format!("session:{session}"),
+        (Some("session"), None) => "session".to_string(),
+        (Some("row"), _) if !row.is_empty() && row != super::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
+        _ => trait_name.to_string(),
+    }
+}
+
+/// Each tick a pass fires is a run of its own (EXEC-CONC-10, G-ORBITAL-CORE-265): an outcome is crossing when its owner
+/// id differs from that of its run's first outcome, the runs beginning at `starts`.
+fn stamp_run_crossings(answer: &mut Value, outcomes: &[(String, ProcessEventResult)], sessions: &[Option<Arc<str>>], starts: &[usize]) {
+    let Value::Object(fields) = answer else { return };
+    let Some(Value::Array(moved)) = fields.get_mut("outcomes") else { return };
+    let ids: Vec<String> = moved
+        .iter()
+        .zip(outcomes)
+        .zip(sessions)
+        .map(|((record, (trait_name, result)), session)| {
+            let class = match record {
+                Value::Object(record) => record.get("owner").and_then(Value::as_str),
+                _ => None,
+            };
+            owner_id(class, trait_name, result, session.as_ref())
+        })
+        .collect();
+    for (at, record) in moved.iter_mut().enumerate() {
+        let Value::Object(record) = record else { continue };
+        let start = starts.iter().rev().find(|start| **start <= at).copied().unwrap_or(0);
+        let crossing = ids.get(start).zip(ids.get(at)).is_some_and(|(first, id)| first != id);
+        record.insert("crossing".into(), Value::Bool(crossing));
     }
 }
 
@@ -1219,6 +1249,7 @@ impl RuntimeKernel {
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        let guest_step_budget = self.config.step_budget;
         let asker_now = *self.step.dispatch_now.read();
         let program = args
             .first()
@@ -1580,6 +1611,7 @@ impl RuntimeKernel {
                         source.clone(),
                         KernelConfig {
                             runtime_rows_in_kernel: true,
+                            step_budget: guest_step_budget,
                             ..KernelConfig::default()
                         },
                     );
@@ -2334,6 +2366,7 @@ impl RuntimeKernel {
         let mut ran = Vec::new();
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         let mut stepped_in: Vec<Option<Arc<str>>> = Vec::new();
+        let mut starts: Vec<usize> = Vec::new();
         for (trait_name, tick) in interval {
             if !guest.tick_runs(&trait_name, &tick) {
                 continue;
@@ -2349,6 +2382,7 @@ impl RuntimeKernel {
                 .map(|row| Value::string(row.entity_id.unwrap_or_default()))
                 .collect::<Vec<_>>();
             let done = ticked(guest.start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
+            starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
             ran.push(ran_row(trait_name, tick, rows, viewer.as_deref()));
@@ -2373,6 +2407,7 @@ impl RuntimeKernel {
                     };
                     ticked(guest.start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
                 };
+                starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));
                 outcomes.extend(done);
                 let rows = rows
@@ -2386,6 +2421,7 @@ impl RuntimeKernel {
         let orbitals = painter_orbitals(guest, &outcomes);
         let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
         let mut answer = guest_answer(guest, &orbitals, None, None, &embedded, &outcomes, &seed_trait, "", None, &[]);
+        stamp_run_crossings(&mut answer, &outcomes, &stepped_in, &starts);
         if viewer.is_some() {
             stamp_owner_ids(&mut answer, &outcomes, &stepped_in);
         }
