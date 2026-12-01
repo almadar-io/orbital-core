@@ -304,8 +304,12 @@ impl<'a> Walk<'a> {
     }
 
     /// An effect position, read as the step reads it (`exec_effect_expr`): `let`, `do`, `if` and `when` are control
-    /// flow whose bodies are effects; anything else is a leaf effect.
+    /// flow whose bodies are effects; a literal `null` is a declared no effect (the `(if c x null)` else arm), which
+    /// the step and validate both accept; anything else is a leaf effect.
     fn effect(&mut self, effect: &'a SExpression) {
+        if matches!(effect, SExpression::Null) {
+            return;
+        }
         if let SExpression::Array(items) = effect {
             if let Some(SExpression::String(head)) = items.first() {
                 match head.as_str() {

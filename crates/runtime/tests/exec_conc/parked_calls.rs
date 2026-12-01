@@ -1716,3 +1716,115 @@ fn a_store_frame_that_reaches_the_program_instance_its_parked_caller_holds_is_re
     complete_asks_until(&served, "the refused frame's asks ended", || left_over(&served.kernel).is_empty());
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
 }
+
+const ROW_LOCK_PATH: [&str; 11] = [
+    "lockPathHostEntries",
+    "lockPathHeldLaneFallbacks",
+    "lockPathForeignSteps",
+    "lockPathForeignChild",
+    "lockPathForeignCompletionRow",
+    "lockPathForeignFrameProgram",
+    "lockPathForeignFrameRow",
+    "lockPathForeignProgramTick",
+    "lockPathForeignProgramHost",
+    "lockPathForeignRowKernel",
+    "lockPathForeignNested",
+];
+
+fn row_lock_path(kernel: &RuntimeKernel) -> Vec<(&'static str, u64)> {
+    ROW_LOCK_PATH.iter().map(|name| (*name, table(kernel, name))).collect()
+}
+
+/// `event` to `Line` on the keyed row `row`, begun on a host's thread of its own with no viewer and addressed to that row
+/// (a hosted app's keyed `program/dispatch { guest, entityId }`, as the shell hands it to the kernel).
+fn begin_on_row(kernel: &Arc<RuntimeKernel>, row: &str, event: &'static str) -> Receiver<Begun> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, row) = (Arc::clone(kernel), row.to_string());
+    std::thread::spawn(move || {
+        let (program, target) = (Arc::clone(&kernel), row.clone());
+        let start = Box::new(move || program.start_dispatch("Line", Some(&target), event, payload(json!({ "key": target })), None, None));
+        let begun = match kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", &row)) {
+            Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
+            Err(_) => (false, Err("answered back to run in place".to_string())),
+        };
+        let _ = tx.send(begun);
+    });
+    rx
+}
+
+/// `event` to `Line` on `row` driven to its end by a host's thread in place, never as a message.
+fn row_in_place(served: &Served, row: &str, event: &'static str) -> DispatchOutcomes {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, sink, answer, row) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), row.to_string());
+    std::thread::spawn(move || {
+        let scope = sink.begin_dispatch();
+        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let result = kernel.start_dispatch("Line", Some(&row), event, payload(json!({ "key": row })), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        drop(scope);
+        let _ = tx.send(result.map_err(|e| e.to_string()));
+    });
+    let waited: Mutex<Option<Result<DispatchOutcomes, String>>> = Mutex::new(None);
+    complete_asks_until(served, "the dispatch waited out in place ended", || {
+        let mut waited = waited.lock().unwrap();
+        if waited.is_none() {
+            *waited = rx.try_recv().ok();
+        }
+        waited.is_some()
+    });
+    waited.into_inner().unwrap().unwrap().expect("the dispatch waited out in place succeeded")
+}
+
+// P-058 L8b: a dispatch a host's thread addresses to a keyed row (a hosted app's `program/dispatch { guest, entityId }`)
+// is a message to that row's owner, never to the program's mailbox. Parked on its store read it holds its own row
+// only: a dispatch to another row on the same row kernel ends meanwhile, while one to the parked row itself waits for
+// the parked one's rest (one instance's steps stay in order, EXEC-CONC-9). No host's thread enters an owner or steps
+// one in place, and each ends as the same dispatch driven in place.
+#[test]
+fn a_keyed_dispatch_from_a_hosts_thread_runs_on_its_rows_owner_and_another_rows_dispatch_ends_while_it_is_parked() {
+    let served = served_for(owner_store_program());
+    ended(&begin_call(&served.kernel, "warm-k", "HIT", json!({})), "the warm-up");
+    let row_kernel = served.kernel.owner_of_site("Line", "y");
+    let z = row_on(&served.kernel, &row_kernel, "z", &["y"]);
+    let before = row_lock_path(&served.kernel);
+    let read = begin_on_row(&served.kernel, "y", "POKE_READ");
+    until("the row's dispatch is parked on its store read and holds its row only", || {
+        table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "rowInstancesHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
+    });
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0, "the keyed dispatch's park holds a whole owner");
+    let same = begin_on_row(&served.kernel, "y", "TOUCH");
+    let other = ended(&begin_on_row(&served.kernel, &z, "TOUCH"), "the dispatch to another row while the first is parked");
+    assert_eq!(line_state(&served.kernel, &z), "touched");
+    assert!(same.try_recv().is_err(), "the dispatch to the parked row ran ahead of the parked one's rest");
+    assert_eq!(table(&served.kernel, "parkedCalls"), 1, "the parked dispatch ran before its reply landed");
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None, None]);
+    let pending = [read, same];
+    complete_asks_until(&served, "the parked dispatch and the one behind it ended", || collect(&pending, &results));
+    let mut results = results.into_inner().unwrap().into_iter().map(|begun| begun.expect("ended"));
+    let (sent_read, parked) = results.next().unwrap();
+    let (sent_same, behind) = results.next().unwrap();
+    assert!(sent_read && sent_same, "a keyed dispatch was answered back to run in place");
+    let (parked, behind) = (parked.expect("the parked dispatch succeeded"), behind.expect("the dispatch behind it succeeded"));
+    assert_eq!(line_state(&served.kernel, "y"), "read", "the parked row's own dispatch did not wait for its rest");
+    let after = row_lock_path(&served.kernel);
+    assert_eq!(after, before, "a host's thread entered an owner or a dispatch stepped another owner in place");
+    nothing_left(&served.kernel, "the keyed dispatches ended");
+    assert_eq!(table(&served.kernel, "rowInstancesHeldByParks"), 0);
+    let read_in_place = row_in_place(&served, "w", "POKE_READ");
+    let touch_in_place = row_in_place(&served, "w", "TOUCH");
+    let other_in_place = row_in_place(&served, "v", "TOUCH");
+    assert_eq!(
+        vec![steps_of(&parked), steps_of(&behind), steps_of(&other)],
+        vec![steps_of(&read_in_place), steps_of(&touch_in_place), steps_of(&other_in_place)],
+        "the row's messages differ from the same dispatches driven in place"
+    );
+}
+
+// Control: on a kernel with no owners served a dispatch addressed to a keyed row is answered back to run in place.
+#[test]
+fn control_an_unserved_kernel_answers_a_keyed_dispatch_back() {
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
+    kernel.register_schema(owner_store_program()).unwrap();
+    let program = Arc::clone(&kernel);
+    let start = Box::new(move || program.start_dispatch("Line", Some("u"), "TOUCH", payload(json!({ "key": "u" })), None, None));
+    assert!(kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", "u")).is_err());
+}

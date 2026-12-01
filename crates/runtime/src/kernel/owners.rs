@@ -790,6 +790,39 @@ impl Drop for TurnRow {
 }
 
 thread_local! {
+    static ROW_DISPATCH: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The keyed row a dispatch addressed to it runs for as that row kernel's mailbox message (P-058 L8b), until its start
+/// claims it.
+struct RowDispatch(Option<(String, String)>);
+
+impl RowDispatch {
+    fn enter(row: Option<(String, String)>) -> Self {
+        RowDispatch(ROW_DISPATCH.with(|m| m.replace(row)))
+    }
+
+    /// Whether this thread's row dispatch is `(trait_name, row)`'s: claimed once, so a dispatch its run starts is not.
+    fn claim(trait_name: &str, row: &str) -> bool {
+        ROW_DISPATCH.with(|m| {
+            let mut held = m.borrow_mut();
+            let mine = held.as_ref().is_some_and(|(own_trait, own_row)| own_trait == trait_name && own_row == row);
+            if mine {
+                *held = None;
+            }
+            mine
+        })
+    }
+}
+
+impl Drop for RowDispatch {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        ROW_DISPATCH.with(|m| *m.borrow_mut() = outer);
+    }
+}
+
+thread_local! {
     static MAILBOX_TURN: std::cell::Cell<Option<MailboxTurn>> = const { std::cell::Cell::new(None) };
     /// The session turn a dispatch that just parked on a call keeps, from its drive to its runner's park in the same
     /// turn (P5-4).
@@ -1588,6 +1621,7 @@ impl OwnerPool {
             OwnerMessage::Deliver(items, None) => items.front().is_none_or(|item| item.listen_key.is_some() || held(&item.trait_name, item.row.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON))),
             OwnerMessage::Tick { trait_name, rows: ticked, .. } => ticked.is_empty() || ticked.iter().any(|(_, row)| held(trait_name, row)),
             OwnerMessage::Completion(completion) => held(&completion.site.trait_name, &completion.site.entity_id),
+            OwnerMessage::Dispatch(message) => message.dispatch.target.as_ref().is_none_or(|(trait_name, row)| held(trait_name, row)),
             _ => true,
         }
     }
@@ -1986,6 +2020,7 @@ impl OwnerPool {
         let _turn_row = TurnRow::enter(match &next {
             OwnerMessage::Continue(turn) => turn.session_turn.as_ref().and_then(SessionCallTurn::held_row),
             OwnerMessage::Completion(completion) if to.is_some_and(|index| index >= self.sessions) => Some((completion.site.trait_name.clone(), completion.site.entity_id.clone())),
+            OwnerMessage::Dispatch(message) if to.is_some_and(|index| index >= self.sessions) => message.dispatch.target.clone(),
             _ => None,
         });
         let due = self.due_ticks.of(to, &next);
@@ -2058,6 +2093,7 @@ impl OwnerPool {
                 pool.viewer_dispatches.times.queue.since(message.reply.sent_ns);
                 let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 let super::viewer_dispatch::ViewerMessage { dispatch, thread, reply, .. } = *message;
+                let _row = RowDispatch::enter(kernel.owner_index.filter(|index| *index >= pool.sessions).and(dispatch.target.clone()));
                 runner.run_viewer_dispatch(kernel, dispatch, thread, reply);
                 pool.viewer_dispatches.times.run.since(began);
                 return;
@@ -2700,10 +2736,28 @@ impl RuntimeKernel {
             return Err(dispatch);
         }
         let thread = super::viewer_dispatch::ViewerThread { session: None, asker: None, detached: DetachedScope::current(), host: dispatch.host.take(), identity: self.run_identity() };
+        // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
+        // the program's.
+        let row = dispatch.target.take().filter(|(trait_name, row)| row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name));
+        let (to, viewer) = match &row {
+            Some((trait_name, row)) => (Some(pool.scheduler_of(trait_name, row)), format!("row {trait_name}#{row}")),
+            None => (None, PROGRAM_DISPATCHES.to_string()),
+        };
+        dispatch.target = row;
         let (reply, waiting) = pool.viewer_dispatches.reply_to();
-        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "owner:program-dispatch");
-        pool.send(None, OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: PROGRAM_DISPATCHES.to_string(), reply })));
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, to = %owner_label(to), "owner:program-dispatch");
+        pool.send(to, OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer, reply })));
         Ok(waiting)
+    }
+
+    /// The row kernel a dispatch of `trait_name` on `row` starts on when this thread runs it as that row's own message
+    /// (P-058 L8b).
+    pub(crate) fn row_dispatch_owner(&self, trait_name: &str, row: Option<&str>) -> Option<Arc<RuntimeKernel>> {
+        if self.owner_index.is_some() {
+            return None;
+        }
+        let (row, pool) = (row?, self.owners.get()?);
+        RowDispatch::claim(trait_name, row).then(|| Arc::clone(&pool.schedulers[pool.scheduler_of(trait_name, row)]))
     }
 
     /// Viewers' dispatches sent and not answered, those still waiting in a mailbox, and the viewers with one running.

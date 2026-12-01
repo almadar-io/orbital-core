@@ -20,13 +20,21 @@ pub struct ViewerDispatch {
     pub(crate) lineage: Option<Arc<super::mount_barrier::MountLineage>>,
     pub(crate) host: Option<ThreadEntry>,
     pub(crate) start: DispatchStart,
+    /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
+    pub(crate) target: Option<(String, String)>,
 }
 
 impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7), with `host` re-entering the host's
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
-        ViewerDispatch { client_id, lineage, host, start }
+        ViewerDispatch { client_id, lineage, host, start, target: None }
+    }
+
+    /// This dispatch addressed to `trait_name`'s keyed `row` (P-058 L8b): a host's thread sends it to that row's owner.
+    pub fn addressed_to(mut self, trait_name: &str, row: &str) -> Self {
+        self.target = Some((trait_name.to_string(), row.to_string()));
+        self
     }
 
     /// The start, for a dispatch answered back to run where it is.

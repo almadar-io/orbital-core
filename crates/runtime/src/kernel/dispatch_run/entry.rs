@@ -509,7 +509,7 @@ impl RuntimeKernel {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner() {
+        if let Some(owner) = self.session_owner().or_else(|| self.row_dispatch_owner(trait_name, entity_id)) {
             return owner.start_dispatch(trait_name, entity_id, event_name, payload, delivery, log).map(|progress| Self::owned_by(progress, &owner));
         }
         let lane = self.enter_lane(None)?;

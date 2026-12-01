@@ -100,6 +100,17 @@ fn an_unparseable_effect_is_refused_at_registration() {
 }
 
 #[test]
+fn a_literal_null_effect_is_no_effect_and_any_other_non_effect_is_still_refused() {
+    registers_under_enforce(program(id_only(), on_go(json!([["if", ["=", "@entity.n", 0], ["emit", "ZERO"], null]]))));
+    registers_under_enforce(program(id_only(), on_go(json!([null, ["do", ["set", "@entity.n", 1], null]]))));
+    let number = refused(program(id_only(), on_go(json!([["if", ["=", "@entity.n", 0], ["emit", "ZERO"], 0]]))));
+    assert_eq!(codes(&number), [load_check::EFFECT_UNPARSEABLE], "control: a number is not an effect");
+    assert_eq!(number.findings[0].path, "Main.Flow.transitions[0].effects[0][3]");
+    let text = refused(program(id_only(), on_go(json!([["when", true, "null"]]))));
+    assert_eq!(codes(&text), [load_check::EFFECT_UNPARSEABLE], "control: the text \"null\" is not the literal");
+}
+
+#[test]
 fn an_as_with_an_inline_shape_is_refused_at_registration() {
     let refusal = refused(program(id_only(), on_go(json!([["set", "@entity.n", ["as", "@payload.n", ["number"]]]]))));
     assert_eq!(codes(&refusal), [load_check::SHAPE_TEXT]);
