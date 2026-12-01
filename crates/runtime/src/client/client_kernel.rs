@@ -17,7 +17,7 @@
 //! - `RuntimeOptimistic` (`[optimistic]` trait): the local commit already
 //!   happened inside `dispatch_with_server_leg`. The leg (if any server-only
 //!   effect fired anyway, e.g. a `call-service` sync call) is posted; on a
-//!   `success:false` or transport error the pre-dispatch snapshot is restored.
+//!   `success:false` or transport error the flight's predictions drop (frames and states).
 //! - `PersistedAwaited` (everything else): the leg is posted and its response is
 //!   folded (`apply_server_response`) BEFORE this call returns — but the response
 //!   handed back to the caller is still the local one (`dispatch.response`); the
@@ -744,8 +744,12 @@ impl ClientKernel {
         let _ordered = self.begin_order.lock();
         self.embedded.kernel().begin_prediction();
         let begun = self.begin_untracked(trait_name, entity_id, event, payload);
+        if let Ok(begun) = &begun {
+            self.embedded.kernel().note_moves(&begun.dispatch.outcomes);
+        }
         let layer = begun.as_ref().ok().filter(|begun| begun.has_legs()).map(|_| self.embedded.open_flight());
-        self.embedded.kernel().end_prediction(layer);
+        let optimistic = begun.as_ref().is_ok_and(|begun| matches!(begun.dispatch.mode, DispatchMode::RuntimeOptimistic));
+        self.embedded.kernel().end_prediction(layer, optimistic);
         let mut begun = begun?;
         begun.planned.layer = layer;
         if begun.has_legs() {
@@ -948,7 +952,6 @@ impl ClientKernel {
                 leg: group.leg.clone(),
                 keeps_state: true,
                 already_delivered: group.already_delivered.clone(),
-                fold_seeded: group.fold_seeded.clone(),
             };
             settled = self.send_legs(bridge.as_ref(), vec![leg], OnRefusal::RollBackAndFold(&rollback), settled, None)?.response();
         }
@@ -1019,13 +1022,13 @@ impl ClientKernel {
         let answer = bridge.send_request(orbital, &leg)?;
         if answer.success {
             let none = std::collections::HashSet::new();
-            self.embedded.apply_server_response(&answer, &none).map_err(BridgeError::Server)?;
+            self.embedded.apply_server_response_since(&answer, &none, None).map_err(BridgeError::Server)?;
         }
         Ok(())
     }
 
-    /// Mount again what this client mounted on `orbital` (every orbital when `None`), folding each answer; whether any
-    /// mount was posted.
+    /// Mount again what this client mounted on `orbital` (every orbital when `None`), folding each answer as a push, so the
+    /// flight whose leg was refused keeps its predictions until its retry folds or fails; whether any mount was posted.
     fn revive_session(&self, bridge: &dyn ServerBridge, orbital: Option<&str>) -> Result<bool, BridgeError> {
         let held: Vec<(String, crate::effects::response::EventRequest)> = self
             .mounted
@@ -1045,7 +1048,7 @@ impl ClientKernel {
         for (orbital, leg) in &held {
             let answer = bridge.send_request(orbital, leg)?;
             let none = std::collections::HashSet::new();
-            self.embedded.apply_server_response(&answer, &none).map_err(BridgeError::Server)?;
+            self.embedded.apply_server_response_since(&answer, &none, None).map_err(BridgeError::Server)?;
         }
         Ok(!held.is_empty())
     }
@@ -1146,11 +1149,11 @@ impl ClientKernel {
     /// Post `planned`, `dispatch`'s legs, and fold the answers, per the dispatch's [`DispatchMode`]. `base` is the
     /// response presented when nothing is posted; server effect results are appended to it. A `[client]` seed's leg
     /// belongs to a downstream listener that needs the server and is awaited like `PersistedAwaited`; an optimistic
-    /// dispatch the host fails or refuses is restored to its pre-dispatch snapshot.
+    /// dispatch the host fails or refuses rolls back as its flight's predictions drop.
     fn post_legs(
         &self,
         trait_name: &str,
-        entity_id: Option<&str>,
+        _entity_id: Option<&str>,
         event: &str,
         dispatch: &ClientDispatch,
         planned: &PlannedDispatch,
@@ -1174,15 +1177,14 @@ impl ClientKernel {
             }
             return Ok(base);
         };
-        // The frames roll back as the flight's predictions drop when it ends (EXEC-DIST-3); the seed's state, which no
-        // prediction layer holds, is restored from its snapshot.
-        let restore = || {
-            if let Some(snapshot) = dispatch.snapshot.clone() {
-                self.embedded.kernel().restore_trait(trait_name, entity_id, snapshot);
+        // The rollback is the flight's predictions dropping: every frame its cascade wrote and every state it moved (EXEC-DIST-3).
+        let roll_back = || {
+            if let Some(layer) = layer {
+                self.embedded.kernel().drop_prediction(layer);
             }
         };
         let on_refusal = match dispatch.mode {
-            DispatchMode::RuntimeOptimistic => OnRefusal::RollBack(&restore),
+            DispatchMode::RuntimeOptimistic => OnRefusal::RollBack(&roll_back),
             DispatchMode::PersistedAwaited | DispatchMode::HybridClientOnly => OnRefusal::Fold,
         };
         let sent = self.send_legs(bridge.as_ref(), planned.legs.clone(), on_refusal, base, layer);

@@ -153,7 +153,12 @@ pub struct ViewerReply {
 impl ViewerReply {
     /// Wait for the dispatch's result.
     pub fn wait(self) -> Reply {
-        match self.rx.recv() {
+        // Only a guest's opener's turn waits here on a scheduler thread (P-058): its slot goes to a spare meanwhile.
+        let received = {
+            let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::GuestReply);
+            self.rx.recv()
+        };
+        match received {
             Ok((replied_ns, result)) => {
                 self.times.reply.since(replied_ns);
                 self.times.total.since(self.sent_ns);

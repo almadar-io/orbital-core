@@ -1138,7 +1138,9 @@ impl RuntimeKernel {
     /// `total` re-counted (Q6). The one resolver every renderer and the embedded API reach, so `@read` is applied
     /// here and nowhere else. A store that answers through the host (the server role) is reached in a dispatch.
     pub fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, String> {
-        let _lane = self.lane.enter(None).map_err(|e| e.to_string())?;
+        // It reads only the store and the session's identity, no owner's state: a served program's resolve is a plain
+        // store read on the caller's thread, holding no owner's lane (P-058 L8).
+        let _lane = if self.serves_owners() { None } else { Some(self.lane.enter(None).map_err(|e| e.to_string())?) };
         let viewer = self.session_viewer().map_err(|e| e.to_string())?;
         let mut ctx = BindingContext::new();
         ctx.set_user(viewer);

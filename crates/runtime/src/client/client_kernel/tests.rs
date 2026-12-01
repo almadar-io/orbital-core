@@ -2218,7 +2218,6 @@ fn group(orbital: &str, seeds: &[&str]) -> MountLegWire {
         leg: Default::default(),
         already_delivered: Vec::new(),
         awaiting: Vec::new(),
-        fold_seeded: Vec::new(),
     }
 }
 

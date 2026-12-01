@@ -1318,6 +1318,12 @@ impl OwnerPool {
         self.kernel(to).is_some_and(|kernel| kernel.lane.holder_here().is_some())
     }
 
+    /// Whether this thread holds a scheduler kernel's lane or a row turn of this pool, held, re-entered or answering a
+    /// parked holder's ask (each lane records the thread that holds it through enter, drop, park and resume).
+    fn lane_here(&self) -> bool {
+        self.schedulers.iter().any(|kernel| kernel.lane.holder_here().is_some()) || self.row_lanes.iter().any(|lane| lane.holder_here().is_some())
+    }
+
     /// Hold `to`'s turn: no other dispatch steps that owner's state until the guard drops. A scheduler's turn is its
     /// row turn (every delivery another kernel hands it is to a row); the program's is its lane.
     pub(crate) fn owner_turn(&self, to: Option<usize>) -> Result<super::lane::LaneGuard, KernelError> {
@@ -2727,15 +2733,12 @@ impl RuntimeKernel {
     /// it is on a kernel no host serves owners for, on a scheduler thread or inside any owner's message, inside a store
     /// frame's work or a store driver's run, for a thread with no viewer, and for one that holds a lane (a dispatch
     /// nested in place).
-    pub fn send_viewer_dispatch(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        if self.owner_index.is_some()
-            || super::scheduler::on_scheduler_thread()
-            || InMailboxTurn::current()
-            || StepsInPlace::current()
-            || FrameWork::current()
-            || self.on_seam()
-            || self.lane.holder_here().is_some()
-        {
+    pub fn send_viewer_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        self.send_viewer_dispatch_in(dispatch, false)
+    }
+
+    fn send_viewer_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        if self.runs_where_it_is(opener_turn) {
             return Err(dispatch);
         }
         let (session, asker) = (self.thread_session(), self.thread_asker());
@@ -2758,17 +2761,12 @@ impl RuntimeKernel {
     /// calls that park; the caller waits on the reply. Program dispatches start in the order they arrive in the mailbox,
     /// one at a time: the next waits while one runs or is parked. Answered back to run where it is where
     /// [`Self::send_viewer_dispatch`] answers back, and for a thread with a viewer, whose dispatch is that one's.
-    pub fn send_program_dispatch(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        if self.owner_index.is_some()
-            || super::scheduler::on_scheduler_thread()
-            || InMailboxTurn::current()
-            || StepsInPlace::current()
-            || FrameWork::current()
-            || self.on_seam()
-            || self.lane.holder_here().is_some()
-            || self.thread_session().is_some()
-            || self.thread_asker().is_some()
-        {
+    pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        self.send_program_dispatch_in(dispatch, false)
+    }
+
+    fn send_program_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        if self.runs_where_it_is(opener_turn) || self.thread_session().is_some() || self.thread_asker().is_some() {
             return Err(dispatch);
         }
         let Some(pool) = self.owner_pool() else { return Err(dispatch) };
@@ -2788,6 +2786,62 @@ impl RuntimeKernel {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, to = %owner_label(to), "owner:program-dispatch");
         pool.send(to, OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer, reply })));
         Ok(waiting)
+    }
+
+    /// A dispatch or mount a guest's host begins on this, the guest's, program (P-058): sent as
+    /// [`Self::send_viewer_dispatch`] sends it, else as [`Self::send_program_dispatch`], with "inside a run" judged by this
+    /// program's owners alone. A thread running another program's owner's turn (the guest's opener's) that holds none of
+    /// this program's lanes sends it and waits, the wait compensated. A guest that `calls_back` into its opener (opened
+    /// with `program: true`) runs where it is from such a turn instead, counted as a held-lane fallback: the opener's turn
+    /// would wait holding the owners the guest's call back needs.
+    pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        let Some(opener_turn) = self.guest_opener_turn(calls_back) else { return Err(dispatch) };
+        self.send_viewer_dispatch_in(dispatch, opener_turn).or_else(|dispatch| self.send_program_dispatch_in(dispatch, opener_turn))
+    }
+
+    /// [`Self::send_guest_dispatch`] for a start that never looks for its viewer's owner (a guest's isolated step): only
+    /// ever the program's mailbox's message, else run where it is.
+    pub fn send_guest_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        let Some(opener_turn) = self.guest_opener_turn(calls_back) else { return Err(dispatch) };
+        self.send_program_dispatch_in(dispatch, opener_turn)
+    }
+
+    /// Whether this thread runs another program's owner's turn; `None` when a guest that calls back must run here.
+    fn guest_opener_turn(&self, calls_back: bool) -> Option<bool> {
+        let pool = self.owner_pool();
+        let opener_turn = MAILBOX_TURN.with(std::cell::Cell::get).is_some_and(|turn| pool.as_ref().is_none_or(|pool| turn.pool != Arc::as_ptr(pool) as usize));
+        if opener_turn && calls_back {
+            self.note_guest_in_place();
+            return None;
+        }
+        Some(opener_turn)
+    }
+
+    /// A guest's dispatch its host runs where it is, on a thread its opener's dispatch runs on (P-058): counted as one of
+    /// this program's held-lane fallbacks.
+    pub fn note_guest_in_place(&self) {
+        if let Some(pool) = self.owner_pool() {
+            pool.lock_path.note(super::lane::LockPath::HeldLaneFallback);
+        }
+    }
+
+    /// Whether a dispatch begun on this thread runs where it is: on an owner kernel, on the store seam, holding this
+    /// kernel's lane, or, judged by `opener_turn`, inside a run. A thread running another program's owner's turn is inside
+    /// this program's run only when it holds one of this pool's lanes; any other thread is inside one on a scheduler
+    /// thread, in an owner's message, a store frame's work or what steps in place.
+    fn runs_where_it_is(&self, opener_turn: bool) -> bool {
+        if self.owner_index.is_some() || self.on_seam() || self.lane.holder_here().is_some() {
+            return true;
+        }
+        if opener_turn {
+            return self.owners.get().is_some_and(|pool| pool.lane_here());
+        }
+        super::scheduler::on_scheduler_thread() || InMailboxTurn::current() || StepsInPlace::current() || FrameWork::current()
+    }
+
+    /// Whether a host serves owners for this program (EXEC-CONC-10).
+    pub(crate) fn serves_owners(&self) -> bool {
+        self.owner_pool().is_some()
     }
 
     /// The row kernel a dispatch of `trait_name` on `row` starts on when this thread runs it as that row's own message

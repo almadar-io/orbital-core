@@ -140,8 +140,7 @@
         "from": "listing"
       }
     ],
-    "statefulLeg": null,
-    "foldSeeded": []
+    "statefulLeg": null
   },
   {
     "orbital": "Task Management",
@@ -281,8 +280,7 @@
         "from": "listing"
       }
     ],
-    "statefulLeg": null,
-    "foldSeeded": []
+    "statefulLeg": null
   },
   {
     "states": {

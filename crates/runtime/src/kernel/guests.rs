@@ -69,6 +69,8 @@ pub struct GuestSession {
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
     /// A client-role guest (`program/open { role: "client" }`): its dispatches answer the legs it plans.
     pub(crate) client: Option<ClientGuest>,
+    /// The runner that serves a test-only served guest's owners (`program/open { serve: true }`), held for its life.
+    served: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// The kernel a browser host embeds (`EmbeddedKernel::new`), opened as a guest, and the topology of the host it posts to.
@@ -762,6 +764,114 @@ fn guest_step_scope() -> crate::effects::executor::ProgramStepScope {
     crate::effects::executor::ProgramStepScope::of(false)
 }
 
+/// A test-only served guest (`program/open { serve: true }`, P-058 parity): its owners are served in this process, the
+/// mailboxes of its owner kernels run on one picking thread in the order they became ready (the canonical schedule),
+/// every point passing and recorded, and its asks answered from its own rows as a guest with no host answers them. The
+/// answer is the runner, which the guest's session holds for its life.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn serve_guest(guest: &Arc<RuntimeKernel>) -> Result<Arc<dyn std::any::Any + Send + Sync>, AgentPortFailure> {
+    use crate::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
+    use crate::resumable::{BlockingHost, CallSite, DispatchError, DispatchOutcomes, IoRequest};
+    let schedule = super::schedule::Schedule::new();
+    schedule.pick_runnables();
+    schedule.run_free();
+    guest.follow_schedule(schedule, "program");
+    let rows = Arc::clone(&guest.entity_source);
+    let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request));
+    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(Arc::clone(guest), answer, done));
+    Arc::clone(&sink).attached();
+    Ok(sink)
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn serve_guest(_guest: &Arc<RuntimeKernel>) -> Result<Arc<dyn std::any::Any + Send + Sync>, AgentPortFailure> {
+    Err(failure("program/open: `serve` needs a host with threads to serve the guest's owners"))
+}
+
+/// One dispatch into a served guest, begun as a host's request thread begins one, on a thread of its own: sent to its
+/// owner's mailbox (the viewer's session kernel, else the program's, or the keyed row's) and run there by the guest's
+/// schedule; this thread waits for its result. A refused keyed delivery answers its reason as data, as in place.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn dispatch_served(
+    guest: &Arc<RuntimeKernel>,
+    viewer: Option<&str>,
+    trait_name: &str,
+    row: Option<&str>,
+    event: &str,
+    payload: Value,
+) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
+    for kernel in guest.program_kernels() {
+        kernel.take_key_refusal();
+    }
+    let (kernel, viewer) = (Arc::clone(guest), viewer.map(str::to_string));
+    let (trait_name, row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
+    let begun = std::thread::Builder::new().name("orb-guest-request".to_string()).spawn(move || {
+        let _viewer = viewer.as_deref().map(|name| kernel.enter_session(name));
+        let program = Arc::clone(&kernel);
+        let (start_trait, start_row, start_event) = (trait_name.clone(), row.clone(), event.clone());
+        let start: super::viewer_dispatch::DispatchStart =
+            Box::new(move || program.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+        let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.clone(), None, None, start);
+        if let Some(row) = &row {
+            dispatch = dispatch.addressed_to(&trait_name, row);
+        }
+        let sent = if viewer.is_some() { kernel.send_viewer_dispatch(dispatch) } else { kernel.send_program_dispatch(dispatch) };
+        match sent {
+            Ok(reply) => reply.wait(),
+            Err(_) => Err(super::KernelError::Internal("a served guest's dispatch was answered back to run in place".to_string()).into()),
+        }
+    });
+    let ran = match begun {
+        Ok(thread) => thread
+            .join()
+            .unwrap_or_else(|_| Err(super::KernelError::Internal("a served guest's request thread panicked".to_string()).into())),
+        Err(error) => Err(super::KernelError::Internal(format!("a served guest's request thread could not start: {error}")).into()),
+    };
+    ran.map_err(|e| AgentPortFailure {
+        error: format!("program/dispatch: {e}"),
+        errors: guest.program_kernels().into_iter().find_map(|kernel| kernel.take_key_refusal()).into_iter().collect(),
+    })
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn dispatch_served(
+    _guest: &Arc<RuntimeKernel>,
+    _viewer: Option<&str>,
+    _trait_name: &str,
+    _row: Option<&str>,
+    _event: &str,
+    _payload: Value,
+) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
+    Err(failure("program/dispatch: this host serves no guest's owners"))
+}
+
+/// `program/inputs { guest, schedule: true }`: the schedule a served guest ran, as `schedule: [{ mailbox, kind, what }]`,
+/// one entry per mailbox message started, in order: the owner kernel's mailbox (`program`, `scheduler-<n>`), the
+/// message's kind (`dispatch`, `deliver`, `tick`, `completion`, `call`, `continue`, `due-tick`, `tick-pass`,
+/// `end-session`) and what it names (`<trait>:<event>`, a completion's `<kind>:<key>`, ...).
+fn with_served_schedule(mut answer: Value, session: &GuestSession) -> Result<Value, AgentPortFailure> {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let recorded = session.served.as_ref().and_then(|_| session.kernel.followed_schedule()).map(|schedule| schedule.passed());
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let recorded: Option<Vec<String>> = session.served.as_ref().and(None);
+    let Some(passed) = recorded else {
+        return Err(failure("program/inputs: `schedule` reads the schedule a served guest ran; this guest was not opened with program/open { serve: true }"));
+    };
+    let points = passed
+        .iter()
+        .filter_map(|point| point.split_once(":message:"))
+        .map(|(mailbox, message)| {
+            let (kind, what) = message.split_once(':').unwrap_or((message, ""));
+            record(vec![("mailbox", Value::string(mailbox)), ("kind", Value::string(kind)), ("what", Value::string(what))])
+        })
+        .collect::<Vec<_>>();
+    if let Value::Object(fields) = &mut answer {
+        fields.insert("schedule".into(), Value::array(points));
+    }
+    Ok(answer)
+}
+
 /// `options.reply` of a `program/dispatch` into a guest: `{ events, match, timeoutMs }`, every part required, the match
 /// field read from the dispatched payload. Only a keyed call may wait: an unkeyed one would hold its caller's dispatch.
 fn guest_reply(
@@ -1408,6 +1518,17 @@ impl RuntimeKernel {
             Some(_) => return Err(failure("program/open: `stepBudget` is a unit's step budget, a whole number above 0")),
         };
         let guest_step_budget = asked_budget.unwrap_or(self.config.step_budget);
+        let serve = match args.get(1).and_then(|options| options.get("serve")) {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if self.config.test_hosts => true,
+            Some(Value::Bool(true)) => {
+                return Err(guest_refusal(
+                    orbital_core_base::os::OsErrorKind::Denied,
+                    "program/open: `serve` opens a test-only served guest, which only a replay kernel (program/step, as orb goldens runs it) may open",
+                ))
+            }
+            Some(_) => return Err(failure("program/open: `serve` is true or false")),
+        };
         let asker_now = *self.step.dispatch_now.read();
         let program = args
             .first()
@@ -1712,6 +1833,9 @@ impl RuntimeKernel {
         if asked_budget.is_some() && hosting.is_some() {
             return Err(failure("program/open: `stepBudget` is for a guest that runs in this kernel; a hosted guest's budget is its host's"));
         }
+        if serve && hosting.is_some() {
+            return Err(failure("program/open: a served guest runs in this kernel; a hosted guest's owners are its host's"));
+        }
         if split && hosting.is_none() {
             return Err(guest_refusal(
                 orbital_core_base::os::OsErrorKind::Unsupported,
@@ -1876,6 +2000,7 @@ impl RuntimeKernel {
             if !split {
                 view_page(&guest, &page, &embedded);
             }
+            let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let orbitals = painter_orbitals(&guest, &outcomes);
             let handle = format!("guest-{}", guest_seq.fetch_add(1, Ordering::SeqCst) + 1);
             let mounted = seeds.iter().map(|s| s.r#trait.clone()).collect();
@@ -1897,6 +2022,7 @@ impl RuntimeKernel {
                 ticks: Arc::new(orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&opened_kernel.registered_programs()))),
                 log_tags: log_tags.clone(),
                 client: None,
+                served,
             };
             let ticker = match (&session.host, split) {
                 (Some(host), true) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms))),
@@ -2060,6 +2186,7 @@ impl RuntimeKernel {
             ticks: Arc::new(orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&kernel.registered_programs()))),
             log_tags: None,
             client: Some(ClientGuest { embedded, holds }),
+            served: None,
         };
         self.guests.write().insert(handle.clone(), session);
         let mut answer = guest_answer(
@@ -2750,6 +2877,7 @@ impl RuntimeKernel {
                 Some(host) => host
                     .dispatch(trait_name, row.as_deref(), event, payload.clone())
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?,
+                None if session.served.is_some() => dispatch_served(guest, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone())?,
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
                 None => {
                     guest.take_key_refusal();
@@ -2937,6 +3065,7 @@ impl RuntimeKernel {
         };
         let (environment, credentials, denials) =
             (asked("environment"), asked("credentials"), asked("denials"));
+        let schedule = asked("schedule");
         let own: Vec<Value> = args
             .iter()
             .enumerate()
@@ -2947,6 +3076,7 @@ impl RuntimeKernel {
                     rest.shift_remove("environment");
                     rest.shift_remove("credentials");
                     rest.shift_remove("denials");
+                    rest.shift_remove("schedule");
                     Value::Object(rest)
                 }
                 other => other.clone(),
@@ -2974,6 +3104,11 @@ impl RuntimeKernel {
             None | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => answer = self.with_guest_denials(answer, &session)?,
             Some(_) => return Err(failure("program/inputs: `denials` is true or false")),
+        }
+        match schedule {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => answer = with_served_schedule(answer, &session)?,
+            Some(_) => return Err(failure("program/inputs: `schedule` is true or false")),
         }
         Ok(answer)
     }
@@ -3226,6 +3361,7 @@ impl GuestSession {
             viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ticks: Arc::new(orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[]))),
             client: None,
+            served: None,
         }
     }
 }

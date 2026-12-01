@@ -448,7 +448,7 @@ fn a_late_answer_after_a_newer_prediction_does_not_paint_over_it() {
 }
 
 /// A `[shared]` frame's leg carries its row, but only a `[client]` dispatch seeds the fold base with the row the client
-/// shows (`embed.rs` `fold_seeded`); an optimistic one's base is the pre-dispatch row it carried (n=0), so the first
+/// shows; an optimistic one's base is the pre-dispatch row it carried (n=0), so the first
 /// answer's n=1 is no echo of it and paints over the prediction 2.
 #[test]
 fn a_late_answer_to_a_shared_frame_does_not_paint_over_a_newer_prediction() {
@@ -602,6 +602,141 @@ fn a_remount_carries_the_acknowledged_frames_so_the_retried_write_lands_once() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Trait states are layered with their frames (EXEC-DIST-3, EXEC-DIST-7a, EXEC-DIST-9)
+// ---------------------------------------------------------------------------------------------
+
+/// `Stepper` is optimistic and needs the host (a call); its NEXT emits MOVED, which moves the optimistic `Follower` in
+/// the same cascade.
+fn stepper() -> OrbitalSchema {
+    program(json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Tally", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0.0 }] },
+            "traits": [
+                { "name": "Stepper", "linkedEntity": "Tally", "dispatch": "optimistic",
+                  "emits": [{ "event": "MOVED", "scope": "internal" }],
+                  "stateMachine": { "states": [{ "name": "a", "isInitial": true }, { "name": "b" }, { "name": "c" }],
+                    "transitions": [
+                        { "from": "a", "to": "a", "event": "INIT" },
+                        { "from": "a", "to": "b", "event": "NEXT", "effects": [
+                            ["set", "@entity.n", ["+", "@entity.n", 1.0]], ["call-service", "svc", "op", {}], ["emit", "MOVED", {}]] },
+                        { "from": "b", "to": "c", "event": "NEXT", "effects": [
+                            ["set", "@entity.n", ["+", "@entity.n", 1.0]], ["call-service", "svc", "op", {}], ["emit", "MOVED", {}]] }] } },
+                { "name": "Follower", "linkedEntity": "Tally", "dispatch": "optimistic",
+                  "listens": [{ "event": "MOVED", "triggers": "FOLLOW", "source": { "kind": "trait", "trait": "Stepper" } }],
+                  "stateMachine": { "states": [{ "name": "x", "isInitial": true }, { "name": "y" }, { "name": "z" }],
+                    "transitions": [
+                        { "from": "x", "to": "x", "event": "INIT" },
+                        { "from": "x", "to": "y", "event": "FOLLOW" },
+                        { "from": "y", "to": "z", "event": "FOLLOW" }] } }
+            ]
+        }]
+    }))
+}
+
+/// A stateful host and a mounted client; the session's live stream is open, so closing it ends the session.
+fn stepper_pair() -> (EmbeddedServer, EmbeddedKernel, u64) {
+    let host = EmbeddedServer::new(stepper()).unwrap();
+    host.set_stateful(true);
+    crate::support::mount_session(&host, "Main", "tab");
+    let stream = host.open_session_stream("tab");
+    let client = EmbeddedKernel::new(stepper(), "tab").unwrap();
+    mount_client(&host, &client, &["Stepper", "Follower"]);
+    (host, client, stream)
+}
+
+fn next(client: &EmbeddedKernel) -> (u64, Vec<Posted>) {
+    let wire = client.dispatch("Stepper", None, "NEXT", Value::Null).unwrap();
+    let flight = wire.flight.expect("NEXT owes the host its call");
+    (flight, legs_of(client, &wire))
+}
+
+fn states(client: &EmbeddedKernel) -> (String, String) {
+    (client.get_state("Stepper", None), client.get_state("Follower", None))
+}
+
+fn answer_all(host: &EmbeddedServer, client: &EmbeddedKernel, legs: &[Posted]) {
+    for posted in legs {
+        let answer = run(host, &posted.orbital, posted.leg.clone());
+        fold(client, posted, &answer);
+    }
+}
+
+#[test]
+fn a_refused_optimistic_leg_returns_every_trait_its_cascade_moved_to_its_confirmed_state() {
+    let (_host, client, _) = stepper_pair();
+    let (flight, _) = next(&client);
+    assert_eq!(states(&client), ("b".to_string(), "y".to_string()), "control: the prediction moved both traits");
+    client.end_flight(flight);
+    assert_eq!(states(&client), ("a".to_string(), "x".to_string()), "the refusal drops the whole layer, the listener's state too");
+}
+
+/// Only an optimistic dispatch rolls back (EXEC-DIST-3): a server trait's flight that ends unanswered (a host that
+/// carries the circuit state is never posted its stateful leg) keeps what the client ran.
+#[test]
+fn a_non_optimistic_flight_ending_unanswered_keeps_the_state_it_moved() {
+    let client = EmbeddedKernel::new(flow(), "tab").unwrap();
+    let wire = client.dispatch("Flow", None, "MODEL_DONE", Value::Null).unwrap();
+    let flight = wire.flight.expect("a server trait's step owes a stateful leg");
+    client.end_flight(flight);
+    assert_eq!(client.get_state("Flow", None), "awaitingApproval");
+    assert_eq!(shown(&client, "Flow")["step"], json!("awaiting"), "its frame write stands too");
+}
+
+#[test]
+fn control_an_answered_optimistic_leg_keeps_the_states_its_cascade_moved() {
+    let (host, client, _) = stepper_pair();
+    let (flight, legs) = next(&client);
+    answer_all(&host, &client, &legs);
+    client.end_flight(flight);
+    assert_eq!(held(&host, "tab", "Stepper").0, "b");
+    assert_eq!(states(&client), ("b".to_string(), "y".to_string()));
+}
+
+#[test]
+fn a_refused_leg_returns_to_the_states_an_earlier_answer_acknowledged() {
+    let (host, client, _) = stepper_pair();
+    let (first, legs) = next(&client);
+    answer_all(&host, &client, &legs);
+    client.end_flight(first);
+    let (second, _) = next(&client);
+    assert_eq!(states(&client), ("c".to_string(), "z".to_string()), "control: the second prediction");
+    client.end_flight(second);
+    assert_eq!(states(&client), ("b".to_string(), "y".to_string()), "the acknowledged states, not the first prediction's base");
+}
+
+/// The host ended the session; the client remounts it from what it acknowledged (EXEC-DIST-9) and retries the refused
+/// leg once. A remount carrying the predicted `b` would make the retried NEXT run from `b` to `c`.
+#[test]
+fn a_remount_after_a_refused_session_carries_the_confirmed_states_and_the_retried_step_runs_once() {
+    let (host, client, stream) = stepper_pair();
+    let (flight, legs) = next(&client);
+    assert!(host.close_session_stream(stream), "control: the host frees the session");
+    for posted in &legs {
+        let refusal = drive(&host, &posted.orbital, posted.leg.clone()).expect_err("an ended session refuses the leg");
+        assert!(refusal.starts_with("SESSION_ENDED"), "{refusal}");
+        let remount = client.reseed_leg(&[init("Stepper"), init("Follower")], None);
+        let carried: Vec<(String, String)> = remount.traits.iter().flatten().map(|t| (t.r#trait.clone(), t.from.clone())).collect();
+        assert_eq!(
+            carried,
+            vec![("Stepper".to_string(), "a".to_string()), ("Follower".to_string(), "x".to_string())],
+            "the remount carries the acknowledged states, never the prediction"
+        );
+        let mounted = run(&host, "Main", remount);
+        client.apply_server_response_since(&mounted, &HashSet::new(), None).unwrap();
+        let retried = run(&host, &posted.orbital, posted.leg.clone());
+        fold(&client, posted, &retried);
+    }
+    client.end_flight(flight);
+    assert_eq!(held(&host, "tab", "Stepper").0, "b", "the retried NEXT ran once, from the carried `a`");
+    assert_eq!(held(&host, "tab", "Follower").0, "y");
+    assert_eq!(number(&held(&host, "tab", "Stepper").1["n"]), 1.0);
+    assert_eq!(states(&client), ("b".to_string(), "y".to_string()));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Interleaving 5: a delta of a previous server incarnation whose `from` matches the new record
 // ---------------------------------------------------------------------------------------------
 
@@ -665,6 +800,65 @@ fn a_client_folding_a_parked_dispatchs_late_seal_shows_what_the_host_holds() {
     let ServerProgress::Done(go) = host.resume(flight, replies).unwrap() else { panic!("GO ends") };
     fold_push(&client, &host, "Main", &go);
     assert_eq!(number(&shown(&client, "Writer")["x"]), number(&held(&host, "tab", "Writer").1["x"]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A `[client]` write with no flight is the client's at once (`orbital-wasm` held-program repeat)
+// ---------------------------------------------------------------------------------------------
+
+/// `wasm_api_session`'s viewer, in core: `[shared]` `Arena`, the `[client]` `Viewer` sets `program` on LOAD and only
+/// renders it on SHOW.
+fn viewer(program_field: Json) -> OrbitalSchema {
+    program(json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Arena", "shared": true, "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "score", "type": "number", "default": 0.0 }, program_field] },
+            "traits": [{ "name": "Viewer", "linkedEntity": "Arena", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "showing", "isInitial": true }],
+                    "transitions": [
+                        { "from": "showing", "to": "showing", "event": "LOAD", "effects": [
+                            ["set", "@entity.program", "@payload.program"],
+                            ["render-ui", "main", { "type": "guest-view", "program": "@entity.program" }]] },
+                        { "from": "showing", "to": "showing", "event": "SHOW", "effects": [
+                            ["render-ui", "main", { "type": "guest-view", "program": "@entity.program" }]] }] } }]
+        }]
+    }))
+}
+
+fn rendered(wire: &DispatchWire) -> Json {
+    let response = serde_json::to_value(&wire.response).unwrap();
+    let render = response["clientEffectsByTrait"]
+        .as_array()
+        .and_then(|paints| paints.iter().find(|p| p["traitName"] == json!("Viewer") && p["effect"][0] == json!("render-ui")))
+        .cloned()
+        .unwrap_or_else(|| panic!("a Viewer render: {response}"));
+    render["effect"][2]["program"].clone()
+}
+
+fn load_then_show(program_field: Json, value: Json) {
+    let client = EmbeddedKernel::new(viewer(program_field), "c").unwrap();
+    let load = client.dispatch("Viewer", None, "LOAD", from_json_value(&json!({ "program": value })).unwrap()).unwrap();
+    assert!(load.flight.is_none(), "control: a `[client]` step that owes nothing opens no flight");
+    assert_eq!(rendered(&load), value, "control: LOAD renders what it set");
+    assert_eq!(shown(&client, "Viewer")["program"], value, "the frame holds what LOAD set");
+    let show = client.dispatch("Viewer", None, "SHOW", Value::Null).unwrap();
+    assert_eq!(rendered(&show), value, "the next dispatch reads what LOAD set");
+}
+
+#[test]
+fn a_client_traits_record_write_is_read_by_its_next_dispatch() {
+    load_then_show(
+        json!({ "name": "program", "type": "object", "nullable": true, "properties": {
+            "name": { "type": "string" }, "traits": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" } } } } } }),
+        json!({ "name": "crm", "traits": [{ "name": "Deals" }, { "name": "Contacts" }] }),
+    );
+}
+
+#[test]
+fn control_a_client_traits_number_write_is_read_by_its_next_dispatch() {
+    load_then_show(json!({ "name": "program", "type": "number", "nullable": true }), json!(7.0));
 }
 
 // ---------------------------------------------------------------------------------------------

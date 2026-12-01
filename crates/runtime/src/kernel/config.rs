@@ -53,6 +53,11 @@ pub struct KernelConfig {
 
     /// What registration does with the program check at load (EXEC-LOAD-3); [`LoadCheck::Enforce`] by default.
     pub load_check: LoadCheck,
+
+    /// This kernel replays recorded cases (`program/step`'s replay kernel, under `orb goldens`), so test-only hosts may
+    /// open on it: `program/open { serve: true }`, a guest served on owner kernels under a recorded schedule (P-058
+    /// parity, owner 2026-12-01: "a test-only host", never used to serve). `false` (the default) refuses them.
+    pub test_hosts: bool,
 }
 
 /// What registration does with a program's check at load (EXEC-LOAD-3, `kernel/load_check.rs`).
@@ -98,6 +103,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("runtime_rows_in_kernel", &self.runtime_rows_in_kernel)
             .field("step_budget", &self.step_budget)
             .field("load_check", &self.load_check)
+            .field("test_hosts", &self.test_hosts)
             .finish()
     }
 }
@@ -117,6 +123,7 @@ impl Default for KernelConfig {
             runtime_rows_in_kernel: false,
             step_budget: COMMAND_LINE_STEP_BUDGET,
             load_check: LoadCheck::default(),
+            test_hosts: false,
         }
     }
 }

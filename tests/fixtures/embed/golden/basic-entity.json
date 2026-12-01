@@ -143,8 +143,7 @@
         "from": "listing"
       }
     ],
-    "statefulLeg": null,
-    "foldSeeded": []
+    "statefulLeg": null
   },
   "listing",
   {
@@ -241,8 +240,7 @@
           "from": "listing"
         }
       ]
-    },
-    "foldSeeded": []
+    }
   },
   "creating",
   {
@@ -374,8 +372,7 @@
         "from": "creating"
       }
     ],
-    "statefulLeg": null,
-    "foldSeeded": []
+    "statefulLeg": null
   },
   {
     "orbital": "Task Management",
@@ -510,8 +507,7 @@
         "from": "listing"
       }
     ],
-    "statefulLeg": null,
-    "foldSeeded": []
+    "statefulLeg": null
   },
   {
     "orbital": "Task Management",
@@ -589,8 +585,7 @@
         "framesProtocol": 2
       },
       "awaiting": []
-    },
-    "foldSeeded": []
+    }
   },
   {
     "applied": [],
@@ -641,8 +636,7 @@
         "framesProtocol": 2
       },
       "awaiting": []
-    },
-    "foldSeeded": []
+    }
   },
   {
     "states": {
@@ -1782,8 +1776,7 @@
         "from": "listing"
       }
     ],
-    "statefulLeg": null,
-    "foldSeeded": []
+    "statefulLeg": null
   },
   ""
 ]

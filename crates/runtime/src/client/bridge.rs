@@ -37,14 +37,12 @@ pub struct PlannedLeg {
     /// Posted as planned; otherwise shaped for a host that holds the circuit state (`EmbeddedKernel::stateful_leg`).
     pub keeps_state: bool,
     pub already_delivered: Vec<(String, String)>,
-    /// The traits whose row the client shows now (the web's `foldSeeded`); no fold reads it since K5 S4.
-    pub fold_seeded: Vec<String>,
 }
 
 impl PlannedLeg {
     /// A leg a fold owes the host, posted as the kernel planned it.
     pub fn follow_on(routed: RoutedLeg) -> Self {
-        Self { orbital: routed.orbital, leg: routed.leg, keeps_state: true, already_delivered: Vec::new(), fold_seeded: Vec::new() }
+        Self { orbital: routed.orbital, leg: routed.leg, keeps_state: true, already_delivered: Vec::new() }
     }
 }
 
@@ -72,7 +70,6 @@ impl HostTopology {
                         leg: routed.leg.clone(),
                         keeps_state,
                         already_delivered: wire.already_delivered.clone(),
-                        fold_seeded: wire.fold_seeded.clone(),
                     })
                     .collect(),
                 awaiting: wire.awaiting.clone(),
@@ -86,7 +83,6 @@ impl HostTopology {
                     leg: stateful.leg.clone(),
                     keeps_state: true,
                     already_delivered: wire.already_delivered.clone(),
-                    fold_seeded: Vec::new(),
                 }],
                 awaiting: stateful.awaiting.clone(),
                 layer: wire.flight,

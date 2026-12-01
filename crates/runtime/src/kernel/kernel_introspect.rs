@@ -171,15 +171,23 @@ impl StepKernel {
                 .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle.as_str()))?;
             (Arc::clone(&session.kernel), session.host.clone(), session.embedded_traits())
         };
-        let text = |field: &str| {
-            request
-                .get(field)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| format!("{op}: the request's `{field}` must be a string"))
+        use orbital_core_base::operator_options::{KernelCommitRequest, KernelStepRequest, OptionError};
+        let read = if committing {
+            KernelCommitRequest::read(Some(request))
+        } else {
+            KernelStepRequest::read(Some(request)).map(|dry| {
+                let KernelStepRequest { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts } = dry;
+                KernelCommitRequest { r#trait, from, event, payload, entity, entity_id, now, entry, delivery, mount, emitter, tick, facts, leg: None, run: None, session: None, request: None, route: None }
+            })
         };
-        let delivery = match request.get("delivery") {
-            None | Some(Value::Null) => None,
+        let request = read.map_err(|error| match &error {
+            OptionError::Unknown { field, .. } if !committing && KernelCommitRequest::FIELDS.contains(&field.as_str()) => {
+                format!("{op}: `{field}` is kernel/commit's, as a dry step never keeps a step; step it with kernel/commit")
+            }
+            _ => error.to_string(),
+        })?;
+        let delivery = match &request.delivery {
+            None => None,
             Some(named) => Some(
                 named
                     .get("at")
@@ -189,76 +197,62 @@ impl StepKernel {
                     .ok_or_else(|| format!("{op}: the request's `delivery.at` must be the listen's position, a whole number"))?,
             ),
         };
-        let leg = match request.get("leg") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(_)) if !committing => return Err(format!("{op}: a leg's steps commit; step it with kernel/commit")),
-            Some(Value::String(leg)) if step_host.is_some() && !stepping_self => Some(leg.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: a leg is a hosted split guest's; this guest has no host")),
-            Some(_) => return Err(format!("{op}: the request's `leg` must be the handle program/dispatch {{ lolo: \"begin\" }} answered")),
+        let leg = match &request.leg {
+            None => None,
+            Some(leg) if step_host.is_some() && !stepping_self => Some(leg.clone()),
+            Some(_) => return Err(format!("{op}: a leg is a hosted split guest's; this guest has no host")),
         };
-        let held_run = match request.get("run") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(run)) if leg.is_some() => Some(run.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: a held completion's `run` is stepped inside the leg settle handed it to; name `leg`")),
-            Some(_) => return Err(format!("{op}: the request's `run` must be the handle program/dispatch {{ lolo: \"settle\" }} answered")),
+        let held_run = match &request.run {
+            None => None,
+            Some(run) if leg.is_some() => Some(run.clone()),
+            Some(_) => return Err(format!("{op}: a held completion's `run` is stepped inside the leg settle handed it to; name `leg`")),
         };
         // EXEC-DIST-9: the step runs in that client session, as a guest dispatch naming it does (G-ORBITAL-CORE-266).
-        let session = match request.get("session") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) if name.is_empty() => {
+        let session = match &request.session {
+            None => None,
+            Some(name) if name.is_empty() => {
                 return Err(format!("{op}: the request's `session` names a client session, as non-empty text"))
             }
-            Some(Value::String(_)) if !committing => {
-                return Err(format!("{op}: a step names its session only to keep it there; step it with kernel/commit"))
-            }
-            Some(Value::String(_)) if stepping_self || step_host.is_some() => {
+            Some(_) if stepping_self || step_host.is_some() => {
                 return Err(format!("{op}: `session` names the client session a step runs in on a guest with no host"))
             }
-            Some(Value::String(name)) => Some(name.to_string()),
-            Some(_) => return Err(format!("{op}: the request's `session` names a client session, as non-empty text")),
+            Some(name) => Some(name.clone()),
         };
-        let requested = match (request.get("request"), request.get("route")) {
-            (None | Some(Value::Null) | Some(Value::Bool(false)), None | Some(Value::Null)) => None,
-            (Some(Value::Bool(true)), None | Some(Value::Null)) if session.is_some() => Some(None),
-            (Some(Value::Bool(true)), Some(Value::String(route))) if session.is_some() => Some(Some(route.to_string())),
-            (Some(Value::Bool(true)), _) if session.is_none() => {
+        let requested = match (request.request, &request.route) {
+            (None | Some(false), None) => None,
+            (Some(true), None) if session.is_some() => Some(None),
+            (Some(true), Some(route)) if session.is_some() => Some(Some(route.clone())),
+            (Some(true), _) if session.is_none() => {
                 return Err(format!("{op}: `request` steps a client session's request; name its `session`"))
             }
             _ => return Err(format!("{op}: a request's step is `request: true`, with the `route` its mount opens when it names one")),
         };
-        if !matches!(request.get("commit"), None | Some(Value::Null)) {
-            return Err(format!("{op}: a request names no `commit`: kernel/step never keeps a step and kernel/commit always does"));
-        }
         let commit = committing;
-        let trait_name = text("trait")?;
-        let from = match (&leg, request.get("from")) {
-            (Some(_), None | Some(Value::Null)) => None,
-            (None, None | Some(Value::Null)) if stepping_self => None,
-            _ => Some(text("from")?),
+        let trait_name = request.r#trait.clone();
+        let from = match (&leg, &request.from) {
+            (_, Some(from)) => Some(from.clone()),
+            (Some(_), None) => None,
+            (None, None) if stepping_self => None,
+            (None, None) => return Err(format!("{op}: the request's `from` must be a string")),
         };
-        let tick = match request.get("tick") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) if delivery.is_none() => Some(name.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: a tick is not a delivery; name `tick` or `delivery`, not both")),
-            Some(_) => return Err(format!("{op}: the request's `tick` must be the tick's name")),
+        let tick = match &request.tick {
+            None => None,
+            Some(name) if delivery.is_none() => Some(name.clone()),
+            Some(_) => return Err(format!("{op}: a tick is not a delivery; name `tick` or `delivery`, not both")),
         };
-        let event = match (delivery, &tick) {
-            (Some(_), _) | (None, Some(_)) => request.get("event").and_then(Value::as_str).unwrap_or_default().to_string(),
-            (None, None) => text("event")?,
+        let event = match (delivery, &tick, &request.event) {
+            (Some(_), _, event) | (None, Some(_), event) => event.clone().unwrap_or_default(),
+            (None, None, Some(event)) => event.clone(),
+            (None, None, None) => return Err(format!("{op}: the request's `event` must be a string")),
         };
-        let entry = match request.get("entry") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(flag)) if !*flag || delivery.is_none() => *flag,
-            Some(Value::Bool(_)) => return Err(format!("{op}: a delivery is not an entry; `entry` names a dispatch's own event")),
-            Some(_) => return Err(format!("{op}: the request's `entry` must be a boolean")),
+        let entry = match request.entry {
+            None => false,
+            Some(flag) if !flag || delivery.is_none() => flag,
+            Some(_) => return Err(format!("{op}: a delivery is not an entry; `entry` names a dispatch's own event")),
         };
-        let facts = match request.get("facts") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(flag)) => *flag,
-            Some(_) => return Err(format!("{op}: the request's `facts` must be a boolean")),
-        };
-        let mount = match request.get("mount") {
-            None | Some(Value::Null) => None,
+        let facts = request.facts.unwrap_or(false);
+        let mount = match &request.mount {
+            None => None,
             Some(_) if delivery.is_none() => return Err(format!("{op}: `mount` names the route a `$MOUNT` delivery announces; it needs `delivery`")),
             Some(named) => Some((
                 named.get("route").and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("{op}: the request's `mount.route` must be a string"))?,
@@ -269,23 +263,18 @@ impl StepKernel {
                 },
             )),
         };
-        let emitter = match request.get("emitter") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) if delivery.is_some() => Some(name.to_string()),
-            Some(Value::String(_)) => return Err(format!("{op}: `emitter` names the trait a delivery's emit came from; it needs `delivery`")),
-            Some(_) => return Err(format!("{op}: the request's `emitter` must be a string")),
+        let emitter = match &request.emitter {
+            None => None,
+            Some(name) if delivery.is_some() => Some(name.clone()),
+            Some(_) => return Err(format!("{op}: `emitter` names the trait a delivery's emit came from; it needs `delivery`")),
         };
-        let entity_id = match request.get("entityId") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(id)) => Some(id.to_string()),
-            Some(_) => return Err(format!("{op}: the request's `entityId` must be a string")),
+        let entity_id = request.entity_id.clone();
+        let now = match request.now {
+            None => self.position.read().now,
+            Some(now) => now,
         };
-        let now = match request.get("now") {
-            None | Some(Value::Null) => self.position.read().now,
-            Some(value) => value.as_number().ok_or_else(|| format!("{op}: the request's `now` must be a number of ms"))?,
-        };
-        let payload = request.get("payload").cloned().unwrap_or(Value::Null);
-        let entity = request.get("entity").cloned();
+        let payload = request.payload.clone().unwrap_or(Value::Null);
+        let entity = request.entity.clone();
         let _session = session.as_deref().map(|name| step_kernel.enter_session(name));
         // A client request's lifecycle step runs with the payload the host's request runs with (EXEC-DIST-18): the params
         // of the `route` its mount opens, which the session keeps; with none, those of the page the session opened.
@@ -335,7 +324,7 @@ impl StepKernel {
             };
             kernel.step_isolated(input)
         };
-        match (in_leg_host, request.get("leg").and_then(Value::as_str), held_run.as_deref()) {
+        match (in_leg_host, request.leg.as_deref(), held_run.as_deref()) {
             (Some(host), Some(leg), Some(held)) => host.in_leg_run(leg, held, Box::new(run)),
             (Some(host), Some(leg), None) => host.in_leg(leg, Box::new(run)),
             _ => run(),

@@ -357,11 +357,6 @@ impl EmbeddedKernel {
         already_delivered.sort();
         let hops = TransitionHop::of_outcomes_with(&dispatch.outcomes, self.kernel.hop_effects());
         dispatch.response.transitions = (!hops.is_empty()).then_some(hops);
-        let fold_seeded = if matches!(dispatch.mode, DispatchMode::HybridClientOnly) {
-            vec![dispatch.seed.0.clone()]
-        } else {
-            Vec::new()
-        };
         let stateful_leg = dispatch
             .stateful_leg
             .map(|mut stateful| {
@@ -399,7 +394,6 @@ impl EmbeddedKernel {
             already_delivered,
             awaiting: dispatch.awaiting,
             stateful_leg,
-            fold_seeded,
             steps,
         })
     }
@@ -426,18 +420,21 @@ impl EmbeddedKernel {
                         Some(&self.client_id),
                     )
                     .map_err(|e| e.to_string())?;
+                self.kernel.note_moves(&dispatch.outcomes);
                 self.dispatch_wire(orbital, dispatch)
             },
-            |wire| wire.flight,
+            |wire| (wire.flight, matches!(wire.mode, DispatchMode::RuntimeOptimistic)),
         )
     }
 
     /// Run a client dispatch whose frame writes are its predictions (EXEC-DIST-7a): they join the layer of the flight
-    /// it opened, or are acknowledged at once when it opened none.
-    fn predicted<T>(&self, run: impl FnOnce() -> Result<T, String>, flight: impl FnOnce(&T) -> Option<u64>) -> Result<T, String> {
+    /// it opened, or are acknowledged at once when it opened none. `flight` names that flight and whether the dispatch
+    /// is optimistic, the one kind a flight ending unanswered rolls back (EXEC-DIST-3).
+    fn predicted<T>(&self, run: impl FnOnce() -> Result<T, String>, flight: impl FnOnce(&T) -> (Option<u64>, bool)) -> Result<T, String> {
         self.kernel.begin_prediction();
         let ran = run();
-        self.kernel.end_prediction(ran.as_ref().ok().and_then(flight));
+        let (flight, rolls_back) = ran.as_ref().ok().map_or((None, false), flight);
+        self.kernel.end_prediction(flight, rolls_back);
         ran
     }
 
@@ -629,7 +626,7 @@ impl EmbeddedKernel {
     /// The browser's own `$MOUNT` for `route` (EXEC-SEED-7): every `[client]` route trait that listens folds against its
     /// pre-announce frame, and the legs its cascade owes are posted before the mount's.
     fn announce(&self, route: &str, crumb: Option<&str>) -> Result<Option<DispatchWire>, String> {
-        let announced = self.predicted(
+        self.predicted(
             || {
                 let Some(dispatch) = self
                     .kernel
@@ -638,23 +635,12 @@ impl EmbeddedKernel {
                 else {
                     return Ok(None);
                 };
+                self.kernel.note_moves(&dispatch.outcomes);
                 let orbital = &self.owning_orbital(&dispatch.seed.0)?;
                 self.dispatch_wire(orbital, dispatch).map(Some)
             },
-            |wire: &Option<DispatchWire>| wire.as_ref().and_then(|wire| wire.flight),
-        )?;
-        let Some(mut wire) = announced else {
-            return Ok(None);
-        };
-        let browser_run = self.kernel.browser_run_traits();
-        let mut listeners: Vec<String> = Vec::new();
-        for step in &wire.steps {
-            if browser_run.contains(&step.trait_name) && !listeners.contains(&step.trait_name) {
-                listeners.push(step.trait_name.clone());
-            }
-        }
-        wire.fold_seeded = listeners;
-        Ok(Some(wire))
+            |wire: &Option<DispatchWire>| (wire.as_ref().and_then(|wire| wire.flight), false),
+        )
     }
 
     /// The server hops a mount's seeds owe that the host's replay of the mount cannot reach, in seed order: walking back
@@ -688,7 +674,6 @@ impl EmbeddedKernel {
             leg,
             already_delivered: Vec::new(),
             awaiting: Vec::new(),
-            fold_seeded: Vec::new(),
         }
     }
 
@@ -867,10 +852,6 @@ impl EmbeddedKernel {
                     },
                     already_delivered,
                     awaiting,
-                    fold_seeded: group
-                        .iter()
-                        .flat_map(|(_, wire)| wire.fold_seeded.iter().cloned())
-                        .collect(),
                 }
             })
             .collect()
@@ -992,6 +973,7 @@ impl EmbeddedKernel {
             .kernel
             .apply_server_response_with(response, already_delivered, flight)
             .map_err(|e| e.to_string())?;
+        self.kernel.note_moves(&outcomes);
         let mut merged = EventResponse::from_process_results(&outcomes, "", "")
             .with_server_effect_results(response);
         let painted = self.kernel.diff_frames(frames.writes);
@@ -1080,6 +1062,7 @@ impl EmbeddedKernel {
                     fold_order::EmitOrigin::Own => self.kernel.deliver_origin_emit_to_listeners(&emitted),
                 }
                 .map_err(|e| e.to_string())?;
+                self.kernel.note_moves(&outcomes);
                 let mut merged = EventResponse::from_process_results(&outcomes, "", "");
                 self.kernel.seal_outcomes(&mut merged, &outcomes, None, false);
                 self.applied_wire(outcomes, merged, Vec::new(), None, pushed, &[])
@@ -1114,9 +1097,9 @@ impl EmbeddedKernel {
         Some(FoldedNext { ticket, outcome })
     }
 
-    /// `flight` is done (its answers are folded, or the host gave up on them): the next flight's answers may fold. A
-    /// flight that ends with its predictions still open (its leg failed or was refused) drops them: the rollback
-    /// (EXEC-DIST-3).
+    /// `flight` is done (its answers are folded, or the host gave up on them): the next flight's answers may fold. An
+    /// optimistic dispatch's flight that ends with its predictions still open (its leg failed or was refused) drops them:
+    /// the rollback (EXEC-DIST-3); any other flight's are acknowledged as an answer would (a leg its host never needed).
     pub fn end_flight(&self, flight: u64) -> bool {
         self.kernel.drop_prediction(flight);
         self.fold_order.end(flight)
@@ -1158,6 +1141,7 @@ impl EmbeddedKernel {
             .process_tick(trait_name, entity_id, tick_name)
             .map_err(|e| e.to_string())?;
         let outcomes = [(trait_name.to_string(), outcome)];
+        self.kernel.note_moves(&outcomes);
         let mut response = self.kernel.response_for(&outcomes, "", "");
         response.fold_rerenders(&self.kernel.rerender_stale());
         Ok(response)
@@ -1266,6 +1250,7 @@ impl EmbeddedKernel {
                                 if let Some(delta) = emit.dispatch.response.frames.clone() {
                                     absorb(&mut frames, delta);
                                 }
+                                self.kernel.note_moves(&emit.dispatch.outcomes);
                                 match wrap(orbital, emit.dispatch) {
                                     Ok(dispatch) => {
                                         dispatch_tick_at.push(at);
@@ -1290,6 +1275,7 @@ impl EmbeddedKernel {
                 Err(e) => errors.push(format!("tick {trait_name}.{tick}: {e}")),
             }
         }
+        self.kernel.note_moves(&outcomes);
         let mut response = EventResponse::from_process_results(&outcomes, "", "");
         if sealed < outcomes.len() {
             let mut rest = EventResponse::default();

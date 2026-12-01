@@ -2806,9 +2806,9 @@ mod kernel_step {
         let report = KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..KernelConfig::default() };
         let kernel = stepping_configured(stepped_guest(), step_grant(), &[committing, in_a_leg, request("GO", json!({ "v": 4 }))], report);
         let failure = refusal(&kernel, "STEP_0");
-        assert!(failure.contains("kernel/commit"), "{failure}");
+        assert!(failure.contains("kernel/step: unsupported option \"commit\""), "the table declares no `commit`: {failure}");
         let failure = refusal(&kernel, "STEP_1");
-        assert!(failure.contains("kernel/commit"), "{failure}");
+        assert!(failure.contains("`leg` is kernel/commit's") && failure.contains("step it with kernel/commit"), "{failure}");
         let got = step(&kernel, 2);
         assert_eq!((got["delivered"].as_bool(), got["failure"].is_null()), (Some(true), true), "control: a plain dry step runs: {got}");
         assert_eq!(guest_states(&kernel)["Src"], "idle", "the dry step left the guest as it was");
@@ -3994,5 +3994,140 @@ mod guest_anonymous_writes {
         let answer = committed("Booter", "SEED", None);
         assert!(!answer.to_string().contains(REFUSAL), "{answer}");
         assert_eq!(answer["step"]["fired"], true, "{answer}");
+    }
+}
+
+// P-058 parity, a test-only served guest (owner 2026-12-01): `program/open { serve: true }` serves the guest's owners in
+// this process on the canonical schedule, each dispatch into it runs through its owner's mailbox, and
+// `program/inputs { guest, schedule: true }` answers the mailbox messages that ran, in order. Only a replay kernel may
+// open one.
+mod served_guest {
+    use super::*;
+
+    /// `Src` (one instance per session, on /home) emits SENT { tag }; `Keyed` (a boot trait, one row per tag across
+    /// sessions) counts each SENT on the row its tag names.
+    fn shared_row_guest() -> serde_json::Value {
+        json!({
+            "name": "Served",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }] },
+                "traits": [
+                    { "name": "Src", "linkedEntity": "Cell",
+                      "emits": [{ "event": "SENT", "payloadSchema": [{ "name": "tag", "type": "string" }] }],
+                      "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["emit", "SENT", { "tag": "@payload.tag" }]] }] } },
+                    { "name": "Keyed", "linkedEntity": "Cell",
+                      "listens": [{ "event": "SENT", "triggers": "GOT", "source": { "kind": "trait", "trait": "Src" }, "key": "@payload.tag" }],
+                      "stateMachine": {
+                        "states": [{ "name": "open", "isInitial": true }],
+                        "transitions": [{ "from": "open", "to": "open", "event": "GOT", "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }] } }
+                ],
+                "pages": [
+                    { "name": "Home", "path": "/home", "traits": [{ "ref": "Src" }] },
+                    { "name": "Start", "path": "", "protocol": "boot", "traits": [{ "ref": "Keyed" }] }
+                ]
+            }]
+        })
+    }
+
+    fn replay_config() -> KernelConfig {
+        KernelConfig { test_hosts: true, ..KernelConfig::default() }
+    }
+
+    /// The guest opened with `options` under an opener on `config`, SEND { tag: "ra" } dispatched in s1 and then in s2,
+    /// and its recorded schedule read: each SEND's answer, and `{ got, refused }` of the read.
+    fn two_sessions(options: serde_json::Value, config: KernelConfig) -> (Vec<serde_json::Value>, serde_json::Value) {
+        let send = |session: &str| json!(["program/dispatch", "G.Src.SEND", { "tag": "ra" }, { "guest": "@entity.guest", "session": session, "emit": emit() }]);
+        let kernel = opener_configured(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] },
+            { "from": "idle", "to": "idle", "event": "S1", "effects": [send("s1")] },
+            { "from": "idle", "to": "idle", "event": "S2", "effects": [send("s2")] },
+            { "from": "idle", "to": "idle", "event": "SCHEDULE", "effects": [
+                ["program/inputs", { "guest": "@entity.guest", "schedule": true, "emit": emit() }]
+            ] }
+        ]), serde_json::Value::Null, config);
+        let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
+        kernel.dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        let answers = ["S1", "S2"]
+            .iter()
+            .map(|event| {
+                let after = run(&kernel, event);
+                assert!(after["refused"].is_null(), "{event}: {after}");
+                after["got"].clone()
+            })
+            .collect();
+        let read = run(&kernel, "SCHEDULE");
+        (answers, json!({ "got": read["got"]["schedule"], "refused": read["refused"] }))
+    }
+
+    /// Each recorded message as (kind, what): the mailbox label is left out, as which scheduler kernel a session or row
+    /// hashes to is not fixed across processes.
+    fn messages(schedule: &serde_json::Value) -> Vec<(serde_json::Value, serde_json::Value)> {
+        schedule["got"].as_array().map(|ran| ran.iter().map(|point| (point["kind"].clone(), point["what"].clone())).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_served_guest_runs_each_dispatch_as_its_owners_message_and_answers_the_schedule_that_ran() {
+        let (answers, schedule) = two_sessions(json!({ "serve": true }), replay_config());
+        assert!(schedule["refused"].is_null(), "{schedule}");
+        let ran = schedule["got"].as_array().cloned().unwrap_or_default();
+        assert_eq!(ran.iter().filter(|point| point["kind"] == "dispatch").count(), 2, "each SEND is one dispatch message: {schedule}");
+        assert!(
+            ran.iter().all(|point| point["mailbox"].as_str().is_some_and(|mailbox| mailbox == "program" || mailbox.starts_with("scheduler-"))),
+            "{schedule}"
+        );
+        let (in_place, _) = two_sessions(json!({}), replay_config());
+        assert_eq!(answers, in_place, "the served guest answered otherwise than the same guest run in place");
+    }
+
+    #[test]
+    fn the_same_schedule_twice_gives_the_same_answers_and_the_same_messages() {
+        let first = two_sessions(json!({ "serve": true }), replay_config());
+        let second = two_sessions(json!({ "serve": true }), replay_config());
+        assert_eq!(first.0, second.0);
+        assert!(!messages(&first.1).is_empty(), "{}", first.1);
+        assert_eq!(messages(&first.1), messages(&second.1));
+    }
+
+    #[test]
+    fn control_a_guest_opened_without_serve_runs_in_place_and_has_no_schedule() {
+        let (answers, schedule) = two_sessions(json!({}), replay_config());
+        assert_eq!(answers.len(), 2);
+        let refused = schedule["refused"]["error"].as_str().unwrap_or_default().to_string();
+        assert!(refused.contains("serve: true"), "{schedule}");
+    }
+
+    #[test]
+    fn edge_serve_is_refused_outside_a_replay_kernel() {
+        let kernel = opener(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", { "serve": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] }
+        ]));
+        let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
+        kernel.dispatch("Opener", None, "GO", program).unwrap();
+        let after = entity(&kernel);
+        assert!(after["guest"].is_null(), "{after}");
+        assert!(after["refused"]["error"].as_str().is_some_and(|error| error.contains("test-only")), "{after}");
+    }
+
+    #[test]
+    fn edge_serve_is_true_or_false() {
+        let (answers, _) = two_sessions(json!({ "serve": false }), replay_config());
+        assert_eq!(answers.len(), 2);
+        let kernel = opener_configured(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", { "serve": "yes" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] }
+        ]), serde_json::Value::Null, replay_config());
+        let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
+        kernel.dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["refused"]["error"].as_str().is_some_and(|error| error.contains("`serve`")), "{}", entity(&kernel));
     }
 }

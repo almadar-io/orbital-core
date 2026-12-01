@@ -200,6 +200,7 @@ pub mod credential_admin {
     };
 }
 pub use orbital_core_base::json_value;
+pub use orbital_core_base::operator_options;
 pub use orbital_core_base::native_bundle;
 pub use orbital_core_base::sandbox_manifest;
 pub use orbital_core_base::shell;

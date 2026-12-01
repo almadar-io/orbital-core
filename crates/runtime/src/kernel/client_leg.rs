@@ -1233,6 +1233,9 @@ impl RuntimeKernel {
         // A host that numbers its record's epoch sends its own traits' states as `state` ops in version order
         // (EXEC-DIST-4); `states` then speaks only for the traits this client commits itself.
         let versioned = self.inbound_views.versioned();
+        // A state adopted here is no prediction: it is acknowledged over every open one (EXEC-DIST-7a).
+        let track = self.inbound_views.tracking();
+        let mut adopted = super::view_record::client_fold::Moved::new();
         {
             let mut state_manager = self.state_manager.write();
             for (trait_name, state_name) in &response.states {
@@ -1240,8 +1243,8 @@ impl RuntimeKernel {
                     continue;
                 }
                 let frame_id = frames_applied.ids.get(&self.trait_frame_key(trait_name));
-                let entity_id =
-                    self.state_key(Some(frame_id.map_or(RUNTIME_SINGLETON, String::as_str)));
+                let row = frame_id.map_or(RUNTIME_SINGLETON, String::as_str);
+                let entity_id = self.state_key(Some(row));
                 let now = state_manager
                     .get_state(trait_name, entity_id.as_deref())
                     .map(|s| s.current_state.as_str());
@@ -1262,10 +1265,19 @@ impl RuntimeKernel {
                     if let Some(state) =
                         state_manager.get_state_mut(trait_name, entity_id.as_deref())
                     {
+                        if track && state.current_state != *state_name {
+                            adopted.insert(
+                                super::view_record::state_instance(trait_name, row),
+                                (state.current_state.clone(), state_name.clone()),
+                            );
+                        }
                         state.transition_to(state_name);
                     }
                 }
             }
+        }
+        if !adopted.is_empty() {
+            self.note_moved(adopted);
         }
 
         let mut visited = DispatchVisits::default();

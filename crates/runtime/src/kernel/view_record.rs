@@ -13,7 +13,7 @@ use orbital_core_base::sync::Mutex;
 mod frame_log;
 use frame_log::FrameLog;
 pub mod client_fold;
-use client_fold::{Confirmed, Folded, Layer, Message, Owners, Paint, Predicted};
+use client_fold::{Confirmed, Folded, Layer, Message, Moved, Owners, Paint, Predicted};
 pub use client_fold::FoldFlight;
 
 /// The session of dispatches that name no client (ticks, boot, the client-role kernel's own responses).
@@ -688,8 +688,12 @@ pub(super) struct InboundViews {
 #[derive(Default)]
 struct Predictions {
     covered: std::collections::BTreeMap<String, Option<ValueMap>>,
+    states: std::collections::BTreeMap<String, String>,
     layers: Vec<Layer>,
     pending: Option<Predicted>,
+    moved: Moved,
+    /// The open layers of optimistic dispatches: the ones a flight ending unanswered rolls back.
+    rolls_back: std::collections::BTreeSet<u64>,
 }
 
 impl InboundViews {
@@ -717,7 +721,7 @@ impl InboundViews {
     }
 
     fn track(&self, predictions: &Predictions) {
-        let on = predictions.pending.is_some() || !predictions.covered.is_empty();
+        let on = predictions.pending.is_some() || !predictions.covered.is_empty() || !predictions.states.is_empty();
         self.tracking.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -826,34 +830,11 @@ impl RuntimeKernel {
         }
         let key = delta.and_then(|delta| delta.session.clone()).unwrap_or_default();
         let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, kept_here) || self.field_owned_here(frame, field);
-        let owners = Owners { here: &here };
+        let state_here = |instance: &str| self.state_owned_here(instance);
+        let owners = Owners { here: &here, state_here: &state_here };
         let folded = self.fold_client(&key, delta.is_some(), Message::Delta(delta), flight, &owners);
         let writes = self.paint_client(&folded.paint, &here);
-        let mut moved: Vec<(String, String, String)> = Vec::new();
-        for applied in &folded.applied {
-            for op in &applied.ops {
-                let FrameOp::State { frame, state } = op else { continue };
-                let (trait_name, row) = match frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
-                    Some((trait_name, row)) => (trait_name.to_string(), row.to_string()),
-                    None => (frame.clone(), RUNTIME_SINGLETON.to_string()),
-                };
-                // The host sends only its own traits' states; one the client commits itself stays the client's.
-                if self.trait_dispatch_mode(&trait_name) == Some(DispatchMode::PersistedAwaited) {
-                    moved.push((trait_name, row, state.clone()));
-                }
-            }
-        }
-        if !moved.is_empty() {
-            let mut state_manager = self.state_manager.write();
-            for (trait_name, row, state) in &moved {
-                let entity_id = self.state_key(Some(row.as_str()));
-                if state_manager.get_or_create_state(trait_name, entity_id.as_deref()).is_ok() {
-                    if let Some(held) = state_manager.get_state_mut(trait_name, entity_id.as_deref()) {
-                        held.transition_to(state);
-                    }
-                }
-            }
-        }
+        self.restate_client(&folded.states);
         for applied in &folded.applied {
             if let Some(identity) = &applied.identity {
                 self.mirror_identity(identity);
@@ -918,10 +899,14 @@ impl RuntimeKernel {
         let keep_view = keep_view || held.is_some();
         let mut confirmed = held.unwrap_or_default();
         confirmed.covered = std::mem::take(&mut predictions.covered);
+        confirmed.states = std::mem::take(&mut predictions.states);
         let layers = std::mem::take(&mut predictions.layers);
         let mut folded = client_fold::fold(confirmed, layers, message, flight, owners);
         predictions.covered = std::mem::take(&mut folded.confirmed.covered);
+        predictions.states = std::mem::take(&mut folded.confirmed.states);
         predictions.layers = std::mem::take(&mut folded.layers);
+        let Predictions { layers, rolls_back, .. } = &mut *predictions;
+        rolls_back.retain(|flight| layers.iter().any(|layer| layer.flight == *flight));
         self.inbound_views.track(&predictions);
         if keep_view {
             views.insert(key.to_string(), folded.confirmed.clone());
@@ -977,6 +962,71 @@ impl RuntimeKernel {
         writes
     }
 
+    /// Whether this client owns the state of trait instance `instance`: only a server-run trait's is the host's (EXEC-DIST-4).
+    fn state_owned_here(&self, instance: &str) -> bool {
+        self.trait_dispatch_mode(state_instance_parts(instance).0) != Some(DispatchMode::PersistedAwaited)
+    }
+
+    /// Show each trait instance in the state a fold answers.
+    fn restate_client(&self, states: &[(String, String)]) {
+        if states.is_empty() {
+            return;
+        }
+        let mut state_manager = self.state_manager.write();
+        for (instance, state) in states {
+            let (trait_name, row) = state_instance_parts(instance);
+            let entity_id = self.state_key(Some(row));
+            if state_manager.get_or_create_state(trait_name, entity_id.as_deref()).is_ok() {
+                if let Some(held) = state_manager.get_state_mut(trait_name, entity_id.as_deref()) {
+                    if held.current_state != *state {
+                        held.transition_to(state);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The trait instances `outcomes` moved: part of the dispatch running now, or acknowledged at once (EXEC-DIST-7a).
+    pub fn note_moves(&self, outcomes: &[(String, ProcessEventResult)]) {
+        if !self.inbound_views.tracking() {
+            return;
+        }
+        let mut moves = Moved::new();
+        for (trait_name, result) in outcomes.iter().filter(|(_, result)| result.executed) {
+            match moves.entry(state_instance(trait_name, &result.state_entity_id)) {
+                std::collections::btree_map::Entry::Occupied(mut held) => held.get_mut().1.clone_from(&result.new_state),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((result.previous_state.clone(), result.new_state.clone()));
+                }
+            }
+        }
+        self.note_moved(moves);
+    }
+
+    pub(super) fn note_moved(&self, moves: Moved) {
+        let acknowledged = {
+            let mut predictions = self.inbound_views.predictions.lock();
+            if predictions.pending.is_some() {
+                for (instance, (before, after)) in moves {
+                    match predictions.moved.entry(instance) {
+                        std::collections::btree_map::Entry::Occupied(mut held) => held.get_mut().1 = after,
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert((before, after));
+                        }
+                    }
+                }
+                return;
+            }
+            if predictions.states.is_empty() {
+                return;
+            }
+            moves.into_iter().filter(|(_, (before, after))| before != after).collect::<Moved>()
+        };
+        if !acknowledged.is_empty() {
+            self.fold_predictions(Message::Moved(&acknowledged), FoldFlight::None);
+        }
+    }
+
     /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
     pub(super) fn client_frame_key(&self, slot: &(String, String)) -> String {
         if slot.1 == self.session_eid(RUNTIME_SINGLETON) {
@@ -995,34 +1045,60 @@ impl RuntimeKernel {
     pub fn begin_prediction(&self) {
         let mut predictions = self.inbound_views.predictions.lock();
         predictions.pending = Some(Predicted::new());
+        predictions.moved.clear();
         self.inbound_views.track(&predictions);
     }
 
-    /// The dispatch begun with [`Self::begin_prediction`] ran: its writes join `flight`'s layer, or with no flight (it
-    /// owed the host nothing) are acknowledged at once.
-    pub fn end_prediction(&self, flight: Option<u64>) {
-        let pending = {
+    /// The dispatch begun with [`Self::begin_prediction`] ran: its writes and the states it moved (noted with
+    /// [`Self::note_moves`]) join `flight`'s layer, or with no flight (it owed the host nothing) are acknowledged at once.
+    /// `rolls_back`: the dispatch is optimistic, so its flight ending unanswered drops its predictions (EXEC-DIST-3).
+    pub fn end_prediction(&self, flight: Option<u64>, rolls_back: bool) {
+        let (pending, moved) = {
             let mut predictions = self.inbound_views.predictions.lock();
             let pending = predictions.pending.take();
+            let moved = std::mem::take(&mut predictions.moved);
             self.inbound_views.track(&predictions);
-            pending
+            (pending, moved)
         };
         let Some(pending) = pending else { return };
-        let flight = flight.map_or(FoldFlight::None, FoldFlight::One);
-        self.fold_predictions(Message::Predicted(&pending), flight);
+        let folds = flight.map_or(FoldFlight::None, FoldFlight::One);
+        self.fold_predictions(Message::Predicted(&pending), folds);
+        let moved: Moved = moved.into_iter().filter(|(_, (before, after))| before != after).collect();
+        if !moved.is_empty() {
+            self.fold_predictions(Message::Moved(&moved), folds);
+        }
+        if let (Some(flight), true) = (flight, rolls_back) {
+            let mut predictions = self.inbound_views.predictions.lock();
+            if predictions.layers.iter().any(|layer| layer.flight == flight) {
+                predictions.rolls_back.insert(flight);
+            }
+        }
     }
 
-    /// `flight` ended unanswered (its leg failed, was refused, or the host gave up on it): its predictions drop, which is
-    /// the rollback (EXEC-DIST-3). A flight whose answer folded has no layer left.
+    /// `flight` ended unanswered (its leg failed, was refused, or the host gave up on it, or a host never needed its
+    /// leg). An optimistic dispatch's predictions drop, the frames it wrote and the states it moved: the rollback
+    /// (EXEC-DIST-3). Any other dispatch is never rolled back and no answer will come for it, so everything it ran is
+    /// acknowledged. A flight whose answer folded has no layer left.
     pub fn drop_prediction(&self, flight: u64) {
-        self.fold_predictions(Message::Refused, FoldFlight::One(flight));
+        if self.inbound_views.predictions.lock().rolls_back.remove(&flight) {
+            self.fold_predictions(Message::Refused, FoldFlight::One(flight));
+            return;
+        }
+        let here = |_: &str, _: &str| true;
+        let state_here = |_: &str| true;
+        let owners = Owners { here: &here, state_here: &state_here };
+        let folded = self.fold_client("", false, Message::Delta(None), FoldFlight::One(flight), &owners);
+        self.paint_client(&folded.paint, &here);
+        self.restate_client(&folded.states);
     }
 
     fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) {
         let here = |frame: &str, field: &str| self.field_owned_here(frame, field);
-        let owners = Owners { here: &here };
+        let state_here = |instance: &str| self.state_owned_here(instance);
+        let owners = Owners { here: &here, state_here: &state_here };
         let folded = self.fold_client("", false, message, flight, &owners);
         self.paint_client(&folded.paint, &here);
+        self.restate_client(&folded.states);
     }
 
     /// A trait instance as this client acknowledged it: its state and its frames with no open prediction on them (what
@@ -1030,10 +1106,11 @@ impl RuntimeKernel {
     pub fn confirmed_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
         let shown = self.snapshot_trait(trait_name, entity_id);
         let predictions = self.inbound_views.predictions.lock();
-        if predictions.covered.is_empty() {
+        if predictions.covered.is_empty() && predictions.states.is_empty() {
             return shown;
         }
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let state = predictions.states.get(&state_instance(trait_name, eid)).cloned().unwrap_or(shown.state);
         let entity_type = self
             .registry
             .trait_definitions
@@ -1057,8 +1134,22 @@ impl RuntimeKernel {
                 (held, part) => held.or(part),
             };
         }
-        TraitSnapshot { state: shown.state, entity: entity.map_or(Value::Null, |entity| entity.to_value()) }
+        TraitSnapshot { state, entity: entity.map_or(Value::Null, |entity| entity.to_value()) }
     }
+}
+
+/// The key a client keeps a trait instance's state under: `Trait`, or `Trait#row` for an instance of another entity id.
+pub(super) fn state_instance(trait_name: &str, entity_id: &str) -> String {
+    if entity_id == RUNTIME_SINGLETON {
+        trait_name.to_string()
+    } else {
+        format!("{trait_name}{}{entity_id}", super::keyed_rows::ROW_FRAME_SEPARATOR)
+    }
+}
+
+/// The trait and entity id a [`state_instance`] key names.
+fn state_instance_parts(instance: &str) -> (&str, &str) {
+    instance.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).unwrap_or((instance, RUNTIME_SINGLETON))
 }
 
 /// Whether a step of `def` may `set` `field` of its entity: a literal `@entity.<field>` target, or a target that is not

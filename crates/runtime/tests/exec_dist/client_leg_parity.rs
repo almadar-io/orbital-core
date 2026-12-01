@@ -207,14 +207,13 @@ struct Planned {
     leg: EventRequest,
     keeps_state: bool,
     already: Vec<(String, String)>,
-    fold_seeded: Vec<String>,
     flight: u64,
     optimistic: bool,
 }
 
 impl Planned {
     fn follow_on(orbital: String, leg: EventRequest, flight: u64) -> Self {
-        Self { orbital, leg, keeps_state: true, already: Vec::new(), fold_seeded: Vec::new(), flight, optimistic: false }
+        Self { orbital, leg, keeps_state: true, already: Vec::new(), flight, optimistic: false }
     }
 }
 
@@ -376,7 +375,6 @@ impl Web {
                     leg: routed.leg.clone(),
                     keeps_state: self.carries || matches!(wire.mode, DispatchMode::HybridClientOnly),
                     already: wire.already_delivered.clone(),
-                    fold_seeded: wire.fold_seeded.clone(),
                     flight,
                     optimistic,
                 })
@@ -388,7 +386,6 @@ impl Web {
                 leg: stateful.leg.clone(),
                 keeps_state: true,
                 already: wire.already_delivered.clone(),
-                fold_seeded: Vec::new(),
                 flight: wire.flight.expect("a wire that owes a leg carries a flight"),
                 optimistic,
             }],
@@ -456,7 +453,6 @@ impl Web {
                     leg: group.leg.clone(),
                     keeps_state: true,
                     already: group.already_delivered.clone(),
-                    fold_seeded: group.fold_seeded.clone(),
                     flight,
                     optimistic,
                 };

@@ -60,8 +60,6 @@ pub struct DispatchWire {
     pub awaiting: Vec<AwaitingTrait>,
     /// The plain leg a stateful host is posted when the dispatch delegated no effect.
     pub stateful_leg: Option<StatefulLegWire>,
-    /// The traits whose pre-dispatch frame is the base a posted answer is folded against (`foldBase`).
-    pub fold_seeded: Vec<String>,
     /// The steps the dispatch ran, in order, for a mount batch to read as one cascade (EXEC-DIST-10).
     #[serde(skip)]
     #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]
@@ -103,8 +101,6 @@ pub struct MountLegWire {
     /// The union of the seeds' already-realized `(trait, event)` pairs.
     pub already_delivered: Vec<(String, String)>,
     pub awaiting: Vec<AwaitingTrait>,
-    /// The seeds whose pre-dispatch frame is the fold base (`foldBase`).
-    pub fold_seeded: Vec<String>,
 }
 
 /// A mount batch: each seed's local dispatch and the legs to post, per host topology.
