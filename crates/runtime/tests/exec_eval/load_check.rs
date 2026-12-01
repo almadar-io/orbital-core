@@ -172,7 +172,7 @@ fn an_effects_trailing_emit_and_key_are_not_its_last_parameter() {
     assert_eq!(codes(json!(["os/tcp-connect", "example.com", 443, options()])), none(), "an os envelope of key and emit alone is no TLS record");
     assert_eq!(codes(json!(["os/tcp-connect", "example.com", 443, { "serverName": "example.com" }, options()])), none(), "control: a TLS record beside the envelope");
     assert_eq!(
-        codes(json!(["os/tcp-connect", "example.com", 443, { "alpn": ["http/1.1"] }, options()])),
+        codes(json!(["os/tcp-connect", "example.com", 443, { "ca": "PEM roots" }, options()])),
         [(load_check::OPTION_SHAPE.to_string(), "Main.Flow.transitions[0].effects[0][3]".to_string())],
         "the TLS record is still checked"
     );
