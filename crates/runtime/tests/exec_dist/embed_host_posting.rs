@@ -1151,6 +1151,26 @@ fn g_std_268_a_route_mounting_only_client_traits_posts_a_route_only_leg_the_serv
     assert_eq!(response.states.get("Seeder").map(String::as_str), Some("seen"), "the server trait heard $MOUNT");
 }
 
+// G-CROSS-937: the HTTP door reads the same leg as std-http-dispatch hands it (empty texts and lists absent).
+#[test]
+fn g_cross_937_a_route_only_leg_read_through_the_http_dispatch_options_is_announced() {
+    let mount = landing_mount("/landing", &["Shell"], true);
+    let wire = serde_json::to_value(&mount.legs[0].leg).unwrap();
+    let read = |key: &str| match key {
+        "event" | "route" | "crumb" | "clientId" | "locale" | "targetTrait" | "entityId" => Some(wire.get(key).cloned().unwrap_or(json!(""))),
+        "mount" | "traits" => Some(wire.get(key).cloned().unwrap_or(json!([]))),
+        _ => wire.get(key).cloned(),
+    };
+    let request = orbital_core_runtime::effects::response::EventRequest::from_dispatch(json!({}), read).expect("the route-only leg is an event request");
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(client_only_route_schema(true)).unwrap();
+    let response = match server.start("Home", request).unwrap() {
+        orbital_core_runtime::embed::ServerProgress::Done(response) => response,
+        other => panic!("the announcement did not finish: {}", matches!(other, orbital_core_runtime::embed::ServerProgress::Queued { .. })),
+    };
+    assert!(response.success, "{:?}", response.error);
+    assert_eq!(response.states.get("Seeder").map(String::as_str), Some("seen"), "the server trait heard $MOUNT");
+}
+
 #[test]
 fn control_a_route_with_a_server_trait_posts_exactly_one_ordinary_leg() {
     let mount = landing_mount("/mixed", &["Shell", "Data"], true);

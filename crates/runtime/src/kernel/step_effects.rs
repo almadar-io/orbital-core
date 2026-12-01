@@ -429,6 +429,28 @@ impl RuntimeKernel {
                     }
                 }
             }
+            // A browser kernel's fetch is its host's, asked as a host-ask as `kv/` is, once the kernel's own egress policy
+            // admits the url. The host answers a host ask once, so a streamed fetch (read with `os/recv`) is refused here.
+            Effect::Os { op: orbital_core_base::os::OsOp::Fetch, emit, .. } if self.effect_executor.environment().is_client() => {
+                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                    let (orbital, _) = self.caller_position();
+                    let args = match &resolved {
+                        Effect::Os { args, .. } => args.clone(),
+                        _ => Vec::new(),
+                    };
+                    let streamed = args.get(2).and_then(|request| request.get_path("stream")).is_some_and(|s| matches!(s, Value::Bool(true)));
+                    let refusal = if streamed {
+                        Some("os/fetch: a browser kernel's host answers a fetch once, so a streamed fetch read with os/recv is not available here".to_string())
+                    } else {
+                        self.fetch_refusal(orbital_core_base::os::OsOp::Fetch, &args, orbital.as_deref())
+                            .map(|error| error.message)
+                    };
+                    match refusal {
+                        None => effect_results.push(EffectResult::host_asked(resolved)),
+                        Some(message) => self.exec_call(&effect, emit.as_ref(), ctx, effect_results, CallShape::OS, |e, _| EffectResult::failed(e.clone(), &message)),
+                    }
+                }
+            }
             Effect::Os { emit, .. } => self.exec_call(
                 &effect,
                 emit.as_ref(),
@@ -462,6 +484,19 @@ impl RuntimeKernel {
                 CallShape::HOST,
                 |e, _| self.run_access_check(e),
             ),
+            // A browser kernel's page is its host's: the facts are asked as a host-ask once the kernel has checked their names.
+            Effect::BrowserPageFacts { emit, .. } if self.effect_executor.environment().is_client() => {
+                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                    let checked = match &resolved {
+                        Effect::BrowserPageFacts { fields, .. } => super::effect_bindings::page_fact_fields(fields).map(|_| ()),
+                        _ => Ok(()),
+                    };
+                    match checked {
+                        Ok(()) => effect_results.push(EffectResult::host_asked(resolved)),
+                        Err(message) => self.exec_call(&effect, emit.as_ref(), ctx, effect_results, CallShape::PAGE_FACTS, |e, _| EffectResult::failed(e.clone(), &message)),
+                    }
+                }
+            }
             Effect::BrowserPageFacts { emit, .. } => self.exec_call(
                 &effect,
                 emit.as_ref(),

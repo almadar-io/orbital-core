@@ -375,6 +375,7 @@ impl EffectExecutor {
             id: b.row_id.clone(),
             emit: None,
             guard: None,
+            before: false,
         };
         let batch_failure = |k: usize, b: &BatchOp, detail: &str, code: Option<ServerEffectCode>| {
             if !persistence.suspended() {

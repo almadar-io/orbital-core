@@ -124,6 +124,7 @@ mod tests {
             id: None,
             emit: None,
             guard: None,
+            before: false,
         }
     }
 

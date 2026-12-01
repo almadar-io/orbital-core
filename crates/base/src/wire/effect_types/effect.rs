@@ -35,6 +35,9 @@ pub enum Effect {
         /// `where: (fn row …)` on a single `delete`/`update`: the row guard the store checks in the same
         /// atomic step as the write; a row it rejects is `not-found` (EXEC-STEP-8).
         guard: Option<Value>,
+        /// `before: true`: `emit.success` carries `{ data, before }`, the outcome and the row as it was.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        before: bool,
     },
 
     /// `["persist", "batch", <ops>, { emit }?]` — many rows in one effect. `ops`

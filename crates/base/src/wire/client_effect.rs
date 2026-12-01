@@ -81,7 +81,7 @@ impl HostAskCompletion {
     /// `emit` routes. `None` when it declares neither.
     pub fn of(effect: &Effect, trait_name: &str, entity_id: Option<&str>) -> Option<Self> {
         let (key, emit) = match effect {
-            Effect::Custom { key, emit, .. } | Effect::Os { key, emit, .. } => (key, emit),
+            Effect::Custom { key, emit, .. } | Effect::Os { key, emit, .. } | Effect::BrowserPageFacts { key, emit, .. } => (key, emit),
             _ => return None,
         };
         let key = key.as_ref().and_then(Value::as_str).map(str::to_string);
@@ -159,6 +159,11 @@ impl ClientEffect {
             (EffectOutcome::HostAsked, Effect::Os { op, args, .. }) => Some(ClientEffect::HostAsk {
                 op: op.name().to_string(),
                 args: args.clone(),
+                completion: site.and_then(|(trait_name, entity)| HostAskCompletion::of(&result.effect, trait_name, entity)),
+            }),
+            (EffectOutcome::HostAsked, Effect::BrowserPageFacts { fields, .. }) => Some(ClientEffect::HostAsk {
+                op: "browser/page-facts".to_string(),
+                args: vec![fields.clone()],
                 completion: site.and_then(|(trait_name, entity)| HostAskCompletion::of(&result.effect, trait_name, entity)),
             }),
             (EffectOutcome::HostAsked, Effect::CancelCall { key }) => Some(ClientEffect::HostAsk {

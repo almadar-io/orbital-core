@@ -109,7 +109,7 @@ impl BindingContext {
     }
 
     /// Whether the root of the binding `token` (`@user` of `@user.name`) holds a non-null value.
-    pub(super) fn root_is_held(&self, token: &str) -> bool {
+    pub fn root_is_held(&self, token: &str) -> bool {
         let path = token.strip_prefix('@').unwrap_or(token);
         let root = path.split(['.', '[']).next().unwrap_or(path);
         self.resolve(root).is_some_and(|v| !v.is_null())

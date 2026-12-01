@@ -246,6 +246,7 @@ pub struct EventRequest {
     /// `framesSince` answer merged from the record's log; 0 (absent) or 1 is protocol 1, sent exactly what it was
     /// before epochs.
     #[serde(default, skip_serializing_if = "frames_protocol_1")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<u8>", optional))]
     pub frames_protocol: u8,
     /// The payload is one the server holds under this ticket: a deferred `gpu/` completion whose bytes never left the
     /// kernel's memory (`answerGpu`). The server puts it in place of `payload` when the request starts.
@@ -289,6 +290,11 @@ impl EventRequest {
         }
         if let Some(traits) = option("traits").filter(|v| !v.is_null()) {
             request.insert("traits".to_string(), traits);
+        }
+        // A route opens a mount batch (EXEC-SEED-7): an absent mount is the mount of no traits, whose event is none.
+        if request.contains_key("route") {
+            request.entry("mount".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            request.entry("event".to_string()).or_insert_with(|| serde_json::Value::String(String::new()));
         }
         if option("viewer").is_some_and(|v| !v.is_null()) {
             return Err("program/dispatch: `viewer` is retired; a session's `@user` is its bound identity (identity/sign-in)".to_string());

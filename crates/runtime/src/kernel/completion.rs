@@ -247,6 +247,7 @@ pub(super) fn persist_completion_emit(
         EffectOutcome::Executed => {
             let event = emit.success.clone()?;
             let payload = match effect {
+                Effect::Persist { before: true, .. } => result.return_value.clone().unwrap_or(Value::Null),
                 Effect::Persist {
                     operation: PersistOperation::Delete,
                     id,
@@ -318,6 +319,7 @@ mod absent_not_null_tests {
             id: id.map(str::to_string),
             emit: Some(routes()),
             guard: None,
+            before: false,
         }
     }
 

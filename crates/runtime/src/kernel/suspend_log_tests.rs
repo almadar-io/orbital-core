@@ -67,6 +67,7 @@ fn delete_of(id: &str) -> Effect {
         id: Some(id.into()),
         emit: None,
         guard: None,
+        before: false,
     }
 }
 

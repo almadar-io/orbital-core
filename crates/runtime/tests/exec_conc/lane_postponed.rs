@@ -1,4 +1,4 @@
-//! P-058 slice 1: a message for a session kernel whose lane another dispatch holds is not taken from the mailbox; it
+//! EXEC-CONC-9b, P-058 slice 1: a message for a session kernel whose lane another dispatch holds is not taken from the mailbox; it
 //! waits there, holding no thread, until the lane's release wakes the mailbox, and the first runnable message in arrival
 //! order runs first. Order is decided by a controlled schedule; a bounded wait only says that something which must end
 //! did end.

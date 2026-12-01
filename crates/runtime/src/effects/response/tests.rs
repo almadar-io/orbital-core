@@ -320,6 +320,7 @@ fn persist_create(rows: usize) -> Effect {
         id: Some("u0".to_string()),
         emit: None,
         guard: None,
+        before: false,
     }
 }
 
@@ -473,6 +474,7 @@ fn delete_contact() -> Effect {
         id: Some("c1".to_string()),
         emit: None,
         guard: None,
+        before: false,
     }
 }
 
@@ -640,6 +642,26 @@ fn a_dispatch_option_record_parses_into_the_typed_request() {
     assert_eq!(request.mount, None, "an empty list is absent");
     assert_eq!(request.traits.expect("traits").len(), 1);
     assert!(request.payload.is_some());
+}
+
+#[test]
+fn a_dispatch_option_record_naming_a_route_is_a_mount_of_its_seeds() {
+    // As std-http-dispatch passes a route-only leg: an absent mount reads [] and an absent event "".
+    for options in [
+        serde_json::json!({ "event": "", "mount": [], "route": "/sl/time", "clientId": "c1" }),
+        serde_json::json!({ "route": "/sl/time", "clientId": "c1" }),
+    ] {
+        let request = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(options)).expect("a route-only mount parses");
+        assert_eq!(request.mount, Some(Vec::new()), "a route opens a mount of no traits");
+        assert_eq!(request.event, "", "a mount of no traits runs no lifecycle event");
+        assert_eq!(request.route.as_deref(), Some("/sl/time"));
+    }
+    let seeded = serde_json::json!({ "event": "INIT", "mount": [{ "trait": "T", "event": "INIT" }], "route": "/time" });
+    let request = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(seeded)).expect("parses");
+    assert_eq!(request.mount.map(|m| m.len()), Some(1), "control: a route with seeds keeps them");
+    assert_eq!(request.event, "INIT");
+    let no_route = serde_json::json!({ "event": "", "mount": [] });
+    assert!(super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(no_route)).is_err(), "control: no event and no route is still no request");
 }
 
 #[test]
