@@ -6,6 +6,7 @@
 
 use super::*;
 use super::scheduler::{Runnable, TurnEnd};
+pub(crate) use super::completion_route::{RouteEnd, RouteRun};
 use std::collections::BTreeMap;
 
 /// The class of owner a trait's state belongs to.
@@ -157,6 +158,9 @@ pub struct YieldedTurn {
     pub(crate) what: String,
     /// The cascade is a viewer's dispatch sent to its session's owner (P5-3): its turns run as its first did.
     pub(crate) viewer: bool,
+    /// The cascade is a host's answer's route (P-058 L3): it runs whole, as the answer did before it could park, whatever
+    /// becomes of its session meanwhile; that session's end waits for it.
+    pub(crate) completion: bool,
     /// The session's turn its dispatch keeps while it is parked on a store call without its lane (P5-4, owner
     /// 2026-11-30, Q1): given back once the dispatch holds its lane again.
     pub(crate) session_turn: Option<SessionCallTurn>,
@@ -583,16 +587,6 @@ impl CallSlot {
         }
     }
 
-    /// Block until the reply has landed, leaving it for [`Self::wait`].
-    pub(crate) fn wait_landed(&self) {
-        let mut held = self.reply.lock();
-        let mut blocked = None;
-        while !self.ready() {
-            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(super::scheduler::BlockKind::OwnerCall));
-            self.ready.wait(&mut held);
-        }
-    }
-
     fn wait(&self) -> Result<super::dispatch_run::CalledReply, KernelError> {
         let mut held = self.reply.lock();
         let mut blocked = None;
@@ -719,7 +713,28 @@ thread_local! {
     static IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IN_PLACE_CHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FRAME_WORK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static COMPLETION_TURN: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static ROUTE_SITE: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread drives a host's answer's route on its site instance `(trait, row)` until the guard drops: a park of the
+/// route holds that instance, as a parked called unit holds its own (P-058 L3, coordinator ruling 2026-12-01).
+pub(crate) struct RouteSite(Option<(String, String)>);
+
+impl RouteSite {
+    pub(crate) fn enter(trait_name: &str, row: &str) -> Self {
+        RouteSite(ROUTE_SITE.with(|m| m.replace(Some((trait_name.to_string(), row.to_string())))))
+    }
+
+    fn current() -> Option<(String, String)> {
+        ROUTE_SITE.with(|m| m.borrow().clone())
+    }
+}
+
+impl Drop for RouteSite {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        ROUTE_SITE.with(|m| *m.borrow_mut() = outer);
+    }
 }
 
 thread_local! {
@@ -756,6 +771,8 @@ enum MessageKind {
     Completion,
     TickPass,
     Other,
+    /// A store ask frame's message (P-058 L5): it parks on its frame, holding no owner.
+    Frame,
 }
 
 /// This thread runs a mailbox message until the guard drops.
@@ -821,24 +838,6 @@ impl Drop for FrameWork {
     fn drop(&mut self) {
         let outer = self.0.take();
         FRAME_WORK.with(|m| *m.borrow_mut() = outer);
-    }
-}
-
-/// This thread runs a host's answer as the mailbox message of scheduler kernel `index` of a pool until the guard drops:
-/// its cascade calls the owners a viewer's dispatch on that kernel would call, and waits for each reply with the
-/// kernel's lane given up (P-058 slice 2).
-struct CompletionTurn(Option<(usize, usize)>);
-
-impl CompletionTurn {
-    fn enter(pool: &OwnerPool, index: usize) -> Self {
-        CompletionTurn(COMPLETION_TURN.with(|held| held.replace(Some((pool as *const OwnerPool as usize, index)))))
-    }
-}
-
-impl Drop for CompletionTurn {
-    fn drop(&mut self) {
-        let outer = self.0;
-        COMPLETION_TURN.with(|held| held.set(outer));
     }
 }
 
@@ -953,7 +952,7 @@ impl Runnable for FrameRun {
         let start = {
             let mut frames = pool.frames.lock();
             match frames.iter().position(|held| held.frame == self.frame) {
-                Some(at) if frames[at].held => {
+                Some(at) if frames[at].held || frames[at].parked => {
                     frames[at].queued = false;
                     false
                 }
@@ -1016,6 +1015,8 @@ pub(crate) struct OwnerPool {
 struct ParkedTurns {
     next: u64,
     turns: Vec<(u64, Option<usize>, YieldedTurn)>,
+    /// The parks of store frames' messages, by park: each goes back to the front of its frame's mailbox (P-058 L5).
+    frames: std::collections::HashMap<u64, String>,
 }
 
 /// The hold table (P-058 L1): each session's dispatches waiting on a call, the program's and each row kernel's
@@ -1122,6 +1123,8 @@ struct FrameMailbox {
     held: bool,
     /// On a scheduler's run queue or in a turn.
     queued: bool,
+    /// A message of the frame is parked on a call (P-058 L5): nothing else of the frame runs before its rest.
+    parked: bool,
     /// When its driver's pass was sent, until the pass starts.
     pass_sent_ns: Option<u64>,
 }
@@ -1248,13 +1251,27 @@ impl OwnerPool {
     /// puts the turn at the front of that mailbox.
     fn park(self: &Arc<Self>, to: Option<usize>, turn: YieldedTurn, call: &super::store_park::StoreCall) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), call = %call.key(), "owner:parked-on-call");
-        self.park_until(to, turn, |wake| call.when_ready(wake));
+        self.park_until(to, None, turn, |wake| call.when_ready(wake));
     }
 
     /// Park `turn`, whose dispatch waits on the reply to a call it sent another owner (P5-4), as [`Self::park`] does.
     fn park_on_owner_call(self: &Arc<Self>, to: Option<usize>, turn: YieldedTurn, slot: &CallSlot) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), what = %turn.what, "owner:parked-on-owner-call");
-        self.park_until(to, turn, |wake| slot.when_ready(wake));
+        self.park_until(to, None, turn, |wake| slot.when_ready(wake));
+    }
+
+    /// Park `turn`, a message of store ask `frame` run on kernel `to` that waits on a call (P-058 L5): the frame's mailbox
+    /// runs nothing else until its rest, which goes to the front of the frame's mailbox once the call has its reply.
+    fn park_frame(self: &Arc<Self>, frame: &str, to: Option<usize>, turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, what = %turn.what, "owner:frame-parked");
+        {
+            let mut frames = self.frames.lock();
+            match frames.iter_mut().find(|held| held.frame == frame) {
+                Some(held) => held.parked = true,
+                None => frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::new(), held: false, queued: false, parked: true, pass_sent_ns: None }),
+            }
+        }
+        self.park_until(to, Some(frame.to_string()), turn, when_ready);
     }
 
     /// Keep `what` as the latest park, numbered; the oldest of more than [`PARK_LOG`] goes.
@@ -1268,12 +1285,15 @@ impl OwnerPool {
         log.1.push_back((at, what));
     }
 
-    fn park_until(self: &Arc<Self>, to: Option<usize>, mut turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
+    fn park_until(self: &Arc<Self>, to: Option<usize>, frame: Option<String>, mut turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
         turn.parked_ns = super::lane::clock_ns();
         let id = {
             let mut parked = self.parked.lock();
             let id = parked.next;
             parked.next += 1;
+            if let Some(frame) = frame {
+                parked.frames.insert(id, frame);
+            }
             parked.turns.push((id, to, turn));
             id
         };
@@ -1286,10 +1306,18 @@ impl OwnerPool {
     }
 
     fn unpark(self: &Arc<Self>, id: u64) {
-        let woken = {
+        let (woken, frame) = {
             let mut parked = self.parked.lock();
-            parked.turns.iter().position(|(at, _, _)| *at == id).map(|at| parked.turns.swap_remove(at))
+            let frame = parked.frames.remove(&id);
+            (parked.turns.iter().position(|(at, _, _)| *at == id).map(|at| parked.turns.swap_remove(at)), frame)
         };
+        if let Some(frame) = frame {
+            if let Some((_, _, mut turn)) = woken {
+                turn.resume = Some(Resume { landed_ns: super::lane::clock_ns(), held_by_lane: std::sync::atomic::AtomicBool::new(false) });
+                self.send_frame_front(&frame, Box::new(turn));
+            }
+            return;
+        }
         if let Some((_, to, mut turn)) = woken {
             if !turn.abandoned {
                 let landed_ns = super::lane::clock_ns();
@@ -1307,10 +1335,11 @@ impl OwnerPool {
     fn abandon_parked_of(&self, session: &str) {
         let dropped: Vec<(Box<dyn std::any::Any + Send>, Option<SessionCallTurn>)> = {
             let mut parked = self.parked.lock();
-            parked
-                .turns
+            // A store frame's parked message is the program's work, whoever asked the store (P-058 L5): it stays.
+            let ParkedTurns { turns, frames, .. } = &mut *parked;
+            turns
                 .iter_mut()
-                .filter(|(_, _, turn)| !turn.abandoned && turn.continuation.run.session() == Some(session))
+                .filter(|(id, _, turn)| !frames.contains_key(id) && !turn.abandoned && !turn.completion && turn.continuation.run.session() == Some(session))
                 .map(|(_, _, turn)| {
                     turn.abandoned = true;
                     let held: Box<dyn std::any::Any + Send> = Box::new(());
@@ -1331,10 +1360,11 @@ impl OwnerPool {
             match frames.iter_mut().find(|held| held.frame == frame) {
                 Some(held) => {
                     held.queue.push_front(FrameMessage::Continue(turn));
+                    held.parked = false;
                     !held.held && !std::mem::replace(&mut held.queued, true)
                 }
                 None => {
-                    frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::from([FrameMessage::Continue(turn)]), held: false, queued: true, pass_sent_ns: None });
+                    frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::from([FrameMessage::Continue(turn)]), held: false, queued: true, parked: false, pass_sent_ns: None });
                     true
                 }
             }
@@ -1500,7 +1530,7 @@ impl OwnerPool {
                     !held.held && !std::mem::replace(&mut held.queued, true)
                 }
                 None => {
-                    frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::from([run]), held: false, queued: true, pass_sent_ns });
+                    frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::from([run]), held: false, queued: true, parked: false, pass_sent_ns });
                     true
                 }
             }
@@ -1529,7 +1559,7 @@ impl OwnerPool {
         let mut frames = self.frames.lock();
         match frames.iter_mut().find(|held| held.frame == frame) {
             Some(held) => held.held = true,
-            None => frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::new(), held: true, queued: false, pass_sent_ns: None }),
+            None => frames.push(FrameMailbox { frame: frame.to_string(), queue: VecDeque::new(), held: true, queued: false, parked: false, pass_sent_ns: None }),
         }
         FrameHold { pool: Arc::downgrade(self), frame: frame.to_string() }
     }
@@ -1588,7 +1618,7 @@ impl OwnerPool {
             let next = {
                 let mut frames = self.frames.lock();
                 let Some(at) = frames.iter().position(|held| held.frame == frame) else { return TurnEnd::Empty };
-                if frames[at].held {
+                if frames[at].held || frames[at].parked {
                     frames[at].queued = false;
                     return TurnEnd::Empty;
                 }
@@ -1625,7 +1655,7 @@ impl OwnerPool {
         }
         let mut frames = self.frames.lock();
         let Some(at) = frames.iter().position(|held| held.frame == frame) else { return TurnEnd::Empty };
-        if frames[at].held {
+        if frames[at].held || frames[at].parked {
             frames[at].queued = false;
             return TurnEnd::Empty;
         }
@@ -1645,18 +1675,28 @@ impl OwnerPool {
             FrameMessage::Continue(turn) => (format!("frame:{frame}:continue:{}", turn.what), None),
         };
         let ran = contained(|| {
-            let _in_message = StepsInPlace::enter();
             let _frame = FrameWork::enter_frame(frame);
+            // A frame's message parks on the calls it waits on, holding its frame only, and calls the owners of the state
+            // its work reaches (P-058 L5).
+            let _in_turn = InMailboxTurn::enter(MailboxTurn { pool: self as *const Self as usize, to: on, parkable: true, lent: false, kind: MessageKind::Frame });
+            let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             kernel.schedule_note(&point);
             match next {
-                FrameMessage::Pass(pass) => {
-                    let _turn = super::scheduler::TurnBudget::arm(UNITS_PER_TURN);
-                    kernel.run_driver_pass(*pass, &*runner)
-                }
+                FrameMessage::Pass(pass) => kernel.run_driver_pass(*pass, &*runner),
                 FrameMessage::Completion(completion) => runner.run_completion(&kernel, completion, true),
-                FrameMessage::Continue(turn) => {
-                    let _turn = super::scheduler::TurnBudget::arm(UNITS_PER_TURN);
+                FrameMessage::Continue(mut turn) => {
+                    if let Some(resume) = turn.resume.take() {
+                        self.parks.resumed(&resume);
+                    }
+                    // A rest that parked gave its lane up: it takes it again before it goes on, as a yielded one holds it.
+                    if turn.continuation.lane.is_none() {
+                        let owner = turn.continuation.owner.clone();
+                        if let Err(error) = owner.as_deref().unwrap_or(&*kernel).take_parked_lane(&mut turn.continuation) {
+                            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, what = %turn.what, error = %error, "a store frame's parked message could not take its lane again; it is dropped");
+                            return;
+                        }
+                    }
                     runner.continue_turn(&kernel, *turn)
                 }
             }
@@ -1835,10 +1875,11 @@ impl OwnerPool {
         let (Some(kernel), Some(runner)) = (self.kernel(to), runner) else { return false };
         super::scheduler::note_message();
         let point = next.point();
-        let parkable = matches!(&next, OwnerMessage::Dispatch(_) | OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::DueTick { .. });
+        let parkable = matches!(&next, OwnerMessage::Dispatch(_) | OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::DueTick { .. } | OwnerMessage::Completion(_));
         let due = self.due_ticks.of(to, &next);
         let kind = match &next {
             OwnerMessage::Completion(_) => MessageKind::Completion,
+            OwnerMessage::Continue(turn) if turn.completion => MessageKind::Completion,
             OwnerMessage::TickPass(..) => MessageKind::TickPass,
             _ if due.is_some() => MessageKind::TickPass,
             _ => MessageKind::Other,
@@ -1941,16 +1982,15 @@ impl OwnerPool {
         {
             // A host's answer on a session or row kernel reaches other owners as a dispatch there does (P-058 slice 2); any
             // other message, and one on the program's kernel, steps them in place.
-            let completion = kernel.owner_index.filter(|_| matches!(next, OwnerMessage::Completion(_)));
+            let completion = kernel.owner_index.filter(|_| matches!(&next, OwnerMessage::Completion(_)) || matches!(&next, OwnerMessage::Continue(turn) if turn.completion));
             let _in_message = completion.is_none().then(StepsInPlace::message);
-            let _completion = completion.map(|index| CompletionTurn::enter(pool, index));
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             kernel.schedule_note(&next.point());
             // A completion sets its own scope from who asked; every other message is nobody's answer.
             let _detached = (!matches!(next, OwnerMessage::Completion(_))).then(DetachedScope::enter);
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
-            // parks on a call it must wait for (P-058 L1), a called unit too (P-058 L2); a completion's route is driven whole.
-            let _turn = matches!(next, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..)).then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
+            // parks on a call it must wait for (P-058 L1), a called unit and a host's answer's route too (P-058 L2, L3).
+            let _turn = matches!(next, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::Completion(_)).then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
             let started = match next {
                 OwnerMessage::Continue(mut turn) => {
                     let parked = turn.resume.is_some() || turn.abandoned;
@@ -1961,12 +2001,14 @@ impl OwnerPool {
                             ParkCounts::note(&pool.parks.not_ready);
                         }
                     }
-                    if parked && (turn.abandoned || turn.session_ended(kernel)) {
+                    // A host's answer's route runs whole whatever became of its session (P-058 L3).
+                    let ended = !turn.completion && turn.session_ended(kernel);
+                    if parked && (turn.abandoned || ended) {
                         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of a parked cascade for an ended session dropped");
                         kernel.end_abandoned(*turn);
                         return;
                     }
-                    if turn.session_ended(kernel) {
+                    if ended {
                         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of a cascade for an ended session dropped");
                         return;
                     }
@@ -2291,6 +2333,10 @@ impl RuntimeKernel {
     /// a session kernel (none without one), else this row kernel or the program.
     pub(crate) fn hold_parked_owner(&self, session: Option<&str>) -> Option<SessionCallTurn> {
         let pool = self.owners.get()?;
+        // A store frame's message holds its frame, not the kernel it steps on nor its asker's session (P-058 L5).
+        if MAILBOX_TURN.with(std::cell::Cell::get).is_some_and(|turn| turn.kind == MessageKind::Frame && turn.to == self.owner_index) {
+            return None;
+        }
         let hold = match self.owner_index {
             Some(index) if index < pool.sessions => return self.hold_session_turn(session),
             Some(index) => Hold::Row(index),
@@ -2305,7 +2351,7 @@ impl RuntimeKernel {
     /// call it parks on.
     pub(crate) fn hold_parked_turn(&self, session: Option<&str>, instance: Option<(String, String)>, waits_on: Option<&str>) -> Option<SessionCallTurn> {
         let mut held = self.hold_parked_owner(session)?;
-        if let (Some((trait_name, row)), Hold::Program | Hold::Row(_)) = (instance, &held.hold) {
+        if let (Some((trait_name, row)), Hold::Program | Hold::Row(_)) = (instance.or_else(RouteSite::current), &held.hold) {
             held.pool.session_calls.lock().instances.push(HeldInstance { to: self.owner_index, trait_name: trait_name.clone(), row: row.clone(), waits_on: waits_on.map(str::to_string) });
             held.instance = Some((trait_name, row));
         }
@@ -2351,6 +2397,28 @@ impl RuntimeKernel {
                 Err(turn)
             }
         }
+    }
+
+    /// Park `turn`, a message of store ask `frame` that waits on a store call or on a call to another owner (P-058 L5),
+    /// until that call's reply lands: its rest goes to the front of the frame's mailbox, which runs nothing else meanwhile.
+    /// Answered back as [`Self::park_turn`] does when it waits on neither.
+    pub(crate) fn park_frame_turn(&self, frame: &str, mut turn: YieldedTurn) -> Result<(), YieldedTurn> {
+        let Some(pool) = self.owners.get() else { return self.park_turn(turn) };
+        if let Some(call) = turn.continuation.parked_on_call().cloned() {
+            turn.session_turn = take_parked_session_turn();
+            ParkCounts::note(&pool.parks.on_store_calls);
+            pool.log_park(format!("frame:{frame}:store:{}", call.key()));
+            pool.park_frame(frame, self.owner_index, turn, |wake| call.when_ready(wake));
+            return Ok(());
+        }
+        if let Some(slot) = turn.continuation.parked_on_owner_call().cloned() {
+            turn.session_turn = take_parked_session_turn();
+            ParkCounts::note(&pool.parks.on_owner_calls);
+            pool.log_park(format!("frame:{frame}:{}", slot.what));
+            pool.park_frame(frame, self.owner_index, turn, |wake| slot.when_ready(wake));
+            return Ok(());
+        }
+        self.park_turn(turn)
     }
 
     /// The rest of a dispatch dropped while parked (its session ended): its waiter is answered with the error now, and the
@@ -2419,7 +2487,7 @@ impl RuntimeKernel {
     fn lend_mailbox_turn(&self) {
         let (Some(pool), Some(index)) = (self.owners.get(), self.owner_index) else { return };
         let Some(mut turn) = MAILBOX_TURN.with(std::cell::Cell::get) else { return };
-        if !turn.parkable || turn.lent || turn.to != Some(index) || turn.pool != Arc::as_ptr(pool) as usize {
+        if !turn.parkable || turn.lent || turn.kind == MessageKind::Frame || turn.to != Some(index) || turn.pool != Arc::as_ptr(pool) as usize {
             return;
         }
         turn.lent = true;
@@ -2586,6 +2654,11 @@ impl RuntimeKernel {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
                 return Err(KernelError::NestedCrossing(edge));
             }
+            // P-058 L5: a frame's message calls the owner of the program's or another row's state its work reaches and
+            // parks on the call, giving its lane up; only a frame's own rows step in its turn.
+            if self.frame_turn_parks(&pool) {
+                return Ok(UnitOwner::Call(pool, owner));
+            }
         }
         if owner != here {
             if !self.viewer_waits() {
@@ -2661,15 +2734,20 @@ impl RuntimeKernel {
         self.on_session_kernel(pool) && !StepsInPlace::current() && self.lane.holder_here() == Some(false) && !self.on_seam() && !self.completion_turn_here(pool)
     }
 
-    /// Whether this thread runs a host's answer as this scheduler kernel's own mailbox message (P-058 slice 2).
+    /// Whether this thread runs a host's answer, or the rest of one, as this scheduler kernel's own mailbox message (P-058
+    /// slice 2, L3).
     fn completion_turn_here(&self, pool: &OwnerPool) -> bool {
-        self.owner_index.is_some_and(|index| COMPLETION_TURN.with(std::cell::Cell::get) == Some((pool as *const OwnerPool as usize, index)))
+        self.owner_index.is_some()
+            && MAILBOX_TURN.with(std::cell::Cell::get).is_some_and(|turn| turn.kind == MessageKind::Completion && turn.to == self.owner_index && turn.pool == pool as *const OwnerPool as usize)
     }
 
-    /// Whether a dispatch driven here that sent a unit to another owner waits for the reply with this kernel's lane given
-    /// up: a host's answer run as this kernel's message, outside what [`StepsInPlace`] marks (P-058 slice 2).
-    pub(crate) fn waits_on_calls_unlaned(&self) -> bool {
-        !StepsInPlace::current() && self.owners.get().is_some_and(|pool| self.completion_turn_here(pool))
+    /// Whether this thread runs a store frame's message as its outermost drive, which parks on a call it waits on
+    /// (P-058 L5): not a child run, not a dispatch nested in it.
+    fn frame_turn_parks(&self, pool: &OwnerPool) -> bool {
+        self.owner_index.is_some()
+            && !StepsInPlace::current()
+            && self.lane.holder_here() == Some(true)
+            && MAILBOX_TURN.with(std::cell::Cell::get).is_some_and(|turn| turn.kind == MessageKind::Frame && turn.parkable && turn.to == self.owner_index && turn.pool == pool as *const OwnerPool as usize)
     }
 
     fn on_session_kernel(&self, pool: &OwnerPool) -> bool {
@@ -2694,10 +2772,9 @@ impl RuntimeKernel {
     }
 
     /// Whether a unit of a dispatch driven here that must call another owner parks instead of waiting (P5-4): the drive
-    /// may park ([`Self::parks_here`]) or waits for its calls with its lane given up ([`Self::waits_on_calls_unlaned`]),
-    /// and nothing [`StepsInPlace`] marks runs.
+    /// may park ([`Self::parks_here`]) and nothing [`StepsInPlace`] marks runs.
     pub(crate) fn calls_park_here(&self) -> bool {
-        !StepsInPlace::current() && (self.parks_here() || self.waits_on_calls_unlaned())
+        !StepsInPlace::current() && self.parks_here()
     }
 
     /// This row kernel's turn on its own rows, held by a unit it was called for.
@@ -3431,7 +3508,7 @@ mod store_ask_frame_tests {
         let hold = row_kernel.hold_parked_owner(None);
         assert!(hold.as_ref().is_some_and(|hold| matches!(hold.hold, Hold::Row(index) if Some(index) == to)));
         assert_eq!(kernel.owner_hold_count(), 1);
-        let turn = YieldedTurn { continuation: kernel.idle_continuation(), held: Box::new(()), what: "held".into(), viewer: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0 };
+        let turn = YieldedTurn { continuation: kernel.idle_continuation(), held: Box::new(()), what: "held".into(), viewer: false, completion: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0 };
         pool.park(to, turn, &call);
         let runner = pool.runner.upgrade();
         assert_eq!(pool.runnable_at(to, &pool.mailbox(to).queue.lock().0, runner.as_ref()), None, "a message of a held kernel ran");

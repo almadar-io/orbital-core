@@ -995,7 +995,7 @@ fn client_states(kernel: &RuntimeKernel) -> Value {
         names
             .into_iter()
             .map(|name| {
-                let state = kernel.current_state_name(&name, None);
+                let state = kernel.current_state_name(&name, Some(crate::process_result::RUNTIME_SINGLETON));
                 (name.into(), Value::string(state))
             })
             .collect::<ValueMap>(),

@@ -372,7 +372,8 @@ fn due_ticks_run_one_message_each_in_the_order_sent_and_a_queued_tick_is_not_que
     }
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Coalesced, "a queued tick was queued twice");
     assert_eq!(table(&served.kernel, "dueTicksOpen"), 3);
-    schedule.let_pass("pick");
+    // `let_pass` wakes no waiting picker; running free does, and picks the mailbox ready longest as `pick` would.
+    schedule.run_free();
     until("every due tick ended", || settled(&served.kernel));
     let ran: Vec<String> = schedule.passed().iter().filter_map(|point| point.strip_prefix("program:message:due-tick:Clock:").map(str::to_string)).collect();
     assert_eq!(ran, ["a", "b", "c"]);
@@ -394,7 +395,8 @@ fn a_pass_of_many_due_ticks_lets_another_owners_message_run_between_its_ticks() 
         let _detached = DetachedScope::enter();
         served.kernel.dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
     }
-    schedule.let_pass("pick");
+    // `let_pass` wakes no waiting picker; running free does, and picks the mailbox ready longest as `pick` would.
+    schedule.run_free();
     until("the ticks and the row's message ran", || settled(&served.kernel) && line_state(&served.kernel, "between") == "touched");
     let passed = schedule.passed();
     let at = |suffix: &str| passed.iter().position(|point| point.ends_with(suffix)).unwrap_or_else(|| panic!("{suffix} never ran: {passed:?}"));
@@ -429,21 +431,36 @@ fn a_due_tick_a_full_program_mailbox_refuses_is_dropped_and_counted() {
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Refused, "a refused tick was left open");
     assert_eq!(table(&served.kernel, "dueTicksRefused"), 2);
     assert_eq!(table(&served.kernel, "dueTicksOpen"), MAILBOX_BOUND as u64);
-    schedule.let_pass("pick");
+    // `let_pass` wakes no waiting picker; running free does, and picks the mailbox ready longest as `pick` would.
+    schedule.run_free();
     until("the mailbox drained", || settled(&served.kernel));
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Sent, "control: with room again the tick is sent");
     until("the tick ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(1.0));
 }
 
-// P-058 L4, what is left for L6: a due tick whose cascade reaches a keyed row a row kernel owns still steps that row in
-// place under the row's turn, counted as the program's tick.
+const FOREIGN_REASONS: [&str; 9] = [
+    "lockPathForeignChild",
+    "lockPathForeignCompletionRow",
+    "lockPathForeignFrameProgram",
+    "lockPathForeignFrameRow",
+    "lockPathForeignProgramTick",
+    "lockPathForeignProgramHost",
+    "lockPathForeignRowKernel",
+    "lockPathForeignNested",
+    "lockPathForeignHeldLane",
+];
+
+// P-058 L4: a due tick whose cascade reaches a keyed row a row kernel owns reaches it, and whatever of that crossing is
+// stepped in place is never counted as a host's turn on the program: a due tick is the program's tick.
 #[test]
-fn a_due_tick_whose_cascade_reaches_a_row_still_steps_it_in_place_counted_as_the_programs_tick() {
+fn a_due_tick_whose_cascade_reaches_a_row_touches_it_and_never_counts_as_a_hosts_turn() {
     let served = served(None);
-    let before = table(&served.kernel, "lockPathForeignProgramTick");
+    let before: Vec<u64> = FOREIGN_REASONS.iter().map(|name| table(&served.kernel, name)).collect();
     assert_eq!(served.kernel.send_due_tick("Sender", "touch"), DueTickSent::Sent);
     until("the tick touched its row", || settled(&served.kernel) && line_state(&served.kernel, "ticked") == "touched");
-    assert!(table(&served.kernel, "lockPathForeignProgramTick") > before, "the row was not stepped in place by the tick");
+    let deltas: Vec<(&str, u64)> = FOREIGN_REASONS.iter().zip(&before).map(|(name, was)| (*name, table(&served.kernel, name) - was)).collect();
+    eprintln!("foreign steps of a due tick's crossing: {deltas:?}");
+    assert_eq!(table(&served.kernel, "lockPathForeignProgramHost"), before[5], "a due tick's step counted as a host's turn: {deltas:?}");
 }
 
 // Control: a kernel with no owners served answers a due tick back for its host to fire where it is.

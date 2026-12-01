@@ -33,6 +33,10 @@ pub const DEFAULT_MISFIT: &str = "ORB_LOAD_DEFAULT_MISFIT";
 /// A literal record handed to a closed record parameter with a field missing, undeclared or outside a closed set.
 pub const OPTION_SHAPE: &str = "ORB_LOAD_OPTION_SHAPE";
 
+/// The findings' own namespace, off by default: a sweep turns it on with
+/// `ALMADAR_LOG_LEVELS=almadar:runtime:load-check=debug`.
+pub const LOG_NS: &str = "almadar:runtime:load-check";
+
 /// A program refused at registration: its name and every finding of its check, in program order.
 #[derive(Debug, Clone)]
 pub struct LoadRefusal {
@@ -59,8 +63,8 @@ pub(super) struct LoadTally {
 }
 
 impl RuntimeKernel {
-    /// The check at load of `schema`, as `KernelConfig::load_check` says: off, reported (logged at warn, counted, the
-    /// program registers) or enforced (a program with a finding is refused and nothing of it is loaded).
+    /// The check at load of `schema`, as `KernelConfig::load_check` says: off, reported (counted, logged at debug in
+    /// [`LOG_NS`], the program registers) or enforced (a program with a finding is refused and nothing of it is loaded).
     pub(super) fn check_at_load(&self, schema: &OrbitalSchema) -> Result<(), KernelError> {
         let mode = self.config.load_check;
         if mode == LoadCheck::Off {
@@ -72,8 +76,8 @@ impl RuntimeKernel {
         self.registry.load_tally.micros.store(micros, Ordering::Relaxed);
         self.registry.load_tally.findings.fetch_add(findings.len() as u64, Ordering::Relaxed);
         for finding in &findings {
-            tracing::warn!(
-                target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+            tracing::debug!(
+                target: LOG_NS,
                 program = %schema.name,
                 code = %finding.code,
                 path = %finding.path,
@@ -361,11 +365,12 @@ impl<'a> Walk<'a> {
                 self.find(EFFECT_UNPARSEABLE, format!("{what} is not an effect the kernel can read; the step would skip it"));
                 return;
             }
-            Ok(Some(parsed)) => matches!(parsed, Effect::Custom { .. }),
+            Ok(Some(Effect::Custom { emit, .. })) => (true, emit.is_some()),
+            Ok(Some(_)) => (false, false),
         };
         if let SExpression::Array(items) = effect {
             if let Some(SExpression::String(head)) = items.first() {
-                self.call(head.as_str(), items, Some(custom));
+                self.call(head.as_str(), items, Some(custom.0), custom.1);
             }
         }
     }
@@ -377,7 +382,7 @@ impl<'a> Walk<'a> {
         match expr {
             SExpression::Array(items) => match items.first() {
                 None => {}
-                Some(SExpression::String(head)) => self.call(head.as_str(), items, None),
+                Some(SExpression::String(head)) => self.call(head.as_str(), items, None, false),
                 Some(_) => {
                     for (index, item) in items.iter().enumerate() {
                         self.within(Seg::Index(index), |walk| walk.expr(item));
@@ -394,8 +399,9 @@ impl<'a> Walk<'a> {
     }
 
     /// `items` headed by `op`: in an expression (`effect` is `None`) or as a leaf effect (`Some(custom)`, whether the
-    /// step reads it as a `Custom` effect rather than one it names).
-    fn call(&mut self, op: &'a str, items: &'a [SExpression], effect: Option<bool>) {
+    /// step reads it as a `Custom` effect rather than one it names). `options`: the last operand is the effect's own
+    /// options record, which the step takes `emit` and `key` off (`parse_effect`).
+    fn call(&mut self, op: &'a str, items: &'a [SExpression], effect: Option<bool>, options: bool) {
         let operands = &items[1..];
         if effect.is_none() && op == "concat" {
             self.find(HEAD_UNKNOWN, "`concat` is ambiguous and no operator: write `str/concat` or `array/concat`".to_string());
@@ -430,10 +436,28 @@ impl<'a> Walk<'a> {
             }
         }
         let signature = declared.map(Signature::of);
+        let last = operands.len().wrapping_sub(1);
         for (index, operand) in operands.iter().enumerate() {
-            self.within(Seg::Index(index + 1), |walk| {
-                walk.operand(op, signature.as_ref(), index, operand);
+            self.within(Seg::Index(index + 1), |walk| match operand {
+                SExpression::Object(fields) if options && index == last => {
+                    walk.effect_options(op, signature.as_ref(), index, fields);
+                }
+                _ => walk.operand(op, signature.as_ref(), index, operand),
             });
+        }
+    }
+
+    /// An effect's trailing options record: what remains once `emit` and `key` are taken off is, when anything
+    /// remains, the operand the step hands the operator at `index`.
+    fn effect_options(&mut self, op: &str, signature: Option<&Signature<'static>>, index: usize, fields: &'a orbital_core_base::schema::sexpr::SObject) {
+        let rest = || fields.iter().filter(|(key, _)| key.as_str() != "emit" && key.as_str() != "key").map(|(key, value)| (key.as_str(), value));
+        if let (Some(signature), Some(_)) = (signature, rest().next()) {
+            if matches!(signature.formal(index), Some(OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { .. }))) {
+                self.literal_record(op, signature, index, rest());
+            }
+        }
+        for (key, value) in fields.iter() {
+            self.within(Seg::Key(key.as_str()), |walk| walk.expr(value));
         }
     }
 
@@ -458,7 +482,7 @@ impl<'a> Walk<'a> {
             }
             Some(OperatorTypeRef::Tagged(K::Object { .. })) => {
                 if let (SExpression::Object(fields), Some(signature)) = (operand, signature) {
-                    self.literal_record(op, signature, index, fields);
+                    self.literal_record(op, signature, index, fields.iter().map(|(key, value)| (key.as_str(), value)));
                 }
                 self.expr(operand);
             }
@@ -491,9 +515,14 @@ impl<'a> Walk<'a> {
 
     /// A literal record at a record parameter the table declares closed (`bind_shape_literal`, the checker's own field
     /// check, over what is known without evaluating: each field's name, and the text of a literal string).
-    fn literal_record(&mut self, op: &str, signature: &Signature<'static>, index: usize, fields: &orbital_core_base::schema::sexpr::SObject) {
+    fn literal_record<'f>(
+        &mut self,
+        op: &str,
+        signature: &Signature<'static>,
+        index: usize,
+        fields: impl Iterator<Item = (&'f str, &'f SExpression)>,
+    ) {
         let actuals: Vec<(String, Actual<'_>)> = fields
-            .iter()
             .map(|(key, value)| {
                 let text = value.as_str().filter(|text| !text.starts_with('@')).map(str::to_string);
                 (key.to_string(), Actual { known: None, text, texts: None, lambda: None })

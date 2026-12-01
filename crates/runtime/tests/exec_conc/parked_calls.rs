@@ -1009,7 +1009,7 @@ fn called_store_program() -> OrbitalSchema {
               "emits": [{ "event": "PEEK", "scope": "external" }, { "event": "BUMP", "scope": "external" }],
               "listens": [{ "event": "PEEKED", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Peeker" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                  { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["emit", "PEEK", {}]] },
+                  { "from": "idle", "to": "idle", "event": "ASKPEEK", "effects": [["emit", "PEEK", {}]] },
                   { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "BUMP", {}]] },
                   { "from": "idle", "to": "idle", "event": "SAW", "effects": [["set", "@entity.seen", "@payload.outcome"]] }] } }],
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
@@ -1073,7 +1073,7 @@ fn on_one_picking_thread_a_called_unit_that_reads_a_store_parks_and_the_programs
     schedule.run_free();
     ended(&begin_call(&served.kernel, "warm-l2", "HIT", json!({})), "the warm-up");
     let parks = table(&served.kernel, "parksOnStoreCalls");
-    let peek = begin_call(&served.kernel, "peek-a", "PEEK", json!({}));
+    let peek = begin_call(&served.kernel, "peek-a", "ASKPEEK", json!({}));
     until("the called unit is parked on its store call, holding the program, and its caller on the call", || {
         table(&served.kernel, "parkedCalls") == 2 && table(&served.kernel, "parksOnStoreCalls") == parks + 1 && table(&served.kernel, "ownersHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
     });
@@ -1086,8 +1086,11 @@ fn on_one_picking_thread_a_called_unit_that_reads_a_store_parks_and_the_programs
     assert!(sent);
     let parked = outcomes.unwrap_or_else(|error| panic!("the parked peek failed: {error}"));
     assert_eq!(peeked(&parked), Some("seen".to_string()));
-    let twin = call_in_place_on(&served, "peek-twin", "PEEK");
-    assert_eq!(steps_of(&parked), steps_of(&twin), "the parked call differs from the same call waited out in place");
+    let twin = call_in_place_on(&served, "peek-twin", "ASKPEEK");
+    let named = |outcomes: &DispatchOutcomes| -> Vec<(String, String, String, String)> {
+        outcomes.iter().map(|(name, step)| (name.clone(), step.event.clone().unwrap_or_default(), step.previous_state.clone(), step.new_state.clone())).collect()
+    };
+    assert_eq!(named(&parked), named(&twin), "the parked call differs from the same call waited out in place");
     nothing_left(&served.kernel, "the parked peek ended");
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
     assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked unit was resumed before its reply landed");
@@ -1127,9 +1130,9 @@ fn a_call_to_the_instance_a_parked_called_unit_holds_waits_for_its_rest() {
     served.kernel.follow_schedule(schedule.clone(), "program");
     schedule.run_free();
     ended(&begin_call(&served.kernel, "warm-h", "HIT", json!({})), "the warm-up");
-    let first = begin_call(&served.kernel, "hold-a", "PEEK", json!({}));
+    let first = begin_call(&served.kernel, "hold-a", "ASKPEEK", json!({}));
     until("the first peek's unit is parked on its store call", || table(&served.kernel, "parkedCalls") == 2 && served.asked.lock().unwrap().len() == 1);
-    let second = begin_call(&served.kernel, "hold-b", "PEEK", json!({}));
+    let second = begin_call(&served.kernel, "hold-b", "ASKPEEK", json!({}));
     until("the second peek is parked on its call", || table(&served.kernel, "parkedOwnerCalls") == 2);
     assert_eq!(calls_to(&schedule, "program:message:call:Peeker:PEEK"), 1, "a call to the held instance ran while its unit was parked: {:?}", schedule.passed());
     let begun = [first, second];
@@ -1152,7 +1155,7 @@ fn a_parked_called_unit_whose_store_driver_crashes_answers_its_caller_with_the_f
     let served = served_for(called_store_program());
     ended(&begin_call(&served.kernel, "warm-cc", "HIT", json!({})), "the warm-up");
     served.crash.store(true, Ordering::SeqCst);
-    let peek = begin_call(&served.kernel, "crash-peek", "PEEK", json!({}));
+    let peek = begin_call(&served.kernel, "crash-peek", "ASKPEEK", json!({}));
     until("the called unit is parked and its driver is inside its ask", || table(&served.kernel, "parkedCalls") == 2 && served.asked.lock().unwrap().len() == 1);
     served.crash_gate.open();
     let (sent, result) = peek.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller heard nothing within {BOUND:?} of its callee's driver crashing"));
@@ -1166,21 +1169,24 @@ fn a_parked_called_unit_whose_store_driver_crashes_answers_its_caller_with_the_f
 }
 
 // P-058 L2, failure twin: the caller's session ends while its callee is parked. The caller's waiter hears the error at
-// once, the callee (which steps for that session) is dropped with it and gives its owner and instance back, and once the
-// driver answers nothing is left; the next call to the same instance runs.
+// once. The callee steps the program's state for that viewer, not the session's, so it finishes its store read: once
+// the driver answers it gives its owner and instance back and nothing is left; the next call to the same instance runs.
 #[test]
 fn a_callers_session_ended_while_its_callee_is_parked_drops_both_and_frees_the_instance() {
     let served = served_for(called_store_program());
     ended(&begin_call(&served.kernel, "warm-e", "HIT", json!({})), "the warm-up");
-    let peek = begin_call(&served.kernel, "ending-peek", "PEEK", json!({}));
+    let peek = begin_call(&served.kernel, "ending-peek", "ASKPEEK", json!({}));
     until("the called unit is parked", || table(&served.kernel, "parkedCalls") == 2 && served.asked.lock().unwrap().len() == 1);
     served.kernel.free_session("ending-peek");
     let (sent, result) = peek.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller's waiter heard nothing within {BOUND:?} of its session's end"));
     assert!(sent);
     assert!(result.is_err(), "a dispatch whose session ended while its callee was parked answered {result:?}");
-    until("the callee gave its owner back", || table(&served.kernel, "ownersHeldByParks") == 0 && table(&served.kernel, "sessionsWaitingOnCalls") == 0);
-    complete_asks_until(&served, "the driver answered and the call's frame ended", || left_over(&served.kernel).is_empty());
-    let next = begin_call(&served.kernel, "after-peek", "PEEK", json!({}));
+    until("the caller's session turn was given back", || table(&served.kernel, "sessionsWaitingOnCalls") == 0);
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 1, "the callee let go of the program before its store read was answered");
+    complete_asks_until(&served, "the driver answered, the callee gave its owner back and the call's frame ended", || {
+        left_over(&served.kernel).is_empty() && table(&served.kernel, "ownersHeldByParks") == 0
+    });
+    let next = begin_call(&served.kernel, "after-peek", "ASKPEEK", json!({}));
     let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None]);
     complete_asks_until(&served, "the next peek ended", || collect(std::slice::from_ref(&next), &results));
     let (_, outcomes) = results.into_inner().unwrap().remove(0).expect("the next peek ended");
@@ -1246,5 +1252,456 @@ fn a_store_frame_that_reaches_the_row_its_parked_caller_holds_is_refused_naming_
     let error = result.expect_err("the store frame reaching its waiter's row was not refused");
     assert!(error.contains("store ask") && error.contains("Line"), "the refusal does not name the store edge: {error}");
     nothing_left(&served.kernel, "the refused frame");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L3: a host's answer's route parks, and the undo of a failed success step does not span the park blindly.
+
+/// The program's singleton `Keeper` asks a keyed `os/wait` on `KICK`. Its answer's success route `KW` writes `n` and reads
+/// the store-bound `Ticket` t1; the read's success step `KREAD` throws, so the route goes on to its failure route `KF`. A
+/// viewer's `POKE_KEEPER` has `Keeper` count a poke, from whatever state it waits in.
+fn route_program() -> OrbitalSchema {
+    routes(false)
+}
+
+/// [`route_program`]; `hopping`: the driver's read first sends `HOP` to the keyed `Hop` row of its own frame, which tells
+/// `Keeper` (`HOPPED`), so the frame's work reaches the instance whose route waits on it.
+fn routes(hopping: bool) -> OrbitalSchema {
+    let poked = |state: &str| json!({ "from": state, "to": state, "event": "POKED", "effects": [["set", "@entity.pokes", ["+", "@entity.pokes", 1]]] });
+    let hopped = |state: &str| json!({ "from": state, "to": state, "event": "HOPPED" });
+    let failed = |state: &str| json!({ "from": state, "to": "failed", "event": "KF" });
+    let key = json!([{ "name": "key", "type": "string" }]);
+    let read: serde_json::Value = if hopping {
+        json!([["emit", "HOP", { "key": "@payload.key" }], ["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]])
+    } else {
+        json!([["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]])
+    };
+    from_json_value(&json!({ "name": "parked-routes", "typeContractVersion": 1, "orbitals": [
+        { "name": "Side",
+          "entity": { "name": "Hopper", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Hop", "linkedEntity": "Hopper",
+              "emits": [{ "event": "HOPPED", "scope": "external" }],
+              "listens": [{ "event": "HOP", "triggers": "HOP", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Rows", "trait": "RowsDriver" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "HOP", "effects": [["emit", "HOPPED", {}]] }] } }],
+          "pages": [{ "name": "Side", "path": "", "protocol": "boot", "traits": [{ "ref": "Hop" }] }] },
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "POKE", "scope": "external" }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "POKE_KEEPER", "effects": [["emit", "POKE", {}]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }, { "name": "pokes", "type": "number", "default": 0 }] },
+          "traits": [{ "name": "Keeper", "linkedEntity": "Job",
+              "listens": [
+                  { "event": "POKE", "triggers": "POKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
+                  { "event": "HOPPED", "triggers": "HOPPED", "source": { "kind": "orbital", "orbital": "Side", "trait": "Hop" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "reading" }, { "name": "done" }, { "name": "failed" }], "transitions": [
+                  { "from": "idle", "to": "waiting", "event": "KICK", "effects": [["os/wait", 7, { "key": "kw", "emit": { "success": "KW", "failure": "KF" } }]] },
+                  { "from": "waiting", "to": "reading", "event": "KW", "effects": [["set", "@entity.n", 5], ["fetch", "Ticket", { "id": "t1", "emit": { "success": "KREAD", "failure": "KUNREAD" } }]] },
+                  { "from": "reading", "to": "done", "event": "KREAD", "effects": [["set", "@entity.n", ["+", 1, "x"]]] },
+                  { "from": "reading", "to": "done", "event": "KUNREAD" },
+                  failed("waiting"), failed("reading"), failed("done"),
+                  poked("waiting"), poked("reading"), poked("done"), poked("failed"),
+                  hopped("waiting"), hopped("reading")] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Keeper" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "emits": [{ "event": "HOP", "scope": "external", "payloadSchema": key }],
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": read },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+          "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// `Keeper`'s `KICK` driven by a host's thread as the program's own work, then its keyed ask answered: its answer runs as
+/// the program's mailbox message, whose route parks on its store read.
+fn kick_and_answer(served: &Served) {
+    {
+        let scope = served.sink.begin_dispatch();
+        let ask = |request: &IoRequest| scope.answer(&*served.answer, request);
+        let started = served.kernel.start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
+        drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
+    }
+    let (key, site) = served.asked.lock().unwrap().first().cloned().expect("KICK deferred its ask");
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+    until("the answer's route is parked on its store read, holding the program", || {
+        table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "ownersHeldByParks") == 1 && served.asked.lock().unwrap().len() == 2
+    });
+}
+
+/// Complete the driver's asks, each once, from the second the host was given, until `done`.
+fn complete_driver_asks(served: &Served, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + BOUND;
+    let mut completed = 1;
+    while !done() {
+        let fresh: Vec<(String, CallSite)> = served.asked.lock().unwrap()[completed..].to_vec();
+        for (key, site) in fresh {
+            let sink = Arc::clone(&served.sink);
+            std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+            completed += 1;
+        }
+        assert!(Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn keeper(served: &Served) -> (String, serde_json::Value, serde_json::Value) {
+    let snapshot = served.kernel.snapshot_trait("Keeper", None);
+    let entity = serde_json::to_value(&snapshot.entity).unwrap();
+    (snapshot.state, entity["n"].clone(), entity["pokes"].clone())
+}
+
+// P-058 L3, control: an answer's route that parks on its store read and whose success step throws is undone and routed
+// to its failure route, as the route driven whole is (G-STD-360): `n`, written by the step, is back to what it was.
+#[test]
+fn a_parked_answers_route_whose_success_step_throws_is_undone_and_takes_its_failure_route() {
+    let served = served_for(route_program());
+    // `KICK` writes no field: the instance's frame before the route is its frame now (its fields read their defaults).
+    let (_, n, pokes) = keeper(&served);
+    kick_and_answer(&served);
+    assert_eq!(table(&served.kernel, "parksOnStoreCalls"), 1, "the answer's route did not park on its store read");
+    complete_driver_asks(&served, "the route ended", || report_of(&served, "KF").is_some());
+    assert!(report_of(&served, "KF").unwrap().is_ok(), "the failure route failed: {:?}", report_of(&served, "KF"));
+    assert_eq!(keeper(&served), ("failed".to_string(), n, pokes), "the failed success step was not undone");
+    nothing_left(&served.kernel, "the route ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L3 (coordinator ruling 2026-12-01, replacing the version-check test that let a call step the parked instance):
+// a route parked on its store read holds its site instance, as a parked called unit holds its own. A viewer's call to
+// that instance waits for the route's rest; the route's failed success step is undone and its failure route runs as
+// unparked, nothing superseded; then the call runs.
+#[test]
+fn a_call_to_the_instance_a_parked_answers_route_holds_waits_for_the_routes_rest() {
+    let served = served_for(route_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    let (_, n, _) = keeper(&served);
+    kick_and_answer(&served);
+    poke_waits_for_the_route(&served, &schedule);
+    assert!(report_of(&served, "KF").unwrap().is_ok(), "the failure route failed: {:?}", report_of(&served, "KF"));
+    let (state, after, pokes) = keeper(&served);
+    assert_eq!((state.as_str(), after), ("failed", n), "the route did not end as unparked: undone, then its failure route");
+    assert_eq!(pokes, json!(1.0), "the waiting call did not run after the route");
+    nothing_left(&served.kernel, "the route and the call ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+/// A viewer's poke of `Keeper`, sent while its answer's route is parked: it waits for the route's rest and runs after
+/// the route has ended, which the driver's answers let it do.
+fn poke_waits_for_the_route(served: &Served, schedule: &Schedule) {
+    let poke = begin_call(&served.kernel, "poker", "POKE_KEEPER", json!({}));
+    until("the viewer's dispatch is parked on its call to the route's instance", || table(&served.kernel, "parkedOwnerCalls") == 1);
+    assert_eq!(calls_to(schedule, "program:message:call:Keeper:POKED"), 0, "a call to the instance the parked route holds ran: {:?}", schedule.passed());
+    assert_eq!(keeper(served).2, serde_json::Value::Null, "the parked route's instance was stepped by the call");
+    complete_driver_asks(served, "the route ended", || report_of(served, "KF").is_some() || report_of(served, "KW").is_some());
+    ended(&poke, "the viewer's call to the route's instance");
+    let passed = schedule.passed();
+    let called = passed.iter().position(|p| p == "program:message:call:Keeper:POKED").expect("the call ran");
+    let resumed = passed.iter().rposition(|p| p.starts_with("program:message:continue:completion:Keeper:")).expect("the route resumed as the program's message");
+    assert!(resumed < called, "the call ran before the route's rest: {passed:?}");
+}
+
+/// [`route_program`] with `KW`'s store read keyed by the instance's `tag` (`t1`), which a poke moves to `t2`.
+fn drifting_route_program() -> OrbitalSchema {
+    let poked = |state: &str| json!({ "from": state, "to": state, "event": "POKED", "effects": [["set", "@entity.pokes", ["+", "@entity.pokes", 1]], ["set", "@entity.tag", "t2"]] });
+    let failed = |state: &str| json!({ "from": state, "to": "failed", "event": "KF" });
+    from_json_value(&json!({ "name": "parked-routes-drifting", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "POKE", "scope": "external" }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "POKE_KEEPER", "effects": [["emit", "POKE", {}]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }, { "name": "pokes", "type": "number", "default": 0 }, { "name": "tag", "type": "string", "default": "t1" }] },
+          "traits": [{ "name": "Keeper", "linkedEntity": "Job",
+              "listens": [{ "event": "POKE", "triggers": "POKED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "reading" }, { "name": "done" }, { "name": "failed" }], "transitions": [
+                  { "from": "idle", "to": "waiting", "event": "KICK", "effects": [["os/wait", 7, { "key": "kw", "emit": { "success": "KW", "failure": "KF" } }]] },
+                  { "from": "waiting", "to": "reading", "event": "KW", "effects": [["set", "@entity.n", 5], ["fetch", "Ticket", { "id": "@entity.tag", "emit": { "success": "KREAD", "failure": "KUNREAD" } }]] },
+                  { "from": "reading", "to": "done", "event": "KREAD", "effects": [["set", "@entity.n", ["+", 1, "x"]]] },
+                  { "from": "reading", "to": "done", "event": "KUNREAD" },
+                  failed("waiting"), failed("reading"), failed("done"),
+                  poked("waiting"), poked("reading"), poked("done"), poked("failed")] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Keeper" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+          "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+// P-058 L3 (coordinator ruling 2026-12-01): the replay of a parked route's step reads its instance as it is at the
+// resume, so a call that moved the field the step's store read is keyed by would make the replay ask for another row
+// than the one answered (a resume error, neither route). The route's park holds its instance: the call waits, the route
+// ends on the route it takes unparked (its success step throws: its failure route), and then the call runs.
+#[test]
+fn a_parked_answers_route_whose_instance_a_call_would_move_ends_on_its_route_and_then_the_call_runs() {
+    let served = served_for(drifting_route_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    kick_and_answer(&served);
+    poke_waits_for_the_route(&served, &schedule);
+    assert!(report_of(&served, "KW").is_none(), "the parked route's replay diverged: {:?}", report_of(&served, "KW"));
+    assert!(report_of(&served, "KF").is_some_and(|result| result.is_ok()), "the route did not end on its failure route: {:?}", report_of(&served, "KF"));
+    let snapshot = served.kernel.snapshot_trait("Keeper", None);
+    let entity = serde_json::to_value(&snapshot.entity).unwrap();
+    assert_eq!((snapshot.state.as_str(), entity["pokes"].clone(), entity["tag"].clone()), ("failed", json!(1.0), json!("t2")), "the call did not run after the route");
+    nothing_left(&served.kernel, "the route and the call ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L3, cycle 4 through a route: an answer's route parked on its store read holds its site instance, and the frame
+// of that very store call reaches the instance (the driver's `HOP` to a row of its frame tells `Keeper`). No park breaks
+// the wait, so the frame's step is refused naming the store edge, and the route ends with that refusal.
+#[test]
+fn a_store_frame_that_reaches_the_instance_its_parked_route_holds_is_refused_naming_the_store_edge() {
+    let served = served_for(routes(true));
+    // One picking thread: the frame's pass runs only once the route's turn has ended, parked.
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    {
+        let scope = served.sink.begin_dispatch();
+        let ask = |request: &IoRequest| scope.answer(&*served.answer, request);
+        let started = served.kernel.start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
+        drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
+    }
+    let (key, site) = served.asked.lock().unwrap().first().cloned().expect("KICK deferred its ask");
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+    complete_driver_asks(&served, "the route ended and its frame's ask with it", || report_of(&served, "KW").is_some() && left_over(&served.kernel).is_empty());
+    let error = report_of(&served, "KW").unwrap().expect_err("the store frame reaching its waiting route's instance was not refused");
+    assert!(error.contains("store ask") && error.contains("Keeper"), "the refusal does not name the store edge: {error}");
+    assert!(report_of(&served, "KF").is_none(), "the route went on to its failure route: {:?}", report_of(&served, "KF"));
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L5: a store driver's pass is the program's own work. Its frame's message calls the owner of the program state
+// its work reaches, parks on that call holding only its frame, and steps only the frame's own rows in its turn.
+
+/// A viewer's `View` sends `PEEK` to the program's singleton `Peeker`, which reads the `Rows`-stored `Ticket` t1. The
+/// `Rows` driver's read sends `HOP` to the keyed `Hop` row of its own frame, which tells the program's singleton `Audit`
+/// (`HOPPED`); `Audit` reads the `Plain`-stored `Card` c1 and then counts a hop. Both drivers answer once their keyed
+/// `os/wait` completes. `peeker_hears_hops`: `Peeker` hears `HOPPED` too, so the frame its parked unit waits on reaches it.
+fn audited_program(peeker_hears_hops: bool) -> OrbitalSchema {
+    let outcome = json!([{ "name": "outcome", "type": "string" }]);
+    let key = json!([{ "name": "key", "type": "string" }]);
+    let mut peeker_listens = vec![json!({ "event": "PEEK", "triggers": "PEEK", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } })];
+    if peeker_hears_hops {
+        peeker_listens.push(json!({ "event": "HOPPED", "triggers": "HOPPED", "source": { "kind": "orbital", "orbital": "Side", "trait": "Hop" } }));
+    }
+    let driver = |name: &str, entity: &str, read: serde_json::Value, row: &str| json!({ "name": name,
+        "entity": { "name": entity, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": format!("{name}Driver"), "linkedEntity": entity,
+            "emits": [{ "event": "HOP", "scope": "external", "payloadSchema": key }],
+            "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                "transitions": [
+                    { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": read },
+                    { "from": "ready", "to": "ready", "event": "WAITED",
+                      "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": row, "title": "from the driver" } }]] },
+                    { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                      "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+        "pages": [{ "name": name, "path": "", "protocol": "boot", "traits": [{ "ref": format!("{name}Driver") }] }] });
+    let wait = json!(["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]);
+    from_json_value(&json!({ "name": "frame-calls", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Cards",
+          "entity": { "name": "Card", "persistence": "persistent", "store": "Plain",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string", "default": "" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "PEEK", "scope": "external" }],
+              "listens": [{ "event": "PEEKED", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Peeker" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "ASKPEEK", "effects": [["emit", "PEEK", {}]] },
+                  { "from": "idle", "to": "idle", "event": "SAW", "effects": [["set", "@entity.seen", "@payload.outcome"]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Peeker", "linkedEntity": "Job",
+              "emits": [{ "event": "PEEKED", "scope": "external", "payloadSchema": outcome }],
+              "listens": peeker_listens,
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "PEEKED", { "outcome": "seen" }]] },
+                  { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "PEEKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] },
+                  { "from": "idle", "to": "idle", "event": "HOPPED" }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }] }] },
+        { "name": "Ledger",
+          "entity": { "name": "Tally", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hops", "type": "number", "default": 0 }] },
+          "traits": [{ "name": "Audit", "linkedEntity": "Tally",
+              "listens": [{ "event": "HOPPED", "triggers": "HOPPED", "source": { "kind": "orbital", "orbital": "Side", "trait": "Hop" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "HOPPED", "effects": [["fetch", "Card", { "id": "c1", "emit": { "success": "TALLIED", "failure": "TALLIED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "TALLIED", "effects": [["set", "@entity.hops", ["+", "@entity.hops", 1]]] }] } }],
+          "pages": [{ "name": "Ledger", "path": "", "protocol": "boot", "traits": [{ "ref": "Audit" }] }] },
+        { "name": "Side",
+          "entity": { "name": "Hopper", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Hop", "linkedEntity": "Hopper",
+              "emits": [{ "event": "HOPPED", "scope": "external" }],
+              "listens": [{ "event": "HOP", "triggers": "HOP", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Rows", "trait": "RowsDriver" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "HOP", "effects": [["emit", "HOPPED", {}]] }] } }],
+          "pages": [{ "name": "Side", "path": "", "protocol": "boot", "traits": [{ "ref": "Hop" }] }] },
+        driver("Rows", "Mirror", json!([["emit", "HOP", { "key": "@payload.key" }], wait.clone()]), "t1"),
+        driver("Plain", "PlainMirror", json!([wait]), "c1")
+    ] }))
+    .unwrap()
+}
+
+fn hops(kernel: &RuntimeKernel) -> serde_json::Value {
+    serde_json::to_value(&kernel.snapshot_trait("Audit", None).entity).unwrap()["hops"].clone()
+}
+
+/// One picking thread runs every mailbox, left to run freely: its points record the order.
+fn picking(served: &Served) -> Arc<Schedule> {
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    schedule
+}
+
+/// The peek `begun`, once every driver ask was completed as it came.
+fn peek_ended(served: &Served, begun: Receiver<Begun>) -> Result<DispatchOutcomes, String> {
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None]);
+    complete_asks_until(served, "the peek ended", || collect(std::slice::from_ref(&begun), &results));
+    let (sent, outcomes) = results.into_inner().unwrap().remove(0).expect("the peek ended");
+    assert!(sent);
+    outcomes
+}
+
+// P-058 L5, the earlier implementer's deadlock made a scenario (decided by the schedule: every mailbox on one picking
+// thread). A viewer's call to the program's singleton `Peeker` parks on its store read; its driver's pass reaches the
+// program's `Audit`, which reads a store in turn. The frame's message calls the program for it and parks, so the
+// program's mailbox runs the call; nothing steps the program's state in place, and the peek completes with `Audit`
+// having counted the hop once. Control: the frame's own `Hop` row steps in the frame's turn, never called.
+#[test]
+fn a_store_frame_whose_work_reaches_the_program_calls_it_and_the_viewers_call_completes() {
+    let served = served_for(audited_program(false));
+    let schedule = picking(&served);
+    let (frame_program, frame_row, owner_parks) = (table(&served.kernel, "lockPathForeignFrameProgram"), table(&served.kernel, "lockPathForeignFrameRow"), table(&served.kernel, "parksOnOwnerCalls"));
+    let outcomes = peek_ended(&served, begin_call(&served.kernel, "audit-a", "ASKPEEK", json!({}))).unwrap_or_else(|error| panic!("the peek failed: {error}"));
+    assert_eq!(peeked(&outcomes), Some("seen".to_string()));
+    assert_eq!(hops(&served.kernel), json!(1.0), "the driver's work did not reach the program's Audit once");
+    assert_eq!(table(&served.kernel, "lockPathForeignFrameProgram"), frame_program, "a store frame stepped the program's state in place");
+    assert_eq!(table(&served.kernel, "lockPathForeignFrameRow"), frame_row, "a store frame stepped another owner's row in place");
+    assert!(table(&served.kernel, "parksOnOwnerCalls") >= owner_parks + 2, "the frame's message did not park on its call to the program");
+    assert!(schedule.passed().iter().any(|p| p == "program:message:call:Audit:HOPPED"), "the frame did not call the program: {:?}", schedule.passed());
+    assert!(!schedule.passed().iter().any(|p| p.ends_with(":message:call:Hop:HOP")), "the frame's own row was called, not stepped in its turn");
+    nothing_left(&served.kernel, "the peek ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L5, failure twin: the driver crashes in the pass whose work would call the program. The viewer's peek ends with
+// the crash, as waiting in place does; the program's `Audit` was never reached, and nothing is left, the frame's mailbox
+// included.
+#[test]
+fn a_store_driver_that_crashes_in_a_pass_that_would_call_the_program_fails_the_peek_and_leaves_nothing() {
+    let served = served_for(audited_program(false));
+    served.crash.store(true, Ordering::SeqCst);
+    let peek = begin_call(&served.kernel, "crash-audit", "ASKPEEK", json!({}));
+    until("the driver is inside its ask", || served.asked.lock().unwrap().len() == 1);
+    served.crash_gate.open();
+    let (sent, result) = peek.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller heard nothing within {BOUND:?} of its driver crashing"));
+    assert!(sent);
+    assert!(
+        result.as_ref().is_err_and(|error| error.contains("crashed")) || result.as_ref().is_ok_and(|outcomes| peeked(outcomes).is_some_and(|outcome| outcome.contains("crashed"))),
+        "{result:?}"
+    );
+    nothing_left(&served.kernel, "the driver crashed");
+    assert_eq!(hops(&served.kernel), serde_json::Value::Null, "the crashed pass reached the program");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L5, failure twin: the asker's session ends while the frame is parked on its call to the program (held there by
+// `Audit`'s own store read). The asker's waiter hears the error at once; the frame is the program's work, not the
+// session's, so it is not dropped: once the drivers answer, `Audit` counts the hop, the frame's pass ends and its call
+// with it, and nothing is left.
+#[test]
+fn a_frame_parked_on_its_call_to_the_program_outlives_its_askers_session() {
+    let served = served_for(audited_program(false));
+    let peek = begin_call(&served.kernel, "ending-audit", "ASKPEEK", json!({}));
+    until("the frame is parked on its call and Audit on its own store read", || {
+        served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("frame:") && what.ends_with(":Audit:HOPPED"))
+    });
+    served.kernel.free_session("ending-audit");
+    let (sent, result) = peek.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the caller's waiter heard nothing within {BOUND:?} of its session's end"));
+    assert!(sent);
+    assert!(result.is_err(), "a dispatch whose session ended while it was parked answered {result:?}");
+    complete_asks_until(&served, "the parked frame went on and ended", || hops(&served.kernel) == json!(1.0) && left_over(&served.kernel).is_empty());
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L5, failure twin: the program is registered again while a frame is parked on its call to the program. The peek
+// still ends, with the reply or a failure, never a hang, and nothing is left.
+#[test]
+fn a_frame_parked_on_its_call_to_the_program_while_the_driver_is_registered_again_still_ends() {
+    let served = served_for(audited_program(false));
+    let peek = begin_call(&served.kernel, "reloaded-audit", "ASKPEEK", json!({}));
+    until("the frame is parked on its call and Audit on its own store read", || {
+        served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("frame:") && what.ends_with(":Audit:HOPPED"))
+    });
+    served.kernel.register_schema(audited_program(false)).expect("the program registered again");
+    let _ = peek_ended(&served, peek);
+    nothing_left(&served.kernel, "the peek ended");
+    assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
+}
+
+// P-058 L5, cycle 4 through a frame onto the program: `Peeker`'s called unit is parked on its store read, holding its
+// instance, and that read's frame reaches `Peeker` (`HOPPED`). No park breaks the wait, so the frame's step is refused
+// naming the store edge, and the caller hears the refusal.
+#[test]
+fn a_store_frame_that_reaches_the_program_instance_its_parked_caller_holds_is_refused_naming_the_store_edge() {
+    let served = served_for(audited_program(true));
+    let _schedule = picking(&served);
+    let result = peek_ended(&served, begin_call(&served.kernel, "cycle-audit", "ASKPEEK", json!({})));
+    let error = result.expect_err("the store frame reaching its waiter's instance was not refused");
+    assert!(error.contains("store ask") && error.contains("Peeker"), "the refusal does not name the store edge: {error}");
+    complete_asks_until(&served, "the refused frame's asks ended", || left_over(&served.kernel).is_empty());
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
 }

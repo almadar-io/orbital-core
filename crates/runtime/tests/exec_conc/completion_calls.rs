@@ -359,3 +359,58 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
     assert_eq!(foreign_steps(&served.kernel), before);
     until("nothing is kept", || at_baseline(&served.kernel));
 }
+
+// P-058 L3: a host's answer run as its owner's mailbox message parks on the calls it waits on.
+
+/// Every mailbox of `kernel`'s program on one picking thread: a turn that held it while it waited on another mailbox's
+/// message would never be answered.
+fn picking(kernel: &RuntimeKernel) -> Arc<Schedule> {
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    schedule
+}
+
+// P-058 L3, decided by the schedule: a viewer's answer on its session kernel calls the keyed row and the program's
+// singleton on the one picking thread. It parks on each call instead of holding the thread the callees' mailboxes need,
+// and what it did is what one kernel stepping the same units in place does.
+#[test]
+fn on_one_picking_thread_a_viewers_answer_parks_on_its_calls_to_the_row_and_the_singleton() {
+    let served = host(true);
+    let _schedule = picking(&served.kernel);
+    let asked = ask(&served, Some("s1"), "View", "ASK", json!({}));
+    let parks = table(&served.kernel, "parksOnOwnerCalls");
+    let ran = answer_and_wait(&served, asked);
+    assert!(ran.1.is_ok(), "the answer failed: {ran:?}");
+    assert!(table(&served.kernel, "parksOnOwnerCalls") > parks, "the answer waited on its calls in place");
+    until("every call is answered and nothing is kept", || at_baseline(&served.kernel));
+    let twin = host(false);
+    let twin_ran = answer_and_wait(&twin, ask(&twin, Some("s1"), "View", "ASK", json!({})));
+    assert_eq!(ran, twin_ran, "the parked answer's steps differ from one kernel stepping them in place");
+    for kernel in [&served.kernel, &twin.kernel] {
+        assert_eq!(field(kernel, None, "Line", Some("k1"), "sum"), json!(6.0));
+        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1.0));
+        assert_eq!(field(kernel, Some("s1"), "View", None, "seen"), json!(6.0), "the viewer saw what the row reported");
+    }
+}
+
+// P-058 L3, decided by the schedule: a row's answer on its row kernel calls the program's singleton on the one picking
+// thread and parks on the call; what it did is what the in-place twin does.
+#[test]
+fn on_one_picking_thread_a_rows_answer_parks_on_its_call_to_the_programs_singleton() {
+    let served = host(true);
+    let _schedule = picking(&served.kernel);
+    let asked = ask(&served, Some("s1"), "View", "ASKROW", json!({ "key": "k5" }));
+    let parks = table(&served.kernel, "parksOnOwnerCalls");
+    let ran = answer_and_wait(&served, asked);
+    assert!(ran.1.is_ok(), "the answer failed: {ran:?}");
+    assert!(table(&served.kernel, "parksOnOwnerCalls") > parks, "the row's answer waited on its call in place");
+    until("every call is answered and nothing is kept", || at_baseline(&served.kernel));
+    let twin = host(false);
+    let twin_ran = answer_and_wait(&twin, ask(&twin, Some("s1"), "View", "ASKROW", json!({ "key": "k5" })));
+    assert_eq!(ran, twin_ran, "the parked answer's steps differ from one kernel stepping them in place");
+    for kernel in [&served.kernel, &twin.kernel] {
+        assert_eq!(field(kernel, None, "Counter", None, "count"), json!(1.0));
+    }
+}

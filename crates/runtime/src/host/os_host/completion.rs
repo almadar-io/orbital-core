@@ -497,6 +497,9 @@ impl crate::kernel::SessionPending for OsSessionPending {
                 self.sink.cancelled(&key);
             }
         }
+        if let Some(kernel) = self.sink.kernel.upgrade() {
+            kernel.forget_dropped_asks_of(session);
+        }
     }
 
     fn tables(&self) -> Vec<(&'static str, usize)> {
@@ -788,7 +791,6 @@ enum TurnReport {
     /// A unit another owner called this kernel for, driven through bounded turns (P-058 L2).
     Called(Box<CalledEnd>),
     /// A host's answer's route, driven through bounded turns (P-058 L3).
-    #[allow(dead_code)]
     Completion(Box<CompletionEnd>),
 }
 
@@ -797,9 +799,37 @@ struct CalledEnd {
     answer: crate::kernel::owners::CalledAnswer,
 }
 
-/// What a completion's turns keep for its end (P-058 L3 fills it).
-#[allow(dead_code)]
-struct CompletionEnd;
+/// What a completion's turns keep for its end: its route and who asked, and what is held until it has run (the asking
+/// lineage's ticket, a store frame's booked work).
+struct CompletionEnd {
+    site: CallSite,
+    key: String,
+    route: crate::kernel::owners::RouteRun,
+    requester: Arc<Requester>,
+    _ticket: Option<LineageTicket>,
+    _work: Option<crate::kernel::store_park::BookedWork>,
+}
+
+/// The session, asker, identity, program step and detachment a completion's route runs in, entered again for each turn
+/// after its first.
+struct RequesterScope {
+    _detached: crate::kernel::owners::DetachedScope,
+    _session: Option<crate::kernel::SessionGuard>,
+    _asker: Option<crate::kernel::AskerGuard>,
+    _identity: Option<crate::kernel::RunIdentityGuard>,
+    _program: Option<crate::effects::executor::ProgramStepScope>,
+}
+
+fn enter_requester(kernel: &RuntimeKernel, requester: &Requester) -> RequesterScope {
+    let detached = requester.session.is_none() && requester.asker.is_none() && requester.lineage.is_none();
+    RequesterScope {
+        _detached: crate::kernel::owners::DetachedScope::set(detached),
+        _session: requester.session.as_ref().map(|session| kernel.enter_session(session)),
+        _asker: requester.asker.is_some().then(|| kernel.enter_asker(requester.asker.clone())),
+        _identity: requester.identity.clone().map(|identity| kernel.enter_run_identity(identity)),
+        _program: requester.program_step.then(crate::effects::executor::ProgramStepScope::enter),
+    }
+}
 
 /// What a viewer's dispatch keeps across its turns: where its result goes, and the thread state each turn runs in.
 struct ViewerTurn {
@@ -815,6 +845,16 @@ impl HeldTurn {
     fn frame(&self) -> Option<String> {
         match &self.end {
             Some(TurnReport::StorePass(call)) => Some(call.0.key().to_string()),
+            // A store driver's answer runs as its frame's message: its rest goes back to that frame (P-058 L5).
+            Some(TurnReport::Completion(end)) => end.requester.store_frame.clone(),
+            _ => None,
+        }
+    }
+
+    /// A host's answer's route is driven on its site instance, which its parks hold (P-058 L3).
+    fn route_site(&self) -> Option<crate::kernel::owners::RouteSite> {
+        match &self.end {
+            Some(TurnReport::Completion(end)) => Some(crate::kernel::owners::RouteSite::enter(&end.site.trait_name, &end.site.entity_id)),
             _ => None,
         }
     }
@@ -855,7 +895,7 @@ impl HeldTurn {
                 let CalledEnd { answer } = *end;
                 answer.finish(result);
             }
-            TurnReport::Completion(_) => {}
+            TurnReport::Completion(end) => (self.done)(&end.site, &end.route.event, &end.route.payload, end.requester.client_id.as_deref(), result),
         }
     }
 }
@@ -880,7 +920,7 @@ impl TurnReport {
             TurnReport::StorePass(call) => format!("store-pass:{}", call.0.key()),
             TurnReport::Viewer(turn) => format!("viewer:{}", turn.thread.session.as_deref().or(turn.thread.asker.as_deref()).unwrap_or("program")),
             TurnReport::Called(end) => format!("called:{}", end.answer.what()),
-            TurnReport::Completion(_) => "completion".to_string(),
+            TurnReport::Completion(end) => format!("completion:{}:{}", end.site.trait_name, end.route.event),
         }
     }
 }
@@ -1199,9 +1239,20 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
         };
         let mut held = *held;
         let _viewer = held.viewer_thread().zip(self.kernel.upgrade()).map(|(thread, program)| program.enter_viewer_thread(&thread));
+        let _requester = match &held.end {
+            Some(TurnReport::Completion(end)) => Some(enter_requester(kernel, &end.requester)),
+            _ => None,
+        };
         held.scope.enter_thread();
-        match kernel.resume(continuation, Vec::new()) {
-            Err(error) => held.finish(kernel, Err(error)),
+        if let Some(TurnReport::Completion(end)) = held.end.as_mut() {
+            kernel.route_resumed(&end.site, &mut end.route);
+        }
+        let resumed = {
+            let _site = held.route_site();
+            kernel.resume(continuation, Vec::new())
+        };
+        match resumed {
+            Err(error) => self.end_turn(kernel, held, Err(error)),
             Ok(progress) => self.turn(kernel, progress, held),
         }
     }
@@ -1282,27 +1333,60 @@ impl KernelCompletionSink {
     /// rest goes to the front of its owner's or its frame's mailbox, its scope kept open with it.
     fn turn(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, held: HeldTurn) {
         let turned = {
+            let _site = held.route_site();
             let scope = &held.scope;
             let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
             crate::resumable::drive_turn(kernel, progress, &answer)
         };
         let (continuation, parked) = match turned {
-            crate::resumable::Turn::Ended(result) => return held.finish(kernel, result),
+            crate::resumable::Turn::Ended(result) => return self.end_turn(kernel, held, result),
             crate::resumable::Turn::Yielded(continuation) => (continuation, false),
             crate::resumable::Turn::Parked(continuation) => (continuation, true),
         };
         let mut held = held;
+        if let Some(TurnReport::Completion(end)) = held.end.as_mut() {
+            kernel.route_parked(&end.site, &mut end.route);
+        }
         held.scope.leave_thread();
         let (what, frame, viewer) = (held.what(), held.frame(), matches!(held.end, Some(TurnReport::Viewer(_))));
-        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer, session_turn: None, abandoned: false, resume: None, parked_ns: 0 };
+        let completion = matches!(held.end, Some(TurnReport::Completion(_)));
+        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0 };
         let sent = match (parked, frame) {
-            (true, _) => kernel.park_turn(turn),
+            (true, Some(frame)) => kernel.park_frame_turn(&frame, turn),
+            (true, None) => kernel.park_turn(turn),
             (false, Some(frame)) => kernel.continue_frame_turn(&frame, turn),
             (false, None) => kernel.continue_owner_turn(turn),
         };
         if let Err(turn) = sent {
             let _whole = crate::kernel::scheduler::TurnBudget::off();
             crate::kernel::owners::OwnerRunner::continue_turn(self, kernel, turn);
+        }
+    }
+
+    /// The cascade `held` drives ended with `result`. A completion's run decides its route's next step (P-058 L3): its
+    /// failure route starts and is driven on, or the route has ended and is reported; any other cascade ends here.
+    fn end_turn(&self, kernel: &RuntimeKernel, mut held: HeldTurn, result: Result<DispatchOutcomes, DispatchError>) {
+        if !matches!(held.end, Some(TurnReport::Completion(_))) {
+            return held.finish(kernel, result);
+        }
+        let Some(TurnReport::Completion(mut end)) = held.end.take() else { return };
+        match kernel.finish_route(&end.site, &end.key, &mut end.route, result) {
+            crate::kernel::owners::RouteEnd::Done(result) => {
+                (held.done)(&end.site, &end.route.event, &end.route.payload, end.requester.client_id.as_deref(), result);
+                drop(held);
+                drop(end);
+            }
+            crate::kernel::owners::RouteEnd::Again => {
+                let started = {
+                    let _site = crate::kernel::owners::RouteSite::enter(&end.site.trait_name, &end.site.entity_id);
+                    kernel.start_route(&end.site, &end.route)
+                };
+                held.end = Some(TurnReport::Completion(end));
+                match started {
+                    Err(error) => self.end_turn(kernel, held, Err(error)),
+                    Ok(progress) => self.turn(kernel, progress, held),
+                }
+            }
         }
     }
 
@@ -1567,6 +1651,25 @@ impl KernelCompletionSink {
         // The completion of a program-session step's ask continues that step as one (EXEC-FIELD-3).
         let _program = requester.program_step.then(crate::effects::executor::ProgramStepScope::enter);
         let scope = self.scope(requester.clone());
+        // Run as its owner's mailbox message, the route is driven on that owner's turns and parks on the calls it waits on
+        // (P-058 L3); anywhere else (one kernel, no owners served) each run is driven whole here.
+        if kernel.parks_here() {
+            if let Some(refused) = kernel.refused_route(site, key, &event) {
+                (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));
+                return;
+            }
+            let route = kernel.begin_route(site, event, payload, failed);
+            let started = {
+                let _site = crate::kernel::owners::RouteSite::enter(&site.trait_name, &site.entity_id);
+                kernel.start_route(site, &route)
+            };
+            let end = CompletionEnd { site: site.clone(), key: key.to_string(), route, requester, _ticket, _work };
+            let held = HeldTurn { scope, end: Some(TurnReport::Completion(Box::new(end))), kernel: self.kernel.clone(), done: Arc::clone(&self.done) };
+            return match started {
+                Err(error) => self.end_turn(&kernel, held, Err(error)),
+                Ok(progress) => self.turn(&kernel, progress, held),
+            };
+        }
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
         let delivered = kernel.dispatch_route(site, key, event, payload, failed, &answer);
         (self.done)(site, &delivered.event, &delivered.payload, requester.client_id.as_deref(), delivered.result);

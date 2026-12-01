@@ -414,7 +414,11 @@ impl RuntimeKernel {
     /// The leg of `ask`, whose driver's first pass is handed to the ask's frame mailbox, or kept to run here
     /// ([`RuntimeKernel::send_driver_pass`]).
     pub(crate) fn store_leg(&self, ask: StoreAsk, driver: DispatchContinuation, seed: Option<String>, call: crate::kernel::store_park::StoreCall) -> StoreLeg {
-        driver.run.context.carry_detachment();
+        // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
+        {
+            let _detached = crate::kernel::owners::DetachedScope::enter();
+            driver.run.context.carry_detachment();
+        }
         match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone() }) {
             Ok(()) => StoreLeg { ask, driver: None, seed, call, frame: None },
             Err((pass, frame)) => StoreLeg { ask, driver: Some(pass.driver), seed, call, frame },

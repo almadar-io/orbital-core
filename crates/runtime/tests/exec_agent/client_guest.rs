@@ -144,6 +144,14 @@ fn a_client_role_guest_plans_the_legs_the_embedded_kernel_plans_for_the_client_l
                     "{} step {at} on {word}: the guest posts what the embedded kernel posts",
                     case["name"]
                 );
+                for (name, state) in guest["got"]["states"].as_object().unwrap() {
+                    assert_eq!(
+                        state.as_str(),
+                        Some(embedded.kernel().snapshot_trait(name, None).state.as_str()).filter(|s| !s.is_empty()).or(state.as_str()),
+                        "{} step {at} on {word}: the guest reports {name} where the embedded kernel holds it",
+                        case["name"]
+                    );
+                }
                 let posts: Vec<Json> = native.iter().map(|l| json!([l["request"]["event"], l["request"]["targetTrait"]])).collect();
                 for expect in case["expect"].as_array().unwrap().iter().filter(|x| x["step"] == at && x.get("posts").is_some()) {
                     let applies = expect["topology"] == "both"

@@ -1147,6 +1147,7 @@ impl RuntimeKernel {
         counted.push(("viewRecordLogBytes", usize::try_from(self.view_records.log_bytes()).unwrap_or(usize::MAX)));
         counted.extend(self.load_check_tables());
         counted.extend(self.due_tick_tables());
+        counted.push(("droppedAsks", self.dropped_ask_count()));
         counted
     }
 

@@ -30,17 +30,19 @@ impl RuntimeKernel {
 
     /// `(frame key, entity id)` of `trait_name`'s frame (Runtime Spec Clause 2.3).
     pub(super) fn frame_slot(&self, trait_name: &str, entity_type: &str, entity_id: &str) -> (String, String) {
-        let shared = self
-            .registry.entity_definitions
-            .read()
-            .get(entity_type)
-            .is_some_and(|d| d.shared);
-        let key = if shared {
-            format!("$shared::{entity_type}")
-        } else {
-            trait_name.to_string()
-        };
-        (key, self.session_eid(entity_id))
+        let shared = self.entity_is_shared(entity_type);
+        let session = self.thread_session();
+        let mut slot = (
+            String::with_capacity(frame_key_len(trait_name, entity_type, shared)),
+            String::with_capacity(session_eid_len(entity_id, session.as_deref())),
+        );
+        frame_slot_into(&mut slot, trait_name, entity_type, entity_id, session.as_deref(), shared);
+        slot
+    }
+
+    /// Whether `entity_type` is `[shared]`: its traits read one group frame.
+    pub(super) fn entity_is_shared(&self, entity_type: &str) -> bool {
+        self.registry.entity_definitions.read().get(entity_type).is_some_and(|d| d.shared)
     }
 
     /// The `@intrinsic` field names of `entity_type` when it is `[shared]` and declares any: those fields are each
@@ -91,10 +93,10 @@ impl RuntimeKernel {
 
     /// `entity_id` as the current session's frames key it: unchanged in the program session.
     pub(super) fn session_eid(&self, entity_id: &str) -> String {
-        match self.thread_session() {
-            Some(session) => format!("{entity_id}{}", session_suffix(&session)),
-            None => entity_id.to_string(),
-        }
+        let session = self.thread_session();
+        let mut eid = String::with_capacity(session_eid_len(entity_id, session.as_deref()));
+        push_session_eid(&mut eid, entity_id, session.as_deref());
+        eid
     }
 
     /// A trait's `@entity`: declared field defaults, then its row, then its frame.
@@ -405,5 +407,39 @@ impl RuntimeKernel {
         }
 
         None
+    }
+}
+
+/// The one rule of a frame slot (Runtime Spec Clause 2.3): the `[shared]` entity's group key or the trait's own name, and
+/// the entity id folded into `session`. Written into `slot`'s own buffers, so a caller that reuses them builds no key.
+pub(super) fn frame_slot_into(slot: &mut (String, String), trait_name: &str, entity_type: &str, entity_id: &str, session: Option<&str>, shared: bool) {
+    let (key, eid) = slot;
+    key.clear();
+    if shared {
+        key.push_str(SHARED_FRAME_PREFIX);
+        key.push_str(entity_type);
+    } else {
+        key.push_str(trait_name);
+    }
+    eid.clear();
+    push_session_eid(eid, entity_id, session);
+}
+
+const SHARED_FRAME_PREFIX: &str = "$shared::";
+
+fn frame_key_len(trait_name: &str, entity_type: &str, shared: bool) -> usize {
+    if shared { SHARED_FRAME_PREFIX.len() + entity_type.len() } else { trait_name.len() }
+}
+
+fn session_eid_len(entity_id: &str, session: Option<&str>) -> usize {
+    entity_id.len() + session.map_or(0, |session| SESSION_SEPARATOR.len_utf8() + session.len())
+}
+
+/// `entity_id` as `session`'s frames key it, appended to `eid`: unchanged in the program session.
+fn push_session_eid(eid: &mut String, entity_id: &str, session: Option<&str>) {
+    eid.push_str(entity_id);
+    if let Some(session) = session {
+        eid.push(SESSION_SEPARATOR);
+        eid.push_str(session);
     }
 }

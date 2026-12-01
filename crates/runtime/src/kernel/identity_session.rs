@@ -70,6 +70,8 @@ pub(crate) struct RunIdentity {
     bindings: orbital_core_base::sync::Mutex<FixedBindings>,
     /// The session the run steps for: who asked for it, else its own session; `None` is the program session.
     viewer: Option<Arc<str>>,
+    /// The last bound user this run read and its roster-stamped copy, so its steps share one stamped value.
+    stamped: orbital_core_base::sync::Mutex<Option<(Value, bool, Value)>>,
 }
 
 impl std::fmt::Debug for RunIdentity {
@@ -117,6 +119,19 @@ impl RunIdentity {
                 *slot = Some(user.clone());
             }
         }
+    }
+
+    /// [`with_roster`] of `user`, built once while `user` (the same allocation) and `roster` stay what this run read.
+    fn stamped(&self, user: Value, roster: bool) -> Value {
+        let mut held = self.stamped.lock();
+        if let Some((from, flag, stamped)) = &*held {
+            if *flag == roster && same_object(from, &user) {
+                return stamped.clone();
+            }
+        }
+        let stamped = with_roster(user.clone(), roster);
+        *held = Some((user, roster, stamped.clone()));
+        stamped
     }
 }
 
@@ -312,7 +327,7 @@ impl RuntimeKernel {
 
     /// The `@user.roster` fact [`Self::session_user`] stamps: the program keeps an `[identity]` roster.
     pub(super) fn keeps_roster(&self) -> bool {
-        self.identity_decl().is_some()
+        self.registry.schemas.read().values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
     }
 
     /// The session whose identity `@user` reads: who asked for the program-session step this thread runs, else the thread's own session.
@@ -375,14 +390,26 @@ impl RuntimeKernel {
             let live = self.sessions.identities.read().get(key).cloned();
             fixed.insert(viewer.cloned(), live);
         }
-        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), viewer: viewer.cloned() })
+        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), viewer: viewer.cloned(), stamped: Default::default() })
     }
 
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
     /// row, so a store read may suspend the run), else the anonymous viewer.
     pub(super) fn session_user(&self) -> Result<Value, Fault> {
-        let roster = self.identity_decl().is_some();
-        self.session_user_unstamped().map(|user| with_roster(user, roster))
+        let roster = self.keeps_roster();
+        self.session_user_unstamped().map(|user| self.stamped_user(user, roster))
+    }
+
+    /// [`with_roster`] built once: the signed-out viewer's two stamped values are shared, and a bound user's is kept by
+    /// the run that reads it.
+    fn stamped_user(&self, user: Value, roster: bool) -> Value {
+        if same_object(&user, &self.sessions.anonymous) {
+            return anonymous_stamped(roster);
+        }
+        match self.run_identity() {
+            Some(run) => run.stamped(user, roster),
+            None => with_roster(user, roster),
+        }
     }
 
     fn session_user_unstamped(&self) -> Result<Value, Fault> {
@@ -655,6 +682,17 @@ fn with_roster(user: Value, roster: bool) -> Value {
         }
         _ => user,
     }
+}
+
+/// [`anonymous_user`] stamped with `roster`, built once per process.
+fn anonymous_stamped(roster: bool) -> Value {
+    static STAMPED: std::sync::OnceLock<[Value; 2]> = std::sync::OnceLock::new();
+    STAMPED.get_or_init(|| [with_roster(anonymous_user(), false), with_roster(anonymous_user(), true)])[usize::from(roster)].clone()
+}
+
+/// Whether `a` and `b` are the same object allocation.
+fn same_object(a: &Value, b: &Value) -> bool {
+    matches!((a, b), (Value::Object(a), Value::Object(b)) if orbital_core_base::value::Shared::ptr_eq(a, b))
 }
 
 #[cfg(test)]
@@ -956,5 +994,30 @@ mod unbound_viewer_tests {
         }
         let (unbound, user) = stepping(&kernel, "s1");
         assert!(!unbound, "s1 is bound to a subject, whatever its id: {user:?}");
+    }
+
+    #[test]
+    fn consecutive_runs_of_a_signed_out_session_read_one_shared_stamped_user() {
+        let kernel = kernel();
+        let (_, first) = stepping(&kernel, "s1");
+        let (_, second) = stepping(&kernel, "s1");
+        assert_eq!(first.get("roster"), Some(&Value::Bool(true)));
+        assert!(super::same_object(&first, &second), "each run stamped its own copy: {first:?}");
+    }
+
+    #[test]
+    fn steps_of_a_bound_run_read_one_shared_stamped_user() {
+        let kernel = kernel();
+        {
+            let _session = kernel.enter_session("s1");
+            kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        }
+        let _session = kernel.enter_session("s1");
+        let _entered = kernel.enter_run_identity(kernel.starting_identity(Some(&Arc::from("s1"))));
+        let first = kernel.session_viewer().expect("a user");
+        let second = kernel.session_viewer().expect("a user");
+        assert_eq!(first.get("id"), Some(&Value::string("u1")));
+        assert_eq!(first.get("roster"), Some(&Value::Bool(true)));
+        assert!(super::same_object(&first, &second), "each step stamped its own copy: {first:?}");
     }
 }

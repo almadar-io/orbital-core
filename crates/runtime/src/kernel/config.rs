@@ -60,7 +60,7 @@ pub struct KernelConfig {
 pub enum LoadCheck {
     /// No check runs.
     Off,
-    /// Each finding is logged at warn and counted (`loadCheckFindings`); the program registers as before.
+    /// Each finding is logged at debug in `almadar:runtime:load-check` and counted (`loadCheckFindings`); the program registers as before.
     #[default]
     Report,
     /// A program with a finding is refused (`KernelError::LoadRefused`, every finding in it) and nothing of it is loaded.

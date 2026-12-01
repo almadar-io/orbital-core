@@ -161,3 +161,47 @@ fn every_finding_of_a_program_is_reported_in_one_pass_in_program_order() {
     assert_eq!(codes(&refusal), [load_check::EFFECT_UNPARSEABLE, load_check::HEAD_UNKNOWN, load_check::ARITY]);
     assert_eq!(load_check::check(&program(id_only(), on_go(json!([["emit"], ["set", "@entity.n", ["nope/never"]], ["set", "@entity.n", ["not"]]])))).len(), 3, "the pure walk finds what registration finds");
 }
+
+#[test]
+fn an_effects_trailing_emit_and_key_are_not_its_last_parameter() {
+    let options = json!({ "key": "connect", "emit": { "success": "UP", "failure": "DOWN" } });
+    let tls = json!({ "serverName": "example.com", "alpn": ["http/1.1"], "key": "connect", "emit": { "success": "UP", "failure": "DOWN" } });
+    let connect = |record: Json| load_check::check(&program(id_only(), on_go(json!([["os/tcp-connect", "example.com", 443, record]]))));
+    assert!(connect(options).is_empty(), "an options record of emit and key alone is no TLS record");
+    assert!(connect(tls).is_empty(), "the TLS fields beside emit and key fit");
+    let unnamed = connect(json!({ "alpn": ["http/1.1"], "key": "connect", "emit": { "success": "UP", "failure": "DOWN" } }));
+    let codes: Vec<&str> = unnamed.iter().map(|finding| finding.code.as_str()).collect();
+    assert_eq!(codes, [load_check::OPTION_SHAPE], "the fields left beside emit and key are still the TLS record");
+    assert_eq!(unnamed[0].path, "Main.Flow.transitions[0].effects[0][3]");
+}
+
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<(String, tracing::Level)>>>);
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.lock().unwrap().push((event.metadata().target().to_string(), *event.metadata().level()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn a_report_mode_finding_logs_at_debug_in_its_own_namespace_and_nothing_at_warn() {
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Lines(lines.clone()), || {
+        kernel(LoadCheck::Report).register_schema(program(id_only(), on_go(json!([["emit"]])))).expect("report registers");
+    });
+    let lines = lines.lock().unwrap();
+    let warned: Vec<_> = lines.iter().filter(|(target, level)| target == orbital_core_base::logging::ns::RUNTIME_KERNEL && *level <= tracing::Level::WARN).collect();
+    assert!(warned.is_empty(), "nothing at warn in the kernel namespace: {warned:?}");
+    let found: Vec<_> = lines.iter().filter(|(target, _)| target == load_check::LOG_NS).collect();
+    assert_eq!(found, [&(load_check::LOG_NS.to_string(), tracing::Level::DEBUG)], "the one finding, at debug in its own namespace");
+}
