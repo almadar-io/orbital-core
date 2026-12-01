@@ -6,7 +6,6 @@
 use std::prelude::v1::*;
 
 use super::wire::AppliedWire;
-use super::FoldBase;
 use crate::effects::response::EventResponse;
 use orbital_core_base::bus_event::EmittedEvent;
 use orbital_core_base::sync::Mutex;
@@ -27,7 +26,8 @@ pub(super) enum Work {
     Answer {
         response: EventResponse,
         already_delivered: HashSet<(String, String)>,
-        base: Option<FoldBase>,
+        /// The flight the answer answers, whose predictions it closes.
+        flight: u64,
     },
     Emit(EmittedEvent, EmitOrigin),
 }

@@ -145,7 +145,7 @@ fn set_kernel(call: Json) -> RuntimeKernel {
                 "typeContractVersion": 1, "orbitals": [{
                     "name": "AppOrbital",
                     "entity": { "name": "Item", "persistence": "runtime",
-                        "fields": [{ "name": "id", "type": "string" }, { "name": "list", "type": "array" }] },
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "list", "type": "array", "items": { "type": "string" } }] },
                     "traits": [{ "name": "Maker", "linkedEntity": "Item",
                         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "made" }],
                             "transitions": [{ "from": "idle", "to": "made", "event": "MAKE", "effects": [["set", "@entity.list", call]] }] } }]

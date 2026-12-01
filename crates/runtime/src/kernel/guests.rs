@@ -1979,7 +1979,7 @@ impl RuntimeKernel {
     /// `program/open program { role: "client", topology?, route?, drawSeed?, clientId? }`: the program opened as the kernel
     /// a browser host embeds (`EmbeddedKernel::new`), posting to a host that carries the circuit state (`topology:
     /// "carries"`, the default) or holds it (`"holds"`). Nothing mounts: the answer names the seeds and route a host mounts
-    /// with `program/dispatch "" {} { guest, mount, route }`.
+    /// with `program/dispatch "" {} { guest, mount, route }`, and `framesProtocol`, the frame protocol its legs declare.
     fn open_client_guest(&self, program: &Value, options: Option<&ValueMap>) -> Result<Value, AgentPortFailure> {
         const TAKEN: [&str; 6] = ["role", "topology", "route", "mount", "drawSeed", "clientId"];
         let invalid = |message: String| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, message);
@@ -2088,6 +2088,7 @@ impl RuntimeKernel {
             fields.insert("states".into(), client_states(&kernel));
             fields.insert("seeds".into(), Value::array(seeds));
             fields.insert("route".into(), resolved.map_or(Value::Null, Value::string));
+            fields.insert("framesProtocol".into(), Value::Int(i64::from(crate::kernel::FRAMES_PROTOCOL_LOG)));
         }
         Ok(answer)
     }
@@ -2097,7 +2098,8 @@ impl RuntimeKernel {
     /// trait's state, the steps that ran, and each request the host is posted, in order, as `{ kind, orbital, request }`:
     /// `leg` or the `stateful` leg as `HostTopology::dispatch_legs` selects them (a leg the topology does not keep shaped
     /// by `EmbeddedKernel::stateful_leg`), a mount's legs as `HostTopology::mount_legs` selects them after the legs of the
-    /// browser's own route `$MOUNT`, then each `hop` (EXEC-DIST-2, EXEC-SEED-7).
+    /// browser's own route `$MOUNT`, then each `hop` (EXEC-DIST-2, EXEC-SEED-7). `awaitingInit` is the `_awaitingInit` the
+    /// legs carry, and a dispatch's `seedRow` the row its seed held before it ran.
     #[cfg(feature = "std")]
     fn dispatch_client_guest(&self, session: &GuestSession, client: &ClientGuest, args: &[Value]) -> Result<Value, AgentPortFailure> {
         use crate::client::bridge::HostTopology;
@@ -2183,6 +2185,7 @@ impl RuntimeKernel {
                     _ => return Err(failure(format!("program/dispatch: a client-role guest's address is `Trait.EVENT`, not '{}'", address.as_str()))),
                 };
                 let orbital = embedded.owning_orbital(&trait_name).map_err(|e| failure(format!("program/dispatch: {e}")))?;
+                let seed_row = kernel.snapshot_trait(&trait_name, None).entity;
                 let dispatch = kernel
                     .dispatch_with_server_leg(&orbital, &trait_name, None, &event, payload, Some(embedded.client_id()))
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?;
@@ -2191,7 +2194,10 @@ impl RuntimeKernel {
                 let (legs, awaiting) = planned(&wire);
                 let orbitals = painter_orbitals(kernel, &ran);
                 let embeds = session.route.read().embedded.clone();
-                let answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &trait_name, &event, None, &[]);
+                let mut answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &trait_name, &event, None, &[]);
+                if let Value::Object(fields) = &mut answer {
+                    fields.insert("seedRow".into(), seed_row);
+                }
                 (answer, legs, awaiting)
             }
             _ => return Err(failure("program/dispatch: a client-role guest's address is `Trait.EVENT`, or \"\" for a mount")),
@@ -2200,6 +2206,7 @@ impl RuntimeKernel {
             fields.insert("states".into(), client_states(kernel));
             fields.insert("legs".into(), Value::array(legs));
             fields.insert("awaiting".into(), Value::array(awaiting));
+            fields.insert("awaitingInit".into(), kernel.awaiting_init_value());
         }
         Ok(answer)
     }

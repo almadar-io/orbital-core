@@ -43,6 +43,11 @@ pub fn instance_rows(
                     row.insert(key.to_string().into(), crate::entity_access::StampShape::of(declared).value(now_ms));
                 }
             }
+            for field in fields.iter().filter(|f| crate::entity_access::defaults_to_now(f)) {
+                if let Some(name) = field.name.as_deref().filter(|name| row.get(*name).is_none_or(is_blank)) {
+                    row.insert(name.to_string().into(), crate::entity_access::StampShape::of(&field.field_type).value(now_ms));
+                }
+            }
             Value::object(row)
         })
         .collect()

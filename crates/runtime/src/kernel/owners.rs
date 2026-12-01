@@ -767,6 +767,11 @@ impl TurnRow {
         TURN_ROW.with(|m| m.borrow().clone())
     }
 
+    /// Whether this message's own instance is known and is not `(trait_name, row)`.
+    fn is_other(trait_name: &str, row: &str) -> bool {
+        TURN_ROW.with(|m| m.borrow().as_ref().is_some_and(|(own_trait, own_row)| own_trait != trait_name || own_row != row))
+    }
+
     /// `(trait_name, row)` is this message's own instance: the first claimed, or the one already claimed.
     fn claim(trait_name: &str, row: &str) -> bool {
         TURN_ROW.with(|m| {
@@ -2393,6 +2398,41 @@ impl RuntimeKernel {
         true
     }
 
+    /// A host's thread asks for `session`'s end and waits for it (P-058 L8, owner 2026-12-01): a message to the session's
+    /// scheduler's mailbox, behind any end already queued there, never an entry into its lane. `None` where
+    /// [`Self::send_viewer_dispatch`] runs in place, or with no owners served: it ends here.
+    pub(crate) fn send_end_session_waited(&self, session: &str) -> Option<std::sync::mpsc::Receiver<()>> {
+        if self.owner_index.is_some()
+            || super::scheduler::on_scheduler_thread()
+            || InMailboxTurn::current()
+            || StepsInPlace::current()
+            || FrameWork::current()
+            || self.on_seam()
+            || self.lane.holder_here().is_some()
+        {
+            return None;
+        }
+        let pool = self.owner_pool()?;
+        if pool.lane_held_here(Some(pool.session_scheduler(session))) {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.send_end_session_with(session, Some(tx)).then_some(rx)
+    }
+
+    /// The ends of `session` its scheduler's mailbox holds, in mailbox order: `true` for one a host's thread waits on.
+    pub fn queued_session_ends(&self, session: &str) -> Vec<bool> {
+        let Some(pool) = self.owners.get() else { return Vec::new() };
+        let held = pool.mailbox(Some(pool.session_scheduler(session))).queue.lock();
+        held.0
+            .iter()
+            .filter_map(|message| match message {
+                OwnerMessage::EndSession { session: queued, ended } if queued == session => Some(ended.is_some()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A host's tick timer fired (P-058 P5-2): its `pass` is sent to the program's mailbox and run by a scheduler thread,
     /// so the timer's thread runs no kernel code. A pass still queued or running is not queued again, so a slow pass
     /// never piles passes up. With no owners served the pass runs here, as the timer ran it before.
@@ -2914,16 +2954,20 @@ impl RuntimeKernel {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
                 return Err(KernelError::NestedCrossing(edge));
             }
-            if calls {
-                pool.lock_path.note(super::lane::LockPath::HeldLaneFallback);
-            } else {
-                let why = self.foreign_step_reason(&pool, frame_work);
-                tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, row = ?row, from = %owner_label(self.owner_index), to = %owner_label(owner), reason = why.table(), mailbox = InMailboxTurn::current(), "owner:foreign-step");
-                pool.lock_path.note_foreign(why);
+            // On a served kernel a dispatch nested in place, on this kernel's lane or under a dispatch holding the callee's
+            // lane, never steps another owner's state: refused naming the edge (owner 2026-12-01, "Erlang's way").
+            if calls || self.nested_here() {
+                return Err(Self::refused_nested(trait_name, row, owner, self.owner_index, calls));
             }
+            let why = self.foreign_step_reason(&pool, frame_work);
+            tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, row = ?row, from = %owner_label(self.owner_index), to = %owner_label(owner), reason = why.table(), mailbox = InMailboxTurn::current(), "owner:foreign-step");
+            pool.lock_path.note_foreign(why);
             return Ok(UnitOwner::Here(Some(pool.owner_turn(owner)?)));
         }
         if frame_work {
+            if self.nested_here() {
+                return Err(Self::refused_nested(trait_name, row, None, self.owner_index, false));
+            }
             pool.lock_path.note_foreign(super::lane::ForeignStepReason::FrameProgram);
             return Ok(UnitOwner::Here(Some(pool.owner_turn(None)?)));
         }
@@ -2940,6 +2984,11 @@ impl RuntimeKernel {
                     if parks && self.lane.holder_here() == Some(true) && !StepsInPlace::current() {
                         return Ok(UnitOwner::Call(pool, owner));
                     }
+                }
+                // A row is an owner of its own (P-058 L6): a dispatch nested in place never steps a sibling row of its
+                // message's own (owner 2026-12-01).
+                if self.nested_here() && TurnRow::is_other(trait_name, row) {
+                    return Err(Self::refused_nested(trait_name, Some(row), owner, self.owner_index, false));
                 }
                 Ok(UnitOwner::Here(Some(pool.owner_turn(Some(index))?)))
             }
@@ -2999,6 +3048,20 @@ impl RuntimeKernel {
     /// (owner 2026-11-30 night, Q2).
     fn nested_in_place(&self, pool: &OwnerPool) -> bool {
         self.on_session_kernel(pool) && !StepsInPlace::current() && self.lane.holder_here() == Some(false) && !self.on_seam() && !self.completion_turn_here(pool)
+    }
+
+    /// Whether this thread runs a dispatch nested in place on this kernel: its lane re-entered, or answering its parked
+    /// holder's ask (owner 2026-12-01).
+    fn nested_here(&self) -> bool {
+        self.lane.holder_here() == Some(false)
+    }
+
+    /// The refusal of a nested dispatch's unit on `owner`'s state, stepped from `from`; `held_lane` when the thread
+    /// holds the callee's lane under an outer dispatch.
+    fn refused_nested(trait_name: &str, row: Option<&str>, owner: Option<usize>, from: Option<usize>, held_lane: bool) -> KernelError {
+        let edge = NestedCrossing { trait_name: trait_name.to_string(), row: row.map(str::to_string), to: owner_label(owner), from: owner_label(from) };
+        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, held_lane, "owner:nested-crossing-refused");
+        KernelError::NestedCrossing(edge)
     }
 
     /// Whether this thread runs a host's answer, or the rest of one, as this scheduler kernel's own mailbox message (P-058
@@ -3323,10 +3386,10 @@ mod store_ask_frame_tests {
         assert!(matches!(owner.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)), Err(KernelError::NestedCrossing(edge)) if edge.to == "program"));
     }
 
-    // Control: the same nested dispatch steps its own session's state, and a child run (EXEC-CONC-1a) still steps the
-    // row here under its turn.
+    // Control: the same nested dispatch steps its own state (a store ask frame it runs), while a child run inside it
+    // (EXEC-CONC-1a) is that nested dispatch's own work and is refused the row like it (owner 2026-12-01).
     #[test]
-    fn control_a_nested_dispatch_steps_its_own_state_and_a_child_run_steps_the_row_here() {
+    fn control_a_nested_dispatch_steps_its_own_state_and_a_child_run_inside_it_is_refused_the_row() {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _lane = owner.lane.enter(None).unwrap();
@@ -3335,7 +3398,7 @@ mod store_ask_frame_tests {
         owner.store_ask_frames.write().insert(store_frame.to_string());
         assert!(matches!(owner.unit_owner("Desk", Some(store_frame)).unwrap(), UnitOwner::Here(None)));
         let _child = StepsInPlace::enter();
-        assert!(matches!(owner.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Here(Some(_))));
+        assert!(matches!(owner.unit_owner("Line", Some("k1")), Err(KernelError::NestedCrossing(edge)) if edge.trait_name == "Line" && edge.row.as_deref() == Some("k1")));
     }
 
     // Step 4d: a viewer's unit on the program's own state (a `boot` singleton) is a call to the program's kernel.
@@ -3361,8 +3424,9 @@ mod store_ask_frame_tests {
         }
     }
 
-    // A frame's message reaching the program's own state from its row kernel takes the program's turn for that unit, as
-    // the program's kernel would hold it; a detached one reaching a row kernel's row still sends it.
+    // A frame's work outermost on its row kernel outside any frame message (no shape a served host makes: a frame's message
+    // calls, P-058 L5) reaching the program's own state takes the program's turn for that unit; the same work nested in
+    // place on the row kernel is refused (owner 2026-12-01); a detached one reaching a row kernel's row still sends it.
     #[test]
     fn frame_work_on_a_row_kernel_steps_program_state_under_the_programs_turn() {
         let kernel = keyed_rows();
@@ -3374,6 +3438,13 @@ mod store_ask_frame_tests {
         assert!(matches!(turn, UnitOwner::Here(Some(_))));
         assert_eq!(kernel.lane.holder_here(), Some(true), "the unit holds the program's lane");
         drop(turn);
+        {
+            let _nested = row_kernel.lane.enter(None).unwrap();
+            let steps = lock_path(&kernel, LockPath::ForeignStep);
+            assert!(matches!(row_kernel.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)), Err(KernelError::NestedCrossing(edge)) if edge.to == "program"));
+            assert_eq!(kernel.lane.holder_here(), None, "the refused unit took the program's lane");
+            assert_eq!(lock_path(&kernel, LockPath::ForeignStep), steps);
+        }
         let _detached = DetachedScope::enter();
         let row = (0..512).map(|i| format!("r{i}")).find(|row| Arc::ptr_eq(&kernel.owner_of_site("Line", row), &row_kernel)).expect("a row on the frame's kernel");
         assert!(matches!(row_kernel.unit_owner("Line", Some(&row)).unwrap(), UnitOwner::Send(_, Some(_))), "detached frame work sends to the row's owner as the program would");
@@ -3555,18 +3626,26 @@ mod store_ask_frame_tests {
         assert_eq!(lock_path(&kernel, LockPath::HeldLaneFallback), fallbacks);
     }
 
-    // Slice 0: a session kernel's outermost turn on a thread that already holds the program's lane steps the program's
-    // singleton in place instead of calling: a held-lane fallback, not a foreign step.
+    // Owner 2026-12-01, replacing slice 0's held-lane fallback: a session kernel's dispatch begun under a dispatch that
+    // holds the program's lane is nested in it; its unit on the program's singleton is refused naming the edge, never
+    // stepped in place, and neither a fallback nor a foreign step is counted.
     #[test]
-    fn a_turn_holding_the_callees_lane_counts_a_held_lane_fallback() {
+    fn a_turn_holding_the_callees_lane_is_refused_and_counts_no_fallback() {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let (steps, fallbacks) = (lock_path(&kernel, LockPath::ForeignStep), lock_path(&kernel, LockPath::HeldLaneFallback));
         let _program = kernel.lane.enter(None).unwrap();
         let _session = owner.lane.enter(None).unwrap();
-        let turn = owner.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap();
-        assert!(matches!(turn, UnitOwner::Here(Some(_))));
-        assert_eq!(lock_path(&kernel, LockPath::HeldLaneFallback), fallbacks + 1);
+        match owner.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)) {
+            Err(KernelError::NestedCrossing(edge)) => {
+                assert_eq!(edge.trait_name, "Desk");
+                assert_eq!(edge.to, "program");
+                assert!(edge.from.starts_with("scheduler-"), "{edge}");
+            }
+            Err(other) => panic!("refused with another error: {other}"),
+            Ok(_) => panic!("a dispatch under the program's lane stepped the program's singleton in place"),
+        }
+        assert_eq!(lock_path(&kernel, LockPath::HeldLaneFallback), fallbacks);
         assert_eq!(lock_path(&kernel, LockPath::ForeignStep), steps);
     }
 
@@ -3740,15 +3819,58 @@ mod store_ask_frame_tests {
         counts_one_foreign_step(&kernel, ForeignStepReason::RowKernel, || assert!(matches!(row_kernel.unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Here(Some(_)))));
     }
 
-    // L0: a dispatch nested in place on a row kernel stepping another row kernel's row counts `nested`.
+    // Owner 2026-12-01 ("Refuse, Erlang's way"), replacing L0's `nested` count: a dispatch nested in place on a row kernel
+    // that would step another row kernel's row is refused naming the edge, and no foreign step is counted.
     #[test]
-    fn a_nested_dispatchs_foreign_step_counts_nested() {
+    fn a_nested_dispatch_on_a_row_kernel_reaching_another_row_kernels_row_is_refused_and_counts_nothing() {
         let kernel = keyed_rows();
         let row_kernel = kernel.owner_of_site("Line", "k1");
         let elsewhere = row_elsewhere(&kernel, &row_kernel);
         let _lane = row_kernel.lane.enter(None).unwrap();
         let _nested = row_kernel.lane.enter(None).unwrap();
-        counts_one_foreign_step(&kernel, ForeignStepReason::Nested, || assert!(matches!(row_kernel.unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Here(Some(_)))));
+        let before: Vec<u64> = ForeignStepReason::ALL.iter().map(|r| reason(&kernel, *r)).collect();
+        let (steps, fallbacks) = (lock_path(&kernel, LockPath::ForeignStep), lock_path(&kernel, LockPath::HeldLaneFallback));
+        match row_kernel.unit_owner("Line", Some(&elsewhere)) {
+            Err(KernelError::NestedCrossing(edge)) => {
+                assert_eq!((edge.trait_name.as_str(), edge.row.as_deref()), ("Line", Some(elsewhere.as_str())));
+                assert!(edge.to.starts_with("scheduler-") && edge.from.starts_with("scheduler-") && edge.to != edge.from, "{edge}");
+            }
+            Err(other) => panic!("refused with another error: {other}"),
+            Ok(_) => panic!("a nested dispatch on a row kernel stepped another row kernel's row"),
+        }
+        assert_eq!(ForeignStepReason::ALL.iter().map(|r| reason(&kernel, *r)).collect::<Vec<u64>>(), before);
+        assert_eq!((lock_path(&kernel, LockPath::ForeignStep), lock_path(&kernel, LockPath::HeldLaneFallback)), (steps, fallbacks));
+    }
+
+    fn sibling_of(kernel: &Arc<RuntimeKernel>, row_kernel: &Arc<RuntimeKernel>, own: &str) -> String {
+        (0..512).map(|i| format!("r{i}")).find(|row| row != own && Arc::ptr_eq(&kernel.owner_of_site("Line", row), row_kernel)).expect("a sibling row on the same row kernel")
+    }
+
+    // Owner 2026-12-01: a row is an owner of its own, so a dispatch nested in place in row `k1`'s message on its row kernel
+    // is refused a sibling row of the same kernel, naming it; its own row stays its own.
+    #[test]
+    fn a_nested_dispatch_in_a_rows_message_is_refused_a_sibling_row_on_the_same_kernel() {
+        let kernel = keyed_rows();
+        let row_kernel = kernel.owner_of_site("Line", "k1");
+        let sibling = sibling_of(&kernel, &row_kernel, "k1");
+        let _lane = row_kernel.lane.enter(None).unwrap();
+        let _nested = row_kernel.lane.enter(None).unwrap();
+        let _own = TurnRow::enter(Some(("Line".to_string(), "k1".to_string())));
+        let steps = lock_path(&kernel, LockPath::ForeignStep);
+        assert!(matches!(row_kernel.unit_owner("Line", Some(&sibling)), Err(KernelError::NestedCrossing(edge)) if edge.trait_name == "Line" && edge.row.as_deref() == Some(sibling.as_str())));
+        assert!(matches!(row_kernel.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Here(Some(_))), "the nested dispatch was refused its own row");
+        assert_eq!(lock_path(&kernel, LockPath::ForeignStep), steps);
+    }
+
+    // Control: the row kernel's outermost turn in `k1`'s message still steps the sibling row here.
+    #[test]
+    fn control_an_outermost_turn_in_a_rows_message_steps_a_sibling_row_here() {
+        let kernel = keyed_rows();
+        let row_kernel = kernel.owner_of_site("Line", "k1");
+        let sibling = sibling_of(&kernel, &row_kernel, "k1");
+        let _lane = row_kernel.lane.enter(None).unwrap();
+        let _own = TurnRow::enter(Some(("Line".to_string(), "k1".to_string())));
+        assert!(matches!(row_kernel.unit_owner("Line", Some(&sibling)).unwrap(), UnitOwner::Here(Some(_))));
     }
 
     // L0: a store driver's pass run in place on its asker's thread stepping a keyed row counts `held-lane`.

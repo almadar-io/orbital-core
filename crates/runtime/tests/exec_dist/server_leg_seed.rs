@@ -497,7 +497,7 @@ fn holder_schema() -> OrbitalSchema {
             "entity": { "name": "Ledger", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "count", "type": "number", "default": 0 },
-                { "name": "items", "type": "array", "default": items }
+                { "name": "items", "type": "array", "items": { "type": "object", "properties": { "k": { "type": "string" } } }, "default": items }
             ] },
             "traits": [{ "name": "Holder", "linkedEntity": "Ledger",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],

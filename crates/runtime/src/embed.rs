@@ -157,9 +157,6 @@ fn delivered_through_browser<S: core::borrow::Borrow<BatchStep>>(steps: &[S], at
     walk(steps, at, browser_run, seeds, &mut vec![None; at + 1])
 }
 
-/// The rows a posted leg is folded against, by trait ([`EmbeddedKernel::fold_base`]).
-pub type FoldBase = ValueMap;
-
 /// One `mount` leg for `seeds`: the seeds in order, and the union of the carried legs' stateless
 /// addressing (`traits`, `entityByTrait`), each trait at its first occurrence. The payload is that
 /// of `payload_from` (it carries the client's mount, `_awaitingInit`).
@@ -416,18 +413,32 @@ impl EmbeddedKernel {
         payload: Value,
     ) -> Result<DispatchWire, String> {
         let orbital = &self.owning_orbital(trait_name)?;
-        let dispatch = self
-            .kernel
-            .dispatch_with_server_leg(
-                orbital,
-                trait_name,
-                entity_id,
-                event,
-                payload,
-                Some(&self.client_id),
-            )
-            .map_err(|e| e.to_string())?;
-        self.dispatch_wire(orbital, dispatch)
+        self.predicted(
+            || {
+                let dispatch = self
+                    .kernel
+                    .dispatch_with_server_leg(
+                        orbital,
+                        trait_name,
+                        entity_id,
+                        event,
+                        payload,
+                        Some(&self.client_id),
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.dispatch_wire(orbital, dispatch)
+            },
+            |wire| wire.flight,
+        )
+    }
+
+    /// Run a client dispatch whose frame writes are its predictions (EXEC-DIST-7a): they join the layer of the flight
+    /// it opened, or are acknowledged at once when it opened none.
+    fn predicted<T>(&self, run: impl FnOnce() -> Result<T, String>, flight: impl FnOnce(&T) -> Option<u64>) -> Result<T, String> {
+        self.kernel.begin_prediction();
+        let ran = run();
+        self.kernel.end_prediction(ran.as_ref().ok().and_then(flight));
+        ran
     }
 
     /// The host installed a GPU answerer: from now on every `gpu/` ask is held here in ask order and answered
@@ -618,15 +629,23 @@ impl EmbeddedKernel {
     /// The browser's own `$MOUNT` for `route` (EXEC-SEED-7): every `[client]` route trait that listens folds against its
     /// pre-announce frame, and the legs its cascade owes are posted before the mount's.
     fn announce(&self, route: &str, crumb: Option<&str>) -> Result<Option<DispatchWire>, String> {
-        let Some(dispatch) = self
-            .kernel
-            .announce_with_server_leg(route, crumb, Some(&self.client_id))
-            .map_err(|e| e.to_string())?
-        else {
+        let announced = self.predicted(
+            || {
+                let Some(dispatch) = self
+                    .kernel
+                    .announce_with_server_leg(route, crumb, Some(&self.client_id))
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Ok(None);
+                };
+                let orbital = &self.owning_orbital(&dispatch.seed.0)?;
+                self.dispatch_wire(orbital, dispatch).map(Some)
+            },
+            |wire: &Option<DispatchWire>| wire.as_ref().and_then(|wire| wire.flight),
+        )?;
+        let Some(mut wire) = announced else {
             return Ok(None);
         };
-        let orbital = &self.owning_orbital(&dispatch.seed.0)?;
-        let mut wire = self.dispatch_wire(orbital, dispatch)?;
         let browser_run = self.kernel.browser_run_traits();
         let mut listeners: Vec<String> = Vec::new();
         for step in &wire.steps {
@@ -865,7 +884,7 @@ impl EmbeddedKernel {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
-        let mut applied = self.apply_server_response_since(response, already_delivered, None);
+        let mut applied = self.fold_answer(response, already_delivered, crate::kernel::FoldFlight::Every);
         self.fold_order.end_all();
         if let Ok(applied) = &mut applied {
             applied.resync = applied.resync.take().or_else(|| self.kernel.frames_gap());
@@ -900,13 +919,13 @@ impl EmbeddedKernel {
     }
 
     /// The mount a reconnecting client posts to rebuild its session (EXEC-DIST-9): `seeds` with the state and the frame this
-    /// client holds for each seeded trait, as the host trusts them. A trait the client holds nothing for is left out of
+    /// client acknowledged for each seeded trait (never an open flight's predictions, EXEC-DIST-7a), as the host trusts them. A trait the client holds nothing for is left out of
     /// the carried copies, so the host runs its lifecycle event from defaults.
     pub fn reseed_leg(&self, seeds: &[MountSeed], entity_id: Option<&str>) -> EventRequest {
         let mut traits: Vec<crate::effects::response::TraitFrom> = Vec::new();
         let mut rows = ValueMap::default();
         for seed in seeds {
-            let held = self.kernel.snapshot_trait(&seed.r#trait, entity_id);
+            let held = self.kernel.confirmed_trait(&seed.r#trait, entity_id);
             if !held.state.is_empty() {
                 traits.push(crate::effects::response::TraitFrom { r#trait: seed.r#trait.clone(), from: held.state, event: None });
             }
@@ -942,46 +961,24 @@ impl EmbeddedKernel {
         leg
     }
 
-    /// The rows a posted leg is folded against: the rows the leg carried, with each `seeded`
-    /// trait's row as the client shows it now (its leg carries the row it was dispatched from, yet
-    /// the client already shows the arm's result). `None` when the leg carried no rows.
-    pub fn fold_base(
-        &self,
-        carried: Option<&ValueMap>,
-        seeded: &[String],
-        entity_id: Option<&str>,
-    ) -> Option<FoldBase> {
-        let carried = carried?;
-        let mut base = carried.clone();
-        for trait_name in seeded {
-            if !carried.contains_key(trait_name) {
-                continue;
-            }
-            let frame = self.kernel.snapshot_trait(trait_name, entity_id).entity;
-            if !frame.is_null() {
-                base.insert(trait_name.clone().into(), frame);
-            }
-        }
-        Some(base)
-    }
-
-    /// [`Self::apply_server_response`] against a [`FoldBase`]: a returned field equal to what the leg
-    /// carried is the host echoing the client, not a write, and would clobber a newer client value.
-    /// Only what the host changed (and the row id, which addresses the frame) is folded; a row with
-    /// no carried counterpart folds whole.
+    /// Fold a server response that answers `flight` (none: a push), skipping every `(trait, event)` in
+    /// `already_delivered`: its delta folds by version into what the client acknowledged, and that flight's predictions
+    /// close (EXEC-DIST-7a).
     pub fn apply_server_response_since(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
-        base: Option<&FoldBase>,
+        flight: Option<u64>,
     ) -> Result<AppliedWire, String> {
-        let by_frame: Option<HashMap<String, ValueMap>> = base.map(|base| {
-            base.iter()
-                .filter_map(|(trait_name, row)| {
-                    Some((self.kernel.trait_frame_key(trait_name), row.as_object()?.clone()))
-                })
-                .collect()
-        });
+        self.fold_answer(response, already_delivered, flight.map_or(crate::kernel::FoldFlight::None, crate::kernel::FoldFlight::One))
+    }
+
+    fn fold_answer(
+        &self,
+        response: &EventResponse,
+        already_delivered: &HashSet<(String, String)>,
+        flight: crate::kernel::FoldFlight,
+    ) -> Result<AppliedWire, String> {
         let stale = self.kernel.stale_host_paints(response);
         let host_paints = response
             .client_effects_by_trait
@@ -993,7 +990,7 @@ impl EmbeddedKernel {
             .collect();
         let (outcomes, frames) = self
             .kernel
-            .apply_server_response_with(response, already_delivered, by_frame.as_ref())
+            .apply_server_response_with(response, already_delivered, flight)
             .map_err(|e| e.to_string())?;
         let mut merged = EventResponse::from_process_results(&outcomes, "", "")
             .with_server_effect_results(response);
@@ -1073,8 +1070,8 @@ impl EmbeddedKernel {
 
     fn fold_ready(&self, work: fold_order::Work) -> Result<AppliedWire, String> {
         match work {
-            fold_order::Work::Answer { response, already_delivered, base } => {
-                self.apply_server_response_since(&response, &already_delivered, base.as_ref())
+            fold_order::Work::Answer { response, already_delivered, flight } => {
+                self.fold_answer(&response, &already_delivered, crate::kernel::FoldFlight::One(flight))
             }
             fold_order::Work::Emit(emitted, origin) => {
                 let pushed = matches!(origin, fold_order::EmitOrigin::Peer);
@@ -1102,9 +1099,8 @@ impl EmbeddedKernel {
         flight: u64,
         response: EventResponse,
         already_delivered: HashSet<(String, String)>,
-        base: Option<FoldBase>,
     ) -> Result<FoldProgress, String> {
-        match self.fold_order.admit(flight, fold_order::Work::Answer { response, already_delivered, base })? {
+        match self.fold_order.admit(flight, fold_order::Work::Answer { response, already_delivered, flight })? {
             Ok(ready) => self.fold_ready(ready.work).map(|applied| FoldProgress::Applied(Box::new(applied))),
             Err(ticket) => Ok(FoldProgress::Queued { ticket }),
         }
@@ -1118,8 +1114,11 @@ impl EmbeddedKernel {
         Some(FoldedNext { ticket, outcome })
     }
 
-    /// `flight` is done (its answers are folded, or the host gave up on them): the next flight's answers may fold.
+    /// `flight` is done (its answers are folded, or the host gave up on them): the next flight's answers may fold. A
+    /// flight that ends with its predictions still open (its leg failed or was refused) drops them: the rollback
+    /// (EXEC-DIST-3).
     pub fn end_flight(&self, flight: u64) -> bool {
+        self.kernel.drop_prediction(flight);
         self.fold_order.end(flight)
     }
 

@@ -134,8 +134,13 @@ impl EffectExecutor {
                 _ => Vec::new(),
             },
             stamps: match operation {
-                PersistOperation::Create | PersistOperation::Upsert => policies.stamps.clone(),
+                PersistOperation::Create => policies.stamps.iter().filter(|(name, _)| policies.now_defaults.iter().all(|(now, _)| now != name)).cloned().collect(),
+                PersistOperation::Upsert => policies.stamps.clone(),
                 PersistOperation::Update => policies.stamps.iter().filter(|(name, _)| name == "updatedAt").cloned().collect(),
+                _ => Vec::new(),
+            },
+            now_defaults: match operation {
+                PersistOperation::Create => policies.now_defaults.clone(),
                 _ => Vec::new(),
             },
             open_to_anyone: match operation {
@@ -603,7 +608,7 @@ impl EffectExecutor {
                 self.log_store_failure("Persist", entity_type, &denial);
                 return EffectResult::failed(effect, &denial).with_code(ServerEffectCode::Denied);
             }
-            let data = Self::with_declared_defaults(Self::with_stamps(Self::without_intrinsic(resolved_data, &scope.intrinsic), &scope.stamps, ctx.now_millis()), &scope.defaults);
+            let data = Self::with_declared_defaults(Self::with_stamps(Self::with_stamps(Self::without_intrinsic(resolved_data, &scope.intrinsic), &scope.stamps, ctx.now_millis()), &scope.now_defaults, ctx.now_millis()), &scope.defaults);
             let data = match self.with_derived(
                 persistence.as_ref(),
                 operation,

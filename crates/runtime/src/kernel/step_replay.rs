@@ -1042,6 +1042,15 @@ mod tests {
         program: &str,
         steps: serde_json::Value,
     ) -> Result<serde_json::Value, StepRefusal> {
+        play_checked(program, steps, KernelConfig::default().load_check)
+    }
+
+    /// [`play_refusable`] on a kernel whose check at load runs in `load_check` mode.
+    fn play_checked(
+        program: &str,
+        steps: serde_json::Value,
+        load_check: crate::config::LoadCheck,
+    ) -> Result<serde_json::Value, StepRefusal> {
         let schema: OrbitalSchema = from_json_str(program).unwrap();
         let clock = StepClock::new();
         let kernel = RuntimeKernel::new(
@@ -1049,6 +1058,7 @@ mod tests {
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
             KernelConfig {
                 clock: Some(clock.dispatch_clock()),
+                load_check,
                 ..Default::default()
             },
         );
@@ -1075,7 +1085,10 @@ mod tests {
         {"from":"idle","to":"idle","event":"LITERAL","effects":[["log","plain line"]]},
         {"from":"idle","to":"idle","event":"COMPUTED","effects":[["log",["str/concat","n is ","@entity.n"]]]},
         {"from":"idle","to":"idle","event":"LEVELLED","effects":[["log",["str/concat","n is ","@entity.n"],"debug"]]},
-        {"from":"idle","to":"idle","event":"BROKEN","effects":[["log",["str/concat","n is ",["+","a",1]]]]},
+        {"from":"idle","to":"idle","event":"BROKEN","effects":[["log",["str/concat","n is ",["+","a",1]]]]}
+    ]}}]}]}"#;
+
+    const LOUD_LOGGING: &str = r#"{"name":"LogApp","typeContractVersion":1,"orbitals":[{"name":"Logs","entity":{"name":"Doc","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Logger","linkedEntity":"Doc","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
         {"from":"idle","to":"idle","event":"LOUD","effects":[["log","text","loud"]]}
     ]}}]}]}"#;
 
@@ -1108,9 +1121,13 @@ mod tests {
     }
 
     fn logged(event: &str) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
+        logged_in(LOGGING, event, KernelConfig::default().load_check)
+    }
+
+    fn logged_in(program: &str, event: &str, load_check: crate::config::LoadCheck) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let report = tracing::subscriber::with_default(Lines(lines.clone()), || {
-            play_on(LOGGING, serde_json::json!([{ "trait": "Logger", "event": event }])).unwrap()
+            play_checked(program, serde_json::json!([{ "trait": "Logger", "event": event }]), load_check).map_err(|refusal| refusal.error).unwrap()
         });
         let program: Vec<_> = lines.lock().unwrap().iter().filter(|(target, ..)| target == "almadar:program").cloned().collect();
         (report["steps"][0]["outcomes"][0]["effects"][0].clone(), program)
@@ -1207,7 +1224,10 @@ mod tests {
 
     #[test]
     fn a_log_with_an_unknown_level_is_not_an_effect() {
-        let (effect, lines) = logged("LOUD");
+        let codes: Vec<String> = crate::kernel::load_check::check(&from_json_str(LOUD_LOGGING).unwrap()).into_iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, [crate::kernel::load_check::EFFECT_UNPARSEABLE], "the default refuses it at load");
+        // Report: the subject is the step skipping the log a program that reached the kernel unchecked still holds.
+        let (effect, lines) = logged_in(LOUD_LOGGING, "LOUD", crate::config::LoadCheck::Report);
         assert_eq!(effect["status"], "skipped", "{effect}");
         assert!(lines.is_empty());
     }
@@ -1610,7 +1630,9 @@ mod tests {
     #[test]
     fn a_replayed_cancel_call_withdraws_the_pending_call_and_succeeds() {
         const CANCELLING: &str = r#"{"name":"CancelApp","typeContractVersion":1,"orbitals":[{"name":"Timer","entity":{"name":"Clock","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"key","type":"string","default":"k"}]},"pages":[],"traits":[{"name":"Timeout","linkedEntity":"Clock","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"running"}],"transitions":[
-            {"from":"running","to":"idle","event":"CANCEL","effects":[["cancel-call","@entity.key"]]},
+            {"from":"running","to":"idle","event":"CANCEL","effects":[["cancel-call","@entity.key"]]}
+        ]}}]}]}"#;
+        const CANCELLING_BAD: &str = r#"{"name":"CancelApp","typeContractVersion":1,"orbitals":[{"name":"Timer","entity":{"name":"Clock","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Timeout","linkedEntity":"Clock","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"running"}],"transitions":[
             {"from":"running","to":"idle","event":"BAD","effects":[["cancel-call",1]]}
         ]}}]}]}"#;
         let report = play_on(CANCELLING, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "CANCEL" }])).unwrap();
@@ -1618,7 +1640,12 @@ mod tests {
         assert_eq!(outcome["newState"], "idle");
         assert_eq!(outcome["effects"][0]["status"], "executed", "{outcome}");
         assert_eq!(outcome["failure"], serde_json::Value::Null);
-        let control = play_on(CANCELLING, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "BAD" }])).unwrap();
+        let codes: Vec<String> = crate::kernel::load_check::check(&from_json_str(CANCELLING_BAD).unwrap()).into_iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, [crate::kernel::load_check::EFFECT_UNPARSEABLE], "control: the default refuses a key that is not text at load");
+        // Report: the control's subject is the step's handling of that key in a program that reached it unchecked.
+        let control = play_checked(CANCELLING_BAD, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "BAD" }]), crate::config::LoadCheck::Report)
+            .map_err(|refusal| refusal.error)
+            .unwrap();
         assert_ne!(control["steps"][0]["outcomes"][0]["effects"][0]["status"], "executed", "control: a key that is not text is not cancelled");
     }
 

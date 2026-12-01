@@ -264,7 +264,7 @@ fn tally_page(budget: u64) -> RuntimeKernel {
     let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
         "name": "Home",
         "entity": { "name": "View", "persistence": "runtime",
-            "fields": [{ "name": "id", "type": "string" }, { "name": "items", "type": "array" }] },
+            "fields": [{ "name": "id", "type": "string" }, { "name": "items", "type": "array", "items": { "type": "number" } }] },
         "traits": [{ "name": "Page", "linkedEntity": "View",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "shown" }], "transitions": [
                 { "from": "idle", "to": "shown", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography",

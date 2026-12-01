@@ -117,6 +117,7 @@ impl RuntimeKernel {
         entity_type: &str,
         entity_id: &str,
     ) -> SharedEntity {
+        self.stamp_new_instance(slot, entity_type, entity_id);
         let frame = self.frames.read().get(slot).cloned().unwrap_or_default();
         let entity = self.unframed_entity_at(slot, entity_type, entity_id).merged(&frame);
         if self.shared_intrinsic_fields(entity_type).is_some() {
@@ -175,6 +176,39 @@ impl RuntimeKernel {
         defaults.merged(&row)
     }
 
+    /// A `[runtime]` instance's `@now` defaults its row does not hold, resolved once on the step's clock when its frame
+    /// first exists and kept in that frame, so a read before the first write and every later read show one instant.
+    fn stamp_new_instance(&self, slot: &(String, String), entity_type: &str, entity_id: &str) {
+        let Some(def) = self
+            .registry.entity_definitions
+            .read()
+            .get(entity_type)
+            .filter(|def| crate::entity_access::has_runtime_now_defaults(def))
+            .cloned()
+        else {
+            return;
+        };
+        if self.frames.read().contains_key(slot) {
+            return;
+        }
+        let stamps = crate::entity_access::now_defaults(&def);
+        let unframed = self.unframed_entity_at(slot, entity_type, entity_id);
+        let now = self.step.dispatch_now.read().unwrap_or_else(|| self.clock_now());
+        let mut stamp = SharedEntity::empty_object();
+        for (name, shape) in stamps {
+            if unframed.get(&name).is_none_or(|held| held.is_null()) {
+                stamp.set_field(name, shape.value(now));
+            }
+        }
+        if stamp.fields().is_none_or(|fields| fields.is_empty()) {
+            return;
+        }
+        let mut frames = self.frames.write();
+        if !frames.contains_key(slot) {
+            frames.insert(slot.clone(), stamp);
+        }
+    }
+
     /// The `@entity` a step of `trait_name` would read now, for the cascade's visit key.
     pub(super) fn step_entity_view(&self, trait_name: &str, entity_id: &str) -> Value {
         self.step_frame(trait_name, entity_id).to_value()
@@ -206,24 +240,33 @@ impl RuntimeKernel {
             None => (writes, None),
         };
         let slot = self.frame_slot(trait_name, entity_type, entity_id);
+        self.stamp_new_instance(&slot, entity_type, entity_id);
+        // A client's local write is a prediction of the dispatch running now, or acknowledged at once (EXEC-DIST-7a).
+        let track = self.inbound_views.tracking();
+        let mut noted: Vec<((String, String), Option<SharedEntity>, SharedEntity)> = Vec::new();
         let mut frames = self.frames.write();
         if shared_writes.fields().is_some_and(|f| !f.is_empty()) || own_writes.is_none() {
-            let merged = frames
-                .get(&slot)
-                .cloned()
-                .unwrap_or_default()
-                .merged(shared_writes);
+            let before = frames.get(&slot).cloned();
+            if track {
+                noted.push((slot.clone(), before.clone(), shared_writes.clone()));
+            }
+            let merged = before.unwrap_or_default().merged(shared_writes);
             frames.insert(slot, merged);
         }
         if let (Some(own_slot), Some(own_writes)) = (own_slot, own_writes) {
             if own_writes.fields().is_some_and(|f| !f.is_empty()) {
-                let merged = frames
-                    .get(&own_slot)
-                    .cloned()
-                    .unwrap_or_default()
-                    .merged(own_writes);
+                let before = frames.get(&own_slot).cloned();
+                if track {
+                    noted.push((own_slot.clone(), before.clone(), own_writes.clone()));
+                }
+                let merged = before.unwrap_or_default().merged(own_writes);
                 frames.insert(own_slot, merged);
             }
+        }
+        drop(frames);
+        let fields = |entity: &SharedEntity| entity.to_value().as_object().cloned();
+        for (slot, before, written) in noted {
+            self.inbound_views.note_write(self.client_frame_key(&slot), before.as_ref().and_then(fields), fields(&written).unwrap_or_default());
         }
     }
 

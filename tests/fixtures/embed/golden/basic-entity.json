@@ -75,8 +75,7 @@
                 }
               ],
               "entity": {
-                "completed": false,
-                "createdAt": "@now"
+                "completed": false
               },
               "itemActions": [
                 {
@@ -185,8 +184,7 @@
             "main",
             {
               "entity": {
-                "completed": false,
-                "createdAt": "@now"
+                "completed": false
               },
               "fields": [
                 {
@@ -305,8 +303,7 @@
                 }
               ],
               "entity": {
-                "completed": false,
-                "createdAt": "@now"
+                "completed": false
               },
               "itemActions": [
                 {
@@ -433,7 +430,6 @@
             {
               "entity": {
                 "completed": false,
-                "createdAt": "@now",
                 "id": "t1",
                 "title": "first"
               },
@@ -556,8 +552,7 @@
                 }
               ],
               "entity": {
-                "completed": false,
-                "createdAt": "@now"
+                "completed": false
               },
               "itemActions": [
                 {
@@ -1719,8 +1714,7 @@
                 }
               ],
               "entity": {
-                "completed": false,
-                "createdAt": "@now"
+                "completed": false
               },
               "itemActions": [
                 {

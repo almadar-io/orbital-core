@@ -51,7 +51,7 @@ pub struct KernelConfig {
     /// host sets [`SERVED_STEP_BUDGET`]; every other run keeps the default, [`COMMAND_LINE_STEP_BUDGET`].
     pub step_budget: u64,
 
-    /// What registration does with the program check at load (EXEC-LOAD-3); [`LoadCheck::Report`] by default.
+    /// What registration does with the program check at load (EXEC-LOAD-3); [`LoadCheck::Enforce`] by default.
     pub load_check: LoadCheck,
 }
 
@@ -61,9 +61,9 @@ pub enum LoadCheck {
     /// No check runs.
     Off,
     /// Each finding is logged at debug in `almadar:runtime:load-check` and counted (`loadCheckFindings`); the program registers as before.
-    #[default]
     Report,
     /// A program with a finding is refused (`KernelError::LoadRefused`, every finding in it) and nothing of it is loaded.
+    #[default]
     Enforce,
 }
 

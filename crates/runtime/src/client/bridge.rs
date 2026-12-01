@@ -37,7 +37,7 @@ pub struct PlannedLeg {
     /// Posted as planned; otherwise shaped for a host that holds the circuit state (`EmbeddedKernel::stateful_leg`).
     pub keeps_state: bool,
     pub already_delivered: Vec<(String, String)>,
-    /// The traits whose row as the client shows it now is the fold base (`EmbeddedKernel::fold_base`).
+    /// The traits whose row the client shows now (the web's `foldSeeded`); no fold reads it since K5 S4.
     pub fold_seeded: Vec<String>,
 }
 
@@ -53,6 +53,8 @@ impl PlannedLeg {
 pub struct PlannedDispatch {
     pub legs: Vec<PlannedLeg>,
     pub awaiting: Vec<AwaitingTrait>,
+    /// The kernel flight the dispatch's predictions are layered under until its answer folds (EXEC-DIST-7a).
+    pub layer: Option<u64>,
 }
 
 impl HostTopology {
@@ -74,6 +76,7 @@ impl HostTopology {
                     })
                     .collect(),
                 awaiting: wire.awaiting.clone(),
+                layer: wire.flight,
             };
         }
         match (self, &wire.stateful_leg) {
@@ -86,6 +89,7 @@ impl HostTopology {
                     fold_seeded: Vec::new(),
                 }],
                 awaiting: stateful.awaiting.clone(),
+                layer: wire.flight,
             },
             _ => PlannedDispatch::default(),
         }

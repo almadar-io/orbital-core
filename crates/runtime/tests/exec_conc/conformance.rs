@@ -276,7 +276,7 @@ mod client_fold_order {
     }
 
     fn fold(kernel: &EmbeddedKernel, flight: u64) -> FoldProgress {
-        kernel.fold_in_order(flight, answer(), HashSet::new(), None).unwrap()
+        kernel.fold_in_order(flight, answer(), HashSet::new()).unwrap()
     }
 
     #[test]
@@ -346,7 +346,7 @@ mod client_fold_order {
         let kernel = client();
         let looked = kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
         assert!(looked.flight.is_none());
-        assert!(kernel.fold_in_order(99, answer(), HashSet::new(), None).is_err());
+        assert!(kernel.fold_in_order(99, answer(), HashSet::new()).is_err());
         assert!(!kernel.end_flight(99));
     }
 

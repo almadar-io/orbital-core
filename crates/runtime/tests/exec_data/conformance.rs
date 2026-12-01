@@ -219,3 +219,136 @@ fn g_std_218_control_a_server_trait_reads_it_and_an_open_waiver_stays_open_to_a_
     let open = server_read_fetch_errors(serde_json::json!({ "read": "a public catalogue" }), Some("client"));
     assert!(open.iter().all(|e| !e.contains("@read server")), "an open-read waiver refuses nobody: {open:?}");
 }
+
+fn now_defaulted_kernel() -> (std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>, orbital_core_runtime::kernel::RuntimeKernel) {
+    let cache = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
+    let kernel = TestKernel::server().source(cache.clone()).build(json!({
+        "name": "Seen",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "SeenOrbital",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "at", "type": "datetime", "nullable": true },
+                    { "name": "seenAt", "type": "datetime", "default": "@now" },
+                    { "name": "createdAt", "type": "datetime", "default": "@now" },
+                    { "name": "status", "type": "string", "default": "open" }] },
+            "traits": [{ "name": "Writer", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
+                    "transitions": [{ "from": "on", "to": "on", "event": "SAVE", "effects": [
+                        ["persist", "create", "Note", { "id": "a", "at": "@now" }],
+                        ["persist", "create", "Note", { "id": "b" }]] }] } }]
+        }]
+    }));
+    (cache, kernel)
+}
+
+#[test]
+fn exec_data_a_now_default_is_the_creating_steps_instant_for_any_field_name() {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let (cache, kernel) = now_defaulted_kernel();
+    let outcomes = kernel.dispatch("Writer", None, "SAVE", Value::Null).unwrap();
+    assert!(outcomes.iter().any(|(t, r)| t == "Writer" && r.executed), "control: the creates ran");
+    let a = cache.read("Note", "a").expect("row a created");
+    let b = cache.read("Note", "b").expect("row b created");
+    let at = a.get_path("at").cloned().expect("the step's @now, written explicitly");
+    assert!(at.as_str().is_some_and(|text| text != "@now" && text.contains('T')), "an instant, not the text: {at:?}");
+    assert_eq!(a.get_path("seenAt"), Some(&at), "a non-stamp field's @now default is the step's instant");
+    assert_eq!(b.get_path("seenAt"), Some(&at), "two rows created in one step share the instant");
+    assert_eq!(a.get_path("createdAt"), Some(&at), "createdAt = @now still stores the step's instant");
+    assert_eq!(a.get_path("status"), Some(&Value::from("open")), "control: a literal default is unchanged");
+}
+
+#[test]
+fn exec_data_1_a_seeded_instance_takes_the_seeding_instant_for_a_now_default() {
+    let instances: Vec<orbital_core_base::schema::sexpr::SObject> =
+        from_json_value(&json!([{ "title": "fresh" }, { "title": "kept", "seenAt": "2020-01-01T00:00:00Z" }])).unwrap();
+    let now_ms = 1_792_972_800_000.0;
+    let fields: Vec<orbital_core_base::schema::FieldDefinition> = from_json_value(&json!([
+        { "name": "seenAt", "type": "datetime", "default": "@now" },
+        { "name": "day", "type": "date", "default": "@now" },
+        { "name": "status", "type": "string", "default": "open" }
+    ]))
+    .unwrap();
+    let rows = orbital_core_runtime::instance_rows("Note", &fields, &instances, now_ms);
+    assert_eq!(rows[0].get_path("seenAt"), Some(&Value::from("2026-10-26T00:00:00.000Z")), "absent is the seeding instant");
+    assert_eq!(rows[0].get_path("day"), Some(&Value::from("2026-10-26")), "in the shape the field's type holds it");
+    assert_eq!(rows[1].get_path("seenAt"), Some(&Value::from("2020-01-01T00:00:00Z")), "an authored value is kept");
+    assert_eq!(rows[0].get_path("status"), None, "control: a literal default is not the seeder's to apply");
+}
+
+fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::AtomicU64>) -> orbital_core_runtime::kernel::RuntimeKernel {
+    let mut entity = json!({ "name": "Pulse", "persistence": persistence,
+        "fields": [{ "name": "id", "type": "string" },
+            { "name": "seenAt", "type": "instant", "default": "@now" },
+            { "name": "tick", "type": "number", "default": "@now" },
+            { "name": "status", "type": "string", "default": "open" },
+            { "name": "copy", "type": "instant", "nullable": true },
+            { "name": "n", "type": "number", "nullable": true }] });
+    if persistence != "runtime" {
+        entity["collection"] = json!("pulses");
+    }
+    TestKernel::server()
+        .config(orbital_core_runtime::config::KernelConfig {
+            clock: Some(std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst) as f64)),
+            ..orbital_core_runtime::config::KernelConfig::default()
+        })
+        .build(json!({
+            "name": "Pulses",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "PulseOrbital",
+                "entity": entity,
+                "traits": [{ "name": "Watcher", "linkedEntity": "Pulse",
+                    "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
+                        "transitions": [
+                            { "from": "on", "to": "on", "event": "LOOK", "guard": ["==", "@entity.status", "open"], "effects": [] },
+                            { "from": "on", "to": "on", "event": "BUMP", "effects": [
+                                ["set", "@entity.n", 1],
+                                ["set", "@entity.copy", "@entity.seenAt"]] }
+                        ] } }]
+            }]
+        }))
+}
+
+fn pulse_step(kernel: &orbital_core_runtime::kernel::RuntimeKernel, id: &str, event: &str) -> Value {
+    let outcomes = kernel.dispatch("Watcher", Some(id), event, Value::Null).unwrap();
+    assert!(outcomes.iter().any(|(t, r)| t == "Watcher" && r.executed), "{event} on {id} ran");
+    kernel.snapshot_trait("Watcher", Some(id)).entity
+}
+
+/// Owner ruling 2026-12-01: a `[runtime]` instance's `@now` default is resolved once, on the step that first shows it.
+#[test]
+fn exec_data_a_runtime_instances_now_default_is_the_instant_of_the_step_that_first_shows_it() {
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_792_972_800_000));
+    let kernel = pulse_kernel("runtime", clock.clone());
+    let first = "2026-10-26T00:00:00.000Z";
+
+    let a = pulse_step(&kernel, "a", "LOOK");
+    assert_eq!(a.get_path("seenAt"), Some(&Value::from(first)), "a read before any write holds the step's instant");
+    assert_eq!(a.get_path("tick"), Some(&Value::from(1_792_972_800_000.0)), "in the shape the field's type holds it");
+
+    clock.store(1_792_972_801_000, std::sync::atomic::Ordering::SeqCst);
+    let a = pulse_step(&kernel, "a", "BUMP");
+    assert_eq!(a.get_path("seenAt"), Some(&Value::from(first)), "the first write keeps the instant the read showed");
+    assert_eq!(a.get_path("copy"), Some(&Value::from(first)), "the step reads the instant it keeps");
+    assert_eq!(a.get_path("n"), Some(&Value::from(1)), "control: the write landed");
+
+    clock.store(1_792_972_802_000, std::sync::atomic::Ordering::SeqCst);
+    let b = pulse_step(&kernel, "b", "BUMP");
+    assert_eq!(b.get_path("seenAt"), Some(&Value::from("2026-10-26T00:00:02.000Z")), "another instance holds its own dispatch's instant");
+    assert_eq!(b.get_path("copy"), b.get_path("seenAt"), "a write before any read stores what the step read");
+
+    clock.store(1_792_972_803_000, std::sync::atomic::Ordering::SeqCst);
+    let a = pulse_step(&kernel, "a", "LOOK");
+    assert_eq!(a.get_path("seenAt"), Some(&Value::from(first)), "a later read shows the same instant");
+    assert_eq!(a.get_path("status"), None, "control: a literal default stays a default, never stamped into the frame");
+}
+
+/// The pre-create view of a persisted entity shows no `@now` default: the row takes the creating step's instant.
+#[test]
+fn exec_data_control_a_persisted_entitys_view_before_a_row_holds_no_now_default() {
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_792_972_800_000));
+    let kernel = pulse_kernel("persistent", clock);
+    let a = pulse_step(&kernel, "a", "BUMP");
+    assert_eq!(a.get_path("seenAt"), None, "no instant is invented before the create");
+    assert!(a.get_path("copy").is_none_or(Value::is_null), "the step read no instant: {a:?}");
+    assert_eq!(a.get_path("n"), Some(&Value::from(1)), "control: the write landed");
+}

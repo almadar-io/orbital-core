@@ -269,8 +269,10 @@ mod agent_ports {
         for row in fixture["rows"]["Note"].as_array().unwrap() {
             cache.create("Note", &as_value(row)).unwrap();
         }
+        // Report: the shared corpus holds malformed calls whose run-time refusal is the vector's subject.
         let config = KernelConfig {
             substrate_handler: host.map(|h| h as Arc<dyn SubstrateHandler>),
+            load_check: orbital_core_runtime::config::LoadCheck::Report,
             ..KernelConfig::default()
         };
         let kernel = RuntimeKernel::new(

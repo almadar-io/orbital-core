@@ -160,12 +160,15 @@ fn a_session_ended_while_its_own_dispatch_is_held_ends_after_that_dispatch_whose
 
 // A mount that arrives while a session's end waits for its turn does not overtake it: the end runs, then the mount revives
 // the session with the traits it held, as a mount after an ended session does; the end, already run, frees nothing more.
+// The mount's wait is a message queued behind the end in the session's mailbox, its thread waiting on the reply: no host's
+// thread enters an owner's lane (owner 2026-12-01).
 #[test]
 fn a_mount_arriving_while_the_sessions_end_waits_runs_after_the_end_and_revives_it() {
     let kernel = served_with(viewers());
     let neighbour = neighbour_of(&kernel, "tab-a");
     assert_eq!(touch(&kernel, &neighbour).as_deref(), Some("touched"));
     let (schedule, holder) = held_in_its_unit(&kernel, "tab-a");
+    let host_entries = table(&kernel, "lockPathHostEntries");
     let freeing = free_on_a_thread(&kernel, &neighbour);
     let returned = within_bound(|| freeing.is_finished());
     let mount = {
@@ -176,17 +179,35 @@ fn a_mount_arriving_while_the_sessions_end_waits_runs_after_the_end_and_revives_
             Err(ended) => Err(ended.to_string()),
         })
     };
-    let owner = kernel.viewer_owner(&neighbour).expect("a served program has session kernels");
-    until("the mount was admitted or waits for the session's turn", || mount.is_finished() || owner.dispatches_waiting() >= 1);
+    until("the mount was admitted or its wait is queued behind the session's end", || mount.is_finished() || kernel.queued_session_ends(&neighbour) == vec![false, true]);
     let overtook = mount.is_finished();
+    let queued = kernel.queued_session_ends(&neighbour);
     schedule.run_free();
     assert!(returned, "free_session({neighbour}) waited {BOUND:?} on tab-a's unit");
     assert!(!overtook, "the mount was admitted into {neighbour} before its end had run");
+    assert_eq!(queued, vec![false, true], "the session's mailbox does not hold its end with the mount's wait behind it");
     freeing.join().unwrap();
     holder.join().unwrap();
     assert_eq!(mount.join().unwrap(), Ok(vec!["View".to_string()]), "the mount did not revive the ended session with the traits it held");
     until("every message ran", || !kernel.owner_work_in_flight());
     assert!(!kernel.session_ended(&neighbour), "the end ran after the mount and ended the revived session");
+    assert!(kernel.queued_session_ends(&neighbour).is_empty(), "an end outlived its run");
+    assert_eq!(table(&kernel, "lockPathHostEntries"), host_entries, "a host's thread entered an owner's lane to end or mount the session");
+}
+
+// Control: with no owners served, a mount arriving for a session whose end is asked for ends it in place and revives it.
+#[test]
+fn control_an_unserved_kernels_mount_ends_and_revives_the_session_in_place() {
+    let kernel = unserved(viewers());
+    assert_eq!(touch(&kernel, "tab-c").as_deref(), Some("touched"));
+    kernel.free_session("tab-c");
+    assert!(kernel.queued_session_ends("tab-c").is_empty(), "an unserved kernel queued an end");
+    match kernel.admit_request(Some("tab-c"), true, true) {
+        Ok(RequestSession::Client { restored, .. }) => assert_eq!(restored.into_iter().collect::<Vec<String>>(), vec!["View".to_string()]),
+        Ok(_) => panic!("the mount was not admitted into its client's session"),
+        Err(ended) => panic!("{ended}"),
+    }
+    assert!(!kernel.session_ended("tab-c"));
 }
 
 /// A viewer's `Chain`: `GO` starts a chain of `n + 1` steps of `STEP`, each its own unit, so a scheduler turn yields

@@ -140,50 +140,10 @@ fn frame(k: &EmbeddedKernel, t: &str) -> serde_json::Value {
     serde_json::to_value(k.kernel().snapshot_trait(t, None).entity).unwrap()
 }
 
+/// A frame the client holds outside any flight is what it acknowledged: a host's write to the host's frame replaces it
+/// (EXEC-DIST-7a); only an open flight's prediction is laid over the host's value.
 #[test]
-fn a_late_echo_of_the_carried_row_does_not_overwrite_a_newer_client_value() {
-    let k = kernel();
-    let carried = ValueMap::from([("Loader".into(),
-        row(json!({ "id": "singleton", "note": "old" })),
-    )]);
-    let base = k.fold_base(Some(&carried), &[], None).unwrap();
-    k.apply_server_response_since(
-        &answer(ValueMap::from([("Loader".into(),
-            row(json!({ "id": "singleton", "note": "old", "count": 3.0 })),
-        )])),
-        &HashSet::new(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(frame(&k, "Loader")["note"], json!("old"));
-    k.kernel().restore_trait(
-        "Loader",
-        None,
-        orbital_core_runtime::kernel::TraitSnapshot {
-            state: String::new(),
-            entity: row(json!({ "id": "singleton", "note": "typing", "count": 3.0 })),
-        },
-    );
-    let echo = answer(ValueMap::from([("Loader".into(),
-        row(json!({ "id": "singleton", "note": "old", "count": 4.0 })),
-    )]));
-    k.apply_server_response_since(&echo, &HashSet::new(), Some(&base))
-        .unwrap();
-    let after = frame(&k, "Loader");
-    assert_eq!(
-        after["note"],
-        json!("typing"),
-        "the echoed carried field is not a write"
-    );
-    assert_eq!(
-        after["count"].as_f64(),
-        Some(4.0),
-        "a field the host changed folds"
-    );
-}
-
-#[test]
-fn control_without_a_base_the_echo_overwrites() {
+fn a_host_write_replaces_a_value_no_flight_predicted() {
     let k = kernel();
     k.kernel().restore_trait(
         "Loader",
@@ -204,42 +164,12 @@ fn control_without_a_base_the_echo_overwrites() {
 #[test]
 fn a_row_with_no_carried_counterpart_folds_whole() {
     let k = kernel();
-    let base = k.fold_base(Some(&ValueMap::new()), &[], None).unwrap();
     let echo = answer(ValueMap::from([("Loader".into(),
         row(json!({ "id": "singleton", "note": "fresh" })),
     )]));
-    k.apply_server_response_since(&echo, &HashSet::new(), Some(&base))
+    k.apply_server_response_since(&echo, &HashSet::new(), None)
         .unwrap();
     assert_eq!(frame(&k, "Loader")["note"], json!("fresh"));
-}
-
-#[test]
-fn a_seeded_trait_is_based_on_the_row_the_client_shows() {
-    let k = kernel();
-    k.kernel().restore_trait(
-        "Loader",
-        None,
-        orbital_core_runtime::kernel::TraitSnapshot {
-            state: String::new(),
-            entity: row(json!({ "id": "singleton", "note": "shown" })),
-        },
-    );
-    let carried = ValueMap::from([("Loader".into(),
-        row(json!({ "id": "singleton", "note": "pre-dispatch" })),
-    )]);
-    let seeded = k
-        .fold_base(Some(&carried), &["Loader".to_string()], None)
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(&seeded["Loader"]).unwrap()["note"],
-        json!("shown")
-    );
-    let plain = k.fold_base(Some(&carried), &[], None).unwrap();
-    assert_eq!(
-        serde_json::to_value(&plain["Loader"]).unwrap()["note"],
-        json!("pre-dispatch")
-    );
-    assert!(k.fold_base(None, &["Loader".to_string()], None).is_none());
 }
 
 #[test]
@@ -451,19 +381,11 @@ fn host_answer(active_channel: &str) -> EventResponse {
     )]))
 }
 
-fn mounted_composer() -> (
-    EmbeddedKernel,
-    Option<orbital_core_runtime::embed::FoldBase>,
-) {
+fn mounted_composer() -> (EmbeddedKernel, Option<u64>) {
     mounted(composer_schema())
 }
 
-fn mounted(
-    schema: OrbitalSchema,
-) -> (
-    EmbeddedKernel,
-    Option<orbital_core_runtime::embed::FoldBase>,
-) {
+fn mounted(schema: OrbitalSchema) -> (EmbeddedKernel, Option<u64>) {
     let k = EmbeddedKernel::new(schema, "c1").unwrap();
     let mount = k
         .dispatch_mount(&[seed("Thread"), seed("Composer")], None, Value::Null)
@@ -478,32 +400,33 @@ fn mounted(
         Some(json!("")),
         "the stateful mount leg carries the shared frame Thread ran from"
     );
-    let base = k.fold_base(carried.as_ref(), &group.fold_seeded, None);
-    (k, base)
+    (k, None)
 }
 
 #[test]
 fn a_mounts_host_echo_of_the_shared_frame_keeps_a_client_only_seeds_write() {
-    let (k, base) = mounted_composer();
-    k.apply_server_response_since(&host_answer(""), &HashSet::new(), base.as_ref())
+    let (k, flight) = mounted_composer();
+    k.apply_server_response_since(&host_answer(""), &HashSet::new(), flight)
+        .unwrap();
+    assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
+}
+
+/// Only `Composer` (`[client]`) sets `activeChannel`, so the field is the client's (EXEC-DIST-7a): no host write to it
+/// folds, whatever its value.
+#[test]
+fn edge_a_host_write_to_a_shared_field_only_client_traits_set_does_not_fold() {
+    let (k, flight) = mounted_composer();
+    k.apply_server_response_since(&host_answer("random"), &HashSet::new(), flight)
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }
 
 #[test]
-fn control_a_field_the_host_changed_on_the_shared_frame_folds() {
-    let (k, base) = mounted_composer();
-    k.apply_server_response_since(&host_answer("random"), &HashSet::new(), base.as_ref())
-        .unwrap();
-    assert_eq!(frame(&k, "Composer")["activeChannel"], json!("random"));
-}
-
-#[test]
 fn a_mount_seed_that_delegates_a_fetch_also_carries_its_shared_frame_to_a_stateful_host() {
-    let (k, base) = mounted(composer_schema_with(
+    let (k, flight) = mounted(composer_schema_with(
         json!([["fetch", "Message", { "emit": { "success": "LOADED" } }]]),
     ));
-    k.apply_server_response_since(&host_answer(""), &HashSet::new(), base.as_ref())
+    k.apply_server_response_since(&host_answer(""), &HashSet::new(), flight)
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }
@@ -512,8 +435,12 @@ fn a_mount_seed_that_delegates_a_fetch_also_carries_its_shared_frame_to_a_statef
 // frames and states of a reconnect travel on `reseed_leg` (EXEC-DIST-9).
 #[test]
 fn a_remount_leg_carries_the_shared_frame_the_client_holds() {
-    let (k, base) = mounted_composer();
-    k.apply_server_response_since(&host_answer("random"), &HashSet::new(), base.as_ref()).unwrap();
+    let (k, _) = mounted_composer();
+    k.kernel().restore_trait(
+        "Thread",
+        None,
+        orbital_core_runtime::kernel::TraitSnapshot { state: "idle".into(), entity: row(json!({ "activeChannel": "random" })) },
+    );
     let again = k.dispatch_mount(&[seed("Thread")], None, Value::Null).unwrap();
     let carried = again.stateful_legs[0].leg.entity_by_trait.clone().expect("the leg carries the client's frame");
     assert_eq!(serde_json::to_value(&carried["Thread"]).unwrap()["activeChannel"], json!("random"));
@@ -529,8 +456,12 @@ fn control_a_first_mount_leg_carries_the_default_the_seed_ran_from() {
 
 #[test]
 fn a_reseed_leg_carries_the_state_and_frame_the_client_holds_for_each_seed() {
-    let (k, base) = mounted_composer();
-    k.apply_server_response_since(&host_answer("random"), &HashSet::new(), base.as_ref()).unwrap();
+    let (k, _) = mounted_composer();
+    k.kernel().restore_trait(
+        "Thread",
+        None,
+        orbital_core_runtime::kernel::TraitSnapshot { state: "idle".into(), entity: row(json!({ "activeChannel": "random" })) },
+    );
     let leg = k.reseed_leg(&[seed("Thread")], None);
     assert!(leg.mount.as_ref().is_some_and(|m| m.len() == 1));
     assert!(leg.traits.as_ref().is_some_and(|t| t.iter().any(|f| f.r#trait == "Thread" && f.from == "idle")));

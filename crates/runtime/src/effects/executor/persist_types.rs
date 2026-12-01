@@ -26,6 +26,8 @@ pub(super) struct PersistScope {
     pub(super) defaults: Vec<(String, Value)>,
     /// The declared stamps this write sets when it passes no value: both on a create or upsert, `updatedAt` on an update.
     pub(super) stamps: Vec<(String, crate::entity_access::StampShape)>,
+    /// The `@now` defaults a `persist create` sets to the step's instant for the fields it does not pass; empty otherwise.
+    pub(super) now_defaults: Vec<(String, crate::entity_access::StampShape)>,
     /// `@<op> anyone` opens this operation to the anonymous viewer (an upsert needs create and update).
     pub(super) open_to_anyone: bool,
     /// The kernel's access table holds the entity: only a declared entity's write is under EXEC-FIELD-4.

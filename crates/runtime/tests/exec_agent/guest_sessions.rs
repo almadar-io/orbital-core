@@ -2156,6 +2156,10 @@ mod kernel_step {
     }
 
     fn stepping_over(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value]) -> RuntimeKernel {
+        stepping_configured(guest, grants, requests, KernelConfig::default())
+    }
+
+    fn stepping_configured(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value], config: KernelConfig) -> RuntimeKernel {
         let mut transitions = vec![
             open_transition(),
             json!({ "from": "idle", "to": "idle", "event": "NATIVE_GO", "effects": [
@@ -2173,7 +2177,7 @@ mod kernel_step {
                 ["set", "@entity.got", ["kernel/step", "@entity.guest", req]]
             ] }));
         }
-        let kernel = opener_granted(serde_json::Value::Array(transitions), grants);
+        let kernel = opener_configured(serde_json::Value::Array(transitions), grants, config);
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
         kernel.dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
@@ -2798,7 +2802,9 @@ mod kernel_step {
         committing["commit"] = json!(true);
         let mut in_a_leg = request("GO", json!({ "v": 4 }));
         in_a_leg["leg"] = json!("leg-1");
-        let kernel = stepping(step_grant(), &[committing, in_a_leg, request("GO", json!({ "v": 4 }))]);
+        // Report: Enforce refuses `commit`/`leg` at load; the subject is kernel/step refusing them at run time.
+        let report = KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..KernelConfig::default() };
+        let kernel = stepping_configured(stepped_guest(), step_grant(), &[committing, in_a_leg, request("GO", json!({ "v": 4 }))], report);
         let failure = refusal(&kernel, "STEP_0");
         assert!(failure.contains("kernel/commit"), "{failure}");
         let failure = refusal(&kernel, "STEP_1");

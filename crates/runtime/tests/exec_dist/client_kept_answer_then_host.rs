@@ -238,14 +238,12 @@ fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKe
         let flight = kept.flight.expect("the kept read's leg opened a flight");
         let response = host(&server, &kept.server_legs[0].orbital, kept.server_legs[0].leg.clone());
         let delivered = kept.already_delivered.iter().cloned().collect();
-        let base = browser.fold_base(kept.server_legs[0].leg.entity_by_trait.as_ref(), &kept.fold_seeded, None);
-        assert!(matches!(browser.fold_in_order(flight, response, delivered, base).unwrap(), FoldProgress::Queued { .. }), "it waits for the mount");
+        assert!(matches!(browser.fold_in_order(flight, response, delivered).unwrap(), FoldProgress::Queued { .. }), "it waits for the mount");
         kept_flight = Some(flight);
     }
     for (group, response) in groups.iter().zip(mount_answers) {
-        let base = browser.fold_base(group.leg.entity_by_trait.as_ref(), &group.fold_seeded, None);
         let delivered = group.already_delivered.iter().cloned().collect();
-        assert!(matches!(browser.fold_in_order(mount_flight, response, delivered, base).unwrap(), FoldProgress::Applied(_)));
+        assert!(matches!(browser.fold_in_order(mount_flight, response, delivered).unwrap(), FoldProgress::Applied(_)));
     }
     for w in &mount.seeds {
         if let Some(f) = w.flight { browser.end_flight(f); }

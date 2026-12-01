@@ -40,7 +40,7 @@ fn exec_step_6_an_absent_payload_reads_as_an_empty_object() {
         "typeContractVersion": 1, "orbitals": [{
             "name": "P",
             "entity": { "name": "S", "persistence": "runtime",
-                "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "object" }] },
+                "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "object", "additionalProperties": { "type": "string" } }] },
             "traits": [{ "name": "Reader", "linkedEntity": "S",
                 "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
                     "transitions": [{ "from": "on", "to": "on", "event": "LOOK", "effects": [["set", "@entity.seen", "@payload"]] }] } }]
@@ -56,7 +56,7 @@ fn exec_step_6_a_tick_reads_its_payload_as_an_empty_object() {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "object" }] },
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "object", "properties": { "boot": { "type": "boolean" } } }] },
             "traits": [{ "name": "Ticker", "linkedEntity": "Note", "dispatch": "client",
                 "stateMachine": { "states": [{ "name": "running", "isInitial": true }],
                     "transitions": [{ "from": "running", "to": "running", "event": "INIT", "effects": [["set", "@entity.seen", { "boot": true }]] }] },

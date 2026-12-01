@@ -193,6 +193,21 @@ pub fn declared_stamps(def: &EntityDefinition) -> Vec<(String, StampShape)> {
         .collect()
 }
 
+/// Whether `field` declares the binding `@now` as its default: the instant of the step that creates the row.
+pub fn defaults_to_now(field: &orbital_core_base::schema::FieldDefinition) -> bool {
+    field.default.as_ref().and_then(|default| default.as_str()) == Some("@now")
+}
+
+/// The entity's stored fields whose default is `@now`, with the shape their type holds an instant in: a create that
+/// passes no value for one stores the step's instant (owner ruling 2026-12-01).
+pub fn now_defaults(def: &EntityDefinition) -> Vec<(String, StampShape)> {
+    def.fields
+        .iter()
+        .filter(|f| f.intrinsic != Some(true) && f.derived.is_none() && defaults_to_now(f))
+        .filter_map(|f| Some((f.name.clone()?, StampShape::of(&f.field_type))))
+        .collect()
+}
+
 /// An entity's four declared access directives, resolved from its schema
 /// definition. Any of the four may be absent — an absent directive means
 /// "no restriction" for that operation, exactly like an absent fetch `filter:`.
@@ -237,6 +252,8 @@ pub struct EntityAccessPolicies {
     /// The entity's declared `createdAt`/`updatedAt`: a create or upsert stamps both and an update refreshes
     /// `updatedAt` when the write passes no value (EXEC-STEP-8); the store keeps a replaced row's `createdAt`.
     pub stamps: Vec<(String, StampShape)>,
+    /// The entity's `@now` defaults ([`now_defaults`]): a create sets each it does not pass to the step's instant.
+    pub now_defaults: Vec<(String, StampShape)>,
     /// `@create anyone` / `@update anyone` / `@delete anyone`: the anonymous viewer may make that write (EXEC-FIELD-4).
     pub create_anyone: bool,
     pub update_anyone: bool,
@@ -1038,3 +1055,10 @@ mod role_satisfying_policy_tests {
 use orbital_core_base::entity_vocabulary::{USER_SIGIL};
 #[allow(unused_imports)]
 pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identity_field, user_field_of};
+
+/// Whether `def` is a `[runtime]` entity with [`now_defaults`]: an instance that never writes a row holds them in its
+/// frame, resolved when the frame first exists (owner ruling 2026-12-01). Allocates nothing.
+pub fn has_runtime_now_defaults(def: &EntityDefinition) -> bool {
+    def.persistence == Some(orbital_core_base::schema::Persistence::Runtime)
+        && def.fields.iter().any(|f| f.intrinsic != Some(true) && f.derived.is_none() && defaults_to_now(f))
+}

@@ -138,7 +138,7 @@ fn list_schema(bump_resets_the_list: bool) -> OrbitalSchema {
             "entity": { "name": "Ledger", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "count", "type": "number", "default": 0 },
-                { "name": "items", "type": "array", "default": items }
+                { "name": "items", "type": "array", "items": { "type": "object", "properties": { "k": { "type": "string" }, "pad": { "type": "string" } } }, "default": items }
             ] },
             "traits": [{ "name": "Holder", "linkedEntity": "Ledger",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],

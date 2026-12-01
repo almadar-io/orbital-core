@@ -402,7 +402,7 @@ fn a_two_hop_cascade_response_serializes_byte_identically() {
             "entity": { "name": "Note", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "title", "type": "string", "default": "t" },
-                { "name": "tags", "type": "array", "default": ["a"] },
+                { "name": "tags", "type": "array", "items": { "type": "string" }, "default": ["a"] },
                 { "name": "hits", "type": "number", "default": 0 }
             ] },
             "traits": [{

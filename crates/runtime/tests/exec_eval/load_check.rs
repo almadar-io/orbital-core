@@ -70,16 +70,30 @@ fn codes(refusal: &LoadRefusal) -> Vec<&str> {
 }
 
 #[test]
-fn the_default_is_report_mode() {
-    assert_eq!(KernelConfig::default().load_check, LoadCheck::Report);
+fn the_default_is_enforce_mode() {
+    assert_eq!(KernelConfig::default().load_check, LoadCheck::Enforce);
+}
+
+#[test]
+fn a_program_with_a_finding_is_refused_by_default_and_report_can_still_be_asked_for() {
+    let defaulted = kernel(KernelConfig::default().load_check);
+    match defaulted.register_schema(program(id_only(), on_go(json!([["emit"]])))) {
+        Err(KernelError::LoadRefused(refusal)) => assert_eq!(codes(&refusal), [load_check::EFFECT_UNPARSEABLE]),
+        other => panic!("expected LoadRefused by default, got {other:?}"),
+    }
+    assert!(defaulted.registered_schema("Loaded").is_none(), "nothing of a refused program is loaded");
+    let reported = kernel(LoadCheck::Report);
+    reported.register_schema(program(id_only(), on_go(json!([["emit"]])))).expect("Report registers");
+    assert_eq!(table(&reported, "loadCheckFindings"), 1.0);
 }
 
 #[test]
 fn a_report_mode_registration_counts_one_finding_and_still_registers() {
-    let kernel = TestKernel::server().register(program(id_only(), on_go(json!([["emit"]]))));
+    let report = || TestKernel::server().config(KernelConfig { load_check: LoadCheck::Report, ..KernelConfig::default() });
+    let kernel = report().register(program(id_only(), on_go(json!([["emit"]]))));
     assert!(kernel.registered_schema("Loaded").is_some(), "report mode registers the program");
     assert_eq!(table(&kernel, "loadCheckFindings"), 1.0);
-    let clean = TestKernel::server().register(program(id_only(), on_go(json!([["emit", "DONE"]]))));
+    let clean = report().register(program(id_only(), on_go(json!([["emit", "DONE"]]))));
     assert_eq!(table(&clean, "loadCheckFindings"), 0.0, "control: a clean program reports none");
 }
 
@@ -130,12 +144,16 @@ fn an_instant_field_with_a_numeric_default_is_refused() {
 }
 
 #[test]
-fn a_now_default_fits_only_a_field_the_kernel_stamps() {
+fn a_now_default_is_judged_by_the_type_of_its_field() {
+    for ty in ["datetime", "instant", "timestamp", "date", "number", "string"] {
+        let seen = json!([{ "name": "id", "type": "string" }, { "name": "seenAt", "type": ty, "default": "@now" }]);
+        registers_under_enforce(program(seen, json!([])));
+    }
     let created = json!([{ "name": "id", "type": "string" }, { "name": "createdAt", "type": "datetime", "default": "@now" }]);
     registers_under_enforce(program(created, json!([])));
-    let seen = json!([{ "name": "id", "type": "string" }, { "name": "seenAt", "type": "datetime", "default": "@now" }]);
-    let refusal = refused(program(seen, json!([])));
-    assert_eq!(codes(&refusal), [load_check::DEFAULT_MISFIT], "no stamp supplies seenAt: the default is the text");
+    let flag = json!([{ "name": "id", "type": "string" }, { "name": "seenAt", "type": "boolean", "default": "@now" }]);
+    let refusal = refused(program(flag, json!([])));
+    assert_eq!(codes(&refusal), [load_check::DEFAULT_MISFIT], "an instant cannot be a boolean");
     assert_eq!(refusal.findings[0].field.as_deref(), Some("seenAt"));
     let literal = json!([{ "name": "id", "type": "string" }, { "name": "seenAt", "type": "datetime", "default": "1970-01-01T00:00:00Z" }]);
     registers_under_enforce(program(literal, json!([])));
@@ -203,6 +221,20 @@ fn an_effects_trailing_emit_and_key_are_not_its_last_parameter() {
     assert_eq!(read(json!({ "resolve": true, "key": "r", "emit": { "success": "UP", "failure": "DOWN" } })), none(), "a custom effect's emit and key are taken off its options");
     let bogus = read(json!({ "bogus": true, "key": "r", "emit": { "success": "UP", "failure": "DOWN" } }));
     assert_eq!(bogus.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(), [load_check::OPTION_SHAPE], "what remains beside emit and key is still checked");
+}
+
+#[test]
+fn a_literal_list_at_an_effects_declared_list_field_is_data_and_anywhere_else_still_a_call() {
+    let codes = |effect: Json| -> Vec<String> {
+        load_check::check(&program(id_only(), on_go(json!([effect])))).into_iter().map(|finding| finding.code).collect()
+    };
+    let routes = || json!({ "emit": { "success": "UP", "failure": "DOWN" } });
+    let offer = json!({ "serverName": "localhost", "alpn": ["http/1.1"] });
+    assert!(codes(json!(["os/tls-upgrade", 5, offer.clone(), routes()])).is_empty(), "the step resolves an effect's alpn list as data");
+    assert!(codes(json!(["os/tcp-connect", "localhost", 443, offer, routes()])).is_empty(), "the same list in the connect record");
+    let not_a_list = json!({ "serverName": "localhost", "ca": ["nope/never", 1] });
+    assert_eq!(codes(json!(["os/tls-upgrade", 5, not_a_list, routes()])), [load_check::HEAD_UNKNOWN], "control: a list where no list is declared is a call");
+    assert_eq!(codes(json!(["set", "@entity.n", ["array/len", ["nope/never", 1]]])), [load_check::HEAD_UNKNOWN], "control: an expression still refuses the head");
 }
 
 // One global capturing subscriber: a scoped one misses events whose callsite a sibling thread registered first.

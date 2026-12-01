@@ -29,8 +29,8 @@ fn schema() -> OrbitalSchema {
     let fields: Vec<_> = (0..14)
         .map(|i| match i {
             0 => json!({ "name": "id", "type": "string" }),
-            1 => json!({ "name": "tags", "type": "array", "default": ["a", "b", "c"] }),
-            2 => json!({ "name": "modules", "type": "array", "default": ["x", "y"] }),
+            1 => json!({ "name": "tags", "type": "array", "items": { "type": "string" }, "default": ["a", "b", "c"] }),
+            2 => json!({ "name": "modules", "type": "array", "items": { "type": "string" }, "default": ["x", "y"] }),
             _ => json!({ "name": format!("f{i}"), "type": "string", "default": "d" }),
         })
         .collect();
@@ -365,7 +365,7 @@ fn scanner_schema(blob: &str) -> OrbitalSchema {
             "entity": { "name": "Scan", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "blob", "type": "string", "default": blob },
-                { "name": "scans", "type": "array", "default": [] }
+                { "name": "scans", "type": "array", "items": { "type": "string" }, "default": [] }
             ] },
             "traits": [{
                 "name": "Scanner", "linkedEntity": "Scan",
@@ -634,8 +634,8 @@ fn reader_schema(big: &serde_json::Value, through_let: bool) -> OrbitalSchema {
             "name": "Main",
             "entity": { "name": "Reader", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
-                { "name": "big", "type": "object", "default": big },
-                { "name": "out", "type": "array", "default": [] }
+                { "name": "big", "type": "object", "additionalProperties": { "type": "string" }, "default": big },
+                { "name": "out", "type": "array", "items": { "type": "string" }, "default": [] }
             ] },
             "traits": [{
                 "name": "Read", "linkedEntity": "Reader",
@@ -688,15 +688,21 @@ fn reading_one_key_of_a_bound_map_does_not_copy_the_map() {
 }
 
 fn part_reader_schema(list: &serde_json::Value, big: &serde_json::Value, read: serde_json::Value) -> OrbitalSchema {
+    let read_type = match read[0].as_str() {
+        Some("array/first" | "array/last" | "array/nth") => "string",
+        Some("array/len" | "count") => "number",
+        Some("array/includes" | "object/has") => "boolean",
+        other => panic!("no declared result type for {other:?}"),
+    };
     from_json_value(&json!({
         "name": "alloc-part-read",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Reader", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
-                { "name": "list", "type": "array", "default": list },
-                { "name": "big", "type": "object", "default": big },
-                { "name": "out", "type": "array", "default": [] }
+                { "name": "list", "type": "array", "items": { "type": "string" }, "default": list },
+                { "name": "big", "type": "object", "additionalProperties": { "type": "string" }, "default": big },
+                { "name": "out", "type": "array", "items": { "type": read_type }, "default": [] }
             ] },
             "traits": [{
                 "name": "Read", "linkedEntity": "Reader",
@@ -773,8 +779,8 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
                 "name": "Main",
                 "entity": { "name": "Folder", "persistence": "runtime", "fields": [
                     { "name": "id", "type": "string" },
-                    { "name": "big", "type": "object", "default": big },
-                    { "name": "out", "type": "object", "default": {} }
+                    { "name": "big", "type": "object", "additionalProperties": { "type": "string" }, "default": big },
+                    { "name": "out", "type": "object", "additionalProperties": { "type": "string" }, "default": {} }
                 ] },
                 "traits": [{
                     "name": "Fold", "linkedEntity": "Folder",
@@ -812,15 +818,15 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
     assert!(extra < 70 * one_copy, "a 50-step reduce copies its accumulator twice a step: {extra} extra bytes, one copy is {one_copy}");
 }
 
-fn mapper_schema(list: &serde_json::Value, read: serde_json::Value) -> OrbitalSchema {
+fn mapper_schema(list: &serde_json::Value, read: serde_json::Value, out_type: &str) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "alloc-map",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Mapped", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
-                { "name": "list", "type": "array", "default": list },
-                { "name": "out", "type": "array", "default": [] }
+                { "name": "list", "type": "array", "items": { "type": "string" }, "default": list },
+                { "name": "out", "type": "array", "items": { "type": out_type }, "default": [] }
             ] },
             "traits": [{
                 "name": "Map", "linkedEntity": "Mapped",
@@ -841,7 +847,7 @@ fn allocated_by_map(list: &serde_json::Value, read: &serde_json::Value) -> usize
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
         Default::default(),
     );
-    k.register_schema(mapper_schema(list, read.clone())).unwrap();
+    k.register_schema(mapper_schema(list, read.clone(), "number")).unwrap();
     let before = alloc_meter::totals().bytes;
     let out = k.dispatch("Map", None, "MAP", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
@@ -895,7 +901,12 @@ fn control_a_callback_sees_its_declared_parameters_under_any_name() {
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
             Default::default(),
         );
-        k.register_schema(mapper_schema(&json!(["a", "b"]), json!(["array/map", "@entity.list", body]))).unwrap();
+        let out_type = match body[2][0].as_str() {
+            Some("str/concat") => "string",
+            Some("+") => "number",
+            other => panic!("no declared result type for {other:?}"),
+        };
+        k.register_schema(mapper_schema(&json!(["a", "b"]), json!(["array/map", "@entity.list", body]), out_type)).unwrap();
         let out = k.dispatch("Map", None, "MAP", Value::Null).unwrap();
         serde_json::to_value(&out.last().unwrap().1.entity_data).unwrap()["out"].clone()
     };
@@ -1164,7 +1175,7 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     let out = {
         let response: EventResponse = from_json_str(&text).unwrap();
         mark("parsed");
-        let progress = kernel.fold_in_order(flight, response, Default::default(), None).unwrap();
+        let progress = kernel.fold_in_order(flight, response, Default::default()).unwrap();
         mark("folded");
         let orbital_core_runtime::embed::FoldProgress::Applied(fold) = progress else { panic!("the only flight folds now") };
         let wire = orbital_core_runtime::embed::wire::FoldProgressWire::Applied { fold: *fold };

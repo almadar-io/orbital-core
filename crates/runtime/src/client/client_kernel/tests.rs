@@ -2046,11 +2046,13 @@ fn editor_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-/// The host answers with the row the leg carried, one field changed: a late echo of what the client sent.
+/// The host answers as a host that ran SAVE from the row the leg carried does: the note SAVE set, and a field of its own
+/// changed (a seal sends each written field as the frame holds it, EXEC-DIST-7).
 fn echo_carried(request: &crate::effects::response::EventRequest) -> EventResponse {
     let rows = serde_json::to_value(&request.entity_by_trait).unwrap();
     let mut row = rows["Editor"].clone();
     assert!(row.is_object(), "the leg carries the row it was dispatched from: {rows}");
+    row["note"] = serde_json::to_value(&request.payload).unwrap()["note"].clone();
     row["count"] = serde_json::json!(4.0);
     EventResponse {
         success: true,
@@ -2059,10 +2061,10 @@ fn echo_carried(request: &crate::effects::response::EventRequest) -> EventRespon
     }
 }
 
-/// A host's echo of the row a leg carried is not a write: it does not overwrite the newer value the client shows, while
-/// the field the host changed folds (the web's `foldBase`, EXEC-DIST-10).
+/// The answer to a flight closes its prediction (EXEC-DIST-7a): the client shows what the host wrote, its own write
+/// included, and the field the host changed folds.
 #[test]
-fn a_late_echo_of_the_carried_row_does_not_overwrite_the_newer_value_the_client_shows() {
+fn a_hosts_answer_replaces_the_prediction_of_the_flight_it_answers() {
     let (kernel, _) = topology_kernel(editor_schema(), HostTopology::CarriesCircuitState, echo_carried);
     kernel.restore_trait(
         "Editor",
@@ -2072,7 +2074,7 @@ fn a_late_echo_of_the_carried_row_does_not_overwrite_the_newer_value_the_client_
     let note: Value = from_json_value(&serde_json::json!({ "note": "new" })).unwrap();
     kernel.dispatch("Editor", None, "SAVE", note).unwrap();
     let row = serde_json::to_value(kernel.snapshot_trait("Editor", None).entity).unwrap();
-    assert_eq!(row["note"], serde_json::json!("new"), "the echoed carried note is not a write: {row}");
+    assert_eq!(row["note"], serde_json::json!("new"), "the host's note is the one SAVE set: {row}");
     assert_eq!(row["count"].as_f64(), Some(4.0), "the field the host changed folds: {row}");
 }
 

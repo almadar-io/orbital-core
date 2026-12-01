@@ -295,7 +295,7 @@ impl RuntimeKernel {
             return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session()) } else { RequestSession::Program });
         };
         if mounting && self.session_lives.end_asked(client) {
-            self.end_session_in_turn(client);
+            self.end_session_by_message(client);
         }
         let restored = self.session_lives.admit(client, mounting)?;
         Ok(RequestSession::Client {
@@ -336,6 +336,16 @@ impl RuntimeKernel {
             self.forget_session_deadlines(session);
         }
         true
+    }
+
+    /// A host's thread waits for `session`'s asked-for end (P-058 L8, owner 2026-12-01): on a served kernel it is a message
+    /// to the session's scheduler run after the end already queued, the caller waiting on its reply; in place where a
+    /// viewer's dispatch would run in place, with no owners served, or when the message went unrun.
+    pub(super) fn end_session_by_message(&self, session: &str) {
+        if self.send_end_session_waited(session).is_some_and(|ended| ended.recv().is_ok()) {
+            return;
+        }
+        self.end_session_in_turn(session);
     }
 
     pub(super) fn end_session_in_turn(&self, session: &str) {

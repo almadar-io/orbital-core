@@ -12,6 +12,9 @@ use orbital_core_base::sync::Mutex;
 
 mod frame_log;
 use frame_log::FrameLog;
+pub mod client_fold;
+use client_fold::{Confirmed, Folded, Layer, Message, Owners, Paint, Predicted};
+pub use client_fold::FoldFlight;
 
 /// The session of dispatches that name no client (ticks, boot, the client-role kernel's own responses).
 pub const PROGRAM_SESSION: &str = "$program";
@@ -671,10 +674,22 @@ impl RuntimeKernel {
     }
 }
 
-/// What a client holds of the server sessions' records: the version it is at and each frame's id.
+/// What a client acknowledged of the server sessions' records, and its own predictions (EXEC-DIST-7a): the confirmed
+/// layer per session, the frames an open prediction covers, one layer per open flight, and the writes of the dispatch
+/// running now, which join its flight's layer once it has one.
 #[derive(Default)]
 pub(super) struct InboundViews {
-    views: Mutex<HashMap<String, InboundView>>,
+    views: Mutex<HashMap<String, Confirmed>>,
+    predictions: Mutex<Predictions>,
+    /// Whether a local frame write is a prediction or touches a covered frame: never on a server kernel.
+    tracking: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct Predictions {
+    covered: std::collections::BTreeMap<String, Option<ValueMap>>,
+    layers: Vec<Layer>,
+    pending: Option<Predicted>,
 }
 
 impl InboundViews {
@@ -696,68 +711,26 @@ impl InboundViews {
             .find(|(_, view)| !view.held.is_empty())
             .map(|(session, view)| FramesResync { session: session.clone(), since: view.version })
     }
-}
 
-/// The most deltas a client holds ahead of a gap (EXEC-DIST-7); past it the oldest goes, and the resync fills it.
-const HELD_DELTAS: usize = 32;
-
-#[derive(Default, Clone)]
-struct InboundView {
-    version: u64,
-    /// The epoch `version` counts in; `None` until a host named one.
-    epoch: Option<FrameEpoch>,
-    ids: HashMap<String, String>,
-    known: std::collections::BTreeSet<String>,
-    /// Deltas that start past `version`, waiting for the ones between.
-    held: Vec<FrameDelta>,
-}
-
-/// What a client does with a versioned delta (EXEC-DIST-7).
-enum Admit {
-    Apply,
-    /// Already applied: `to` at or behind the version held.
-    Skip,
-    /// It starts past the version held: kept until the gap closes.
-    Hold,
-    /// Another incarnation's versions, not a snapshot: they never compare with the ones held.
-    Foreign,
-}
-
-impl InboundView {
-    /// A client at `h` applies a delta when `from ≤ h < to` in the epoch it holds, ignores it when `to ≤ h`, holds it
-    /// when `from > h`; another epoch's delta applies only as a snapshot. An unversioned-epoch (protocol 1) snapshot
-    /// always applies, as a revived protocol 1 record restarts its versions.
-    fn admit(&self, delta: &FrameDelta) -> Admit {
-        let theirs = delta.epoch.as_deref().copied();
-        if theirs.is_some() && self.epoch.is_some() && theirs != self.epoch {
-            return if delta.is_snapshot() { Admit::Apply } else { Admit::Foreign };
-        }
-        if theirs.is_none() && delta.is_snapshot() {
-            return Admit::Apply;
-        }
-        if delta.to <= self.version && !(delta.from == self.version && delta.ops.is_empty()) {
-            return Admit::Skip;
-        }
-        if delta.from <= self.version {
-            Admit::Apply
-        } else {
-            Admit::Hold
-        }
+    pub(super) fn tracking(&self) -> bool {
+        self.tracking.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn hold(&mut self, delta: &FrameDelta) {
-        if self.held.len() >= HELD_DELTAS {
-            self.held.remove(0);
-        }
-        self.held.push(delta.clone());
+    fn track(&self, predictions: &Predictions) {
+        let on = predictions.pending.is_some() || !predictions.covered.is_empty();
+        self.tracking.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The held delta that applies now, taken; held deltas already passed, or of another epoch, are dropped.
-    fn take_ready(&mut self) -> Option<FrameDelta> {
-        let (version, epoch) = (self.version, self.epoch);
-        self.held.retain(|held| held.to > version && held.epoch.as_deref().copied().is_none_or(|theirs| Some(theirs) == epoch));
-        let at = self.held.iter().position(|held| held.from <= version)?;
-        Some(self.held.remove(at))
+    /// A local write to `frame`: part of the dispatch running now, or acknowledged at once.
+    pub(super) fn note_write(&self, frame: String, before: Option<ValueMap>, written: ValueMap) {
+        let mut predictions = self.predictions.lock();
+        match &mut predictions.pending {
+            Some(pending) => pending.entry(frame).or_insert_with(|| (before, ValueMap::default())).1.extend(written),
+            None => {
+                let Predictions { covered, layers, .. } = &mut *predictions;
+                client_fold::acknowledge(covered, layers, &frame, &written);
+            }
+        }
     }
 }
 
@@ -818,199 +791,56 @@ impl RuntimeKernel {
         }
     }
 
-    pub(super) fn remove_trait_frame(&self, trait_name: &str, entity_type: &str, entity_id: &str) {
-        let slot = self.frame_slot(trait_name, entity_type, entity_id);
-        let mut frames = self.frames.write();
-        frames.remove(&slot);
-        if self.shared_intrinsic_fields(entity_type).is_some() {
-            frames.remove(&self.own_frame_slot(trait_name, entity_id));
+    /// Whether `field` of the `[shared]` frame `frame` is the client's, from the program alone: a `[client]` trait
+    /// bound to its entity sets it and no other bound trait does (a `set` whose target is not a literal field sets them
+    /// all). A field both sides set is the host's (K5 S10 rules it).
+    fn field_owned_here(&self, frame: &str, field: &str) -> bool {
+        let Some(entity) = frame.strip_prefix("$shared::") else { return false };
+        let defs = self.registry.trait_definitions.read();
+        let (mut client, mut host) = (false, false);
+        for def in defs.values().filter(|def| def.linked_entity.as_deref() == Some(entity)) {
+            if !trait_sets_field(def, field) {
+                continue;
+            }
+            if self.dispatch_mode_of(def) == DispatchMode::HybridClientOnly {
+                client = true;
+            } else {
+                host = true;
+            }
         }
+        client && !host
     }
 
-    /// Fold a server's frame delta into this kernel's frames by its range (EXEC-DIST-7): at a held version `h` with
-    /// `from ≤ h < to` it applies, with `to ≤ h` it changes nothing, past `h` it is held until the deltas between arrive
-    /// (and asks for a resync meanwhile), and another epoch's delta applies only as a snapshot. A delta that applies
-    /// lets every held delta that now follows it apply too. `base` is the rows the leg carried, by frame: a field equal
-    /// to the client's own is the host echoing it, not a write. A frame only traits the client keeps its own copy of
-    /// read keeps the client's value (EXEC-DIST-4).
+    /// Fold a server's frame delta (or an answer that carried none) into this kernel's frames through the one client fold
+    /// (EXEC-DIST-7, EXEC-DIST-7a), closing the layer of the flight it answers, then adopt the `state` ops, identity and
+    /// theme of every delta it applied in version order. A frame only traits the client keeps its own copy of read, and
+    /// a field only `[client]` traits set, keep the client's value (EXEC-DIST-4).
     pub fn apply_server_frames(
         &self,
-        delta: &FrameDelta,
+        delta: Option<&FrameDelta>,
         kept_here: &dyn Fn(&str) -> bool,
-        base: Option<&HashMap<String, ValueMap>>,
+        flight: FoldFlight,
     ) -> Result<FramesApplied, KernelError> {
-        let key = delta.session.clone().unwrap_or_default();
-        let mut views = self.inbound_views.views.lock();
-        let mut view = views.get(&key).cloned().unwrap_or_default();
-        if let Some(session) = &delta.session {
-            match view.admit(delta) {
-                Admit::Apply => {}
-                Admit::Skip => return Ok(FramesApplied::default()),
-                Admit::Hold => {
-                    view.hold(delta);
-                    let since = view.version;
-                    views.insert(key, view);
-                    return Ok(FramesApplied { resync: Some(FramesResync { session: session.clone(), since }), ..Default::default() });
-                }
-                Admit::Foreign => {
-                    return Ok(FramesApplied { resync: Some(FramesResync { session: session.clone(), since: 0 }), ..Default::default() });
-                }
-            }
+        if let Some(delta) = delta {
+            self.check_server_delta(delta, kept_here)?;
         }
-        let mut applied = FramesApplied::default();
-        self.apply_frame_delta(&mut view, delta, kept_here, base, &mut applied)?;
-        if let Some(session) = &delta.session {
-            while let Some(next) = view.take_ready() {
-                if let Err(refused) = self.apply_frame_delta(&mut view, &next, kept_here, None, &mut applied) {
-                    views.insert(key, view);
-                    return Err(refused);
-                }
-            }
-            if !view.held.is_empty() {
-                applied.resync = Some(FramesResync { session: session.clone(), since: view.version });
-            }
-        }
-        applied.ids = view.ids.clone();
-        views.insert(key, view);
-        Ok(applied)
-    }
-
-    /// The resync a held delta still waits on, if one does.
-    pub fn frames_gap(&self) -> Option<FramesResync> {
-        self.inbound_views.gap()
-    }
-
-    /// One admitted delta applied to this kernel's frames and to `view`, its writes added to `applied`. Nothing is
-    /// written, and `view` is left as it was, when the delta is refused.
-    fn apply_frame_delta(
-        &self,
-        view: &mut InboundView,
-        delta: &FrameDelta,
-        kept_here: &dyn Fn(&str) -> bool,
-        base: Option<&HashMap<String, ValueMap>>,
-        applied: &mut FramesApplied,
-    ) -> Result<(), KernelError> {
-        let mut ids = view.ids.clone();
-        let mut known = view.known.clone();
-        let mut writes: Vec<(String, FrameWrite)> = Vec::new();
-        let mut states: Vec<(String, String)> = Vec::new();
-        let push_fields = |writes: &mut Vec<(String, FrameWrite)>,
-                           frame: &str,
-                           fields: ValueMap| {
-            match writes.iter_mut().rev().find(|(held, _)| held == frame) {
-                Some((_, FrameWrite::Fields(held))) => held.extend(fields),
-                _ => writes.push((frame.to_string(), FrameWrite::Fields(fields))),
-            }
-        };
-        for op in &delta.ops {
-            match op {
-                FrameOp::Clear => {
-                    for frame in std::mem::take(&mut known) {
-                        writes.push((frame, FrameWrite::Removed));
-                    }
-                    ids.clear();
-                }
-                FrameOp::Del { frame } => {
-                    ids.remove(frame);
-                    known.remove(frame);
-                    writes.push((frame.clone(), FrameWrite::Removed));
-                }
-                FrameOp::Put { frame, fields } => {
-                    known.insert(frame.clone());
-                    push_fields(&mut writes, frame, fields.clone())
-                }
-                FrameOp::Set { frames } => {
-                    for (frame, fields) in frames {
-                        known.insert(frame.clone());
-                        push_fields(&mut writes, frame, fields.clone());
-                    }
-                }
-                FrameOp::State { frame, state } => match states.iter_mut().find(|(held, _)| held == frame) {
-                    Some((_, held)) => held.clone_from(state),
-                    None => states.push((frame.clone(), state.clone())),
-                },
-            }
-        }
-        let mut frames = Vec::new();
-        for (frame, write) in writes {
-            if self.frame_is_kept_here(&frame, kept_here) {
-                continue;
-            }
-            match write {
-                FrameWrite::Fields(mut fields) => {
-                    if let Some(carried) = base.and_then(|base| base.get(&frame)) {
-                        fields = fields
-                            .into_iter()
-                            .filter(|(field, value)| {
-                                field == "id" || carried.get(field) != Some(value)
-                            })
-                            .collect();
-                    }
-                    // A trait's frame is the one its own steps read; the `id` its row names is a field of it.
-                    frames.push((frame, FrameWrite::Fields(fields)));
-                }
-                other => frames.push((frame, other)),
-            }
-        }
-        for (frame, write) in &frames {
-            let Some((_, entity_type)) = self.frame_home(frame) else {
-                return Err(KernelError::Internal(format!("server response refused: it writes frame `{frame}`, which this program does not declare")));
-            };
-            if let FrameWrite::Fields(fields) = write {
-                let row = Value::object(fields.clone());
-                let id = ids
-                    .get(frame)
-                    .cloned()
-                    .unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
-                let keyed = match &row {
-                    Value::Object(map) if !map.contains_key("id") => {
-                        let mut map = map.clone();
-                        map.insert(orbital_core_base::static_key!("id"), Value::string(id));
-                        Value::Object(map)
-                    }
-                    _ => row.clone(),
-                };
-                if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
-                    return Err(KernelError::Internal(format!(
-                        "server response refused: {misfit}"
-                    )));
-                }
-            }
-        }
+        let key = delta.and_then(|delta| delta.session.clone()).unwrap_or_default();
+        let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, kept_here) || self.field_owned_here(frame, field);
+        let owners = Owners { here: &here };
+        let folded = self.fold_client(&key, delta.is_some(), Message::Delta(delta), flight, &owners);
+        let writes = self.paint_client(&folded.paint, &here);
         let mut moved: Vec<(String, String, String)> = Vec::new();
-        for (instance, state) in states {
-            let (trait_name, row) = match instance.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
-                Some((trait_name, row)) => (trait_name.to_string(), row.to_string()),
-                None => (instance.clone(), RUNTIME_SINGLETON.to_string()),
-            };
-            match self.trait_dispatch_mode(&trait_name) {
-                None => {
-                    return Err(KernelError::Internal(format!("server response refused: it moves the state of trait `{trait_name}`, which this program does not declare")));
-                }
+        for applied in &folded.applied {
+            for op in &applied.ops {
+                let FrameOp::State { frame, state } = op else { continue };
+                let (trait_name, row) = match frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
+                    Some((trait_name, row)) => (trait_name.to_string(), row.to_string()),
+                    None => (frame.clone(), RUNTIME_SINGLETON.to_string()),
+                };
                 // The host sends only its own traits' states; one the client commits itself stays the client's.
-                Some(DispatchMode::PersistedAwaited) => moved.push((trait_name, row, state)),
-                Some(_) => {}
-            }
-        }
-        for (frame, write) in &frames {
-            let Some((trait_name, entity_type)) = self.frame_home(frame) else {
-                continue;
-            };
-            let id = ids
-                .get(frame)
-                .cloned()
-                .unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
-            match write {
-                FrameWrite::Fields(fields) => {
-                    self.write_trait_frame(
-                        &trait_name,
-                        &entity_type,
-                        &id,
-                        &SharedEntity::from_value_ref(&Value::object(fields.clone())),
-                    );
+                if self.trait_dispatch_mode(&trait_name) == Some(DispatchMode::PersistedAwaited) {
+                    moved.push((trait_name, row, state.clone()));
                 }
-                FrameWrite::Removed => self.remove_trait_frame(&trait_name, &entity_type, &id),
-                FrameWrite::Replaced(_) | FrameWrite::State(_) => {}
             }
         }
         if !moved.is_empty() {
@@ -1024,24 +854,241 @@ impl RuntimeKernel {
                 }
             }
         }
-        if let Some(identity) = &delta.identity {
-            self.mirror_identity(identity);
-        }
-        if let Some(theme) = &delta.theme {
-            self.mirror_theme(theme);
-        }
-        if delta.session.is_some() {
-            view.version = delta.to;
-            if let Some(epoch) = delta.epoch.as_deref() {
-                if view.epoch != Some(*epoch) {
-                    view.held.clear();
-                }
-                view.epoch = Some(*epoch);
+        for applied in &folded.applied {
+            if let Some(identity) = &applied.identity {
+                self.mirror_identity(identity);
+            }
+            if let Some(theme) = &applied.theme {
+                self.mirror_theme(theme);
             }
         }
-        view.ids = ids;
-        view.known = known;
-        applied.writes.extend(frames);
+        Ok(FramesApplied {
+            writes,
+            resync: folded.resync.map(|since| FramesResync { session: key, since }),
+            ids: HashMap::new(),
+            host_left: Vec::new(),
+        })
+    }
+
+    /// A delta that writes a frame this program does not declare, a row its entity refuses, or the state of a trait it
+    /// does not declare is refused whole, before anything folds.
+    fn check_server_delta(&self, delta: &FrameDelta, kept_here: &dyn Fn(&str) -> bool) -> Result<(), KernelError> {
+        let mut writes: Vec<(&String, &ValueMap)> = Vec::new();
+        for op in &delta.ops {
+            match op {
+                FrameOp::Put { frame, fields } => writes.push((frame, fields)),
+                FrameOp::Set { frames } => writes.extend(frames.iter().map(|(frame, fields)| (frame, fields))),
+                FrameOp::State { frame, .. } => {
+                    let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame.as_str(), |(t, _)| t);
+                    if self.trait_dispatch_mode(trait_name).is_none() {
+                        return Err(KernelError::Internal(format!("server response refused: it moves the state of trait `{trait_name}`, which this program does not declare")));
+                    }
+                }
+                FrameOp::Del { .. } | FrameOp::Clear => {}
+            }
+        }
+        for (frame, fields) in writes {
+            if self.frame_is_kept_here(frame, kept_here) {
+                continue;
+            }
+            let Some((_, entity_type)) = self.frame_home(frame) else {
+                return Err(KernelError::Internal(format!("server response refused: it writes frame `{frame}`, which this program does not declare")));
+            };
+            let row = Value::object(fields.clone());
+            let keyed = match &row {
+                Value::Object(map) if !map.contains_key("id") => {
+                    let mut map = map.clone();
+                    map.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
+                    Value::Object(map)
+                }
+                _ => row.clone(),
+            };
+            if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
+                return Err(KernelError::Internal(format!("server response refused: {misfit}")));
+            }
+        }
         Ok(())
     }
+
+    /// Run the one client fold over session `key`'s confirmed layer and the open layers, and keep what it answers.
+    fn fold_client(&self, key: &str, keep_view: bool, message: Message<'_>, flight: FoldFlight, owners: &Owners<'_>) -> Folded {
+        let mut views = self.inbound_views.views.lock();
+        let mut predictions = self.inbound_views.predictions.lock();
+        let held = views.remove(key);
+        let keep_view = keep_view || held.is_some();
+        let mut confirmed = held.unwrap_or_default();
+        confirmed.covered = std::mem::take(&mut predictions.covered);
+        let layers = std::mem::take(&mut predictions.layers);
+        let mut folded = client_fold::fold(confirmed, layers, message, flight, owners);
+        predictions.covered = std::mem::take(&mut folded.confirmed.covered);
+        predictions.layers = std::mem::take(&mut folded.layers);
+        self.inbound_views.track(&predictions);
+        if keep_view {
+            views.insert(key.to_string(), folded.confirmed.clone());
+        }
+        folded
+    }
+
+    /// Paint what a fold answers onto this kernel's frames; the writes a painter of them is owed.
+    fn paint_client(&self, paint: &[(String, Paint)], here: &dyn Fn(&str, &str) -> bool) -> Vec<(String, FrameWrite)> {
+        let mut writes = Vec::with_capacity(paint.len());
+        let mut frames = self.frames.write();
+        for (frame, painted) in paint {
+            let slot = match frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
+                Some((key, row)) => (key.to_string(), self.session_eid(row)),
+                None => (frame.clone(), self.session_eid(RUNTIME_SINGLETON)),
+            };
+            match painted {
+                Paint::Merge(fields) => {
+                    let merged = frames
+                        .get(&slot)
+                        .cloned()
+                        .unwrap_or_default()
+                        .merged(&SharedEntity::from_value_ref(&Value::object(fields.clone())));
+                    frames.insert(slot, merged);
+                    writes.push((frame.clone(), FrameWrite::Fields(fields.clone())));
+                }
+                Paint::Remove => {
+                    let kept: ValueMap = frames
+                        .get(&slot)
+                        .and_then(|held| held.to_value().as_object().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(field, _)| here(frame, field.as_str()))
+                        .collect();
+                    if kept.is_empty() {
+                        frames.remove(&slot);
+                        writes.push((frame.clone(), FrameWrite::Removed));
+                    } else {
+                        frames.insert(slot, SharedEntity::from_value_ref(&Value::object(kept.clone())));
+                        writes.push((frame.clone(), FrameWrite::Replaced(kept)));
+                    }
+                }
+                Paint::Replace(Some(fields)) => {
+                    frames.insert(slot, SharedEntity::from_value_ref(&Value::object(fields.clone())));
+                    writes.push((frame.clone(), FrameWrite::Replaced(fields.clone())));
+                }
+                Paint::Replace(None) => {
+                    frames.remove(&slot);
+                    writes.push((frame.clone(), FrameWrite::Removed));
+                }
+            }
+        }
+        writes
+    }
+
+    /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
+    pub(super) fn client_frame_key(&self, slot: &(String, String)) -> String {
+        if slot.1 == self.session_eid(RUNTIME_SINGLETON) {
+            slot.0.clone()
+        } else {
+            format!("{}{}{}", slot.0, super::keyed_rows::ROW_FRAME_SEPARATOR, slot.1)
+        }
+    }
+
+    /// The resync a held delta still waits on, if one does.
+    pub fn frames_gap(&self) -> Option<FramesResync> {
+        self.inbound_views.gap()
+    }
+
+    /// The writes of the dispatch about to run are its predictions (EXEC-DIST-7a): held until [`Self::end_prediction`].
+    pub fn begin_prediction(&self) {
+        let mut predictions = self.inbound_views.predictions.lock();
+        predictions.pending = Some(Predicted::new());
+        self.inbound_views.track(&predictions);
+    }
+
+    /// The dispatch begun with [`Self::begin_prediction`] ran: its writes join `flight`'s layer, or with no flight (it
+    /// owed the host nothing) are acknowledged at once.
+    pub fn end_prediction(&self, flight: Option<u64>) {
+        let pending = {
+            let mut predictions = self.inbound_views.predictions.lock();
+            let pending = predictions.pending.take();
+            self.inbound_views.track(&predictions);
+            pending
+        };
+        let Some(pending) = pending else { return };
+        let flight = flight.map_or(FoldFlight::None, FoldFlight::One);
+        self.fold_predictions(Message::Predicted(&pending), flight);
+    }
+
+    /// `flight` ended unanswered (its leg failed, was refused, or the host gave up on it): its predictions drop, which is
+    /// the rollback (EXEC-DIST-3). A flight whose answer folded has no layer left.
+    pub fn drop_prediction(&self, flight: u64) {
+        self.fold_predictions(Message::Refused, FoldFlight::One(flight));
+    }
+
+    fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) {
+        let here = |frame: &str, field: &str| self.field_owned_here(frame, field);
+        let owners = Owners { here: &here };
+        let folded = self.fold_client("", false, message, flight, &owners);
+        self.paint_client(&folded.paint, &here);
+    }
+
+    /// A trait instance as this client acknowledged it: its state and its frames with no open prediction on them (what
+    /// a remount carries, EXEC-DIST-9).
+    pub fn confirmed_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
+        let shown = self.snapshot_trait(trait_name, entity_id);
+        let predictions = self.inbound_views.predictions.lock();
+        if predictions.covered.is_empty() {
+            return shown;
+        }
+        let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let entity_type = self
+            .registry
+            .trait_definitions
+            .read()
+            .get(trait_name)
+            .and_then(|d| d.linked_entity.clone())
+            .unwrap_or_else(|| trait_name.to_string());
+        let mut slots = vec![self.frame_slot(trait_name, &entity_type, eid)];
+        if self.shared_intrinsic_fields(&entity_type).is_some() {
+            slots.push(self.own_frame_slot(trait_name, eid));
+        }
+        let frames = self.frames.read();
+        let mut entity: Option<SharedEntity> = None;
+        for slot in &slots {
+            let part = match predictions.covered.get(&self.client_frame_key(slot)) {
+                Some(acknowledged) => acknowledged.as_ref().map(|fields| SharedEntity::from_value_ref(&Value::object(fields.clone()))),
+                None => frames.get(slot).cloned(),
+            };
+            entity = match (entity, part) {
+                (Some(held), Some(part)) => Some(held.merged(&part)),
+                (held, part) => held.or(part),
+            };
+        }
+        TraitSnapshot { state: shown.state, entity: entity.map_or(Value::Null, |entity| entity.to_value()) }
+    }
+}
+
+/// Whether a step of `def` may `set` `field` of its entity: a literal `@entity.<field>` target, or a target that is not
+/// a literal field.
+fn trait_sets_field(def: &TraitDefinition, field: &str) -> bool {
+    fn sets(expr: &orbital_core_base::schema::sexpr::SExpression, field: &str) -> bool {
+        use orbital_core_base::schema::sexpr::SExpression;
+        match expr {
+            SExpression::Array(items) => {
+                if let [SExpression::String(op), target, ..] = items.as_slice() {
+                    if op.as_str() == "set" {
+                        let named = match target {
+                            SExpression::String(target) => target
+                                .strip_prefix("@entity.")
+                                .map(|path| path.split('.').next() == Some(field))
+                                .unwrap_or(target.as_str() == "@entity"),
+                            _ => true,
+                        };
+                        if named {
+                            return true;
+                        }
+                    }
+                }
+                items.iter().any(|item| sets(item, field))
+            }
+            SExpression::Object(fields) => fields.values().any(|value| sets(value, field)),
+            _ => false,
+        }
+    }
+    let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
+    let ticks = def.ticks.iter().flatten().flat_map(|tick| tick.effects.iter());
+    transitions.chain(ticks).any(|effect| sets(effect, field))
 }

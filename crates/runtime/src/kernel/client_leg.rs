@@ -1095,17 +1095,17 @@ impl RuntimeKernel {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.apply_server_response_with(response, already_delivered, None)
+        self.apply_server_response_with(response, already_delivered, FoldFlight::Every)
             .map(|(outcomes, _)| outcomes)
     }
 
-    /// [`Self::apply_server_response`], also reporting what the response's frame delta did to this kernel's frames
-    /// (`base`: the rows the leg carried, by frame, which the host's echo of them must not clobber).
+    /// [`Self::apply_server_response`], also reporting what the response's frame delta did to this kernel's frames;
+    /// `flight` is the flight it answers, whose predictions it closes (EXEC-DIST-7a).
     pub fn apply_server_response_with(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
-        base: Option<&HashMap<String, ValueMap>>,
+        flight: FoldFlight,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
         let misfit = response
             .data
@@ -1215,22 +1215,19 @@ impl RuntimeKernel {
                 .collect()
         };
 
-        let frames_applied = match &response.frames {
-            Some(delta) => {
-                let key = self.state_key(Some(RUNTIME_SINGLETON));
-                // A snapshot that lists no steps is the session's record as the host holds it (a frames-since answer).
-                let record = delta.is_snapshot() && response.transitions.is_none();
-                let kept_here = |t: &str| {
-                    let states = self.state_manager.read();
-                    let now = states
-                        .get_state(t, key.as_deref())
-                        .map(|s| s.current_state.as_str());
-                    client_only.contains(t)
-                        || (!record && !self.host_report_continues(t, now, response))
-                };
-                self.apply_server_frames(delta, &kept_here, base)?
-            }
-            None => FramesApplied::default(),
+        let frames_applied = {
+            let key = self.state_key(Some(RUNTIME_SINGLETON));
+            // A snapshot that lists no steps is the session's record as the host holds it (a frames-since answer).
+            let record = response.frames.as_ref().is_some_and(|delta| delta.is_snapshot()) && response.transitions.is_none();
+            let kept_here = |t: &str| {
+                let states = self.state_manager.read();
+                let now = states
+                    .get_state(t, key.as_deref())
+                    .map(|s| s.current_state.as_str());
+                client_only.contains(t)
+                    || (!record && !self.host_report_continues(t, now, response))
+            };
+            self.apply_server_frames(response.frames.as_ref(), &kept_here, flight)?
         };
 
         // A host that numbers its record's epoch sends its own traits' states as `state` ops in version order

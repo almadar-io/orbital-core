@@ -1447,6 +1447,9 @@ impl PendingSets {
 /// A field's declared default as the value the field holds: a `bytes` field's default is written as base64 text and
 /// held as bytes, so a row that writes its bytes back to the default reads as quiet (EXEC-STEP-1b).
 pub(crate) fn field_default(field: &orbital_core_base::schema::types::FieldDefinition) -> Option<Value> {
+    if crate::entity_access::defaults_to_now(field) {
+        return None;
+    }
     let declared = sexpr_to_value(field.default.as_ref()?);
     Some(match (&field.field_type, declared) {
         (orbital_core_base::schema::types::FieldType::Bytes, Value::String(text)) => {
@@ -1573,7 +1576,7 @@ pub mod viewer_dispatch;
 pub(crate) mod scheduler;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub mod schedule;
-pub use view_record::{FrameWrite, FramesApplied, FramesResync, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
+pub use view_record::{client_fold, FoldFlight, FrameWrite, FramesApplied, FramesResync, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
 pub use client_leg::MountPlan;
 pub(crate) use client_leg::chain_needs_server;
 pub use session_life::{RequestSession, SessionActive, SessionEnded, SessionPending, SessionStream};

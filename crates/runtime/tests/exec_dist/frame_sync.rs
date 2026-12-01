@@ -11,7 +11,7 @@ use orbital_core_runtime::effects::frame_delta::FrameEpoch;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::effects::{FrameDelta, FrameOp, LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::wire::DispatchWire;
-use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, FoldBase, ServerProgress};
+use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, ServerProgress};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashSet};
@@ -102,12 +102,11 @@ fn held(host: &EmbeddedServer, client: &str, trait_name: &str) -> (String, Json)
     (snapshot.state, serde_json::to_value(snapshot.entity).unwrap())
 }
 
-/// A server answer, the leg that asked it, and what the client folds it against: the web host's `planDispatch`, with
-/// the fold base taken when the leg is posted (`kernel-client.ts`).
+/// A posted leg and the flight its answer folds under: the web host's `planDispatch` (`kernel-client.ts`).
 struct Posted {
     leg: EventRequest,
     orbital: String,
-    base: Option<FoldBase>,
+    flight: Option<u64>,
     delivered: HashSet<(String, String)>,
 }
 
@@ -122,7 +121,7 @@ fn legs_of(client: &EmbeddedKernel, wire: &DispatchWire) -> Vec<Posted> {
     shaped
         .into_iter()
         .map(|(orbital, leg)| Posted {
-            base: client.fold_base(leg.entity_by_trait.as_ref(), &wire.fold_seeded, None),
+            flight: wire.flight,
             leg,
             orbital,
             delivered: delivered.clone(),
@@ -131,7 +130,7 @@ fn legs_of(client: &EmbeddedKernel, wire: &DispatchWire) -> Vec<Posted> {
 }
 
 fn fold(client: &EmbeddedKernel, posted: &Posted, answer: &EventResponse) {
-    client.apply_server_response_since(answer, &posted.delivered, posted.base.as_ref()).unwrap();
+    client.apply_server_response_since(answer, &posted.delivered, posted.flight).unwrap();
 }
 
 /// Fold `answer` as a push and follow a resync it asks for with the host's `$FRAMES` answer, as every client does.
@@ -372,8 +371,9 @@ fn an_ended_session_leaves_no_log() {
 // ---------------------------------------------------------------------------------------------
 
 /// `Counter` is optimistic; its INC needs the host (a call), so it is predicted here and replayed there. `shared` makes
-/// `Tally` a `[shared]` frame, which a leg to a stateful host carries (so the fold has a base); `clamp` adds the host's
-/// `Cap`, which sets `n` back to 3 after every INC.
+/// `Tally` a `[shared]` frame, which a leg to a stateful host carries; `clamp` adds the host's `Cap`, which sets `n` back
+/// to 3 after every INC from its call's success route: the client runs `CAP` too (EXEC-DIST-2) but hands the call to the
+/// leg, so only the host reaches `CAPPED` and the client's prediction is 4.
 fn counter(shared: bool, clamp: bool) -> OrbitalSchema {
     let mut traits = vec![json!({ "name": "Counter", "linkedEntity": "Tally", "dispatch": "optimistic",
         "emits": [{ "event": "BUMPED", "scope": "internal" }],
@@ -388,7 +388,8 @@ fn counter(shared: bool, clamp: bool) -> OrbitalSchema {
             "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
                 "transitions": [
                     { "from": "on", "to": "on", "event": "INIT" },
-                    { "from": "on", "to": "on", "event": "CAP", "effects": [["set", "@entity.n", 3.0]] }] } }));
+                    { "from": "on", "to": "on", "event": "CAP", "effects": [["call-service", "svc", "op", {}, { "emit": { "success": "CAPPED" } }]] },
+                    { "from": "on", "to": "on", "event": "CAPPED", "effects": [["set", "@entity.n", 3.0]] }] } }));
     }
     program(json!({
         "name": "App",
@@ -442,7 +443,6 @@ fn late_answer_after_a_newer_prediction(shared: bool) {
 /// A private frame's leg to a stateful host carries no row (`stateful_leg` keeps only `[shared]` rows), so the fold has
 /// no base and the first answer's n=1 paints over the prediction 2 until the second answer lands.
 #[test]
-#[ignore = "G-CROSS-862: K5 S4 (prediction layers): reads see the confirmed frames with the open flights' predictions on top"]
 fn a_late_answer_after_a_newer_prediction_does_not_paint_over_it() {
     late_answer_after_a_newer_prediction(false);
 }
@@ -451,7 +451,6 @@ fn a_late_answer_after_a_newer_prediction_does_not_paint_over_it() {
 /// shows (`embed.rs` `fold_seeded`); an optimistic one's base is the pre-dispatch row it carried (n=0), so the first
 /// answer's n=1 is no echo of it and paints over the prediction 2.
 #[test]
-#[ignore = "G-CROSS-862: K5 S4 (prediction layers): an optimistic flight's base is its own prediction layer, not the carried row"]
 fn a_late_answer_to_a_shared_frame_does_not_paint_over_a_newer_prediction() {
     late_answer_after_a_newer_prediction(true);
 }
@@ -460,7 +459,6 @@ fn a_late_answer_to_a_shared_frame_does_not_paint_over_a_newer_prediction() {
 /// host here clamps `n` to 3, so its answer to the second INC writes the 3 the client already holds as confirmed: the
 /// record sends nothing (it holds 3), and a base filter would drop it as an echo anyway, so the prediction 4 stays.
 #[test]
-#[ignore = "G-CROSS-862: K5 S4 (prediction layers): a flight's answer drops its predictions for server-owned frames"]
 fn a_host_write_equal_to_the_carried_value_replaces_the_prediction() {
     let (host, client) = counter_pair(true, true);
     for posted in inc(&client) {
@@ -573,7 +571,7 @@ fn a_push_sealed_before_an_answer_but_folded_after_it_does_not_move_a_server_tra
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "G-CROSS-862: K5 S4 (a remount carries the acknowledged frames, never the predictions)"]
+#[ignore = "G-CROSS-862: the client half (K5 S4) carries the acknowledged 3; a restarted host admits the remount as a new session and runs INIT from defaults (`admit_request` trusts a carried copy only for a session it ended: `session_life.rs`), so it holds 1: owner ruling on a host trusting a client's copy of a session it never saw (EXEC-DIST-9)"]
 fn a_remount_carries_the_acknowledged_frames_so_the_retried_write_lands_once() {
     let (host, client) = counter_pair(false, false);
     for _ in 0..3 {
@@ -632,7 +630,7 @@ fn a_delta_of_a_previous_incarnation_is_not_applied_to_the_new_one() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "G-CROSS-862: K5 S4 (client-owned fields live in the client's own layer, which a snapshot of the host's never clears)"]
+#[ignore = "G-CROSS-862: K5 S10 (ownership of a [shared] field both a [client] and a server trait write, owner ruling): `Saver`'s STAMP also sets `draft`, so the field is the host's and its snapshot clears it"]
 fn a_snapshot_keeps_the_fields_only_the_client_wrote_on_a_shared_frame() {
     let (host, client) = shared_pair();
     let save = |v: &str| run(&host, "Main", to("tab", "Saver", "SAVE", json!({ "v": v })));
@@ -772,7 +770,7 @@ impl World {
         let (applied, response) = match &message {
             Message::Push(push) => (self.client.apply_server_response(push, &HashSet::new()).unwrap(), push.clone()),
             Message::Answer(posted, answer) => {
-                (self.client.apply_server_response_since(answer, &posted.delivered, posted.base.as_ref()).unwrap(), answer.clone())
+                (self.client.apply_server_response_since(answer, &posted.delivered, posted.flight).unwrap(), answer.clone())
             }
         };
         if let Some(resync) = applied.resync {
@@ -825,7 +823,7 @@ impl World {
 }
 
 #[test]
-#[ignore = "G-CROSS-862: K5 property test, green when slices S2 to S4 land"]
+#[ignore = "G-CROSS-862: after a server restart the host runs the remount's INIT from defaults (`admit_request` trusts a carried copy only for a session it ended), so its `seq` restarts and invariant 3 fails by the host's own regression: the same owner ruling as the remount test (EXEC-DIST-9)"]
 fn random_interleavings_keep_the_four_frame_invariants() {
     for seed in 1..=48u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);

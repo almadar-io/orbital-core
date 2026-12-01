@@ -1596,11 +1596,11 @@ mod tests {
 
     #[test]
     fn a_bad_tls_argument_is_refused_as_invalid() {
-        for tls in [
-            json!(null),
-            json!({}),
-            json!({ "serverName": "localhost", "extra": 1 }),
-            json!({ "serverName": "localhost", "alpn": [""] }),
+        for (tls, refused_at_load) in [
+            (json!(null), false),
+            (json!({}), true),
+            (json!({ "serverName": "localhost", "extra": 1 }), true),
+            (json!({ "serverName": "localhost", "alpn": [""] }), false),
         ] {
             let go = vec![json!([
                 "os/tcp-connect",
@@ -1609,7 +1609,10 @@ mod tests {
                 tls,
                 routes("CONNECTED")
             ])];
-            let server = EmbeddedServer::new(schema(go, grants())).expect("server");
+            let by_default = EmbeddedServer::new(schema(go.clone(), grants())).err().map(|error| format!("{error:?}"));
+            assert_eq!(by_default.as_ref().is_some_and(|error| error.contains("ORB_LOAD_OPTION_SHAPE")), refused_at_load, "{tls}: {by_default:?}");
+            // Report: the subject is the run-time refusal of a bad TLS argument, literal or computed.
+            let server = EmbeddedServer::with_load_check(schema(go, grants()), crate::config::LoadCheck::Report).expect("server");
             let mut wire = Wire::new(7);
             let response = run(&server, &mut wire);
             assert_eq!(

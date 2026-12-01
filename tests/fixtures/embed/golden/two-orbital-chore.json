@@ -72,8 +72,7 @@
                 }
               ],
               "entity": {
-                "completed": false,
-                "createdAt": "@now"
+                "completed": false
               },
               "itemActions": [
                 {
@@ -214,8 +213,7 @@
                 }
               ],
               "entity": {
-                "completed": false,
-                "createdAt": "@now"
+                "completed": false
               },
               "itemActions": [
                 {

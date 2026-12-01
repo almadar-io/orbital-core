@@ -146,7 +146,7 @@ fn launchpad_like() -> RuntimeKernel {
                 { "name": "Catalog", "linkedEntity": "View", "dispatch": "optimistic",
                   "listens": [{ "event": "PLAYGROUND_OPENED", "triggers": "CATALOG_LOAD", "source": { "kind": "trait", "trait": "Stage" } }],
                   "stateMachine": { "states": [{ "name": "loading", "isInitial": true }],
-                    "transitions": [{ "from": "loading", "to": "loading", "event": "CATALOG_LOAD", "effects": [["behavior/catalog", { "paths": ["std/ui"] }, { "emit": { "success": "LISTED", "failure": "LIST_FAILED" } }]] }] } }
+                    "transitions": [{ "from": "loading", "to": "loading", "event": "CATALOG_LOAD", "effects": [["behavior/catalog", { "paths": ["list", "std/ui"] }, { "emit": { "success": "LISTED", "failure": "LIST_FAILED" } }]] }] } }
             ]
         }, {
             "name": "Store",

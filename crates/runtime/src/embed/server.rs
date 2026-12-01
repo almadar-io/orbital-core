@@ -245,6 +245,19 @@ impl EmbeddedServer {
         schema: OrbitalSchema,
         lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
     ) -> Result<Self, EntryError> {
+        Self::built(schema, lazy, KernelConfig::default().load_check)
+    }
+
+    /// [`Self::new`] whose registration runs the check at load in `load_check` mode (EXEC-LOAD-3).
+    pub fn with_load_check(schema: OrbitalSchema, load_check: crate::config::LoadCheck) -> Result<Self, EntryError> {
+        Self::built(schema, None, load_check)
+    }
+
+    fn built(
+        schema: OrbitalSchema,
+        lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
+        load_check: crate::config::LoadCheck,
+    ) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
@@ -262,7 +275,7 @@ impl EmbeddedServer {
             })
             .collect();
         let (host, config) = host_answered();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, config);
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, ..config });
         if let Some(lazy) = lazy {
             kernel.set_lazy_source(lazy);
         }

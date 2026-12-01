@@ -62,6 +62,26 @@ fn run(
     run_on(EmbeddedServer::new(schema(effect)).unwrap(), request, host)
 }
 
+/// [`run`] on a server whose check at load only reports: for a fixture whose run-time refusal is the subject.
+fn run_reported(
+    effect: Json,
+    request: EventRequest,
+    host: impl FnMut(&IoRequest) -> IoAnswer,
+) -> (EventResponse, Vec<IoRequest>) {
+    let report = orbital_core_runtime::config::LoadCheck::Report;
+    run_on(EmbeddedServer::with_load_check(schema(effect), report).unwrap(), request, host)
+}
+
+/// The `ORB_LOAD_*` codes a default (Enforce) server refuses `program` with at load.
+fn load_refusal(program: OrbitalSchema) -> Vec<String> {
+    use orbital_core_runtime::kernel::{EntryError, KernelError};
+    match EmbeddedServer::new(program) {
+        Err(EntryError::Register(KernelError::LoadRefused(refusal))) => refusal.findings.into_iter().map(|finding| finding.code).collect(),
+        Err(other) => panic!("expected a load refusal, got {other}"),
+        Ok(_) => panic!("expected a load refusal, the program registered"),
+    }
+}
+
 fn run_on(
     server: EmbeddedServer,
     request: EventRequest,
@@ -504,7 +524,9 @@ fn credential_connect_for_the_viewer_needs_a_signed_in_viewer_and_a_closed_reque
     assert_eq!(seen.len(), 1);
     let mut extra = connect_request();
     extra["principal"] = json!("other");
-    let (response, seen) = run(json!(["credential-connect", extra, routes()]), go(signed_in()), |request| {
+    assert_eq!(load_refusal(schema(json!(["credential-connect", extra.clone(), routes()]))), ["ORB_LOAD_OPTION_SHAPE"]);
+    // Report: the subject is the run-time refusal of a key the closed request does not declare.
+    let (response, seen) = run_reported(json!(["credential-connect", extra, routes()]), go(signed_in()), |request| {
         panic!("an unknown key must not ask the host, asked {request:?}")
     });
     assert!(seen.is_empty());
@@ -736,7 +758,9 @@ mod credential_admin_effects {
     fn the_operators_apply_no_role_gate_and_a_request_outside_the_shape_is_a_host_failure() {
         let (anonymous, _) = answer(json!(["credential-list", {}, routes()]), None);
         assert_eq!(anonymous["enabled"], true, "the role gate is std-credential-admin's, not the operator's");
-        let (response, seen) = run(json!(["credential-set", {"service": "apikeys"}, routes()]), go(signed_in()), store);
+        assert_eq!(load_refusal(schema(json!(["credential-set", {"service": "apikeys"}, routes()]))), ["ORB_LOAD_OPTION_SHAPE"]);
+        // Report: the subject is the run-time failure of a request outside the shape.
+        let (response, seen) = run_reported(json!(["credential-set", {"service": "apikeys"}, routes()]), go(signed_in()), store);
         assert_eq!(payload_of(&response, "BAD"), json!({ "error": "credential-set needs envVar" }));
         assert!(seen.is_empty(), "a request without its fields asks the store nothing: {seen:?}");
         let (response, _) = run(
@@ -995,7 +1019,10 @@ mod os_effects {
 
     #[test]
     fn an_effect_with_no_executor_fails_and_routes_its_declared_failure_naming_the_operator() {
-        let (response, seen) = run(
+        let retired = json!(["http", "GET", "https://example.com", "/", {}, routes()]);
+        assert_eq!(load_refusal(schema(retired)), ["ORB_LOAD_HEAD_UNKNOWN"], "the default refuses the retired operator at load");
+        // Report: the subject is the run-time failure a program that reached the kernel unchecked still meets.
+        let (response, seen) = run_reported(
             json!(["http", "GET", "https://example.com", "/", {}, routes()]),
             go(None),
             |request| panic!("a retired operator must not reach the host, asked {request:?}"),
@@ -1008,7 +1035,9 @@ mod os_effects {
 
     #[test]
     fn an_effect_with_no_executor_and_no_route_still_fails_visibly_in_its_results() {
-        let (response, _) = run(json!(["http", "GET", "https://example.com", "/", {}]), go(None), |_| data("x"));
+        assert_eq!(load_refusal(schema(json!(["http", "GET", "https://example.com", "/", {}]))), ["ORB_LOAD_HEAD_UNKNOWN"]);
+        // Report: the subject is the run-time failure a program that reached the kernel unchecked still meets.
+        let (response, _) = run_reported(json!(["http", "GET", "https://example.com", "/", {}]), go(None), |_| data("x"));
         let rejection = response.rejections.iter().flatten().next().expect("an effect-failed rejection");
         assert_eq!(rejection.code, orbital_core_runtime::effects::response::TransitionRejectionCode::EffectFailed);
         let error = rejection.error.as_deref().unwrap_or_default();
@@ -1017,7 +1046,7 @@ mod os_effects {
 
     #[test]
     fn control_a_declared_no_op_log_still_passes_and_routes_nothing() {
-        let (response, _) = run(json!(["log", "info", "hello"]), go(None), |_| data("x"));
+        let (response, _) = run(json!(["log", "hello", "info"]), go(None), |_| data("x"));
         assert!(emitted(&response).is_empty());
         assert!(response.rejections.iter().flatten().next().is_none());
     }
@@ -2479,6 +2508,10 @@ mod access_check_effects {
     }
 
     fn policed(effect: Json) -> EmbeddedServer {
+        EmbeddedServer::new(policed_program(effect)).unwrap()
+    }
+
+    fn policed_program(effect: Json) -> OrbitalSchema {
         let mut program = serde_json::to_value(schema(effect)).unwrap();
         program["orbitals"][0]["entity"] = json!({
             "name": "Note", "persistence": "runtime", "read_policy": owned(), "create_policy": owned(),
@@ -2488,7 +2521,7 @@ mod access_check_effects {
         program["orbitals"][0]["auxiliaryEntities"] = json!([{
             "name": "Open", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }]
         }]);
-        EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap()
+        from_json_value(&program).unwrap()
     }
 
     fn check(entity: &str, action: &str, owner: &str, viewer: Json) -> Json {
@@ -2538,6 +2571,16 @@ mod access_check_effects {
 
     #[test]
     fn an_unknown_action_or_a_missing_key_is_refused() {
+        // Report: the subject is the run-time refusal of a request the load check refuses by default.
+        let verdict = |effect: Json, user: Option<Json>| {
+            if effect[1]["action"] == json!("upsert") {
+                assert!(EmbeddedServer::new(policed_program(effect.clone())).is_ok(), "an action's value is judged at run time only");
+            } else {
+                assert_eq!(load_refusal(policed_program(effect.clone())), ["ORB_LOAD_OPTION_SHAPE"], "{effect}");
+            }
+            let server = EmbeddedServer::with_load_check(policed_program(effect), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+            run_on(server, go(user), |request| panic!("an access check asks the host nothing, asked {request:?}"))
+        };
         let (bad_action, _) = verdict(check("Note", "upsert", "u1", json!({ "id": "u1" })), None);
         assert_eq!(
             payload_of(&bad_action, "BAD")["error"],

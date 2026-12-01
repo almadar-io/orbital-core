@@ -232,7 +232,9 @@ fn shapeless_kernel(cache: &Arc<InMemoryEntityCache>) -> RuntimeKernel {
         }]
     }))
     .unwrap();
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    // Report: Enforce refuses this shapeless program at load; the subject is the run-time path it reaches under Report.
+    let config = orbital_core_runtime::config::KernelConfig { load_check: orbital_core_runtime::config::LoadCheck::Report, ..Default::default() };
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
     kernel.register_schema(schema).unwrap();
     kernel
 }

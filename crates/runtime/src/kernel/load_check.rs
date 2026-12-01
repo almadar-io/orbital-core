@@ -233,11 +233,10 @@ impl<'a> Walk<'a> {
                     format!("{} has {error}; its rows cannot be checked where they arrive (EXEC-EVAL-10)", def.name),
                 );
             }
-            let stamped = crate::entity_access::declared_stamps(def);
             for (index, field) in def.fields.iter().enumerate() {
                 walk.within(Seg::Key("fields"), |walk| {
                     walk.within(Seg::Index(index), |walk| {
-                        if let Some(message) = default_misfit(field, &stamped) {
+                        if let Some(message) = default_misfit(field) {
                             walk.find_on(DEFAULT_MISFIT, Some(def.name.clone()), field.name.clone(), message);
                         }
                         if let Some(derived) = &field.derived {
@@ -453,7 +452,7 @@ impl<'a> Walk<'a> {
                 SExpression::Object(fields) if options && index == last => {
                     walk.effect_options(op, signature.as_ref(), index, fields);
                 }
-                _ => walk.operand(op, signature.as_ref(), index, operand),
+                _ => walk.operand(op, signature.as_ref(), index, operand, effect.is_some()),
             });
         }
     }
@@ -467,15 +466,43 @@ impl<'a> Walk<'a> {
                 self.literal_record(op, signature, index, rest());
             }
         }
+        let declared = match signature.and_then(|signature| signature.formal(index)) {
+            Some(OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, .. })) => Some(fields),
+            _ => None,
+        };
         for (key, value) in fields.iter() {
-            self.within(Seg::Key(key.as_str()), |walk| walk.expr(value));
+            let ty = declared.and_then(|declared| declared.get(key.as_str()));
+            self.within(Seg::Key(key.as_str()), |walk| walk.value(value, ty, true));
+        }
+    }
+
+    /// A value at a position the table declares `ty`. An effect's operands are resolved as data (`resolve_data`), where
+    /// only a list headed by an operator is a call: there (`data`) a literal list at a declared list position is data,
+    /// its items read by the item type. Anything else is an expression.
+    fn value(&mut self, value: &'a SExpression, ty: Option<&'static OperatorTypeRef>, data: bool) {
+        use OperatorTypeRefKind as K;
+        match (value, ty) {
+            (SExpression::Array(items), Some(OperatorTypeRef::Tagged(K::Array { of })))
+                if data && !items.first().and_then(SExpression::as_str).is_some_and(|head| get_operator(head).is_some()) =>
+            {
+                for (index, item) in items.iter().enumerate() {
+                    self.within(Seg::Index(index), |walk| walk.value(item, Some(&**of), data));
+                }
+            }
+            (SExpression::Object(fields), Some(OperatorTypeRef::Tagged(K::Object { fields: declared, .. }))) => {
+                for (key, item) in fields.iter() {
+                    self.within(Seg::Key(key.as_str()), |walk| walk.value(item, declared.get(key.as_str()), data));
+                }
+            }
+            _ => self.expr(value),
         }
     }
 
     /// Operand `index` of a call of `op`, by what the table declares at that position: a binding name and unevaluated
     /// syntax (a `let`'s bindings excepted) are not expressions, a shape is checked as one, a literal record at a closed
-    /// record parameter is checked field by field; anything else is an expression.
-    fn operand(&mut self, op: &str, signature: Option<&Signature<'static>>, index: usize, operand: &'a SExpression) {
+    /// record parameter is checked field by field; anything else is a value of its declared type (`data`: the call is
+    /// a leaf effect, whose operands are resolved as data).
+    fn operand(&mut self, op: &str, signature: Option<&Signature<'static>>, index: usize, operand: &'a SExpression, data: bool) {
         use OperatorTypeRefKind as K;
         match signature.and_then(|signature| signature.formal(index)) {
             Some(OperatorTypeRef::Tagged(K::Binding { .. })) => {}
@@ -491,13 +518,13 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
-            Some(OperatorTypeRef::Tagged(K::Object { .. })) => {
+            formal @ Some(OperatorTypeRef::Tagged(K::Object { .. })) => {
                 if let (SExpression::Object(fields), Some(signature)) = (operand, signature) {
                     self.literal_record(op, signature, index, fields.iter().map(|(key, value)| (key.as_str(), value)));
                 }
-                self.expr(operand);
+                self.value(operand, formal, data);
             }
-            _ => self.expr(operand),
+            formal => self.value(operand, formal, data),
         }
     }
 
@@ -546,18 +573,16 @@ impl<'a> Walk<'a> {
 }
 
 /// Why `field`'s declared default does not fit its type, when it does not: the same check a row of the entity meets
-/// where it arrives (a field with no declared shape is the row shape's finding). A `@now` default on a field the
-/// kernel stamps on every write (`declared_stamps`) is the value the stamp supplies, not text.
-fn default_misfit(
-    field: &orbital_core_base::schema::types::FieldDefinition,
-    stamped: &[(String, crate::entity_access::StampShape)],
-) -> Option<String> {
-    let default = field.default.as_ref()?;
-    if default.as_str() == Some("@now") && field.name.as_deref().is_some_and(|name| stamped.iter().any(|(stamp, _)| stamp == name)) {
-        return None;
-    }
+/// where it arrives (a field with no declared shape is the row shape's finding). A `@now` default is judged as the
+/// instant a create stores for it, in the shape the field's type holds one.
+fn default_misfit(field: &orbital_core_base::schema::types::FieldDefinition) -> Option<String> {
+    field.default.as_ref()?;
     let ty = field_shape(field).ok()?;
-    let value = super::field_default(field)?;
+    let value = if crate::entity_access::defaults_to_now(field) {
+        crate::entity_access::StampShape::of(&field.field_type).value(0.0)
+    } else {
+        super::field_default(field)?
+    };
     let (path, actual) = arg_types::misfit_of_declared(&value, &ty, &std::collections::BTreeMap::new())?;
     let at = if path.is_empty() { String::new() } else { format!(" at `{path}`") };
     Some(format!("the default is {actual}{at}, where the field is {}", arg_types::declared_text(&ty)))

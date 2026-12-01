@@ -17,7 +17,7 @@ use orbital_core_runtime::client::ClientKernel;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::wire::{AppliedWire, DispatchWire};
-use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, FoldBase, FoldProgress, ServerProgress};
+use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, FoldProgress, ServerProgress};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 use orbital_core_runtime::DispatchMode;
 use serde_json::{json, Map, Value as Json};
@@ -262,17 +262,17 @@ impl Web {
         }
     }
 
-    fn fold(&self, flight: u64, answer: EventResponse, already: &[(String, String)], base: Option<FoldBase>) -> AppliedWire {
-        match self.client.fold_in_order(flight, answer, already.iter().cloned().collect(), base) {
+    fn fold(&self, flight: u64, answer: EventResponse, already: &[(String, String)]) -> AppliedWire {
+        match self.client.fold_in_order(flight, answer, already.iter().cloned().collect()) {
             Ok(FoldProgress::Applied(applied)) => *applied,
             Ok(FoldProgress::Queued { ticket }) => panic!("the answer was queued behind an older flight (ticket {ticket})"),
             Err(e) => panic!("the fold failed: {e}"),
         }
     }
 
-    /// `foldAnswer`: an answer folded with nothing already delivered and no base.
+    /// `foldAnswer`: an answer folded with nothing already delivered.
     fn fold_answer(&self, flight: u64, answer: EventResponse, took: &mut Took) -> AppliedWire {
-        let applied = self.fold(flight, answer, &[], None);
+        let applied = self.fold(flight, answer, &[]);
         took.folds.push(replayable(to_json(&applied)));
         applied
     }
@@ -345,7 +345,6 @@ impl Web {
                 took.stateful_legs.push(json!({ "from": to_json(&planned.leg), "to": to_json(&shaped) }));
                 shaped
             };
-            let base = self.client.fold_base(sent.entity_by_trait.as_ref(), &planned.fold_seeded, sent.entity_id.as_deref());
             let answer = self.send(&planned.orbital, &sent, planned.flight, took);
             assert!(
                 answer.success || !planned.optimistic,
@@ -353,7 +352,7 @@ impl Web {
                 answer.error
             );
             took.record(&planned.orbital, &sent, Some(&answer));
-            let applied = self.fold(planned.flight, answer, &planned.already, base);
+            let applied = self.fold(planned.flight, answer, &planned.already);
             took.folds.push(replayable(to_json(&applied)));
             for routed in applied.server_legs {
                 queue.push_back(Planned::follow_on(routed.orbital, routed.leg, planned.flight));
