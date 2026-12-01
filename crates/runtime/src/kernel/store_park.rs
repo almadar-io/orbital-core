@@ -15,7 +15,7 @@ pub(crate) fn carries_reply(key: &str, outcomes: &DispatchOutcomes) -> bool {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod native {
     use super::*;
-    use crate::kernel::mount_barrier::{enter_lineage, thread_lineage, LineageScope, MountLineage};
+    use crate::kernel::mount_barrier::{enter_lineage, LineageScope, MountLineage};
     use crate::resumable::{IoRequest, StoreAsk};
     use orbital_core_base::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +36,7 @@ mod native {
     }
 
     impl LegWait {
-        pub(crate) fn new(key: &str) -> Self {
+        fn new(key: &str) -> Self {
             Self {
                 lineage: MountLineage::for_store_ask(key),
                 role: Role::Own,
@@ -99,47 +99,24 @@ mod native {
         }
     }
 
-    /// Hand a finished dispatch's outcomes to the store ask whose work this thread runs, when they reply to it.
-    pub(crate) fn offer_reply(outcomes: &DispatchOutcomes) {
-        let replies: Vec<&str> = outcomes
-            .iter()
-            .flat_map(|(_, r)| r.effect_results.iter())
-            .filter_map(|er| match &er.effect {
-                Effect::Emit { event, payload } if REPLY_EVENTS.contains(&event.as_str()) => reply_key(payload),
-                _ => None,
-            })
-            .collect();
-        let Some(lineage) = thread_lineage() else {
-            if !replies.is_empty() {
-                tracing::debug!(?replies, "store-leg: reply outside any lineage");
-            }
-            return;
-        };
-        if lineage
-            .store_ask()
-            .is_some_and(|key| carries_reply(key, outcomes))
-        {
-            tracing::debug!(key = ?lineage.store_ask(), "store-leg: reply offered");
-            lineage.offer_reply(outcomes.clone());
-        } else if !replies.is_empty() {
-            tracing::debug!(?replies, lineage = ?lineage.store_ask(), "store-leg: reply in another lineage");
-        }
-    }
-
     struct InFlight {
         driver: String,
         request: IoRequest,
         lineage: Arc<MountLineage>,
     }
 
-    /// EXEC-STORE-7: the row reads in flight that an identical read may share.
+    /// EXEC-STORE-7: the row reads in flight that an identical read may share, and every store ask awaiting its
+    /// driver's reply, by key: a reply names its ask, so it reaches it from whichever dispatch emits it (EXEC-STORE-4).
     #[derive(Clone, Default)]
-    pub(crate) struct SharedReads(Arc<Mutex<Vec<InFlight>>>);
+    pub(crate) struct SharedReads {
+        in_flight: Arc<Mutex<Vec<InFlight>>>,
+        awaiting: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<MountLineage>>>>,
+    }
 
     impl std::fmt::Debug for SharedReads {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("SharedReads")
-                .field("in_flight", &self.0.lock().len())
+                .field("in_flight", &self.in_flight.lock().len())
                 .finish()
         }
     }
@@ -159,7 +136,7 @@ mod native {
     impl ReadLead {
         fn close(&self) {
             self.reads
-                .0
+                .in_flight
                 .lock()
                 .retain(|read| !Arc::ptr_eq(&read.lineage, &self.lineage));
         }
@@ -187,7 +164,7 @@ mod native {
         /// The wait for `ask`: a follower of an identical read in flight, a leader others may follow, or a leg of
         /// its own. A write stops every read in flight of the entities it writes from taking followers.
         pub(crate) fn wait_for(&self, ask: &StoreAsk) -> LegWait {
-            let mut in_flight = self.0.lock();
+            let mut in_flight = self.in_flight.lock();
             if let IoRequest::WriteRows { batch } = &ask.request {
                 in_flight.retain(|read| {
                     entity_of(&read.request)
@@ -195,7 +172,8 @@ mod native {
                 });
             }
             if ask.ensure.is_some() || entity_of(&ask.request).is_none() {
-                return LegWait::new(&ask.key);
+                drop(in_flight);
+                return self.own(&ask.key);
             }
             if let Some(read) = in_flight
                 .iter()
@@ -207,6 +185,7 @@ mod native {
                 };
             }
             let lineage = MountLineage::for_store_ask(&ask.key);
+            self.await_reply(&ask.key, &lineage);
             in_flight.push(InFlight {
                 driver: ask.driver.clone(),
                 request: ask.request.clone(),
@@ -218,6 +197,43 @@ mod native {
                     reads: self.clone(),
                     lineage,
                 })),
+            }
+        }
+
+        /// The wait for an ask that runs its own driver and is shared with no other.
+        pub(crate) fn own(&self, key: &str) -> LegWait {
+            let wait = LegWait::new(key);
+            self.await_reply(key, &wait.lineage);
+            wait
+        }
+
+        fn await_reply(&self, key: &str, lineage: &Arc<MountLineage>) {
+            let mut awaiting = self.awaiting.lock();
+            awaiting.retain(|_, held| held.strong_count() > 0);
+            awaiting.insert(key.to_string(), Arc::downgrade(lineage));
+        }
+
+        /// Hand a finished dispatch's outcomes to each store ask a reply in them names; the first reply an ask gets
+        /// stands.
+        pub(crate) fn offer_reply(&self, outcomes: &DispatchOutcomes) {
+            let replies: Vec<&str> = outcomes
+                .iter()
+                .flat_map(|(_, r)| r.effect_results.iter())
+                .filter_map(|er| match &er.effect {
+                    Effect::Emit { event, payload } if REPLY_EVENTS.contains(&event.as_str()) => reply_key(payload),
+                    _ => None,
+                })
+                .collect();
+            for key in replies {
+                let lineage = self.awaiting.lock().get(key).and_then(std::sync::Weak::upgrade);
+                match lineage {
+                    Some(lineage) if !lineage.has_reply() => {
+                        tracing::debug!(key, "store-leg: reply offered");
+                        lineage.offer_reply(outcomes.clone());
+                    }
+                    Some(_) => tracing::debug!(key, "store-leg: a later reply for an answered ask is dropped"),
+                    None => tracing::debug!(key, "store-leg: reply for no awaiting ask"),
+                }
             }
         }
     }
@@ -265,8 +281,6 @@ mod native {
         pub(crate) fn landed(&self, _outcomes: &DispatchOutcomes) {}
     }
 
-    pub(crate) fn offer_reply(_outcomes: &DispatchOutcomes) {}
-
     /// A kernel with no completion sink answers each read in its own dispatch: no two are in flight together.
     #[derive(Clone, Debug, Default)]
     pub(crate) struct SharedReads;
@@ -275,10 +289,16 @@ mod native {
         pub(crate) fn wait_for(&self, ask: &crate::resumable::StoreAsk) -> LegWait {
             LegWait::new(&ask.key)
         }
+
+        pub(crate) fn own(&self, key: &str) -> LegWait {
+            LegWait::new(key)
+        }
+
+        pub(crate) fn offer_reply(&self, _outcomes: &DispatchOutcomes) {}
     }
 }
 
-pub(crate) use native::{offer_reply, LegWait, SharedReads};
+pub(crate) use native::{LegWait, SharedReads};
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod tests {
@@ -397,6 +417,89 @@ mod tests {
                 .shared_key(),
             None
         );
+    }
+
+    fn reply(key: &str) -> DispatchOutcomes {
+        use orbital_core_base::effect_types::{Effect, EffectResult};
+        let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(key.into()))]));
+        let emit = EffectResult::executed(Effect::Emit { event: crate::store_driver::STORE_FAILED.to_string(), payload });
+        let result = crate::process_result::ProcessEventResult {
+            cost: None,
+            event: Some("TIMER_DUE".to_string()),
+            executed: true,
+            previous_state: "running".to_string(),
+            new_state: "idle".to_string(),
+            effects_executed: 1,
+            effect_results: vec![emit],
+            entity_data: crate::shared_entity::SharedEntity::null(),
+            linked_entity: "Rows".to_string(),
+            payload: std::sync::Arc::new(Value::Null),
+            entry: None,
+            fired_arm: None,
+            transition_index: None,
+            entity_id: key.into(),
+            state_entity_id: key.into(),
+            guards: Vec::new(),
+            effect_runs: Vec::new(),
+            cascade_dropped: Vec::new(),
+            cascade_cut: None,
+            collapsed: Vec::new(),
+            consumed_emits: Vec::new(),
+            emit_source: Default::default(),
+            failure: None,
+            callsite_payload: None,
+            written: crate::shared_entity::SharedEntity::null(),
+        };
+        vec![("RowsDriver".to_string(), result)]
+    }
+
+    // G-CROSS-922: a deadline tick runs outside the ask's lineage; the reply it emits still answers the ask by key.
+    #[test]
+    fn a_reply_emitted_outside_the_asks_lineage_reaches_the_ask_by_its_key() {
+        let reads = SharedReads::default();
+        let leg = reads.wait_for(&ask("s1", read("Person", "p1")));
+        reads.offer_reply(&reply("s1"));
+        assert!(leg.take_reply().is_some());
+    }
+
+    #[test]
+    fn a_reply_outside_the_lineage_reaches_an_unshared_ask_and_its_followers() {
+        let reads = SharedReads::default();
+        let own = reads.own("w1");
+        let lead = reads.wait_for(&ask("s1", read("Person", "p1")));
+        let follow = reads.wait_for(&ask("s2", read("Person", "p1")));
+        reads.offer_reply(&reply("w1"));
+        reads.offer_reply(&reply("s1"));
+        assert!(own.take_reply().is_some());
+        assert!(follow.ready());
+        drop(lead);
+        assert!(follow.take_reply().is_some_and(|outcomes| outcomes.len() == 1));
+    }
+
+    #[test]
+    fn control_a_reply_naming_another_ask_leaves_the_ask_waiting() {
+        let reads = SharedReads::default();
+        let leg = reads.wait_for(&ask("s1", read("Person", "p1")));
+        reads.offer_reply(&reply("s9"));
+        assert!(leg.take_reply().is_none());
+    }
+
+    #[test]
+    fn edge_a_reply_for_an_ask_already_ended_is_dropped() {
+        let reads = SharedReads::default();
+        drop(reads.own("w1"));
+        reads.offer_reply(&reply("w1"));
+        assert!(reads.own("w2").take_reply().is_none());
+    }
+
+    #[test]
+    fn edge_the_first_reply_stands_when_the_lineage_and_the_key_both_offer() {
+        let reads = SharedReads::default();
+        let leg = reads.own("w1");
+        let _in = leg.enter();
+        reads.offer_reply(&reply("w1"));
+        reads.offer_reply(&reply("w1"));
+        assert!(leg.take_reply().is_some_and(|outcomes| outcomes.len() == 1));
     }
 
     #[test]

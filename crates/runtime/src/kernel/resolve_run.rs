@@ -113,7 +113,7 @@ impl RuntimeKernel {
             c.journal = end.journal;
             c.store = match self.store_driver_run(&ask) {
                 Ok(driver) => {
-                    let wait = super::store_park::LegWait::new(&ask.key);
+                    let wait = self.shared_reads.own(&ask.key);
                     Some(Box::new(StoreLeg { ask, driver: Some(driver), seed: None, wait }))
                 }
                 Err(message) => {

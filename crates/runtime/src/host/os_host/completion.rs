@@ -551,12 +551,13 @@ impl DispatchScope {
             Some(stepped) => stepped.map(Arc::<str>::from),
             None => self.requester.session.clone(),
         };
-        let asker = match (&session, &self.requester.session) {
-            (None, Some(dispatch)) => Some(Arc::clone(dispatch)),
+        // A store driver's work steps with no viewer (EXEC-STORE-4), and so do its completions.
+        let asker = match (&store_leg, &session) {
+            (None, None) => self.requester.session.clone().or_else(|| self.requester.asker.clone()),
             _ => None,
         };
         let lineage = store_leg.or_else(|| self.requester.lineage.clone());
-        let same = session == self.requester.session && asker.is_none() && lineage.as_ref().map(Arc::as_ptr) == self.requester.lineage.as_ref().map(Arc::as_ptr);
+        let same = session == self.requester.session && asker == self.requester.asker && lineage.as_ref().map(Arc::as_ptr) == self.requester.lineage.as_ref().map(Arc::as_ptr);
         if same {
             return self.requester.clone();
         }
@@ -1028,6 +1029,27 @@ mod tests {
         let next = scope_of(Some("viewer-3"), None).requester_of_ask(&key, None);
         assert_eq!(next.session.as_deref(), Some("viewer-3"));
         assert_eq!(next.asker, None);
+    }
+
+    // G-CROSS-922: a store driver steps with no viewer (EXEC-STORE-4). Were its completions to step for the viewer whose
+    // request asked, a stale @user would be re-read through the very read the driver is answering, and wait on itself.
+    #[test]
+    fn a_store_legs_ask_made_in_a_viewer_dispatch_has_no_asker() {
+        let key = crate::resumable::host_call_key(None, "RowsHttp", "store-9", "send");
+        let leg = crate::kernel::mount_barrier::MountLineage::for_store_ask("store-9");
+        let next = scope_of(Some("viewer-4"), None).requester_of_ask(&key, Some(leg));
+        assert_eq!(next.session, None);
+        assert_eq!(next.asker, None);
+        assert!(next.lineage.as_ref().is_some_and(|lineage| lineage.store_ask() == Some("store-9")));
+    }
+
+    #[test]
+    fn edge_a_store_legs_ask_made_by_a_completion_stepping_for_a_viewer_has_no_asker() {
+        let key = crate::resumable::host_call_key(None, "RowsHttp", "store-9", "read");
+        let leg = crate::kernel::mount_barrier::MountLineage::for_store_ask("store-9");
+        let mut scope = scope_of(None, Some("viewer-5"));
+        scope.requester = Arc::new(Requester { lineage: Some(leg.clone()), ..(*scope.requester).clone() });
+        assert_eq!(scope.requester_of_ask(&key, Some(leg)).asker, None);
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {

@@ -238,7 +238,7 @@ impl RuntimeKernel {
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
                     self.rearm_deadlines(&c.run.outcomes);
-                    super::store_park::offer_reply(&c.run.outcomes);
+                    self.shared_reads.offer_reply(&c.run.outcomes);
                     return Ok(Progress::Done(std::mem::take(&mut c.run.outcomes)));
                 }
                 Err(fault) => {
@@ -413,7 +413,7 @@ impl RuntimeKernel {
     pub(crate) fn seed_leg_for(&self, origin: String, ask: StoreAsk) -> Option<Box<StoreLeg>> {
         match self.store_driver_run(&ask) {
             Ok(driver) => {
-                let wait = super::store_park::LegWait::new(&ask.key);
+                let wait = self.shared_reads.own(&ask.key);
                 Some(Box::new(StoreLeg { ask, driver: Some(driver), seed: Some(origin), wait }))
             }
             Err(message) => {
@@ -457,7 +457,7 @@ impl RuntimeKernel {
     fn own_store_leg(&self, ask: StoreAsk, journal: &mut Vec<Exchange>) -> Option<Box<StoreLeg>> {
         match self.store_driver_run(&ask) {
             Ok(driver) => {
-                let wait = super::store_park::LegWait::new(&ask.key);
+                let wait = self.shared_reads.own(&ask.key);
                 Some(Box::new(StoreLeg { ask, driver: Some(driver), seed: None, wait }))
             }
             Err(message) => {
