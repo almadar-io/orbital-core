@@ -39,8 +39,9 @@ impl RuntimeKernel {
         };
     }
 
-    /// `locale/set code { emit }`: a code the program declares in `locales` is bound to the session when the step
-    /// commits; any other value answers failure kind `undeclared-locale` (or `invalid` for a non-string).
+    /// `locale/set code { emit, ifUnbound }`: a code the program declares in `locales` is bound to the session when the
+    /// step commits (with `ifUnbound`, only when the session has none yet); any other value answers failure kind
+    /// `undeclared-locale` (or `invalid` for a non-string).
     pub(super) fn exec_locale(&self, effect: &Effect, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
         let Effect::Custom { name, emit, .. } = effect else {
             return;
@@ -69,6 +70,20 @@ impl RuntimeKernel {
         push_with_completion(effect_results, result, completion);
     }
 
+    /// The locale the browser kept from the last visit, taken before the first paint while this client holds none, so a
+    /// page is not painted in another language until the server's first frame (G-CROSS-941). A display value only: the
+    /// server's frames replace it, and a code the program does not declare is refused.
+    pub fn seed_cached_locale(&self, code: &str) -> bool {
+        if !self.effect_executor.environment().is_client() || self.session_locale().is_some() {
+            return false;
+        }
+        if !self.i18n.read().locales.iter().any(|declared| declared == code) {
+            return false;
+        }
+        self.mirror_locale(&FrameLocale { code: Some(code.to_string()) });
+        true
+    }
+
     /// End the step: its locale binding takes hold when `committed`, and is dropped otherwise.
     pub(super) fn settle_locale(&self, committed: bool) {
         let change = self.step.locale_change.write().take();
@@ -78,12 +93,19 @@ impl RuntimeKernel {
     }
 
     fn locale_set(&self, args: &[Value]) -> Result<String, (&'static str, String)> {
-        let code = match args {
-            [Value::String(code)] => code.to_string(),
+        let (code, if_unbound) = match args {
+            [Value::String(code)] => (code.to_string(), false),
+            [Value::String(code), Value::Object(options)] => {
+                (code.to_string(), matches!(options.get("ifUnbound"), Some(Value::Bool(true))))
+            }
             _ => return Err(("invalid", "locale/set takes one locale code string".to_string())),
         };
         if code.is_empty() || !self.i18n.read().locales.iter().any(|declared| *declared == code) {
             return Err(("undeclared-locale", format!("locale/set: `{code}` is not one of the program's `locales`")));
+        }
+        // `ifUnbound`: a restore (the viewer's kept language on a page's open) never undoes the session's own pick.
+        if let Some(bound) = self.session_locale().filter(|_| if_unbound) {
+            return Ok(bound.to_string());
         }
         *self.step.locale_change.write() = Some((self.locale_session_key().to_string(), Arc::from(code.as_str())));
         Ok(code)

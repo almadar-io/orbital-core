@@ -508,6 +508,19 @@ impl BindingContext {
         self
     }
 
+    /// Set `@locale` and the catalogs `i18n/t` reads (a repaint under the viewer's current locale).
+    pub fn set_i18n(
+        &mut self,
+        locale: Value,
+        messages: Arc<HashMap<String, String>>,
+        catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
+    ) -> &mut Self {
+        self.locale = Arc::new(locale);
+        self.messages = messages;
+        self.catalogs = catalogs;
+        self
+    }
+
     /// Set the render-resolved `@currentTheme` key.
     pub fn set_current_theme(&mut self, current_theme: Value) -> &mut Self {
         self.current_theme = Arc::new(current_theme);

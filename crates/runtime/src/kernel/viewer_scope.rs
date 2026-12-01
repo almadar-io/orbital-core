@@ -259,6 +259,15 @@ impl RuntimeKernel {
         }
     }
 
+    /// [`Self::with_viewer_i18n`] for a context already built (a repaint reusing a recorded render's scope).
+    pub(super) fn apply_viewer_i18n(&self, ctx: &mut BindingContext) {
+        if let Some(locale) = self.effective_locale() {
+            let i18n = self.i18n.read();
+            let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
+            ctx.set_i18n(Value::string(locale), messages, Arc::clone(&i18n.catalogs));
+        }
+    }
+
     /// Set the kernel's tracked light/dark toggle. Overrides the mode
     /// encoded in a declared theme's key suffix on every subsequent
     /// `@currentTheme` resolution (`resolve_theme`'s `requested_mode`).

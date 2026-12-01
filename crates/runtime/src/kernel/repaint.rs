@@ -99,6 +99,8 @@ impl RuntimeKernel {
         self.flush_row_writes();
         let rows_written = self.renders.write().take_rows_written();
         let user = self.session_user().ok();
+        // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
+        let locale = self.session_locale().map(|code| Value::string(&*code));
         let stale = self.renders.write().stale(
             |trait_name| {
                 let entity_type = self
@@ -148,6 +150,7 @@ impl RuntimeKernel {
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },
             user.as_ref(),
+            locale.as_ref(),
             |trait_name, flushed, user| {
                 let mut ctx = flushed.clone();
                 ctx.set_user(user.clone());
@@ -155,6 +158,11 @@ impl RuntimeKernel {
                 if let Some(def) = def {
                     ctx.set_config(bind_user_forwards(self.trait_config_defaults(&def), user));
                 }
+                ctx
+            },
+            |flushed, _| {
+                let mut ctx = flushed.clone();
+                self.apply_viewer_i18n(&mut ctx);
                 ctx
             },
         );
