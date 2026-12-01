@@ -31,6 +31,19 @@ impl RuntimeKernel {
         self.sessions.themes.read().get(&*self.theme_session_key()).cloned()
     }
 
+    /// The theme key the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when
+    /// no run is driven here.
+    fn run_theme(&self) -> Option<Arc<str>> {
+        let Some(run) = self.run_identity() else { return self.session_theme() };
+        let session = self.thread_session();
+        run.fixed_theme(session.as_ref(), || self.live_theme(session.as_ref()))
+    }
+
+    /// `session`'s bound theme key as the table holds it now; `None` is the program session.
+    pub(super) fn live_theme(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
+        self.sessions.themes.read().get(session.map_or(PROGRAM_SESSION, |session| &**session)).cloned()
+    }
+
     /// The theme a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
     pub(super) fn mirrored_theme(&self) -> Option<FrameTheme> {
         if self.effect_executor.environment().is_client() {
@@ -42,6 +55,9 @@ impl RuntimeKernel {
     /// A client kernel takes the server's bound theme as its own.
     pub(super) fn mirror_theme(&self, theme: &FrameTheme) {
         let session = self.theme_session_key().to_string();
+        if let Some(run) = self.run_identity() {
+            run.commit_theme(&session, theme.key.as_deref().map(Arc::from));
+        }
         let mut themes = self.sessions.themes.write();
         match &theme.key {
             Some(key) => themes.insert(session, Arc::from(key.as_str())),
@@ -68,14 +84,14 @@ impl RuntimeKernel {
 
     /// The key of [`Self::session_resolved_theme`], without building the theme.
     pub(super) fn session_theme_key(&self) -> Option<String> {
-        let key = self.session_theme()?;
+        let key = self.run_theme()?;
         let schemas = self.registry.schemas.read();
         Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.presentation.theme_presets.read(), &key))
     }
 
     /// `@currentTheme` from the session's bound key, when one is bound: it overrides every declared theme.
     pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
-        let key = self.session_theme()?;
+        let key = self.run_theme()?;
         let schemas = self.registry.schemas.read();
         Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.presentation.theme_presets.read(), &key))
     }
@@ -115,6 +131,9 @@ impl RuntimeKernel {
     pub(super) fn settle_theme(&self, committed: bool) {
         let change = self.step.theme_change.write().take();
         if let (true, Some((session, key))) = (committed, change) {
+            if let Some(run) = self.run_identity() {
+                run.commit_theme(&session, key.clone());
+            }
             let mut themes = self.sessions.themes.write();
             match key {
                 Some(key) => themes.insert(session, key),

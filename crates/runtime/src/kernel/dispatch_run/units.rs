@@ -830,7 +830,7 @@ impl RuntimeKernel {
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
         let mut run = self.run_of(Vec::new());
-        run.context = Box::new(viewer_scope::RunContext::called(session, asker, host.clone(), identity));
+        run.context = Box::new(viewer_scope::RunContext::called(session, asker, host.clone(), identity, program, seam));
         run.locale = locale;
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
         run.seed = Some(SeedRun {

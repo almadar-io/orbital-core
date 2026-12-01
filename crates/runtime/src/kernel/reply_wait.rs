@@ -1,18 +1,24 @@
 //! `program/dispatch { reply }` into a guest (EXEC-CONC-7): a call waiting for an outcome the guest reaches later, in any of
 //! its dispatches, is answered by the first emit of one of its events whose payload carries the same match value.
 
+use super::call::{CallSlot, Callee, Down};
 use super::RuntimeKernel;
 use crate::effects::response::EventResponse;
 use crate::process_result::ProcessEventResult;
 use crate::resumable::GuestReply;
-use orbital_core_base::sync::{Condvar, Mutex};
+use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use std::sync::Arc;
 
+/// The event and payload a waiting call was answered with.
+type Replied = (String, Value);
+
+/// What a waiting call matches, its slot, and the guest's end of it: held in the guest kernel's table, so the guest
+/// ending (closed, its kernel dropped) ends the call.
 pub(crate) struct ReplyWaiter {
     wanted: GuestReply,
-    got: Mutex<Option<(String, Value)>>,
-    ready: Condvar,
+    slot: Arc<CallSlot<Replied>>,
+    callee: Mutex<Option<Callee<Replied>>>,
 }
 
 /// One registered wait; dropping it unregisters it, whether it was answered, timed out or its dispatch failed.
@@ -22,20 +28,9 @@ pub(crate) struct ReplyWait {
 }
 
 impl ReplyWait {
-    /// The reply `(event, payload)`, or `None` when none came within `timeout`.
-    pub(crate) fn wait(&self, timeout: std::time::Duration) -> Option<(String, Value)> {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut got = self.waiter.got.lock();
-        let mut blocked = None;
-        while got.is_none() {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(super::scheduler::BlockKind::GuestReply));
-            self.waiter.ready.wait_for(&mut got, deadline - now);
-        }
-        got.clone()
+    /// The reply `(event, payload)`, or why there is none: the wait ran out ([`Down::Timeout`]) or the guest ended.
+    pub(crate) fn wait(&self, timeout: std::time::Duration) -> Result<Replied, Down> {
+        self.waiter.slot.wait_for(timeout)
     }
 }
 
@@ -47,9 +42,23 @@ impl Drop for ReplyWait {
 
 impl RuntimeKernel {
     pub(crate) fn await_reply(&self, wanted: &GuestReply) -> ReplyWait {
-        let waiter = Arc::new(ReplyWaiter { wanted: wanted.clone(), got: Mutex::new(None), ready: Condvar::new() });
+        let landing = self.call_landing(|| wanted.events.join("|"));
+        let slot = Arc::new(CallSlot::new(String::new(), landing));
+        let callee = Callee::new(Arc::clone(&slot), "the guest ended before it replied", "crashed: the guest's step panicked before it replied");
+        let waiter = Arc::new(ReplyWaiter { wanted: wanted.clone(), slot, callee: Mutex::new(Some(callee)) });
         self.reply_waiters.lock().push(Arc::clone(&waiter));
         ReplyWait { waiter, waiters: Arc::clone(&self.reply_waiters) }
+    }
+
+    /// The guest `name` was closed: every call waiting for its reply ends naming it.
+    pub(crate) fn end_reply_waits(&self, name: &str) {
+        let waiters = std::mem::take(&mut *self.reply_waiters.lock());
+        for waiter in waiters {
+            let callee = waiter.callee.lock().take();
+            if let Some(callee) = callee {
+                callee.answer(Err(Down::Ended(format!("the guest {name} was closed before it replied"))));
+            }
+        }
     }
 
     /// Offer what a finished dispatch emitted to the waiting calls; a sealed field reaches the caller as its stub.
@@ -66,14 +75,13 @@ impl RuntimeKernel {
                 if !wanted.events.iter().any(|e| *e == emitted.event) || payload.get(wanted.field.as_str()) != Some(&wanted.value) {
                     continue;
                 }
-                let mut got = waiter.got.lock();
-                if got.is_none() {
+                let callee = waiter.callee.lock().take();
+                if let Some(callee) = callee {
                     let mut seen = Some(payload.clone());
                     if let Some(trait_name) = emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()) {
                         self.redact_sealed_payload(trait_name, &emitted.event, &mut seen);
                     }
-                    *got = Some((emitted.event.clone(), seen.unwrap_or(Value::Null)));
-                    waiter.ready.notify_all();
+                    callee.answer(Ok((emitted.event.clone(), seen.unwrap_or(Value::Null))));
                 }
             }
         }

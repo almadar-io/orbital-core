@@ -38,15 +38,15 @@ impl Drop for ReplayIdentity {
 /// The session key of the program session (ticks, boot, hooks).
 const PROGRAM_SESSION: &str = "";
 
-/// Each session key's binding as one dispatch holds it; `None` as a key is the program session.
+/// What one dispatch holds for each session key it has read; `None` as a key is the program session.
 #[derive(Default, Clone)]
-struct FixedBindings {
-    first: Option<(Option<Arc<str>>, Option<IdentityBinding>)>,
-    more: Vec<(Option<Arc<str>>, Option<IdentityBinding>)>,
+struct Fixed<T> {
+    first: Option<(Option<Arc<str>>, T)>,
+    more: Vec<(Option<Arc<str>>, T)>,
 }
 
-impl FixedBindings {
-    fn slot(&mut self, key: &str) -> Option<&mut Option<IdentityBinding>> {
+impl<T> Fixed<T> {
+    fn slot(&mut self, key: &str) -> Option<&mut T> {
         self.first
             .iter_mut()
             .chain(self.more.iter_mut())
@@ -54,12 +54,20 @@ impl FixedBindings {
             .map(|(_, binding)| binding)
     }
 
-    fn insert(&mut self, key: Option<Arc<str>>, binding: Option<IdentityBinding>) {
+    fn insert(&mut self, key: Option<Arc<str>>, held: T) {
         match self.first {
-            None => self.first = Some((key, binding)),
-            Some(_) => self.more.push((key, binding)),
+            None => self.first = Some((key, held)),
+            Some(_) => self.more.push((key, held)),
         }
     }
+}
+
+/// A session's locale and theme as one dispatch holds them (EXEC-SEED-1): each read once, the run's own session's when
+/// it starts and any other on the run's first read of it, then fixed for the run. The outer `None` is not read yet.
+#[derive(Default, Clone)]
+struct SessionView {
+    locale: Option<Option<Arc<str>>>,
+    theme: Option<Option<Arc<str>>>,
 }
 
 /// Who one dispatch steps as (EXEC-FIELD-3): each session's `@user` binding read once, the run's own when it starts and
@@ -67,7 +75,10 @@ impl FixedBindings {
 /// and the completions of the asks it makes. Only the run's own committed sign-in or sign-out changes it.
 #[derive(Default)]
 pub(crate) struct RunIdentity {
-    bindings: orbital_core_base::sync::Mutex<FixedBindings>,
+    bindings: orbital_core_base::sync::Mutex<Fixed<Option<IdentityBinding>>>,
+    /// The locale and theme the run reads, fixed like its identity; only the run's own committed `locale/set` and
+    /// `theme/set` change them.
+    views: orbital_core_base::sync::Mutex<Fixed<SessionView>>,
     /// The session the run steps for: who asked for it, else its own session; `None` is the program session.
     viewer: Option<Arc<str>>,
     /// The last bound user this run read and its roster-stamped copy, so its steps share one stamped value.
@@ -112,6 +123,54 @@ impl RunIdentity {
         !matches!(binding, Some((_, Some(IdentityBinding::Subject { .. }))))
     }
 
+    /// `key`'s bound locale for the run: the one it holds, else `live` read now and held from then on.
+    pub(super) fn fixed_locale(&self, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
+        let name = key.map_or(PROGRAM_SESSION, |key| &**key);
+        let mut held = self.views.lock();
+        if let Some(Some(locale)) = held.slot(name).map(|view| view.locale.clone()) {
+            return locale;
+        }
+        let locale = live();
+        match held.slot(name) {
+            Some(view) => view.locale = Some(locale.clone()),
+            None => held.insert(key.cloned(), SessionView { locale: Some(locale.clone()), theme: None }),
+        }
+        locale
+    }
+
+    /// `key`'s bound theme key for the run: the one it holds, else `live` read now and held from then on.
+    pub(super) fn fixed_theme(&self, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
+        let name = key.map_or(PROGRAM_SESSION, |key| &**key);
+        let mut held = self.views.lock();
+        if let Some(Some(theme)) = held.slot(name).map(|view| view.theme.clone()) {
+            return theme;
+        }
+        let theme = live();
+        match held.slot(name) {
+            Some(view) => view.theme = Some(theme.clone()),
+            None => held.insert(key.cloned(), SessionView { locale: None, theme: Some(theme.clone()) }),
+        }
+        theme
+    }
+
+    /// The run's own committed `locale/set` of `session`, or the server's answer to its delegated one.
+    pub(super) fn commit_locale(&self, session: &str, locale: Option<Arc<str>>) {
+        let mut held = self.views.lock();
+        match held.slot(session) {
+            Some(view) => view.locale = Some(locale),
+            None => held.insert(Some(Arc::from(session)), SessionView { locale: Some(locale), theme: None }),
+        }
+    }
+
+    /// The run's own committed `theme/set` or `theme/clear` of `session`, or the server's answer to its delegated one.
+    pub(super) fn commit_theme(&self, session: &str, theme: Option<Arc<str>>) {
+        let mut held = self.views.lock();
+        match held.slot(session) {
+            Some(view) => view.theme = Some(theme),
+            None => held.insert(Some(Arc::from(session)), SessionView { locale: None, theme: Some(theme) }),
+        }
+    }
+
     /// A persistent identity's row, read once for the subject the run holds.
     fn keep_user(&self, key: Option<&Arc<str>>, subject: &Arc<str>, user: &Value) {
         if let Some(Some(IdentityBinding::Subject { subject: held, user: slot @ None })) = self.bindings.lock().slot(key.map_or(PROGRAM_SESSION, |key| &**key)) {
@@ -138,10 +197,9 @@ impl RunIdentity {
 /// Each thread's run identity while it drives a run, for the kernels that share one session table.
 pub(super) type RunIdentities = Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<RunIdentity>>>>;
 
-/// Each keyed ask a parked dispatch made, by its key, with who the dispatch steps as and whether the step that made
-/// it was a program-session step: the host answers a parked dispatch's asks outside its drive, where no run identity
-/// or program step is entered on the thread.
-pub(super) type AskIdentities = Arc<RwLock<HashMap<String, (Arc<RunIdentity>, bool)>>>;
+/// Each keyed ask a parked dispatch made, by its key, with the context of the step that made it: the host answers a
+/// parked dispatch's asks outside its drive, where none of it is entered on the thread.
+pub(super) type AskIdentities = Arc<RwLock<HashMap<String, Arc<super::viewer_scope::RunContext>>>>;
 
 /// The host keys of deferred asks a parked dispatch's drop ended: a late answer to one is refused, until its terminal
 /// answer or its stream's end arrives.
@@ -341,31 +399,35 @@ impl RuntimeKernel {
         self.session_lives.run_identities.read().get(&orbital_core_base::sync::current_thread()).cloned()
     }
 
-    /// A dispatch parked on `requests`, stepping as `identity`: each keyed ask is held as made by it until the hold drops,
-    /// when the dispatch resumes or is dropped, so its completion starts as it.
-    pub(crate) fn hold_ask_identities(&self, identity: &Arc<RunIdentity>, program_step: bool, requests: &[crate::resumable::PendingRequest]) -> Option<AskHold> {
+    /// A dispatch parked on `requests`, stepping as `context`: each keyed ask is held as made in it until the hold
+    /// drops, when the dispatch resumes or is dropped, so its completion resumes in it. `program_step` and `seam` say
+    /// what the step that made the asks was.
+    pub(crate) fn hold_ask_context(&self, context: &super::viewer_scope::RunContext, program_step: bool, seam: bool, requests: &[crate::resumable::PendingRequest]) -> Option<AskHold> {
         let keys: Vec<String> = requests.iter().filter_map(|pending| ask_key(&pending.request)).map(str::to_string).collect();
         if keys.is_empty() {
             return None;
         }
+        let asked = Arc::new(context.resumed_as(context.session_held().cloned(), context.asker().cloned(), program_step, seam));
         let mut held = self.session_lives.ask_identities.write();
         for key in &keys {
-            held.insert(key.clone(), (Arc::clone(identity), program_step));
+            held.insert(key.clone(), Arc::clone(&asked));
         }
         drop(held);
         Some(AskHold { held: Arc::clone(&self.session_lives.ask_identities), keys, deferred: Some(Arc::clone(&self.deferred_asks)), dropped: Arc::clone(&self.session_lives.dropped_asks) })
     }
 
-    /// Who the keyed ask `key` was made as: the run this thread drives, else the parked dispatch that made it.
-    pub(crate) fn ask_identity(&self, key: &str) -> Option<Arc<RunIdentity>> {
-        self.run_identity().or_else(|| self.session_lives.ask_identities.read().get(key).map(|(identity, _)| Arc::clone(identity)))
-    }
-
-    /// Whether the keyed ask `key` was made by a program-session step (EXEC-FIELD-3): the step this thread runs, else
-    /// the parked dispatch that made it. Its completion continues that step as one.
-    pub(crate) fn ask_by_program_step(&self, key: &str) -> bool {
-        crate::effects::executor::ProgramStepScope::active()
-            || self.session_lives.ask_identities.read().get(key).is_some_and(|(_, program_step)| *program_step)
+    /// The context the keyed ask `key` was made in (EXEC-FIELD-3): the step this thread runs, else the parked dispatch
+    /// that made it. Its completion resumes in it.
+    pub(crate) fn ask_context(&self, key: &str) -> Arc<super::viewer_scope::RunContext> {
+        let run = self.run_identity();
+        if run.is_none() {
+            if let Some(held) = self.session_lives.ask_identities.read().get(key) {
+                return Arc::clone(held);
+            }
+        }
+        let (session, asker) = (self.thread_session(), self.thread_asker());
+        let identity = run.unwrap_or_else(|| self.starting_identity(asker.as_ref().or(session.as_ref())));
+        Arc::new(super::viewer_scope::RunContext::of_thread(session, asker, identity, crate::effects::executor::ProgramStepScope::active(), self.on_seam()))
     }
 
     /// Step as `identity` from this thread until the guard drops: a run being driven, or a completion of an ask that
@@ -380,13 +442,15 @@ impl RuntimeKernel {
     /// Who a dispatch started now for `viewer` (`None`: the program session) steps as: what the run this thread drives
     /// holds (a run started inside another, or a completion), else the session's binding as the table holds it now.
     pub(super) fn starting_identity(&self, viewer: Option<&Arc<str>>) -> Arc<RunIdentity> {
-        let mut fixed = self.run_identity().map(|outer| outer.bindings.lock().clone()).unwrap_or_default();
+        let outer = self.run_identity();
+        let mut fixed = outer.as_ref().map(|outer| outer.bindings.lock().clone()).unwrap_or_default();
+        let views = outer.as_ref().map(|outer| outer.views.lock().clone()).unwrap_or_default();
         let key = viewer.map_or(PROGRAM_SESSION, |viewer| &**viewer);
         if fixed.slot(key).is_none() {
             let live = self.sessions.identities.read().get(key).cloned();
             fixed.insert(viewer.cloned(), live);
         }
-        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), viewer: viewer.cloned(), stamped: Default::default() })
+        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), viewer: viewer.cloned(), stamped: Default::default() })
     }
 
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
@@ -940,6 +1004,86 @@ mod run_identity_tests {
             sign_in_as(&served.kernel, "ana", "u1");
             let asked = ask_in(&served, "ana");
             assert_eq!(completed_mark(&served, asked), "u1");
+        }
+    }
+
+    // The keyed asks of parked dispatches dropped unresumed, whose late answers are refused (EXEC-QUEUE-10, EXEC-CONC-9a).
+    mod dropped_asks {
+        use super::*;
+        use crate::resumable::CallSite;
+
+        /// One more dropped ask than `DROPPED_ASKS` (1024, `completion_route.rs`) keeps.
+        const PAST_THE_BOUND: usize = 1_025;
+
+        /// `Keyed`, a viewer's trait, parks `GO` on a keyed service call.
+        fn keyed_asker() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+            let schema = from_json_value(&json!({ "name": "asks", "typeContractVersion": 1, "orbitals": [{
+                "name": "Asks",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Keyed", "linkedEntity": "Job",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }], "transitions": [
+                        { "from": "idle", "to": "asked", "event": "GO", "effects": [["call-service", "svc", "work", {}, { "key": "k1", "emit": { "success": "DONE" } }]] },
+                        { "from": "asked", "to": "idle", "event": "DONE" }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Keyed" }] }] }] }))
+            .unwrap();
+            let config = crate::config::KernelConfig {
+                service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+                ..Default::default()
+            };
+            let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+            let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+            kernel.register_schema(schema).unwrap();
+            (kernel, store)
+        }
+
+        /// `GO` started in `session`, driven to its keyed call and dropped there: the ask's key.
+        fn dropped_in(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, session: &str) -> String {
+            let _session = kernel.enter_session(session);
+            let mut progress = kernel.start_dispatch("Keyed", None, "GO", Value::Null, None, None).unwrap();
+            loop {
+                let Progress::Await { continuation, requests } = progress else { panic!("GO ended before its call") };
+                let key = requests.iter().find_map(|pending| match &pending.request {
+                    IoRequest::CallService { key: Some(key), .. } => Some(key.clone()),
+                    _ => None,
+                });
+                if let Some(key) = key {
+                    drop(continuation);
+                    return key;
+                }
+                let replies = requests
+                    .iter()
+                    .map(|pending| IoReply { id: pending.id, answer: crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(&pending.request) })
+                    .collect();
+                progress = kernel.resume(continuation, replies).expect("resumed");
+            }
+        }
+
+        fn late_answer_refused(kernel: &RuntimeKernel, key: &str) -> bool {
+            let site = CallSite { orbital: Some("Asks".into()), trait_name: "Keyed".into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.into(), emit: Default::default() };
+            kernel.refused_route(&site, key, "DONE").is_some()
+        }
+
+        /// Waits survey D3: past the dropped-ask bound, the late answer of every dropped ask, the first one dropped
+        /// included, is still refused; none is forgotten to make room.
+        #[test]
+        #[ignore = "G-ORBITAL-CORE-284: red until P-058 removes the defect"]
+        fn a_late_answer_to_the_first_dropped_ask_is_refused_past_the_dropped_ask_bound() {
+            let (kernel, store) = keyed_asker();
+            let keys: Vec<String> = (0..PAST_THE_BOUND).map(|n| dropped_in(&kernel, &store, &format!("s{n}"))).collect();
+            assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), PAST_THE_BOUND, "the dropped asks' keys are not distinct");
+            assert_eq!(kernel.dropped_ask_count(), PAST_THE_BOUND, "not every dropped ask was recorded");
+            let first = keys[0].clone();
+            let accepted: Vec<String> = keys.into_iter().filter(|key| !late_answer_refused(&kernel, key)).collect();
+            assert!(accepted.is_empty(), "late answers accepted for dropped asks {accepted:?} (the first dropped was {first})");
+        }
+
+        /// Control: one dropped ask's late answer is refused.
+        #[test]
+        fn control_a_late_answer_to_one_dropped_ask_is_refused() {
+            let (kernel, store) = keyed_asker();
+            let key = dropped_in(&kernel, &store, "s0");
+            assert_eq!(kernel.dropped_ask_count(), 1);
+            assert!(late_answer_refused(&kernel, &key));
         }
     }
 }

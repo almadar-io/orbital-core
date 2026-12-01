@@ -302,4 +302,160 @@ mod session_end_tests {
         assert!(kernel.session_ended(&session), "a dropped scratch session is not ended");
         assert!(!kernel.session_ended("scratch-x") && !kernel.session_ended("scratch-01") && !kernel.session_ended("scratch-99"), "an id this kernel never issued reads as ended");
     }
+
+    /// `Src`'s `GO` emits `OPEN` with the payload's key; the page trait `SessionRow` and, with `program_wide`, the boot
+    /// trait `Keyed` hear it `per` that key and move to `open`, so the row is not quiet.
+    fn keyed_rows(program_wide: bool) -> RuntimeKernel {
+        use orbital_core_base::json_value::from_json_value;
+        use serde_json::json;
+        let listener = |name: &str| json!({ "name": name, "linkedEntity": "Row",
+            "listens": [{ "event": "OPEN", "triggers": "OPEN", "source": { "kind": "trait", "trait": "Src" }, "key": ["str/concat", "", "@payload.key"] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "open" }],
+                "transitions": [{ "from": "idle", "to": "open", "event": "OPEN", "effects": [] }] } });
+        let mut traits = vec![
+            json!({ "name": "Src", "linkedEntity": "Row",
+                "emits": [{ "event": "OPEN", "payloadSchema": [{ "name": "key", "type": "string", "required": true }] }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "OPEN", { "key": "@payload.key" }]] }] } }),
+            listener("SessionRow"),
+        ];
+        let mut pages = vec![json!({ "name": "Home", "path": "/", "traits": [{ "ref": "Src" }, { "ref": "SessionRow" }] })];
+        if program_wide {
+            traits.push(listener("Keyed"));
+            pages.push(json!({ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Keyed" }] }));
+        }
+        let schema = from_json_value(&json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{ "name": "Rows",
+            "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": traits, "pages": pages }] }))
+        .unwrap();
+        let kernel = kernel();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn open_row(kernel: &RuntimeKernel, session: &str, key: &str) {
+        use orbital_core_base::json_value::from_json_value;
+        let _session = kernel.enter_session(session);
+        kernel.dispatch("Src", None, "GO", from_json_value(&serde_json::json!({ "key": key })).unwrap()).unwrap();
+    }
+
+    /// Whether `session` (`None`: the program session) holds `trait_name`'s row `row` open.
+    fn holds_open(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, row: &str) -> bool {
+        let _session = session.map(|session| kernel.enter_session(session));
+        kernel.get_state(trait_name, Some(row)).is_some_and(|state| state.current_state == "open")
+    }
+
+    fn entity_row(kernel: &RuntimeKernel, id: &str) -> bool {
+        kernel.entity_source().find("Row", id).unwrap().is_some()
+    }
+
+    /// EXEC-DIST-9 with EXEC-STEP-1a: a program-session row whose payload-chosen key ends like `ana`'s session suffix
+    /// is no instance of `ana`'s, so `ana`'s end leaves it, while `ana`'s own row goes.
+    #[test]
+    #[ignore = "G-ORBITAL-CORE-278: red until P-058 removes the defect"]
+    fn a_program_rows_key_that_ends_like_a_session_id_survives_that_sessions_end() {
+        let kernel = keyed_rows(true);
+        let lookalike = format!("x{SESSION_SEPARATOR}ana");
+        open_row(&kernel, "ben", &lookalike);
+        open_row(&kernel, "ben", "plain");
+        open_row(&kernel, "ana", "own");
+        assert!(holds_open(&kernel, None, "Keyed", &lookalike) && holds_open(&kernel, None, "Keyed", "plain"), "control: ben's dispatches opened the program rows");
+        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "own"), "control: ana opened her own row");
+        kernel.free_session("ana");
+        assert!(holds_open(&kernel, None, "Keyed", "plain"), "control: an ordinary program row outlives ana's end");
+        assert!(!holds_open(&kernel, Some("ana"), "SessionRow", "own"), "control: ana's own row went with her");
+        assert!(holds_open(&kernel, None, "Keyed", &lookalike), "ana's end dropped a program row whose key only ends like her session id");
+    }
+
+    /// EXEC-STEP-1b with EXEC-DIST-9: a keyed row's entity row goes with the end of the only session that held an instance of it.
+    #[test]
+    #[ignore = "G-ORBITAL-CORE-280: red until P-058 removes the defect"]
+    fn a_keyed_rows_entity_row_goes_with_the_only_session_that_held_it() {
+        let kernel = keyed_rows(false);
+        open_row(&kernel, "ana", "solo");
+        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "solo") && entity_row(&kernel, "solo"), "control: ana's row and its entity row exist");
+        kernel.free_session("ana");
+        assert!(!holds_open(&kernel, Some("ana"), "SessionRow", "solo"), "control: ana's instance went with her");
+        assert!(!entity_row(&kernel, "solo"), "the entity row of a keyed row no session holds any more is still in the entity source");
+    }
+
+    #[test]
+    fn control_a_keyed_rows_entity_row_stays_while_another_session_holds_it() {
+        let kernel = keyed_rows(false);
+        open_row(&kernel, "ana", "both");
+        open_row(&kernel, "ben", "both");
+        kernel.free_session("ana");
+        assert!(holds_open(&kernel, Some("ben"), "SessionRow", "both"));
+        assert!(entity_row(&kernel, "both"));
+    }
+
+    fn open_guest_for(kernel: &RuntimeKernel, opener: &str) {
+        let source = Arc::new(InMemoryEntityCache::new());
+        let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default()));
+        let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
+        guest.opener_session = Some(opener.to_string());
+        kernel.guests.write().insert("guest-1".to_string(), guest);
+    }
+
+    /// EXEC-CONC-7 with EXEC-DIST-9: a guest belongs to the session that opened it, a scratch session included.
+    #[test]
+    #[ignore = "G-ORBITAL-CORE-280: red until P-058 removes the defect"]
+    fn a_scratch_sessions_guest_goes_with_its_guard() {
+        let kernel = kernel();
+        {
+            let _scratch = kernel.enter_scratch_session();
+            let session = kernel.thread_session().expect("a scratch session is entered").to_string();
+            open_guest_for(&kernel, &session);
+            assert_eq!(kernel.guests.read().len(), 1, "control: the scratch session opened its guest");
+        }
+        assert!(kernel.guests.read().is_empty(), "a dropped scratch session's guest is still open");
+    }
+
+    #[test]
+    fn control_a_freed_sessions_guest_goes_with_it() {
+        let kernel = kernel();
+        open_guest_for(&kernel, "ana");
+        kernel.free_session("ana");
+        assert!(kernel.guests.read().is_empty());
+    }
+
+    #[derive(Default)]
+    struct FreedSessions(std::sync::Mutex<Vec<String>>);
+
+    impl crate::kernel::SessionPending for FreedSessions {
+        fn pending(&self, _session: &str) -> bool {
+            false
+        }
+
+        fn session_freed(&self, session: &str) {
+            self.0.lock().unwrap().push(session.to_string());
+        }
+    }
+
+    fn told_freed(kernel: &RuntimeKernel) -> Arc<FreedSessions> {
+        let freed = Arc::new(FreedSessions::default());
+        kernel.set_session_pending(Arc::clone(&freed) as Arc<dyn crate::kernel::SessionPending>);
+        freed
+    }
+
+    /// EXEC-DIST-9: a scratch session's end is a session end, so the host is told to drop the work it holds for it.
+    #[test]
+    #[ignore = "G-ORBITAL-CORE-280: red until P-058 removes the defect"]
+    fn a_scratch_sessions_end_is_told_to_the_host() {
+        let kernel = kernel();
+        let freed = told_freed(&kernel);
+        let session = {
+            let _scratch = kernel.enter_scratch_session();
+            kernel.thread_session().expect("a scratch session is entered").to_string()
+        };
+        assert_eq!(*freed.0.lock().unwrap(), vec![session], "the host was never told the scratch session ended");
+    }
+
+    #[test]
+    fn control_a_freed_sessions_end_is_told_to_the_host() {
+        let kernel = kernel();
+        let freed = told_freed(&kernel);
+        kernel.free_session("ana");
+        assert_eq!(*freed.0.lock().unwrap(), vec!["ana".to_string()]);
+    }
 }

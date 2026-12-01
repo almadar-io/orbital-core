@@ -138,6 +138,7 @@ pub(crate) mod envelope;
 pub mod inbound;
 pub(crate) mod lane;
 pub(crate) mod store_park;
+pub(crate) mod call;
 pub use lane::LaneTurn;
 pub mod resolve_run;
 pub(crate) use dispatch_run::Fault;

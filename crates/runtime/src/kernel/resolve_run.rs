@@ -64,14 +64,11 @@ impl RuntimeKernel {
             let StoreLeg { ask, driver, seed, call, frame } = *leg;
             let Some(driver) = driver else {
                 // The driver's pass runs on its frame's worker; a resolve holds no lane, so it waits for the reply here.
-                {
-                    let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
-                    call.wait();
-                }
-                if let Some(error) = call.take_failure() {
+                call.wait();
+                let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
+                if let Some(error) = super::store_park::driver_failure(&reply) {
                     return Err(error);
                 }
-                let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
                 self.resolve_answered(&mut c, ask, seed, reply);
                 continue;
             };
@@ -108,10 +105,7 @@ impl RuntimeKernel {
                     } else {
                         self.store_calls.park(&call);
                         drop(frame);
-                        {
-                            let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
-                            call.wait();
-                        }
+                        call.wait();
                         call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()))
                     };
                     self.resolve_answered(&mut c, ask, seed, reply);
@@ -168,7 +162,7 @@ impl RuntimeKernel {
     fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, seed: Option<String>, reply: super::store_park::CallReply) {
         let answer = match reply {
             Ok(outcomes) => self.store_reply(&ask, &outcomes),
-            Err(ended) => self.store_ended(&ask, ended),
+            Err(ended) => self.store_ended(&ask, ended.to_string()),
         };
         match seed {
             Some(origin) => self.seed_landed(&ask, &answer, &origin),

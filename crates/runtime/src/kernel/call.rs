@@ -1,0 +1,292 @@
+//! EXEC-CONC-9a, EXEC-CONC-7, EXEC-STORE-4: the one reply slot of every "ask and wait for one answer" inside the kernel.
+//! It ends exactly once, with the answer or with the named reason there is none ([`Down`]); the first fill stands. The
+//! callee holds a [`Callee`], whose drop without an answer fills the reason; the callers read the slot, wait on it in
+//! place, or register a wake and park.
+
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use super::scheduler::{BlockKind, Blocking};
+use super::RuntimeKernel;
+use orbital_core_base::sync::{Condvar, Mutex};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+/// What a parked caller is woken by once the reply lands (P5-4): it puts the caller's rest back in its owner's mailbox.
+pub(crate) type Wake = Box<dyn FnOnce() + Send>;
+
+/// Why a call has no answer.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Down {
+    /// The callee's step panicked or its work failed.
+    Crashed(String),
+    /// The callee ended (its owner, session, kernel or guest went) before it answered.
+    Ended(String),
+    /// The callee's mailbox refused the call.
+    Refused(String),
+    /// The caller withdrew the call.
+    Cancelled,
+    /// The callee's work settled with nothing to answer.
+    NoReply,
+    /// The caller's wait ran out.
+    Timeout,
+}
+
+impl std::fmt::Display for Down {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Down::Crashed(why) | Down::Ended(why) | Down::Refused(why) => f.write_str(why),
+            Down::Cancelled => f.write_str("the call was cancelled"),
+            Down::NoReply => f.write_str("the call's work ended with no reply"),
+            Down::Timeout => f.write_str("the call's wait timed out"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Down {
+    pub(crate) fn contains(&self, needle: &str) -> bool {
+        self.to_string().contains(needle)
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use super::schedule::ScheduleTap as Tap;
+
+/// A host without a controlled schedule has no tap to record on.
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+#[derive(Clone)]
+pub(crate) enum Tap {}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+impl Tap {
+    fn note(&self, _point: &str) {
+        match *self {}
+    }
+}
+
+/// Where a slot records its landing on the controlled schedule a kernel follows: `call-landed:<label>`.
+pub(crate) struct Landing {
+    pub(super) tap: Tap,
+    pub(super) label: String,
+}
+
+impl RuntimeKernel {
+    /// The landing for a slot of a call made here, when this kernel follows a schedule; `label` is built only then.
+    pub(crate) fn call_landing(&self, label: impl FnOnce() -> String) -> Option<Landing> {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        {
+            self.schedule_tap().map(|tap| Landing { tap, label: label() })
+        }
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        {
+            let _ = label;
+            None
+        }
+    }
+}
+
+struct State<T> {
+    reply: Option<Result<T, Down>>,
+    /// The reply has landed; it stays set after a caller has taken it.
+    filled: bool,
+    wakes: Vec<Wake>,
+}
+
+/// Where one call's answer lands, whatever the call is: a unit another owner steps, a store driver's work, a guest's
+/// emit. A caller parked on it is woken by its wake (P5-4); more than one caller may wait on one slot.
+pub(crate) struct CallSlot<T> {
+    state: Mutex<State<T>>,
+    ready: Condvar,
+    /// What the call is, for the tables that list parked calls.
+    what: String,
+    landing: Option<Landing>,
+}
+
+impl<T> Default for CallSlot<T> {
+    fn default() -> Self {
+        Self::new(String::new(), None)
+    }
+}
+
+impl<T> CallSlot<T> {
+    pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
+        CallSlot { state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Condvar::new(), what, landing }
+    }
+
+    pub(crate) fn what(&self) -> &str {
+        &self.what
+    }
+
+    /// End the call with `reply`; the first fill stands, a later one is ignored. Records the landing, then runs the
+    /// callers' wakes.
+    pub(crate) fn fill(&self, reply: Result<T, Down>) {
+        let wakes = {
+            let mut state = self.state.lock();
+            if state.filled {
+                return;
+            }
+            state.reply = Some(reply);
+            state.filled = true;
+            self.ready.notify_all();
+            std::mem::take(&mut state.wakes)
+        };
+        if let Some(landing) = &self.landing {
+            landing.tap.note(&format!("call-landed:{}", landing.label));
+        }
+        for wake in wakes {
+            wake();
+        }
+    }
+
+    /// Whether the reply has landed.
+    pub(crate) fn ready(&self) -> bool {
+        self.state.lock().filled
+    }
+
+    /// Whether a wake waits for the reply, which the thread that lands it runs.
+    pub(crate) fn awaits_wake(&self) -> bool {
+        !self.state.lock().wakes.is_empty()
+    }
+
+    /// Run `wake` once the reply has landed, at once when it already has.
+    pub(crate) fn when_ready(&self, wake: Wake) {
+        let mut state = self.state.lock();
+        if state.filled {
+            drop(state);
+            wake();
+        } else {
+            state.wakes.push(wake);
+        }
+    }
+
+    /// Wait in place until the reply has landed, leaving it in the slot: for callers that read it with [`Self::reply`].
+    pub(crate) fn wait_landed(&self) {
+        let mut state = self.state.lock();
+        let mut blocked = None;
+        while !state.filled {
+            blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
+            self.ready.wait(&mut state);
+        }
+    }
+
+    /// Wait in place for the reply and take it: for the one caller that owns the answer.
+    pub(crate) fn wait(&self) -> Result<T, Down> {
+        let mut state = self.state.lock();
+        let mut blocked = None;
+        loop {
+            if let Some(reply) = state.reply.take() {
+                return reply;
+            }
+            blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
+            self.ready.wait(&mut state);
+        }
+    }
+
+    /// As [`Self::wait`], ending the call with [`Down::Timeout`] once `timeout` has passed with no reply.
+    pub(crate) fn wait_for(&self, timeout: std::time::Duration) -> Result<T, Down> {
+        let deadline = std::time::Instant::now() + timeout;
+        {
+            let mut state = self.state.lock();
+            let mut blocked = None;
+            loop {
+                if let Some(reply) = state.reply.take() {
+                    return reply;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
+                self.ready.wait_for(&mut state, deadline - now);
+            }
+        }
+        self.fill(Err(Down::Timeout));
+        self.state.lock().reply.take().unwrap_or(Err(Down::Timeout))
+    }
+}
+
+impl<T: Clone> CallSlot<T> {
+    /// The reply, left in the slot, when it has landed.
+    pub(crate) fn reply(&self) -> Option<Result<T, Down>> {
+        self.state.lock().reply.clone()
+    }
+}
+
+/// The callee's end of a call: answered once; dropped unanswered (its owner ended, its mailbox went, its step panicked),
+/// it ends the call with the reason its caller is owed.
+pub(crate) struct Callee<T> {
+    slot: Arc<CallSlot<T>>,
+    answered: bool,
+    ended: Cow<'static, str>,
+    crashed: Cow<'static, str>,
+}
+
+impl<T> Callee<T> {
+    /// `ended` is the reason given when this end is dropped, `crashed` when it is dropped by a panic.
+    pub(crate) fn new(slot: Arc<CallSlot<T>>, ended: impl Into<Cow<'static, str>>, crashed: impl Into<Cow<'static, str>>) -> Self {
+        Callee { slot, answered: false, ended: ended.into(), crashed: crashed.into() }
+    }
+
+    pub(crate) fn slot(&self) -> &Arc<CallSlot<T>> {
+        &self.slot
+    }
+
+    pub(crate) fn answer(mut self, reply: Result<T, Down>) {
+        self.answered = true;
+        self.slot.fill(reply);
+    }
+}
+
+impl<T> Drop for Callee<T> {
+    fn drop(&mut self) {
+        if !self.answered {
+            let down = if std::thread::panicking() { Down::Crashed(std::mem::take(&mut self.crashed).into_owned()) } else { Down::Ended(std::mem::take(&mut self.ended).into_owned()) };
+            self.slot.fill(Err(down));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn counting_wake(woken: &Arc<std::sync::atomic::AtomicUsize>) -> Wake {
+        let woken = Arc::clone(woken);
+        Box::new(move || {
+            woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+
+    #[test]
+    fn every_caller_waiting_on_one_slot_is_woken_once_and_the_first_fill_stands() {
+        let slot: CallSlot<u32> = CallSlot::default();
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        slot.when_ready(counting_wake(&woken));
+        slot.when_ready(counting_wake(&woken));
+        slot.fill(Ok(1));
+        slot.fill(Err(Down::Cancelled));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(slot.reply(), Some(Ok(1)));
+    }
+
+    #[test]
+    fn a_callee_dropped_unanswered_ends_the_call_and_an_answered_one_does_not() {
+        let ended: Arc<CallSlot<u32>> = Arc::default();
+        drop(Callee::new(Arc::clone(&ended), "gone", "crashed"));
+        assert_eq!(ended.reply(), Some(Err(Down::Ended("gone".to_string()))));
+        let answered: Arc<CallSlot<u32>> = Arc::default();
+        Callee::new(Arc::clone(&answered), "gone", "crashed").answer(Ok(7));
+        assert_eq!(answered.reply(), Some(Ok(7)));
+    }
+
+    #[test]
+    fn a_wait_that_runs_out_ends_the_call_with_the_timeout() {
+        let slot: CallSlot<u32> = CallSlot::default();
+        assert_eq!(slot.wait_for(std::time::Duration::from_millis(5)), Err(Down::Timeout));
+        slot.fill(Ok(1));
+        assert!(slot.ready());
+        assert_eq!(slot.reply(), None, "a taken reply stays taken, and a late fill does not replace the timeout");
+    }
+}

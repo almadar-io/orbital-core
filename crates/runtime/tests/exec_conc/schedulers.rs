@@ -235,7 +235,7 @@ fn the_turns_report_carries_the_schedulers_rows() {
     let slots = table(&kernel, "schedulerSlots");
     assert!(slots >= 2 && table(&kernel, "schedulerThreads") >= slots, "slots {slots}, threads {}", table(&kernel, "schedulerThreads"));
     assert!(table(&kernel, "schedulerMessagesRun") >= 1);
-    for row in ["schedulerSpares", "schedulerRunQueue", "schedulerStolen", "schedulerSpareCapReached", "schedulerBlockedLane", "schedulerBlockedHostAsk", "schedulerBlockedOwnerCall", "schedulerBlockedStoreCall"] {
+    for row in ["schedulerSpares", "schedulerRunQueue", "schedulerStolen", "schedulerSpareCapReached", "schedulerBlockedLane", "schedulerBlockedHostAsk", "schedulerBlockedCall"] {
         table(&kernel, row);
     }
     let tables = value_to_json(&kernel.tables_fact());

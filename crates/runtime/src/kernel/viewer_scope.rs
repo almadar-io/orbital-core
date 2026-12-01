@@ -24,6 +24,10 @@ pub(crate) struct RunContext {
     identity: Arc<super::identity_session::RunIdentity>,
     /// The keyed asks the run is parked on, held as its own until it resumes or is dropped.
     asks: Option<super::identity_session::AskHold>,
+    /// The run is a program-session step's, or continues one: it steps as the program (EXEC-FIELD-3, EXEC-FIELD-4).
+    program_step: bool,
+    /// The run steps on the seam, for no viewer: its `@user` is the anonymous viewer (EXEC-IDENTITY-1).
+    seam: bool,
 }
 
 impl std::fmt::Debug for RunContext {
@@ -36,6 +40,8 @@ impl std::fmt::Debug for RunContext {
             .field("host", &self.host.is_some())
             .field("called", &self.called)
             .field("identity", &self.identity)
+            .field("program_step", &self.program_step)
+            .field("seam", &self.seam)
             .finish()
     }
 }
@@ -100,9 +106,43 @@ impl RunContext {
         self.peak.as_ref().map(super::dispatch_run::DispatchPeak::key)
     }
 
-    /// The context of a unit another owner called this kernel for: the caller's viewer and host scope.
-    pub(crate) fn called(session: Option<Arc<str>>, asker: Option<Arc<str>>, host: Option<super::owners::HostHandle>, identity: Arc<super::identity_session::RunIdentity>) -> Self {
-        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host, called: true, identity, asks: None }
+    /// The context of a unit another owner called this kernel for: the caller's viewer, host scope and step.
+    pub(crate) fn called(session: Option<Arc<str>>, asker: Option<Arc<str>>, host: Option<super::owners::HostHandle>, identity: Arc<super::identity_session::RunIdentity>, program_step: bool, seam: bool) -> Self {
+        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host, called: true, identity, asks: None, program_step, seam }
+    }
+
+    /// The context of work a thread steps now, detachment included, for a host that resumes it there.
+    pub(crate) fn of_thread(session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Arc<super::identity_session::RunIdentity>, program_step: bool, seam: bool) -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(Carried::of_thread());
+        RunContext { session, asker, carried, peak: None, host: None, called: false, identity, asks: None, program_step, seam }
+    }
+
+    /// The context of work no viewer and no awaiting dispatch asked for: its cascade is nobody's answer (EXEC-CONC-10).
+    pub(crate) fn detached() -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(Carried { detached: true });
+        RunContext { carried, ..RunContext::default() }
+    }
+
+    /// This context as a completion resumes it: stepping in `session` for `asker`, as the step that made the ask did,
+    /// with the run's identity, detachment, and the `program_step` and `seam` of that step. It holds no host scope,
+    /// peak window or ask: it is a value a host keeps and enters again.
+    pub(crate) fn resumed_as(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, program_step: bool, seam: bool) -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(self.carried.get().cloned().unwrap_or_else(Carried::of_thread));
+        RunContext { session, asker, carried, peak: None, host: None, called: self.called, identity: Arc::clone(&self.identity), asks: None, program_step: self.program_step || program_step, seam: self.seam || seam }
+    }
+
+    /// This context stepping in `session` for `asker`, detached when nobody awaits its cascade (EXEC-CONC-10): itself
+    /// when it already does, else a copy that does.
+    pub(crate) fn stepping_as(self: &Arc<Self>, session: Option<Arc<str>>, asker: Option<Arc<str>>, detached: bool) -> Arc<Self> {
+        if self.session == session && self.asker == asker && self.carried.get().is_some_and(|carried| carried.detached == detached) {
+            return Arc::clone(self);
+        }
+        let mut context = self.resumed_as(session, asker, false, false);
+        context.carried = std::sync::OnceLock::from(Carried { detached });
+        Arc::new(context)
     }
 
     pub(crate) fn is_called(&self) -> bool {
@@ -120,24 +160,37 @@ struct CarriedGuard {
 }
 
 /// The scopes a drive of a run holds on its thread; each puts back what the thread had when it drops.
-pub(crate) struct ContextGuard {
+pub struct ContextGuard {
     _viewer: Option<(SessionGuard, AskerGuard)>,
     _carried: CarriedGuard,
     _host: Option<super::owners::HostScopeTicket>,
     _identity: super::identity_session::RunIdentityGuard,
+    _seam: Option<SeamGuard>,
+    _program_step: Option<crate::effects::executor::ProgramStepScope>,
 }
 
 impl RuntimeKernel {
-    /// The context the calling thread starts a dispatch in.
+    /// The context the calling thread starts a dispatch in: its session, asker, host scope and step, who it steps as,
+    /// and the locale and theme its session is bound to now, all fixed for the run (EXEC-FIELD-3, EXEC-SEED-1).
     pub(super) fn starting_context(&self) -> RunContext {
         let (session, asker) = (self.thread_session(), self.thread_asker());
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
-        RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host: self.current_host_scope(), called: false, identity, asks: None }
+        let (program_step, seam) = (crate::effects::executor::ProgramStepScope::active(), self.on_seam());
+        let context = RunContext { session, asker, carried: std::sync::OnceLock::new(), peak: None, host: self.current_host_scope(), called: false, identity, asks: None, program_step, seam };
+        self.fix_starting_view(&context);
+        context
+    }
+
+    /// Take the locale and theme the run's own session is bound to now, unless an outer run already fixed them.
+    fn fix_starting_view(&self, context: &RunContext) {
+        let session = context.session.as_ref();
+        context.identity.fixed_locale(session, || self.live_locale(session));
+        context.identity.fixed_theme(session, || self.live_theme(session));
     }
 
     /// Step in `context` from this thread until the guard drops. A thread already in it (the one that started the
     /// dispatch and drives it straight on) enters nothing.
-    pub(super) fn enter_context(&self, context: &RunContext) -> ContextGuard {
+    pub(crate) fn enter_context(&self, context: &RunContext) -> ContextGuard {
         let carried = context.carried.get_or_init(Carried::of_thread).enter();
         let viewer = (self.thread_session() != context.session || self.thread_asker() != context.asker).then(|| {
             let session = match &context.session {
@@ -148,7 +201,9 @@ impl RuntimeKernel {
         });
         let host = context.host.clone().map(|handle| self.open_host_scope(handle));
         let identity = self.enter_run_identity(Arc::clone(&context.identity));
-        ContextGuard { _viewer: viewer, _carried: carried, _host: host, _identity: identity }
+        let seam = context.seam.then(|| self.enter_store_seam());
+        let program_step = context.program_step.then(crate::effects::executor::ProgramStepScope::enter);
+        ContextGuard { _viewer: viewer, _carried: carried, _host: host, _identity: identity, _seam: seam, _program_step: program_step }
     }
 
     /// Dispatch in `session` from this thread until the guard drops (EXEC-DIST-9): the frames this thread's dispatches
@@ -406,11 +461,12 @@ impl RuntimeKernel {
         })
     }
 
-    /// The locale `i18n/t` and `@locale` resolve to now: the session's bound locale (`locale/set`), else the dispatch's,
-    /// else the viewer's, else the first declared.
+    /// The locale `i18n/t` and `@locale` resolve to now: the locale the run in hand fixed when it started (a session's
+    /// bound `locale/set`; with no run, the session's binding now), else the dispatch's, else the viewer's, else the
+    /// first declared.
     pub fn effective_locale(&self) -> Option<String> {
         let i18n = self.i18n.read();
-        self.session_locale()
+        self.run_locale()
             .map(|locale| locale.to_string())
             .or_else(|| self.step.dispatch_locale.read().clone())
             .or_else(|| i18n.viewer.clone())

@@ -21,6 +21,19 @@ impl RuntimeKernel {
         self.sessions.locales.read().get(&*self.locale_session_key()).cloned()
     }
 
+    /// The locale the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when no
+    /// run is driven here.
+    pub(super) fn run_locale(&self) -> Option<Arc<str>> {
+        let Some(run) = self.run_identity() else { return self.session_locale() };
+        let session = self.thread_session();
+        run.fixed_locale(session.as_ref(), || self.live_locale(session.as_ref()))
+    }
+
+    /// `session`'s bound locale as the table holds it now; `None` is the program session.
+    pub(super) fn live_locale(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
+        self.sessions.locales.read().get(session.map_or(PROGRAM_SESSION, |session| &**session)).cloned()
+    }
+
     /// The locale a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
     pub(super) fn mirrored_locale(&self) -> Option<FrameLocale> {
         if self.effect_executor.environment().is_client() {
@@ -32,6 +45,9 @@ impl RuntimeKernel {
     /// A client kernel takes the server's bound locale as its own.
     pub(super) fn mirror_locale(&self, locale: &FrameLocale) {
         let session = self.locale_session_key().to_string();
+        if let Some(run) = self.run_identity() {
+            run.commit_locale(&session, locale.code.as_deref().map(Arc::from));
+        }
         let mut locales = self.sessions.locales.write();
         match &locale.code {
             Some(code) => locales.insert(session, Arc::from(code.as_str())),
@@ -73,6 +89,9 @@ impl RuntimeKernel {
     pub(super) fn settle_locale(&self, committed: bool) {
         let change = self.step.locale_change.write().take();
         if let (true, Some((session, code))) = (committed, change) {
+            if let Some(run) = self.run_identity() {
+                run.commit_locale(&session, Some(Arc::clone(&code)));
+            }
             self.sessions.locales.write().insert(session, code);
         }
     }

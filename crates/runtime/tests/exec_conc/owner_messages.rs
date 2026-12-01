@@ -3,15 +3,18 @@
 //! that ended is dropped without effect. Order is decided by a controlled schedule, never by time.
 
 use super::owner_kernels::served_with;
+use crate::support::identity;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
+use orbital_core_runtime::config::{DispatchClock, KernelConfig};
 use orbital_core_runtime::kernel::owners::DetachedScope;
 use orbital_core_runtime::kernel::schedule::Schedule;
-use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::kernel::{RuntimeKernel, CROSS_TRAIT_CASCADE_CAP};
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, DispatchScope, KernelCompletionSink, OsCompletionSink, OsSessionPending};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,7 +79,8 @@ fn row_apart(kernel: &Arc<RuntimeKernel>, trait_name: &str, prefix: &str, apart_
 }
 
 /// `Desk` (the program's singleton) sends `ONE` or `TWO` to the row `key` of `Line`, or wakes the row `key` of `Relay`,
-/// which sends `TWO_R` to the row `target`. `Line`'s state records which arrived first.
+/// which sends `TWO_R` to the row `target`. `Line`'s state records which arrived first. `STAMP` sends `STAMPED` with
+/// `Desk`'s `@now`; `Line` goes to `same` when its own step reads that `@now`, else to `split`.
 fn rows_program() -> OrbitalSchema {
     let key = json!([{ "name": "key", "type": "string" }]);
     from_json_value(&json!({ "name": "messages", "typeContractVersion": 1, "orbitals": [{
@@ -86,11 +90,13 @@ fn rows_program() -> OrbitalSchema {
             { "name": "Desk", "linkedEntity": "Job",
               "emits": [{ "event": "ONE", "scope": "external", "payloadSchema": key },
                         { "event": "TWO", "scope": "external", "payloadSchema": key },
-                        { "event": "WAKE", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "target", "type": "string" }] }],
+                        { "event": "WAKE", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "target", "type": "string" }] },
+                        { "event": "STAMPED", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "at", "type": "string" }] }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "SEND_ONE", "effects": [["emit", "ONE", { "key": "@payload.key" }]] },
                   { "from": "idle", "to": "idle", "event": "SEND_TWO", "effects": [["emit", "TWO", { "key": "@payload.key" }]] },
-                  { "from": "idle", "to": "idle", "event": "RELAY", "effects": [["emit", "WAKE", { "key": "@payload.key", "target": "@payload.target" }]] }] } },
+                  { "from": "idle", "to": "idle", "event": "RELAY", "effects": [["emit", "WAKE", { "key": "@payload.key", "target": "@payload.target" }]] },
+                  { "from": "idle", "to": "idle", "event": "STAMP", "effects": [["emit", "STAMPED", { "key": "@payload.key", "at": "@now" }]] }] } },
             { "name": "Relay", "linkedEntity": "Job",
               "emits": [{ "event": "TWO_R", "scope": "external", "payloadSchema": key }],
               "listens": [{ "event": "WAKE", "triggers": "WAKE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
@@ -100,12 +106,15 @@ fn rows_program() -> OrbitalSchema {
               "listens": [
                   { "event": "ONE", "triggers": "ONE", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
                   { "event": "TWO", "triggers": "TWO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } },
-                  { "event": "TWO_R", "triggers": "TWO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Relay" } }],
-              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "one" }, { "name": "two" }, { "name": "both12" }, { "name": "both21" }], "transitions": [
+                  { "event": "TWO_R", "triggers": "TWO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Relay" } },
+                  { "event": "STAMPED", "triggers": "STAMPED", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "one" }, { "name": "two" }, { "name": "both12" }, { "name": "both21" }, { "name": "same" }, { "name": "split" }], "transitions": [
                   { "from": "idle", "to": "one", "event": "ONE" },
                   { "from": "idle", "to": "two", "event": "TWO" },
                   { "from": "one", "to": "both12", "event": "TWO" },
-                  { "from": "two", "to": "both21", "event": "ONE" }] } }],
+                  { "from": "two", "to": "both21", "event": "ONE" },
+                  { "from": "idle", "to": "same", "event": "STAMPED", "guard": ["=", "@payload.at", "@now"] },
+                  { "from": "idle", "to": "split", "event": "STAMPED", "guard": ["!=", "@payload.at", "@now"] }] } }],
         "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Relay" }, { "ref": "Line" }] }] }] }))
     .unwrap()
 }
@@ -207,11 +216,17 @@ struct Served {
 }
 
 fn served_deferring(schema: OrbitalSchema) -> Served {
+    served_deferring_with(schema, KernelConfig::default(), |_| {})
+}
+
+/// [`served_deferring`] under `config`, `also` run on the kernel once the program is registered, before it is served.
+fn served_deferring_with(schema: OrbitalSchema, config: KernelConfig, also: impl FnOnce(&RuntimeKernel)) -> Served {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
     kernel.register_schema(schema).unwrap();
+    also(&kernel);
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -594,4 +609,199 @@ fn a_recorded_sequence_of_mailbox_messages_is_the_same_on_a_second_run() {
     assert!(first[1].contains(":message:completion:complete:"), "{first:?}");
     assert!(first[2].ends_with(":message:deliver:Line:POKE"), "{first:?}");
     assert_eq!(recorded_messages(), first);
+}
+
+/// A config whose dispatch clock reads one more every time it is read, so two stamps taken apart are never equal.
+fn counting_clock() -> KernelConfig {
+    let reads = Arc::new(AtomicU64::new(1_000));
+    let clock: DispatchClock = Arc::new(move || reads.fetch_add(1, Ordering::SeqCst) as f64);
+    KernelConfig { clock: Some(clock), ..Default::default() }
+}
+
+/// `Desk`'s `STAMP` to the row `y`, from a detached run (sent to the row's owner) or from a dispatch the host waits on
+/// (stepped in place): `Line`'s state once the row stepped it.
+fn stamped_row(sent: bool) -> String {
+    let served = served_deferring_with(rows_program(), counting_clock(), |_| {});
+    if sent {
+        detached(&served.kernel, "Desk", "STAMP", json!({ "key": "y" }));
+    } else {
+        served.kernel.dispatch("Desk", None, "STAMP", payload(json!({ "key": "y" }))).unwrap();
+    }
+    until("the row stepped the stamped delivery", || matches!(line_state(&served.kernel, "y").as_str(), "same" | "split") && !served.kernel.owner_work_in_flight());
+    line_state(&served.kernel, "y")
+}
+
+/// EXEC-SEED-1 (survey D2): a delivery sent to another owner steps with its emitter's stamp, so both read one `@now`.
+#[test]
+#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
+fn a_delivery_sent_to_another_owner_steps_with_the_senders_stamp() {
+    assert_eq!(stamped_row(true), "same", "the row's step read a stamp of its own, not its emitter's");
+}
+
+/// Control: the same delivery stepped in place by the dispatch that emitted it reads the emitter's `@now`.
+#[test]
+fn control_a_delivery_stepped_in_place_reads_the_senders_stamp() {
+    assert_eq!(stamped_row(false), "same");
+}
+
+/// `View`, a viewer's trait, sends `HIT` to the row `key` of `Line`, a program-wide keyed row; the row goes to `alice`
+/// when its step reads the viewer `alice` as `@user`, else to `other`.
+fn asker_rows_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "askers", "typeContractVersion": 1, "orbitals": [
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "HIT", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "PUSH", "effects": [["emit", "HIT", { "key": "@payload.key" }]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Work",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Line", "linkedEntity": "Job",
+              "listens": [{ "event": "HIT", "triggers": "HIT", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "alice" }, { "name": "other" }], "transitions": [
+                  { "from": "idle", "to": "alice", "event": "HIT", "guard": ["=", "@user.id", "alice"] },
+                  { "from": "idle", "to": "other", "event": "HIT", "guard": ["!=", "@user.id", "alice"] }] } }],
+          "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+/// The viewer `s1`, signed in as `alice`, pushes to `Line`'s row `a` from a run of its session that is detached (an owner
+/// message's or a session tick's run: the row is sent to) or that the host waits on (the row is called): the row's state.
+fn asked_row(sent: bool) -> String {
+    let served = served_deferring_with(asker_rows_program(), KernelConfig::default(), |kernel| {
+        identity::enable(kernel, &[]);
+        identity::sign_in_as(kernel, "s1", "alice", json!({}));
+    });
+    {
+        let _viewer = served.kernel.enter_session("s1");
+        let _detached = sent.then(DetachedScope::enter);
+        served.kernel.dispatch("View", None, "PUSH", payload(json!({ "key": "a" }))).unwrap();
+    }
+    let state = || served.kernel.get_state("Line", Some("a")).map(|s| s.current_state).unwrap_or_default();
+    until("the row stepped the viewer's delivery", || matches!(state().as_str(), "alice" | "other") && !served.kernel.owner_work_in_flight());
+    state()
+}
+
+/// EXEC-FIELD-3 / EXEC-DIST-9 (survey D2): a viewer's delivery sent to a program-wide row's owner steps for that viewer:
+/// the row's step reads who asked.
+#[test]
+#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
+fn a_delivery_sent_to_another_owner_steps_for_the_senders_asker() {
+    assert_eq!(asked_row(true), "alice", "the sent delivery's step did not read the viewer who asked");
+}
+
+/// Control: the same delivery called on the row's owner from a dispatch the host waits on steps as the viewer.
+#[test]
+fn control_a_delivery_called_on_another_owner_steps_for_the_callers_asker() {
+    assert_eq!(asked_row(false), "alice");
+}
+
+/// The hops a rally runs before `Ping` stops it at `ran_out`: past one pass's cap, far below the mailbox bound.
+const RALLY: usize = 2 * CROSS_TRAIT_CASCADE_CAP + 1_000;
+
+/// `Desk` serves `BALL` to the row `ping` of `Ping`; `Ping` and `Pong` hit it back and forth between their rows `ping`
+/// and `pong`, counting each hop, until `Ping` holds it at [`RALLY`] and goes to `ran_out`. Each row keeps the count in
+/// `hits`, so it is never quiet and never dropped and recreated between hops (EXEC-STEP-1b).
+fn rally_program() -> OrbitalSchema {
+    let ball = json!([{ "name": "ping", "type": "string" }, { "name": "pong", "type": "string" }, { "name": "n", "type": "number" }]);
+    let next = |event: &str| json!(["emit", event, { "ping": "@payload.ping", "pong": "@payload.pong", "n": ["+", "@payload.n", 1] }]);
+    let hit = json!(["set", "@entity.hits", "@payload.n"]);
+    from_json_value(&json!({ "name": "rally", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hits", "type": "number", "default": -1 }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "SERVE", "scope": "external", "payloadSchema": ball }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "SERVE_BALL", "effects": [["emit", "SERVE", { "ping": "@payload.ping", "pong": "@payload.pong", "n": 0 }]] }] } },
+            { "name": "Ping", "linkedEntity": "Job",
+              "emits": [{ "event": "HIT", "scope": "external", "payloadSchema": ball }],
+              "listens": [
+                  { "event": "SERVE", "triggers": "BALL", "key": "@payload.ping", "source": { "kind": "trait", "trait": "Desk" } },
+                  { "event": "BACK", "triggers": "BALL", "key": "@payload.ping", "source": { "kind": "trait", "trait": "Pong" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ran_out" }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "BALL", "guard": ["<", "@payload.n", RALLY], "effects": [hit, next("HIT")] },
+                  { "from": "idle", "to": "ran_out", "event": "BALL", "guard": [">=", "@payload.n", RALLY], "effects": [hit] }] } },
+            { "name": "Pong", "linkedEntity": "Job",
+              "emits": [{ "event": "BACK", "scope": "external", "payloadSchema": ball }],
+              "listens": [{ "event": "HIT", "triggers": "BALL", "key": "@payload.pong", "source": { "kind": "trait", "trait": "Ping" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "BALL", "effects": [hit, next("BACK")] }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Ping" }, { "ref": "Pong" }] }] }] }))
+    .unwrap()
+}
+
+/// The rally served, its `Ping` row `p` and a `Pong` row on another row kernel; `None` when no row kernel is apart.
+fn rally_served() -> Option<(Arc<RuntimeKernel>, serde_json::Value)> {
+    let kernel = served_with(rally_program());
+    let pong = row_apart(&kernel, "Pong", "q", &[kernel.owner_of_site("Ping", "p")])?;
+    Some((kernel, json!({ "ping": "p", "pong": pong })))
+}
+
+fn ping_state(kernel: &RuntimeKernel) -> String {
+    kernel.get_state("Ping", Some("p")).map(|s| s.current_state).unwrap_or_default()
+}
+
+/// EXEC-QUEUE-4 (survey D2, D9): a cycle A→B→A of deliveries sent between two owners is one dispatch's cascade, so the
+/// cap stops it; it never runs all [`RALLY`] hops.
+#[test]
+#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
+fn a_cycle_of_sent_deliveries_between_two_owners_is_bounded_by_the_dispatch_caps() {
+    let Some((kernel, serve)) = rally_served() else {
+        eprintln!("skipped: one row kernel cannot hold the two rows apart");
+        return;
+    };
+    detached(&kernel, "Desk", "SERVE_BALL", serve);
+    until("the rally ended", || !kernel.owner_work_in_flight());
+    assert_ne!(ping_state(&kernel), "ran_out", "the rally ran all {RALLY} hops through sends, past the cap of {CROSS_TRAIT_CASCADE_CAP}");
+}
+
+/// Control: the same cycle stepped in place by the dispatch the host waits on is cut at the cap.
+#[test]
+fn control_a_cycle_stepped_in_place_is_cut_at_the_cap() {
+    let Some((kernel, serve)) = rally_served() else {
+        eprintln!("skipped: one row kernel cannot hold the two rows apart");
+        return;
+    };
+    let outcomes = kernel.dispatch("Desk", None, "SERVE_BALL", payload(serve)).unwrap();
+    assert!(outcomes.iter().any(|(_, step)| step.cascade_cut.is_some()), "the in-place rally was not cut");
+    assert_ne!(ping_state(&kernel), "ran_out");
+}
+
+/// A detached run's `ONE` to the row `y` waits in the row's mailbox (its owner not yet picked); then a dispatch the host
+/// waits on sends `TWO`, which it steps on the row in place. `run_sent_first` lets the row's owner run its mailbox
+/// before `TWO`. `Line`'s state once both stepped.
+fn sent_then_stepped_in_place(run_sent_first: bool) -> String {
+    let kernel = served_with(rows_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    detached(&kernel, "Desk", "SEND_ONE", json!({ "key": "y" }));
+    let pick = only_parked(&schedule);
+    let owner = pick.strip_prefix("pick:").unwrap_or_else(|| panic!("the row's owner was not offered to the pick: {pick}")).to_string();
+    if run_sent_first {
+        schedule.let_pass(&owner);
+        schedule.allow(&pick);
+        until("the sent ONE stepped the row", || line_state(&kernel, "y") == "one");
+    }
+    kernel.dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap();
+    schedule.run_free();
+    until("both stepped the row", || line_state(&kernel, "y").starts_with("both") && !kernel.owner_work_in_flight());
+    line_state(&kernel, "y")
+}
+
+/// EXEC-QUEUE-2 / EXEC-CONC-10 (survey D5): a message sent to a row and still in its mailbox is stepped before a later
+/// unit of the same program session that reaches the row in place.
+#[test]
+#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
+fn a_later_step_in_place_does_not_overtake_an_earlier_send_waiting_in_the_rows_mailbox() {
+    assert_eq!(sent_then_stepped_in_place(false), "both12", "the later in-place step overtook the message waiting in the row's mailbox");
+}
+
+/// Control: once the row's owner has run the sent message, the later in-place step comes after it.
+#[test]
+fn control_a_send_the_rows_owner_ran_first_is_stepped_first() {
+    assert_eq!(sent_then_stepped_in_place(true), "both12");
 }

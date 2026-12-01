@@ -112,7 +112,7 @@ impl DispatchContinuation {
     }
 
     /// The reply slot of the call to another owner this dispatch's unit sent and is parked on (P5-4).
-    pub(crate) fn parked_on_owner_call(&self) -> Option<&Arc<crate::kernel::owners::CallSlot>> {
+    pub(crate) fn parked_on_owner_call(&self) -> Option<&Arc<crate::kernel::owners::CalledSlot>> {
         self.run.parked_owner_call()
     }
 

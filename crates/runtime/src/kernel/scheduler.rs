@@ -147,18 +147,14 @@ pub(crate) enum BlockKind {
     Lane,
     /// A session's turn kept by its dispatch while that dispatch waits on a call.
     SessionTurn,
-    /// A call to another owner waiting for its reply.
-    OwnerCall,
-    /// A store ask's call waiting for its driver's reply.
-    StoreCall,
+    /// A call slot's one reply awaited in place: another owner's, a store driver's, a guest's.
+    Call,
     /// A mount's lineage settling.
     MountLineage,
     /// A completion waiting for the dispatch that deferred its key.
     AskingDispatch,
     /// An orbital another kernel is loading.
     LazyLoad,
-    /// `program/dispatch { reply }` waiting for a guest's reply.
-    GuestReply,
     /// A synchronous host ask answered in place.
     HostAsk,
     /// A socket's earlier write.
@@ -169,19 +165,17 @@ pub(crate) enum BlockKind {
     Schedule,
 }
 
-const KINDS: usize = 12;
+const KINDS: usize = 10;
 
 #[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 impl BlockKind {
     pub(crate) const ALL: [BlockKind; KINDS] = [
         BlockKind::Lane,
         BlockKind::SessionTurn,
-        BlockKind::OwnerCall,
-        BlockKind::StoreCall,
+        BlockKind::Call,
         BlockKind::MountLineage,
         BlockKind::AskingDispatch,
         BlockKind::LazyLoad,
-        BlockKind::GuestReply,
         BlockKind::HostAsk,
         BlockKind::SocketWrite,
         BlockKind::InboundAnswer,
@@ -196,12 +190,10 @@ impl BlockKind {
         match self {
             BlockKind::Lane => "schedulerBlockedLane",
             BlockKind::SessionTurn => "schedulerBlockedSessionTurn",
-            BlockKind::OwnerCall => "schedulerBlockedOwnerCall",
-            BlockKind::StoreCall => "schedulerBlockedStoreCall",
+            BlockKind::Call => "schedulerBlockedCall",
             BlockKind::MountLineage => "schedulerBlockedMountLineage",
             BlockKind::AskingDispatch => "schedulerBlockedAskingDispatch",
             BlockKind::LazyLoad => "schedulerBlockedLazyLoad",
-            BlockKind::GuestReply => "schedulerBlockedGuestReply",
             BlockKind::HostAsk => "schedulerBlockedHostAsk",
             BlockKind::SocketWrite => "schedulerBlockedSocketWrite",
             BlockKind::InboundAnswer => "schedulerBlockedInboundAnswer",
@@ -1026,7 +1018,7 @@ mod tests {
             let (gate, inside) = (gate.clone(), inside.clone());
             Fake::new("x", 1, move |_, _| {
                 inside.store(true, Ordering::SeqCst);
-                let _blocked = compensated.then(|| Blocking::enter(BlockKind::OwnerCall));
+                let _blocked = compensated.then(|| Blocking::enter(BlockKind::Call));
                 gate.wait();
             })
         };
@@ -1039,7 +1031,7 @@ mod tests {
         schedulers.enqueue(y, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
         let ran_early = within(|| ran.load(Ordering::SeqCst));
         if compensated {
-            assert_eq!(schedulers.blocked(BlockKind::OwnerCall), 1, "the blocked thread is counted under its kind");
+            assert_eq!(schedulers.blocked(BlockKind::Call), 1, "the blocked thread is counted under its kind");
         }
         gate.open();
         until("y ran", || ran.load(Ordering::SeqCst));
@@ -1052,7 +1044,7 @@ mod tests {
         let (ran, schedulers) = ran_while_blocked("orb-sched-test-compensated", 1, true);
         assert!(ran, "the message queued behind a blocked thread waited for it");
         assert!(schedulers.threads() >= 2, "no spare stood in for the blocked thread");
-        until("the wait is no longer counted", || schedulers.blocked(BlockKind::OwnerCall) == 0);
+        until("the wait is no longer counted", || schedulers.blocked(BlockKind::Call) == 0);
         schedulers.stop();
     }
 
@@ -1344,13 +1336,13 @@ mod tests {
             let (ran, schedulers) = (ran.clone(), Arc::clone(&schedulers));
             once("lander", move || {
                 assert!(schedulers.run_next(Arc::clone(&resumed)).is_ok());
-                let _blocked = Blocking::enter(BlockKind::OwnerCall);
+                let _blocked = Blocking::enter(BlockKind::Call);
                 until("the resumed runnable ran while this thread was blocked", || ran.lock().unwrap().iter().any(|(name, _)| name == "resumed"));
             })
         };
         schedulers.enqueue(lander, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
         until("the resumed runnable ran", || !ran.lock().unwrap().is_empty());
-        until("the block ended", || schedulers.blocked(BlockKind::OwnerCall) == 0);
+        until("the block ended", || schedulers.blocked(BlockKind::Call) == 0);
         schedulers.stop();
     }
 }

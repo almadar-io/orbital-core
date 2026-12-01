@@ -130,7 +130,13 @@ impl SessionLives {
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it. A session
     /// freed again keeps every trait it held in its mark.
     pub(super) fn free(&self, session: &str) {
-        self.guests.write().retain(|_, guest| guest.opener_session.as_deref() != Some(session));
+        self.guests.write().retain(|name, guest| {
+            let ends = guest.opener_session.as_deref() == Some(session);
+            if ends {
+                guest.kernel.end_reply_waits(name);
+            }
+            !ends
+        });
         let (mut held, waiting) = dispatch_scope::drop_session_instances(&self.tables, session);
         self.left_waiting.lock().extend(waiting);
         self.views.drop_session(session);

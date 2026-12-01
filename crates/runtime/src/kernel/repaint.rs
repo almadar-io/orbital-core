@@ -383,5 +383,33 @@ mod session_render_tests {
         }
         assert_eq!(painted(&kernel, "ana"), 1);
     }
+
+    /// EXEC-STEP-5 with EXEC-DIST-9: another session mounting the page forgets only its own render, never `ana`'s.
+    #[test]
+    #[ignore = "G-ORBITAL-CORE-279: red until P-058 removes the defect"]
+    fn a_page_mounted_in_one_session_keeps_another_sessions_render_of_it() {
+        let kernel = page();
+        mount(&kernel, "ana");
+        assert_eq!(painted(&kernel, "ana"), 1, "control: ana painted the page");
+        {
+            let _session = kernel.enter_session("ben");
+            kernel.mount_traits(["Page"]);
+        }
+        assert_eq!(painted(&kernel, "ana"), 1, "ben's mount of the page forgot ana's render of it");
+    }
+
+    /// EXEC-STEP-5 with EXEC-DIST-9: another session's page switch clears only its own renders, never `ana`'s.
+    #[test]
+    #[ignore = "G-ORBITAL-CORE-279: red until P-058 removes the defect"]
+    fn a_page_remounted_in_one_session_keeps_another_sessions_render() {
+        let kernel = page();
+        mount(&kernel, "ana");
+        assert_eq!(painted(&kernel, "ana"), 1, "control: ana painted the page");
+        {
+            let _session = kernel.enter_session("ben");
+            kernel.remount_traits(["Page"]);
+        }
+        assert_eq!(painted(&kernel, "ana"), 1, "ben's remount forgot ana's render");
+    }
 }
 

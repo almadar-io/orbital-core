@@ -287,7 +287,7 @@ impl CalledAnswer {
 
     /// `<trait>:<event>` of the unit called.
     pub(crate) fn what(&self) -> &str {
-        &self.call.slot.what
+        self.call.callee.slot().what()
     }
 }
 
@@ -417,8 +417,12 @@ pub(crate) fn contained<R>(work: impl FnOnce() -> R) -> Result<R, String> {
 }
 
 /// The failure a call's caller gets when its message is refused by a full mailbox.
+fn refused_text() -> String {
+    format!("the owner's mailbox is full ({MAILBOX_BOUND} messages waiting): the call was refused")
+}
+
 fn refused_call() -> KernelError {
-    KernelError::Internal(format!("the owner's mailbox is full ({MAILBOX_BOUND} messages waiting): the call was refused"))
+    KernelError::Internal(refused_text())
 }
 
 impl OwnerMessage {
@@ -544,126 +548,78 @@ impl Drop for HostScopeTicket {
     }
 }
 
-/// Where a called unit's reply lands; the first reply stands. A caller parked on it is woken by `wake` (P5-4).
-#[derive(Default)]
-pub(crate) struct CallSlot {
-    reply: orbital_core_base::sync::Mutex<Option<Result<super::dispatch_run::CalledReply, KernelError>>>,
-    ready: orbital_core_base::sync::Condvar,
-    wake: orbital_core_base::sync::Mutex<Option<super::store_park::Wake>>,
-    /// The reply has landed; it stays set after the caller has taken it.
-    filled: std::sync::atomic::AtomicBool,
-    /// `<trait>:<event>` of the unit called.
-    what: String,
-}
+/// What a called unit's run ended with: what the unit did, or why its run failed.
+pub(crate) type Called = Result<super::dispatch_run::CalledReply, KernelError>;
 
-impl CallSlot {
-    fn fill(&self, reply: Result<super::dispatch_run::CalledReply, KernelError>) {
-        {
-            let mut held = self.reply.lock();
-            if self.filled.load(std::sync::atomic::Ordering::Acquire) {
-                return;
-            }
-            *held = Some(reply);
-            self.filled.store(true, std::sync::atomic::Ordering::Release);
-            self.ready.notify_all();
-        }
-        let wake = self.wake.lock().take();
-        if let Some(wake) = wake {
-            wake();
-        }
-    }
-
-    /// Whether the reply has landed.
-    pub(crate) fn ready(&self) -> bool {
-        self.filled.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Whether a wake waits for the reply, which the thread that lands it runs.
-    fn awaits_wake(&self) -> bool {
-        self.wake.lock().is_some()
-    }
-
-    /// Run `wake` once the reply has landed, at once when it already has.
-    pub(crate) fn when_ready(&self, wake: super::store_park::Wake) {
-        *self.wake.lock() = Some(wake);
-        if self.ready() {
-            let wake = self.wake.lock().take();
-            if let Some(wake) = wake {
-                wake();
-            }
-        }
-    }
-
-    fn wait(&self) -> Result<super::dispatch_run::CalledReply, KernelError> {
-        let mut held = self.reply.lock();
-        let mut blocked = None;
-        loop {
-            if let Some(reply) = held.take() {
-                return reply;
-            }
-            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(super::scheduler::BlockKind::OwnerCall));
-            self.ready.wait(&mut held);
-        }
-    }
-}
+/// Where a called unit's reply lands (P5-4).
+pub(crate) type CalledSlot = super::call::CallSlot<Called>;
 
 /// One reply a parked child of EXEC-CONC-1a waits on (P-058 L7): its store call's or its call to another owner's.
 pub(crate) enum ChildWait {
     Store(super::store_park::StoreCall),
-    Owner(Arc<CallSlot>),
+    Owner(Arc<CalledSlot>),
 }
 
-/// The callee's end of a call: answered once; dropped unanswered (its owner ended, its mailbox went), it answers that.
-pub(crate) struct OwnerCall {
-    slot: Arc<CallSlot>,
-    pool: std::sync::Weak<OwnerPool>,
-    answered: bool,
-}
+/// The calls sent counted as open until their callee's end answers or drops.
+struct OpenCount(std::sync::Weak<OwnerPool>);
 
-impl OwnerCall {
-    pub(crate) fn answer(mut self, reply: Result<super::dispatch_run::CalledReply, KernelError>) {
-        self.answered = true;
-        self.close();
-        self.slot.fill(reply);
-    }
-
-    fn close(&self) {
-        if let Some(pool) = self.pool.upgrade() {
+impl Drop for OpenCount {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.upgrade() {
             let mut calls = pool.calls.lock();
             calls.open = calls.open.saturating_sub(1);
         }
     }
 }
 
-impl Drop for OwnerCall {
-    fn drop(&mut self) {
-        if !self.answered {
-            self.close();
-            let why = if std::thread::panicking() {
-                "crashed: the owner's step of the unit it was called for panicked; the message was dropped"
-            } else {
-                "the owner ended before it stepped the unit it was called for"
-            };
-            self.slot.fill(Err(KernelError::Internal(why.to_string())));
-        }
+/// The callee's end of a call: answered once; dropped unanswered (its owner ended, its mailbox went), it answers that.
+pub(crate) struct OwnerCall {
+    _open: OpenCount,
+    callee: super::call::Callee<Called>,
+}
+
+impl OwnerCall {
+    fn new(slot: Arc<CalledSlot>, pool: &Arc<OwnerPool>) -> Self {
+        let callee = super::call::Callee::new(
+            slot,
+            "the owner ended before it stepped the unit it was called for",
+            "crashed: the owner's step of the unit it was called for panicked; the message was dropped",
+        );
+        OwnerCall { _open: OpenCount(Arc::downgrade(pool)), callee }
+    }
+
+    pub(crate) fn answer(self, reply: Called) {
+        let OwnerCall { _open, callee } = self;
+        drop(_open);
+        callee.answer(Ok(reply));
+    }
+
+    /// End the call for `down`: the unit was not stepped.
+    fn end(self, down: super::call::Down) {
+        let OwnerCall { _open, callee } = self;
+        drop(_open);
+        callee.answer(Err(down));
     }
 }
 
 /// The caller's end of a call it sent: waited on in place, or kept in the caller's worklist while its dispatch is parked
 /// (P5-4). Counted as a caller waiting until it is waited out or dropped.
 pub(crate) struct PendingCall {
-    slot: Arc<CallSlot>,
+    slot: Arc<CalledSlot>,
     pool: std::sync::Weak<OwnerPool>,
 }
 
 impl PendingCall {
-    pub(crate) fn slot(&self) -> &Arc<CallSlot> {
+    pub(crate) fn slot(&self) -> &Arc<CalledSlot> {
         &self.slot
     }
 
     /// The reply, waited for in place when it has not landed yet.
-    pub(crate) fn wait(self) -> Result<super::dispatch_run::CalledReply, KernelError> {
-        self.slot.wait()
+    pub(crate) fn wait(self) -> Called {
+        match self.slot.wait() {
+            Ok(called) => called,
+            Err(down) => Err(KernelError::Internal(down.to_string())),
+        }
     }
 }
 
@@ -1367,7 +1323,7 @@ impl OwnerPool {
     }
 
     /// Park `turn`, whose dispatch waits on the reply to a call it sent another owner (P5-4), as [`Self::park`] does.
-    fn park_on_owner_call(self: &Arc<Self>, to: Option<usize>, turn: YieldedTurn, slot: &CallSlot) {
+    fn park_on_owner_call(self: &Arc<Self>, to: Option<usize>, turn: YieldedTurn, slot: &CalledSlot) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), what = %turn.what, "owner:parked-on-owner-call");
         self.park_until(to, None, turn, |wake| slot.when_ready(wake));
     }
@@ -1490,7 +1446,7 @@ impl OwnerPool {
     fn refuse(to: Option<usize>, message: OwnerMessage) {
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %message.point(), bound = MAILBOX_BOUND, "an owner's mailbox is full: the message is refused");
         match message {
-            OwnerMessage::Call(_, call) => call.answer(Err(refused_call())),
+            OwnerMessage::Call(_, call) => call.end(super::call::Down::Refused(refused_text())),
             OwnerMessage::Dispatch(message) => message.reply.send(Err(crate::resumable::DispatchError::Kernel(refused_call()))),
             _ => {}
         }
@@ -1694,7 +1650,7 @@ impl OwnerPool {
         };
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, message = %what, bound = MAILBOX_BOUND, "a store frame's mailbox is full: the message is refused");
         if let (FrameMessage::Pass(pass), Some(program)) = (run, self.program.upgrade()) {
-            program.fail_driver_pass(&pass.call, crate::resumable::DispatchError::Kernel(refused_call()));
+            program.fail_driver_pass(&pass.call, super::call::Down::Refused(refused_text()));
         }
     }
 
@@ -1849,7 +1805,7 @@ impl OwnerPool {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, message = %point, cause = %cause, "crashed: a store frame's message panicked; it is dropped and the frame's mailbox goes on");
             // A pass that panicked inside its runner's turn was already failed when the turn's hold dropped.
             if let Some(call) = call.filter(|call| !call.ready()) {
-                kernel.fail_driver_pass(&call, crate::resumable::DispatchError::Kernel(KernelError::Internal(format!("crashed: store driver pass for ask {} panicked: {cause}", call.key()))));
+                kernel.fail_driver_pass(&call, super::call::Down::Crashed(format!("crashed: store driver pass for ask {} panicked: {cause}", call.key())));
             }
         }
     }
@@ -2604,7 +2560,7 @@ impl RuntimeKernel {
             }
             (Some(pool), None, Some(slot)) => {
                 ParkCounts::note(&pool.parks.on_owner_calls);
-                pool.log_park(slot.what.clone());
+                pool.log_park(slot.what().to_string());
                 note_rest(&turn);
                 pool.park_on_owner_call(self.owner_index, turn, &slot);
                 Ok(())
@@ -2640,7 +2596,7 @@ impl RuntimeKernel {
         if let Some(slot) = turn.continuation.parked_on_owner_call().cloned() {
             turn.session_turn = take_parked_session_turn();
             ParkCounts::note(&pool.parks.on_owner_calls);
-            pool.log_park(format!("frame:{frame}:{}", slot.what));
+            pool.log_park(format!("frame:{frame}:{}", slot.what()));
             pool.park_frame(frame, self.owner_index, turn, |wake| slot.when_ready(wake));
             return Ok(());
         }
@@ -2687,7 +2643,7 @@ impl RuntimeKernel {
     pub fn parked_owner_call_units(&self) -> Vec<String> {
         self.owners.get().map_or_else(Vec::new, |pool| {
             let parked = pool.parked.lock();
-            let mut units: Vec<(u64, String)> = parked.turns.iter().filter_map(|(id, _, turn)| turn.continuation.parked_on_owner_call().map(|slot| (*id, slot.what.clone()))).collect();
+            let mut units: Vec<(u64, String)> = parked.turns.iter().filter_map(|(id, _, turn)| turn.continuation.parked_on_owner_call().map(|slot| (*id, slot.what().to_string()))).collect();
             units.sort();
             units.into_iter().map(|(_, what)| what).collect()
         })
@@ -3136,9 +3092,11 @@ impl RuntimeKernel {
     /// A caller that waits on it in place holds this kernel's lane meanwhile (owner 2026-11-30 night): the callee never
     /// calls, so it never needs a lane a caller holds. A parked caller gives the lane up (P5-4).
     pub(super) fn send_call(&self, pool: &Arc<OwnerPool>, to: Option<usize>, unit: super::dispatch_run::CalledUnit) -> PendingCall {
-        let slot = Arc::new(CallSlot { what: format!("{}:{}", unit.trait_name(), unit.event()), ..CallSlot::default() });
+        let what = format!("{}:{}", unit.trait_name(), unit.event());
+        let landing = self.call_landing(|| what.clone());
+        let slot = Arc::new(CalledSlot::new(what, landing));
         pool.calls.lock().open += 1;
-        let call = OwnerCall { slot: Arc::clone(&slot), pool: Arc::downgrade(pool), answered: false };
+        let call = OwnerCall::new(Arc::clone(&slot), pool);
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %unit.trait_name(), event = %unit.event(), to = %owner_label(to), from = ?self.owner_index, "owner:call");
         pool.send(to, OwnerMessage::Call(Box::new(unit), call));
         pool.calls.lock().waiting += 1;
@@ -3534,6 +3492,96 @@ mod store_ask_frame_tests {
         held.1 = false;
     }
 
+    /// `Desk` sends `WORK` to the keyed row `Line` and hears its own refused deliveries as `REJECTED`: its state names the
+    /// reason (`full` for `mailbox-full`, `invalid` for `key-invalid`).
+    fn rejecting_rows() -> Arc<RuntimeKernel> {
+        let rejected = |reason: &str, to: &str| json!({ "from": "idle", "to": to, "event": "REJECTED", "guard": ["=", "@payload.reason", reason] });
+        served_with(json!({ "name": "rejecting", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Job",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "listens": [{ "event": "DELIVERY_REJECTED", "triggers": "REJECTED", "source": { "kind": "orbital", "orbital": "Work", "trait": "Desk" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "full" }, { "name": "invalid" }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] },
+                      rejected("mailbox-full", "full"),
+                      rejected("key-invalid", "invalid")] } },
+                { "name": "Line", "linkedEntity": "Job",
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "WORK" }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    }
+
+    fn desk_state(kernel: &RuntimeKernel) -> String {
+        kernel.get_state("Desk", None).map(|state| state.current_state).unwrap_or_default()
+    }
+
+    /// Fill `to`'s mailbox to its bound with messages nothing runs; [`empty_mailbox`] gives it back.
+    fn fill_mailbox(pool: &OwnerPool, to: Option<usize>) {
+        let mut held = pool.mailbox(to).queue.lock();
+        held.1 = true;
+        held.0.extend((0..MAILBOX_BOUND).map(|_| tick_message()));
+    }
+
+    fn empty_mailbox(pool: &OwnerPool, to: Option<usize>) {
+        let mut held = pool.mailbox(to).queue.lock();
+        held.0.clear();
+        held.1 = false;
+    }
+
+    /// EXEC-QUEUE-9 / EXEC-CONC-10 (messages survey D3): a delivery a full row mailbox refuses reaches its emitter as
+    /// `DELIVERY_REJECTED` `mailbox-full`, as a refused call reaches its caller.
+    #[test]
+    #[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
+    fn a_full_mailbox_refuses_a_sent_delivery_back_to_its_emitter() {
+        let kernel = rejecting_rows();
+        let pool = Arc::clone(&kernel.owner_pool().expect("a served program has a pool"));
+        let to = kernel.owner_of_site("Line", "k1").owner_index;
+        assert!(to.is_some(), "the keyed row is a row kernel's");
+        fill_mailbox(&pool, to);
+        let sent = {
+            let _detached = DetachedScope::enter();
+            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap())
+        };
+        let refused = pool.mailbox(to).queue.lock().0.len() == MAILBOX_BOUND;
+        empty_mailbox(&pool, to);
+        assert!(sent.is_ok(), "the emitting dispatch failed: {}", sent.err().map(|error| error.to_string()).unwrap_or_default());
+        assert!(refused, "the full mailbox took the delivery");
+        until("the emitter heard its delivery refused as mailbox-full", || desk_state(&kernel) == "full");
+    }
+
+    /// Control (EXEC-CONC-10): a call a full mailbox refuses is answered with the refusal: a viewer's unit on the keyed row,
+    /// a call to the row's kernel, fails naming the full mailbox.
+    #[test]
+    fn control_a_full_mailbox_answers_a_refused_call_with_the_refusal() {
+        let kernel = rejecting_rows();
+        let pool = Arc::clone(&kernel.owner_pool().expect("a served program has a pool"));
+        let to = kernel.owner_of_site("Line", "k1").owner_index;
+        fill_mailbox(&pool, to);
+        let called = {
+            let _viewer = kernel.enter_session("viewer");
+            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap())
+        };
+        empty_mailbox(&pool, to);
+        let error = match called {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("the refused call was stepped"),
+        };
+        assert!(error.contains("mailbox is full"), "{error}");
+    }
+
+    /// Control (EXEC-QUEUE-9): a refusal the sending kernel makes itself (a key that is no row) reaches the emitter as
+    /// `DELIVERY_REJECTED`, so the emitter's listen is live.
+    #[test]
+    fn control_a_refusal_the_sender_makes_itself_reaches_the_emitter() {
+        let kernel = rejecting_rows();
+        let _detached = DetachedScope::enter();
+        kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "" })).unwrap()).unwrap();
+        assert_eq!(desk_state(&kernel), "invalid");
+    }
+
     // A full frame mailbox refuses a driver's pass by failing the ask's call, so its asker never waits on it.
     #[test]
     fn a_full_frame_mailbox_fails_a_refused_pass() {
@@ -3552,7 +3600,7 @@ mod store_ask_frame_tests {
             pool.frames.lock().iter_mut().for_each(|held| held.queue.clear());
         }
         assert!(call.ready(), "the refused pass's call was not ended");
-        assert!(call.take_failure().is_some_and(|error| error.to_string().contains("mailbox is full")));
+        assert!(matches!(call.reply(), Some(Err(super::call::Down::Refused(why))) if why.contains("mailbox is full")));
         assert_eq!(kernel.frame_mailbox_count(), 0);
     }
 
@@ -3563,9 +3611,9 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let _ = kernel.viewer_owner("viewer");
         let pool = Arc::clone(kernel.owners.get().expect("the pool exists"));
-        let slot = Arc::new(CallSlot::default());
+        let slot = Arc::new(CalledSlot::default());
         pool.calls.lock().open += 1;
-        drop(OwnerCall { slot: Arc::clone(&slot), pool: Arc::downgrade(&pool), answered: false });
+        drop(OwnerCall::new(Arc::clone(&slot), &pool));
         assert!(slot.wait().is_err(), "the caller was not woken with a failure");
         assert_eq!(kernel.owner_call_counts(), (0, 0));
     }
@@ -3577,7 +3625,7 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let _ = kernel.viewer_owner("viewer");
         let pool = Arc::clone(kernel.owners.get().expect("the pool exists"));
-        let slot = Arc::new(CallSlot::default());
+        let slot = Arc::new(CalledSlot::default());
         pool.calls.lock().open += 1;
         let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&woken);
@@ -3585,7 +3633,7 @@ mod store_ask_frame_tests {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0, "woken before any reply");
-        drop(OwnerCall { slot: Arc::clone(&slot), pool: Arc::downgrade(&pool), answered: false });
+        drop(OwnerCall::new(Arc::clone(&slot), &pool));
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(slot.ready());
         assert!(slot.wait().is_err_and(|error| error.to_string().contains("owner ended")));
@@ -3596,9 +3644,9 @@ mod store_ask_frame_tests {
     // A wake registered after the reply landed runs at once; a second reply does not replace the first.
     #[test]
     fn a_wake_registered_after_the_reply_runs_at_once_and_the_first_reply_stands() {
-        let slot = CallSlot::default();
-        slot.fill(Err(KernelError::Internal("first".to_string())));
-        slot.fill(Err(KernelError::Internal("second".to_string())));
+        let slot = CalledSlot::default();
+        slot.fill(Err(super::call::Down::Ended("first".to_string())));
+        slot.fill(Err(super::call::Down::Ended("second".to_string())));
         let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::clone(&woken);
         slot.when_ready(Box::new(move || seen.store(true, std::sync::atomic::Ordering::SeqCst)));
@@ -3613,7 +3661,7 @@ mod store_ask_frame_tests {
         let _ = kernel.viewer_owner("viewer");
         let pool = Arc::clone(kernel.owners.get().expect("the pool exists"));
         pool.calls.lock().waiting += 1;
-        let pending = PendingCall { slot: Arc::new(CallSlot::default()), pool: Arc::downgrade(&pool) };
+        let pending = PendingCall { slot: Arc::new(CalledSlot::default()), pool: Arc::downgrade(&pool) };
         assert_eq!(kernel.owner_call_counts(), (0, 1));
         drop(pending);
         assert_eq!(kernel.owner_call_counts(), (0, 0));

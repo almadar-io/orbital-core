@@ -5,13 +5,14 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use super::call::{CallSlot, Down, Landing, Tap};
 use super::resumable::DispatchOutcomes;
 use super::RuntimeKernel;
 use crate::resumable::{DispatchContinuation, DispatchError, IoRequest, StoreAsk};
 use crate::config::DispatchClock;
 use crate::store_driver::{reply_key, REPLY_EVENTS};
 use orbital_core_base::effect_types::Effect;
-use orbital_core_base::sync::{Condvar, Mutex};
+use orbital_core_base::sync::Mutex;
 use std::sync::Arc;
 
 /// A host without threads answers each read inside its own dispatch: no two are in flight, so nothing is shared.
@@ -41,45 +42,28 @@ fn reply_keys(outcomes: &DispatchOutcomes) -> Vec<&str> {
 }
 
 /// What a call's reply slot holds: the outcomes of the dispatch that replied (none when the work settled without a
-/// reply), or why the driver ended before it could reply.
-pub(crate) type CallReply = Result<DispatchOutcomes, String>;
+/// reply), or why the driver ended before it could reply. [`Down::Crashed`] and [`Down::Refused`] are the driver's pass
+/// failing, which ends the asking dispatch as it would have in place ([`driver_failure`]).
+pub(crate) type CallReply = Result<DispatchOutcomes, Down>;
 
-/// What a parked asker is woken by once its reply lands (P5-4): it puts the asker's rest back in its owner's mailbox.
-pub(crate) type Wake = Box<dyn FnOnce() + Send>;
+pub(crate) use super::call::Wake;
 
-/// Where one asker's reply lands; the first reply stands, and wakes the asker parked on it.
-#[derive(Default)]
-struct ReplySlot {
-    reply: Mutex<Option<CallReply>>,
-    ready: Condvar,
-    wake: Mutex<Option<Wake>>,
-}
-
-impl ReplySlot {
-    fn fill(&self, reply: CallReply) {
-        {
-            let mut held = self.reply.lock();
-            if held.is_some() {
-                return;
-            }
-            *held = Some(reply);
-            self.ready.notify_all();
-        }
-        let wake = self.wake.lock().take();
-        if let Some(wake) = wake {
-            wake();
-        }
+/// The error that ends the asking dispatch when `reply` says the driver's pass crashed or was refused.
+pub(crate) fn driver_failure(reply: &CallReply) -> Option<DispatchError> {
+    match reply {
+        Err(down @ (Down::Crashed(_) | Down::Refused(_))) => Some(DispatchError::Kernel(super::KernelError::Internal(down.to_string()))),
+        _ => None,
     }
 }
+
+type StoreSlot = CallSlot<DispatchOutcomes>;
 
 /// One asker's call: the key the driver's reply carries (for a follower, the read it shares) and its reply slot.
 #[derive(Clone)]
 pub(crate) struct StoreCall {
     key: String,
-    slot: Arc<ReplySlot>,
+    slot: Arc<StoreSlot>,
     follows: bool,
-    /// The error the leader's driver run ended with, which ends the asking dispatch as it would have in place.
-    failure: Arc<Mutex<Option<DispatchError>>>,
 }
 
 /// The first pass of a store ask's driver, run as the first message of the ask's frame mailbox (EXEC-STORE-4): every
@@ -110,30 +94,21 @@ impl StoreCall {
     }
 
     pub(crate) fn ready(&self) -> bool {
-        self.slot.reply.lock().is_some()
+        self.slot.ready()
     }
 
     pub(crate) fn reply(&self) -> Option<CallReply> {
-        self.slot.reply.lock().clone()
+        self.slot.reply()
     }
 
     /// Wait in place for the reply: for a caller that holds nothing the reply's producer needs.
     pub(crate) fn wait(&self) {
-        let mut reply = self.slot.reply.lock();
-        while reply.is_none() {
-            self.slot.ready.wait(&mut reply);
-        }
+        self.slot.wait_landed();
     }
 
-    /// Run `wake` once the reply has landed, at once when it already has; a later `wake` replaces an earlier one.
+    /// Run `wake` once the reply has landed, at once when it already has; every wake registered runs.
     pub(crate) fn when_ready(&self, wake: Wake) {
-        *self.slot.wake.lock() = Some(wake);
-        if self.ready() {
-            let wake = self.slot.wake.lock().take();
-            if let Some(wake) = wake {
-                wake();
-            }
-        }
+        self.slot.when_ready(wake);
     }
 
     /// A caller that cannot wait in place ends its own call with no reply; a reply that came first stands.
@@ -141,13 +116,9 @@ impl StoreCall {
         self.slot.fill(Ok(DispatchOutcomes::default()));
     }
 
-    /// The driver's run failed: set before the call lands, taken by the asker once its reply has come.
-    pub(crate) fn fail(&self, error: DispatchError) {
-        *self.failure.lock() = Some(error);
-    }
-
-    pub(crate) fn take_failure(&self) -> Option<DispatchError> {
-        self.failure.lock().take()
+    /// End this asker's call, and no other, for `down`; a reply that came first stands.
+    pub(crate) fn end(&self, down: Down) {
+        self.slot.fill(Err(down));
     }
 }
 
@@ -158,7 +129,7 @@ struct OpenCall {
     shares: bool,
     /// The asker's driver run has ended: from now on the call ends with no reply once its booked work has settled.
     parked: bool,
-    callers: Vec<Arc<ReplySlot>>,
+    callers: Vec<Arc<StoreSlot>>,
     /// The host keys of the driver's deferred asks booked for this call and not yet answered, once per booking.
     work: Vec<String>,
     /// When the call opened, by the kernel's dispatch clock.
@@ -175,7 +146,7 @@ impl Drop for OpenCall {
         }
         let message = format!("store driver {} ended before it replied to ask {}", self.driver, self.key);
         for slot in std::mem::take(&mut self.callers) {
-            slot.fill(Err(message.clone()));
+            slot.fill(Err(Down::Ended(message.clone())));
         }
     }
 }
@@ -183,7 +154,7 @@ impl Drop for OpenCall {
 /// The store calls in flight, by the key of the ask whose driver answers them; shared by every kernel of a program.
 /// Their ages read the kernel's dispatch clock (`None`: the wall clock).
 #[derive(Clone, Default)]
-pub(crate) struct StoreCalls(Arc<Mutex<Vec<OpenCall>>>, Option<DispatchClock>);
+pub(crate) struct StoreCalls(Arc<Mutex<Vec<OpenCall>>>, Option<DispatchClock>, Arc<Mutex<Option<Tap>>>);
 
 impl std::fmt::Debug for StoreCalls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -209,9 +180,24 @@ fn deliver(mut call: OpenCall, outcomes: &DispatchOutcomes) {
     }
 }
 
+fn end_callers(mut call: OpenCall, down: &Down) {
+    for slot in std::mem::take(&mut call.callers) {
+        slot.fill(Err(down.clone()));
+    }
+}
+
 impl StoreCalls {
     pub(crate) fn clocked(clock: Option<DispatchClock>) -> Self {
-        Self(Arc::default(), clock)
+        Self(Arc::default(), clock, Arc::default())
+    }
+
+    /// Record every call's landing on the schedule `tap` follows, as `call-landed:<ask key>`; `None` stops.
+    pub(crate) fn follow(&self, tap: Option<Tap>) {
+        *self.2.lock() = tap;
+    }
+
+    fn landing_of(&self, key: &str) -> Option<Landing> {
+        self.2.lock().clone().map(|tap| Landing { tap, label: key.to_string() })
     }
 
     fn now(&self) -> f64 {
@@ -255,12 +241,10 @@ impl StoreCalls {
             *open = kept;
             ended
         };
-        for mut call in ended {
+        for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its driver was registered again");
-            let message = format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key);
-            for slot in std::mem::take(&mut call.callers) {
-                slot.fill(Err(message.clone()));
-            }
+            let down = Down::Ended(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
+            end_callers(call, &down);
         }
     }
 
@@ -268,6 +252,7 @@ impl StoreCalls {
     /// of its own. A write stops every call reading an entity it writes from taking followers.
     pub(crate) fn call_for(&self, ask: &StoreAsk) -> StoreCall {
         let now = self.now();
+        let landing = self.landing_of(&ask.key);
         let mut open = self.0.lock();
         if let IoRequest::WriteRows { batch } = &ask.request {
             for call in open.iter_mut() {
@@ -282,23 +267,24 @@ impl StoreCalls {
                 .iter_mut()
                 .find(|call| call.shares && call.parked && call.driver == ask.driver && call.request == ask.request)
             {
-                let slot = Arc::new(ReplySlot::default());
+                let slot = Arc::new(StoreSlot::new(String::new(), landing));
                 call.callers.push(Arc::clone(&slot));
-                return StoreCall { key: call.key.clone(), slot, follows: true, failure: Arc::new(Mutex::new(None)) };
+                return StoreCall { key: call.key.clone(), slot, follows: true };
             }
         }
-        Self::open(&mut open, ask, shares, now)
+        Self::open(&mut open, ask, shares, now, landing)
     }
 
     /// A call that is never shared and stops no read from sharing: a seed, an index ensure, a resolve's read.
     pub(crate) fn own(&self, ask: &StoreAsk) -> StoreCall {
         let now = self.now();
+        let landing = self.landing_of(&ask.key);
         let mut open = self.0.lock();
-        Self::open(&mut open, ask, false, now)
+        Self::open(&mut open, ask, false, now, landing)
     }
 
-    fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, shares: bool, opened_ms: f64) -> StoreCall {
-        let slot = Arc::new(ReplySlot::default());
+    fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, shares: bool, opened_ms: f64, landing: Option<Landing>) -> StoreCall {
+        let slot = Arc::new(StoreSlot::new(String::new(), landing));
         open.push(OpenCall {
             key: ask.key.clone(),
             driver: ask.driver.clone(),
@@ -310,7 +296,7 @@ impl StoreCalls {
             opened_ms,
             reported: false,
         });
-        StoreCall { key: ask.key.clone(), slot, follows: false, failure: Arc::new(Mutex::new(None)) }
+        StoreCall { key: ask.key.clone(), slot, follows: false }
     }
 
     /// Every caller of `key` has `outcomes`: the driver replied in its own run, or failed (no reply).
@@ -321,6 +307,17 @@ impl StoreCalls {
         };
         if let Some(call) = landed {
             deliver(call, outcomes);
+        }
+    }
+
+    /// The driver's pass for call `key` failed, crashed or was refused: every caller of it ends for `down`.
+    pub(crate) fn fail_call(&self, key: &str, down: &Down) {
+        let failed = {
+            let mut open = self.0.lock();
+            open.iter().position(|call| call.key == key).map(|at| open.remove(at))
+        };
+        if let Some(call) = failed {
+            end_callers(call, down);
         }
     }
 

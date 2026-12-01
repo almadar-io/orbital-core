@@ -118,7 +118,7 @@ impl RuntimeKernel {
                 let reply = match driver {
                     None => match call.reply() {
                         Some(reply) => {
-                            if let Some(error) = call.take_failure() {
+                            if let Some(error) = crate::kernel::store_park::driver_failure(&reply) {
                                 self.observe_dispatch(&c.run, Some(error.to_string()));
                                 return Err(error);
                             }
@@ -164,7 +164,7 @@ impl RuntimeKernel {
                 let answered = StoreAsk { key: call.key().to_string(), ..ask.clone() };
                 let answer = match reply {
                     Ok(outcomes) => self.store_reply(&answered, &outcomes),
-                    Err(ended) => self.store_ended(&answered, ended),
+                    Err(ended) => self.store_ended(&answered, ended.to_string()),
                 };
                 if let Some(origin) = seed {
                     self.seed_landed(&ask, &answer, &origin);
@@ -528,12 +528,7 @@ impl RuntimeKernel {
                 signal.1.notify_all();
             }),
         );
-        let kind = if waits.iter().any(|wait| matches!(wait, ChildWait::Owner(_))) {
-            crate::kernel::scheduler::BlockKind::OwnerCall
-        } else {
-            crate::kernel::scheduler::BlockKind::StoreCall
-        };
-        let _blocked = crate::kernel::scheduler::Blocking::enter(kind);
+        let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::Call);
         let mut ready = woken.0.lock();
         while !*ready {
             woken.1.wait(&mut ready);
@@ -589,7 +584,7 @@ impl RuntimeKernel {
         match driven {
             Err(error) => {
                 tracing::debug!(ask = %call.key(), error = %error, "store-call: driver run failed");
-                self.fail_driver_pass(call, error);
+                self.fail_driver_pass(call, crate::kernel::call::Down::Crashed(error.to_string()));
             }
             Ok(outcomes) => {
                 let replied = super::store_park::carries_reply(call.key(), &outcomes);
@@ -603,11 +598,10 @@ impl RuntimeKernel {
         }
     }
 
-    /// A store ask's driver pass ended with `error` (it failed, crashed or was refused): the asker's dispatch fails with
-    /// it, its call lands with no reply and its frame ends.
-    pub(crate) fn fail_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, error: DispatchError) {
-        call.fail(error);
-        self.store_calls.land(call.key(), &DispatchOutcomes::default());
+    /// A store ask's driver pass ended for `down` (it failed, crashed or was refused): the asker's dispatch fails with
+    /// it, its call ends and its frame ends.
+    pub(crate) fn fail_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, down: crate::kernel::call::Down) {
+        self.store_calls.fail_call(call.key(), &down);
         self.end_store_frame(call.key());
     }
 

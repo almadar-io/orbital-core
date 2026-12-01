@@ -495,15 +495,18 @@ pub(crate) fn run_session(
         (Some(wanted), Some(waiting)) => Some(
             waiting
                 .wait(std::time::Duration::from_millis(wanted.timeout_ms))
-                .ok_or_else(|| {
-                    let value = orbital_core_base::json_value::value_to_json(&wanted.value);
-                    io(format!(
-                        "program/dispatch: no {} for {} {} within {} ms",
-                        wanted.events.join(" or "),
-                        wanted.field,
-                        value,
-                        wanted.timeout_ms
-                    ))
+                .map_err(|down| match down {
+                    super::call::Down::Timeout => {
+                        let value = orbital_core_base::json_value::value_to_json(&wanted.value);
+                        io(format!(
+                            "program/dispatch: no {} for {} {} within {} ms",
+                            wanted.events.join(" or "),
+                            wanted.field,
+                            value,
+                            wanted.timeout_ms
+                        ))
+                    }
+                    other => io(format!("program/dispatch: {other}")),
                 })?,
         ),
         _ => None,
@@ -2595,6 +2598,9 @@ impl RuntimeKernel {
         self.guest(handle, "program/close")?;
         if let Value::String(name) = handle {
             let closed = self.guests.write().remove(name.as_str());
+            if let Some(closed) = &closed {
+                closed.kernel.end_reply_waits(name.as_str());
+            }
             drop(closed);
         }
         self.settle_memory();

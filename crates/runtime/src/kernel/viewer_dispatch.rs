@@ -8,6 +8,9 @@ use super::{AskerGuard, KernelError, RuntimeKernel, SessionGuard};
 use crate::resumable::{DispatchError, DispatchOutcomes, Progress};
 use std::sync::Arc;
 
+pub use super::viewer_scope::ContextGuard;
+pub(crate) use super::viewer_scope::RunContext;
+
 /// Enters a host's per-thread state for one turn of a dispatch; what it returns is held for the turn and dropped after.
 pub type ThreadEntry = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
 
@@ -155,7 +158,7 @@ impl ViewerReply {
     pub fn wait(self) -> Reply {
         // Only a guest's opener's turn waits here on a scheduler thread (P-058): its slot goes to a spare meanwhile.
         let received = {
-            let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::GuestReply);
+            let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::Call);
             self.rx.recv()
         };
         match received {

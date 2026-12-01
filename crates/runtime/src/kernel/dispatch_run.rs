@@ -230,7 +230,7 @@ impl DispatchRun {
     }
 
     /// The reply slot of the call to another owner the run's seed in flight is parked on (P5-4).
-    pub(crate) fn parked_owner_call(&self) -> Option<&Arc<super::owners::CallSlot>> {
+    pub(crate) fn parked_owner_call(&self) -> Option<&Arc<super::owners::CalledSlot>> {
         match &self.seed.as_ref()?.stage {
             Stage::Released(cascade) | Stage::Main(cascade) => cascade.called.as_deref().map(super::owners::PendingCall::slot),
             _ => None,

@@ -201,6 +201,96 @@ fn fetch_dispatch_allocation_count_is_pinned() {
 // 184 -> 185: +1, unattributed. Measured 2026-10-29: `OirType::erased()` is not on the dispatch path (same count with a per-call allocating or a shared name), so the earlier attribution to it was wrong.
 const PINNED_FETCH: usize = 185;
 
+/// Allocations and bytes `f` allocates, freed or not.
+fn count_bytes<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
+    let before = alloc_meter::totals();
+    let r = f();
+    let after = alloc_meter::totals();
+    (after.allocs - before.allocs, after.bytes - before.bytes, r)
+}
+
+/// What a dispatch's outcomes did, comparable across the two engines: each stepped trait, its states and what its
+/// effects returned.
+fn outcome_shape(outcomes: &[(String, orbital_core_runtime::process_result::ProcessEventResult)]) -> Vec<serde_json::Value> {
+    outcomes
+        .iter()
+        .map(|(name, step)| {
+            let returned: Vec<serde_json::Value> = step.effect_results.iter().map(|er| er.return_value.as_ref().map(orbital_core_base::json_value::value_to_json).unwrap_or(serde_json::Value::Null)).collect();
+            json!([name, step.previous_state, step.new_state, step.executed, returned])
+        })
+        .collect()
+}
+
+/// One workload's second dispatch, measured once through `dispatch` (straight-through) and once through
+/// `start_dispatch` driven by `drive_blocking` (resumable), each on a fresh kernel warmed by a first dispatch; prints
+/// both and asserts only that they did the same. Answers the asks the measured resumable dispatch made.
+fn engine_pair(workload: &str, kernel: impl Fn() -> (RuntimeKernel, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
+    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoRequest};
+    let payload = || from_json_value::<Value>(&body).unwrap();
+    let (straight_kernel, _) = kernel();
+    straight_kernel.dispatch(trait_name, None, event, payload()).unwrap();
+    let p = payload();
+    let (allocs, bytes, straight) = count_bytes(|| straight_kernel.dispatch(trait_name, None, event, p).unwrap());
+    println!("ENGINE_PAIR_STRAIGHT {workload} allocs={allocs} bytes={bytes}");
+    let (resumable_kernel, store) = kernel();
+    let asks = std::cell::Cell::new(0usize);
+    let answer = |request: &IoRequest| {
+        asks.set(asks.get() + 1);
+        BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
+    };
+    let resumed = |p: Value| {
+        let started = resumable_kernel.start_dispatch(trait_name, None, event, p, None, None).unwrap();
+        drive_blocking(&resumable_kernel, started, &answer).unwrap()
+    };
+    resumed(payload());
+    asks.set(0);
+    let p = payload();
+    let (allocs, bytes, resumable) = count_bytes(|| resumed(p));
+    println!("ENGINE_PAIR_RESUMABLE {workload} allocs={allocs} bytes={bytes} asks={}", asks.get());
+    assert_eq!(outcome_shape(&straight), outcome_shape(&resumable), "the two engines did different work on {workload}");
+    asks.get()
+}
+
+/// The fetch workload of [`fetch_dispatch_allocation_count_is_pinned`]: `PINNED_FETCH`'s kernel, seeded alike.
+fn fetch_kernel() -> (RuntimeKernel, Arc<dyn EntitySource>) {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    k.register_schema(fetch_schema()).unwrap();
+    for i in 0..50 {
+        let row = from_json_value::<Value>(&json!({
+            "id": format!("t{i}"), "title": format!("T{i}"),
+            "status": if i % 2 == 0 { "open" } else { "closed" }, "owner": "u1"
+        }))
+        .unwrap();
+        cache.write("Ticket", &format!("t{i}"), &row).unwrap();
+    }
+    (k, cache as Arc<dyn EntitySource>)
+}
+
+/// Design section F.1: the fetch workload through the straight-through and the resumable engine, paired.
+#[test]
+fn engine_pair_fetch_allocations() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    engine_pair("fetch", fetch_kernel, "Tickets", "LIST", serde_json::Value::Null);
+}
+
+/// The cascade workload of [`a_long_cascade_retains_linear_memory_per_step`] (a self-emitting counter), its rows in the
+/// kernel's own memory so it makes no ask.
+fn cascade_kernel() -> (RuntimeKernel, Arc<dyn EntitySource>) {
+    let cache = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), KernelConfig { runtime_rows_in_kernel: true, ..Default::default() });
+    k.register_schema(counter_schema()).unwrap();
+    (k, cache)
+}
+
+/// Design section F.1: a cascade with no asks through the straight-through and the resumable engine, paired.
+#[test]
+fn engine_pair_cascade_allocations() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let asks = engine_pair("cascade", cascade_kernel, "Counter", "TICK", json!({ "left": 300 }));
+    assert_eq!(asks, 0, "the cascade workload made asks");
+}
+
 #[test]
 fn read_access_allocation_count_is_pinned() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

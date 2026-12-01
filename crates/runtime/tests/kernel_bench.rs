@@ -130,6 +130,19 @@ fn bare_step() {
     bench("bare_step", |_| step_on(&kernel, &store, "Step", "STEP", &body));
 }
 
+/// `bare_step` through the straight-through `dispatch` instead of `start_dispatch` driven to its end (design F.1).
+#[test]
+#[ignore = "G-ORBITAL-CORE-259: benchmark, run by name"]
+fn bare_step_straight() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = kernel_over(store, step_program());
+    let body = payload(json!({ "q": "kernel" }));
+    bench("bare_step_straight", |_| {
+        kernel.dispatch("Step", None, "STEP", body.clone()).unwrap();
+    });
+}
+
 #[test]
 #[ignore = "G-ORBITAL-CORE-259: benchmark, run by name"]
 fn bare_cascade() {

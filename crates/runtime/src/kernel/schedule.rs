@@ -199,6 +199,7 @@ impl RuntimeKernel {
     /// program runs its owners on follow it too, as `scheduler-<n>`.
     pub fn follow_schedule(&self, schedule: Arc<Schedule>, label: &str) {
         *self.schedule.write() = Some((schedule.clone(), label.to_string()));
+        self.store_calls.follow(self.schedule_tap());
         self.schedulers_follow(&schedule);
     }
 
@@ -227,10 +228,28 @@ impl RuntimeKernel {
 
     /// Record `<label>:<point>` in the schedule this kernel follows, without stopping there.
     pub(crate) fn schedule_note(&self, point: &str) {
-        let followed = self.schedule.read().clone();
-        if let Some((schedule, label)) = followed {
-            schedule.note(format!("{label}:{point}"));
+        if let Some(tap) = self.schedule_tap() {
+            tap.note(point);
         }
+    }
+
+    /// The means to record points in the schedule this kernel follows, for a call slot that lands on another thread;
+    /// `None` when it follows none.
+    pub(crate) fn schedule_tap(&self) -> Option<ScheduleTap> {
+        self.schedule.read().clone().map(|(schedule, label)| ScheduleTap { schedule, label })
+    }
+}
+
+/// A followed schedule and the label its kernel goes by there.
+#[derive(Clone)]
+pub(crate) struct ScheduleTap {
+    schedule: Arc<Schedule>,
+    label: String,
+}
+
+impl ScheduleTap {
+    pub(crate) fn note(&self, point: &str) {
+        self.schedule.note(format!("{}:{point}", self.label));
     }
 }
 

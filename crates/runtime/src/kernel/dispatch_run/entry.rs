@@ -766,20 +766,14 @@ impl RuntimeKernel {
                                 crate::kernel::owners::stash_parked_session_turn(session);
                                 return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                             }
-                            {
-                                let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
-                                call.wait();
-                            }
+                            call.wait();
                             lane = self.lane.enter(None)?;
                         } else if self.owner_index.is_some() {
                             // A driver's work steps on its frame's row kernel, whose lane and the program's this nested
                             // dispatch does not hold (else the pass ran here, `send_driver_pass`).
                             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                             self.schedule_point("reply-wait");
-                            {
-                                let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::StoreCall);
-                                call.wait();
-                            }
+                            call.wait();
                         } else {
                             // Nested in place on the program's kernel, it holds the lane the reply needs (owner 2026-11-30 night, Q2).
                             let edge = Self::nested_store_crossing(&parked, call.key());
@@ -818,9 +812,10 @@ impl RuntimeKernel {
                 if let Some(asks) = continuation.run.context.take_asks() {
                     asks.resumed();
                 }
-                let program_step = continuation.run.program
-                    || continuation.run.seed.as_ref().is_some_and(|seed| seed.program || (seed.tick.is_some() && continuation.run.context.session().is_none()));
-                let asks = self.hold_ask_identities(continuation.run.context.identity(), program_step, &requests);
+                let viewerless_tick = continuation.run.seed.as_ref().is_some_and(|seed| seed.tick.is_some()) && continuation.run.context.session().is_none();
+                let seam = continuation.run.program || viewerless_tick;
+                let program_step = seam || continuation.run.seed.as_ref().is_some_and(|seed| seed.program);
+                let asks = self.hold_ask_context(&continuation.run.context, program_step, seam, &requests);
                 continuation.run.context.hold_asks(asks);
                 Ok(Progress::Await {
                     continuation,
@@ -1385,7 +1380,12 @@ mod dispatch_context_tests {
     }
 
     /// Answer the parked dispatch's asks from the calling thread until it ends.
-    fn finish(kernel: &RuntimeKernel, store: &Store, (mut continuation, mut requests): Parked) {
+    fn finish(kernel: &RuntimeKernel, store: &Store, parked: Parked) {
+        finished(kernel, store, parked);
+    }
+
+    /// [`finish`], answering what the dispatch's steps did.
+    fn finished(kernel: &RuntimeKernel, store: &Store, (mut continuation, mut requests): Parked) -> DispatchOutcomes {
         loop {
             let replies = requests
                 .iter()
@@ -1398,7 +1398,7 @@ mod dispatch_context_tests {
                 })
                 .collect();
             match kernel.resume(continuation, replies).expect("resumed") {
-                Progress::Done(_) => return,
+                Progress::Done(outcomes) => return outcomes,
                 Progress::Await { continuation: next, requests: more } => {
                     continuation = next;
                     requests = more;
@@ -1533,6 +1533,138 @@ mod dispatch_context_tests {
         .join()
         .unwrap();
         assert_eq!(driven_detached(&seen), vec![false]);
+    }
+
+    /// `Page`'s `GO` reads `@user.id`, `@locale` and `@currentTheme` before and after an ask it parks on, then `Echo`
+    /// reads them in a later step of the same dispatch; `LOOK` reads them in a dispatch of its own.
+    fn presenting_page() -> (Arc<RuntimeKernel>, Store) {
+        let reads = |when: &str| {
+            json!([["set", format!("@entity.{when}User"), "@user.id"], ["set", format!("@entity.{when}Locale"), "@locale"], ["set", format!("@entity.{when}Theme"), "@currentTheme"]])
+        };
+        let fields: Vec<serde_json::Value> = std::iter::once(json!({ "name": "id", "type": "string" }))
+            .chain(["before", "after", "later", "seen"].iter().flat_map(|when| {
+                ["User", "Locale", "Theme"].map(|what| json!({ "name": format!("{when}{what}"), "type": "string" }))
+            }))
+            .collect();
+        let mut go: Vec<serde_json::Value> = reads("before").as_array().unwrap().clone();
+        go.push(json!(["call-service", "svc", "work", {}]));
+        go.extend(reads("after").as_array().unwrap().iter().cloned());
+        go.push(json!(["emit", "NEXT", {}]));
+        let schema = from_json_value(&json!({ "name": "presenting", "typeContractVersion": 1, "locales": ["en", "ar"], "orbitals": [{
+            "name": "Home",
+            "entity": { "name": "View", "persistence": "runtime", "fields": fields },
+            "traits": [
+                { "name": "Page", "linkedEntity": "View", "emits": [{ "event": "NEXT", "scope": "external" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }], "transitions": [
+                      { "from": "idle", "to": "asked", "event": "GO", "effects": go },
+                      { "from": "asked", "to": "asked", "event": "LOOK", "effects": reads("seen") }] } },
+                { "name": "Echo", "linkedEntity": "View",
+                  "listens": [{ "event": "NEXT", "triggers": "NEXT", "source": { "kind": "orbital", "orbital": "Home", "trait": "Page" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "NEXT", "effects": reads("later") }] } }],
+            "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Page" }, { "ref": "Echo" }] }] }] }))
+        .unwrap();
+        let config = crate::config::KernelConfig {
+            service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+            ..Default::default()
+        };
+        let store = Arc::new(InMemoryEntityCache::new()) as Store;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        kernel.register_schema(schema).unwrap();
+        (kernel, store)
+    }
+
+    /// `ana` is signed in as `user` and bound to `locale` and `theme`, as committed `identity/sign-in`, `locale/set` and
+    /// `theme/set` steps of another of her dispatches leave her session.
+    fn bind_ana(kernel: &RuntimeKernel, user: &str, locale: &str, theme: &str) {
+        let _session = kernel.enter_session("ana");
+        kernel.bind_test_identity(from_json_value(&json!({ "id": user })).unwrap());
+        kernel.sessions.locales.write().insert("ana".to_string(), Arc::from(locale));
+        kernel.sessions.themes.write().insert("ana".to_string(), Arc::from(theme));
+    }
+
+    /// `GO` started in `ana`'s session and parked on its call, its store reads answered on the way.
+    fn parked_go_at_its_call(kernel: &RuntimeKernel, store: &Store) -> Parked {
+        let (mut continuation, mut requests) = parked_go(kernel);
+        while !requests.iter().any(|pending| matches!(pending.request, IoRequest::CallService { .. })) {
+            let replies = requests
+                .iter()
+                .map(|pending| IoReply { id: pending.id, answer: BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(&pending.request) })
+                .collect();
+            match kernel.resume(continuation, replies).expect("resumed") {
+                Progress::Await { continuation: next, requests: more } => {
+                    continuation = next;
+                    requests = more;
+                }
+                Progress::Done(_) => panic!("GO ended before its call"),
+            }
+        }
+        (continuation, requests)
+    }
+
+    /// What the last executed step of `trait_name` read into `{when}User`, `{when}Locale` and `{when}Theme`.
+    fn read_as(outcomes: &DispatchOutcomes, trait_name: &str, when: &str) -> [Option<String>; 3] {
+        let entity = outcomes
+            .iter()
+            .rev()
+            .find(|(name, result)| name == trait_name && result.executed)
+            .and_then(|(_, result)| serde_json::to_value(result.entity_data.to_value()).ok());
+        ["User", "Locale", "Theme"].map(|what| entity.as_ref().and_then(|e| e.get(format!("{when}{what}"))?.as_str().map(str::to_string)))
+    }
+
+    fn look(kernel: &RuntimeKernel) -> [Option<String>; 3] {
+        let _session = kernel.enter_session("ana");
+        read_as(&kernel.dispatch("Page", None, "LOOK", Value::Null).unwrap(), "Page", "seen")
+    }
+
+    fn reading(user: &str, locale: &str, theme: &str) -> [Option<String>; 3] {
+        [Some(user.to_string()), Some(locale.to_string()), Some(theme.to_string())]
+    }
+
+    /// EXEC-SEED-1 with EXEC-FIELD-3: a dispatch reads one viewer locale, stamped when it starts, in every step, as it
+    /// reads one `@user`; a `locale/set` and a sign-in its session committed meanwhile reach only later dispatches.
+    #[test]
+    fn a_dispatch_resumed_after_its_session_set_a_new_locale_reads_the_locale_it_started_with() {
+        let (kernel, store) = presenting_page();
+        bind_ana(&kernel, "u1", "en", "clay-light");
+        let parked = parked_go_at_its_call(&kernel, &store);
+        bind_ana(&kernel, "u2", "ar", "clay-light");
+        let outcomes = finished(&kernel, &store, parked);
+        assert_eq!(look(&kernel), reading("u2", "ar", "clay-light"), "control: a dispatch started after the change reads it");
+        for (trait_name, when) in [("Page", "before"), ("Page", "after"), ("Echo", "later")] {
+            let [user, locale, _] = read_as(&outcomes, trait_name, when);
+            assert_eq!(user.as_deref(), Some("u1"), "control: {trait_name}'s {when} step read the session's new identity");
+            assert_eq!(locale.as_deref(), Some("en"), "{trait_name}'s {when} step read the locale the session set after the dispatch started");
+        }
+    }
+
+    /// No rule says when a dispatch reads `@currentTheme`; pinned as one theme for the dispatch's whole life, as its
+    /// `@user` (EXEC-FIELD-3) and its locale (EXEC-SEED-1) are, so a parked dispatch never paints in two themes.
+    #[test]
+    fn a_dispatch_resumed_after_its_session_set_a_new_theme_reads_the_theme_it_started_with() {
+        let (kernel, store) = presenting_page();
+        bind_ana(&kernel, "u1", "en", "clay-light");
+        let parked = parked_go_at_its_call(&kernel, &store);
+        bind_ana(&kernel, "u2", "en", "clay-dark");
+        let outcomes = finished(&kernel, &store, parked);
+        assert_eq!(look(&kernel), reading("u2", "en", "clay-dark"), "control: a dispatch started after the change reads it");
+        for (trait_name, when) in [("Page", "before"), ("Page", "after"), ("Echo", "later")] {
+            let [user, _, theme] = read_as(&outcomes, trait_name, when);
+            assert_eq!(user.as_deref(), Some("u1"), "control: {trait_name}'s {when} step read the session's new identity");
+            assert_eq!(theme.as_deref(), Some("clay-light"), "{trait_name}'s {when} step read the theme the session set after the dispatch started");
+        }
+    }
+
+    #[test]
+    fn control_a_dispatch_resumed_with_no_presentation_change_reads_one_user_locale_and_theme() {
+        let (kernel, store) = presenting_page();
+        bind_ana(&kernel, "u1", "en", "clay-light");
+        let parked = parked_go_at_its_call(&kernel, &store);
+        let outcomes = finished(&kernel, &store, parked);
+        for (trait_name, when) in [("Page", "before"), ("Page", "after"), ("Echo", "later")] {
+            assert_eq!(read_as(&outcomes, trait_name, when), reading("u1", "en", "clay-light"), "{trait_name} {when}");
+        }
+        assert_eq!(look(&kernel), reading("u1", "en", "clay-light"));
     }
 }
 
