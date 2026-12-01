@@ -796,3 +796,26 @@ impl RuntimeKernel {
         Ok(())
     }
 }
+
+impl RuntimeKernel {
+    /// The kernel's policy for an `os/fetch`: the url must be text and its origin one the asking orbital's own program
+    /// declares in `egress`. An ask no orbital makes is held to the union the deployment unit declares.
+    /// `None` lets the host perform the fetch.
+    pub(super) fn fetch_refusal(&self, op: orbital_core_base::os::OsOp, args: &[Value], orbital: Option<&str>) -> Option<orbital_core_base::os::OsError> {
+        let Some(Value::String(url)) = args.get(1) else {
+            return Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Invalid, format!("{}: the url must be text", op.name())));
+        };
+        let own = orbital.and_then(|name| {
+            let schemas = self.registry.schemas.read();
+            schemas.values().find(|program| program.orbitals.iter().any(|o| o.name == name)).cloned()
+        });
+        let allowed = match own {
+            Some(program) => orbital_core_base::http_wire::origin_allowed(url, program.egress.as_deref().unwrap_or(&[])),
+            None => orbital_core_base::http_wire::origin_allowed(url, &self.grants.egress.read()),
+        };
+        if allowed {
+            return None;
+        }
+        Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Denied, format!("{}: {url} is not an origin the program declares in egress", op.name())))
+    }
+}

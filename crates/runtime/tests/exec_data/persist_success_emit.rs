@@ -27,7 +27,10 @@ fn kernel() -> RuntimeKernel {
                         arm("DELETE", json!([["persist", "delete", "Note", "n1", emit]])),
                         arm("DELETE_PICKED", json!([["persist", "delete", "Note", "@payload.id", emit]])),
                         arm("SILENT", json!([["persist", "create", "Note", { "id": "n2", "title": "quiet" }]])),
-                        arm("ANON", json!([["persist", "create", "Note", { "title": "no id" }, emit]]))
+                        arm("ANON", json!([["persist", "create", "Note", { "title": "no id" }, emit]])),
+                        arm("UPDATE_B", json!([["persist", "update", "Note", { "id": "n1", "title": "second" }, { "emit": { "success": "SAVED", "failure": "SAVE_FAILED" }, "before": true }]])),
+                        arm("DELETE_B", json!([["persist", "delete", "Note", "n1", { "emit": { "success": "SAVED", "failure": "SAVE_FAILED" }, "before": true }]])),
+                        arm("CREATE_B", json!([["persist", "create", "Note", { "id": "n3", "title": "new" }, { "emit": { "success": "SAVED", "failure": "SAVE_FAILED" }, "before": true }]]))
                     ]
                 }
             }]
@@ -233,3 +236,39 @@ fn a_delete_by_a_bound_id_fires_success_with_that_id() {
     assert!(emits.contains(&("SAVED".to_string(), json!({ "id": "n1", "deleted": true }))), "{emits:?}");
 }
 
+
+// G-CROSS-928: a persist declaring `before: true` hands its success `{ data, before }`, the row as it was.
+#[test]
+fn an_update_declaring_before_fires_success_with_the_row_and_the_row_as_it_was() {
+    let k = kernel();
+    send(&k, "CREATE");
+    let out = send(&k, "UPDATE_B");
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].1["data"]["title"], json!("second"));
+    assert_eq!(out[0].1["before"]["title"], json!("first"));
+}
+
+#[test]
+fn a_delete_declaring_before_fires_its_tombstone_and_the_deleted_row() {
+    let k = kernel();
+    send(&k, "CREATE");
+    let out = send(&k, "DELETE_B");
+    assert_eq!(out[0].1["data"], json!({ "id": "n1", "deleted": true }));
+    assert_eq!(out[0].1["before"]["title"], json!("first"));
+}
+
+#[test]
+fn a_create_declaring_before_has_no_row_before_it() {
+    let out = send(&kernel(), "CREATE_B");
+    assert_eq!(out[0].1["data"]["title"], json!("new"));
+    assert!(out[0].1.get("before").is_none(), "{:?}", out[0].1);
+}
+
+#[test]
+fn control_an_update_without_before_still_fires_the_row_flat() {
+    let k = kernel();
+    send(&k, "CREATE");
+    let out = send(&k, "UPDATE");
+    assert_eq!(out[0].1["title"], json!("second"));
+    assert!(out[0].1.get("before").is_none());
+}

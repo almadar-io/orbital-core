@@ -216,6 +216,7 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         .and_then(|a| a.as_object())
         .and_then(|o| o.get("where"))
         .map(|w| Value::from(w.clone()));
+    let before = crate::emit_contract::persist_declares_before(args);
     Some(Effect::Persist {
         operation,
         entity_type,
@@ -223,6 +224,7 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         id,
         emit,
         guard,
+        before,
     })
 }
 

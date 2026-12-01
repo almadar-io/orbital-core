@@ -13,5 +13,6 @@ mod http_retry_partial;
 mod quote_codec;
 mod theme_tokens_fixture;
 mod translation_groups;
+mod user_relation_binding;
 mod value_source_plan;
 mod wire_format_roundtrip;

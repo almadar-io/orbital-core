@@ -89,11 +89,25 @@ pub enum CallVariant<'a> {
     StdinStream,
     /// `persist`'s literal action keyword (`create`, `update`, `delete`, ...).
     PersistAction(&'a str),
+    /// A single `persist` declaring `before: true`: its success carries the outcome and the row as it was.
+    PersistBefore(&'a str),
 }
 
 /// `persist delete` hands back the deleted row's id plus a tombstone flag —
 /// never the row.
 pub const PERSIST_DELETE_FIELDS: &[&str] = &["id", "deleted"];
+
+/// `persist … { before: true }` hands back `{ data, before }`: the outcome (`persist delete`'s `{ id, deleted }`,
+/// else the row) and the row as it was, absent when there was none.
+pub const PERSIST_BEFORE_FIELDS: &[&str] = &["data", "before"];
+
+/// Whether a `persist` call's trailing options object declares `before: true`.
+pub fn persist_declares_before(args: &[crate::schema::sexpr::SExpression]) -> bool {
+    args.last()
+        .and_then(|a| a.as_object())
+        .and_then(|o| o.get("before"))
+        .is_some_and(|b| matches!(b, crate::schema::sexpr::SExpression::Bool(true)))
+}
 
 /// `fetch` wraps its rows: authors read `?data`, and `totalCount` is
 /// the pre-pagination count so a paginating consumer needs no second call.
@@ -374,6 +388,7 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
             CallVariant::PersistAction("create" | "upsert" | "update") => ProducedPayload::EntityRow,
             CallVariant::PersistAction("delete") => ProducedPayload::Fields(PERSIST_DELETE_FIELDS),
             CallVariant::PersistAction("batch") => ProducedPayload::Fields(PERSIST_BATCH_FIELDS),
+            CallVariant::PersistBefore("create" | "upsert" | "update" | "delete") => ProducedPayload::Fields(PERSIST_BEFORE_FIELDS),
             _ => ProducedPayload::Opaque,
         },
         "fetch" => ProducedPayload::Fields(FETCH_WRAPPER_FIELDS),
@@ -666,6 +681,14 @@ mod tests {
             success_payload("persist", CallVariant::PersistAction("update")),
             ProducedPayload::EntityRow
         );
+    }
+
+    #[test]
+    fn a_persist_declaring_before_emits_the_outcome_and_the_row_as_it_was() {
+        for action in ["create", "upsert", "update", "delete"] {
+            assert_eq!(success_payload("persist", CallVariant::PersistBefore(action)), ProducedPayload::Fields(PERSIST_BEFORE_FIELDS));
+        }
+        assert_eq!(success_payload("persist", CallVariant::PersistBefore("batch")), ProducedPayload::Opaque, "control: a batch has no single row");
     }
 
     #[test]

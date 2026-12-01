@@ -67,7 +67,8 @@ impl EffectExecutor {
                 id,
                 emit: _,
                 guard,
-            } => self.do_persist(*operation, entity_type, data, id.as_deref(), guard.as_ref(), ctx),
+                before,
+            } => self.do_persist(*operation, entity_type, data, id.as_deref(), guard.as_ref(), *before, ctx),
             Effect::PersistBatch { ops, emit: _ } => self.do_persist_batch(ops, ctx),
             Effect::Fetch {
                 entity_type,

@@ -10,6 +10,7 @@ impl EffectExecutor {
         data: &Value,
         id: Option<&str>,
         guard: Option<&Value>,
+        before: bool,
         ctx: &BindingContext,
     ) -> EffectResult {
         let effect = Effect::Persist {
@@ -19,6 +20,7 @@ impl EffectExecutor {
             id: id.map(|s| s.to_string()),
             emit: None,
             guard: guard.cloned(),
+            before,
         };
 
         if self.persistence.is_some() {
@@ -464,6 +466,30 @@ impl EffectExecutor {
     }
 
     /// The string id an incoming row names, when it names one.
+    /// A `before: true` persist's outcome: `{ data, before }`, `data` the row written (a delete's `{ id, deleted }`) and
+    /// `before` the row as it was, absent when there was none.
+    pub(super) fn with_before(operation: PersistOperation, value: Value, prior: Option<(String, Value)>, id: Option<&str>, ctx: &BindingContext) -> Value {
+        let mut out = ValueMap::default();
+        let data = match operation {
+            PersistOperation::Delete => {
+                let mut gone = ValueMap::default();
+                let key = prior.as_ref().map(|(key, _)| Value::string(key.clone()))
+                    .or_else(|| id.map(|id| ctx.resolve_data(&Value::string(id.to_string())).into_owned()));
+                if let Some(key) = key {
+                    gone.insert("id".into(), key);
+                }
+                gone.insert("deleted".into(), Value::Bool(true));
+                Value::object(gone)
+            }
+            _ => value,
+        };
+        out.insert("data".into(), data);
+        if let Some((_, row)) = prior.filter(|(_, row)| !row.is_null()) {
+            out.insert("before".into(), row);
+        }
+        Value::object(out)
+    }
+
     pub(super) fn row_id_of(data: &Value) -> Option<&str> {
         data.as_object()
             .and_then(|o| o.get("id"))
@@ -593,6 +619,17 @@ impl EffectExecutor {
             };
             let resolved_data = &data;
             let policy = scope.policy.as_ref();
+            let wants_before = matches!(effect, Effect::Persist { before: true, .. });
+            let before_key = match (wants_before, operation) {
+                (false, _) => None,
+                (true, PersistOperation::Update) => self.resolve_update_id(id, resolved_data, ctx).ok(),
+                (true, PersistOperation::Delete) => self.resolve_id(id, ctx).ok(),
+                (true, PersistOperation::Upsert) => Self::row_id_of(resolved_data).map(str::to_string),
+                (true, _) => None,
+            };
+            let prior = before_key
+                .filter(|key| !key.is_empty())
+                .and_then(|key| persistence.read(entity_type, &key).ok().map(|row| (key, row)));
 
             let mut code: Option<ServerEffectCode> = None;
             let row_where = match Self::row_where(&effect, ctx, &scope.declared_required) {
@@ -713,6 +750,7 @@ impl EffectExecutor {
             match result {
                 Ok(value) => {
                     info!(entity_type = entity_type, operation = ?operation, "Persist effect executed");
+                    let value = if wants_before { Self::with_before(operation, value, prior, id, ctx) } else { value };
                     EffectResult::executed_with_value(effect, value)
                 }
                 Err(e) => {

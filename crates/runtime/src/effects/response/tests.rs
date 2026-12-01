@@ -320,6 +320,7 @@ fn persist_create(rows: usize) -> Effect {
         id: Some("u0".to_string()),
         emit: None,
         guard: None,
+        before: false,
     }
 }
 
@@ -473,6 +474,7 @@ fn delete_contact() -> Effect {
         id: Some("c1".to_string()),
         emit: None,
         guard: None,
+        before: false,
     }
 }
 

@@ -152,6 +152,7 @@ fn test_persist_server_only() {
         id: None,
         emit: None,
         guard: None,
+        before: false,
     };
 
     // Server executes
@@ -181,6 +182,7 @@ fn persist_effect(operation: PersistOperation, data: Value) -> Effect {
         id: None,
         emit: None,
         guard: None,
+        before: false,
     }
 }
 
@@ -284,6 +286,7 @@ fn test_persist_update_data_carries_its_own_id_with_trailing_emit_options() {
         id: None,
         emit: None,
         guard: None,
+        before: false,
     };
 
     let result = executor.execute(&effect, &BindingContext::new());
@@ -396,6 +399,7 @@ fn test_persist_data_that_fails_to_evaluate_fails_the_persist_and_writes_nothing
         id: None,
         emit: None,
         guard: None,
+        before: false,
     };
 
     let failed = executor.execute(&update(3), &BindingContext::new());
@@ -476,6 +480,7 @@ fn test_persist_denied_delete_is_failed_not_executed() {
         id: Some("note-1".to_string()),
         emit: None,
         guard: None,
+        before: false,
     };
 
     let result = executor.execute(&effect, &ctx);
@@ -976,6 +981,7 @@ mod derived_fields {
             id: id.map(str::to_string),
             emit: None,
             guard: None,
+            before: false,
         }
     }
 
@@ -1919,6 +1925,7 @@ mod field_updates {
             id: Some("u1".to_string()),
             emit: None,
             guard: None,
+            before: false,
         }
     }
 
@@ -2022,6 +2029,7 @@ mod field_updates {
             id: None,
             emit: None,
             guard: None,
+            before: false,
         };
         let refused = executor.execute(&upsert, &viewer("u1", "member"));
         assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
@@ -2036,6 +2044,7 @@ mod field_updates {
             id: None,
             emit: None,
             guard: None,
+            before: false,
         };
         assert!(executor.execute(&same, &viewer("u1", "member")).is_executed(), "control: an upsert that keeps every ruled field passes");
     }
@@ -2061,6 +2070,7 @@ mod field_updates {
             id: None,
             emit: None,
             guard: None,
+            before: false,
         }
     }
 
@@ -2078,6 +2088,7 @@ mod field_updates {
             id: None,
             emit: None,
             guard: None,
+            before: false,
         };
         let refused = executor.execute(&upsert, &viewer("u1", "admin"));
         assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
@@ -2180,7 +2191,7 @@ mod declared_defaults {
     }
 
     fn persist(operation: PersistOperation, entity: &str, id: Option<&str>, data: serde_json::Value) -> Effect {
-        Effect::Persist { operation, entity_type: entity.to_string(), data: v(data), id: id.map(str::to_string), emit: None, guard: None }
+        Effect::Persist { operation, entity_type: entity.to_string(), data: v(data), id: id.map(str::to_string), emit: None, guard: None, before: false }
     }
 
     fn stored(persistence: &InMemoryPersistence, entity: &str, id: &str) -> serde_json::Value {
@@ -2278,7 +2289,7 @@ mod stamps {
     }
 
     fn persist(operation: PersistOperation, id: Option<&str>, data: serde_json::Value) -> Effect {
-        Effect::Persist { operation, entity_type: "Pref".to_string(), data: v(data), id: id.map(str::to_string), emit: None, guard: None }
+        Effect::Persist { operation, entity_type: "Pref".to_string(), data: v(data), id: id.map(str::to_string), emit: None, guard: None, before: false }
     }
 
     fn stored(persistence: &InMemoryPersistence, id: &str) -> serde_json::Value {
