@@ -30,3 +30,4 @@ mod completion_calls;
 mod mount_sessions;
 mod row_calls;
 mod child_calls;
+mod program_dispatches;

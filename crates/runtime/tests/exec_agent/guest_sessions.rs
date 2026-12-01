@@ -3858,3 +3858,135 @@ mod guest_step_budget {
         assert!(refused.contains("`stepBudget`"), "{refused}");
     }
 }
+
+// EXEC-FIELD-4 inside a guest: the opener's program step is the opener's, so a guest session's signed-out viewer is
+// refused a write no `@create anyone` opens, while the guest's own program step may write.
+mod guest_anonymous_writes {
+    use super::*;
+
+    fn roster_guest() -> serde_json::Value {
+        let writes = |event: &str, entity: &str| {
+            json!({ "from": "idle", "to": "idle", "event": event, "effects": [
+                ["persist", "create", entity, { "body": "hi" }, { "emit": { "success": "WROTE", "failure": "NOT_WRITTEN" } }]
+            ] })
+        };
+        let outcomes = || json!([
+            { "from": "idle", "to": "wrote", "event": "WROTE" },
+            { "from": "idle", "to": "refused", "event": "NOT_WRITTEN" }
+        ]);
+        let mut composer = vec![writes("ADD_NOTE", "Note"), writes("ADD_TICKET", "Ticket")];
+        composer.extend(outcomes().as_array().unwrap().iter().cloned());
+        let mut booter = vec![writes("SEED", "Note")];
+        booter.extend(outcomes().as_array().unwrap().iter().cloned());
+        let states = json!([{ "name": "idle", "isInitial": true }, { "name": "wrote" }, { "name": "refused" }]);
+        json!({
+            "name": "Roster", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                            "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] },
+                "auxiliaryEntities": [
+                    { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "access_waivers": { "create_anyone": true },
+                      "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] }
+                ],
+                "traits": [
+                    { "name": "Composer", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": composer } },
+                    { "name": "Booter", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": booter } }
+                ],
+                "pages": [
+                    { "name": "Start", "path": "/", "traits": [{ "ref": "Composer" }] },
+                    { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Booter" }] }
+                ]
+            }]
+        })
+    }
+
+    /// An opener whose trait is a `boot` trait, so each of its steps is the opener's program acting.
+    fn boot_opener(transitions: serde_json::Value) -> RuntimeKernel {
+        let mut all = vec![
+            open_transition(),
+            json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"]] }),
+            json!({ "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.result"]] }),
+            json!({ "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }),
+        ];
+        all.extend(transitions.as_array().unwrap().iter().cloned());
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "Host", "typeContractVersion": 1,
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Opener" }] }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        assert!(kernel.program_wide("Opener"), "the opener steps as its program");
+        let program: Value = from_json_value(&json!({ "program": roster_guest() })).unwrap();
+        kernel.dispatch("Opener", None, "GO", program).unwrap();
+        kernel
+    }
+
+    /// `trait.event` dispatched into the guest (in `session`, else its program session): the state the guest's trait ends in.
+    fn native(address: &str, session: Option<&str>) -> serde_json::Value {
+        let mut options = json!({ "guest": "@entity.guest", "emit": emit() });
+        if let Some(session) = session {
+            options["session"] = json!(session);
+        }
+        let kernel = boot_opener(json!([{ "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", address, {}, options]] }]));
+        kernel.dispatch("Opener", None, "ASK", Value::Null).unwrap();
+        let after = entity(&kernel);
+        let trait_name = address.split('.').nth(1).unwrap_or_default();
+        assert!(after["refused"].is_null(), "{after}");
+        after["got"]["states"][trait_name].clone()
+    }
+
+    #[test]
+    fn a_guest_sessions_signed_out_viewer_is_refused_a_write_although_the_opener_is_a_program_step() {
+        assert_eq!(native("Main.Composer.ADD_NOTE", Some("visitor")), "refused");
+    }
+
+    #[test]
+    fn control_create_anyone_opens_the_same_viewers_write() {
+        assert_eq!(native("Main.Composer.ADD_TICKET", Some("visitor")), "wrote");
+    }
+
+    #[test]
+    fn control_the_guests_own_program_step_writes() {
+        assert_eq!(native("Main.Booter.SEED", None), "wrote");
+    }
+
+    /// The answer of `kernel/commit` stepping the guest's `trait` on `event` in `session` (else its program session).
+    fn committed(trait_name: &str, event: &str, session: Option<&str>) -> serde_json::Value {
+        let mut request = json!({ "trait": trait_name, "from": "idle", "event": event, "payload": {} });
+        if let Some(session) = session {
+            request["session"] = json!(session);
+        }
+        let kernel = boot_opener(json!([
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload"]] }
+        ]));
+        kernel.dispatch("Opener", None, "ASK", Value::Null).unwrap();
+        let after = entity(&kernel);
+        assert!(after["refused"].is_null(), "{after}");
+        after["got"].clone()
+    }
+
+    const REFUSAL: &str = "the anonymous viewer may not write `Note` rows";
+
+    #[test]
+    fn a_committed_guest_step_of_a_signed_out_viewer_is_refused_the_write_alike() {
+        let answer = committed("Composer", "ADD_NOTE", Some("visitor"));
+        assert!(answer.to_string().contains(REFUSAL), "{answer}");
+    }
+
+    #[test]
+    fn control_a_committed_guest_program_step_writes() {
+        let answer = committed("Booter", "SEED", None);
+        assert!(!answer.to_string().contains(REFUSAL), "{answer}");
+        assert_eq!(answer["step"]["fired"], true, "{answer}");
+    }
+}

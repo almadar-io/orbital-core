@@ -651,6 +651,20 @@ impl RuntimeKernel {
         self.step.queue_directives.write().clear();
         self.step.isolated_directives.write().clear();
         let row = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
+        // EXEC-FIELD-4: the step is this kernel's, so whether it is the program acting and who it steps as are this
+        // kernel's own, never those of the run that asked for it on this thread.
+        let program = match input.tick {
+            Some(_) => self.thread_session().is_none(),
+            None => {
+                let (acting, continues) = self.program_session_step(input.trait_name);
+                acting || continues
+            }
+        };
+        let _program_step = crate::effects::executor::ProgramStepScope::of(program);
+        let _identity = self
+            .run_identity()
+            .is_none()
+            .then(|| self.enter_run_identity(self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref()))));
         let ran = match (&input.host, input.tick) {
             (Some(host), tick) => host
                 .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg)

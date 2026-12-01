@@ -899,6 +899,20 @@ impl RuntimeKernel {
         }
     }
 
+    /// Whether a dispatch to `trait_name` from this thread is the program acting, and whether it continues a
+    /// program-session step an asker asked for.
+    pub(in crate::kernel) fn program_session_step(&self, trait_name: &str) -> (bool, bool) {
+        // EXEC-FIELD-1: the signed-out program session's own dispatch to one of its `boot` traits is the program acting.
+        // A viewer session's dispatch, or a signed-in program session's own, stays a viewer step.
+        let in_program_session = !self.effect_executor.environment().is_client() && self.thread_session().is_none() && self.program_wide(trait_name);
+        let program_acting = in_program_session && self.thread_asker().is_none() && self.session_identity().is_none();
+        // EXEC-FIELD-3: a dispatch to a `boot` trait in the program session for an asker is the continuation of a
+        // program-session step that viewer asked for (the completion of a keyed ask the step made). It comes from the
+        // host, never from a client, and steps as the step that asked did, for the same asker.
+        let continues_program_step = in_program_session && self.thread_asker().is_some();
+        (program_acting, continues_program_step)
+    }
+
     pub(super) fn run_of_dispatch(
         &self,
         trait_name: &str,
@@ -917,14 +931,7 @@ impl RuntimeKernel {
             .then(|| trait_name.to_string())
             .into_iter()
             .collect();
-        // EXEC-FIELD-1: the signed-out program session's own dispatch to one of its `boot` traits is the program acting.
-        // A viewer session's dispatch, or a signed-in program session's own, stays a viewer step.
-        let in_program_session = !self.effect_executor.environment().is_client() && self.thread_session().is_none() && self.program_wide(trait_name);
-        let program_acting = in_program_session && self.thread_asker().is_none() && self.session_identity().is_none();
-        // EXEC-FIELD-3: a dispatch to a `boot` trait in the program session for an asker is the continuation of a
-        // program-session step that viewer asked for (the completion of a keyed ask the step made). It comes from the
-        // host, never from a client, and steps as the step that asked did, for the same asker.
-        let continues_program_step = in_program_session && self.thread_asker().is_some();
+        let (program_acting, continues_program_step) = self.program_session_step(trait_name);
         let mut run = self.run_of(vec![SeedPlan {
             trait_name: trait_name.to_string(),
             entity_id: entity_id.map(str::to_string),

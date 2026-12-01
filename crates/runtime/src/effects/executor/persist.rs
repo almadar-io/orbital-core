@@ -772,7 +772,12 @@ pub struct ProgramStepScope(bool);
 
 impl ProgramStepScope {
     pub fn enter() -> Self {
-        Self(PROGRAM_STEP.with(|scope| scope.replace(true)))
+        Self::of(true)
+    }
+
+    /// The scope of a step whose own kernel says whether it is the program acting: a guest's step is never its opener's.
+    pub(crate) fn of(program: bool) -> Self {
+        Self(PROGRAM_STEP.with(|scope| scope.replace(program)))
     }
 
     pub(crate) fn active() -> bool {

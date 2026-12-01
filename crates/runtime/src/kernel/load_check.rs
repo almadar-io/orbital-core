@@ -352,7 +352,7 @@ impl<'a> Walk<'a> {
     }
 
     fn leaf_effect(&mut self, effect: &'a SExpression) {
-        let custom = match orbital_core_base::effect_types::parse_effect(effect) {
+        let parsed = match orbital_core_base::effect_types::parse_effect(effect) {
             Err(fault) => {
                 self.find(EFFECT_UNPARSEABLE, format!("the effect cannot be read: {}: {fault}", fault.code()));
                 return;
@@ -365,12 +365,18 @@ impl<'a> Walk<'a> {
                 self.find(EFFECT_UNPARSEABLE, format!("{what} is not an effect the kernel can read; the step would skip it"));
                 return;
             }
-            Ok(Some(Effect::Custom { emit, .. })) => (true, emit.is_some()),
-            Ok(Some(_)) => (false, false),
+            Ok(Some(parsed)) => parsed,
         };
         if let SExpression::Array(items) = effect {
             if let Some(SExpression::String(head)) = items.first() {
-                self.call(head.as_str(), items, Some(custom.0), custom.1);
+                // The step's own reading of the trailing record: a `Custom` effect takes `emit`/`key` off one whose `emit`
+                // parses; an `os/*` effect takes off a record of only `key`/`emit` (`split_envelope`).
+                let options = match &parsed {
+                    Effect::Custom { emit, .. } => emit.is_some(),
+                    Effect::Os { args, .. } => args.len() + 1 < items.len(),
+                    _ => false,
+                };
+                self.call(head.as_str(), items, Some(matches!(parsed, Effect::Custom { .. })), options);
             }
         }
     }

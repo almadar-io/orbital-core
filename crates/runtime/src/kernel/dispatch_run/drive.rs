@@ -92,14 +92,18 @@ impl RuntimeKernel {
                         return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                     };
                     let next = c.children.remove(ready).expect("a child at the ready index");
+                    let id = next.dispatch_id();
                     let driven = self.drive_resumable_in(next, true);
                     match driven {
                         Err(error) => {
                             self.observe_dispatch(&c.run, Some(error.to_string()));
                             return Err(error);
                         }
-                        Ok(Progress::Done(outcomes)) => c.run.outcomes.extend(outcomes),
-                        Ok(Progress::Await { continuation, requests }) if requests.is_empty() && Self::child_parked(&continuation) => c.children.push_back(continuation),
+                        Ok(Progress::Done(outcomes)) => self.finish_child(&mut c, id, outcomes),
+                        Ok(Progress::Await { continuation, requests }) if requests.is_empty() && Self::child_parked(&continuation) => {
+                            let at = c.children.iter().position(Self::finished_child).unwrap_or(c.children.len());
+                            c.children.insert(at, continuation);
+                        }
                         Ok(Progress::Await { continuation, requests }) => {
                             c.pending = requests.clone();
                             c.children.push_front(continuation);
@@ -403,9 +407,51 @@ impl RuntimeKernel {
         c.store.is_none() && !c.children.is_empty()
     }
 
+    /// A child that ended gives its run its outcomes in the children's declared order, never in the order their replies
+    /// landed: a child's dispatch id is taken as it is made, so the order of the ids is the order the children were
+    /// declared in. One that ends before an earlier sibling is kept, finished, behind the live ones until that sibling
+    /// has given its own (P-058 L7).
+    fn finish_child(&self, c: &mut DispatchContinuation, id: u64, outcomes: DispatchOutcomes) {
+        if c.children.iter().any(|sibling| sibling.dispatch_id() < id) {
+            let held = DispatchRun {
+                trace_seeds: Vec::new(),
+                plans: VecDeque::new(),
+                preamble: None,
+                seed: None,
+                outcomes,
+                locale: None,
+                origin: Origin { seq: id, ..Origin::default() },
+                provisional: None,
+                program_deliveries: VecDeque::new(),
+                asker_deliveries: None,
+                program: false,
+                continues_program_step: false,
+                isolated: true,
+                span: tracing::Span::none(),
+                context: Box::new(self.starting_context()),
+            };
+            c.children.push_back(Self::continuation_of(held));
+            return;
+        }
+        c.run.outcomes.extend(outcomes);
+        while let Some(at) = c.children.iter().enumerate().min_by_key(|(_, child)| child.dispatch_id()).map(|(at, _)| at).filter(|at| Self::finished_child(&c.children[*at])) {
+            if let Some(mut held) = c.children.remove(at) {
+                c.run.outcomes.extend(std::mem::take(&mut held.run.outcomes));
+            }
+        }
+    }
+
+    /// A child kept, finished, until its earlier siblings have given their outcomes: no child run is isolated else.
+    fn finished_child(c: &DispatchContinuation) -> bool {
+        c.run.isolated && c.store.is_none() && c.children.is_empty()
+    }
+
     /// Whether driving `c` now goes on: the store call or the call to another owner it is parked on has its reply; a run
-    /// of children (EXEC-CONC-1a) goes on once any child does.
+    /// of children (EXEC-CONC-1a) goes on once any child does; a finished child never does.
     pub(crate) fn parked_reply_ready(c: &DispatchContinuation) -> bool {
+        if Self::finished_child(c) {
+            return false;
+        }
         if Self::runs_children(c) {
             return c.children.iter().any(Self::parked_reply_ready);
         }
@@ -419,6 +465,9 @@ impl RuntimeKernel {
     }
 
     fn child_parked(c: &DispatchContinuation) -> bool {
+        if Self::finished_child(c) {
+            return true;
+        }
         if Self::runs_children(c) {
             return Self::parked_on_children(c);
         }

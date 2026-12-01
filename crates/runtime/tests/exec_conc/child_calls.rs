@@ -80,13 +80,72 @@ struct Served {
 }
 
 fn served() -> Served {
+    served_with(program())
+}
+
+/// A store driver orbital `name` for `entity`: it answers a read only once its keyed `os/wait` completes, or at once.
+fn driver(name: &str, entity: &str, at_once: bool) -> serde_json::Value {
+    let found = json!(["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]);
+    let read = if at_once { found.clone() } else { json!(["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]) };
+    json!({ "name": name,
+        "entity": { "name": entity, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": format!("{name}Driver"), "linkedEntity": entity,
+            "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                "transitions": [
+                    { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": [read] },
+                    { "from": "ready", "to": "ready", "event": "WAITED", "effects": [found] },
+                    { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                      "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+        "pages": [{ "name": name, "path": "", "protocol": "boot", "traits": [{ "ref": format!("{name}Driver") }] }] })
+}
+
+/// A keyed `boot` trait `name` that, on `trigger` from `Desk`, reads the `entity` row named by its key and ends `done`.
+fn reader(name: &str, trigger: &str, entity: &str) -> serde_json::Value {
+    json!({ "name": name, "linkedEntity": "Job",
+        "listens": [{ "event": trigger, "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }, { "name": "done" }], "transitions": [
+            { "from": "idle", "to": "reading", "event": "WORK", "effects": [["fetch", entity, { "id": "@payload.key", "emit": { "success": "GOT", "failure": "MISSED" } }]] },
+            { "from": "reading", "to": "done", "event": "GOT" },
+            { "from": "reading", "to": "done", "event": "MISSED" }] } })
+}
+
+/// A viewer's `Desk` sends `ASK` to the keyed row `k1` of `Worker`, then `ASK2` to the keyed row `k2` of `Other`: two
+/// children, declared in that order. `Worker` reads a `Ticket` from the `Rows` driver, `Other` a `Note` from the `Notes`
+/// driver, so a test can answer either first.
+fn ordered_program(at_once: bool) -> OrbitalSchema {
+    let key = json!([{ "name": "key", "type": "string" }]);
+    let stored = |entity: &str, store: &str| json!({ "name": format!("{entity}s"),
+        "entity": { "name": entity, "persistence": "persistent", "store": store, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+        "traits": [], "pages": [] });
+    from_json_value(&json!({ "name": "child-order", "typeContractVersion": 1, "orbitals": [
+        stored("Ticket", "Rows"),
+        stored("Note", "Notes"),
+        { "name": "Work",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": key }, { "event": "ASK2", "scope": "external", "payloadSchema": key }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", { "key": "k1" }], ["emit", "ASK2", { "key": "k2" }]] }] } },
+            reader("Worker", "ASK", "Ticket"),
+            reader("Other", "ASK2", "Note")],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] },
+                    { "name": "Work", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }, { "ref": "Other" }] }] },
+        driver("Rows", "Mirror", at_once),
+        driver("Notes", "Echo", at_once)
+    ] }))
+    .unwrap()
+}
+
+fn served_with(program: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..Default::default()
     };
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
-    kernel.register_schema(program()).unwrap();
+    kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -156,11 +215,9 @@ fn go(served: &Served, viewer: &str, message: bool) -> Receiver<Result<DispatchO
     rx
 }
 
-/// Each executed step, trait and event, in a fixed order: the children's rows answer in whichever order their reads land.
+/// Each executed step, trait, event and state reached, in the order the dispatch reports them.
 fn steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
-    let mut steps: Vec<(String, String, String)> = outcomes.iter().filter(|(_, r)| r.executed).map(|(t, r)| (t.clone(), r.event.clone().unwrap_or_default(), r.new_state.clone())).collect();
-    steps.sort();
-    steps
+    outcomes.iter().filter(|(_, r)| r.executed).map(|(t, r)| (t.clone(), r.event.clone().unwrap_or_default(), r.new_state.clone())).collect()
 }
 
 fn got(outcomes: &DispatchOutcomes) -> usize {
@@ -220,4 +277,55 @@ fn a_viewers_message_whose_children_call_two_rows_parks_on_both_and_reads_them_t
 fn control_a_hosts_thread_whose_children_call_two_rows_waits_in_place_and_reads_them_together() {
     let (_served, _outcomes, parked) = both_rows_read_together(false);
     assert_eq!(parked, 0, "a host's thread parked");
+}
+
+fn complete(served: &Served, key: String, site: CallSite) {
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(from_json_value(&json!({ "code": 0 })).unwrap()))).join().unwrap();
+}
+
+fn state(kernel: &RuntimeKernel, trait_name: &str, row: &str) -> String {
+    kernel.get_state(trait_name, Some(row)).map(|s| s.current_state).unwrap_or_default()
+}
+
+/// `GO` of [`ordered_program`] run as `message` or on a host's thread, the second child's read answered and its row done
+/// before the first child's read is answered.
+fn second_child_answered_first(message: bool) -> DispatchOutcomes {
+    let served = served_with(ordered_program(false));
+    let done = go(&served, if message { "order-message" } else { "order-host" }, message);
+    until("both children's reads are in flight", || served.asked.lock().unwrap().len() == 2);
+    let ask_of = |driver: &str| served.asked.lock().unwrap().iter().find(|(_, site)| site.trait_name == driver).cloned().unwrap_or_else(|| panic!("no ask of {driver}"));
+    let (key, site) = ask_of("NotesDriver");
+    complete(&served, key, site);
+    until("the second child's row is done", || state(&served.kernel, "Other", "k2") == "done");
+    assert!(done.try_recv().is_err(), "the dispatch ended before its first child's read was answered");
+    assert_ne!(state(&served.kernel, "Worker", "k1"), "done", "the first child's row ended before its read was answered");
+    let (key, site) = ask_of("RowsDriver");
+    complete(&served, key, site);
+    done.recv_timeout(BOUND).expect("GO ended").expect("GO succeeded")
+}
+
+/// `GO` of [`ordered_program`] on a kernel no host serves owners for, its drivers answering in their own step: each child
+/// runs to its end in turn.
+fn unserved() -> DispatchOutcomes {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(ordered_program(true)).unwrap();
+    let rows = InMemoryEntityCache::new();
+    let _viewer = kernel.enter_session("order-alone");
+    let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
+    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(request)).unwrap()
+}
+
+// P-058 L7, order: the order of a dispatch's outcomes is the program's, never its replies'. The second child's read is
+// answered first and its row ends first, yet the dispatch reports its first child's steps, then its second's, exactly
+// as the same dispatch on a kernel with no owners does, as a viewer's message and on a host's thread alike.
+#[test]
+fn children_whose_second_reply_lands_first_report_in_declared_order() {
+    let alone = steps(&unserved());
+    let order: Vec<&str> = alone.iter().map(|(t, ..)| t.as_str()).filter(|t| *t != "Desk").collect();
+    assert_eq!(order.first().copied(), Some("Worker"), "the twin did not run its first child first: {alone:?}");
+    assert_eq!(order.last().copied(), Some("Other"), "the twin did not run its second child last: {alone:?}");
+    for message in [true, false] {
+        assert_eq!(steps(&second_child_answered_first(message)), alone, "message: {message}");
+    }
 }

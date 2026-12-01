@@ -757,6 +757,11 @@ fn run_guest_request(
     })
 }
 
+/// EXEC-FIELD-4: a guest step is never its opener's program step; the guest's own units say when it is the guest's program.
+fn guest_step_scope() -> crate::effects::executor::ProgramStepScope {
+    crate::effects::executor::ProgramStepScope::of(false)
+}
+
 /// `options.reply` of a `program/dispatch` into a guest: `{ events, match, timeoutMs }`, every part required, the match
 /// field read from the dispatched payload. Only a keyed call may wait: an unkeyed one would hold its caller's dispatch.
 fn guest_reply(
@@ -1395,6 +1400,7 @@ impl RuntimeKernel {
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        let _program_step = guest_step_scope();
         let asked_budget = match args.get(1).and_then(|options| options.get("stepBudget")) {
             None | Some(Value::Null) => None,
             Some(Value::Int(steps)) if *steps > 0 => Some(*steps as u64),
@@ -2206,6 +2212,7 @@ impl RuntimeKernel {
     /// `program/lazy { guest, file }`: the client program of the lazy program the split guest carries under `file`, for
     /// its viewer's kernel to load when a route first needs it (EXEC-CONC-7, EXEC-LOAD-2).
     pub(super) fn lazy_guest_page(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        let _program_step = guest_step_scope();
         let Some(Value::Object(options)) = args.first() else {
             return Err(failure("program/lazy: name `{ guest, file }`"));
         };
@@ -2241,6 +2248,7 @@ impl RuntimeKernel {
     /// traits of the route the guest has not mounted yet (every trait of it with `remount: true`) and answer as
     /// `program/open` does.
     pub(super) fn navigate_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        let _program_step = guest_step_scope();
         let Some(Value::Object(options)) = args.first() else {
             return Err(failure("program/navigate: name `{ guest, route }`"));
         };
@@ -2470,6 +2478,7 @@ impl RuntimeKernel {
         args: &[Value],
         handle: &Value,
     ) -> Result<Value, AgentPortFailure> {
+        let _program_step = guest_step_scope();
         let session = self.guest(handle, "program/dispatch")?;
         if let Some(client) = &session.client {
             return self.dispatch_client_guest(&session, client, args);
@@ -2774,6 +2783,7 @@ impl RuntimeKernel {
     /// session (an interval tick of a session trait steps that session's instance); a deadline tick's due rows fire each
     /// in the session that armed it (EXEC-TICK-9), and each `ran` row names the session it ran in when it has one.
     pub(super) fn tick_guest(&self, args: &[Value], handle: &Value) -> Result<Value, AgentPortFailure> {
+        let _program_step = guest_step_scope();
         let session = self.guest(handle, "program/tick")?;
         if session.host.is_some() {
             return Err(failure(

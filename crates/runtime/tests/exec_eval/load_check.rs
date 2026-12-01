@@ -164,22 +164,37 @@ fn every_finding_of_a_program_is_reported_in_one_pass_in_program_order() {
 
 #[test]
 fn an_effects_trailing_emit_and_key_are_not_its_last_parameter() {
-    let options = json!({ "key": "connect", "emit": { "success": "UP", "failure": "DOWN" } });
-    let tls = json!({ "serverName": "example.com", "alpn": ["http/1.1"], "key": "connect", "emit": { "success": "UP", "failure": "DOWN" } });
-    let connect = |record: Json| load_check::check(&program(id_only(), on_go(json!([["os/tcp-connect", "example.com", 443, record]]))));
-    assert!(connect(options).is_empty(), "an options record of emit and key alone is no TLS record");
-    assert!(connect(tls).is_empty(), "the TLS fields beside emit and key fit");
-    let unnamed = connect(json!({ "alpn": ["http/1.1"], "key": "connect", "emit": { "success": "UP", "failure": "DOWN" } }));
-    let codes: Vec<&str> = unnamed.iter().map(|finding| finding.code.as_str()).collect();
-    assert_eq!(codes, [load_check::OPTION_SHAPE], "the fields left beside emit and key are still the TLS record");
-    assert_eq!(unnamed[0].path, "Main.Flow.transitions[0].effects[0][3]");
+    let none = Vec::<(String, String)>::new;
+    let options = || json!({ "key": "connect", "emit": { "success": "UP", "failure": "DOWN" } });
+    let codes = |effect: Json| -> Vec<(String, String)> {
+        load_check::check(&program(id_only(), on_go(json!([effect])))).into_iter().map(|finding| (finding.code, finding.path)).collect()
+    };
+    assert_eq!(codes(json!(["os/tcp-connect", "example.com", 443, options()])), none(), "an os envelope of key and emit alone is no TLS record");
+    assert_eq!(codes(json!(["os/tcp-connect", "example.com", 443, { "serverName": "example.com" }, options()])), none(), "control: a TLS record beside the envelope");
+    assert_eq!(
+        codes(json!(["os/tcp-connect", "example.com", 443, { "alpn": ["http/1.1"] }, options()])),
+        [(load_check::OPTION_SHAPE.to_string(), "Main.Flow.transitions[0].effects[0][3]".to_string())],
+        "the TLS record is still checked"
+    );
+    let read = |record: Json| codes(json!(["program/read", "", record]));
+    assert_eq!(read(json!({ "resolve": true, "key": "r", "emit": { "success": "UP", "failure": "DOWN" } })), none(), "a custom effect's emit and key are taken off its options");
+    let bogus = read(json!({ "bogus": true, "key": "r", "emit": { "success": "UP", "failure": "DOWN" } }));
+    assert_eq!(bogus.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(), [load_check::OPTION_SHAPE], "what remains beside emit and key is still checked");
 }
 
-struct Lines(std::sync::Arc<std::sync::Mutex<Vec<(String, tracing::Level)>>>);
+// One global capturing subscriber: a scoped one misses events whose callsite a sibling thread registered first.
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<(String, tracing::Level)>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Lines;
 
 impl tracing::Subscriber for Lines {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
+        CAPTURED.with(|captured| captured.borrow().is_some())
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -187,21 +202,31 @@ impl tracing::Subscriber for Lines {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        self.0.lock().unwrap().push((event.metadata().target().to_string(), *event.metadata().level()));
+        CAPTURED.with(|captured| {
+            if let Some(lines) = captured.borrow_mut().as_mut() {
+                lines.push((event.metadata().target().to_string(), *event.metadata().level()));
+            }
+        });
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+fn capture_lines(body: impl FnOnce()) -> Vec<(String, tracing::Level)> {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| tracing::subscriber::set_global_default(Lines).expect("no other global subscriber in this binary"));
+    CAPTURED.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
+    body();
+    CAPTURED.with(|captured| captured.borrow_mut().take()).unwrap_or_default()
+}
+
 #[test]
 fn a_report_mode_finding_logs_at_debug_in_its_own_namespace_and_nothing_at_warn() {
-    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Lines(lines.clone()), || {
+    let lines = capture_lines(|| {
         kernel(LoadCheck::Report).register_schema(program(id_only(), on_go(json!([["emit"]])))).expect("report registers");
     });
-    let lines = lines.lock().unwrap();
     let warned: Vec<_> = lines.iter().filter(|(target, level)| target == orbital_core_base::logging::ns::RUNTIME_KERNEL && *level <= tracing::Level::WARN).collect();
     assert!(warned.is_empty(), "nothing at warn in the kernel namespace: {warned:?}");
     let found: Vec<_> = lines.iter().filter(|(target, _)| target == load_check::LOG_NS).collect();
-    assert_eq!(found, [&(load_check::LOG_NS.to_string(), tracing::Level::DEBUG)], "the one finding, at debug in its own namespace");
+    assert_eq!(found, [&(load_check::LOG_NS.to_string(), tracing::Level::DEBUG)], "the one finding, at debug in its own namespace: {lines:?}");
 }

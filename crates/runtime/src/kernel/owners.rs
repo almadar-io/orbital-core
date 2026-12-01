@@ -140,7 +140,8 @@ pub(crate) enum OwnerMessage {
     /// The rest of a cascade this owner's turn yielded (P5-1b): at the front of its mailbox, never refused by the bound.
     Continue(Box<YieldedTurn>),
     /// The end of a session this scheduler runs (EXEC-DIST-9): run in the owner's turn, never refused by the bound.
-    EndSession { session: String },
+    /// `ended` is told once it has run, for a host's thread that waits on it (P-058 L8).
+    EndSession { session: String, ended: Option<std::sync::mpsc::SyncSender<()>> },
     /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3), run as its session's message; its caller waits.
     Dispatch(Box<super::viewer_dispatch::ViewerMessage>),
 }
@@ -391,6 +392,10 @@ fn note_rest(turn: &YieldedTurn) {
 /// minutes of backlog at the measured turn cost and tens of megabytes held, a program that is no longer keeping up.
 pub(crate) const MAILBOX_BOUND: usize = 65_536;
 
+/// The viewer a host's program dispatches are booked under ([`RuntimeKernel::send_program_dispatch`]): no session is
+/// named by an empty id, so they wait only on each other.
+const PROGRAM_DISPATCHES: &str = "";
+
 /// The parks a pool keeps named for its report: enough for one dispatch's chain of calls.
 const PARK_LOG: usize = 64;
 
@@ -430,7 +435,7 @@ impl OwnerMessage {
             OwnerMessage::TickPass(..) => "message:tick-pass".to_string(),
             OwnerMessage::DueTick { trait_name, tick } => format!("message:due-tick:{trait_name}:{tick}"),
             OwnerMessage::Continue(turn) => format!("message:continue:{}", turn.what),
-            OwnerMessage::EndSession { session } => format!("message:end-session:{session}"),
+            OwnerMessage::EndSession { session, .. } => format!("message:end-session:{session}"),
             OwnerMessage::Dispatch(_) => "message:dispatch".to_string(),
         }
     }
@@ -1859,7 +1864,7 @@ impl OwnerPool {
             (OwnerMessage::Tick { session: Some(session), .. }, _) => free && !self.session_waits(session),
             // An end waits while any dispatch holds this kernel's lane, running or parked between yielded turns: it never blocks
             // the worker that must run that dispatch's rest (EXEC-DIST-9).
-            (OwnerMessage::EndSession { session }, _) => end_free && !self.session_waits(session) && !self.viewer_dispatches.active(session),
+            (OwnerMessage::EndSession { session, .. }, _) => end_free && !self.session_waits(session) && !self.viewer_dispatches.active(session),
             // A viewer's dispatch waits while another of the same viewer's runs (owner 2026-11-30, Q1).
             (OwnerMessage::Dispatch(message), _) => free && !self.session_waits(&message.viewer) && !self.viewer_dispatches.active(&message.viewer),
             _ => free,
@@ -2149,9 +2154,11 @@ impl OwnerPool {
                     (first, started)
                 }
                 OwnerMessage::TickPass(..) | OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } => return,
-                OwnerMessage::EndSession { session } => {
+                OwnerMessage::EndSession { session, ended } => {
                     if !kernel.end_session_now(&session) {
-                        kernel.send_end_session(&session);
+                        kernel.send_end_session_with(&session, ended);
+                    } else if let Some(ended) = ended {
+                        let _ = ended.send(());
                     }
                     return;
                 }
@@ -2324,16 +2331,24 @@ impl RuntimeKernel {
     /// Send `session`'s end to its scheduler's mailbox (EXEC-DIST-9), past the bound: an end is never refused. `false`
     /// when no owners are served: it ends where it is.
     pub(crate) fn send_end_session(&self, session: &str) -> bool {
+        self.send_end_session_with(session, None)
+    }
+
+    /// [`Self::send_end_session`], `ended` told once the end has run. A host's thread waiting on it asked for an end
+    /// that waits for the session's parked dispatches, as one taken in the session's turn does: those are not dropped.
+    pub(crate) fn send_end_session_with(&self, session: &str, ended: Option<std::sync::mpsc::SyncSender<()>>) -> bool {
         let Some(pool) = self.owner_pool() else { return false };
         // A dispatch of the session parked on a call is dropped now, as a message to an ended owner is (P5-4).
-        pool.abandon_parked_of(session);
+        if ended.is_none() {
+            pool.abandon_parked_of(session);
+        }
         if pool.runner.upgrade().is_none() {
             return false;
         }
         let to = Some(pool.session_scheduler(session));
         let start = {
             let mut held = pool.mailbox(to).queue.lock();
-            held.0.push_back(OwnerMessage::EndSession { session: session.to_string() });
+            held.0.push_back(OwnerMessage::EndSession { session: session.to_string(), ended });
             !std::mem::replace(&mut held.1, true)
         };
         if start {
@@ -2658,6 +2673,36 @@ impl RuntimeKernel {
         let (reply, waiting) = pool.viewer_dispatches.reply_to();
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %owner_label(Some(to)), "owner:viewer-dispatch");
         pool.send(Some(to), OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: viewer.to_string(), reply })));
+        Ok(waiting)
+    }
+
+    /// A dispatch a host's thread begins on the program's own state with no viewer (P-058 L8): an inbound delivery, a
+    /// program-session dispatch, a mount the host runs for itself. Sent to the program's mailbox and run there by a
+    /// scheduler thread in the program session and the host's per-thread state, so its crossings into keyed rows are
+    /// calls that park; the caller waits on the reply. Program dispatches start in the order they arrive in the mailbox,
+    /// one at a time: the next waits while one runs or is parked. Answered back to run where it is where
+    /// [`Self::send_viewer_dispatch`] answers back, and for a thread with a viewer, whose dispatch is that one's.
+    pub fn send_program_dispatch(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        if self.owner_index.is_some()
+            || super::scheduler::on_scheduler_thread()
+            || InMailboxTurn::current()
+            || StepsInPlace::current()
+            || FrameWork::current()
+            || self.on_seam()
+            || self.lane.holder_here().is_some()
+            || self.thread_session().is_some()
+            || self.thread_asker().is_some()
+        {
+            return Err(dispatch);
+        }
+        let Some(pool) = self.owner_pool() else { return Err(dispatch) };
+        if pool.schedulers.iter().any(|kernel| kernel.lane.holder_here().is_some()) {
+            return Err(dispatch);
+        }
+        let thread = super::viewer_dispatch::ViewerThread { session: None, asker: None, detached: DetachedScope::current(), host: dispatch.host.take(), identity: self.run_identity() };
+        let (reply, waiting) = pool.viewer_dispatches.reply_to();
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "owner:program-dispatch");
+        pool.send(None, OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: PROGRAM_DISPATCHES.to_string(), reply })));
         Ok(waiting)
     }
 
