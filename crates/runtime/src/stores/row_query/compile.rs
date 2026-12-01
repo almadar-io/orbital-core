@@ -156,6 +156,10 @@ pub(super) fn term(value: &Value, ctx: &BindingContext) -> Result<Term, Fail> {
     }
 }
 
+fn root_held(value: &Value, ctx: &BindingContext) -> bool {
+    value.as_str().is_some_and(|s| ctx.root_is_held(s))
+}
+
 fn reads_row(value: &Value) -> bool {
     match value {
         Value::String(s) => s == "@entity" || s.starts_with("@entity."),
@@ -466,6 +470,17 @@ pub(super) fn compile_expr(
                                 if binding_value(&args[1]) =>
                             {
                                 (Term::Const(c), Term::Const(Value::Null))
+                            }
+                            // A held root missing only the path reads null, as the evaluator reads it (G-CROSS-942).
+                            (Err(Fail::Unresolved(_)), Ok(Term::Field(f)))
+                                if binding_value(&args[0]) && root_held(&args[0], ctx) =>
+                            {
+                                (Term::Const(Value::Null), Term::Field(f))
+                            }
+                            (Ok(Term::Field(f)), Err(Fail::Unresolved(_)))
+                                if binding_value(&args[1]) && root_held(&args[1], ctx) =>
+                            {
+                                (Term::Field(f), Term::Const(Value::Null))
                             }
                             (left, right) => (left?, right?),
                         };

@@ -80,3 +80,22 @@ fn every_compile_case_matches_the_shared_decision() {
     }
     assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
 }
+
+// Project Friday's ClientAccount @read, as prod's owners read it: their identity row has no clientId and no permissions.
+#[test]
+fn a_policy_arm_naming_a_viewer_field_the_row_lacks_does_not_hide_every_row() {
+    let policy = json!(["or", ["=", ["object/get", "@entity", "id"], "@user.clientId"],
+        ["and", ["!=", "@user.role", "anonymous"],
+            ["or", ["and", ["=", "@user.permissions", null], ["and", ["!=", "@user.role", "external_contractor"], ["!=", "@user.role", "client"]]],
+                ["array/includes", ["default", "@user.permissions", []], "clients:view"]]]]);
+    let owner = ctx_of(&json!({ "user": { "id": "u1", "role": "owner", "name": "Ana" } }));
+    let compiled = compile_predicate(&v(&policy), &owner, PredicateRole::Policy, &|_| false);
+    let shown = serde_json::to_value(compiled.as_ref().ok()).unwrap();
+    assert_eq!(shown, json!({ "kind": "const", "value": true }), "an owner sees every client, as the evaluator decides");
+    let client = ctx_of(&json!({ "user": { "id": "u2", "role": "client", "name": "Tina", "clientId": "ClientAccount Id 1" } }));
+    let compiled = compile_predicate(&v(&policy), &client, PredicateRole::Policy, &|_| false);
+    assert_eq!(serde_json::to_value(compiled.ok()).unwrap(), json!({ "kind": "compare", "field": "id", "op": "==", "value": "ClientAccount Id 1" }), "control: a client sees only its own account");
+    let stranger = ctx_of(&json!({ "user": { "id": "u3", "role": "client", "name": "Nobody" } }));
+    let compiled = compile_predicate(&v(&policy), &stranger, PredicateRole::Policy, &|_| false);
+    assert_eq!(serde_json::to_value(compiled.ok()).unwrap(), json!({ "kind": "isNull", "field": "id", "isNull": true }), "control: a client with no account sees only rows with no id, i.e. none");
+}
