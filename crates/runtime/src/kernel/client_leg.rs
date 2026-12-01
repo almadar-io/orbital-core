@@ -1233,9 +1233,15 @@ impl RuntimeKernel {
             None => FramesApplied::default(),
         };
 
+        // A host that numbers its record's epoch sends its own traits' states as `state` ops in version order
+        // (EXEC-DIST-4); `states` then speaks only for the traits this client commits itself.
+        let versioned = self.inbound_views.versioned();
         {
             let mut state_manager = self.state_manager.write();
             for (trait_name, state_name) in &response.states {
+                if versioned && !self.committed_here(trait_name) {
+                    continue;
+                }
                 let frame_id = frames_applied.ids.get(&self.trait_frame_key(trait_name));
                 let entity_id =
                     self.state_key(Some(frame_id.map_or(RUNTIME_SINGLETON, String::as_str)));

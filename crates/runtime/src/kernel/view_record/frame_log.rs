@@ -102,6 +102,7 @@ fn ops_bytes(ops: &[FrameOp]) -> u64 {
             }
             FrameOp::Del { frame } => held.raw(frame.len() as u64),
             FrameOp::Clear => {}
+            FrameOp::State { frame, state } => held.raw((frame.len() + state.len()) as u64),
         }
     }
     held.bytes()
@@ -132,16 +133,22 @@ fn sighted<'n>(net: &'n mut IndexMap<String, Net>, frame: &str, made_here: bool,
 }
 
 /// The net delta of `entries`: later writes win, a frame removed and put again comes out as `del` then `put`, a frame
-/// made and removed inside the window does not come out, and a `clear` comes first.
+/// made and removed inside the window does not come out, and a `clear` comes first; each instance's last `state` comes
+/// after the frames.
 fn merge<'e>(entries: impl Iterator<Item = &'e Entry>) -> Merged {
     let (mut cleared, mut identity, mut theme) = (false, None, None);
     let mut net: IndexMap<String, Net> = IndexMap::default();
+    let mut states: IndexMap<String, String> = IndexMap::default();
     for entry in entries {
         for op in &entry.ops {
             match op {
                 FrameOp::Clear => {
                     cleared = true;
                     net.clear();
+                    states.clear();
+                }
+                FrameOp::State { frame, state } => {
+                    states.insert(frame.clone(), state.clone());
                 }
                 FrameOp::Del { frame } => sighted(&mut net, frame, false, cleared).now = Now::Absent,
                 FrameOp::Put { frame, fields } => sighted(&mut net, frame, true, cleared).now = Now::Whole(fields.clone()),
@@ -182,6 +189,7 @@ fn merge<'e>(entries: impl Iterator<Item = &'e Entry>) -> Merged {
             }
         }
     }
+    ops.extend(states.into_iter().map(|(frame, state)| FrameOp::State { frame, state }));
     Merged { ops, identity, theme }
 }
 
@@ -295,7 +303,7 @@ mod tests {
             match op {
                 FrameOp::Put { frame, .. } | FrameOp::Del { frame } => named.push(frame.clone()),
                 FrameOp::Set { frames } => named.extend(frames.iter().map(|(frame, _)| frame.clone())),
-                FrameOp::Clear => {}
+                FrameOp::Clear | FrameOp::State { .. } => {}
             }
         }
         named

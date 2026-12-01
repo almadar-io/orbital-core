@@ -36,7 +36,7 @@ use std::prelude::v1::*;
 
 use crate::client::bridge::{seed_into, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge};
 use crate::client::http::BridgeError;
-use crate::effects::response::{EventRequest, EventResponse};
+use crate::effects::response::EventResponse;
 use crate::embed::wire::{MountLegWire, RoutedLeg};
 use crate::embed::{EmbeddedKernel, FoldBase};
 use crate::kernel::{ClientDispatch, TraitSnapshot};
@@ -1076,12 +1076,8 @@ impl ClientKernel {
         let Some(client_id) = client_id else {
             return Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into()));
         };
-        let request = EventRequest {
-            event: "$FRAMES".to_string(),
-            client_id: Some(client_id),
-            frames_since: Some(since),
-            ..Default::default()
-        };
+        let mut request = self.embedded.frames_since_leg(since);
+        request.client_id = Some(client_id);
         let answer = self.send_reseeding(bridge, orbital, &request)?;
         if answer.success {
             self.fold(&answer, &std::collections::HashSet::new(), None, &mut settled)?;

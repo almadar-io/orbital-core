@@ -1573,7 +1573,7 @@ pub mod viewer_dispatch;
 pub(crate) mod scheduler;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub mod schedule;
-pub use view_record::{FrameWrite, FramesApplied, FramesResync, PROGRAM_SESSION};
+pub use view_record::{FrameWrite, FramesApplied, FramesResync, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
 pub use client_leg::MountPlan;
 pub(crate) use client_leg::chain_needs_server;
 pub use session_life::{RequestSession, SessionActive, SessionEnded, SessionPending, SessionStream};

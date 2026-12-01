@@ -316,7 +316,7 @@ impl Web {
 
     /// `mountOpenedRoute`: this harness opens no route.
     fn mount_opened_route(&self, orbital: &str, client_id: Option<String>, flight: u64, took: &mut Took) {
-        let empty = EventRequest { event: "$MOUNT".to_string(), mount: Some(Vec::new()), client_id, ..Default::default() };
+        let empty = EventRequest { event: "$MOUNT".to_string(), client_id, ..self.client.reseed_leg(&[], None) };
         let answer = self.post(orbital, &empty).unwrap_or_else(|refusal| panic!("an empty mount was refused: {refusal}"));
         took.record(orbital, &empty, Some(&answer));
         if answer.success {
@@ -326,7 +326,7 @@ impl Web {
 
     /// `resyncFrames`: the frames the host numbered past the version this kernel holds, folded (EXEC-DIST-7).
     fn resync(&self, orbital: &str, client_id: Option<String>, since: u64, flight: u64, took: &mut Took) {
-        let request = EventRequest { event: "$FRAMES".to_string(), client_id, frames_since: Some(since), ..Default::default() };
+        let request = EventRequest { client_id, ..self.client.frames_since_leg(since) };
         let answer = self.send(orbital, &request, flight, took);
         took.record(orbital, &request, Some(&answer));
         if answer.success {

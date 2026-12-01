@@ -124,7 +124,8 @@
               "event": "INIT"
             }
           ],
-          "residence": "server"
+          "residence": "server",
+          "framesProtocol": 2
         }
       }
     ],
@@ -232,7 +233,8 @@
         },
         "targetTrait": "TaskCRUD",
         "clientId": "golden-client",
-        "sourceTrait": "TaskCRUD"
+        "sourceTrait": "TaskCRUD",
+        "framesProtocol": 2
       },
       "awaiting": [
         {
@@ -355,7 +357,8 @@
               "event": "SAVE"
             }
           ],
-          "residence": "server"
+          "residence": "server",
+          "framesProtocol": 2
         }
       }
     ],
@@ -491,7 +494,8 @@
               "event": "EDIT"
             }
           ],
-          "residence": "server"
+          "residence": "server",
+          "framesProtocol": 2
         }
       }
     ],
@@ -586,7 +590,8 @@
         },
         "targetTrait": "TaskCRUD",
         "clientId": "golden-client",
-        "sourceTrait": "TaskCRUD"
+        "sourceTrait": "TaskCRUD",
+        "framesProtocol": 2
       },
       "awaiting": []
     },
@@ -637,7 +642,8 @@
         },
         "targetTrait": "TaskCRUD",
         "clientId": "golden-client",
-        "sourceTrait": "TaskCRUD"
+        "sourceTrait": "TaskCRUD",
+        "framesProtocol": 2
       },
       "awaiting": []
     },
@@ -1762,7 +1768,8 @@
               "event": "INIT"
             }
           ],
-          "residence": "server"
+          "residence": "server",
+          "framesProtocol": 2
         }
       }
     ],

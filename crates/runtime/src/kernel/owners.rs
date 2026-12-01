@@ -123,7 +123,9 @@ impl RuntimeKernel {
 /// What one owner sends another (EXEC-CONC-10): deliveries along crossing edges, in the order the sender made them,
 /// or a tick's firing on rows the receiver owns, in the session that armed them (`None` for the program session).
 pub(crate) enum OwnerMessage {
-    Deliver(VecDeque<CascadeItem>),
+    /// Deliveries, with the `(trait, row)` the sender resolved the first one's key to (P-058 L6): the instance a hold
+    /// postpones them for.
+    Deliver(VecDeque<CascadeItem>, Option<Box<(String, String)>>),
     Tick { trait_name: String, tick: String, session: Option<Arc<str>>, rows: Vec<(String, String)> },
     /// A host's answer to a keyed ask one of this owner's rows made, run by the sink that booked the ask.
     Completion(OwnerCompletion),
@@ -418,7 +420,7 @@ impl OwnerMessage {
     /// The schedule point that records this message's start on its owner (P-058 recorded schedule).
     fn point(&self) -> String {
         match self {
-            OwnerMessage::Deliver(items) => {
+            OwnerMessage::Deliver(items, _) => {
                 let (trait_name, event) = items.front().map(|item| (item.trait_name.as_str(), item.event.as_str())).unwrap_or_default();
                 format!("message:deliver:{trait_name}:{event}")
             }
@@ -738,6 +740,45 @@ impl Drop for RouteSite {
 }
 
 thread_local! {
+    static TURN_ROW: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The keyed row a row kernel's mailbox message steps as its own (P-058 L6), the first it steps there unless the message
+/// names it: a park of the message holds that instance, not the whole kernel.
+struct TurnRow(Option<(String, String)>);
+
+impl TurnRow {
+    fn enter(row: Option<(String, String)>) -> Self {
+        TurnRow(TURN_ROW.with(|m| m.replace(row)))
+    }
+
+    fn current() -> Option<(String, String)> {
+        TURN_ROW.with(|m| m.borrow().clone())
+    }
+
+    /// `(trait_name, row)` is this message's own instance: the first claimed, or the one already claimed.
+    fn claim(trait_name: &str, row: &str) -> bool {
+        TURN_ROW.with(|m| {
+            let mut held = m.borrow_mut();
+            match held.as_ref() {
+                Some((own_trait, own_row)) => own_trait == trait_name && own_row == row,
+                None => {
+                    *held = Some((trait_name.to_string(), row.to_string()));
+                    true
+                }
+            }
+        })
+    }
+}
+
+impl Drop for TurnRow {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        TURN_ROW.with(|m| *m.borrow_mut() = outer);
+    }
+}
+
+thread_local! {
     static MAILBOX_TURN: std::cell::Cell<Option<MailboxTurn>> = const { std::cell::Cell::new(None) };
     /// The session turn a dispatch that just parked on a call keeps, from its drive to its runner's park in the same
     /// turn (P5-4).
@@ -1028,6 +1069,8 @@ struct SessionCalls {
     blocked: usize,
     /// The instances parked called units hold (P-058 L2): no call to one runs until its unit's rest has run.
     instances: Vec<HeldInstance>,
+    /// The row instances parked row kernel turns hold, by row kernel (P-058 L6): only that instance's messages wait.
+    rows: Vec<(usize, String, String)>,
 }
 
 /// An instance a called unit parked on its kernel holds, and the store call it waits on.
@@ -1043,13 +1086,15 @@ pub(crate) enum Hold {
     Session(String),
     Program,
     Row(usize),
+    /// One row instance `(trait, row)` of row kernel `index` (P-058 L6).
+    Instance(usize, String, String),
 }
 
 impl Hold {
     /// The kernel a program or row hold is keyed by.
     fn owner(&self) -> Option<usize> {
         match self {
-            Hold::Row(index) => Some(*index),
+            Hold::Row(index) | Hold::Instance(index, ..) => Some(*index),
             Hold::Session(_) | Hold::Program => None,
         }
     }
@@ -1061,6 +1106,7 @@ impl std::fmt::Display for Hold {
             Hold::Session(session) => write!(f, "session {session}"),
             Hold::Program => f.write_str("program"),
             Hold::Row(index) => write!(f, "scheduler-{index}"),
+            Hold::Instance(index, trait_name, row) => write!(f, "scheduler-{index} {trait_name}#{row}"),
         }
     }
 }
@@ -1073,6 +1119,16 @@ pub(crate) struct SessionCallTurn {
     to: Option<usize>,
     /// The instance a parked called unit holds besides its owner (P-058 L2).
     instance: Option<(String, String)>,
+}
+
+impl SessionCallTurn {
+    /// The row instance a parked row kernel turn holds (P-058 L6), which its rest steps as its own again.
+    fn held_row(&self) -> Option<(String, String)> {
+        match &self.hold {
+            Hold::Instance(_, trait_name, row) => Some((trait_name.clone(), row.clone())),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for SessionCallTurn {
@@ -1094,6 +1150,12 @@ impl Drop for SessionCallTurn {
                     }
                     self.pool.session_free.notify_all();
                     true
+                }
+                Hold::Instance(index, trait_name, row) => {
+                    if let Some(at) = calls.rows.iter().position(|(at, held_trait, held_row)| at == index && held_trait == trait_name && held_row == row) {
+                        calls.rows.swap_remove(at);
+                    }
+                    false
                 }
                 Hold::Program | Hold::Row(_) => {
                     let owner = self.hold.owner();
@@ -1487,6 +1549,37 @@ impl OwnerPool {
         !calls.instances.is_empty() && calls.instances.iter().any(|held| held.to == to && held.trait_name == trait_name && held.row == row)
     }
 
+    /// The row instances of row kernel `to` parked turns hold (P-058 L6).
+    fn held_rows(&self, to: Option<usize>) -> Vec<(String, String)> {
+        let Some(index) = to.filter(|index| *index >= self.sessions) else { return Vec::new() };
+        let calls = self.session_calls.lock();
+        calls.rows.iter().filter(|(at, _, _)| *at == index).map(|(_, trait_name, row)| (trait_name.clone(), row.clone())).collect()
+    }
+
+    /// Whether a parked turn of row kernel `to` holds `trait_name`'s instance `row`, as its own row or strictly.
+    fn row_held(&self, to: Option<usize>, trait_name: &str, row: &str) -> bool {
+        let Some(index) = to else { return false };
+        let calls = self.session_calls.lock();
+        calls.rows.iter().any(|(at, held_trait, held_row)| *at == index && held_trait == trait_name && held_row == row)
+            || calls.instances.iter().any(|held| held.to == to && held.trait_name == trait_name && held.row == row)
+    }
+
+    /// Whether `message`, for a row kernel whose parked turns hold `rows`, steps one of them: it waits for that turn's
+    /// rest (P-058 L6). One whose row is not known here waits while any is held.
+    fn message_held(rows: &[(String, String)], message: &OwnerMessage) -> bool {
+        if rows.is_empty() {
+            return false;
+        }
+        let held = |trait_name: &str, row: &str| rows.iter().any(|(held_trait, held_row)| held_trait == trait_name && held_row == row);
+        match message {
+            OwnerMessage::Deliver(_, Some(at)) => held(&at.0, &at.1),
+            OwnerMessage::Deliver(items, None) => items.front().is_none_or(|item| item.listen_key.is_some() || held(&item.trait_name, item.row.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON))),
+            OwnerMessage::Tick { trait_name, rows: ticked, .. } => ticked.is_empty() || ticked.iter().any(|(_, row)| held(trait_name, row)),
+            OwnerMessage::Completion(completion) => held(&completion.site.trait_name, &completion.site.entity_id),
+            _ => true,
+        }
+    }
+
     /// The store call a called unit parked on `to` holding `trait_name`'s instance `row` waits on, when this thread runs
     /// that call's frame's work: the frame reaching that instance waits on its own waiter (P-058 L2, cycle 4).
     fn instance_waits_on_this_frame(&self, to: Option<usize>, trait_name: &str, row: &str) -> Option<String> {
@@ -1733,6 +1826,7 @@ impl OwnerPool {
         let completions = &self.mailbox(to).completions;
         let mut met_completion = false;
         let held = self.owner_held(to);
+        let rows = self.held_rows(to);
         let at = queue.iter().position(|message| match (message, runner) {
             _ if Self::needs_no_lane(message) => true,
             // The rest of a message that parked on a call without its lane waits for the lane to be free: a cascade that
@@ -1747,7 +1841,7 @@ impl OwnerPool {
             // A call is always admitted, held or not: the turn holding its owner may be waiting on its caller (P-058 L1). Only
             // one to an instance a parked called unit holds waits (P-058 L2).
             (OwnerMessage::Call(unit, _), _) => free && !self.instance_held(to, unit.trait_name(), unit.row()),
-            _ if held => false,
+            _ if held || Self::message_held(&rows, message) => false,
             // Marked before the session's turn is read, so a turn given back meanwhile sees the mark and wakes this mailbox.
             (OwnerMessage::Completion(completion), Some(runner)) => {
                 met_completion = true;
@@ -1875,7 +1969,13 @@ impl OwnerPool {
         let (Some(kernel), Some(runner)) = (self.kernel(to), runner) else { return false };
         super::scheduler::note_message();
         let point = next.point();
-        let parkable = matches!(&next, OwnerMessage::Dispatch(_) | OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::DueTick { .. } | OwnerMessage::Completion(_));
+        let parkable = matches!(&next, OwnerMessage::Dispatch(_) | OwnerMessage::Deliver(..) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::DueTick { .. } | OwnerMessage::Completion(_));
+        // The rest of a row kernel turn that parked holding its own row steps that row as its own again (P-058 L6).
+        let _turn_row = TurnRow::enter(match &next {
+            OwnerMessage::Continue(turn) => turn.session_turn.as_ref().and_then(SessionCallTurn::held_row),
+            OwnerMessage::Completion(completion) if to.is_some_and(|index| index >= self.sessions) => Some((completion.site.trait_name.clone(), completion.site.entity_id.clone())),
+            _ => None,
+        });
         let due = self.due_ticks.of(to, &next);
         let kind = match &next {
             OwnerMessage::Completion(_) => MessageKind::Completion,
@@ -1980,17 +2080,16 @@ impl OwnerPool {
             other => other,
         };
         {
-            // A host's answer on a session or row kernel reaches other owners as a dispatch there does (P-058 slice 2); any
-            // other message, and one on the program's kernel, steps them in place.
-            let completion = kernel.owner_index.filter(|_| matches!(&next, OwnerMessage::Completion(_)) || matches!(&next, OwnerMessage::Continue(turn) if turn.completion));
-            let _in_message = completion.is_none().then(StepsInPlace::message);
+            // A message that parks reaches other owners as a dispatch there does: it calls them (P-058 slice 2, L6); an end
+            // steps what it reaches in place.
+            let _in_message = matches!(next, OwnerMessage::EndSession { .. }).then(StepsInPlace::message);
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             kernel.schedule_note(&next.point());
             // A completion sets its own scope from who asked; every other message is nobody's answer.
             let _detached = (!matches!(next, OwnerMessage::Completion(_))).then(DetachedScope::enter);
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
             // parks on a call it must wait for (P-058 L1), a called unit and a host's answer's route too (P-058 L2, L3).
-            let _turn = matches!(next, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::Completion(_)).then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
+            let _turn = matches!(next, OwnerMessage::Deliver(..) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::Completion(_)).then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
             let started = match next {
                 OwnerMessage::Continue(mut turn) => {
                     let parked = turn.resume.is_some() || turn.abandoned;
@@ -2027,7 +2126,7 @@ impl OwnerPool {
                     kernel.run_called_unit(*unit, call, runner);
                     return;
                 }
-                OwnerMessage::Deliver(items) => {
+                OwnerMessage::Deliver(items, _) => {
                     let first = items.front().map(|item| (item.trait_name.clone(), item.row.clone().unwrap_or_default(), item.event.clone())).unwrap_or_default();
                     (first, kernel.start_crossing(items))
                 }
@@ -2337,10 +2436,16 @@ impl RuntimeKernel {
         if MAILBOX_TURN.with(std::cell::Cell::get).is_some_and(|turn| turn.kind == MessageKind::Frame && turn.to == self.owner_index) {
             return None;
         }
-        let hold = match self.owner_index {
-            Some(index) if index < pool.sessions => return self.hold_session_turn(session),
-            Some(index) => Hold::Row(index),
-            None => Hold::Program,
+        // A row kernel's turn that knows its own row holds that instance only (P-058 L6).
+        let own_row = self.owner_index.filter(|index| *index >= pool.sessions).and_then(|_| RouteSite::current().or_else(TurnRow::current));
+        let hold = match (self.owner_index, own_row) {
+            (Some(index), _) if index < pool.sessions => return self.hold_session_turn(session),
+            (Some(index), Some((trait_name, row))) => {
+                pool.session_calls.lock().rows.push((index, trait_name.clone(), row.clone()));
+                return Some(SessionCallTurn { pool: Arc::clone(pool), hold: Hold::Instance(index, trait_name, row), to: self.owner_index, instance: None });
+            }
+            (Some(index), None) => Hold::Row(index),
+            (None, _) => Hold::Program,
         };
         *pool.session_calls.lock().owners.entry(hold.owner()).or_insert(0) += 1;
         Some(SessionCallTurn { pool: Arc::clone(pool), hold, to: self.owner_index, instance: None })
@@ -2351,7 +2456,13 @@ impl RuntimeKernel {
     /// call it parks on.
     pub(crate) fn hold_parked_turn(&self, session: Option<&str>, instance: Option<(String, String)>, waits_on: Option<&str>) -> Option<SessionCallTurn> {
         let mut held = self.hold_parked_owner(session)?;
-        if let (Some((trait_name, row)), Hold::Program | Hold::Row(_)) = (instance.or_else(RouteSite::current), &held.hold) {
+        // A route parked on a call to another owner is between its units: only one parked inside a step, on its store
+        // read, holds its instance from calls too (P-058 L6, cycle 3).
+        let strict = match instance {
+            Some(instance) => Some(instance),
+            None => RouteSite::current().filter(|_| waits_on.is_some()),
+        };
+        if let (Some((trait_name, row)), Hold::Program | Hold::Row(_) | Hold::Instance(..)) = (strict, &held.hold) {
             held.pool.session_calls.lock().instances.push(HeldInstance { to: self.owner_index, trait_name: trait_name.clone(), row: row.clone(), waits_on: waits_on.map(str::to_string) });
             held.instance = Some((trait_name, row));
         }
@@ -2637,6 +2748,12 @@ impl RuntimeKernel {
     /// scheduler lane or a store frame's row kernel lane (held for the whole dispatch or message), then the program's
     /// lane, then a row turn (held for one unit, never with another), so no two dispatches wait on each other.
     pub(super) fn unit_owner(&self, trait_name: &str, row: Option<&str>) -> Result<UnitOwner, KernelError> {
+        self.unit_owner_in(trait_name, row, false)
+    }
+
+    /// [`Self::unit_owner`] for a unit of a drive that parks on a call it makes (`parks`): the program's and a row
+    /// kernel's own mailbox turn then calls the owner of what it reaches too (P-058 L6).
+    pub(super) fn unit_owner_in(&self, trait_name: &str, row: Option<&str>, parks: bool) -> Result<UnitOwner, KernelError> {
         let Some(pool) = self.owner_pool() else { return Ok(UnitOwner::Here(None)) };
         // A store ask's frame steps wherever its work runs (EXEC-STORE-4): its mailbox's worker, or the thread holding it.
         if row.is_some_and(|row| self.store_ask_frames.read().contains(row)) {
@@ -2665,7 +2782,7 @@ impl RuntimeKernel {
                 return Ok(UnitOwner::Send(pool, owner));
             }
             // A thread that holds the callee's own lane (a dispatch it started under it) would wait on itself.
-            let calls = self.calls_owners(&pool, owner);
+            let calls = self.calls_owners(&pool, owner, parks);
             if calls && !pool.lane_held_here(owner) {
                 return Ok(UnitOwner::Call(pool, owner));
             }
@@ -2677,7 +2794,9 @@ impl RuntimeKernel {
             if calls {
                 pool.lock_path.note(super::lane::LockPath::HeldLaneFallback);
             } else {
-                pool.lock_path.note_foreign(self.foreign_step_reason(&pool, frame_work));
+                let why = self.foreign_step_reason(&pool, frame_work);
+                tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, row = ?row, from = %owner_label(self.owner_index), to = %owner_label(owner), reason = why.table(), mailbox = InMailboxTurn::current(), "owner:foreign-step");
+                pool.lock_path.note_foreign(why);
             }
             return Ok(UnitOwner::Here(Some(pool.owner_turn(owner)?)));
         }
@@ -2687,9 +2806,27 @@ impl RuntimeKernel {
         }
         let own_row = row.is_some_and(|row| row != crate::process_result::RUNTIME_SINGLETON) && self.scheduled_rows(trait_name);
         match owner {
-            Some(index) if own_row => Ok(UnitOwner::Here(Some(pool.owner_turn(Some(index))?))),
+            Some(index) if own_row => {
+                // A row of this kernel other than the message's own that a parked turn holds is that turn's: it is called
+                // or sent, never stepped under the holder (P-058 L6).
+                let row = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
+                if self.owner_index == Some(index) && self.own_turn_here(&pool) && !TurnRow::claim(trait_name, row) && pool.row_held(owner, trait_name, row) {
+                    if !self.viewer_waits() {
+                        return Ok(UnitOwner::Send(pool, owner));
+                    }
+                    if parks && self.lane.holder_here() == Some(true) && !StepsInPlace::current() {
+                        return Ok(UnitOwner::Call(pool, owner));
+                    }
+                }
+                Ok(UnitOwner::Here(Some(pool.owner_turn(Some(index))?)))
+            }
             _ => Ok(UnitOwner::Here(None)),
         }
+    }
+
+    /// Whether this thread runs a message of this kernel's own mailbox, other than a store frame's.
+    fn own_turn_here(&self, pool: &OwnerPool) -> bool {
+        MAILBOX_TURN.with(std::cell::Cell::get).is_some_and(|turn| turn.kind != MessageKind::Frame && turn.to == self.owner_index && turn.pool == pool as *const OwnerPool as usize)
     }
 
     /// Why this thread steps another owner's state in place (P-058 L0), the first that applies: a store frame's message,
@@ -2720,11 +2857,18 @@ impl RuntimeKernel {
     /// Whether a unit this thread steps on another owner's state is a call to that owner (owner 2026-11-30 night, steps
     /// 4c and 4d): this is a session kernel, the thread runs its lane's outermost turn and nothing [`StepsInPlace`]
     /// marks, outside a store driver's run. A host's answer run as a row kernel's message calls the program's kernel
-    /// (`owner` `None`) the same way; a row kernel never calls another (P-058 slice 2: a row's reply would wait on a row
-    /// kernel's mailbox whose answer may wait on its own). Everything else still steps the unit here under its owner's
-    /// turn.
-    fn calls_owners(&self, pool: &OwnerPool, owner: Option<usize>) -> bool {
-        (self.on_session_kernel(pool) || (owner.is_none() && self.completion_turn_here(pool))) && !StepsInPlace::current() && self.lane.holder_here() == Some(true) && !self.on_seam()
+    /// (`owner` `None`) the same way. The program's and a row kernel's own mailbox turn whose drive parks on its calls
+    /// (`parks`) calls any owner, a program session's step on the seam included (P-058 L6): the caller parks, calls are
+    /// always admitted and a parked row turn holds only its own instance, so no two turns wait on each other. Everything
+    /// else still steps the unit here under its owner's turn.
+    fn calls_owners(&self, pool: &OwnerPool, owner: Option<usize>, parks: bool) -> bool {
+        if StepsInPlace::current() || self.lane.holder_here() != Some(true) {
+            return false;
+        }
+        if self.on_session_kernel(pool) {
+            return !self.on_seam();
+        }
+        (parks && self.own_turn_here(pool)) || (owner.is_none() && self.completion_turn_here(pool) && !self.on_seam())
     }
 
     /// Whether this thread runs a viewer's dispatch nested in place (its session kernel's lane re-entered or answering
@@ -2754,7 +2898,7 @@ impl RuntimeKernel {
         self.owner_index.is_some_and(|index| index < pool.sessions)
     }
 
-    fn on_seam(&self) -> bool {
+    pub(super) fn on_seam(&self) -> bool {
         self.sessions.seam_threads.read().contains(&orbital_core_base::sync::current_thread())
     }
 
@@ -2804,6 +2948,11 @@ impl RuntimeKernel {
     /// The program's and row kernels' mailboxes a parked turn holds now (P-058 L1).
     pub(crate) fn owner_hold_count(&self) -> usize {
         self.owners.get().map_or(0, |pool| pool.session_calls.lock().owners.len())
+    }
+
+    /// The row instances parked row kernel turns hold now (P-058 L6).
+    pub(crate) fn row_hold_count(&self) -> usize {
+        self.owners.get().map_or(0, |pool| pool.session_calls.lock().rows.len())
     }
 
     /// The park and resume running totals for this program (all zero before a pool serves it).
@@ -3526,6 +3675,32 @@ mod store_ask_frame_tests {
         assert_eq!(pool.runnable_at(to, &held.0, runner.as_ref()), Some(0), "the kernel's other messages stay postponed");
         held.0.clear();
         held.1 = false;
+    }
+
+    // P-058 L6: a row kernel's parked turn that knows its own row holds that instance only: a message for another row of
+    // the kernel runs meanwhile, one for the held row waits; once the hold is given back they run in arrival order.
+    #[test]
+    fn a_parked_row_turn_that_knows_its_row_holds_only_that_instance() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(&kernel.owner_pool().expect("a served program has a pool"));
+        let row_kernel = kernel.owner_of_site("Line", "k1");
+        let to = row_kernel.owner_index;
+        let other = (0..512).map(|i| format!("r{i}")).find(|row| Arc::ptr_eq(&kernel.owner_of_site("Line", row), &row_kernel)).expect("another row on the same kernel");
+        let hold = {
+            let _own = TurnRow::enter(Some(("Line".to_string(), "k1".to_string())));
+            row_kernel.hold_parked_owner(None)
+        };
+        assert!(hold.as_ref().is_some_and(|hold| matches!(&hold.hold, Hold::Instance(index, trait_name, row) if Some(*index) == to && trait_name == "Line" && row == "k1")));
+        assert_eq!((kernel.owner_hold_count(), kernel.row_hold_count()), (0, 1), "the whole kernel is held");
+        let tick = |row: &str| OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), session: None, rows: vec![(row.to_string(), row.to_string())] };
+        let deliver = |row: &str| OwnerMessage::Deliver(VecDeque::new(), Some(Box::new(("Line".to_string(), row.to_string()))));
+        let runner = pool.runner.upgrade();
+        let queue = VecDeque::from([tick("k1"), deliver("k1"), deliver(&other)]);
+        assert_eq!(pool.runnable_at(to, &queue, runner.as_ref()), Some(2), "only the other row's message may run while k1 is held");
+        assert!(pool.row_held(to, "Line", "k1") && !pool.row_held(to, "Line", &other));
+        drop(hold);
+        assert_eq!(kernel.row_hold_count(), 0, "the instance's hold was not given back");
+        assert_eq!(pool.runnable_at(to, &queue, runner.as_ref()), Some(0));
     }
 
     // L1: a park its runner never made (a crash between the drive and the park) gives its owner's hold back with the

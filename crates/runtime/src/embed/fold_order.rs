@@ -116,6 +116,10 @@ impl FoldOrder {
         s.open.remove(&flight)
     }
 
+    pub(super) fn open_count(&self) -> usize {
+        self.state.lock().open.len()
+    }
+
     /// Every open flight ends: a host that posts and folds synchronously has no overlapping dispatch.
     pub(super) fn end_all(&self) {
         let mut s = self.state.lock();

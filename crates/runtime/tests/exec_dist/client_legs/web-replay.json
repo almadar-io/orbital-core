@@ -96,6 +96,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": [
                       "Workflow"
@@ -149,6 +150,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": []
                   },
@@ -178,6 +180,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "INIT",
+                "framesProtocol": 2,
                 "mount": [
                   {
                     "event": "INIT",
@@ -334,6 +337,7 @@
           {
             "clientId": "tab",
             "event": "INIT",
+            "framesProtocol": 2,
             "mount": [
               {
                 "event": "INIT",
@@ -378,6 +382,7 @@
                 }
               },
               "event": "APPROVE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -403,6 +408,7 @@
             "request": {
               "clientId": "tab",
               "event": "INIT",
+              "framesProtocol": 2,
               "mount": [
                 {
                   "event": "INIT",
@@ -446,6 +452,7 @@
                 }
               },
               "event": "APPROVE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -577,6 +584,7 @@
                   }
                 },
                 "event": "APPROVE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -658,6 +666,7 @@
             "request": {
               "clientId": "tab",
               "event": "INIT",
+              "framesProtocol": 2,
               "mount": [
                 {
                   "event": "INIT",
@@ -762,6 +771,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": [
                       "Workflow"
@@ -815,6 +825,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": []
                   },
@@ -844,6 +855,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "INIT",
+                "framesProtocol": 2,
                 "mount": [
                   {
                     "event": "INIT",
@@ -1047,6 +1059,7 @@
                 }
               },
               "event": "APPROVE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -1196,6 +1209,7 @@
                   }
                 },
                 "event": "APPROVE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -1326,6 +1340,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": [
                       "Workflow"
@@ -1379,6 +1394,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": []
                   },
@@ -1408,6 +1424,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "INIT",
+                "framesProtocol": 2,
                 "mount": [
                   {
                     "event": "INIT",
@@ -1564,6 +1581,7 @@
           {
             "clientId": "tab",
             "event": "INIT",
+            "framesProtocol": 2,
             "mount": [
               {
                 "event": "INIT",
@@ -1608,6 +1626,7 @@
                 }
               },
               "event": "APPROVE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -1633,6 +1652,7 @@
             "request": {
               "clientId": "tab",
               "event": "INIT",
+              "framesProtocol": 2,
               "mount": [
                 {
                   "event": "INIT",
@@ -1676,6 +1696,7 @@
                 }
               },
               "event": "APPROVE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -1807,6 +1828,7 @@
                   }
                 },
                 "event": "APPROVE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -1888,6 +1910,7 @@
             "request": {
               "clientId": "tab",
               "event": "INIT",
+              "framesProtocol": 2,
               "mount": [
                 {
                   "event": "INIT",
@@ -1992,6 +2015,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": [
                       "Workflow"
@@ -2045,6 +2069,7 @@
                 "leg": {
                   "clientId": "tab",
                   "event": "INIT",
+                  "framesProtocol": 2,
                   "payload": {
                     "_awaitingInit": []
                   },
@@ -2074,6 +2099,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "INIT",
+                "framesProtocol": 2,
                 "mount": [
                   {
                     "event": "INIT",
@@ -2220,7 +2246,7 @@
             },
             "resync": {
               "session": "tab",
-              "since": 0
+              "since": 1
             },
             "serverLegs": []
           },
@@ -2252,6 +2278,7 @@
                 }
               },
               "event": "APPROVE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -2277,7 +2304,8 @@
             "request": {
               "clientId": "tab",
               "event": "$FRAMES",
-              "framesSince": 0
+              "framesProtocol": 2,
+              "framesSince": 1
             }
           }
         ],
@@ -2391,6 +2419,7 @@
                   }
                 },
                 "event": "APPROVE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -2540,6 +2569,7 @@
                 }
               },
               "event": "NOTE_EDIT",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "noteId": "n1"
@@ -2566,6 +2596,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -2584,6 +2615,7 @@
                 }
               },
               "event": "NOTE_EDIT",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "noteId": "n1"
@@ -2701,6 +2733,7 @@
                   }
                 },
                 "event": "NOTE_EDIT",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": [],
                   "noteId": "n1"
@@ -2849,6 +2882,7 @@
                 }
               },
               "event": "NOTE_EDIT",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "noteId": "n1"
@@ -2875,6 +2909,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -2893,6 +2928,7 @@
                 }
               },
               "event": "NOTE_EDIT",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "noteId": "n1"
@@ -3010,6 +3046,7 @@
                   }
                 },
                 "event": "NOTE_EDIT",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": [],
                   "noteId": "n1"
@@ -3160,6 +3197,7 @@
                     }
                   },
                   "event": "LOAD",
+                  "framesProtocol": 2,
                   "payload": {
                     "page": 2.0
                   },
@@ -3236,6 +3274,7 @@
                 }
               },
               "event": "LOAD",
+              "framesProtocol": 2,
               "payload": {
                 "page": 2.0
               },
@@ -3374,6 +3413,7 @@
                     }
                   },
                   "event": "LOAD",
+                  "framesProtocol": 2,
                   "payload": {
                     "page": 2.0
                   },
@@ -3450,6 +3490,7 @@
                 }
               },
               "event": "LOAD",
+              "framesProtocol": 2,
               "payload": {
                 "page": 2.0
               },
@@ -3643,6 +3684,7 @@
             "request": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -3668,6 +3710,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -3676,6 +3719,7 @@
             "request": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -3709,6 +3753,7 @@
                 }
               },
               "event": "MEASURE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -3813,6 +3858,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "CHECK",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -3846,6 +3892,7 @@
                   }
                 },
                 "event": "MEASURE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -4046,6 +4093,7 @@
             "request": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4071,6 +4119,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -4079,6 +4128,7 @@
             "request": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4112,6 +4162,7 @@
                 }
               },
               "event": "MEASURE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4216,6 +4267,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "CHECK",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -4249,6 +4301,7 @@
                   }
                 },
                 "event": "MEASURE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -4361,6 +4414,7 @@
                 }
               },
               "event": "MEASURE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4386,6 +4440,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -4402,6 +4457,7 @@
                 }
               },
               "event": "MEASURE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4514,6 +4570,7 @@
                   }
                 },
                 "event": "MEASURE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -4628,6 +4685,7 @@
             "leg": {
               "clientId": "tab",
               "event": "READ",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4722,6 +4780,7 @@
                 }
               },
               "event": "MEASURE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4747,6 +4806,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -4763,6 +4823,7 @@
                 }
               },
               "event": "MEASURE",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -4875,6 +4936,7 @@
                   }
                 },
                 "event": "MEASURE",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -4988,6 +5050,7 @@
             "request": {
               "clientId": "tab",
               "event": "READ",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5076,6 +5139,7 @@
             "leg": {
               "clientId": "tab",
               "event": "READ",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5178,6 +5242,7 @@
             "leg": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5276,6 +5341,7 @@
             "leg": {
               "clientId": "tab",
               "event": "READ",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5403,6 +5469,7 @@
             "request": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5415,6 +5482,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -5423,6 +5491,7 @@
             "request": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5511,6 +5580,7 @@
             "leg": {
               "clientId": "tab",
               "event": "CHECK",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5608,6 +5678,7 @@
             "request": {
               "clientId": "tab",
               "event": "READ",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5696,6 +5767,7 @@
             "leg": {
               "clientId": "tab",
               "event": "READ",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5765,6 +5837,7 @@
             "leg": {
               "clientId": "tab",
               "event": "OPEN",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "q": 1
@@ -5849,6 +5922,7 @@
             "request": {
               "clientId": "tab",
               "event": "LOAD",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -5912,6 +5986,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "LOAD",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },
@@ -6055,6 +6130,7 @@
             "request": {
               "clientId": "tab",
               "event": "OPEN",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "q": 1
@@ -6068,6 +6144,7 @@
             "request": {
               "clientId": "tab",
               "event": "$MOUNT",
+              "framesProtocol": 2,
               "mount": []
             }
           },
@@ -6076,6 +6153,7 @@
             "request": {
               "clientId": "tab",
               "event": "OPEN",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "q": 1
@@ -6129,6 +6207,7 @@
             "leg": {
               "clientId": "tab",
               "event": "OPEN",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": [],
                 "q": 1
@@ -6213,6 +6292,7 @@
             "request": {
               "clientId": "tab",
               "event": "LOAD",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -6227,6 +6307,7 @@
             "from": {
               "clientId": "tab",
               "event": "LOAD",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -6244,6 +6325,7 @@
             "to": {
               "clientId": "tab",
               "event": "LOAD",
+              "framesProtocol": 2,
               "payload": {
                 "_awaitingInit": []
               },
@@ -6299,6 +6381,7 @@
               "leg": {
                 "clientId": "tab",
                 "event": "LOAD",
+                "framesProtocol": 2,
                 "payload": {
                   "_awaitingInit": []
                 },

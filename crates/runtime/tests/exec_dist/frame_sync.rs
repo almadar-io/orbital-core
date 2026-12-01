@@ -552,12 +552,12 @@ fn flow() -> OrbitalSchema {
 
 /// The completion's push (`awaitingApproval`) is sealed first, the user's answer (`approved`) second, and the client
 /// folds them the other way round: the frames are protected by their versions, the state today is not (the state loop
-/// in `client_leg.rs` adopts `states` whether or not the delta was stale).
+/// in `client_leg.rs` adopts `states` whether or not the delta was stale). The session is a protocol 2 client's: the
+/// `state` op is sent to protocol 2 only.
 #[test]
-#[ignore = "G-CROSS-862: K5 S3 (the `state` op moves a server trait's state with its frame under one version)"]
 fn a_push_sealed_before_an_answer_but_folded_after_it_does_not_move_a_server_traits_state_back() {
     let host = EmbeddedServer::new(flow()).unwrap();
-    crate::support::mount_session(&host, "Main", "tab");
+    mount_v2(&host, "Main", "tab");
     let client = EmbeddedKernel::new(flow(), "tab").unwrap();
     let push = run(&host, "Main", to("tab", "Flow", "MODEL_DONE", json!({})));
     let answer = run(&host, "Main", to("tab", "Flow", "APPROVE", json!({})));
@@ -608,7 +608,6 @@ fn a_remount_carries_the_acknowledged_frames_so_the_retried_write_lands_once() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "G-CROSS-862: K5 S3 (a client applies a delta only in the epoch it holds)"]
 fn a_delta_of_a_previous_incarnation_is_not_applied_to_the_new_one() {
     let old = EmbeddedServer::new(writer()).unwrap();
     old.kernel().set_frames_boot(1);

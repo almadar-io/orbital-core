@@ -626,10 +626,10 @@ impl RuntimeKernel {
         let mut creates = false;
         if item.listen_key.is_none() && item.repaint.is_none() {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
-            match self.unit_owner(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid))).map_err(Fault::from)? {
+            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), parks).map_err(Fault::from)? {
                 super::owners::UnitOwner::Send(pool, owner) => {
                     tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
-                    pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
+                    pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item]), None));
                     return Ok(true);
                 }
                 super::owners::UnitOwner::Here(turn) => _owner_turn = turn,
@@ -688,10 +688,11 @@ impl RuntimeKernel {
                 }
                 Ok(row) => {
                     drop(key_steps);
-                    let here = match self.unit_owner(&item.trait_name, Some(&row)).map_err(Fault::from)? {
+                    let here = match self.unit_owner_in(&item.trait_name, Some(&row), parks).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
                             tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
-                            pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item])));
+                            let at = Box::new((item.trait_name.clone(), row));
+                            pool.send(owner, super::owners::OwnerMessage::Deliver(VecDeque::from([item]), Some(at)));
                             return Ok(true);
                         }
                         super::owners::UnitOwner::Here(turn) => {
@@ -786,6 +787,7 @@ impl RuntimeKernel {
             locale: self.step.dispatch_locale.read().clone(),
             host: self.current_host_scope(),
             identity: self.run_identity(),
+            seam: self.on_seam(),
         };
         self.send_call(pool, to, called)
     }
@@ -805,7 +807,7 @@ impl RuntimeKernel {
     /// under this kernel's lane, its asks answered by `runner` in the caller's host scope, and answer `call` with what
     /// it did.
     pub(crate) fn run_called_unit(&self, unit: CalledUnit, call: super::owners::OwnerCall, runner: &dyn super::owners::OwnerRunner) {
-        let CalledUnit { unit, creates, visited, session, asker, program, now, locale, host, identity } = unit;
+        let CalledUnit { unit, creates, visited, session, asker, program, now, locale, host, identity, seam } = unit;
         let identity = identity.unwrap_or_else(|| self.starting_identity(asker.as_ref().or(session.as_ref())));
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
@@ -836,6 +838,7 @@ impl RuntimeKernel {
                 then: None,
                 init: None,
                 replied: Arc::clone(&replied),
+                seam,
             })),
             tick: None,
             program,
@@ -864,6 +867,8 @@ impl RuntimeKernel {
     /// [`Self::step_unit`] does. What it did is kept for the reply; only a step that waits on the host stops the pass.
     fn step_called(&self, called: &mut CalledStage) -> Result<Flow, Fault> {
         let _turn = self.own_row_turn()?;
+        // A caller on the store seam (a program session's step) is stepped as it would have stepped the unit in place.
+        let _seam = called.seam.then(|| self.enter_store_seam());
         let Some(item) = called.item.take() else { return Ok(Flow::Done) };
         if called.creates && self.keyed_instance_missing(&item.trait_name, &called.row) {
             return match self.create_keyed_row(&item.trait_name, &called.row) {
@@ -1234,6 +1239,8 @@ pub(crate) struct CalledUnit {
     host: Option<super::owners::HostHandle>,
     /// Who the sender steps as (EXEC-FIELD-3): the callee steps as its caller.
     identity: Option<Arc<identity_session::RunIdentity>>,
+    /// The sender steps on the store seam (P-058 L6).
+    seam: bool,
 }
 
 impl CalledUnit {
@@ -1273,6 +1280,7 @@ pub(super) struct CalledStage {
     /// The row's `ROW_INIT` reply, kept while the delivery steps.
     init: Option<Box<Result<UnitReply, UnitFailed>>>,
     replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>>,
+    seam: bool,
 }
 
 impl CalledStage {

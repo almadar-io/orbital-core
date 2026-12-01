@@ -24,6 +24,8 @@ pub enum FrameWrite {
     /// These fields and no others.
     Replaced(ValueMap),
     Removed,
+    /// The trait instance the key names ran a step and is in this state: sealed for a protocol 2 record only.
+    State(String),
 }
 
 struct ViewRecord {
@@ -33,6 +35,8 @@ struct ViewRecord {
     protocol: u8,
     version: u64,
     frames: IndexMap<String, HeldFrame>,
+    /// The state of each server-run trait instance the record sent, from protocol 2, so a snapshot carries them.
+    states: IndexMap<String, String>,
     /// What a snapshot of `frames` holds, in held bytes, measured from protocol 2: the bound of `log`.
     bytes: u64,
     log: FrameLog,
@@ -55,8 +59,9 @@ fn frame_held_bytes(frame: &str, entity: &SharedEntity) -> u64 {
     held.bytes()
 }
 
-/// The frame protocol whose clients are sent a delta's epoch and the merged log (EXEC-DIST-7).
-const FRAMES_PROTOCOL_LOG: u8 = 2;
+/// The frame protocol whose clients are sent a delta's epoch, the merged log and `state` ops (EXEC-DIST-7): the one
+/// this kernel folds as a client and declares on every leg it builds.
+pub const FRAMES_PROTOCOL_LOG: u8 = 2;
 
 impl ViewRecord {
     fn new(epoch: FrameEpoch) -> Self {
@@ -65,6 +70,7 @@ impl ViewRecord {
             protocol: 1,
             version: 0,
             frames: IndexMap::default(),
+            states: IndexMap::default(),
             bytes: 0,
             log: FrameLog::default(),
             identity: None,
@@ -93,6 +99,7 @@ impl ViewRecord {
             }
         } else if !self.logs() {
             self.log = FrameLog::default();
+            self.states = IndexMap::default();
         }
     }
 
@@ -158,6 +165,13 @@ impl ViewRecord {
                         FrameOp::push_set(&mut ops, frame, changed);
                     }
                 },
+                FrameWrite::State(state) if logs => {
+                    if self.states.get(&frame) != Some(&state) {
+                        self.states.insert(frame.clone(), state.clone());
+                        ops.push(FrameOp::State { frame, state });
+                    }
+                }
+                FrameWrite::State(_) => {}
             }
         }
         ops
@@ -185,6 +199,9 @@ impl ViewRecord {
                 frame: frame.clone(),
                 fields,
             });
+        }
+        for (frame, state) in &self.states {
+            ops.push(FrameOp::State { frame: frame.clone(), state: state.clone() });
         }
         FrameDelta {
             session: Some(session.to_string()),
@@ -374,6 +391,7 @@ impl RuntimeKernel {
                         FrameWrite::Fields(fields) => {
                             FrameOp::push_set(&mut ops, frame, fields);
                         }
+                        FrameWrite::State(_) => {}
                     }
                 }
                 let identity = identity.filter(|identity| identity.user.is_some());
@@ -517,10 +535,13 @@ impl RuntimeKernel {
                         .extend(fields.iter().map(|(k, v)| (k.clone(), (**v).clone())));
                 }
             }
-            return whole
+            let mut writes: Vec<(String, FrameWrite)> = whole
                 .into_iter()
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
                 .collect();
+            let boot = self.registry.boot_traits.read();
+            self.push_state_writes(outcomes, &|t: &str| boot.contains(t), &mut writes);
+            return writes;
         }
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
@@ -584,7 +605,30 @@ impl RuntimeKernel {
             }
         }
         writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
+        self.push_state_writes(outcomes, &|t: &str| boot.contains(t), &mut writes);
         writes
+    }
+
+    /// For a protocol 2 record only (EXEC-DIST-4): the state of each server-run trait instance a step of `outcomes` ran,
+    /// keyed `Trait` or `Trait#row`, so it moves with the frames under the delta's version.
+    fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, writes: &mut Vec<(String, FrameWrite)>) {
+        let session = self.thread_session();
+        let logs = self
+            .view_records
+            .records
+            .lock()
+            .get(session.as_deref().unwrap_or(PROGRAM_SESSION))
+            .is_some_and(ViewRecord::logs);
+        if !logs {
+            return;
+        }
+        let defs = self.registry.trait_definitions.read();
+        for (trait_name, outcome) in outcomes {
+            let server_run = defs.get(trait_name).is_some_and(|def| self.dispatch_mode_of(def) == DispatchMode::PersistedAwaited);
+            if outcome.executed && server_run && !boot(trait_name) {
+                writes.push((self.own_row_frame_key(trait_name, &outcome.entity_id), FrameWrite::State(outcome.new_state.clone())));
+            }
+        }
     }
 
     /// Whether keyed `row` of `trait_name` no longer exists: no instance in this session or the program session.
@@ -637,13 +681,84 @@ impl InboundViews {
     pub(super) fn view_count(&self) -> usize {
         self.views.lock().len()
     }
+
+    /// Whether a host numbered a record's epoch to this client: it speaks frame protocol 2, so its server-run traits'
+    /// states reach this client as `state` ops and never through the unversioned `states`.
+    pub(super) fn versioned(&self) -> bool {
+        self.views.lock().values().any(|view| view.epoch.is_some())
+    }
+
+    /// A gap a held delta waits behind: the version to ask `framesSince` from.
+    fn gap(&self) -> Option<FramesResync> {
+        self.views
+            .lock()
+            .iter()
+            .find(|(_, view)| !view.held.is_empty())
+            .map(|(session, view)| FramesResync { session: session.clone(), since: view.version })
+    }
 }
+
+/// The most deltas a client holds ahead of a gap (EXEC-DIST-7); past it the oldest goes, and the resync fills it.
+const HELD_DELTAS: usize = 32;
 
 #[derive(Default, Clone)]
 struct InboundView {
     version: u64,
+    /// The epoch `version` counts in; `None` until a host named one.
+    epoch: Option<FrameEpoch>,
     ids: HashMap<String, String>,
     known: std::collections::BTreeSet<String>,
+    /// Deltas that start past `version`, waiting for the ones between.
+    held: Vec<FrameDelta>,
+}
+
+/// What a client does with a versioned delta (EXEC-DIST-7).
+enum Admit {
+    Apply,
+    /// Already applied: `to` at or behind the version held.
+    Skip,
+    /// It starts past the version held: kept until the gap closes.
+    Hold,
+    /// Another incarnation's versions, not a snapshot: they never compare with the ones held.
+    Foreign,
+}
+
+impl InboundView {
+    /// A client at `h` applies a delta when `from ≤ h < to` in the epoch it holds, ignores it when `to ≤ h`, holds it
+    /// when `from > h`; another epoch's delta applies only as a snapshot. An unversioned-epoch (protocol 1) snapshot
+    /// always applies, as a revived protocol 1 record restarts its versions.
+    fn admit(&self, delta: &FrameDelta) -> Admit {
+        let theirs = delta.epoch.as_deref().copied();
+        if theirs.is_some() && self.epoch.is_some() && theirs != self.epoch {
+            return if delta.is_snapshot() { Admit::Apply } else { Admit::Foreign };
+        }
+        if theirs.is_none() && delta.is_snapshot() {
+            return Admit::Apply;
+        }
+        if delta.to <= self.version && !(delta.from == self.version && delta.ops.is_empty()) {
+            return Admit::Skip;
+        }
+        if delta.from <= self.version {
+            Admit::Apply
+        } else {
+            Admit::Hold
+        }
+    }
+
+    fn hold(&mut self, delta: &FrameDelta) {
+        if self.held.len() >= HELD_DELTAS {
+            self.held.remove(0);
+        }
+        self.held.push(delta.clone());
+    }
+
+    /// The held delta that applies now, taken; held deltas already passed, or of another epoch, are dropped.
+    fn take_ready(&mut self) -> Option<FrameDelta> {
+        let (version, epoch) = (self.version, self.epoch);
+        self.held.retain(|held| held.to > version && held.epoch.as_deref().copied().is_none_or(|theirs| Some(theirs) == epoch));
+        let at = self.held.iter().position(|held| held.from <= version)?;
+        Some(self.held.remove(at))
+    }
 }
 
 /// The records this client must fetch the frames of again: its version of `session` fell behind a delta.
@@ -712,10 +827,12 @@ impl RuntimeKernel {
         }
     }
 
-    /// Fold a server's frame delta into this kernel's frames, at the version it starts from: a delta already applied
-    /// (`to` at or behind the version held) changes nothing, a gap applies nothing and asks for a resync, a snapshot
-    /// replaces. `base` is the rows the leg carried, by frame: a field equal to the client's own is the host echoing
-    /// it, not a write. A frame only traits the client keeps its own copy of read keeps the client's value (EXEC-DIST-4).
+    /// Fold a server's frame delta into this kernel's frames by its range (EXEC-DIST-7): at a held version `h` with
+    /// `from ≤ h < to` it applies, with `to ≤ h` it changes nothing, past `h` it is held until the deltas between arrive
+    /// (and asks for a resync meanwhile), and another epoch's delta applies only as a snapshot. A delta that applies
+    /// lets every held delta that now follows it apply too. `base` is the rows the leg carried, by frame: a field equal
+    /// to the client's own is the host echoing it, not a write. A frame only traits the client keeps its own copy of
+    /// read keeps the client's value (EXEC-DIST-4).
     pub fn apply_server_frames(
         &self,
         delta: &FrameDelta,
@@ -724,27 +841,59 @@ impl RuntimeKernel {
     ) -> Result<FramesApplied, KernelError> {
         let key = delta.session.clone().unwrap_or_default();
         let mut views = self.inbound_views.views.lock();
-        let held = views.get(&key).cloned().unwrap_or_default();
+        let mut view = views.get(&key).cloned().unwrap_or_default();
         if let Some(session) = &delta.session {
-            if !delta.is_snapshot() {
-                if delta.to <= held.version && !(delta.from == held.version && delta.ops.is_empty())
-                {
-                    return Ok(FramesApplied::default());
+            match view.admit(delta) {
+                Admit::Apply => {}
+                Admit::Skip => return Ok(FramesApplied::default()),
+                Admit::Hold => {
+                    view.hold(delta);
+                    let since = view.version;
+                    views.insert(key, view);
+                    return Ok(FramesApplied { resync: Some(FramesResync { session: session.clone(), since }), ..Default::default() });
                 }
-                if delta.from != held.version {
-                    return Ok(FramesApplied {
-                        resync: Some(FramesResync {
-                            session: session.clone(),
-                            since: held.version,
-                        }),
-                        ..Default::default()
-                    });
+                Admit::Foreign => {
+                    return Ok(FramesApplied { resync: Some(FramesResync { session: session.clone(), since: 0 }), ..Default::default() });
                 }
             }
         }
-        let mut ids = held.ids.clone();
-        let mut known = held.known.clone();
+        let mut applied = FramesApplied::default();
+        self.apply_frame_delta(&mut view, delta, kept_here, base, &mut applied)?;
+        if let Some(session) = &delta.session {
+            while let Some(next) = view.take_ready() {
+                if let Err(refused) = self.apply_frame_delta(&mut view, &next, kept_here, None, &mut applied) {
+                    views.insert(key, view);
+                    return Err(refused);
+                }
+            }
+            if !view.held.is_empty() {
+                applied.resync = Some(FramesResync { session: session.clone(), since: view.version });
+            }
+        }
+        applied.ids = view.ids.clone();
+        views.insert(key, view);
+        Ok(applied)
+    }
+
+    /// The resync a held delta still waits on, if one does.
+    pub fn frames_gap(&self) -> Option<FramesResync> {
+        self.inbound_views.gap()
+    }
+
+    /// One admitted delta applied to this kernel's frames and to `view`, its writes added to `applied`. Nothing is
+    /// written, and `view` is left as it was, when the delta is refused.
+    fn apply_frame_delta(
+        &self,
+        view: &mut InboundView,
+        delta: &FrameDelta,
+        kept_here: &dyn Fn(&str) -> bool,
+        base: Option<&HashMap<String, ValueMap>>,
+        applied: &mut FramesApplied,
+    ) -> Result<(), KernelError> {
+        let mut ids = view.ids.clone();
+        let mut known = view.known.clone();
         let mut writes: Vec<(String, FrameWrite)> = Vec::new();
+        let mut states: Vec<(String, String)> = Vec::new();
         let push_fields = |writes: &mut Vec<(String, FrameWrite)>,
                            frame: &str,
                            fields: ValueMap| {
@@ -776,9 +925,13 @@ impl RuntimeKernel {
                         push_fields(&mut writes, frame, fields.clone());
                     }
                 }
+                FrameOp::State { frame, state } => match states.iter_mut().find(|(held, _)| held == frame) {
+                    Some((_, held)) => held.clone_from(state),
+                    None => states.push((frame.clone(), state.clone())),
+                },
             }
         }
-        let mut applied = Vec::new();
+        let mut frames = Vec::new();
         for (frame, write) in writes {
             if self.frame_is_kept_here(&frame, kept_here) {
                 continue;
@@ -794,12 +947,12 @@ impl RuntimeKernel {
                             .collect();
                     }
                     // A trait's frame is the one its own steps read; the `id` its row names is a field of it.
-                    applied.push((frame, FrameWrite::Fields(fields)));
+                    frames.push((frame, FrameWrite::Fields(fields)));
                 }
-                other => applied.push((frame, other)),
+                other => frames.push((frame, other)),
             }
         }
-        for (frame, write) in &applied {
+        for (frame, write) in &frames {
             let Some((_, entity_type)) = self.frame_home(frame) else {
                 return Err(KernelError::Internal(format!("server response refused: it writes frame `{frame}`, which this program does not declare")));
             };
@@ -824,7 +977,22 @@ impl RuntimeKernel {
                 }
             }
         }
-        for (frame, write) in &applied {
+        let mut moved: Vec<(String, String, String)> = Vec::new();
+        for (instance, state) in states {
+            let (trait_name, row) = match instance.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
+                Some((trait_name, row)) => (trait_name.to_string(), row.to_string()),
+                None => (instance.clone(), RUNTIME_SINGLETON.to_string()),
+            };
+            match self.trait_dispatch_mode(&trait_name) {
+                None => {
+                    return Err(KernelError::Internal(format!("server response refused: it moves the state of trait `{trait_name}`, which this program does not declare")));
+                }
+                // The host sends only its own traits' states; one the client commits itself stays the client's.
+                Some(DispatchMode::PersistedAwaited) => moved.push((trait_name, row, state)),
+                Some(_) => {}
+            }
+        }
+        for (frame, write) in &frames {
             let Some((trait_name, entity_type)) = self.frame_home(frame) else {
                 continue;
             };
@@ -842,7 +1010,18 @@ impl RuntimeKernel {
                     );
                 }
                 FrameWrite::Removed => self.remove_trait_frame(&trait_name, &entity_type, &id),
-                FrameWrite::Replaced(_) => {}
+                FrameWrite::Replaced(_) | FrameWrite::State(_) => {}
+            }
+        }
+        if !moved.is_empty() {
+            let mut state_manager = self.state_manager.write();
+            for (trait_name, row, state) in &moved {
+                let entity_id = self.state_key(Some(row.as_str()));
+                if state_manager.get_or_create_state(trait_name, entity_id.as_deref()).is_ok() {
+                    if let Some(held) = state_manager.get_state_mut(trait_name, entity_id.as_deref()) {
+                        held.transition_to(state);
+                    }
+                }
             }
         }
         if let Some(identity) = &delta.identity {
@@ -851,24 +1030,18 @@ impl RuntimeKernel {
         if let Some(theme) = &delta.theme {
             self.mirror_theme(theme);
         }
-        let version = if delta.session.is_some() {
-            delta.to
-        } else {
-            held.version
-        };
-        views.insert(
-            key,
-            InboundView {
-                version,
-                ids: ids.clone(),
-                known,
-            },
-        );
-        Ok(FramesApplied {
-            writes: applied,
-            resync: None,
-            ids,
-            host_left: Vec::new(),
-        })
+        if delta.session.is_some() {
+            view.version = delta.to;
+            if let Some(epoch) = delta.epoch.as_deref() {
+                if view.epoch != Some(*epoch) {
+                    view.held.clear();
+                }
+                view.epoch = Some(*epoch);
+            }
+        }
+        view.ids = ids;
+        view.known = known;
+        applied.writes.extend(frames);
+        Ok(())
     }
 }

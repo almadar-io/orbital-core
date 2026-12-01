@@ -1148,6 +1148,7 @@ impl RuntimeKernel {
         counted.extend(self.load_check_tables());
         counted.extend(self.due_tick_tables());
         counted.push(("droppedAsks", self.dropped_ask_count()));
+        counted.push(("rowInstancesHeldByParks", self.row_hold_count()));
         counted
     }
 

@@ -121,7 +121,8 @@
               "event": "INIT"
             }
           ],
-          "residence": "server"
+          "residence": "server",
+          "framesProtocol": 2
         }
       }
     ],
@@ -262,7 +263,8 @@
               "event": "INIT"
             }
           ],
-          "residence": "server"
+          "residence": "server",
+          "framesProtocol": 2
         }
       }
     ],

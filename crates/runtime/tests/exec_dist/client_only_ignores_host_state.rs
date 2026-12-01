@@ -737,7 +737,7 @@ fn leg_frames(keyed: bool) -> Vec<String> {
     response.frames.iter().flat_map(|delta| delta.ops.iter()).flat_map(|op| match op {
         orbital_core_runtime::effects::frame_delta::FrameOp::Put { frame, .. } | orbital_core_runtime::effects::frame_delta::FrameOp::Del { frame } => vec![frame.clone()],
         orbital_core_runtime::effects::frame_delta::FrameOp::Set { frames } => frames.iter().map(|(f, _)| f.clone()).collect(),
-        orbital_core_runtime::effects::frame_delta::FrameOp::Clear => Vec::new(),
+        orbital_core_runtime::effects::frame_delta::FrameOp::Clear | orbital_core_runtime::effects::frame_delta::FrameOp::State { .. } => Vec::new(),
     }).collect()
 }
 

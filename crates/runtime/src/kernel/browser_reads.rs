@@ -343,7 +343,7 @@ impl RuntimeKernel {
             match op {
                 FrameOp::Put { frame, fields } => keep(frame, fields),
                 FrameOp::Set { frames } => frames.iter_mut().for_each(|(frame, fields)| keep(frame, fields)),
-                FrameOp::Del { .. } | FrameOp::Clear => {}
+                FrameOp::Del { .. } | FrameOp::Clear | FrameOp::State { .. } => {}
             }
         }
         delta.ops.retain(|op| !matches!(op, FrameOp::Set { frames } if frames.iter().all(|(_, f)| f.is_empty())));

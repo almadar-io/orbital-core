@@ -193,6 +193,7 @@ pub fn mount_leg_request(
         entity_id,
         client_id: Some(client_id.to_string()),
         mount: Some(seeds),
+        frames_protocol: crate::kernel::FRAMES_PROTOCOL_LOG,
         residence: carried.first().and_then(|leg| leg.residence),
         traits: (!traits.is_empty()).then_some(traits),
         entity_by_trait: (!entity_by_trait.is_empty()).then_some(entity_by_trait),
@@ -366,7 +367,8 @@ impl EmbeddedKernel {
         };
         let stateful_leg = dispatch
             .stateful_leg
-            .map(|stateful| {
+            .map(|mut stateful| {
+                stateful.leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
                 let target = stateful.leg.target_trait.as_deref().unwrap_or_default();
                 self.owning_orbital(target)
                     .map(|orbital| StatefulLegWire {
@@ -379,7 +381,8 @@ impl EmbeddedKernel {
         let server_legs = dispatch
             .server_legs
             .into_iter()
-            .map(|leg| {
+            .map(|mut leg| {
+                leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
                 let target = leg.target_trait.as_deref().unwrap_or_default();
                 self.owning_orbital(target).map(|orbital| RoutedLeg { orbital, leg })
             })
@@ -862,9 +865,30 @@ impl EmbeddedKernel {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
-        let applied = self.apply_server_response_since(response, already_delivered, None);
+        let mut applied = self.apply_server_response_since(response, already_delivered, None);
         self.fold_order.end_all();
+        if let Ok(applied) = &mut applied {
+            applied.resync = applied.resync.take().or_else(|| self.kernel.frames_gap());
+        }
         applied
+    }
+
+    /// The `framesSince` this client owes now (EXEC-DIST-7): a delta is held behind a gap and no flight is open whose
+    /// answer could close it. A host that ends flights itself asks after each [`Self::end_flight`].
+    pub fn frames_resync(&self) -> Option<crate::kernel::FramesResync> {
+        (self.fold_order.open_count() == 0).then(|| self.kernel.frames_gap()).flatten()
+    }
+
+    /// The `$FRAMES` request a resync posts: this client's frames of its session from version `since`, in the frame
+    /// protocol this kernel folds.
+    pub fn frames_since_leg(&self, since: u64) -> EventRequest {
+        EventRequest {
+            event: "$FRAMES".to_string(),
+            client_id: Some(self.client_id.clone()),
+            frames_since: Some(since),
+            frames_protocol: crate::kernel::FRAMES_PROTOCOL_LOG,
+            ..Default::default()
+        }
     }
 
     /// [`Self::deliver_emit_to_listeners`] for a host that folds as it goes (the native client), as
@@ -897,6 +921,7 @@ impl EmbeddedKernel {
             mount: Some(seeds.to_vec()),
             traits: (!traits.is_empty()).then_some(traits),
             entity_by_trait: (!rows.is_empty()).then_some(rows),
+            frames_protocol: crate::kernel::FRAMES_PROTOCOL_LOG,
             ..Default::default()
         }
     }
@@ -981,7 +1006,11 @@ impl EmbeddedKernel {
             }
             merged.frames = Some(painted);
         }
-        self.applied_wire(outcomes, merged, host_paints, frames.resync, false, &frames.host_left)
+        // A gap is asked for only while no other flight's answer could still close it (EXEC-DIST-7).
+        let resync = (self.fold_order.open_count() <= 1)
+            .then(|| frames.resync.clone().or_else(|| self.kernel.frames_gap()))
+            .flatten();
+        self.applied_wire(outcomes, merged, host_paints, resync, false, &frames.host_left)
     }
 
     /// The wire a fold answers with: its outcomes merged into `merged` (already sealed), the legs its arms owe the host.
@@ -1002,7 +1031,8 @@ impl EmbeddedKernel {
             .fold_follow_on_legs(&outcomes, Some(&self.client_id), pushed, host_left)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|leg| {
+            .map(|mut leg| {
+                leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
                 let target = leg.target_trait.as_deref().unwrap_or_default();
                 self.owning_orbital(target).map(|orbital| RoutedLeg { orbital, leg })
             })

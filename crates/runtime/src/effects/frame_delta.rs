@@ -25,6 +25,12 @@ pub enum FrameOp {
     },
     /// Forget every frame (a snapshot starts with it).
     Clear,
+    /// A server-run trait instance (`Trait` or `Trait#row`) is in `state`: sent only to a client of frame protocol 2,
+    /// so the state moves with its frame under one version (EXEC-DIST-4).
+    State {
+        frame: String,
+        state: String,
+    },
 }
 
 /// The change a response makes to the frames its client holds. `session` names the record the versions belong to;
@@ -119,6 +125,7 @@ impl FrameDelta {
                         frames.entry(frame.clone()).or_default().extend(fields.clone());
                     }
                 }
+                FrameOp::State { .. } => {}
             }
         }
     }
@@ -186,6 +193,13 @@ impl Serialize for FrameOp {
                 seq.serialize_element("clear")?;
                 seq.end()
             }
+            FrameOp::State { frame, state } => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element("state")?;
+                seq.serialize_element(frame)?;
+                seq.serialize_element(state)?;
+                seq.end()
+            }
         }
     }
 }
@@ -196,7 +210,7 @@ impl<'de> Visitor<'de> for FrameOpVisitor {
     type Value = FrameOp;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a frame op: [\"put\", frame, fields], [\"set\", frame, field, value], [\"del\", frame] or [\"clear\"]")
+        f.write_str("a frame op: [\"put\", frame, fields], [\"set\", frame, field, value], [\"del\", frame], [\"clear\"] or [\"state\", frame, state]")
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FrameOp, A::Error> {
@@ -220,6 +234,10 @@ impl<'de> Visitor<'de> for FrameOpVisitor {
                 frame: next(&mut seq, "frame")?,
             },
             "clear" => FrameOp::Clear,
+            "state" => FrameOp::State {
+                frame: next(&mut seq, "frame")?,
+                state: next(&mut seq, "state")?,
+            },
             other => return Err(de::Error::custom(format!("unknown frame op `{other}`"))),
         };
         if seq.next_element::<de::IgnoredAny>()?.is_some() {
