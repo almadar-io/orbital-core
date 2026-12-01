@@ -412,6 +412,13 @@ fn identity_server() -> EmbeddedServer {
     server
 }
 
+// A substrate rule reads `@user.roster` to stay open in a program that signs no one in.
+#[test]
+fn the_viewer_says_whether_the_program_keeps_an_identity_roster() {
+    assert_eq!(viewer_of(&client())["roster"], json!(false), "no identity entity: no roster");
+    assert_eq!(viewer_of(&identity_client())["roster"], json!(true), "an identity entity: a roster");
+}
+
 // EXEC-IDENTITY-4: the server's bound identity reaches the client in its frame delta, so `@user` is one value on both sides.
 #[test]
 fn a_client_reads_the_servers_bound_identity_from_the_frame_that_carries_it() {

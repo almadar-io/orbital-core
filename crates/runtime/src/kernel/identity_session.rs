@@ -148,6 +148,11 @@ impl RuntimeKernel {
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
     /// row, so a store read may suspend the run), else the anonymous viewer.
     pub(super) fn session_user(&self) -> Result<Value, Fault> {
+        let roster = self.identity_decl().is_some();
+        self.session_user_unstamped().map(|user| with_roster(user, roster))
+    }
+
+    fn session_user_unstamped(&self) -> Result<Value, Fault> {
         let asked = self.sessions.asker_by_thread.read().contains_key(&orbital_core_base::sync::current_thread());
         if !asked && self.sessions.seam_threads.read().contains(&orbital_core_base::sync::current_thread()) {
             return Ok(self.sessions.anonymous.clone());
@@ -385,4 +390,16 @@ fn subject_user(subject: &str, row: Option<&Value>) -> Value {
     };
     user.insert("id".into(), Value::string(subject));
     Value::object(user)
+}
+
+/// `user` with the kernel's `roster` fact: whether the program keeps an `[identity]` roster.
+fn with_roster(user: Value, roster: bool) -> Value {
+    match &user {
+        Value::Object(fields) => {
+            let mut map = (**fields).clone();
+            map.insert("roster".into(), Value::Bool(roster));
+            Value::object(map)
+        }
+        _ => user,
+    }
 }

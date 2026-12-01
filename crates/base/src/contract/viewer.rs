@@ -37,6 +37,10 @@ pub struct Viewer {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<String>>,
+    /// Whether the program keeps an `[identity]` roster; the kernel sets it, so a substrate rule can stay open in a
+    /// program that signs no one in and scope rows where it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster: Option<bool>,
     #[serde(default)]
     pub claims: Vec<Claim>,
 }
@@ -100,7 +104,7 @@ pub fn is_theme_effect(operator: &str) -> bool {
     operator == THEME_SET || operator == THEME_CLEAR
 }
 
-const NAMED: [&str; 5] = ["id", "email", "name", "role", "permissions"];
+const NAMED: [&str; 6] = ["id", "email", "name", "role", "permissions", "roster"];
 
 impl Viewer {
     /// Who `@user` is for a session with no bound identity.
@@ -111,6 +115,7 @@ impl Viewer {
             name: None,
             role: Some(ANONYMOUS.to_string()),
             permissions: None,
+            roster: None,
             claims: Vec::new(),
         }
     }
@@ -136,6 +141,11 @@ impl Viewer {
             Some(Value::Array(items)) => Some(texts_of(items, "permissions")?),
             Some(_) => return Err("viewer: @user.permissions is not a list of text".to_string()),
         };
+        let roster = match map.get("roster") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => return Err("viewer: @user.roster is not a boolean".to_string()),
+        };
         let mut claims = Vec::new();
         for (name, value) in map.iter().filter(|(key, _)| !NAMED.contains(&key.as_str())) {
             if !matches!(value, Value::Null) {
@@ -151,6 +161,7 @@ impl Viewer {
             name: text("name")?,
             role: text("role")?,
             permissions,
+            roster,
             claims,
         })
     }
@@ -173,6 +184,9 @@ impl Viewer {
                 "permissions".into(),
                 Value::Array(permissions.iter().cloned().map(Value::string).collect()),
             );
+        }
+        if let Some(roster) = self.roster {
+            map.insert("roster".into(), Value::Bool(roster));
         }
         for claim in &self.claims {
             if map.contains_key(&claim.name) {
