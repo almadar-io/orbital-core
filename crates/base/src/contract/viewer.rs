@@ -333,6 +333,7 @@ mod tests {
             name: None,
             role: Some("admin".to_string()),
             permissions: None,
+            roster: None,
             claims: vec![Claim {
                 name: "role".to_string(),
                 value: json!("owner"),

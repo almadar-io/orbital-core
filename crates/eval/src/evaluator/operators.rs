@@ -410,6 +410,7 @@ operator_dispatch! {
         "time/parse" => K::TimeParseOp,
         "time/valid" => K::TimeValidOp,
         "time/format" => K::TimeFormatOp,
+        "time/format-locale" => K::TimeFormatLocaleOp,
 
         // Phase 2.6: Validation Operations
         "validate/required" => K::ValidateRequiredOp,

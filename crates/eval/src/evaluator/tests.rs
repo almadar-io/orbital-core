@@ -4400,3 +4400,32 @@ fn control_g_orbital_shell_typescript_108_sort_by_a_key_orders_rows_in_the_kerne
         eval(r#"[{"n": 3}, {"n": 2}, {"n": 1}]"#)
     );
 }
+
+// G-CROSS-906: dates in text follow the viewer's language.
+#[test]
+fn time_format_locale_writes_the_date_the_viewers_language_does() {
+    let in_locale = |code: &str, call: &str| {
+        let ctx = crate::evaluator::context::BindingContextBuilder::new().locale(Value::string(code)).build();
+        eval_with_ctx(call, &ctx)
+    };
+    assert_eq!(in_locale("sl", r#"["time/format-locale", "2026-11-20", "date"]"#), Value::string("20. 11. 2026"));
+    assert_eq!(in_locale("en", r#"["time/format-locale", "2026-11-20", "date"]"#), Value::string("20 Nov 2026"));
+    assert_eq!(in_locale("sl-SI", r#"["time/format-locale", "2026-11-20", "day-month"]"#), Value::string("20. 11."));
+    assert_eq!(in_locale("sl", r#"["time/format-locale", "2026-11-20", "month"]"#), Value::string("november 2026"));
+    assert_eq!(
+        in_locale("en", r#"["time/format-locale", "2026-11-20T14:05:00Z", "datetime"]"#),
+        Value::string("20 Nov 2026, 14:05")
+    );
+}
+
+#[test]
+fn edge_time_format_locale_refuses_an_unknown_locale_and_a_clock_on_a_date() {
+    let err = |code: &str, call: &str| {
+        let ctx = crate::evaluator::context::BindingContextBuilder::new().locale(Value::string(code)).build();
+        let expr: SExpression = from_json_str(call).unwrap();
+        Evaluator::new().evaluate(&expr, &ctx).unwrap_err().to_string()
+    };
+    assert!(err("xx", r#"["time/format-locale", "2026-11-20", "date"]"#).contains("no date table"));
+    assert!(err("sl", r#"["time/format-locale", "2026-11-20", "datetime"]"#).contains("time"));
+    assert!(err("en", r#"["time/format-locale", "2026-11-20", "week"]"#).contains("style"));
+}

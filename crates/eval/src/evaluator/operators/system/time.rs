@@ -502,6 +502,48 @@ impl StrictOperator for TimeFormatOp {
     }
 }
 
+/// time/format-locale - format a date or datetime the way the dispatch's `@locale` writes it (EXEC-SEED-1), in UTC; a
+/// locale with no table here is refused, never shown in another language.
+pub struct TimeFormatLocaleOp;
+impl StrictOperator for TimeFormatLocaleOp {
+    fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
+        require_arity!(args, "time/format-locale", == 2);
+        let m = Moment::of(args[0])?;
+        let style = args[1].text()?;
+        let locale = match &*ctx.locale {
+            Value::String(code) => code.to_string(),
+            _ => "en".to_string(),
+        };
+        let language = locale.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+        let at = utc(m.ms)?;
+        let (day, month, year) = (chrono::Datelike::day(&at), chrono::Datelike::month(&at), chrono::Datelike::year(&at));
+        let clock = || format!("{:02}:{:02}", chrono::Timelike::hour(&at), chrono::Timelike::minute(&at));
+        let refuse = |what: String| Err(OrbitalError::Eval(EvalError::InvalidArgument(what)));
+        let text = match (language.as_str(), style) {
+            ("en", "date") => format!("{day} {} {year}", EN_MONTH_SHORT[(month - 1) as usize]),
+            ("en", "day-month") => format!("{day} {}", EN_MONTH_SHORT[(month - 1) as usize]),
+            ("en", "month") => format!("{} {year}", EN_MONTH_LONG[(month - 1) as usize]),
+            ("sl", "date") => format!("{day}. {month}. {year}"),
+            ("sl", "day-month") => format!("{day}. {month}."),
+            ("sl", "month") => format!("{} {year}", SL_MONTH_LONG[(month - 1) as usize]),
+            ("en" | "sl", "datetime") if m.shape == Shape::Date => return Err(needs_time_of_day("time/format-locale")),
+            ("en", "datetime") => format!("{day} {} {year}, {}", EN_MONTH_SHORT[(month - 1) as usize], clock()),
+            ("sl", "datetime") => format!("{day}. {month}. {year}, {}", clock()),
+            ("en" | "sl", other) => {
+                return refuse(format!("time/format-locale style is date, day-month, datetime or month, got {other:?}"))
+            }
+            (_, _) => return refuse(format!("time/format-locale has no date table for the locale {locale:?}")),
+        };
+        Ok(Value::string(text))
+    }
+}
+
+const EN_MONTH_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const EN_MONTH_LONG: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const SL_MONTH_LONG: [&str; 12] =
+    ["januar", "februar", "marec", "april", "maj", "junij", "julij", "avgust", "september", "oktober", "november", "december"];
+
 pub(super) fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }

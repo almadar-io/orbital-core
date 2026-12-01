@@ -360,6 +360,7 @@ operator_kind! {
     TimeEpochMsOp => TimeEpochMsOp,
     TimeDurationOp => TimeDurationOp,
     TimeFormatOp => TimeFormatOp,
+    TimeFormatLocaleOp => TimeFormatLocaleOp,
     TimeHourOp => TimeHourOp,
     TimeIsAfterOp => TimeIsAfterOp,
     TimeIsBeforeOp => TimeIsBeforeOp,
