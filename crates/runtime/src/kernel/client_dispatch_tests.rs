@@ -2751,6 +2751,39 @@ fn control_a_signed_in_program_session_dispatch_to_a_boot_trait_keeps_its_viewer
     assert!(cache.find("Invite", "i-program").unwrap().is_none(), "a signed-in program session acts as its viewer, so its create needs a program step");
 }
 
+/// `server_create_schema` with `Claimer` mounted on `pages`: an http endpoint alone, or that endpoint and a route.
+fn endpoint_create_schema(also_on_a_route: bool) -> OrbitalSchema {
+    let mut json = serde_json::to_value(server_create_schema()).unwrap();
+    let mut pages = vec![serde_json::json!({ "name": "Api", "path": "", "protocol": "http", "traits": [{ "ref": "Claimer" }] })];
+    if also_on_a_route {
+        pages.push(serde_json::json!({ "name": "Jobs", "path": "/jobs", "traits": [{ "ref": "Claimer" }] }));
+    }
+    json["orbitals"][1]["pages"] = serde_json::Value::Array(pages);
+    from_json_value(&json).unwrap()
+}
+
+/// EXEC-FIELD-2: the server's own http endpoint is program code, so its step is a program step even while a request's
+/// viewer is the session: the identity binder on an endpoint creates the first identity row (G-CROSS-909).
+#[test]
+fn a_viewer_sessions_dispatch_to_an_http_endpoint_trait_is_a_program_step() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(endpoint_create_schema(false)).unwrap();
+    let _session = kernel.enter_session("s1");
+    kernel.dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
+    assert!(cache.find("Invite", "i-program").unwrap().is_some(), "the endpoint's own step created it");
+}
+
+#[test]
+fn control_an_endpoint_trait_a_route_also_mounts_is_not_a_program_step() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(endpoint_create_schema(true)).unwrap();
+    let _session = kernel.enter_session("s1");
+    kernel.dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
+    assert!(cache.find("Invite", "i-program").unwrap().is_none(), "a trait a viewer's page mounts stays a viewer step");
+}
+
 #[test]
 fn control_a_program_session_dispatch_to_a_page_trait_is_not_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());

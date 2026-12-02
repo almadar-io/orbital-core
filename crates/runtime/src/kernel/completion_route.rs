@@ -111,7 +111,9 @@ impl RuntimeKernel {
 
     /// Start the run of `route`'s event on its site's row.
     pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), &route.event, route.payload.clone(), None, None, self.program_step())
+        // EXEC-FIELD-3: routed to a program-wide (`boot`) trait it is the program's own step whoever asked; `@user` stays the asker.
+        let program_step = self.program_step() || (!self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name));
+        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), &route.event, route.payload.clone(), None, None, program_step)
     }
 
     /// The route's run parked or yielded: the site instance as the run left it is kept, when it may be undone.

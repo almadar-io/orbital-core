@@ -8,7 +8,7 @@ use std::prelude::v1::*;
 use crate::resumable::{IoAnswer, IoRequest};
 use crate::row_query::{RowIdPage, RowPage, RowProjection, RowWriteBatch, RowWriteOutcome};
 use orbital_core_base::row_set::RowQuery;
-use orbital_core_base::schema::types::EntityIndex;
+use orbital_core_base::schema::types::{EntityDefinition, EntityIndex, FieldType};
 use orbital_core_base::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -98,6 +98,34 @@ struct EnsureVerb<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     collection: Option<String>,
     indexes: &'a [EntityIndex],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    fields: &'a [StoredColumn],
+}
+
+/// One stored field of an entity as a schema-keeping driver is sent it: its declared type, and `many` for a to-many
+/// relation, whose value at rest is a list of ids.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub field_type: FieldType,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub many: bool,
+}
+
+/// The fields a row of `def` stores: every declared field but the `@intrinsic` and `@derived` ones.
+pub fn stored_columns(def: &EntityDefinition) -> Vec<StoredColumn> {
+    def.fields
+        .iter()
+        .filter(|f| f.intrinsic != Some(true) && f.derived.is_none())
+        .filter_map(|f| {
+            Some(StoredColumn {
+                name: f.name.clone()?,
+                field_type: f.field_type.clone(),
+                many: f.relation.as_ref().is_some_and(|r| r.is_to_many()),
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -200,12 +228,19 @@ pub fn verb_for(
     Some(DriverVerb { event, payload })
 }
 
-/// The verb that sends a driver the access paths an entity declares (EXEC-STORE-6), naming the entity's declared
-/// `collection` beside its `entityType` like every row verb (EXEC-STORE-4).
-pub fn ensure_verb(entity_type: &str, indexes: &[EntityIndex], key: &str, collection: Option<String>) -> DriverVerb {
+/// The verb that sends a driver the access paths an entity declares, and to a schema-keeping driver its stored
+/// fields (EXEC-STORE-6), naming the entity's declared `collection` beside its `entityType` like every row verb
+/// (EXEC-STORE-4).
+pub fn ensure_verb(
+    entity_type: &str,
+    indexes: &[EntityIndex],
+    fields: &[StoredColumn],
+    key: &str,
+    collection: Option<String>,
+) -> DriverVerb {
     DriverVerb {
         event: ROWS_ENSURE_INDEXES,
-        payload: to_value(&EnsureVerb { key, entity_type, collection, indexes }),
+        payload: to_value(&EnsureVerb { key, entity_type, collection, indexes, fields }),
     }
 }
 
@@ -423,7 +458,7 @@ mod tests {
     #[test]
     fn the_ensure_indexes_verb_names_the_declared_collection_beside_the_entity_type() {
         let indexes = [EntityIndex { fields: vec!["status".to_string()], order_by: None, nearest: None }];
-        let verb = ensure_verb("Ticket", &indexes, "k", declared("Ticket"));
+        let verb = ensure_verb("Ticket", &indexes, &[], "k", declared("Ticket"));
         assert_eq!(verb.event, ROWS_ENSURE_INDEXES);
         assert_eq!(
             value_to_json(&verb.payload),
@@ -432,9 +467,23 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_ensure_verb_carries_the_stored_fields_and_marks_a_to_many_relation() {
+        let fields = [
+            StoredColumn { name: "seenAt".to_string(), field_type: FieldType::Instant, many: false },
+            StoredColumn { name: "watchers".to_string(), field_type: FieldType::Relation, many: true },
+        ];
+        let verb = ensure_verb("Ticket", &[], &fields, "k", None);
+        assert_eq!(
+            value_to_json(&verb.payload),
+            serde_json::json!({"key": "k", "entityType": "Ticket", "indexes": [],
+                "fields": [{"name": "seenAt", "type": "instant"}, {"name": "watchers", "type": "relation", "many": true}]})
+        );
+    }
+
+    #[test]
     fn control_an_ensure_indexes_verb_for_an_undeclared_collection_carries_no_collection_field() {
         let indexes = [EntityIndex { fields: vec!["status".to_string()], order_by: None, nearest: None }];
-        let verb = ensure_verb("Note", &indexes, "k", declared("Note"));
+        let verb = ensure_verb("Note", &indexes, &[], "k", declared("Note"));
         let payload = value_to_json(&verb.payload);
         assert!(!payload.as_object().unwrap().contains_key("collection"), "{payload}");
         assert_eq!(payload["entityType"], "Note");

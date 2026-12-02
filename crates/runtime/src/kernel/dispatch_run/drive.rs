@@ -128,7 +128,9 @@ impl RuntimeKernel {
                     crate::kernel::tls_sockets::LegStep::Done(exchange) => c.journal.push(exchange),
                 }
             }
-            let seeds = c.seeds.get_or_insert_with(|| self.pending_store_seeds());
+            // A store driver's own work writes no seeds: an ensure's I/O would send another ensure (EXEC-STORE-4).
+            let driver_work = c.seeds.is_none() && c.run.first_trait().and_then(|t| self.orbital_of_trait(t)).is_some_and(|orbital| self.io.is_store_driver(&orbital));
+            let seeds = c.seeds.get_or_insert_with(|| if driver_work { Default::default() } else { self.pending_store_seeds() });
             if c.store.is_none() {
                 if let Some((origin, ask)) = seeds.pop_front() {
                     c.store = self.seed_leg_for(origin, ask);
@@ -725,6 +727,7 @@ impl RuntimeKernel {
             Some(ensure) => crate::store_driver::ensure_verb(
                 &ensure.entity_type,
                 &ensure.indexes,
+                &ensure.fields,
                 &ask.key,
                 self.io.collection_of(&ensure.entity_type),
             ),

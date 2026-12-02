@@ -310,12 +310,22 @@ impl RuntimeKernel {
         self.register_schema_from(schema, "")
     }
 
+    /// Register `schema` in place of the registered program of the same name, as the host asks: every call still open
+    /// ends named as re-registered. [`Self::register_schema`] refuses a name already taken.
+    pub fn reregister_schema(&self, schema: OrbitalSchema) -> Result<(), KernelError> {
+        self.register_program(schema, "", true)
+    }
+
     /// [`Self::register_schema`] for a program read from `file` (relative to the booted `.orb`, empty for the booted one): its
     /// lazy orbitals sit beside it.
     pub(super) fn register_schema_from(&self, schema: OrbitalSchema, file: &str) -> Result<(), KernelError> {
+        self.register_program(schema, file, false)
+    }
+
+    fn register_program(&self, schema: OrbitalSchema, file: &str, replace: bool) -> Result<(), KernelError> {
         let orbitals: Vec<String> = schema.orbitals.iter().map(|orbital| orbital.name.clone()).collect();
         let schema_name = schema.name.clone();
-        self.register_schema_body(schema, file)?;
+        self.register_schema_body(schema, file, replace)?;
         // A store driver registered again answers none of the calls its earlier definition had open (EXEC-STORE-4).
         self.store_calls.end_driven_by(&orbitals);
         if file.is_empty() {
@@ -332,11 +342,11 @@ impl RuntimeKernel {
         self.end_owner_and_viewer_calls(&down);
     }
 
-    fn register_schema_body(&self, mut schema: OrbitalSchema, file: &str) -> Result<(), KernelError> {
+    fn register_schema_body(&self, mut schema: OrbitalSchema, file: &str, replace: bool) -> Result<(), KernelError> {
         if schema.resolved.is_none() && schema.type_contract_version.is_none() {
             return Err(KernelError::UnresolvedProgram { program: schema.name });
         }
-        if self.registry.schemas.read().contains_key(&schema.name) {
+        if !replace && self.registry.schemas.read().contains_key(&schema.name) {
             if file.is_empty() {
                 return Err(KernelError::DuplicateProgram { program: schema.name });
             }
@@ -681,13 +691,21 @@ impl RuntimeKernel {
                         if let Some(driver) = def.store.as_ref().or(schema.store.as_ref()) {
                             self.io.bind_store(&def.name, driver);
                             self.declare_store_capabilities(schema, &def.name, driver);
-                            let wants = self
-                                .io
-                                .query_capabilities_of(&def.name)
+                            let capabilities = self.io.query_capabilities_of(&def.name);
+                            let wants = capabilities
+                                .as_ref()
                                 .and_then(|c| c.indexes)
                                 .is_some_and(|realization| realization.wants_paths());
-                            if let Some(indexes) = def.indexes.as_deref().filter(|i| wants && !i.is_empty()) {
-                                if let Some(ensure) = self.io.store_ensure(&def.name, indexes.to_vec()) {
+                            let indexes = def.indexes.as_deref().filter(|_| wants).unwrap_or_default();
+                            let schema_flag = capabilities.as_ref().and_then(|c| c.schema);
+                            let fields = if capabilities.is_some_and(|c| c.schema == Some(true)) {
+                                crate::store_driver::stored_columns(def)
+                            } else {
+                                Vec::new()
+                            };
+                            tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %def.name, driver, schema = ?schema_flag, indexes = indexes.len(), fields = fields.len(), "kernel: store ensure");
+                            if !indexes.is_empty() || !fields.is_empty() {
+                                if let Some(ensure) = self.io.store_ensure(&def.name, indexes.to_vec(), fields) {
                                     self.store_seeds.lock().push_back(ensure);
                                 }
                             }
@@ -952,7 +970,7 @@ mod re_registration_tests {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
         kernel.register_schema(program()).unwrap();
         let wait = kernel.await_reply(&GuestReply { events: vec!["DONE".into()], field: "id".into(), value: Value::string("1"), timeout_ms: 60_000 });
-        kernel.register_schema(program()).unwrap();
+        kernel.reregister_schema(program()).unwrap();
         let down = wait.wait(std::time::Duration::from_secs(5)).expect_err("the wait ended");
         assert!(matches!(down, Down::ReRegistered(_)), "ended as {down:?}");
         assert!(down.contains("registered again"), "{down}");

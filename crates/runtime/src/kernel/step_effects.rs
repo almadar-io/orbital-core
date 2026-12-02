@@ -315,21 +315,27 @@ impl RuntimeKernel {
         held
     }
 
-    /// `ctx` as the running step's effects read it: where the step runs and whether its trait is the guest's declared seed
-    /// writer, on top of the program-step flag and run its context already carries.
+    /// `ctx` as the running step's effects read it: where the step runs, whether its trait is the guest's declared seed
+    /// writer, and whether only the server's own endpoints mount it (EXEC-FIELD-2), on top of the program-step flag and run
+    /// its context already carries.
     fn step_effects_context<'a>(&self, ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
         let (client_step, seed_writer) = (self.step_runs_in_client(), self.step_is_seed_writer());
         let role = ctx.step_role();
-        if role.client_step == client_step && role.seed_writer == seed_writer {
+        let program_step = role.program_step || self.step_is_endpoint();
+        if role.client_step == client_step && role.seed_writer == seed_writer && role.program_step == program_step {
             return std::borrow::Cow::Borrowed(ctx);
         }
         let mut stepped = ctx.clone();
-        stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, seed_writer, ..role.clone() });
+        stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, seed_writer, program_step, ..role.clone() });
         std::borrow::Cow::Owned(stepped)
     }
 
     fn step_is_seed_writer(&self) -> bool {
         !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.is_seed_writer(trait_name))
+    }
+
+    fn step_is_endpoint(&self) -> bool {
+        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.endpoint_step(trait_name))
     }
 
     /// Whether the running step's trait runs in the client (`[client]`, or `[optimistic]` outside the server's own

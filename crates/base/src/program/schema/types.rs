@@ -114,6 +114,10 @@ pub struct OrbitalSchema {
     #[serde(default, rename = "formatLocale", skip_serializing_if = "Option::is_none")]
     pub format_locale: Option<String>,
 
+    /// `signUp: true` — the web sign-in page offers creating an account; absent, it is sign-in only.
+    #[serde(default, rename = "signUp", skip_serializing_if = "is_false")]
+    pub sign_up: bool,
+
     /// Locale → qualified key (`<behavior>:<key>`) → message: every catalog of the behaviors this program holds,
     /// written by resolution and never authored, so the program carries its own text wherever it is opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,3 +388,7 @@ pub use traits::{
 
 #[cfg(test)]
 mod tests;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}

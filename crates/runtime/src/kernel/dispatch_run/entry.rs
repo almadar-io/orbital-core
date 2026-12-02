@@ -918,6 +918,14 @@ impl RuntimeKernel {
         (program_acting, continues_program_step)
     }
 
+    /// EXEC-FIELD-2: a step of a trait only the server's own request endpoints mount is the program acting, in whatever
+    /// session it runs; a `boot` trait keeps EXEC-FIELD-3.
+    pub(in crate::kernel) fn endpoint_step(&self, trait_name: &str) -> bool {
+        !self.effect_executor.environment().is_client()
+            && !self.program_wide(trait_name)
+            && self.registry.server_endpoint_traits.read().contains(trait_name)
+    }
+
     pub(super) fn run_of_dispatch(
         &self,
         trait_name: &str,
@@ -946,6 +954,7 @@ impl RuntimeKernel {
             log: log.cloned(),
             lifecycle_targets,
             tick: None,
+            program: false,
         }]);
         run.program |= program_acting;
         run.continues_program_step = continues_program_step;
@@ -1071,6 +1080,7 @@ impl RuntimeKernel {
                     .to_string(),
                 all_rows: entity_id.is_none(),
             }),
+            program: false,
         }
     }
 
@@ -1149,6 +1159,7 @@ impl RuntimeKernel {
                 log: log.cloned(),
                 lifecycle_targets: lifecycle_targets.clone(),
                 tick: None,
+                program: false,
             })
             .collect();
         self.run_of(plans)
@@ -1200,6 +1211,7 @@ impl RuntimeKernel {
                 log: None,
                 lifecycle_targets: targets.clone(),
                 tick: None,
+                program: false,
             });
         }
         self.run_of(plans)

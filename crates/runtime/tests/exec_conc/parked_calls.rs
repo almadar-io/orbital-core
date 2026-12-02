@@ -1954,7 +1954,7 @@ fn a_frame_parked_on_its_call_to_the_program_while_the_driver_is_registered_agai
     until("the frame is parked on its call and Audit on its own store read", || {
         served.asked.lock().unwrap().len() == 2 && served.kernel.recent_parks().iter().any(|(_, what)| what.starts_with("frame:") && what.ends_with(":Audit:HOPPED"))
     });
-    served.kernel.register_schema(audited_program(false)).expect("the program registered again");
+    served.kernel.reregister_schema(audited_program(false)).expect("the program registered again");
     let _ = peek_ended(&served, peek);
     nothing_left(&served.kernel, "the peek ended");
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);

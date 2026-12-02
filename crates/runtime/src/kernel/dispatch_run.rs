@@ -115,6 +115,8 @@ struct SeedPlan {
     log: Option<DispatchLog>,
     lifecycle_targets: Vec<String>,
     tick: Option<TickSeed>,
+    /// Whether the seed steps as the program (EXEC-FIELD-3): a completion routed to one of its program-wide traits.
+    program: bool,
 }
 
 struct SeedRun {
@@ -234,6 +236,11 @@ pub(crate) struct DispatchRun {
 impl DispatchRun {
     pub(crate) fn dispatch_id(&self) -> u64 {
         self.origin.seq
+    }
+
+    /// The trait the run's first seed steps, before any seed began.
+    pub(crate) fn first_trait(&self) -> Option<&str> {
+        self.plans.front().map(|plan| plan.trait_name.as_str())
     }
 
     /// The viewer session the run was started for, `None` for the program session.

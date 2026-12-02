@@ -1,12 +1,9 @@
-use orbital_core_base::json_value::from_json_str;
 use super::*;
+use orbital_core_base::json_value::from_json_str;
 
 fn sample_payload() -> Value {
     let mut data = ValueMap::default();
-    data.insert(
-        "email".into(),
-        Value::string("test@example.com"),
-    );
+    data.insert("email".into(), Value::string("test@example.com"));
     data.insert("name".into(), Value::string("Test User"));
     data.insert("connectionSlots".into(), Value::Number(10.0));
 
@@ -27,7 +24,9 @@ fn a_render_binding_to_a_missing_field_of_a_held_root_resolves_to_null() {
     card.insert("name".into(), Value::string("@user.name"));
     card.insert("email".into(), Value::string("@user.email"));
     let resolved = ctx.resolve_value(&Value::object(card)).into_owned();
-    let Value::Object(out) = resolved else { panic!("an object resolves to an object") };
+    let Value::Object(out) = resolved else {
+        panic!("an object resolves to an object")
+    };
     assert_eq!(out.get("name"), Some(&Value::Null));
     assert_eq!(out.get("email"), Some(&Value::string("learner@kflow.test")));
 }
@@ -43,14 +42,8 @@ fn control_a_binding_to_a_root_the_kernel_has_not_populated_stays_its_token() {
 
 fn sample_user() -> Value {
     let mut user = ValueMap::default();
-    user.insert(
-        "id".into(),
-        Value::string("current-user-id"),
-    );
-    user.insert(
-        "name".into(),
-        Value::string("Current User"),
-    );
+    user.insert("id".into(), Value::string("current-user-id"));
+    user.insert("name".into(), Value::string("Current User"));
     Value::object(user)
 }
 
@@ -68,14 +61,24 @@ fn a_failing_operator_call_faults_the_checked_resolution() {
 #[test]
 fn control_a_working_operator_call_resolves_under_the_checked_resolution() {
     let ctx = BindingContextBuilder::new().build();
-    let sum = Value::array(vec![Value::String(("+".to_string()).into()), Value::Number(1.0), Value::Number(2.0)]);
-    assert_eq!(ctx.resolve_value_checked(&sum).unwrap().into_owned(), Value::Number(3.0));
+    let sum = Value::array(vec![
+        Value::String(("+".to_string()).into()),
+        Value::Number(1.0),
+        Value::Number(2.0),
+    ]);
+    assert_eq!(
+        ctx.resolve_value_checked(&sum).unwrap().into_owned(),
+        Value::Number(3.0)
+    );
 }
 
 #[test]
 fn edge_the_unchecked_resolution_still_keeps_a_failing_call() {
     let ctx = BindingContextBuilder::new().build();
-    assert_eq!(ctx.resolve_value(&untranslatable()).into_owned(), untranslatable());
+    assert_eq!(
+        ctx.resolve_value(&untranslatable()).into_owned(),
+        untranslatable()
+    );
 }
 
 #[test]
@@ -130,7 +133,10 @@ fn test_resolve_value_every_root() {
             "missing".into(),
             Value::String(("@payload.nope".to_string()).into()),
         ),
-        ("literal".into(), Value::String(("plain".to_string()).into())),
+        (
+            "literal".into(),
+            Value::String(("plain".to_string()).into()),
+        ),
     ]));
     let resolved = ctx.resolve_value(&content).into_owned();
     let obj = resolved.as_object().unwrap();
@@ -162,10 +168,13 @@ fn resolve_value_evaluates_a_translate_call_with_the_contexts_catalog() {
     let call = Value::array(vec![
         Value::String(("i18n/t".to_string()).into()),
         Value::String(("home:posts.count".to_string()).into()),
-        Value::Object(ValueMap::from_iter([(
-            "n".into(),
-            Value::String(("@entity.count".to_string()).into()),
-        )]).into()),
+        Value::Object(
+            ValueMap::from_iter([(
+                "n".into(),
+                Value::String(("@entity.count".to_string()).into()),
+            )])
+            .into(),
+        ),
     ]);
     let resolved = ctx
         .resolve_value(&Value::object(ValueMap::from_iter([(
@@ -202,10 +211,7 @@ fn test_resolve_value_config_forward_to_another_binding() {
     // second hop that scalar round-trips literal on the wire (the exact §155.1
     // gap: `box.data-theme` arriving as `"@currentTheme"`).
     let mut config = ValueMap::default();
-    config.insert(
-        "theme".into(),
-        Value::string("@currentTheme"),
-    );
+    config.insert("theme".into(), Value::string("@currentTheme"));
     let mut user = ValueMap::default();
     user.insert("name".into(), Value::string("Ada"));
     let ctx = BindingContextBuilder::new()
@@ -228,13 +234,22 @@ fn test_resolve_value_runtime_data_is_never_evaluated_as_code() {
     let mut payload = ValueMap::default();
     payload.insert(
         "argv".into(),
-        Value::array(vec![Value::String("list".into()), Value::String("-c".into()), Value::String("x".into())]),
+        Value::array(vec![
+            Value::String("list".into()),
+            Value::String("-c".into()),
+            Value::String("x".into()),
+        ]),
     );
     payload.insert("note".into(), Value::string("@user.email"));
     let mut entity = ValueMap::default();
     entity.insert(
         "form".into(),
-        Value::array(vec![Value::String("if".into()), Value::Bool(true), Value::String("a".into()), Value::String("b".into())]),
+        Value::array(vec![
+            Value::String("if".into()),
+            Value::Bool(true),
+            Value::String("a".into()),
+            Value::String("b".into()),
+        ]),
     );
     let mut user = ValueMap::default();
     user.insert("email".into(), Value::string("ada@example.com"));
@@ -244,17 +259,29 @@ fn test_resolve_value_runtime_data_is_never_evaluated_as_code() {
         .user(Value::object(user))
         .build();
     assert_eq!(
-        ctx.resolve_value(&Value::string("@payload.argv")).into_owned(),
-        Value::array(vec![Value::String("list".into()), Value::String("-c".into()), Value::String("x".into())]),
+        ctx.resolve_value(&Value::string("@payload.argv"))
+            .into_owned(),
+        Value::array(vec![
+            Value::String("list".into()),
+            Value::String("-c".into()),
+            Value::String("x".into())
+        ]),
         "a payload array whose head names an operator is data, not a `list` call"
     );
     assert_eq!(
-        ctx.resolve_value(&Value::string("@entity.form")).into_owned(),
-        Value::array(vec![Value::String("if".into()), Value::Bool(true), Value::String("a".into()), Value::String("b".into())]),
+        ctx.resolve_value(&Value::string("@entity.form"))
+            .into_owned(),
+        Value::array(vec![
+            Value::String("if".into()),
+            Value::Bool(true),
+            Value::String("a".into()),
+            Value::String("b".into())
+        ]),
         "an entity value shaped like an `if` form is data"
     );
     assert_eq!(
-        ctx.resolve_value(&Value::string("@payload.note")).into_owned(),
+        ctx.resolve_value(&Value::string("@payload.note"))
+            .into_owned(),
         Value::string("@user.email"),
         "a payload string that looks like a binding stays the caller's text"
     );
@@ -265,15 +292,27 @@ fn test_resolve_value_config_trees_and_authored_forms_still_evaluate() {
     let mut config = ValueMap::default();
     config.insert(
         "label".into(),
-        Value::array(vec![Value::String("if".into()), Value::Bool(true), Value::String("A".into()), Value::String("B".into())]),
+        Value::array(vec![
+            Value::String("if".into()),
+            Value::Bool(true),
+            Value::String("A".into()),
+            Value::String("B".into()),
+        ]),
     );
-    let ctx = BindingContextBuilder::new().config(Value::object(config)).build();
+    let ctx = BindingContextBuilder::new()
+        .config(Value::object(config))
+        .build();
     assert_eq!(
-        ctx.resolve_value(&Value::string("@config.label")).into_owned(),
+        ctx.resolve_value(&Value::string("@config.label"))
+            .into_owned(),
         Value::string("A"),
         "control: a config-held operator form is authored and evaluates"
     );
-    let authored = Value::array(vec![Value::String("str/concat".into()), Value::String("a".into()), Value::String("b".into())]);
+    let authored = Value::array(vec![
+        Value::String("str/concat".into()),
+        Value::String("a".into()),
+        Value::String("b".into()),
+    ]);
     assert_eq!(
         ctx.resolve_value(&authored).into_owned(),
         Value::string("ab"),
@@ -293,10 +332,7 @@ fn test_resolve_value_self_forward_stays_literal_not_infinite_loop() {
         .build();
     let forward = Value::string("@config.x");
     let resolved = ctx.resolve_value(&forward);
-    assert_eq!(
-        resolved.into_owned(),
-        Value::string("@config.x")
-    );
+    assert_eq!(resolved.into_owned(), Value::string("@config.x"));
 }
 
 #[test]
@@ -376,7 +412,10 @@ fn test_resolve_now() {
     match result {
         Some(Value::String(text)) => {
             assert!(text.ends_with('Z') && text.len() == 24, "{text}");
-            assert!(text.as_str() > "2020-01-01" && text.as_str() < "2100-01-01", "{text}");
+            assert!(
+                text.as_str() > "2020-01-01" && text.as_str() < "2100-01-01",
+                "{text}"
+            );
         }
         other => panic!("Expected an ISO-8601 instant, got {other:?}"),
     }
@@ -477,9 +516,7 @@ fn resolve_value_mutual_cycle_terminates_and_siblings_still_resolve() {
         .build();
 
     // Terminates (the inner @entity.a stays literal at the cycle edge).
-    let _ = ctx
-        .resolve_value(&Value::string("@entity.a"))
-        .into_owned();
+    let _ = ctx.resolve_value(&Value::string("@entity.a")).into_owned();
 
     // Sibling repetition of one token is NOT a cycle: both resolve.
     let siblings = Value::array(vec![
@@ -512,11 +549,14 @@ fn render_ui_operator_forms_are_evaluated() {
 
     let content = Value::array(vec![
         Value::String(("if".to_string()).into()),
-        Value::Array(vec![
-            Value::String(("==".to_string()).into()),
-            Value::String(("@entity.status".to_string()).into()),
-            Value::String(("draft".to_string()).into()),
-        ].into()),
+        Value::Array(
+            vec![
+                Value::String(("==".to_string()).into()),
+                Value::String(("@entity.status".to_string()).into()),
+                Value::String(("draft".to_string()).into()),
+            ]
+            .into(),
+        ),
         Value::String(("Draft".to_string()).into()),
         Value::String(("Published".to_string()).into()),
     ]);
@@ -537,11 +577,14 @@ fn render_ui_lambdas_stay_unevaluated() {
     let content = Value::array(vec![
         Value::String(("fn".to_string()).into()),
         Value::String(("item".to_string()).into()),
-        Value::Array(vec![
-            Value::String(("str/concat".to_string()).into()),
-            Value::String(("- ".to_string()).into()),
-            Value::String(("@item".to_string()).into()),
-        ].into()),
+        Value::Array(
+            vec![
+                Value::String(("str/concat".to_string()).into()),
+                Value::String(("- ".to_string()).into()),
+                Value::String(("@item".to_string()).into()),
+            ]
+            .into(),
+        ),
     ]);
 
     let resolved = ctx.resolve_value(&content).into_owned();
@@ -553,7 +596,9 @@ fn render_ui_lambdas_stay_unevaluated() {
 
 fn eval_json(json: &str, ctx: &BindingContext) -> Value {
     let expr: orbital_core_base::schema::sexpr::SExpression = from_json_str(json).unwrap();
-    crate::evaluator::Evaluator::new().evaluate(&expr, ctx).unwrap()
+    crate::evaluator::Evaluator::new()
+        .evaluate(&expr, ctx)
+        .unwrap()
 }
 
 fn big_list(n: usize) -> Value {
@@ -574,7 +619,10 @@ fn big_list(n: usize) -> Value {
 fn a_nested_callback_does_not_copy_an_enclosing_big_binding() {
     let ctx = BindingContextBuilder::new()
         .local("big", big_list(2000))
-        .local("small", Value::Array((0..50).map(|i| Value::Number(i as f64)).collect()))
+        .local(
+            "small",
+            Value::Array((0..50).map(|i| Value::Number(i as f64)).collect()),
+        )
         .build();
     let started = std::time::Instant::now();
     let out = eval_json(
@@ -582,10 +630,15 @@ fn a_nested_callback_does_not_copy_an_enclosing_big_binding() {
         &ctx,
     );
     let elapsed = started.elapsed();
-    let Value::Array(rows) = out else { panic!("map returns an array") };
+    let Value::Array(rows) = out else {
+        panic!("map returns an array")
+    };
     assert_eq!(rows.len(), 2000);
     assert_eq!(rows[1999], Value::Number(1999.0 + 1225.0));
-    assert!(elapsed < std::time::Duration::from_secs(2), "nested callbacks took {elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "nested callbacks took {elapsed:?}"
+    );
 }
 
 #[test]
@@ -595,29 +648,56 @@ fn an_inner_callback_sees_outer_params_and_the_index_it_declares() {
         r#"["array/map", ["list", 10, 20], ["fn", "x", ["array/map", ["list", 1, 2, 3], ["fn", ["y", "index"], ["+", ["*", "@x", 100], "@y", ["*", "@index", 1000]]]]]]"#,
         &ctx,
     );
-    let expect = |x: f64| Value::Array((0..3).map(|i| Value::Number(x * 100.0 + (i + 1) as f64 + i as f64 * 1000.0)).collect());
+    let expect = |x: f64| {
+        Value::Array(
+            (0..3)
+                .map(|i| Value::Number(x * 100.0 + (i + 1) as f64 + i as f64 * 1000.0))
+                .collect(),
+        )
+    };
     assert_eq!(out, Value::array(vec![expect(10.0), expect(20.0)]));
 }
 
 #[test]
 fn a_callback_scope_shares_its_enclosing_frames_instead_of_copying_them() {
-    let parent = BindingContextBuilder::new().local("big", big_list(2000)).build();
+    let parent = BindingContextBuilder::new()
+        .local("big", big_list(2000))
+        .build();
     let mut child = parent.child();
     assert!(Arc::ptr_eq(&child.locals, &parent.locals));
     child.set_local("item", Value::Number(1.0));
     child.set_local("index", Value::Number(0.0));
-    assert_eq!(child.locals.vars.len(), 2, "the callback frame holds only its own bindings");
-    let shared = child.locals.parent.as_ref().expect("the callback frame sits over its parent's");
-    assert!(Arc::ptr_eq(shared, &parent.locals), "the enclosing frame is shared, not copied");
+    assert_eq!(
+        child.locals.vars.len(),
+        2,
+        "the callback frame holds only its own bindings"
+    );
+    let shared = child
+        .locals
+        .parent
+        .as_ref()
+        .expect("the callback frame sits over its parent's");
+    assert!(
+        Arc::ptr_eq(shared, &parent.locals),
+        "the enclosing frame is shared, not copied"
+    );
     let mut grandchild = child.child();
     grandchild.set_local("item", Value::Number(2.0));
-    assert!(Arc::ptr_eq(grandchild.locals.parent.as_ref().unwrap(), &child.locals));
-    assert_eq!(grandchild.resolve("big.length"), Some(Value::Number(2000.0)));
+    assert!(Arc::ptr_eq(
+        grandchild.locals.parent.as_ref().unwrap(),
+        &child.locals
+    ));
+    assert_eq!(
+        grandchild.resolve("big.length"),
+        Some(Value::Number(2000.0))
+    );
 }
 
 #[test]
 fn a_child_binding_never_leaks_into_its_parent() {
-    let mut parent = BindingContextBuilder::new().local("a", Value::Number(1.0)).build();
+    let mut parent = BindingContextBuilder::new()
+        .local("a", Value::Number(1.0))
+        .build();
     let mut child = parent.child();
     child.set_local("a", Value::Number(2.0));
     child.set_local("b", Value::Number(3.0));
@@ -625,9 +705,17 @@ fn a_child_binding_never_leaks_into_its_parent() {
     assert_eq!(parent.resolve("b"), None);
     assert_eq!(child.resolve("a"), Some(Value::Number(2.0)));
     parent.set_local("c", Value::Number(4.0));
-    assert_eq!(child.resolve("c"), None, "a child is a snapshot of its parent at creation");
+    assert_eq!(
+        child.resolve("c"),
+        None,
+        "a child is a snapshot of its parent at creation"
+    );
     assert_eq!(child.remove_local("a"), Some(Value::Number(2.0)));
-    assert_eq!(child.resolve("a"), None, "a removed local is gone from the child, as with a copied map");
+    assert_eq!(
+        child.resolve("a"),
+        None,
+        "a removed local is gone from the child, as with a copied map"
+    );
     assert_eq!(parent.resolve("a"), Some(Value::Number(1.0)));
 }
 
@@ -640,7 +728,9 @@ fn data_context() -> BindingContext {
     BindingContextBuilder::new()
         .payload(json_value("{}"))
         .entity(json_value("{}"))
-        .config(json_value(r#"{ "set": "v", "forward": "@payload.missing" }"#))
+        .config(json_value(
+            r#"{ "set": "v", "forward": "@payload.missing" }"#,
+        ))
         .build()
 }
 
@@ -651,11 +741,23 @@ fn effect_data_reads_a_binding_that_holds_no_value_as_null() {
         r#"{ "a": "@payload.missing", "b": "@config.unset", "c": "@config.forward", "d": ["@config.unset", "@entity.missing"], "e": "@nowhere.x" }"#,
     );
     assert_eq!(
-        ctx.resolve_data_checked(&written).expect("resolves").into_owned(),
+        ctx.resolve_data_checked(&written)
+            .expect("resolves")
+            .into_owned(),
         json_value(r#"{ "a": null, "b": null, "c": null, "d": [null, null], "e": null }"#)
     );
-    assert_eq!(ctx.resolve_data_checked(&Value::string("@config.unset")).expect("resolves").into_owned(), Value::Null);
-    assert_eq!(ctx.resolve_data_checked(&Value::string("@nowhere.x")).expect("resolves").into_owned(), Value::Null);
+    assert_eq!(
+        ctx.resolve_data_checked(&Value::string("@config.unset"))
+            .expect("resolves")
+            .into_owned(),
+        Value::Null
+    );
+    assert_eq!(
+        ctx.resolve_data_checked(&Value::string("@nowhere.x"))
+            .expect("resolves")
+            .into_owned(),
+        Value::Null
+    );
 }
 
 #[test]
@@ -663,7 +765,9 @@ fn control_effect_data_carries_the_value_a_binding_holds_and_keeps_a_trait_frame
     let ctx = data_context();
     let written = json_value(r#"{ "a": "@config.set", "t": "@trait.Panel", "n": 1 }"#);
     assert_eq!(
-        ctx.resolve_data_checked(&written).expect("resolves").into_owned(),
+        ctx.resolve_data_checked(&written)
+            .expect("resolves")
+            .into_owned(),
         json_value(r#"{ "a": "v", "t": "@trait.Panel", "n": 1 }"#)
     );
 }
@@ -671,9 +775,75 @@ fn control_effect_data_carries_the_value_a_binding_holds_and_keeps_a_trait_frame
 #[test]
 fn control_a_render_pattern_still_leaves_out_a_prop_whose_knob_is_unset_and_keeps_an_unheld_root() {
     let ctx = data_context();
-    let pattern = json_value(r#"{ "type": "button", "label": "@config.unset", "row": "@item.name", "title": "@payload.missing" }"#);
+    let pattern = json_value(
+        r#"{ "type": "button", "label": "@config.unset", "row": "@item.name", "title": "@payload.missing" }"#,
+    );
     assert_eq!(
-        ctx.resolve_value_checked(&pattern).expect("resolves").into_owned(),
+        ctx.resolve_value_checked(&pattern)
+            .expect("resolves")
+            .into_owned(),
         json_value(r#"{ "type": "button", "row": "@item.name", "title": null }"#)
     );
+}
+
+#[test]
+fn a_child_scope_shares_its_parents_roots_instead_of_copying_them() {
+    let mut parent = BindingContext::new();
+    parent
+        .set_payload(sample_payload())
+        .set_local("x", Value::Number(1.0));
+    let mut child = parent.child();
+    assert!(Arc::ptr_eq(&parent.roots, &child.roots));
+    child.set_local("y", Value::Number(2.0));
+    assert!(
+        Arc::ptr_eq(&parent.roots, &child.roots),
+        "a local is the scope's own, never a copy of the roots"
+    );
+}
+
+#[test]
+fn control_a_child_that_writes_a_root_leaves_its_parent_untouched() {
+    let mut parent = BindingContext::new();
+    parent.set_payload(sample_payload());
+    let mut child = parent.child();
+    child.set_payload(Value::Number(7.0));
+    assert!(!Arc::ptr_eq(&parent.roots, &child.roots));
+    assert_eq!(*child.payload, Value::Number(7.0));
+    assert_eq!(*parent.payload, sample_payload());
+    assert!(
+        Arc::ptr_eq(&parent.prob, &child.prob),
+        "the prob stream stays shared with every child"
+    );
+}
+
+#[test]
+fn edge_a_child_reads_its_parents_locals_and_its_own_shadow_wins() {
+    let mut parent = BindingContext::new();
+    parent
+        .set_local("x", Value::Number(1.0))
+        .set_local("z", Value::Number(3.0));
+    let mut child = parent.child();
+    child.set_local("x", Value::Number(2.0));
+    assert_eq!(child.resolve_binding("@x"), Some(Value::Number(2.0)));
+    assert_eq!(child.resolve_binding("@z"), Some(Value::Number(3.0)));
+    assert_eq!(parent.resolve_binding("@x"), Some(Value::Number(1.0)));
+}
+
+#[test]
+fn fresh_contexts_share_one_null_instead_of_allocating_their_own() {
+    let first = BindingContext::new();
+    let second = BindingContext::new();
+    assert!(Arc::ptr_eq(&first.payload, &second.payload));
+    assert!(Arc::ptr_eq(&first.payload, &first.event));
+    assert_eq!(*first.payload, Value::Null);
+}
+
+#[test]
+fn control_a_fresh_contexts_prob_stream_and_writes_are_its_own() {
+    let mut first = BindingContext::new();
+    let second = BindingContext::new();
+    assert!(!std::ptr::eq(first.prob(), second.prob()));
+    first.set_payload(Value::Number(3.0));
+    assert_eq!(*second.payload, Value::Null);
+    assert_eq!(*BindingContext::new().payload, Value::Null);
 }

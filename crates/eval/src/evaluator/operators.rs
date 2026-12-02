@@ -451,6 +451,7 @@ operator_dispatch! {
         "object/deepMerge" => K::ObjectDeepMergeOp,
         "object/pick" => K::ObjectPickOp,
         "object/omit" => K::ObjectOmitOp,
+        "object/diff" => K::ObjectDiffOp,
         "object/mapValues" => K::ObjectMapValuesOp,
         "object/filter" => K::ObjectFilterOp,
 

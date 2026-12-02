@@ -3416,7 +3416,7 @@ fn a_second_program_self_of_the_same_registered_program_shares_the_first_answer(
 fn control_program_self_after_the_program_is_registered_again_answers_the_new_program() {
     let kernel = self_kernel(self_program(&["id"]));
     let before = read_self(&kernel);
-    kernel.register_schema(self_program(&["id", "label"])).unwrap();
+    kernel.reregister_schema(self_program(&["id", "label"])).unwrap();
     let after = read_self(&kernel);
     let fields = |program: &Value| {
         serde_json::to_value(program).unwrap()["orbitals"][0]["entity"]["fields"].as_array().map(Vec::len)

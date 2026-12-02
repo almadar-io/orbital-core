@@ -498,7 +498,7 @@ mod guest_ticker {
             Vec::new()
         }
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
-            self.kernel.register_schema(schema).map_err(|e| e.to_string())
+            self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
         }
         fn mount(&self, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())

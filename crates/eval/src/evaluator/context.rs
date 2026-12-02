@@ -596,6 +596,19 @@ impl BindingContext {
         self
     }
 
+    /// Set `@locale` and the catalogs `i18n/t` reads: a repaint re-reads the viewer's language (G-CROSS-941).
+    pub fn set_i18n(
+        &mut self,
+        locale: Value,
+        messages: Arc<HashMap<String, String>>,
+        catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
+    ) -> &mut Self {
+        self.locale = Arc::new(locale);
+        self.messages = messages;
+        self.catalogs = catalogs;
+        self
+    }
+
     /// Set a local binding
     pub fn set_local(&mut self, name: impl Into<LocalName>, value: Value) -> &mut Self {
         let name = name.into();

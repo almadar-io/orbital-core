@@ -43,9 +43,16 @@ thread_local! {
     static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static STAMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The state of the file or directory at `path`: size, modification and change time, inode. A write, rename or
 /// replacement changes it; `None` when nothing exists there.
 pub fn stamp(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    STAMPS.with(|n| n.set(n.get() + 1));
     let meta = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
     {
@@ -121,28 +128,42 @@ impl ReadSet {
 
     /// Every path this set holds, its own and its included sets', with the stamp it was first read with.
     fn collect<'a>(&'a self, into: &mut BTreeMap<&'a PathBuf, &'a Option<String>>) {
-        for (path, seen) in self.paths.iter() {
-            into.entry(path).or_insert(seen);
+        self.each_set(&mut HashSet::new(), &mut |set| {
+            for (path, seen) in set.paths.iter() {
+                into.entry(path).or_insert(seen);
+            }
+            true
+        });
+    }
+
+    /// Visits this set and every set it includes, each once (an included set is shared, so the sets form a graph, not
+    /// a tree), until `visit` answers false; answers whether every visit answered true.
+    fn each_set<'a>(&'a self, visited: &mut HashSet<u64>, visit: &mut impl FnMut(&'a ReadSet) -> bool) -> bool {
+        if self.id != 0 && !visited.insert(self.id) {
+            return true;
         }
-        for included in &self.includes {
-            included.collect(into);
-        }
+        visit(self) && self.includes.iter().all(|included| included.each_set(visited, visit))
     }
 
     /// Every recorded path is in the state it was read in. Inside a recording that already merged this set it was
     /// verified when merged: what is built from it matches the stamps the recording keeps, which are checked the next
     /// time the recording's own result is reused.
     pub fn is_current(&self) -> bool {
-        let merged = self.id != 0 && OPEN.with(|open| open.borrow().last().is_some_and(|o| o.merged.contains(&self.id)));
-        merged || (self.paths.iter().all(|(path, seen)| &stamp(path) == seen) && self.includes.iter().all(ReadSet::is_current))
+        let mut verified = OPEN.with(|open| open.borrow().last().map(|o| o.merged.clone()).unwrap_or_default());
+        let mut now: BTreeMap<&PathBuf, Option<String>> = BTreeMap::new();
+        self.each_set(&mut verified, &mut |set| {
+            set.paths.iter().all(|(path, seen)| now.entry(path).or_insert_with(|| stamp(path)) == seen)
+        })
     }
 
     /// Whether this set read `path` and it is still in the state it was read in; `false` for a path the set never read.
     pub fn path_is_current(&self, path: &Path) -> bool {
-        fn recorded<'a>(set: &'a ReadSet, path: &Path) -> Option<&'a Option<String>> {
-            set.paths.get(path).or_else(|| set.includes.iter().find_map(|included| recorded(included, path)))
-        }
-        recorded(self, path).is_some_and(|seen| &stamp(path) == seen)
+        let mut recorded = None;
+        self.each_set(&mut HashSet::new(), &mut |set| {
+            recorded = set.paths.get(path);
+            recorded.is_none()
+        });
+        recorded.is_some_and(|seen| &stamp(path) == seen)
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
@@ -274,6 +295,59 @@ mod tests {
         }
         std::fs::write(&file, "two").unwrap();
         assert!(recorded.iter().all(|reads| !reads.is_current()), "a change under a shared set makes each recording stale");
+    }
+
+    fn diamonds_over(file: &Path, depth: usize) -> ReadSet {
+        begin();
+        note(file);
+        let mut top = end();
+        for _ in 0..depth {
+            let sides: Vec<ReadSet> = (0..2)
+                .map(|_| {
+                    begin();
+                    top.replay();
+                    end()
+                })
+                .collect();
+            begin();
+            sides.iter().for_each(ReadSet::replay);
+            top = end();
+        }
+        top
+    }
+
+    #[test]
+    fn a_set_shared_through_many_paths_is_checked_once_and_each_path_stamped_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let reads = diamonds_over(&file, 16);
+        let before = STAMPS.with(std::cell::Cell::get);
+        assert!(reads.is_current());
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1, "one path, one stat, however many ways it is included");
+        assert_eq!(reads.paths().collect::<Vec<_>>(), vec![&file]);
+        std::fs::write(&file, "two!").unwrap();
+        assert!(!reads.is_current(), "control: a change under the shared set is still seen");
+    }
+
+    #[test]
+    fn edge_two_sets_recording_one_path_with_different_stamps_are_each_compared_to_its_one_current_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        begin();
+        note(&file);
+        let old = end();
+        std::fs::write(&file, "two!").unwrap();
+        begin();
+        note(&file);
+        let new = end();
+        begin();
+        new.replay();
+        old.replay();
+        let both = end();
+        assert!(new.is_current());
+        assert!(!both.is_current(), "the older stamp no longer matches, even though the newer one does");
     }
 
     #[test]

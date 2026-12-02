@@ -686,6 +686,12 @@ impl EmbeddedServer {
         self.start_as(orbital, request, RequestCaller::default())
     }
 
+    /// [`Self::start`] for a client's request: the kernel admits only an event the client side can produce or a declared
+    /// external input (G-CROSS-959).
+    pub fn start_client(&self, orbital: &str, request: EventRequest) -> Result<ServerProgress, ServerRefusal> {
+        self.start_as(orbital, request, RequestCaller { client: true, ..RequestCaller::default() })
+    }
+
     /// [`Self::start`] for a caller the request does not describe: `input` admits only a declared external input of the
     /// request's trait, `wire` is a browser's request (EXEC-DIST). The kernel's `open_request` refuses what it refuses.
     pub fn start_as(&self, orbital: &str, mut request: EventRequest, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
@@ -980,6 +986,11 @@ impl EmbeddedServer {
             orbital_core_base::json_value::parse_deep_json(request_json, "request_json").map_err(ServerRefusal::invalid)?;
         let progress = self.start_as(orbital, request, caller)?;
         to_js_readable_json(&self.started_wire(&progress)).map_err(ServerRefusal::from)
+    }
+
+    /// [`Self::start_client`] over JSON: a client's request (an events route), a `ServerProgressWire` as JSON.
+    pub fn start_client_json(&self, orbital: &str, request_json: &str) -> Result<String, ServerRefusal> {
+        self.start_json_as(orbital, request_json, RequestCaller { client: true, ..RequestCaller::default() })
     }
 
     /// [`Self::next`] over JSON: `null` while nothing can start, else a `NextWire` naming the ticket.

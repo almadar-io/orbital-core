@@ -2257,6 +2257,31 @@ fn test_object_pick() {
 }
 
 #[test]
+fn test_object_diff_names_changed_fields() {
+    let result = eval(r#"["object/diff", {"status": "todo", "hours": 2, "same": [1]}, {"status": "done", "hours": 3, "same": [1]}]"#);
+    let json = orbital_core_base::json_value::value_json_string(&result, false);
+    assert_eq!(
+        json,
+        r#"[{"field":"status","before":"\"todo\"","after":"\"done\""},{"field":"hours","before":"2","after":"3"}]"#
+    );
+}
+
+#[test]
+fn test_object_diff_one_sided_key_shows_null() {
+    let result = eval(r#"["object/diff", {"a": 1}, {"a": 1, "b": ["x"]}]"#);
+    let json = orbital_core_base::json_value::value_json_string(&result, false);
+    assert_eq!(json, r#"[{"field":"b","before":"null","after":"[\"x\"]"}]"#);
+}
+
+#[test]
+fn test_object_diff_equal_and_null_are_empty() {
+    let same = eval(r#"["object/diff", {"a": {"n": [1, 2]}}, {"a": {"n": [1, 2]}}]"#);
+    assert_eq!(orbital_core_base::json_value::value_json_string(&same, false), "[]");
+    let nulls = eval(r#"["object/diff", null, null]"#);
+    assert_eq!(orbital_core_base::json_value::value_json_string(&nulls, false), "[]");
+}
+
+#[test]
 fn test_object_omit() {
     let result = eval(r#"["object/omit", {"a": 1, "b": 2, "c": 3}, ["b"]]"#);
     if let Value::Object(obj) = result {

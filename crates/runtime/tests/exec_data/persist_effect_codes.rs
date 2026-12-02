@@ -108,10 +108,12 @@ fn mirror_batch_field() -> serde_json::Value {
         "guard": record(serde_json::json!({ "kind": text(), "field": text(), "op": text(), "value": { "type": "boolean" } })),
     }));
     let index = record(serde_json::json!({ "fields": { "type": "array", "items": text() }, "orderBy": text() }));
+    let column = record(serde_json::json!({ "name": text(), "type": text(), "many": { "type": "boolean" } }));
     serde_json::json!({ "name": "batch", "type": "object", "properties": {
         "ops": { "type": "array", "items": op },
         "entityType": text(),
         "indexes": { "type": "array", "items": index },
+        "fields": { "type": "array", "items": column },
     } })
 }
 
@@ -916,4 +918,66 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
         }
     };
     assert_eq!(page.rows.len(), 1, "{page:?}");
+}
+
+// EXEC-STORE-6: a driver declaring `schema` keeps a typed table per entity, so its ensure carries the entity's stored
+// fields with their declared types, and is sent even when the entity declares no `@index` path.
+fn schema_store_program(schema: Option<bool>, paths: bool) -> OrbitalSchema {
+    let mut program = indexed_store_json(Some("runtime"), false);
+    let fields = program["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap();
+    fields.push(serde_json::json!({ "name": "seenAt", "type": "instant" }));
+    fields.push(serde_json::json!({ "name": "watchers", "type": "relation", "relation": { "entity": "Ticket", "cardinality": "many" } }));
+    fields.push(serde_json::json!({ "name": "label", "type": "string", "derived": ["str/upper", "@entity.status"] }));
+    if !paths {
+        program["orbitals"][0]["entity"].as_object_mut().unwrap().remove("indexes");
+    }
+    if let Some(schema) = schema {
+        program["orbitals"][1]["config"]["queryCapabilities"]["default"]["schema"] = serde_json::json!(schema);
+    }
+    let transitions = program["orbitals"][1]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap();
+    let ensure = transitions.iter_mut().find(|t| t["event"] == "ROWS_ENSURE_INDEXES").unwrap();
+    ensure["effects"][0][3]["batch"]["fields"] = serde_json::json!("@payload.fields");
+    from_json_value(&program).unwrap()
+}
+
+fn declared_columns() -> serde_json::Value {
+    serde_json::json!([
+        { "name": "id", "type": "string" }, { "name": "used", "type": "boolean" },
+        { "name": "status", "type": "string" }, { "name": "owner", "type": "string" },
+        { "name": "seenAt", "type": "instant" }, { "name": "watchers", "type": "relation", "many": true }
+    ])
+}
+
+#[test]
+fn a_schema_driver_is_sent_the_stored_fields_with_the_declared_paths() {
+    let (results, asked) = run_events(schema_store_program(Some(true), true), &["LOOK"]);
+    let sent = ensured(&asked);
+    assert_eq!(sent.len(), 1, "{asked:?}");
+    assert_eq!((&sent[0]["indexes"], &sent[0]["fields"]), (&declared_paths(), &declared_columns()));
+    assert!(saw(&results[0], "SEEN"), "{results:?}");
+}
+
+#[test]
+fn a_schema_driver_is_sent_the_stored_fields_for_an_entity_declaring_no_paths() {
+    let (results, asked) = run_events(schema_store_program(Some(true), false), &["LOOK", "LOOK"]);
+    let sent = ensured(&asked);
+    assert_eq!(sent.len(), 1, "{asked:?}");
+    assert_eq!((&sent[0]["indexes"], &sent[0]["fields"]), (&serde_json::json!([]), &declared_columns()));
+    assert!(results.iter().all(|r| saw(r, "SEEN")), "{results:?}");
+}
+
+#[test]
+fn control_a_driver_declaring_no_schema_is_sent_paths_without_fields() {
+    for schema in [None, Some(false)] {
+        let (_, asked) = run_events(schema_store_program(schema, true), &["LOOK"]);
+        let sent = ensured(&asked);
+        assert_eq!(sent.len(), 1, "{asked:?}");
+        assert!(sent[0].get("fields").is_none_or(|f| f.is_null()), "{sent:?}");
+    }
+}
+
+#[test]
+fn control_a_driver_declaring_no_schema_is_sent_nothing_for_an_entity_declaring_no_paths() {
+    let (_, asked) = run_events(schema_store_program(Some(false), false), &["LOOK"]);
+    assert!(ensured(&asked).is_empty(), "{asked:?}");
 }

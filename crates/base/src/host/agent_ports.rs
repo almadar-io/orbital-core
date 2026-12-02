@@ -488,8 +488,8 @@ fn arguments_of(raw: Option<&Value>) -> Result<Arguments, String> {
 }
 
 /// The event-request options of a `program/dispatch` (owner, 2026-10-21): what the HTTP dispatch routes carry.
-pub const DISPATCH_REQUEST_OPTIONS: [&str; 16] = [
-    "wire", "stream", "framed", "input", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId",
+pub const DISPATCH_REQUEST_OPTIONS: [&str; 17] = [
+    "wire", "stream", "framed", "input", "client", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId",
     "locale", "delivery", "dispatchLog", "viewer",
 ];
 
@@ -528,13 +528,15 @@ fn list_of_records(value: &Value, required: &[&str], optional: &[&str]) -> bool 
 
 fn request_option_error(key: &str, value: &Value) -> Option<String> {
     let ok = match key {
-        "wire" | "stream" | "framed" | "input" => matches!(value, Value::Bool(_)),
+        "wire" | "stream" | "framed" | "input" | "client" => matches!(value, Value::Bool(_)),
         "orbital" | "event" => value.as_str().is_some_and(|s| !s.is_empty()),
         "targetTrait" | "entityId" | "clientId" | "locale" | "route" => value.as_str().is_some(),
         "traits" => value.is_null() || list_of_records(value, &["trait", "from"], &["event"]),
         "mount" => list_of_records(value, &["trait", "event"], &[]),
         "delivery" | "dispatchLog" | "viewer" | "entityByTrait" => matches!(value, Value::Object(_) | Value::Null),
-        "framesSince" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
+        "framesSince" | "framesProtocol" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
+        "tick" | "crumb" => value.is_null() || value.as_str().is_some(),
+        "unmount" => value.is_null() || value.as_array().is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
         _ => return Some(format!("program/dispatch: unsupported option \"{key}\"")),
     };
     (!ok).then(|| format!("program/dispatch: option \"{key}\" has the wrong shape"))
@@ -1063,6 +1065,7 @@ mod tests {
             ("stream", serde_json::json!(false)),
             ("framed", serde_json::json!(false)),
             ("input", serde_json::json!(false)),
+            ("client", serde_json::json!(true)),
             ("entityId", serde_json::json!("n1")),
             ("traits", serde_json::json!([{ "trait": "Chat", "from": "idle", "event": "ADD_NOTE" }])),
             ("mount", serde_json::json!([{ "trait": "Chat", "event": "INIT" }])),
@@ -1073,6 +1076,10 @@ mod tests {
             ("dispatchLog", serde_json::json!({ "prevEvents": [], "prevStates": [] })),
             ("viewer", serde_json::json!({ "id": "u1" })),
             ("framesSince", serde_json::json!(3)),
+            ("framesProtocol", serde_json::json!(2)),
+            ("tick", serde_json::json!("t1")),
+            ("crumb", serde_json::json!("c1")),
+            ("unmount", serde_json::json!(["Chat"])),
             ("entityByTrait", serde_json::json!({ "Chat": { "id": "n1" } })),
         ] {
             let mut extra = serde_json::Map::new();
@@ -1098,6 +1105,7 @@ mod tests {
             (request(serde_json::json!({ "wire": true, "framed": "yes" })), "option \"framed\" has the wrong shape"),
             (request(serde_json::json!({ "wire": "yes" })), "option \"wire\" has the wrong shape"),
             (request(serde_json::json!({ "input": 1 })), "option \"input\" has the wrong shape"),
+            (request(serde_json::json!({ "client": "yes" })), "option \"client\" has the wrong shape"),
             (request(serde_json::json!({ "entityId": 3 })), "option \"entityId\" has the wrong shape"),
             (request(serde_json::json!({ "traits": [{ "trait": "Chat" }] })), "option \"traits\" has the wrong shape"),
             (request(serde_json::json!({ "mount": [{ "trait": "Chat", "event": "INIT", "extra": "x" }] })), "option \"mount\" has the wrong shape"),

@@ -2,6 +2,8 @@
 
 use super::*;
 use orbital_core_base::schema::sexpr::SExpression;
+use orbital_core_eval::evaluator::operators::array::Callback;
+use orbital_core_eval::evaluator::operators::util::int_of;
 use orbital_core_eval::evaluator::Evaluator;
 use orbital_core_eval::lower::recognized_call_head;
 
@@ -145,13 +147,20 @@ pub(super) fn term(value: &Value, ctx: &BindingContext) -> Result<Term, Fail> {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Int(_) | Value::String(_) => {
             Ok(Term::Const(value.clone()))
         }
-        Value::Array(items) => Err(Fail::Not(NotExpressible::Operator(
-            items
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or("[…]")
-                .to_string(),
-        ))),
+        Value::Array(items) => {
+            if !reads_row(value) {
+                if let Some(folded) = row_free_value(value, ctx) {
+                    return folded.and_then(scalar_const).map(Term::Const);
+                }
+            }
+            Err(Fail::Not(NotExpressible::Operator(
+                items
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("[…]")
+                    .to_string(),
+            )))
+        }
         _ => Err(shape("a value with no predicate form")),
     }
 }
@@ -169,24 +178,43 @@ fn reads_row(value: &Value) -> bool {
     }
 }
 
-/// A list argument written as a call is evaluated once against the step (the evaluator's own call rule); it must not
-/// read the row, and its items are data.
-fn evaluated_list(value: &Value, ctx: &BindingContext) -> Option<Result<Vec<Value>, Fail>> {
+/// A call that reads no row is one value for the whole read: evaluated once against the step (the evaluator's own
+/// call rule). `None` when `value` is not a call; an error when it reads the row or does not evaluate.
+fn row_free_value(value: &Value, ctx: &BindingContext) -> Option<Result<Value, Fail>> {
     let sexpr = SExpression::try_from(value.clone()).ok()?;
     recognized_call_head(&sexpr)?;
     if reads_row(value) {
-        return Some(Err(shape("the list expression reads the row")));
+        return Some(Err(shape("the expression reads the row")));
     }
-    Some(match Evaluator::new().evaluate(&sexpr, ctx) {
-        Ok(Value::Array(items)) => items.into_iter().map(scalar_const).collect(),
-        Ok(_) => Err(shape("the list expression is not a list")),
-        Err(_) => Err(shape("the list expression does not evaluate")),
-    })
+    Some(
+        Evaluator::new()
+            .evaluate(&sexpr, ctx)
+            .map_err(|_| shape("the expression does not evaluate")),
+    )
 }
 
-pub(super) fn list_of(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>, Fail> {
-    if let Some(evaluated) = evaluated_list(value, ctx) {
-        return evaluated;
+/// A row-free call in a predicate position: the constant it answers.
+fn row_free_predicate(expr: &Value, ctx: &BindingContext) -> Option<Result<RowPredicate, Fail>> {
+    if reads_row(expr) {
+        return None;
+    }
+    Some(row_free_value(expr, ctx)?.and_then(|value| match value {
+        Value::Bool(value) => Ok(RowPredicate::Const { value }),
+        _ => Err(shape("the expression is not a boolean")),
+    }))
+}
+
+/// The items of a list argument the row does not read: a literal list (an `@binding` item resolved), a list binding,
+/// or a row-free call answering a list.
+fn list_items(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>, Fail> {
+    if let Some(evaluated) = row_free_value(value, ctx) {
+        return match evaluated? {
+            Value::Array(items) => Ok(items.iter().cloned().collect()),
+            _ => Err(shape("the list expression is not a list")),
+        };
+    }
+    if reads_row(value) {
+        return Err(shape("the list reads the row"));
     }
     let resolved = match value {
         Value::Array(items) => items.clone(),
@@ -200,14 +228,43 @@ pub(super) fn list_of(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>,
     resolved
         .iter()
         .map(|item| match item {
-            Value::String(s) if s.starts_with('@') => match ctx.resolve_binding(s) {
-                Some(v) => scalar_const(v),
-                None => Err(Fail::Unresolved(s.clone().into_inner())),
-            },
+            Value::String(s) if s.starts_with('@') => ctx
+                .resolve_binding(s)
+                .ok_or_else(|| Fail::Unresolved(s.clone().into_inner())),
             Value::String(s) if s.contains('@') => Err(shape("a string with an embedded binding")),
-            other => scalar_const(other.clone()),
+            other => Ok(other.clone()),
         })
         .collect()
+}
+
+pub(super) fn list_of(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>, Fail> {
+    list_items(value, ctx)?.into_iter().map(scalar_const).collect()
+}
+
+/// Operands compiled in order into one `and` (or `or`) chain. The evaluator stops at the first truthy operand of an
+/// or (falsy of an and), so an operand after a constant that decides the chain is never evaluated and need not
+/// compile. A constant that does not decide it changes nothing, so it is dropped: a store sees only field predicates.
+fn chain(
+    conjunction: bool,
+    operands: impl IntoIterator<Item = Result<RowPredicate, Fail>>,
+) -> Result<RowPredicate, Fail> {
+    let decides = !conjunction;
+    let mut of = Vec::new();
+    for operand in operands {
+        match operand? {
+            RowPredicate::Const { value } if value == decides => {
+                return Ok(RowPredicate::Const { value: decides })
+            }
+            RowPredicate::Const { .. } => {}
+            compiled => of.push(compiled),
+        }
+    }
+    Ok(match (of.len(), conjunction) {
+        (0, _) => RowPredicate::Const { value: !decides },
+        (1, _) => of.pop().expect("one operand"),
+        (_, true) => RowPredicate::All { of },
+        (_, false) => RowPredicate::Any { of },
+    })
 }
 
 /// The evaluator fails on a missing or null operand of `array/includes` and `str/includes`, which drops the row:
@@ -363,29 +420,34 @@ pub(super) fn compile_expr(
                     } else {
                         scope.clone()
                     };
-                    // The evaluator stops at the first truthy operand of an or (falsy of an and), so an operand
-                    // after a constant that decides the chain is never evaluated and need not compile. A constant
-                    // that does not decide it changes nothing, so it is dropped: a store sees only field predicates.
-                    let decides = head == "or";
-                    let mut of = Vec::with_capacity(args.len());
-                    for a in args {
-                        match compile_expr(a, ctx, required, exact, &inner)? {
-                            RowPredicate::Const { value } if value == decides => {
-                                return Ok(RowPredicate::Const { value: decides })
-                            }
-                            RowPredicate::Const { .. } => {}
-                            compiled => of.push(compiled),
-                        }
-                    }
-                    Ok(match (of.len(), head == "and") {
-                        (0, _) => RowPredicate::Const { value: !decides },
-                        (1, _) => of.pop().expect("one operand"),
-                        (_, true) => RowPredicate::All { of },
-                        (_, false) => RowPredicate::Any { of },
-                    })
+                    chain(
+                        head == "and",
+                        args.iter()
+                            .map(|a| compile_expr(a, ctx, required, exact, &inner)),
+                    )
                 }
-                "not" if args.len() == 1 => Ok(RowPredicate::Not {
-                    of: Box::new(compile_expr(&args[0], ctx, required, false, scope)?),
+                // Over a list the row does not read, `every` is the conjunction of its body per item, each item (and
+                // its index) bound as the evaluator binds them.
+                "array/every" if args.len() == 2 => {
+                    let callable = SExpression::try_from(args[1].clone())
+                        .map_err(|_| shape("the array/every callback is not an expression"))?;
+                    let Some(callback) = Callback::literal(&callable) else {
+                        return Err(shape("the array/every callback is not a fn literal"));
+                    };
+                    let items = list_items(&args[0], ctx)?;
+                    chain(
+                        true,
+                        items.into_iter().enumerate().map(|(i, item)| {
+                            let (body, child) = callback
+                                .bound(vec![item, int_of(i)], ctx)
+                                .expect("a fn literal binds its parameters");
+                            compile_expr(&Value::from(body.clone()), &child, required, exact, scope)
+                        }),
+                    )
+                }
+                "not" if args.len() == 1 => Ok(match compile_expr(&args[0], ctx, required, false, scope)? {
+                    RowPredicate::Const { value } => RowPredicate::Const { value: !value },
+                    of => RowPredicate::Not { of: Box::new(of) },
                 }),
                 "validate/required" if args.len() == 1 => {
                     // Equal to "not null" only where the field is ordered against a number in the same chain: a
@@ -395,9 +457,11 @@ pub(super) fn compile_expr(
                             field,
                             is_null: false,
                         }),
-                        _ => Err(shape(
+                        Some(_) => Err(shape(
                             "validate/required is a null check only on a field ordered against a number",
                         )),
+                        None => row_free_predicate(expr, ctx)
+                            .unwrap_or_else(|| Err(shape("validate/required names no row field"))),
                     }
                 }
                 "array/includes" if args.len() == 2 => {
@@ -509,7 +573,8 @@ pub(super) fn compile_expr(
                             _ => Err(shape("a comparison needs one row field and one constant")),
                         }
                     }
-                    _ => Err(Fail::Not(NotExpressible::Operator(other.to_string()))),
+                    _ => row_free_predicate(expr, ctx)
+                        .unwrap_or_else(|| Err(Fail::Not(NotExpressible::Operator(other.to_string())))),
                 },
             }
         }

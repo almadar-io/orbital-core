@@ -307,6 +307,6 @@ fn exec_inbound_1_the_kernel_serves_declared_hooks_and_decides_the_answer_and_th
         Ok(Opened::Answered(answer)) => answer.rejections.unwrap_or_default().iter().any(|r| r.code == TransitionRejectionCode::InboundOnlyEvent),
         _ => false,
     };
-    assert!(refused_inbound_only(RequestCaller { wire: true, input: false }), "a browser's request naming a hook event is refused");
+    assert!(refused_inbound_only(RequestCaller { wire: true, client: true, input: false }), "a browser's request naming a hook event is refused");
     assert!(!refused_inbound_only(RequestCaller::default()), "control: the program's own request (a host's hook intake) is not");
 }

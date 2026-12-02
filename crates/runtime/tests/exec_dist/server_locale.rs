@@ -12,6 +12,7 @@ fn schema() -> OrbitalSchema {
     from_json_value(&json!({
         "name": "App",
         "locales": ["en", "sl"],
+        "messages": { "en": { "App:hello": "Hello" }, "sl": { "App:hello": "Zdravo" } },
         "typeContractVersion": 1, "orbitals": [
             { "name": "Main",
               "entity": { "name": "Pick", "persistence": "runtime",
@@ -22,7 +23,21 @@ fn schema() -> OrbitalSchema {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "SET", "effects": [
                                 ["locale/set", "@payload.code", { "emit": { "success": "SET_OK", "failure": "SET_FAIL" } }]] },
+                            { "from": "idle", "to": "idle", "event": "RESTORE", "effects": [
+                                ["locale/set", "@payload.code", { "emit": { "success": "SET_OK", "failure": "SET_FAIL" }, "ifUnbound": true }]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [["set", "@entity.seen", "@locale"]] }
+                        ] } },
+                { "name": "Shower", "linkedEntity": "Pick",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                                ["render-ui", "main", { "type": "typography", "content": ["str/concat", ["i18n/t", "App:hello"], " ", ["time/format-locale", "2026-12-03", "date"]] }]] }
+                        ] } },
+                { "name": "Header", "linkedEntity": "Row",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                                ["render-ui", "main", { "type": "typography", "content": ["i18n/t", "App:hello"] }]] }
                         ] } },
                 { "name": "Sink", "linkedEntity": "Pick",
                     "listens": [
@@ -32,7 +47,12 @@ fn schema() -> OrbitalSchema {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "GOT_OK", "effects": [["set", "@entity.seen", "@payload.locale"]] },
                             { "from": "idle", "to": "idle", "event": "GOT_FAIL", "effects": [["set", "@entity.seen", "@payload.kind"]] }
-                        ] } }] }
+                        ] } }],
+              "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Shower" }, { "ref": "Header" }] }] },
+            { "name": "Rows",
+              "entity": { "name": "Row", "persistence": "persistent", "collection": "rows",
+                  "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [] }
         ]
     }))
     .unwrap()
@@ -124,4 +144,90 @@ fn the_frame_delta_carries_a_changed_locale_and_the_client_mirrors_it() {
     client.apply_server_response(&set, &HashSet::new()).unwrap();
     assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"));
     assert_eq!(client.kernel().effective_locale().as_deref(), Some("sl"), "the client renders in the bound locale");
+}
+
+#[test]
+fn a_restore_binds_only_a_session_that_has_no_locale_yet() {
+    let rig = Rig::new();
+    rig.respond("RESTORE", "tab-a", json!({ "code": "sl" }));
+    assert_eq!(rig.locale("tab-a"), json!("sl"), "an unbound session takes the restored locale");
+    rig.respond("SET", "tab-b", json!({ "code": "sl" }));
+    rig.respond("RESTORE", "tab-b", json!({ "code": "en" }));
+    assert_eq!(rig.locale("tab-b"), json!("sl"), "a restore never undoes a session's own pick");
+}
+
+#[test]
+fn a_client_dispatch_after_the_mirror_reads_the_bound_locale() {
+    let rig = Rig::new();
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let before = client.dispatch("Picker", None, "READ", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&before).unwrap().contains(r#""seen":"en""#), "control: an unbound client reads the first declared locale");
+    client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
+    let after = client.dispatch("Picker", None, "READ", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&after).unwrap().contains(r#""seen":"sl""#), "a client-side step paints in the mirrored locale");
+}
+
+#[test]
+fn a_locale_bound_after_a_trait_painted_repaints_it_in_that_locale() {
+    let rig = Rig::new();
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding, in the first declared locale");
+    let read = client.apply_server_response(&rig.respond("READ", "tab-a", json!({})), &HashSet::new()).unwrap();
+    assert!(!serde_json::to_string(&read).unwrap().contains("Zdravo"), "control: an answer that binds nothing repaints nothing in another locale");
+    let bound = client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
+    assert!(serde_json::to_string(&bound).unwrap().contains("Zdravo 3. 12. 2026"), "the answer that binds `sl` repaints the open trait in it, text and dates alike");
+}
+
+#[test]
+fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_replaces_it() {
+    let rig = Rig::new();
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    assert!(!client.seed_cached_locale("de"), "control: an undeclared kept locale is refused");
+    assert!(client.seed_cached_locale("sl"));
+    let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&painted).unwrap().contains("Zdravo 3. 12. 2026"), "the first paint is in the kept locale");
+    client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "en" })), &HashSet::new()).unwrap();
+    assert_eq!(client.kernel().session_locale().as_deref(), Some("en"), "the server's bound locale replaces the kept one");
+    assert!(!client.seed_cached_locale("sl"), "control: once a server frame set the locale, a kept one is not taken");
+}
+
+#[test]
+fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame_does_not_undo_it() {
+    let rig = Rig::new();
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
+    let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
+    assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"), "the client's own step binds `sl`");
+    assert!(serde_json::to_string(&picked).unwrap().contains("Zdravo 3. 12. 2026"), "the step that binds `sl` on the client repaints the open trait in it");
+    client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
+    assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"), "the server's frame binding the same locale keeps it");
+}
+
+#[test]
+fn a_locale_the_client_binds_repaints_a_trait_the_client_painted_on_a_persistent_entity() {
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let painted = client.dispatch("Header", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
+    let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
+    assert!(serde_json::to_string(&picked).unwrap().contains("Zdravo"), "a header on a persistent entity that the client painted repaints in the bound locale");
+}
+
+fn seeded(entered: &orbital_core_runtime::embed::wire::Entered) -> Vec<String> {
+    let mut names: Vec<String> = entered.seeds.iter().map(|s| s.r#trait.clone()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
+    let rig = Rig::new();
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let page = || vec!["Shower".to_string(), "Header".to_string()];
+    assert_eq!(seeded(&client.enter(Some("/"), "home", page()).unwrap()), ["Header", "Shower"]);
+    assert!(client.enter(Some("/"), "home", page()).unwrap().seeds.is_empty(), "control: the same page entered again under the same locale is the same mount");
+    client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
+    assert_eq!(seeded(&client.enter(Some("/"), "home", page()).unwrap()), ["Header", "Shower"], "entered again under the newly bound locale, every trait runs from the top");
+    assert!(client.enter(Some("/"), "home", page()).unwrap().seeds.is_empty(), "and then it is the same mount again");
 }

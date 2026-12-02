@@ -386,7 +386,7 @@ fn asker_parked_on_its_driver(served: &Served) -> (Receiver<Looked>, (String, Ca
 fn a_store_ask_whose_driver_program_is_registered_again_ends_instead_of_waiting_forever() {
     let served = served();
     let (asker, (_, site)) = asker_parked_on_its_driver(&served);
-    served.kernel.register_schema(program()).expect("the program registers again");
+    served.kernel.reregister_schema(program()).expect("the program registers again");
     let ended = asker.recv_timeout(BOUND);
     let looked = ended.unwrap_or_else(|_| panic!("the asker is still blocked {BOUND:?} after its driver's program was registered again; its ask `{}` never ended", site.entity_id));
     assert_ne!(looked, Ok(Some("seen".to_string())), "no completion came, yet the ask was answered");
@@ -461,7 +461,7 @@ fn the_store_call_tables_return_to_zero_once_the_host_ends_the_drivers_ask() {
 fn the_store_call_tables_return_to_zero_once_the_driver_is_registered_again() {
     let served = served();
     let (asker, _) = asker_parked_on_its_driver(&served);
-    served.kernel.register_schema(program()).expect("the program registers again");
+    served.kernel.reregister_schema(program()).expect("the program registers again");
     assert_call_ended(&asker.recv_timeout(BOUND).expect("the asker ended"), "registered");
     tables_return_to_zero(&served, "the driver registered again");
 }
@@ -610,7 +610,7 @@ fn a_sessions_turn_held_for_a_call_is_given_back_when_the_call_ends_without_a_re
                 let sink = Arc::clone(&served.sink);
                 std::thread::spawn(move || sink.ended(&site, &key)).join().unwrap();
             }
-            _ => served.kernel.register_schema(program()).map(|_| ()).expect("the program registers again"),
+            _ => served.kernel.reregister_schema(program()).map(|_| ()).expect("the program registers again"),
         }
         assert_call_ended(&asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked after its call {ending}")), ending);
         let second = second.recv_timeout(BOUND).expect("the second dispatch was answered once the first had ended");
@@ -660,7 +660,7 @@ fn an_open_store_call_and_its_drivers_keyed_ask_report_their_age_until_the_call_
                 let sink = Arc::clone(&served.sink);
                 std::thread::spawn(move || sink.ended(&site, &key)).join().unwrap();
             }
-            _ => served.kernel.register_schema(program()).map(|_| ()).expect("the program registers again"),
+            _ => served.kernel.reregister_schema(program()).map(|_| ()).expect("the program registers again"),
         }
         assert_call_ended(&asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked after its call {ending}")), ending);
         until(&format!("the store call's age returns to 0 after {ending}"), || oldest(&served)[0] == 0);

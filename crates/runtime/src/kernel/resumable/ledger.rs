@@ -86,11 +86,13 @@ pub(crate) struct StoreAsk {
     pub(crate) ensure: Option<EnsureIndexes>,
 }
 
-/// An entity's declared `@index` paths, sent once to the driver it is bound to.
+/// An entity's declared `@index` paths, and its stored fields for a schema-keeping driver, sent once to its driver.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EnsureIndexes {
     pub(crate) entity_type: String,
     pub(crate) indexes: Vec<orbital_core_base::schema::types::EntityIndex>,
+    /// The entity's stored fields, for a driver declaring `schema`; empty otherwise.
+    pub(crate) fields: Vec<crate::store_driver::StoredColumn>,
 }
 
 /// Which journal entries a step has claimed: a prefix counter while answers are claimed in order (no

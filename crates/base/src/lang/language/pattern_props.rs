@@ -185,15 +185,17 @@ pub static PATTERN_EVENT_PROPS: LazyLock<HashMap<&'static str, HashSet<&'static 
     });
 
 /// Every prop that names a bus event, per pattern (pattern_type -> prop_name -> (registry kind, eventField)): the
-/// kinds `event`, `event-ref`, `event-listen`, `event-list` (its `eventField`, default `event`) and `event-map` (its
-/// values). Type-derived by pattern-sync, no name heuristics.
+/// kinds `event`, `event-ref`, `event-listen`, `callback` (a string value is the event the renderer emits, as
+/// `@almadar/core`'s `EVENT_OUTLET_KINDS`), `event-list` (its `eventField`, default `event`) and `event-map` (its
+/// values). Read from the registry's declared kinds, no name heuristics.
 pub static PATTERN_EVENT_NAME_PROPS: LazyLock<
     HashMap<&'static str, HashMap<&'static str, (&'static str, &'static str)>>,
 > = LazyLock::new(|| {
-    const KINDS: [&str; 5] = [
+    const KINDS: [&str; 6] = [
         "event",
         "event-ref",
         "event-listen",
+        "callback",
         "event-list",
         "event-map",
     ];

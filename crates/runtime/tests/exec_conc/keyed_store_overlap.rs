@@ -436,3 +436,131 @@ fn a_mounts_seeds_reading_the_same_row_share_one_driver_read() {
     assert_eq!(got.len(), 2, "each seed's fetch answered on its own route from the one read: {got:?}");
 }
 
+
+/// The unkeyed program on a host that answers the driver's keyed ask in its own step, so the driver's success route
+/// is a delivery to the driver itself; `mounted`: the driver awaits its INIT, as a boot mount leaves it (G-CROSS-969).
+fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
+    let mut schema = serde_json::to_value(program(false)).unwrap();
+    schema["orbitals"][2]["traits"][0]["stateMachine"]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "from": "ready", "to": "ready", "event": "INIT", "effects": [] }));
+    let config = orbital_core_runtime::config::KernelConfig {
+        substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>),
+        ..Default::default()
+    };
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+    kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
+    if mounted {
+        kernel.mount_traits(["RowsDriver"]);
+    }
+    let rows = InMemoryEntityCache::new();
+    let _viewer = kernel.enter_session("tab-a");
+    let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
+    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| match request {
+        orbital_core_runtime::resumable::IoRequest::Substrate { .. } => {
+            orbital_core_runtime::resumable::IoAnswer::Substrate(Ok(from_json_value(&json!({ "ok": true })).unwrap()))
+        }
+        other => orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(other),
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_store_drivers_own_route_reaches_it_before_its_init_has_run() {
+    assert_eq!(worker_answers(&driver_answered_in_place(true)), 2, "the driver's success route was held for its INIT, so the reads went unanswered");
+}
+
+#[test]
+fn control_a_driver_not_awaiting_its_init_answers_the_same() {
+    assert_eq!(worker_answers(&driver_answered_in_place(false)), 2);
+}
+
+#[test]
+fn control_a_viewer_pages_delivery_to_a_trait_awaiting_its_init_is_still_held() {
+    let mut schema = serde_json::to_value(program(false)).unwrap();
+    schema["orbitals"][1]["traits"].as_array_mut().unwrap().push(json!({ "name": "Watcher", "linkedEntity": "Job",
+        "listens": [{ "event": "ASK", "triggers": "SEEN", "source": { "kind": "trait", "trait": "Desk" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+            { "from": "idle", "to": "idle", "event": "SEEN", "effects": [] }] } }));
+    schema["orbitals"][1]["pages"][0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Watcher" }));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
+    let rows = InMemoryEntityCache::new();
+    let seen = |mounted: bool| {
+        let _viewer = kernel.enter_session(if mounted { "tab-a" } else { "tab-b" });
+        if mounted {
+            kernel.mount_traits(["Watcher"]);
+        }
+        let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
+        let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+            orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(request)
+        })
+        .unwrap();
+        let ran = outcomes.iter().any(|(t, r)| t == "Watcher" && r.executed && r.event.as_deref() == Some("SEEN"));
+        kernel.unmount_traits(["Watcher"]);
+        ran
+    };
+    assert!(!seen(true), "the listen delivery to Watcher ran before Watcher's INIT");
+    assert!(seen(false), "control: with Watcher not awaiting its INIT the delivery runs");
+}
+
+/// The unkeyed program with `Ticket` indexed and its driver answering the ensure verb through a deferred keyed ask, as a
+/// Postgres driver does over its connection: the ensure is a store seed every run writes before its first step.
+fn ensuring_program() -> OrbitalSchema {
+    ensuring(program(false))
+}
+
+/// `base` with `Ticket` indexed and its driver answering the ensure verb through a deferred keyed ask.
+fn ensuring(base: OrbitalSchema) -> OrbitalSchema {
+    let mut schema = serde_json::to_value(base).unwrap();
+    schema["orbitals"][0]["entity"]["indexes"] = json!([{ "fields": ["used"] }]);
+    let mut capabilities = serde_json::to_value(orbital_core_runtime::row_query::QueryCapabilities::full()).unwrap();
+    capabilities["indexes"] = json!("runtime");
+    schema["orbitals"][2]["config"] = json!({ "queryCapabilities": { "type": "QueryCapabilities", "default": capabilities } });
+    let machine = &mut schema["orbitals"][2]["traits"][0]["stateMachine"];
+    machine["events"].as_array_mut().unwrap().extend([json!({ "key": "ROWS_ENSURE_INDEXES", "name": "ROWS_ENSURE_INDEXES" }), json!({ "key": "ENSURED", "name": "ENSURED" })]);
+    machine["transitions"].as_array_mut().unwrap().extend([
+        json!({ "from": "ready", "to": "ready", "event": "ROWS_ENSURE_INDEXES",
+            "effects": [["program/dispatch", "Rows.RowsDriver.HOLD", {}, { "key": "@payload.key", "emit": { "success": "ENSURED", "failure": "ENSURED" } }]] }),
+        json!({ "from": "ready", "to": "ready", "event": "ENSURED", "effects": [["emit", "ROWS_INDEXES_ENSURED", { "key": "@payload.key" }]] }),
+    ]);
+    from_json_value(&schema).unwrap()
+}
+
+#[test]
+fn an_ensures_own_completions_send_no_further_ensure() {
+    let run = go_with(ensuring_program(), |kernel| kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap());
+    run.gate.release();
+    let entered = run.gate.entered_within(6, Duration::from_millis(1500));
+    assert_eq!(entered, 3, "the driver ran the ensure once and the two reads; more is an ensure its own completions sent");
+    let outcomes = run.done.recv_timeout(SETTLE).expect("GO ran to its end");
+    assert_eq!(worker_answers(&outcomes), 2, "control: the reads after the ensure are answered");
+}
+
+/// A host start's boot mount (EXEC-ENDPOINT-3) of a reader and the driver itself, as `orb run` dispatches it.
+fn boot_mount_entries(ensure: bool) -> usize {
+    let mut schema = serde_json::to_value(mount_program()).unwrap();
+    schema["orbitals"][2]["traits"][0]["stateMachine"]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "from": "ready", "to": "ready", "event": "INIT", "effects": [] }));
+    let schema = from_json_value(&schema).unwrap();
+    let schema = if ensure { ensuring(schema) } else { schema };
+    let run = go_with(schema, |kernel| kernel.start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null).unwrap());
+    run.gate.release();
+    let entered = run.gate.entered_within(3, Duration::from_millis(1000));
+    run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
+    entered
+}
+
+#[test]
+fn a_boot_mount_sends_the_ensure_before_its_first_read() {
+    assert_eq!(boot_mount_entries(true), 2, "the driver ran the ensure and the read");
+}
+
+#[test]
+fn control_a_boot_mount_with_nothing_to_ensure_runs_the_read_alone() {
+    assert_eq!(boot_mount_entries(false), 1);
+}

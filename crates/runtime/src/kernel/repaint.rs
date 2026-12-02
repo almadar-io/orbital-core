@@ -91,7 +91,8 @@ impl RuntimeKernel {
     /// `@entity` and no `@payload` (the web's `RenderBindingMarker`); everything else stays at
     /// the value it was flushed with. Only a client-role kernel, or one running client traits for a browser, repaints, and only for an entity
     /// the client owns (`[runtime]`, `[shared]`, browser-stored or unbound; the web's
-    /// `clientResolvesRenderBindings`), since a persistent entity's bindings are server-resolved.
+    /// `clientResolvesRenderBindings`), since a persistent entity's bindings are server-resolved. A viewer change (the
+    /// `@user`, or the locale the session bound) repaints every trait over the entity it was painted with.
     /// A trait changed by several writes appears once; a second call with nothing new is empty.
     pub fn rerender_stale(&self) -> Vec<Rerender> {
         // A kernel that runs client traits for a browser (a hosted guest, EXEC-ENDPOINT-3a) repaints as the client would.
@@ -103,6 +104,8 @@ impl RuntimeKernel {
         let mine = |held_under: &str| self.session_instance_id(Some(held_under)).flatten();
         let rows_written = self.renders.write().take_rows_written(mine);
         let user = self.session_user().ok();
+        // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
+        let locale = self.session_locale().map(|code| Value::string(&*code));
         let stale = self.renders.write().stale(
             mine,
             |trait_name| {
@@ -158,6 +161,7 @@ impl RuntimeKernel {
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },
             user.as_ref(),
+            locale.as_ref(),
             |trait_name, flushed, user| {
                 let mut ctx = flushed.clone();
                 ctx.set_user(user.clone());
@@ -165,6 +169,11 @@ impl RuntimeKernel {
                 if let Some(def) = def {
                     ctx.set_config(self.step_config(&def, user));
                 }
+                ctx
+            },
+            |flushed, _| {
+                let mut ctx = flushed.clone();
+                self.apply_viewer_i18n(&mut ctx);
                 ctx
             },
         );

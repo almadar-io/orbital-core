@@ -43,6 +43,10 @@ use orbital_core_base::value::ValueMap;
 use orbital_core_base::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+/// Joins a page's mount key and the locale it was entered under (EXEC-SEED-9).
+const LOCALE_MOUNT_MARK: char = '\u{1}';
+
 use wire::{
     AmbiguousTrait, AppliedWire, BatchStep, Entered, Left, DispatchWire, FiredTick, FrameDispatch, FrameWire, MountFailure,
     MountLegWire, MountWire, RoutedLeg, SeedWire, SnapshotWire, StatefulLegWire,
@@ -294,6 +298,11 @@ impl EmbeddedKernel {
     /// [`RuntimeKernel::seed_cached_identity`]: the identity the browser kept, taken only while no server frame set one.
     pub fn seed_cached_identity(&self, identity: &crate::effects::frame_delta::FrameIdentity) -> bool {
         self.kernel().seed_cached_identity(identity)
+    }
+
+    /// [`RuntimeKernel::seed_cached_locale`]: the locale the browser kept, taken only while this client holds none.
+    pub fn seed_cached_locale(&self, code: &str) -> bool {
+        self.kernel().seed_cached_locale(code)
     }
 
     /// [`RuntimeKernel::session_identity_frame`]: the identity this client holds, for the browser to keep.
@@ -1481,7 +1490,13 @@ impl EmbeddedKernel {
     /// earlier that are no longer in the set leave. Every leave carries the leg that releases the trait on its host.
     /// A key re-entered right after [`Self::leave`] with no other page between is the same mount continuing: the traits it
     /// had entered are entered again without their seeds, so a lifecycle event never runs twice for one mount.
+    /// A page entered under another bound locale than the one it was mounted under is a new mount (EXEC-SEED-9).
     pub fn enter(&self, route_path: Option<&str>, mount_key: &str, traits: Vec<String>) -> Result<Entered, String> {
+        let keyed = match self.kernel.session_locale() {
+            Some(locale) => format!("{mount_key}{LOCALE_MOUNT_MARK}{locale}"),
+            None => mount_key.to_string(),
+        };
+        let mount_key = keyed.as_str();
         let mut owned = Vec::with_capacity(traits.len());
         for name in &traits {
             owned.push((name.clone(), self.owning_orbital(name)?.to_string()));
@@ -1527,7 +1542,9 @@ impl EmbeddedKernel {
     /// [`Self::leave`] for the page entered under `mount_key` only: a page that closes after the next page of the same
     /// kernel entered (one kernel per program, its lazy pages loaded into it) already left then, and leaves nothing.
     pub fn leave_mount(&self, mount_key: &str) -> Vec<Left> {
-        if self.mount_key.lock().as_deref() != Some(mount_key) {
+        let held = self.mount_key.lock().clone();
+        let page = held.as_deref().map(|held| held.split_once(LOCALE_MOUNT_MARK).map_or(held, |(page, _)| page));
+        if page != Some(mount_key) {
             return Vec::new();
         }
         self.leave()

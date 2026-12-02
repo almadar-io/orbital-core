@@ -527,6 +527,7 @@ pub struct ProgramDispatchOptions {
     pub wire: Option<bool>,
     pub stream: Option<bool>,
     pub input: Option<bool>,
+    pub client: Option<bool>,
     pub orbital: Option<String>,
     pub target_trait: Option<String>,
     pub entity_id: Option<String>,
@@ -559,7 +560,7 @@ pub struct ProgramDispatchOptions {
 
 impl ProgramDispatchOptions {
     pub const OPERATOR: &'static str = "program/dispatch";
-    pub const FIELDS: &'static [&'static str] = &["schema", "wire", "stream", "input", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId", "locale", "delivery", "dispatchLog", "guest", "cost", "lolo", "leg", "run", "plain", "session", "request", "end", "local", "reply", "error", "framed", "framesSince", "entityByTrait", "unmount", "crumb"];
+    pub const FIELDS: &'static [&'static str] = &["schema", "wire", "stream", "input", "client", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId", "locale", "delivery", "dispatchLog", "guest", "cost", "lolo", "leg", "run", "plain", "session", "request", "end", "local", "reply", "error", "framed", "framesSince", "entityByTrait", "unmount", "crumb"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -582,6 +583,10 @@ impl ProgramDispatchOptions {
         let input = match fields.get("input") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "input", expected: "true or false" })?),
+        };
+        let client = match fields.get("client") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "client", expected: "true or false" })?),
         };
         let orbital = match fields.get("orbital") {
             None | Some(Value::Null) => None,
@@ -695,12 +700,12 @@ impl ProgramDispatchOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "crumb", expected: "text" })?),
         };
-        Ok(Self { schema, wire, stream, input, orbital, target_trait, entity_id, event, traits, mount, route, client_id, locale, delivery, dispatch_log, guest, cost, lolo, leg, run, plain, session, request, end, local, reply, error, framed, frames_since, entity_by_trait, unmount, crumb })
+        Ok(Self { schema, wire, stream, input, client, orbital, target_trait, entity_id, event, traits, mount, route, client_id, locale, delivery, dispatch_log, guest, cost, lolo, leg, run, plain, session, request, end, local, reply, error, framed, frames_since, entity_by_trait, unmount, crumb })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { schema: _, wire: _, stream: _, input: _, orbital: _, target_trait: _, entity_id: _, event: _, traits: _, mount: _, route: _, client_id: _, locale: _, delivery: _, dispatch_log: _, guest: _, cost: _, lolo: _, leg: _, run: _, plain: _, session: _, request: _, end: _, local: _, reply: _, error: _, framed: _, frames_since: _, entity_by_trait: _, unmount: _, crumb: _ } = self;
+        let Self { schema: _, wire: _, stream: _, input: _, client: _, orbital: _, target_trait: _, entity_id: _, event: _, traits: _, mount: _, route: _, client_id: _, locale: _, delivery: _, dispatch_log: _, guest: _, cost: _, lolo: _, leg: _, run: _, plain: _, session: _, request: _, end: _, local: _, reply: _, error: _, framed: _, frames_since: _, entity_by_trait: _, unmount: _, crumb: _ } = self;
         Self::FIELDS
     }
 }
@@ -1337,6 +1342,8 @@ impl ProgramProveOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramReadInspection {
     pub inspect: Option<bool>,
+    pub anchors: Option<bool>,
+    pub loaded: Option<bool>,
     pub embeds: Option<bool>,
     pub resolve: Option<bool>,
     pub stamp: Option<bool>,
@@ -1355,7 +1362,7 @@ pub struct ProgramReadInspection {
 
 impl ProgramReadInspection {
     pub const OPERATOR: &'static str = "program/read";
-    pub const FIELDS: &'static [&'static str] = &["inspect", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck"];
+    pub const FIELDS: &'static [&'static str] = &["inspect", "anchors", "loaded", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1369,6 +1376,14 @@ impl ProgramReadInspection {
         let inspect = match fields.get("inspect") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "inspect", expected: "true or false" })?),
+        };
+        let anchors = match fields.get("anchors") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "anchors", expected: "true or false" })?),
+        };
+        let loaded = match fields.get("loaded") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "loaded", expected: "true or false" })?),
         };
         let embeds = match fields.get("embeds") {
             None | Some(Value::Null) => None,
@@ -1426,12 +1441,12 @@ impl ProgramReadInspection {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "loadCheck", expected: "true or false" })?),
         };
-        Ok(Self { inspect, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check })
+        Ok(Self { inspect, anchors, loaded, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { inspect: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _ } = self;
+        let Self { inspect: _, anchors: _, loaded: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _ } = self;
         Self::FIELDS
     }
 }
@@ -1652,6 +1667,8 @@ pub struct ProgramValidateOptions {
     pub report: Option<bool>,
     pub path: Option<String>,
     pub deny_warnings: Option<bool>,
+    pub catalogs: Option<bool>,
+    pub prepare: Option<bool>,
     pub patterns: Option<String>,
     pub services: Option<String>,
     pub findings: Option<Value>,
@@ -1659,7 +1676,7 @@ pub struct ProgramValidateOptions {
 
 impl ProgramValidateOptions {
     pub const OPERATOR: &'static str = "program/validate";
-    pub const FIELDS: &'static [&'static str] = &["prior", "final", "report", "path", "denyWarnings", "patterns", "services", "findings"];
+    pub const FIELDS: &'static [&'static str] = &["prior", "final", "report", "path", "denyWarnings", "catalogs", "prepare", "patterns", "services", "findings"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1687,6 +1704,14 @@ impl ProgramValidateOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "denyWarnings", expected: "true or false" })?),
         };
+        let catalogs = match fields.get("catalogs") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "catalogs", expected: "true or false" })?),
+        };
+        let prepare = match fields.get("prepare") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "prepare", expected: "true or false" })?),
+        };
         let patterns = match fields.get("patterns") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "patterns", expected: "text" })?),
@@ -1699,12 +1724,12 @@ impl ProgramValidateOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(bool::then(v.as_array().is_some_and(|items| items.iter().all(|item0| item0.as_object().is_some())), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "findings", expected: "a list of records" })?),
         };
-        Ok(Self { prior, r#final: final_, report, path, deny_warnings, patterns, services, findings })
+        Ok(Self { prior, r#final: final_, report, path, deny_warnings, catalogs, prepare, patterns, services, findings })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { prior: _, r#final: _, report: _, path: _, deny_warnings: _, patterns: _, services: _, findings: _ } = self;
+        let Self { prior: _, r#final: _, report: _, path: _, deny_warnings: _, catalogs: _, prepare: _, patterns: _, services: _, findings: _ } = self;
         Self::FIELDS
     }
 }

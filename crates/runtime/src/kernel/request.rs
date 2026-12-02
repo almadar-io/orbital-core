@@ -42,6 +42,21 @@ pub struct RequestCaller {
     pub wire: bool,
     /// The request is a declared external input of its target trait.
     pub input: bool,
+    /// The request came through a client's door (an events route): only what the client side can produce or a declared
+    /// input is admitted (G-CROSS-959). A program's own `wire` dispatch is no client's.
+    pub client: bool,
+}
+
+impl RequestCaller {
+    /// The channel [`crate::RuntimeKernel::refusal`] admits this caller's request on (G-CROSS-959).
+    pub fn channel(&self) -> crate::effects::response::RequestChannel {
+        use crate::effects::response::RequestChannel;
+        match (self.input, self.client) {
+            (true, _) => RequestChannel::Input,
+            (false, true) => RequestChannel::Client,
+            (false, false) => RequestChannel::Program,
+        }
+    }
 }
 
 /// What a request's dispatch runs.
@@ -106,12 +121,12 @@ impl RuntimeKernel {
         })
     }
 
-    /// Open `request` against `orbital`, in one fixed order: the refusals that need no session (locale, carried state,
-    /// `$UNMOUNT`), the orbital, the session's admission and mount record, the frames the client asks for, the input and
-    /// inbound-only checks, the carried states and rows, the payload check, and the plan. A request that fails before the
+    /// Open `request` against `orbital`, in one fixed order: the refusals that need no session (locale, the caller's
+    /// channel, carried state, `$UNMOUNT`), the orbital, the session's admission and mount record, the frames the client
+    /// asks for, the carried states and rows, the payload check, and the plan. A request that fails before the
     /// orbital is known leaves no session and no mount behind.
     pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
-        if let Some(refused) = self.refusal(request) {
+        if let Some(refused) = self.refusal(orbital, request, caller.channel()) {
             let locale = refused.rejections.as_ref().and_then(|r| r.first()).is_some_and(|r| r.code == TransitionRejectionCode::LocaleNotDeclared);
             return match locale {
                 true => Err(RequestFailure::of("LOCALE_NOT_DECLARED", 400, refused.error.unwrap_or_default())),
@@ -135,16 +150,8 @@ impl RuntimeKernel {
         if let Some(answer) = self.answer_frames_since(request) {
             return Ok(Opened::Answered(answer));
         }
-        if caller.input {
-            let Some(trait_name) = request.target_trait.as_deref() else {
-                return Err(RequestFailure::of("NO_TRAIT", 400, "program/dispatch: an input request names its trait"));
-            };
-            let declared = self.external_inputs().iter().any(|i| i.orbital == orbital && i.trait_name == trait_name && i.event == request.event);
-            if !declared {
-                return Ok(Opened::Answered(EventResponse::not_an_external_input(trait_name, &request.event)));
-            }
-        } else if let Some(trait_name) = caller.wire.then(|| self.inbound_only_trait(orbital, request.target_trait.as_deref(), &request.event)).flatten() {
-            return Ok(Opened::Answered(EventResponse::inbound_only(&trait_name, &request.event)));
+        if caller.input && request.target_trait.is_none() {
+            return Err(RequestFailure::of("NO_TRAIT", 400, "program/dispatch: an input request names its trait"));
         }
         let payload = self.request_payload(request, request.payload.clone().unwrap_or(Value::Null));
         let entity_id = self.seed_carried_request(request).unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
