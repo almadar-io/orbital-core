@@ -1324,11 +1324,16 @@ mod tests {
         Value::object(ValueMap::from_iter([
             ("id".into(), Value::String("anonymous".into())),
             ("role".into(), Value::String("anonymous".into())),
+            ("roster".into(), Value::Bool(false)),
         ]))
     }
 
+    /// As the kernel binds it: stamped with the program's `roster` fact (G-CROSS-919), false with no `[identity]` entity.
     fn viewer(id: &str) -> Value {
-        Value::object(ValueMap::from_iter([("id".into(), Value::String(id.to_string().into()))]))
+        Value::object(ValueMap::from_iter([
+            ("id".into(), Value::String(id.to_string().into())),
+            ("roster".into(), Value::Bool(false)),
+        ]))
     }
 
     #[test]

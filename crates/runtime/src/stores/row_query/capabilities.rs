@@ -118,6 +118,10 @@ pub struct QueryCapabilities {
     /// How the driver realizes the entity's declared `@index` paths; absent is `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexes: Option<IndexRealization>,
+    /// The driver keeps a typed table per entity: its `ROWS_ENSURE_INDEXES` carries the entity's stored fields and
+    /// is sent even when the entity declares no path (EXEC-STORE-6). Absent is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<bool>,
     /// The most values one `member` leaf may carry; the kernel asks a larger conjunct member in chunks. Absent is no limit.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "positive_whole_count")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "number"))]
@@ -188,6 +192,7 @@ impl QueryCapabilities {
             ids_only: Some(true),
             nearest: Some(true),
             indexes: None,
+            schema: None,
             member_limit: None,
             disjunction_limit: None,
         }

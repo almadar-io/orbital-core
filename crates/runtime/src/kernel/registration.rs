@@ -573,13 +573,19 @@ impl RuntimeKernel {
                         if let Some(driver) = def.store.as_ref().or(schema.store.as_ref()) {
                             self.io.bind_store(&def.name, driver);
                             self.declare_store_capabilities(schema, &def.name, driver);
-                            let wants = self
-                                .io
-                                .query_capabilities_of(&def.name)
+                            let capabilities = self.io.query_capabilities_of(&def.name);
+                            let wants = capabilities
+                                .as_ref()
                                 .and_then(|c| c.indexes)
                                 .is_some_and(|realization| realization.wants_paths());
-                            if let Some(indexes) = def.indexes.as_deref().filter(|i| wants && !i.is_empty()) {
-                                if let Some(ensure) = self.io.store_ensure(&def.name, indexes.to_vec()) {
+                            let indexes = def.indexes.as_deref().filter(|_| wants).unwrap_or_default();
+                            let fields = if capabilities.is_some_and(|c| c.schema == Some(true)) {
+                                crate::store_driver::stored_columns(def)
+                            } else {
+                                Vec::new()
+                            };
+                            if !indexes.is_empty() || !fields.is_empty() {
+                                if let Some(ensure) = self.io.store_ensure(&def.name, indexes.to_vec(), fields) {
                                     self.store_seeds.lock().push_back(ensure);
                                 }
                             }

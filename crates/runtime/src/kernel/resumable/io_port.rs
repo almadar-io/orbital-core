@@ -262,18 +262,19 @@ impl IoPort {
         })
     }
 
-    /// The ask that sends the driver of `entity_type` its declared `indexes`; `None` when unbound.
+    /// The ask that sends the driver of `entity_type` its declared `indexes` and stored `fields`; `None` when unbound.
     pub(crate) fn store_ensure(
         &self,
         entity_type: &str,
         indexes: Vec<orbital_core_base::schema::types::EntityIndex>,
+        fields: Vec<crate::store_driver::StoredColumn>,
     ) -> Option<StoreAsk> {
         let driver = self.store_drivers.read().get(entity_type).cloned()?;
         Some(StoreAsk {
             driver,
             key: self.next_store_key(),
             request: IoRequest::ListRows { entity_type: entity_type.to_string() },
-            ensure: Some(EnsureIndexes { entity_type: entity_type.to_string(), indexes }),
+            ensure: Some(EnsureIndexes { entity_type: entity_type.to_string(), indexes, fields }),
         })
     }
 

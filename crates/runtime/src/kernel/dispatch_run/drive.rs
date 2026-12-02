@@ -474,6 +474,7 @@ impl RuntimeKernel {
             Some(ensure) => crate::store_driver::ensure_verb(
                 &ensure.entity_type,
                 &ensure.indexes,
+                &ensure.fields,
                 &ask.key,
                 self.io.collection_of(&ensure.entity_type),
             ),
