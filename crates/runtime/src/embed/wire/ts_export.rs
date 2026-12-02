@@ -162,7 +162,27 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<orbital_core_base::os_grants::OsGrantsReport>();
     collect.visit::<crate::step_replay::StepReport>();
     collect.visit::<crate::step_replay::StepRefusal>();
+    collect.visit::<orbital_core_base::failure::FailureKind>();
+    collect.visit::<orbital_core_base::failure::Refusal>();
+    collect.visit::<orbital_core_base::os::OsErrorKind>();
     collect
+}
+
+/// The kernel's failure tables a host reads instead of copying: each `os/` error kind's class, and the refusals a TS
+/// host answers with.
+fn failure_tables_ts() -> String {
+    use orbital_core_base::failure::{FailureKind, Refusal};
+    use orbital_core_base::os::OsErrorKind;
+    let mut out = String::from("export const OS_ERROR_FAILURE: Record<OsErrorKind, FailureKind> = {\n");
+    for kind in OsErrorKind::ALL {
+        let class: FailureKind = kind.failure();
+        out.push_str(&format!("  {:?}: {:?},\n", kind.as_str(), class.as_str()));
+    }
+    out.push_str("};\n\n");
+    for (name, refusal) in [("EVENT_PROCESSING_ERROR", Refusal::EVENT_PROCESSING_ERROR), ("SESSION_ENDED", Refusal::SESSION_ENDED)] {
+        out.push_str(&format!("export const {name}: Refusal = {{ code: {:?}, status: {} }};\n\n", refusal.code, refusal.status));
+    }
+    out
 }
 
 fn kernel_wire_ts() -> String {
@@ -180,6 +200,7 @@ fn kernel_wire_ts() -> String {
         out.push_str(decl);
         out.push_str("\n\n");
     }
+    out.push_str(&failure_tables_ts());
     out.push_str(&wire_checks(&collect.decls, &collect.rust, GUARDED));
     out.truncate(out.trim_end().len());
     out.push('\n');
@@ -1176,6 +1197,9 @@ fn every_wire_type_is_declared() {
         "InstanceRef",
         "DeliverRefusal",
         "DeliverRefusalKind",
+        "FailureKind",
+        "Refusal",
+        "OsErrorKind",
         "CallRoutesWire",
         "SubstrateFailureWire",
         "EventRequest",

@@ -11,6 +11,7 @@ pub mod client_kernel;
 pub mod helpers;
 pub mod http;
 pub mod recurse;
+pub mod refusal;
 pub mod render_probe;
 pub mod runtime;
 

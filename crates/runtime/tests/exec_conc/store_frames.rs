@@ -1,7 +1,7 @@
 //! EXEC-STORE-4 / EXEC-CONC-10 (P-058, the program-lane bottleneck): a store ask frame is an owner of its own. Its
 //! mailbox steps on the row kernel its key hashes to, so independent store asks run in parallel and none waits on the
-//! program's lane; two asks whose frames hash to one row kernel still take turns on its lane. Order is decided by a
-//! controlled schedule; a bounded wait only says that something which must end did end.
+//! program's kernel; two asks whose frames hash to one row kernel are two processes there and run at the same time too
+//! (S9, owner 2026-12-02: a kernel is no unit of exclusion). Order is decided by a controlled schedule; a bounded wait only says that something which must end did end.
 
 use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
 use orbital_core_base::json_value::{from_json_value, value_to_json};
@@ -53,7 +53,10 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] },
                   { "from": "idle", "to": "idle", "event": "QUICK", "effects": [["fetch", "Note", { "id": "q1", "emit": { "success": "QSEEN", "failure": "QUNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "QSEEN" },
-                  { "from": "idle", "to": "idle", "event": "QUNSEEN" }] } }],
+                  { "from": "idle", "to": "idle", "event": "QUNSEEN" }] } },
+            { "name": "Beat", "linkedEntity": "Job",
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] },
+              "ticks": [{ "name": "beat", "interval": 1000, "effects": [] }] }],
           "pages": [] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -268,7 +271,7 @@ fn table(served: &Served, name: &str) -> u64 {
 }
 
 // The program-lane bottleneck (box, 2026-11-30): two store asks from two sessions whose frames hash to two row kernels
-// are both inside a unit of their drivers at once; neither waits on the program's lane or on the other.
+// are both inside a unit of their drivers at once; neither waits on the program's kernel or on the other.
 #[test]
 fn two_store_asks_whose_frames_hash_to_two_row_kernels_are_inside_their_drivers_units_at_once() {
     if std::thread::available_parallelism().map_or(1, |n| n.get()) < 3 {
@@ -297,24 +300,24 @@ fn two_store_asks_whose_frames_hash_to_two_row_kernels_are_inside_their_drivers_
     }
 }
 
-// Control: two asks whose frames hash to one row kernel take turns on its lane: while one pass is inside its unit, the
-// other waits for the lane, and no two units of that kernel are ever stopped at once.
+// S9 (owner 2026-12-02): two asks whose frames hash to one row kernel are two processes on it: both passes are inside
+// their drivers' units of that kernel at once.
 #[test]
-fn control_two_store_asks_whose_frames_share_a_row_kernel_run_one_after_the_other() {
+fn two_store_asks_whose_frames_share_a_row_kernel_are_inside_their_drivers_units_at_once() {
     let served = served();
     let first = pair(&served, true).expect("two consecutive frames on one row kernel");
     burn(&served, first);
     let frames = [frame(first), frame(first + 1)];
-    let on = served.kernel.owner_of_frame(&frames[0]);
     let schedule = Schedule::new();
     served.kernel.follow_schedule(schedule.clone(), "program");
     let a = look_on_a_thread(&served, "tab-a");
     let b = look_on_a_thread(&served, "tab-b");
     step_others_until(&schedule, &frames, || {
         let held = held_on_frames(&schedule, &frames);
-        held.len() == 1 && on.dispatches_waiting() == 0 && schedule.passed().contains(&format!("{}:mailbox-postponed", label(&held[0])))
+        held.len() == 2 && label(&held[0]) == label(&held[1])
     });
-    assert_eq!(held_on_frames(&schedule, &frames).len(), 1, "two passes stepped on one row kernel at once");
+    let held = held_on_frames(&schedule, &frames);
+    assert_eq!(held.len(), 2, "the two passes did not both stand inside units of the row kernel: {held:?}");
     schedule.run_free();
     for frame in &frames {
         complete_on_a_thread(&served, deferred_for(&served, frame)).join().unwrap();
@@ -324,12 +327,13 @@ fn control_two_store_asks_whose_frames_share_a_row_kernel_run_one_after_the_othe
     }
 }
 
-// EXEC-CONC-10 (Erlang: one message at a time), replacing `store_calls::a_deferred_driver_completion_waits_in_its_
-// owners_mailbox_while_that_owner_is_inside_another_unit`, which pinned the program's kernel as the frame's owner: a
+// EXEC-CONC-13 (Erlang: one message at a time per process), replacing `store_calls::a_deferred_driver_completion_waits_in_
+// its_owners_mailbox_while_that_owner_is_inside_another_unit`, which pinned the program's kernel as the frame's owner: a
 // store driver's deferred completion is a message to its frame, run on the frame's row kernel; the host's call hands
-// it over and returns, and it steps only once the unit that kernel has in hand (another frame's pass) has ended.
+// it over and returns, and it starts at once, beside the unit that kernel has in hand for another frame's pass (S9,
+// owner 2026-12-02: the other frame is another process).
 #[test]
-fn a_deferred_driver_completion_waits_while_its_frames_kernel_is_inside_another_frames_unit() {
+fn a_deferred_driver_completion_starts_while_its_frames_kernel_is_inside_another_frames_unit() {
     let served = served();
     let first = pair(&served, true).expect("two consecutive frames on one row kernel");
     burn(&served, first);
@@ -343,17 +347,61 @@ fn a_deferred_driver_completion_waits_while_its_frames_kernel_is_inside_another_
     step_others_until(&schedule, &frames[1..], || !held_on_frames(&schedule, &frames[1..]).is_empty());
     let held_from = schedule.passed().len();
     let completer = complete_on_a_thread(&served, asked);
-    let returned = within_bound(|| completer.is_finished());
-    let ran_early = served.ran.lock().unwrap().iter().any(|event| event == "WAITED");
-    let answered_early = a.try_recv().is_ok();
+    let completion_point = format!(":frame:{}:completion:complete:", frames[0]);
+    until("the completion started on its frame's kernel beside the held unit", || schedule.passed()[held_from..].iter().any(|p| p.contains(&completion_point)));
+    let still_held = !held_on_frames(&schedule, &frames[1..]).is_empty();
     schedule.run_free();
-    assert!(returned, "the host's completion call ran the driver's completion on its own thread, behind the held unit");
-    assert!(!ran_early, "the driver's completion stepped while its frame's kernel was inside another frame's unit");
-    assert!(!answered_early, "the asker had its reply while its frame's kernel was inside another unit");
+    assert!(still_held, "the other frame's unit had ended when the completion started");
+    completer.join().unwrap();
     complete_on_a_thread(&served, deferred_for(&served, &frames[1])).join().unwrap();
     for asker in [a, b] {
         assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
     }
     let completion = schedule.passed()[held_from..].iter().position(|p| p.contains(&format!(":frame:{}:completion:complete:", frames[0])));
     assert!(completion.is_some(), "the completion never started on its frame's kernel: {:?}", &schedule.passed()[held_from..]);
+}
+
+// Frame exit (EXEC-STORE-4, one process): the frame of a store ask is a process with its own record, which holds the
+// driver's instance while the driver waits and is dropped, with the instance, by the exit, from whatever session's
+// thread the answer is read on: the table of instances is not searched and no session is switched.
+#[test]
+fn control_a_store_asks_frame_is_open_and_holds_its_drivers_instance_while_the_driver_waits() {
+    let served = served();
+    let asker = look_on_a_thread(&served, "tab-a");
+    let asked = deferred_for(&served, &frame(0));
+    assert_eq!(table(&served, "storeAskFrames"), 1);
+    assert!(served.kernel.get_state("RowsDriver", Some(&frame(0))).is_some(), "the driver's instance is not held under the frame");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+}
+
+#[test]
+fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
+    let served = served();
+    let asker = look_on_a_thread(&served, "tab-a");
+    let asked = deferred_for(&served, &frame(0));
+    assert_eq!(served.kernel.pending_asks().len(), 1, "control: the driver's keyed ask is open");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    until("the frame's record and its asks are gone", || {
+        table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0 && served.kernel.pending_asks().is_empty()
+    });
+    assert!(served.kernel.get_state("RowsDriver", Some(&frame(0))).is_none(), "the driver's instance outlived the frame");
+}
+
+// One process owns its state: an instance a tick creates under an open frame's key is held by the frame's record and
+// dropped by the exit; one created under another key is not the frame's.
+#[test]
+fn a_frame_exit_drops_an_instance_a_tick_created_under_its_key() {
+    let served = served();
+    let asker = look_on_a_thread(&served, "tab-a");
+    let asked = deferred_for(&served, &frame(0));
+    served.kernel.process_tick("Beat", Some(&frame(0)), "beat").expect("the tick ran");
+    served.kernel.process_tick("Beat", Some("other"), "beat").expect("the control tick ran");
+    assert!(served.kernel.get_state("Beat", Some(&frame(0))).is_some(), "control: the tick created its instance under the frame key");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    until("the frame's record is gone", || table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0);
+    assert!(served.kernel.get_state("Beat", Some(&frame(0))).is_none(), "the tick's instance outlived the frame");
+    assert!(served.kernel.get_state("Beat", Some("other")).is_some(), "an instance under another key went with the frame");
 }

@@ -1,6 +1,6 @@
-//! EXEC-CONC-10 (P-058 slice 2): a host's answer run as a session or row kernel's mailbox message reaches other owners
+//! EXEC-CONC-12 (P-058 slice 2): a host's answer run as a session or row kernel's mailbox message reaches other owners
 //! as a dispatch there does. Its unit on a keyed row (from a session kernel) or on the program's state is a call to that
-//! owner, never a step in place under the owner's lane, and the answer waits for the reply with its own kernel's lane
+//! owner, never a step in place of the owner's state, and the answer waits for the reply with its own thread
 //! given up. Each outcome has a twin on one kernel with no owners, which steps the same units in place.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -52,8 +52,13 @@ fn program() -> OrbitalSchema {
             "listens": [
                 { "event": "DONE", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Line" } },
                 { "event": "BUMPED", "triggers": "COUNTED", "source": { "kind": "orbital", "orbital": "Back", "trait": "Counter" } }],
-            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "failed" }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "READ" },
+                { "from": "idle", "to": "waiting", "event": "ASKC", "effects": [["os/wait", 7, { "key": "wc", "emit": { "success": "WAITC", "failure": "FAILC" } }]] },
+                { "from": "waiting", "to": "idle", "event": "WAITC", "effects": [["emit", "BOOMB", {}]] },
+                { "from": "waiting", "to": "failed", "event": "FAILC" },
+                { "from": "idle", "to": "waiting", "event": "ASKD", "effects": [["os/wait", 7, { "key": "wd", "emit": { "success": "WAITD", "failure": "FAILC" } }]] },
+                { "from": "waiting", "to": "idle", "event": "WAITD" },
                 { "from": "idle", "to": "idle", "event": "ASK", "effects": [["os/wait", 7, { "key": "w", "emit": { "success": "WAITED" } }]] },
                 { "from": "idle", "to": "idle", "event": "WAITED", "effects": [["emit", "WORK", { "key": "k1", "n": 3 }], ["emit", "BUMP", {}]] },
                 { "from": "idle", "to": "idle", "event": "ASKB", "effects": [["os/wait", 7, { "key": "wb", "emit": { "success": "WAITB" } }]] },
@@ -104,6 +109,7 @@ struct Host {
     answer: Arc<CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     ran: Arc<Mutex<Vec<(String, Result<Vec<Step>, String>)>>>,
+    routed: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     boomed: Arc<AtomicBool>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
@@ -137,9 +143,11 @@ fn host(serves: bool) -> Host {
         })
     };
     let ran: Arc<Mutex<Vec<(String, Result<Vec<Step>, String>)>>> = Arc::default();
+    let routed: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
     let done: Arc<CompletionDone> = {
-        let ran = Arc::clone(&ran);
-        Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+        let (ran, routed) = (Arc::clone(&ran), Arc::clone(&routed));
+        Arc::new(move |_: &CallSite, event: &str, payload: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            routed.lock().unwrap().push((event.to_string(), orbital_core_base::json_value::value_to_json(payload)));
             let steps = result
                 .map(|outcomes| outcomes.iter().map(|(name, step)| (name.clone(), step.event.clone().unwrap_or_default(), step.executed)).collect())
                 .map_err(|error| error.to_string());
@@ -150,7 +158,7 @@ fn host(serves: bool) -> Host {
     if serves {
         handles.completions.set_sink(sink.clone());
     }
-    Host { kernel, sink, answer, asked, ran, boomed, _handles: handles }
+    Host { kernel, sink, answer, asked, ran, routed, boomed, _handles: handles }
 }
 
 /// `trait_name`'s `event` run to its end as a host serves it, in `session` for tab `tab-1` or as the program's own work:
@@ -214,7 +222,7 @@ fn passed_with(schedule: &Schedule, part: &str) -> Vec<String> {
 }
 
 // A viewer's answer run on its session kernel calls the keyed row and the program's singleton its route reaches: no unit
-// steps another owner's state in place, the answer waits for each reply with its lane given up, and what it did is what
+// steps another owner's state in place, the answer waits for each reply with its thread given up, and what it did is what
 // one kernel stepping the same units in place does.
 #[test]
 fn a_viewers_answer_on_its_session_kernel_calls_the_row_and_the_singleton_it_reaches() {
@@ -247,8 +255,8 @@ fn a_viewers_answer_on_its_session_kernel_calls_the_row_and_the_singleton_it_rea
     }
 }
 
-// A row's answer, asked for a viewer, run on the row's kernel calls the program's singleton it reaches instead of taking
-// the program's lane in place; what it did is what the in-place twin does.
+// A row's answer, asked for a viewer, run on the row's kernel calls the program's singleton it reaches instead of stepping
+// the program's state in place; what it did is what the in-place twin does.
 #[test]
 fn a_rows_answer_on_its_row_kernel_calls_the_programs_singleton() {
     let served = host(true);
@@ -258,7 +266,7 @@ fn a_rows_answer_on_its_row_kernel_calls_the_programs_singleton() {
     assert!(!Arc::ptr_eq(&row_owner, &served.kernel), "the row runs on a row kernel");
     let before = foreign_steps(&served.kernel);
     let ran = answer_and_wait(&served, asked);
-    assert_eq!(foreign_steps(&served.kernel), before, "the row's answer took the program's lane in place");
+    assert_eq!(foreign_steps(&served.kernel), before, "the row's answer stepped the program's state in place");
     assert_eq!(passed_with(&schedule, "program:message:call:Counter:").len(), 1, "the singleton's unit was not called on the program's kernel: {:?}", schedule.passed());
     until("every call is answered and nothing is kept", || at_baseline(&served.kernel));
 
@@ -305,6 +313,37 @@ fn an_answer_whose_callee_crashes_ends_with_the_crash_and_the_owners_go_on() {
     until("nothing is kept", || at_baseline(&served.kernel));
 }
 
+fn state_of(kernel: &RuntimeKernel, session: &str, trait_name: &str) -> String {
+    let _viewer = kernel.enter_session(session);
+    kernel.snapshot_trait(trait_name, None).state.to_string()
+}
+
+// EXEC-CALL-1: a success route whose run ends in a crash, not a refused payload, still reaches the asker's declared failure
+// route as `{ error, kind: crashed, key }`, and the asker leaves its waiting state: a failure is a named end that travels.
+#[test]
+fn a_success_route_whose_dispatch_crashes_reaches_the_askers_failure_route_with_kind_crashed() {
+    let served = host(true);
+    let (event, ended) = answer_and_wait(&served, ask(&served, Some("s1"), "View", "ASKC", json!({})));
+    assert!(served.boomed.load(Ordering::SeqCst), "the callee never asked for BOOM");
+    assert_eq!(event, "FAILC", "the asker did not hear its failure route");
+    assert!(ended.is_ok(), "the failure route did not run: {ended:?}");
+    let routed = served.routed.lock().unwrap().last().cloned().expect("a route was reported");
+    assert_eq!((routed.0.as_str(), routed.1["kind"].clone()), ("FAILC", json!("crashed")), "{routed:?}");
+    assert!(routed.1["error"].as_str().is_some_and(|error| error.contains("crashed")), "{routed:?}");
+    assert_eq!(state_of(&served.kernel, "s1", "View"), "failed", "the asker is still waiting");
+    until("nothing is kept after the crash", || at_baseline(&served.kernel));
+}
+
+// Control: the same asker whose success route runs does not reach its failure route.
+#[test]
+fn control_a_success_route_that_runs_leaves_the_askers_failure_route_unheard() {
+    let served = host(true);
+    let (event, ended) = answer_and_wait(&served, ask(&served, Some("s1"), "View", "ASKD", json!({})));
+    assert_eq!(event, "WAITD");
+    assert!(ended.is_ok(), "{ended:?}");
+    assert_eq!(state_of(&served.kernel, "s1", "View"), "idle");
+}
+
 // The viewer's session is ended while its answer waits on a call: the end waits for the answer, which runs whole, then
 // ends the session; nothing is left open.
 #[test]
@@ -324,7 +363,7 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
     };
     let held = schedule.await_parked(1);
     assert_eq!(held, vec!["program:unit-begin".to_string()], "the singleton's called unit is held on the program's kernel");
-    until("the answer waits for the reply with its lane given up, keeping its session's turn", || {
+    until("the answer waits for the reply with its thread given up, keeping its session's turn", || {
         !passed_with(&schedule, ":reply-wait").is_empty() && table(&served.kernel, "sessionsWaitingOnCalls") == 1
     });
     let session_kernel = served.kernel.viewer_owner("s1").expect("a served program has session kernels");
@@ -339,7 +378,7 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
             kernel.start_dispatch("View", None, "READ", Value::Null, None, None).map(|_| ()).map_err(|error| error.to_string())
         })
     };
-    until("a host thread took the session kernel's lane while the answer waits", || entered.is_finished());
+    until("a host thread's step on the session kernel ran while the answer waits", || entered.is_finished());
     entered.join().unwrap().expect("the neighbour's step ran");
     let freeing = {
         let kernel = Arc::clone(&served.kernel);

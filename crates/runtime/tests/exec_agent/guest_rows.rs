@@ -79,8 +79,8 @@ fn opener() -> RuntimeKernel {
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [
                         ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                     ] },
-                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"]] },
-                    { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.result"]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     ask("ASK_BARE", "ASK", json!({})),
                     ask("ASK_ROW", "ASK", json!({ "entityId": "bind-3" })),

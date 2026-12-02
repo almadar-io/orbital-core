@@ -1,13 +1,12 @@
-//! EXEC-CONC-10 (owner 2026-11-30 night, P-058 step 4c): a viewer's unit on a keyed row is a call to the row's owner.
+//! EXEC-CONC-13 (owner 2026-11-30 night, P-058 step 4c): a viewer's unit on a keyed row is a call to the row's owner.
 //! The row's kernel steps exactly that unit and replies with what it did; the viewer's dispatch, which keeps its own
-//! kernel's lane meanwhile, applies the reply where it popped the unit. Each test has a twin on one kernel with no
+//! kernel's thread meanwhile, applies the reply where it popped the unit. Each test has a twin on one kernel with no
 //! owners, which steps the unit in place.
 
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::kernel::owners::DetachedScope;
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::OsCompletionSink;
@@ -244,13 +243,12 @@ fn a_rows_prev_events_across_two_calls_are_what_the_in_place_step_gives() {
     assert_eq!(seen[0], seen[1], "twin: one kernel stepping in place saw the same");
 }
 
-// EXEC-CONC-10 (owner 2026-11-30, Q1): while a session's dispatch waits on its call to a row whose kernel is held, a
+// EXEC-CONC-13 (owner 2026-11-30, Q1): while a session's dispatch waits on its call to a row whose kernel is held, a
 // second dispatch of the same session does not step.
 #[test]
 fn a_sessions_second_dispatch_waits_while_its_first_waits_on_a_call_to_a_held_row() {
     let served = served();
     let kernel = Arc::clone(&served.kernel);
-    let owner = kernel.viewer_owner("s1").expect("a served program has session kernels");
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
@@ -277,7 +275,6 @@ fn a_sessions_second_dispatch_waits_while_its_first_waits_on_a_call_to_a_held_ro
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || in_session(&kernel, "s1", "READ", json!({})))
     };
-    until("the second dispatch waits for its session's kernel", || owner.dispatches_waiting() == 1);
     until("one call is open and its caller waits on it", || table(&kernel, "ownerCallsOpen") == 1 && table(&kernel, "ownerCallersWaiting") == 1);
     assert!(!second.is_finished(), "the session's second dispatch ran while its first waited on a call");
     assert_eq!(session_units(&schedule), stepped_before, "the session stepped a unit while its dispatch waited on a call");
@@ -292,7 +289,7 @@ fn a_sessions_second_dispatch_waits_while_its_first_waits_on_a_call_to_a_held_ro
 fn control_detached_work_on_a_keyed_row_is_still_sent() {
     let served = served();
     let outcomes = {
-        let _detached = DetachedScope::enter();
+        let _detached = served.kernel.enter_detached();
         hit(&served.kernel, "s1", "k9", 2)
     };
     assert!(!outcomes.iter().any(|(t, _)| t == "Line"), "a detached dispatch stepped the row itself");

@@ -16,7 +16,7 @@ struct WorklistEntry {
 
 /// Where the running step stands, recorded when it begins and only while a loaded program declares a `kernel` grant.
 #[derive(Debug, Default)]
-struct Position {
+pub(super) struct Position {
     trait_name: String,
     state: String,
     event: String,
@@ -28,16 +28,19 @@ struct Position {
     worklist: Arc<Vec<WorklistEntry>>,
 }
 
-/// What a step's pure `kernel/*` reads see; one instance serves every step.
+/// What a step's pure `kernel/*` reads see; one instance serves every step, and each run's [`Position`] is held by its own scratch.
 pub(super) struct StepKernel {
     enabled: AtomicBool,
-    position: RwLock<Position>,
+    scratches: super::run_scratch::ScratchKey,
     io: Arc<IoPort>,
     grants: Arc<RwLock<Arc<OsGrantTable>>>,
     /// The kernel's open guests, which `kernel/step` steps (EXEC-METAL-7).
     guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     /// The kernel this is the step reader of, which `kernel/step "self"` steps; set once the kernel is shared.
     owner: std::sync::OnceLock<std::sync::Weak<RuntimeKernel>>,
+    /// The outcomes of the steps a `.lolo` kernel took with `kernel/step "self"` in the client dispatch it runs now: the
+    /// client dispatch's own collector, which the message running the `.lolo` kernel's step reaches from its own scratch.
+    pub(super) client_run: orbital_core_base::sync::Mutex<Option<Vec<(String, ProcessEventResult)>>>,
 }
 
 impl std::fmt::Debug for StepKernel {
@@ -48,11 +51,12 @@ impl std::fmt::Debug for StepKernel {
 
 impl StepKernel {
     pub(super) fn new(
+        scratches: super::run_scratch::ScratchKey,
         io: Arc<IoPort>,
         grants: Arc<RwLock<Arc<OsGrantTable>>>,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { enabled: AtomicBool::new(false), position: RwLock::new(Position::default()), io, grants, guests, owner: std::sync::OnceLock::new() }
+        Self { enabled: AtomicBool::new(false), scratches, io, grants, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None) }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
@@ -65,6 +69,17 @@ impl StepKernel {
 
     pub(super) fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn position<R>(&self, read: impl FnOnce(&Position) -> R) -> R {
+        let scratch = self.scratches.current();
+        let position = scratch.position.read();
+        read(&position)
+    }
+
+    pub(super) fn note(&self, write: impl FnOnce(&mut Position)) {
+        let scratch = self.scratches.current();
+        write(&mut scratch.position.write());
     }
 
 }
@@ -83,14 +98,13 @@ fn count(value: u64) -> Value {
 
 impl KernelIntrospect for StepKernel {
     fn may_read(&self) -> bool {
-        self.enabled() && self.grants.read().allows(self.position.read().orbital.as_deref(), &read_need())
+        self.enabled() && self.position(|position| self.grants.read().allows(position.orbital.as_deref(), &read_need()))
     }
 
     fn worklist(&self) -> Value {
-        let position = self.position.read();
+        let worklist = self.position(|position| Arc::clone(&position.worklist));
         Value::Array(
-            position
-                .worklist
+            worklist
                 .iter()
                 .map(|entry| {
                     record([
@@ -105,28 +119,30 @@ impl KernelIntrospect for StepKernel {
     }
 
     fn frame(&self) -> Value {
-        let position = self.position.read();
-        record([
-            ("trait", Value::string(position.trait_name.as_str())),
-            ("state", Value::string(position.state.as_str())),
-            ("event", Value::string(position.event.as_str())),
-            ("entityId", Value::string(position.entity_id.as_str())),
-        ])
+        self.position(|position| {
+            record([
+                ("trait", Value::string(position.trait_name.as_str())),
+                ("state", Value::string(position.state.as_str())),
+                ("event", Value::string(position.event.as_str())),
+                ("entityId", Value::string(position.entity_id.as_str())),
+            ])
+        })
     }
 
     fn stamp(&self) -> Value {
-        let position = self.position.read();
-        record([
-            ("now", Value::Int(position.now as i64)),
-            ("dispatch", count(position.dispatch)),
-            ("step", count(position.step)),
-            ("journal", count(self.io.claimed_prefix() as u64)),
-        ])
+        self.position(|position| {
+            record([
+                ("now", Value::Int(position.now as i64)),
+                ("dispatch", count(position.dispatch)),
+                ("step", count(position.step)),
+                ("journal", count(self.io.claimed_prefix() as u64)),
+            ])
+        })
     }
 
     fn may_apply(&self, operator: &str) -> bool {
         let need = OsRequirement::Kernel { kind: KernelKind::Call, operator: Some(operator.to_string()) };
-        self.grants.read().allows(self.position.read().orbital.as_deref(), &need)
+        self.position(|position| self.grants.read().allows(position.orbital.as_deref(), &need))
     }
 
     fn step(&self, guest: &Value, request: &Value) -> Result<Value, String> {
@@ -143,7 +159,7 @@ impl StepKernel {
     fn stepped(&self, guest: &Value, request: &Value, committing: bool) -> Result<Value, String> {
         let op = if committing { "kernel/commit" } else { "kernel/step" };
         let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
-        if !(self.enabled() && self.grants.read().allows(self.position.read().orbital.as_deref(), &need)) {
+        if !(self.enabled() && self.position(|position| self.grants.read().allows(position.orbital.as_deref(), &need))) {
             return Err(format!("{op}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
         }
         let Value::String(handle) = guest else {
@@ -270,12 +286,12 @@ impl StepKernel {
         };
         let entity_id = request.entity_id.clone();
         let now = match request.now {
-            None => self.position.read().now,
+            None => self.position(|position| position.now),
             Some(now) => now,
         };
         let payload = request.payload.clone().unwrap_or(Value::Null);
         let entity = request.entity.clone();
-        let _session = session.as_deref().map(|name| step_kernel.enter_session(name));
+        let entered = session.as_deref().map(|name| step_kernel.enter_session(name));
         // A client request's lifecycle step runs with the payload the host's request runs with (EXEC-DIST-18): the params
         // of the `route` its mount opens, which the session keeps; with none, those of the page the session opened.
         let payload = match &requested {
@@ -294,35 +310,41 @@ impl StepKernel {
             }
             None => payload,
         };
+        drop(entered);
         let kernel = step_kernel;
         let host = step_host;
         let in_leg_host = host.clone();
         let run = move || {
-            let from = match from {
-                Some(from) => from,
-                None => kernel.current_state_name(&trait_name, entity_id.as_deref()),
-            };
-            let input = IsolatedStep {
-                contained: host.is_none(),
-                host: host.clone(),
-                embedded,
-                delivery,
-                entry,
-                facts,
-                mount,
-                tick: tick.as_deref(),
-                emitter: emitter.as_deref(),
-                leg: leg.as_deref(),
-                commit,
-                trait_name: &trait_name,
-                entity_id: entity_id.as_deref(),
-                from: &from,
-                event: &event,
-                payload,
-                entity,
-                now,
-            };
-            kernel.step_isolated(input)
+            let sent = kernel.run_entry(move |process| {
+                let _session = session.as_deref().map(|name| process.enter_session(name));
+                let from = match from {
+                    Some(from) => from,
+                    None => process.current_state_name(&trait_name, entity_id.as_deref()),
+                };
+                let input = IsolatedStep {
+                    contained: host.is_none(),
+                    own: stepping_self,
+                    host: host.clone(),
+                    embedded,
+                    delivery,
+                    entry,
+                    facts,
+                    mount,
+                    tick: tick.as_deref(),
+                    emitter: emitter.as_deref(),
+                    leg: leg.as_deref(),
+                    commit,
+                    trait_name: &trait_name,
+                    entity_id: entity_id.as_deref(),
+                    from: &from,
+                    event: &event,
+                    payload,
+                    entity,
+                    now,
+                };
+                Ok(process.step_isolated(input))
+            });
+            sent.map_err(|error| error.to_string()).and_then(|answer| answer)
         };
         match (in_leg_host, request.leg.as_deref(), held_run.as_deref()) {
             (Some(host), Some(leg), Some(held)) => host.in_leg_run(leg, held, Box::new(run)),
@@ -378,6 +400,8 @@ impl super::guest_hosting::GuestHost for SelfHost {
 
 /// One `kernel/step` request, read from its record.
 pub(super) struct IsolatedStep<'a> {
+    /// The step is of `"self"`: the kernel's own, inside the client dispatch its `.lolo` kernel runs, so it runs in place.
+    own: bool,
     /// The guest has no host: its own rows answer its fetches and persists and every other ask fails in place, as a
     /// native dispatch into it does, so a step may run anything. A hosted guest's asks reach its host and are refused.
     contained: bool,
@@ -478,16 +502,16 @@ impl RuntimeKernel {
                 .ok_or_else(|| format!("trait \"{}\" has no listen at position {at}", input.trait_name))?;
             trigger = listen.triggers.clone().unwrap_or_else(|| listen.event.clone());
             let passes = |guard: &SExpression| -> Result<bool, String> {
-                let config = self.listener_config(input.trait_name).map_err(|fault| fault.into_kernel().to_string())?;
+                let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                 // EXEC-EVAL-13: a listen's guard and its `per` key are units on the step budget, as the native cascade runs them.
                 let _steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
-                Ok(listen_guard_passes(guard, &input.payload, input.from, config, &DispatchView::default()))
+                Ok(self.listen_guard_passes(guard, input.trait_name, &input.payload, input.from, input.now, &viewer, &DispatchView::default()))
             };
             if let Some(expr) = &listen.key {
                 let user = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                 let key = ListenKey { expr: Arc::new(expr.clone()), emitter: String::new() };
                 let key_steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
-                match self.resolve_listen_key(&key, &input.payload, user) {
+                match self.resolve_listen_key(&key, input.trait_name, &input.payload, user) {
                     Ok(row) => {
                         drop(key_steps);
                         match input.entity_id {
@@ -501,9 +525,9 @@ impl RuntimeKernel {
                     Err(reason) => {
                         let blocked = match &listen.guard {
                             Some(guard) => {
-                                let config = self.listener_config(input.trait_name).map_err(|fault| fault.into_kernel().to_string())?;
+                                let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
                                 let initial = self.get_initial_state(input.trait_name).unwrap_or_default();
-                                !listen_guard_passes(guard, &input.payload, &initial, config, &DispatchView::default())
+                                !self.listen_guard_passes(guard, input.trait_name, &input.payload, &initial, input.now, &viewer, &DispatchView::default())
                             }
                             None => false,
                         };
@@ -604,7 +628,9 @@ impl RuntimeKernel {
                 ("rejected", Value::Null),
             ]));
         }
-        let _lane = self.lane.enter(None).map_err(|e| e.to_string())?;
+        if !input.own && self.inside_unit() {
+            return Err("a guest step nested inside a run of this kernel is refused: a crossing is a message to its process, never a step in place".to_string());
+        }
         let commit = input.commit;
         let held = self.snapshot_trait(input.trait_name, entity_id);
         let unmounted = held.state.is_empty();
@@ -634,11 +660,11 @@ impl RuntimeKernel {
         };
         if !commit {
             self.restore_trait(input.trait_name, entity_id, TraitSnapshot { state: input.from.to_string(), entity: before.clone() });
-            self.renders.write().forget_traits([input.trait_name]);
+            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [input.trait_name]));
         }
-        *self.step.dispatch_now.write() = Some(input.now);
-        self.step.queue_directives.write().clear();
-        self.step.isolated_directives.write().clear();
+        *self.scratch().dispatch_now.write() = Some(input.now);
+        self.scratch().queue_directives.write().clear();
+        self.scratch().isolated_directives.write().clear();
         let row = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
         // EXEC-FIELD-4: the step is this kernel's, so whether it is the program acting and who it steps as are this
         // kernel's own, never those of the run that asked for it on this thread.
@@ -649,13 +675,15 @@ impl RuntimeKernel {
                 acting || continues
             }
         };
-        let _program_step = crate::effects::executor::ProgramStepScope::of(program);
+        let _program_step = self.enter_program_step(program);
         let _identity = self
             .run_identity()
             .is_none()
             .then(|| self.enter_run_identity(self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref()))));
         let ran = match (&input.host, input.tick) {
-            (Some(host), tick) => host
+            (Some(host), tick) => {
+                let _host_answers = self.answer_now(Arc::new(|_: &crate::resumable::IoRequest| None));
+                host
                 .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg)
                 .and_then(|outcomes| {
                     outcomes
@@ -664,20 +692,20 @@ impl RuntimeKernel {
                         .map(|(_, result)| result)
                         .ok_or_else(|| format!("the host ran no step of {}", input.trait_name))
                 })
-                .map_err(|error| Fault::Kernel(KernelError::Internal(error))),
+                .map_err(|error| Fault::Kernel(KernelError::Internal(error)))
+            }
             (None, Some(tick)) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
             (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), None, false),
         };
-        *self.step.dispatch_now.write() = None;
+        *self.scratch().dispatch_now.write() = None;
         let mut directed = self.take_queue_directives();
-        directed.extend(std::mem::take(&mut *self.step.isolated_directives.write()));
+        directed.extend(std::mem::take(&mut *self.scratch().isolated_directives.write()));
         if !commit {
             self.restore_trait(input.trait_name, entity_id, held);
             if unmounted {
-                let state_key = self.state_key(Some(row));
-                self.state_manager.write().remove_trait_instance(input.trait_name, state_key.as_deref());
+                self.remove_instance(input.trait_name, row);
             }
-            self.renders.write().forget_traits([input.trait_name]);
+            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [input.trait_name]));
         }
         let result = ran.map_err(|fault| fault.into_kernel().to_string())?;
         let residence = input
@@ -763,7 +791,7 @@ impl RuntimeKernel {
             reached
                 .iter()
                 .map(|child| {
-                    let composed = self.composed_callsite.read().get(self.session_eid(child).as_str()).cloned();
+                    let composed = self.composed_of(child);
                     (child.clone(), self.snapshot_trait(child, entity_id), composed)
                 })
                 .collect()
@@ -776,19 +804,10 @@ impl RuntimeKernel {
             }
             self.restore_trait(&child, entity_id, snapshot);
             if unmounted {
-                let state_key = self.state_key(Some(row));
-                self.state_manager.write().remove_trait_instance(&child, state_key.as_deref());
+                self.remove_instance(&child, row);
             }
-            let key = self.session_eid(&child);
-            match composed {
-                Some(value) => {
-                    self.composed_callsite.write().insert(key.into(), value);
-                }
-                None => {
-                    self.composed_callsite.write().shift_remove(key.as_str());
-                }
-            }
-            self.renders.write().forget_traits([child.as_str()]);
+            self.set_composed(&child, composed);
+            self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, [child.as_str()]));
         }
         walked
     }
@@ -967,10 +986,10 @@ impl RuntimeKernel {
             let store = self.renders.read();
             (store.instance_count(), store.map_count())
         };
-        let frames = self.frames.read().len();
-        let states = self.state_manager.read().stats().active_instances;
-        let deferred_asks: usize = self.deferred_asks.read().values().map(Vec::len).sum();
-        let sessions = self.sessions.identities.read().len();
+        let frames = self.records.count(|record| record.frames.len());
+        let states = self.records.state_count();
+        let deferred_asks: usize = self.records.deferred_count();
+        let sessions = self.records.count(|record| usize::from(record.identity.is_some()));
         let ended_sessions = self.sessions.ended_sessions.read().len();
         let mailboxes = self.waiting_messages();
         let deadlines = self.armed_rows();
@@ -1002,12 +1021,9 @@ impl RuntimeKernel {
     fn more_tables(&self) -> Vec<(&'static str, usize)> {
         let session_lives = self.session_lives.life_count();
         let left_waiting = self.session_lives.left_waiting_count();
-        let session_threads = self.sessions.session_by_thread.read().len();
-        let asker_threads = self.sessions.asker_by_thread.read().len();
-        let seam_threads = self.sessions.seam_threads.read().len();
-        let themes = self.sessions.themes.read().len();
-        let locales = self.sessions.locales.read().len();
-        let pages = self.sessions.pages.read().len();
+        let themes = self.records.count(|record| usize::from(record.theme.is_some()));
+        let locales = self.records.count(|record| usize::from(record.locale.is_some()));
+        let pages = self.records.count(|record| usize::from(record.page.is_some()));
         let view_records = self.view_records.retained();
         let view_record_frames = self.view_records.frame_count();
         let view_record_bytes = usize::try_from(self.view_records.frame_bytes()).unwrap_or(usize::MAX);
@@ -1016,25 +1032,29 @@ impl RuntimeKernel {
         let mount_clients = self.mount_ledger.read().client_count();
         let mounted_traits = self.mount_ledger.read().mounted_count();
         let deadlines_fired = self.fired_rows();
+        let deadline_instants_failed = self.failed_instants();
         let keyed_parks = self.keyed_parks.open_count();
+        let completions_dropped = self.keyed_parks.completions_dropped();
         let shared_reads = self.store_calls.in_flight_count();
         let store_call_bookings = self.store_calls.booking_count();
         let store_frame_mailboxes = self.frame_mailbox_count();
         let deliveries_seen = self.deliveries.read().seen_count();
-        let store_ask_frames = self.store_ask_frames.read().len();
-        let retired_store_asks = self.retired_store_asks.read().len();
+        let (store_ask_frames, retired_store_asks) = self.records.frame_counts();
         let store_seeds = self.store_seeds.lock().len();
-        let carried_rows = self.carried_rows.read().len();
-        let composed_callsite = self.composed_callsite.read().len();
+        let carried_rows = self.records.count(|record| record.carried_rows.len());
+        let composed_callsite = self.records.count(|record| record.composed.len());
         let composed_callsite_bytes = {
             let mut held = orbital_core_base::held::HeldBytes::default();
-            for value in self.composed_callsite.read().values() {
-                held.value(value);
-            }
+            self.records.count(|record| {
+                for value in record.composed.values() {
+                    held.value(value);
+                }
+                0
+            });
             usize::try_from(held.bytes()).unwrap_or(usize::MAX)
         };
-        let repaint_seen: usize = self.repaint_seen.read().values().map(HashMap::len).sum();
-        let removed_rows = self.removed_rows.read().len();
+        let repaint_seen = self.records.count(|record| record.repaint_seen.values().map(HashMap::len).sum());
+        let removed_rows = self.records.count(|record| record.removed_rows.len());
         let capture_children: usize = self.capture_children.read().values().map(Vec::len).sum();
         let guests = self.guests.read().len();
         let reply_waiters = self.reply_waiters.lock().len();
@@ -1049,11 +1069,7 @@ impl RuntimeKernel {
             ("sessionLives", session_lives),
             ("leftWaiting", left_waiting),
             ("sessionsEnding", self.session_lives.ending_count()),
-            ("runIdentities", self.session_lives.run_identity_count()),
             ("askIdentities", self.session_lives.ask_identity_count()),
-            ("sessionThreads", session_threads),
-            ("askerThreads", asker_threads),
-            ("seamThreads", seam_threads),
             ("themes", themes),
             ("locales", locales),
             ("pages", pages),
@@ -1065,7 +1081,9 @@ impl RuntimeKernel {
             ("mountClients", mount_clients),
             ("mountedTraits", mounted_traits),
             ("deadlinesFired", deadlines_fired),
+            ("deadlineInstantsFailed", deadline_instants_failed),
             ("keyedParks", keyed_parks),
+            ("completionsDropped", completions_dropped),
             ("sharedReads", shared_reads),
             ("storeCallBookings", store_call_bookings),
             ("storeFrameMailboxes", store_frame_mailboxes),
@@ -1104,15 +1122,17 @@ impl RuntimeKernel {
                 ("plainSocketHolds", plain_socket_holds),
             ]);
         }
-        let (mount_held, mount_awaiting) = self.mount.read().counts();
+        let (mount_held, mount_awaiting) = self.records.mount_counts();
         let (mut program_inbox, mut asker_inbox) = (0, 0);
-        let (mut settled_rows, mut render_scopes, mut client_run, mut step_costs, mut dispatch_peaks) = (0, 0, 0, 0, 0);
+        let (mut settled_rows, mut render_scopes, mut step_costs, mut dispatch_peaks) = (0, 0, 0, 0);
+        let client_run = self.introspect.client_run.lock().as_ref().map_or(0, Vec::len);
         for kernel in self.program_kernels() {
-            program_inbox += kernel.step.program_inbox.read().len();
-            asker_inbox += kernel.step.asker_inbox.read().len();
-            settled_rows += kernel.settled_rows.read().len();
-            render_scopes += kernel.step.render_scopes.read().len();
-            client_run += kernel.client_run.read().as_ref().map_or(0, Vec::len);
+            for scratch in kernel.step.scratches.all() {
+                program_inbox += scratch.program_inbox.read().len();
+                asker_inbox += scratch.asker_inbox.read().len();
+                render_scopes += scratch.render_scopes.read().len();
+                settled_rows += scratch.settled_rows.read().len();
+            }
             step_costs += kernel.step_costs.lock().len();
             dispatch_peaks += kernel.dispatch_peaks_count();
         }
@@ -1136,11 +1156,10 @@ impl RuntimeKernel {
         counted.push(("ownerDecidedLegs", self.owner_decided_legs()));
         counted.push(("yieldedTurns", self.yielded_turn_count()));
         counted.push(("unitStepsPeak", usize::try_from(self.unit_steps_peak()).unwrap_or(usize::MAX)));
-        let (viewer_open, viewer_queued, viewers_dispatching) = self.viewer_dispatch_counts();
-        counted.extend([("viewerDispatchesOpen", viewer_open), ("viewerDispatchesQueued", viewer_queued), ("viewerSessionsDispatching", viewers_dispatching)]);
+        let (viewer_open, viewer_queued) = self.viewer_dispatch_counts();
+        counted.extend([("viewerDispatchesOpen", viewer_open), ("viewerDispatchesQueued", viewer_queued)]);
         counted.push(("parkedCalls", self.parked_call_count()));
         counted.push(("parkedOwnerCalls", self.parked_owner_call_count()));
-        counted.extend(self.lock_path_tables());
         counted.extend(self.park_tables());
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         counted.extend(super::scheduler::run_next_tables());
@@ -1189,9 +1208,10 @@ impl RuntimeKernel {
         } else {
             Vec::new()
         };
-        let mut position = self.introspect.position.write();
-        position.step = step as u64;
-        position.worklist = Arc::new(worklist);
+        self.introspect.note(|position| {
+            position.step = step as u64;
+            position.worklist = Arc::new(worklist);
+        });
     }
 
     /// The frame the step about to run stands on.
@@ -1201,24 +1221,26 @@ impl RuntimeKernel {
         }
         let orbital = self.emit_source(trait_name).orbital;
         let dispatch = self.held_dispatch().unwrap_or(0);
-        let mut position = self.introspect.position.write();
-        position.trait_name = trait_name.to_string();
-        position.state = state.to_string();
-        position.event = event.to_string();
-        position.entity_id = if entity_id == crate::process_result::RUNTIME_SINGLETON { String::new() } else { entity_id.to_string() };
-        position.orbital = orbital;
-        position.now = now;
-        position.dispatch = dispatch;
+        self.introspect.note(|position| {
+            position.trait_name = trait_name.to_string();
+            position.state = state.to_string();
+            position.event = event.to_string();
+            position.entity_id = if entity_id == crate::process_result::RUNTIME_SINGLETON { String::new() } else { entity_id.to_string() };
+            position.orbital = orbital;
+            position.now = now;
+            position.dispatch = dispatch;
+        });
     }
 
     /// A step ended, committed or not: what it staged for the worklist is dropped and its snapshot cleared.
     pub(super) fn settle_kernel_step(&self) {
-        self.step.queue_directives.write().clear();
+        self.scratch().queue_directives.write().clear();
         if self.introspect.enabled() {
-            let mut position = self.introspect.position.write();
-            if !position.worklist.is_empty() {
-                position.worklist = Arc::default();
-            }
+            self.introspect.note(|position| {
+                if !position.worklist.is_empty() {
+                    position.worklist = Arc::default();
+                }
+            });
         }
     }
 
@@ -1249,19 +1271,78 @@ impl RuntimeKernel {
             let Some(Value::String(event)) = args.first() else {
                 return Err(OsError::new(OsErrorKind::Invalid, "the event must be text"));
             };
-            self.step.queue_directives.write().push((event.to_string(), front));
+            self.scratch().queue_directives.write().push((event.to_string(), front));
             Ok(Value::object(ValueMap::default()))
         };
         Some(stage().map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
     }
 
     pub(super) fn take_queue_directives(&self) -> Vec<(String, bool)> {
-        std::mem::take(&mut *self.step.queue_directives.write())
+        std::mem::take(&mut *self.scratch().queue_directives.write())
     }
 
     pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {
         for (event, front) in &directives {
             *queue = moved(std::mem::take(queue), event, *front);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default()))
+    }
+
+    fn stand(kernel: &RuntimeKernel, event: &str) {
+        kernel.introspect.note(|position| {
+            position.event = event.to_string();
+            position.worklist = Arc::new(vec![WorklistEntry { event: event.to_string(), trait_name: "T".to_string(), orbital: "O".to_string() }]);
+        });
+    }
+
+    fn listed(value: &Value) -> usize {
+        match value {
+            Value::Array(list) => list.len(),
+            other => panic!("not a list: {other:?}"),
+        }
+    }
+
+    fn seen(kernel: &RuntimeKernel) -> (Value, Value) {
+        (kernel.introspect.worklist(), kernel.introspect.frame())
+    }
+
+    #[test]
+    fn two_threads_on_one_kernel_each_see_the_position_their_own_run_stands_on() {
+        let kernel = kernel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let run = |event: &'static str| {
+            let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                stand(&kernel, event);
+                barrier.wait();
+                let seen = seen(&kernel);
+                barrier.wait();
+                seen
+            })
+        };
+        let (first, second) = (run("A"), run("B"));
+        let (first, second) = (first.join().unwrap(), second.join().unwrap());
+        assert_ne!(first, second, "the runs read one position");
+        assert_eq!(listed(&first.0), 1);
+        assert_eq!(listed(&seen(&kernel).0), 0, "the threads' positions leaked into this thread's");
+    }
+
+    #[test]
+    fn control_one_thread_reads_the_position_it_stood_on() {
+        let kernel = kernel();
+        stand(&kernel, "A");
+        assert_eq!(listed(&kernel.introspect.worklist()), 1);
+        assert_eq!(kernel.introspect.frame(), record([("trait", Value::string("")), ("state", Value::string("")), ("event", Value::string("A")), ("entityId", Value::string(""))]));
     }
 }

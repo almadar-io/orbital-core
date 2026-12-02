@@ -192,7 +192,7 @@ pub struct DispatchTraceRecord {
     pub error: Option<String>,
 }
 
-/// Runs before the dispatch lane releases; observers must not dispatch into the kernel.
+/// Runs before the dispatch ends; observers must not dispatch into the kernel.
 pub struct DispatchObserver {
     pub enabled: Box<dyn Fn() -> bool + Send + Sync>,
     /// Whether an enabled observer's subscribers asked for cost (EXEC-COST-1): the kernel then measures the dispatch.
@@ -312,7 +312,10 @@ impl AnswerContext {
 
 impl Drop for AnswerContext {
     fn drop(&mut self) {
-        ANSWER_DISPATCH.with(|current| current.set(self.0));
+        let answering = ANSWER_DISPATCH.with(|current| current.replace(self.0));
+        if let Some(dispatch) = answering {
+            crate::kernel::dispatch_run::note_answer_unwound(dispatch);
+        }
     }
 }
 

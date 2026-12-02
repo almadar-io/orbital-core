@@ -21,10 +21,43 @@ impl Exchange {
 /// the journal), so the journal and the cache never both answer the same read.
 pub(crate) type ReadCache = HashMap<(String, String), Option<Arc<Value>>>;
 
+/// A dispatch's [`ReadCache`], allocated by its first read the host answers: a dispatch that reads nothing from the host
+/// never builds one.
+#[derive(Default, Clone)]
+pub(crate) struct Reads(Option<Arc<ReadCache>>);
+
+impl Reads {
+    pub(super) fn lookup(&self, entity_type: &str, id: &str) -> Option<Option<Arc<Value>>> {
+        let cache = self.0.as_ref().filter(|cache| !cache.is_empty())?;
+        cache.get(&(entity_type.to_string(), id.to_string())).cloned()
+    }
+
+    pub(super) fn remember(&mut self, entity_type: &str, id: &str, row: Option<Arc<Value>>) {
+        Arc::make_mut(self.0.get_or_insert_with(Arc::default)).insert((entity_type.to_string(), id.to_string()), row);
+    }
+
+    pub(super) fn forget(&mut self, entity_type: &str) {
+        let Some(cache) = self.0.as_mut().filter(|cache| cache.keys().any(|(t, _)| t == entity_type)) else {
+            return;
+        };
+        Arc::make_mut(cache).retain(|(t, _), _| t != entity_type);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|cache| cache.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &(String, String)> {
+        self.0.iter().flat_map(|cache| cache.keys())
+    }
+}
+
 /// What the replayed step left behind: the request it could not go on without, or a request that
 /// disagrees with the recorded one.
 pub(crate) struct StepEnd {
-    pub(crate) reads: Arc<ReadCache>,
+    pub(crate) reads: Reads,
     pub(crate) journal: Vec<Exchange>,
     pub(crate) pending: Asks,
     /// Row asks on store-bound entities, answered by their driver orbital in-kernel (EXEC-STORE-4).
@@ -90,10 +123,10 @@ impl Claimed {
     }
 }
 
+#[derive(Default)]
 pub(super) struct StepLedger {
-    pub(super) thread: ThreadId,
-    pub(super) reads: Arc<ReadCache>,
-    pub(super) reads_at_start: Arc<ReadCache>,
+    pub(super) reads: Reads,
+    pub(super) reads_at_start: Reads,
     pub(super) journal: Vec<Exchange>,
     pub(super) claimed: Claimed,
     pub(super) pending: Asks,
@@ -103,6 +136,63 @@ pub(super) struct StepLedger {
     pub(super) keys: HashSet<String>,
     pub(super) blocked: bool,
     pub(super) diverged: Option<ResumeError>,
+}
+
+/// The call facts one step stamps on the asks it makes: the call site, how the host settled the last call, the call the host
+/// deferred and the key of the substrate op being run.
+#[derive(Default)]
+pub(super) struct Scratch {
+    pub(super) site: Mutex<Option<CallSite>>,
+    pub(super) verdict: Mutex<Option<CallVerdict>>,
+    pub(super) deferred_call: Mutex<Option<DeferredCall>>,
+    pub(super) substrate_key: Mutex<Option<String>>,
+}
+
+pub(super) struct StepInner {
+    pub(super) ledger: Mutex<StepLedger>,
+    pub(super) scratch: Scratch,
+}
+
+/// One step's ledger, minted by the drive that runs the step. An ask made through a port view that names it is journaled
+/// into it, and no other ask is.
+#[derive(Clone)]
+pub(crate) struct StepHandle(pub(super) Arc<StepInner>);
+
+impl std::fmt::Debug for StepHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepHandle")
+    }
+}
+
+impl orbital_core_eval::evaluator::context::StepLedgerRef for StepHandle {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl StepHandle {
+    pub(super) fn mint(journal: Vec<Exchange>, reads: Reads) -> Self {
+        let ledger = StepLedger { reads_at_start: reads.clone(), reads, journal, ..StepLedger::default() };
+        Self(Arc::new(StepInner { ledger: Mutex::new(ledger), scratch: Scratch::default() }))
+    }
+
+    pub(super) fn ledger(&self) -> MutexGuard<'_, StepLedger> {
+        self.0.ledger.lock()
+    }
+
+    /// What the step left behind.
+    pub(super) fn finish(&self) -> StepEnd {
+        let l = std::mem::take(&mut *self.ledger());
+        StepEnd {
+            reads: if l.pending.is_empty() && l.store_asks.is_empty() && l.diverged.is_none() { l.reads } else { l.reads_at_start },
+            journal: l.journal,
+            pending: l.pending,
+            store_asks: l.store_asks,
+            diverged: l.diverged,
+            #[cfg(feature = "wire-drivers")]
+            socket_call: l.socket_call,
+        }
+    }
 }
 
 /// The requests one step leaves outstanding: inline for the common single ask, so a step allocates only once
@@ -149,7 +239,6 @@ pub(crate) const NO_EMBED_HOST: &str = "browser/embed: no on-device embedder is 
 pub(super) const CALL_CANCELLED: &str = "The call was cancelled";
 
 pub(super) enum Asked {
-    Direct,
     Answer(IoAnswer),
     Withheld,
 }

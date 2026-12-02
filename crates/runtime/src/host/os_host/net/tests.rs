@@ -164,7 +164,10 @@ fn a_keyed_tcp_listen_streams_each_accepted_connection_to_the_message_route_unti
     let Value::Object(fields) = &bound else { panic!("listener reply must be an object") };
     let names: Vec<&str> = fields.keys().map(|k| k.as_str()).collect();
     let contract = orbital_core_base::emit_contract::success_payload("os/tcp-listen", orbital_core_base::emit_contract::CallVariant::Plain);
-    assert!(orbital_core_base::emit_contract::undeclared_reads(&names, &contract, &[]).is_empty(), "the published contract must expose every field the listener returns");
+    let orbital_core_base::emit_contract::ProducedPayload::Shape(shape) = contract else { panic!("os/tcp-listen declares its payload") };
+    let record = shape.iter().find(|f| f.name == "value").expect("the answer is read under `value`");
+    let declared = orbital_core_base::emit_contract::ProducedPayload::Shape(record.fields);
+    assert!(orbital_core_base::emit_contract::undeclared_reads(&names, &declared, &[]).is_empty(), "the published contract must expose every field the listener returns");
     let connect_grants = tcp_grant(port as u16);
     let client = OsHost { grants: &connect_grants, handles: &handles, on_event: &on_event, secrets: None };
     let mut accepted = Vec::new();
@@ -175,8 +178,8 @@ fn a_keyed_tcp_listen_streams_each_accepted_connection_to_the_message_route_unti
         let (event, payload) = completion_event(&at, &key, outcome).expect("routed");
         assert_eq!(event, "ACCEPTED", "each connection fires the message route, never success");
         assert_eq!(payload.get_path("key"), Some(&s("l1")));
-        assert!(matches!(payload.get_path("peer"), Some(Value::String(p)) if p.starts_with("127.0.0.1:")));
-        let conn = payload.get_path("sock").cloned().expect("the accepted socket");
+        assert!(matches!(payload.get_path("value.peer"), Some(Value::String(p)) if p.starts_with("127.0.0.1:")));
+        let conn = payload.get_path("value.sock").cloned().expect("the accepted socket");
         assert_ne!(id_of(&conn), listener);
         accepted.push((sock, conn));
     }
@@ -928,7 +931,7 @@ fn an_accepted_stream_reads_with_no_host_chosen_timeout() {
         .expect("an accepted connection arrives");
     let (_, payload) = completion_event(&at, &key, outcome).expect("routed");
     let conn = payload
-        .get_path("sock")
+        .get_path("value.sock")
         .cloned()
         .expect("the accepted socket");
     let (read, write) = stream_timeouts(&handles, &conn);

@@ -75,6 +75,11 @@ struct RoutePage {
 }
 
 impl RuntimeKernel {
+    /// The path of every route page the registered programs declare.
+    pub(super) fn route_patterns(&self) -> Vec<String> {
+        self.route_pages().into_iter().map(|p| p.path).collect()
+    }
+
     fn route_pages(&self) -> Vec<RoutePage> {
         let mut pages = Vec::new();
         self.each_inline_page(|page| {
@@ -124,14 +129,19 @@ impl RuntimeKernel {
         referenced
     }
 
+    /// The route pattern `route` resolves to: the most specific one among the registered route pages (EXEC-ENDPOINT-3). Every
+    /// route lookup (the page circuit, what mounts, the route's params, which lazy orbital loads) reads it.
+    pub(super) fn resolved_route_pattern(&self, route: &str) -> Option<String> {
+        orbital_core_base::route::best_path_match(route, self.route_patterns().iter().map(String::as_str)).map(str::to_string)
+    }
+
     /// The INIT payload a page mount of `route` carries: the route params of the page it resolves to (EXEC-ENDPOINT-3),
     /// as a client's `page_mount_payload`; `null` when the page has none or no page matches. A mount that names no
     /// route opens the page on its own path: the path gives no values, its parameter names are never values.
     pub fn route_mount_payload(&self, route: &str) -> Value {
-        let pages = self.route_pages();
-        orbital_core_base::route::best_path_match(route, pages.iter().map(|p| p.path.as_str()))
-            .filter(|pattern| *pattern != route)
-            .and_then(|pattern| orbital_core_base::route::route_params(pattern, route))
+        self.resolved_route_pattern(route)
+            .filter(|pattern| pattern != route)
+            .and_then(|pattern| orbital_core_base::route::route_params(&pattern, route))
             .filter(|params| !params.is_empty())
             .map_or(Value::Null, Value::object)
     }
@@ -203,7 +213,7 @@ impl RuntimeKernel {
         let traits: Vec<String> = bound.iter().map(|t| (*t).clone()).collect();
         let entities = self.entities_of(&traits);
         let access = self.page_access(resolved, route);
-        let mounts = if matches!(access, PageAccessVerdict::Denied { .. }) { Vec::new() } else { self.route_mounts(&resolved.path) };
+        let mounts = if matches!(access, PageAccessVerdict::Denied { .. }) { Vec::new() } else { self.mounts_of_pattern(&resolved.path) };
         Ok(PageCircuit {
             route: Some(route.map_or_else(|| resolved.path.clone(), str::to_string)),
             page: Some(resolved.name.clone()),

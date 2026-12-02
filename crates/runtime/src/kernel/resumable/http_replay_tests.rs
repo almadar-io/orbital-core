@@ -157,7 +157,7 @@ fn a_blocking_random_answer_is_fresh_csprng_output_of_the_asked_length() {
 fn a_pinned_dispatch_clock_answers_the_clock_ask_without_asking_the_host() {
     let pinned: crate::config::DispatchClock = Arc::new(|| 1_700_000_000_123.0);
     let port = port().with_clock(Some(pinned));
-    let (out, end) = port.run_step(Vec::new(), || port.clock());
+    let (out, end) = port.run_step(Vec::new(), |port| port.clock());
     assert_eq!(out, Ok(1_700_000_000_123));
     assert!(end.pending.is_empty() && end.diverged.is_none(), "{:?}", end.pending);
 }
@@ -165,7 +165,7 @@ fn a_pinned_dispatch_clock_answers_the_clock_ask_without_asking_the_host() {
 #[test]
 fn control_with_no_pinned_clock_the_clock_ask_goes_to_the_host() {
     let port = port();
-    let (_, end) = port.run_step(Vec::new(), || port.clock());
+    let (_, end) = port.run_step(Vec::new(), |port| port.clock());
     assert!(matches!(end.pending.as_slice(), [IoRequest::Clock]));
 }
 
@@ -174,10 +174,10 @@ fn a_random_ask_is_journaled_and_replayed_without_asking_again() {
     let port = port();
     let ask = IoRequest::Random { bytes: 4 };
     let recorded = vec![Exchange::new(ask, IoAnswer::Random(Ok(vec![1, 2, 3, 4])))];
-    let (bytes, end) = port.run_step(recorded.clone(), || port.random(4));
+    let (bytes, end) = port.run_step(recorded.clone(), |port| port.random(4));
     assert_eq!(bytes, Ok(vec![1, 2, 3, 4]));
     assert!(end.pending.is_empty() && end.diverged.is_none());
-    let (_, end) = port.run_step(recorded, || port.random(5));
+    let (_, end) = port.run_step(recorded, |port| port.random(5));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
 }
 
@@ -197,7 +197,7 @@ fn an_os_ask_is_journaled_and_replayed_without_asking_again() {
     let port = port();
     let args = [Value::string("/a")];
     let recorded = vec![Exchange::new(os_ask(OsOp::ReadFile, "/a"), os_ok())];
-    let (out, end) = port.run_step(recorded.clone(), || port.os(OsOp::ReadFile, &args, None, None, None));
+    let (out, end) = port.run_step(recorded.clone(), |port| port.os(OsOp::ReadFile, &args, None, None, None));
     assert_eq!(out.map(|v| v.get_path("data").map(Value::to_string_value)), Ok(Some("hi".to_string())));
     assert!(end.pending.is_empty() && end.diverged.is_none());
 }
@@ -207,12 +207,12 @@ fn a_changed_os_ask_is_diverged() {
     let port = port();
     let recorded = vec![Exchange::new(os_ask(OsOp::ReadFile, "/a"), os_ok())];
     let other_path = [Value::string("/b")];
-    let (_, end) = port.run_step(recorded.clone(), || port.os(OsOp::ReadFile, &other_path, None, None, None));
+    let (_, end) = port.run_step(recorded.clone(), |port| port.os(OsOp::ReadFile, &other_path, None, None, None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
     let same_path = [Value::string("/a")];
-    let (_, end) = port.run_step(recorded.clone(), || port.os(OsOp::WriteFile, &same_path, None, None, None));
+    let (_, end) = port.run_step(recorded.clone(), |port| port.os(OsOp::WriteFile, &same_path, None, None, None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
-    let (_, end) = port.run_step(recorded, || port.os(OsOp::ReadFile, &same_path, Some("k"), None));
+    let (_, end) = port.run_step(recorded, |port| port.os(OsOp::ReadFile, &same_path, Some("k"), None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
 }
 
@@ -221,7 +221,7 @@ fn an_os_failure_answer_replays_as_the_same_failure() {
     let port = port();
     let failure = OsError::new(OsErrorKind::NotFound, "no such file");
     let recorded = vec![Exchange::new(os_ask(OsOp::Stat, "/gone"), IoAnswer::Os(Err(failure.clone())))];
-    let (out, end) = port.run_step(recorded, || port.os(OsOp::Stat, &[Value::string("/gone")], None, None));
+    let (out, end) = port.run_step(recorded, |port| port.os(OsOp::Stat, &[Value::string("/gone")], None, None));
     assert_eq!(out, Err(failure));
     assert!(end.diverged.is_none());
 }
@@ -247,10 +247,10 @@ fn only_a_streaming_os_ask_carries_the_call_site() {
         entity_id: "singleton".to_string(),
         emit: CallRoutes::default(),
     }));
-    let (_, end) = port.run_step(Vec::new(), || port.os(OsOp::ReadFile, &[Value::Null], None, None));
+    let (_, end) = port.run_step(Vec::new(), |port| port.os(OsOp::ReadFile, &[Value::Null], None, None));
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert!(site.is_none());
-    let (_, end) = port.run_step(Vec::new(), || port.os(OsOp::StdinRead, &[], Some("k"), None));
+    let (_, end) = port.run_step(Vec::new(), |port| port.os(OsOp::StdinRead, &[], Some("k"), None));
     let [IoRequest::Os { site, key, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert_eq!(site.as_ref().map(|s| s.trait_name.clone()), Some("T".to_string()));
     assert_eq!(key.as_deref(), Some("k"));
@@ -274,17 +274,17 @@ fn wait_ask(key: Option<&str>, site: Option<CallSite>) -> IoRequest {
 fn a_keyed_wait_under_a_completion_route_carries_the_call_site_and_the_controls_do_not() {
     let port = port();
     port.set_call_site(Some(routed_site()));
-    let (_, end) = port.run_step(Vec::new(), || port.os(OsOp::Wait, &[Value::Number(7.0)], Some("k"), None));
+    let (_, end) = port.run_step(Vec::new(), |port| port.os(OsOp::Wait, &[Value::Number(7.0)], Some("k"), None));
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert_eq!(site.as_ref().map(|s| s.emit.success.clone()), Some(Some("DONE".to_string())));
-    let (_, end) = port.run_step(Vec::new(), || port.os(OsOp::Wait, &[Value::Number(7.0)], None, None));
+    let (_, end) = port.run_step(Vec::new(), |port| port.os(OsOp::Wait, &[Value::Number(7.0)], None, None));
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert!(site.is_none());
-    let (_, end) = port.run_step(Vec::new(), || port.os(OsOp::Stat, &[Value::Null], Some("k"), None));
+    let (_, end) = port.run_step(Vec::new(), |port| port.os(OsOp::Stat, &[Value::Null], Some("k"), None));
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert_eq!(site.as_ref().map(|s| s.emit.success.clone()), Some(Some("DONE".to_string())));
     port.set_call_site(Some(CallSite { emit: CallRoutes::default(), ..routed_site() }));
-    let (_, end) = port.run_step(Vec::new(), || port.os(OsOp::Wait, &[Value::Number(7.0)], Some("k"), None));
+    let (_, end) = port.run_step(Vec::new(), |port| port.os(OsOp::Wait, &[Value::Number(7.0)], Some("k"), None));
     let [IoRequest::Os { site, .. }] = end.pending.as_slice() else { panic!("expected a pending os ask") };
     assert!(site.is_none());
 }
@@ -310,13 +310,13 @@ fn a_deferred_wait_returns_null_with_the_deferred_verdict_and_a_plain_answer_lea
     port.set_call_site(Some(routed_site()));
     let ask = wait_ask(Some("k"), Some(routed_site()));
     let args = [Value::Number(7.0)];
-    let (out, end) = port.run_step(vec![Exchange::new(ask.clone(), IoAnswer::ServiceDeferred)], || {
+    let (out, end) = port.run_step(vec![Exchange::new(ask.clone(), IoAnswer::ServiceDeferred)], |port| {
         port.os(OsOp::Wait, &args, Some("k"), None)
     });
     assert_eq!(out, Ok(Value::Null));
     assert_eq!(port.take_call_verdict(), Some(CallVerdict::Deferred));
     assert!(end.pending.is_empty() && end.diverged.is_none());
-    let (out, _) = port.run_step(vec![Exchange::new(ask, os_ok())], || port.os(OsOp::Wait, &args, Some("k"), None));
+    let (out, _) = port.run_step(vec![Exchange::new(ask, os_ok())], |port| port.os(OsOp::Wait, &args, Some("k"), None));
     assert!(out.is_ok_and(|v| v.get_path("data").is_some()));
     assert_eq!(port.take_call_verdict(), None);
 }
@@ -335,12 +335,12 @@ fn a_secret_ask_for_another_principal_diverges_from_the_recorded_one() {
         IoRequest::Secret { name: "t".into(), principal: Some("u1".into()) },
         IoAnswer::Secret(Ok(Some("v".into()))),
     )];
-    let (value, end) = port.run_step(recorded.clone(), || port.secret("t", Some("u1")));
+    let (value, end) = port.run_step(recorded.clone(), |port| port.secret("t", Some("u1")));
     assert_eq!(value, Ok(Some("v".to_string())));
     assert!(end.diverged.is_none());
-    let (_, end) = port.run_step(recorded.clone(), || port.secret("t", Some("u2")));
+    let (_, end) = port.run_step(recorded.clone(), |port| port.secret("t", Some("u2")));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
-    let (_, end) = port.run_step(recorded, || port.secret("t", None));
+    let (_, end) = port.run_step(recorded, |port| port.secret("t", None));
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
 }
 
@@ -423,7 +423,7 @@ fn call_unkeyed(port: &IoPort) -> Result<Value, String> {
 #[test]
 fn keyed_calls_are_all_pending_in_issue_order_and_each_returns_the_deferred_value() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), || {
+    let (out, end) = port.run_step(Vec::new(), |port| {
         (
             call_keyed(&port, "a"),
             call_keyed(&port, "b"),
@@ -439,7 +439,7 @@ fn keyed_calls_are_all_pending_in_issue_order_and_each_returns_the_deferred_valu
 #[test]
 fn control_an_unkeyed_ask_is_the_one_pending_request_and_withholds_every_later_ask() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), || {
+    let (out, end) = port.run_step(Vec::new(), |port| {
         (
             call_unkeyed(&port),
             call_keyed(&port, "a"),
@@ -459,7 +459,7 @@ fn control_an_unkeyed_ask_is_the_one_pending_request_and_withholds_every_later_a
 #[test]
 fn control_an_unkeyed_ask_after_keyed_ones_is_withheld_and_not_recorded() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), || {
+    let (out, end) = port.run_step(Vec::new(), |port| {
         (
             call_keyed(&port, "a"),
             call_unkeyed(&port),
@@ -481,7 +481,7 @@ fn a_keyed_call_is_served_its_answer_by_key_whatever_order_the_journal_holds() {
         vec![answered("b", "B"), answered("a", "A")],
     ] {
         let (out, end) =
-            port.run_step(journal, || (call_keyed(&port, "a"), call_keyed(&port, "b")));
+            port.run_step(journal, |port| (call_keyed(&port, "a"), call_keyed(&port, "b")));
         assert_eq!(out, expected);
         assert!(end.pending.is_empty() && end.diverged.is_none());
     }
@@ -490,11 +490,11 @@ fn a_keyed_call_is_served_its_answer_by_key_whatever_order_the_journal_holds() {
 #[test]
 fn control_a_keyed_call_whose_request_changed_since_it_was_recorded_diverges() {
     let port = port();
-    let (_, end) = port.run_step(vec![answered("a", "A")], || {
+    let (_, end) = port.run_step(vec![answered("a", "A")], |port| {
         port.call("svc", "go", &Value::Bool(true), Some("a"), None)
     });
     assert!(matches!(end.diverged, Some(ResumeError::Diverged { .. })));
-    let (_, end) = port.run_step(vec![answered("a", "A")], || call_keyed(&port, "b"));
+    let (_, end) = port.run_step(vec![answered("a", "A")], |port| call_keyed(&port, "b"));
     assert!(end.diverged.is_none());
     assert_eq!(end.pending.as_slice(), vec![keyed("b")].as_slice());
 }
@@ -502,7 +502,7 @@ fn control_a_keyed_call_whose_request_changed_since_it_was_recorded_diverges() {
 #[test]
 fn a_key_used_twice_in_one_step_is_a_visible_error_and_the_first_call_stands() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), || {
+    let (out, end) = port.run_step(Vec::new(), |port| {
         (call_keyed(&port, "a"), call_keyed(&port, "a"))
     });
     assert_eq!(out.0, Ok(Value::Null));
@@ -514,7 +514,7 @@ fn a_key_used_twice_in_one_step_is_a_visible_error_and_the_first_call_stands() {
         out.1
     );
     assert_eq!(end.pending.as_slice(), vec![keyed("a")].as_slice());
-    let (out, end) = port.run_step(vec![answered("a", "A")], || {
+    let (out, end) = port.run_step(vec![answered("a", "A")], |port| {
         (call_keyed(&port, "a"), call_keyed(&port, "a"))
     });
     assert_eq!(out.0, Ok(Value::string("A")));
@@ -531,7 +531,7 @@ fn a_key_used_twice_in_one_step_is_a_visible_error_and_the_first_call_stands() {
 #[test]
 fn cancelling_a_pending_keyed_call_removes_only_that_request_and_the_cancel_asks_nothing() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), || {
+    let (out, end) = port.run_step(Vec::new(), |port| {
         let _ = call_keyed(&port, "a");
         let _ = call_keyed(&port, "b");
         let _ = call_keyed(&port, "c");
@@ -544,13 +544,13 @@ fn cancelling_a_pending_keyed_call_removes_only_that_request_and_the_cancel_asks
 #[test]
 fn control_cancelling_a_key_that_is_not_pending_in_the_step_is_an_ask_of_its_own() {
     let port = port();
-    let (out, end) = port.run_step(Vec::new(), || {
+    let (out, end) = port.run_step(Vec::new(), |port| {
         let _ = call_keyed(&port, "a");
         port.cancel("zzz")
     });
     assert_eq!(out, Err(AWAITING_HOST.to_string()));
     assert_eq!(end.pending.as_slice(), vec![keyed("a")].as_slice());
-    let (out, end) = port.run_step(Vec::new(), || port.cancel("zzz"));
+    let (out, end) = port.run_step(Vec::new(), |port| port.cancel("zzz"));
     assert_eq!(out, Err(AWAITING_HOST.to_string()));
     assert_eq!(
         end.pending.as_slice(),
@@ -561,7 +561,7 @@ fn control_cancelling_a_key_that_is_not_pending_in_the_step_is_an_ask_of_its_own
 #[test]
 fn a_cancelled_call_replays_without_diverging_from_the_answers_of_the_others() {
     let port = port();
-    let (out, end) = port.run_step(vec![answered("b", "B")], || {
+    let (out, end) = port.run_step(vec![answered("b", "B")], |port| {
         let _ = call_keyed(&port, "a");
         let kept = call_keyed(&port, "b");
         (kept, port.cancel("a"))

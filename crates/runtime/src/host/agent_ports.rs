@@ -101,14 +101,6 @@ pub fn program_answer(op: &str, args: &[Value], answer: Value) -> Result<Value, 
     Ok(dispatch_outcome(&response))
 }
 
-/// The success payload of a substrate or program op's completion, in place or deferred: `{ result }`. No text copy rides
-/// with it: a caller that hands the result on as text (to a model) writes `json/stringify` where it does.
-pub fn completion_result(_op: &str, value: Value) -> Value {
-    let mut payload = ValueMap::default();
-    payload.insert("result".into(), value);
-    Value::object(payload)
-}
-
 /// The failure payload of a substrate or program op's completion: `{ error }`, plus `errors` when the op gave any.
 pub fn failure_payload(failure: &crate::effects::executor::SubstrateFailure) -> Value {
     let mut payload = ValueMap::default();

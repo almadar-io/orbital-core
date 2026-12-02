@@ -196,7 +196,7 @@ fn epoch_of(delta: &FrameDelta) -> FrameEpoch {
 // S2: the server half
 // ---------------------------------------------------------------------------------------------
 
-/// Interleaving 8 (EXEC-QUEUE-11): D1 writes x=1 and parks on a keyed call without the lane; D2 of the same session
+/// Interleaving 8 (EXEC-QUEUE-11): D1 writes x=1 and parks on a keyed call; D2 of the same session
 /// writes x=2 and seals; D1's later seal must not send x=1, or the client shows 1 while the server holds 2.
 fn parked_writer() -> OrbitalSchema {
     program(json!({
@@ -229,7 +229,7 @@ fn a_parked_dispatchs_seal_sends_the_value_its_frame_holds_now() {
     };
     let second = match host.start("Main", to("tab", "Writer", "SET", json!({}))).unwrap() {
         ServerProgress::Done(second) => second,
-        _ => panic!("a keyed call holds no lane: SET runs while GO is parked"),
+        _ => panic!("a keyed call holds no process: SET runs while GO is parked"),
     };
     let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
     let first = match host.resume(flight, replies).unwrap() {
@@ -707,7 +707,7 @@ fn a_refused_leg_returns_to_the_states_an_earlier_answer_acknowledged() {
     assert_eq!(states(&client), ("b".to_string(), "y".to_string()), "the acknowledged states, not the first prediction's base");
 }
 
-/// The host ended the session; the client remounts it from what it acknowledged (EXEC-DIST-9) and retries the refused
+/// The host ended the session; the client remounts it from what it acknowledged (EXEC-DIST-19) and retries the refused
 /// leg once. A remount carrying the predicted `b` would make the retried NEXT run from `b` to `c`.
 #[test]
 fn a_remount_after_a_refused_session_carries_the_confirmed_states_and_the_retried_step_runs_once() {

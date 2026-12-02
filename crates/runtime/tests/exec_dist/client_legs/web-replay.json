@@ -2419,16 +2419,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Browse": "browsing",
-              "NoteEdit": "ready"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },
@@ -2729,16 +2720,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Browse": "browsing",
-              "NoteEdit": "ready"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },
@@ -3475,16 +3457,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Fit": "idle",
-              "Page": "resting"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },
@@ -3881,16 +3854,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Fit": "idle",
-              "Page": "resting"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },
@@ -4289,17 +4253,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Fit": "idle",
-              "Page": "resting",
-              "Stats": "reading"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },
@@ -4651,17 +4605,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Fit": "idle",
-              "Page": "resting",
-              "Stats": "reading"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },
@@ -5301,17 +5245,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Fit": "idle",
-              "Page": "resting",
-              "Stats": "reading"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },
@@ -5995,16 +5929,7 @@
           null,
           {
             "emittedEvents": [],
-            "rejections": [
-              {
-                "code": "no-dispatchable-traits",
-                "event": "$MOUNT"
-              }
-            ],
-            "states": {
-              "Badge": "off",
-              "Lister": "idle"
-            },
+            "states": {},
             "success": true,
             "transitioned": false
           },

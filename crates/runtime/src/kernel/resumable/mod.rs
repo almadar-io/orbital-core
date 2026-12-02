@@ -1,8 +1,8 @@
 //! Resumable dispatch: a dispatch that stops at its I/O points and goes on when the host has answered.
 //!
 //! The kernel never performs I/O itself. Its reads, writes, service calls and substrate operators go
-//! through an [`IoPort`]. A blocking host (the Rust server, `orb`, tests) leaves the port passing
-//! straight through to its synchronous handlers. An async host starts a dispatch with
+//! through an [`IoPort`]. Every dispatch is resumable: a host that answers synchronously (the Rust server, `orb`, tests)
+//! has its asks answered at the ask point and journaled. An async host starts a dispatch with
 //! [`RuntimeKernel::start_dispatch`], gets [`Progress::Await`] at the first I/O the in-flight step has no
 //! answer for, and calls [`RuntimeKernel::resume`] with the answers, in any order and as late as it likes.
 //! The step that asked is run again from the state the dispatch had before it, now with the answers in
@@ -12,6 +12,7 @@ use std::prelude::v1::*;
 
 use crate::effects::executor::{ServiceCaller, ServiceHandler, SubstrateFailure, SubstrateHandler};
 use orbital_core_base::secret::Secret;
+use orbital_core_eval::evaluator::context::StepLedgerRef;
 use orbital_core_base::value::{Value, ValueMap};
 use crate::credential_admin::{RotateCounts, StoreListing};
 use crate::entity_source::{EntitySource, QueryAnswer};
@@ -28,7 +29,6 @@ use orbital_core_base::row_set::{RowQuery, RowSetRef};
 use orbital_core_base::sync::{Mutex, MutexGuard, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use orbital_core_base::sync::ThreadKey as ThreadId;
 
 /// What a dispatch produced: one outcome per delivery, in dispatch order.
 pub type DispatchOutcomes = Vec<(String, ProcessEventResult)>;
@@ -45,12 +45,11 @@ use ledger::*;
 use io_port_calls::*;
 use answer::*;
 pub(crate) use answer::{accept_replies, os_completion_cancelled};
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use answer::{drive_turn, Turn};
+pub(crate) use answer::{drive_turn, drive_turn_asking, Asking, Turn};
 pub use answer::{answer_batch, answer_ports, drive_blocking, drive_concurrent};
 pub use asks::{
-    call_completion_event, call_key_session, completion_event, host_call_key, CallOutcome, program_call_key, substrate_completion_event, CallRoutes, CallSite,
-    CallVerdict, GuestKernel, GuestOpenFn, GuestOpenWork, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
+    call_completion_event, call_key_session, completion_event, host_call_key, CallOutcome, program_call_key, substrate_answer_event, substrate_completion_event, CallRoutes, CallSite,
+    CallVerdict, CompletionKind, CompletionOutcome, CompletionPayload, GuestKernel, GuestOpenFn, GuestOpenWork, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
 };
 pub(crate) use asks::host_call_parts;
 #[cfg(feature = "wire-drivers")]
@@ -62,12 +61,14 @@ pub use continuation::{
     DispatchContinuation, DispatchError, IoReply, PendingRequest, Progress, ResolveContinuation,
     ResolveProgress, ResumeError,
 };
+pub use crate::kernel::call::Down;
 pub use hosts::{BlockingHost, HostAnswered, PortHost};
-pub(crate) use io_port::{CallScope, DeferredCall, IoPort};
-pub use io_port::DirectOs;
+pub(crate) use hosts::unprovided_message;
+pub(crate) use io_port::{CallScope, DeferredCall, IoPort, KernelRowChecks};
+pub use io_port::{AnswerNow, DirectOs, NowFn};
 pub(crate) use io_port_calls::DeliverAsk;
 pub(crate) use ledger::{
-    number_requests, Asks, EnsureIndexes, Exchange, ReadCache, StepEnd, StoreAsk, AWAITING_HOST,
+    number_requests, Asks, EnsureIndexes, Exchange, StepEnd, StepHandle, StoreAsk, AWAITING_HOST,
     NO_EMBED_HOST, NO_PAGE_FACTS_HOST, NO_PROMPT_HOST, NO_TAB_HOST,
 };
 

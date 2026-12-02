@@ -320,12 +320,9 @@ impl RuntimeKernel {
                 } else {
                     serde_json::json!({ "user": viewer, "state": "idle" })
                 };
-                let policy = self
-                    .registry
-                    .entity_policies
-                    .read()
-                    .get(&entity)
-                    .and_then(|p| p.read.clone());
+                let policy = crate::entity_access::read_gate(self.registry.entity_policies.read().get(&entity), &entity, crate::entity_access::ReadSite::VIEWER)
+                    .policy()
+                    .cloned();
                 let policy_json = match &policy {
                     Some(policy) => Some(
                         serde_json::to_string(policy)

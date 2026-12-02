@@ -34,7 +34,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::bridge::{seed_into, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge};
+use crate::client::bridge::{plan_reseed, resync_leg, seed_into, HostTopology, MountedOrbital, OpenedRoute, PlannedDispatch, PlannedLeg, ServerBridge, SessionHeld};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use crate::embed::wire::{MountLegWire, RoutedLeg};
@@ -164,16 +164,11 @@ pub struct ClientKernel {
     mounted: Mutex<Vec<MountedOrbital>>,
     /// The route this client last opened and its crumb: a client that holds nothing to mount sets its session up with an
     /// empty mount of it (G-CROSS-706).
-    opened: Mutex<Option<(String, Option<String>)>>,
-}
-
-/// What a client mounted on one orbital, for the mount that revives its ended session.
-struct MountedOrbital {
-    orbital: String,
-    seeds: Vec<crate::effects::response::MountSeed>,
-    payload: Value,
-    route: Option<String>,
-    crumb: Option<String>,
+    opened: Mutex<Option<OpenedRoute>>,
+    /// The program the host is told when this client first needs its topology (`ServerBridge::register`).
+    program: Option<OrbitalSchema>,
+    /// What the host declared in answer to it; read once, before the first leg is planned.
+    topology: Mutex<Option<HostTopology>>,
 }
 
 /// A dispatch whose local cascade ran ([`ClientKernel::begin`]) and whose server legs, if any,
@@ -298,6 +293,7 @@ impl ClientKernel {
                 }
             }
         }
+        let program = bridge.is_some().then(|| schema.clone());
         let embedded = EmbeddedKernel::new(schema, next_client_id())?;
         Ok(Self {
             embedded,
@@ -308,6 +304,8 @@ impl ClientKernel {
             feed: Mutex::new(None),
             mounted: Mutex::new(Vec::new()),
             opened: Mutex::new(None),
+            program,
+            topology: Mutex::new(None),
         })
     }
 
@@ -635,6 +633,11 @@ impl ClientKernel {
             .map_err(BridgeError::Server)
     }
 
+    /// The kernel's circuit for `route`: the page it resolves to (EXEC-ENDPOINT-3), the one ranking.
+    pub fn page_circuit(&self, route: &str) -> Result<crate::kernel::page_circuit::PageCircuit, BridgeError> {
+        self.embedded.page_circuit(None, Some(route)).map_err(BridgeError::Server)
+    }
+
     /// Whether this client's program declares `trait_name`; the traits of orbitals the client projection leaves out
     /// (EXEC-ENDPOINT-5) are the server's.
     pub fn declares_trait(&self, trait_name: &str) -> bool {
@@ -794,16 +797,26 @@ impl ClientKernel {
         })
     }
 
-    /// The topology of the bridge's host; an offline kernel posts nothing, so any answer serves it.
-    fn topology(&self) -> HostTopology {
-        self.bridge.as_ref().map(|bridge| bridge.topology()).unwrap_or_default()
+    /// The topology the bridge's host declared in answer to this client's program, asked once; an offline kernel posts
+    /// nothing, so any answer serves it.
+    fn topology(&self) -> Result<HostTopology, BridgeError> {
+        let (Some(bridge), Some(program)) = (&self.bridge, &self.program) else {
+            return Ok(HostTopology::default());
+        };
+        let mut declared = self.topology.lock();
+        if let Some(topology) = *declared {
+            return Ok(topology);
+        }
+        let topology = bridge.register(program)?;
+        *declared = Some(topology);
+        Ok(topology)
     }
 
     /// What `dispatch` posts to the bridge's host: the kernel's planned legs, selected by the host's topology.
     fn planned(&self, dispatch: &ClientDispatch) -> Result<PlannedDispatch, BridgeError> {
         let orbital = self.owning_orbital(&dispatch.seed.0)?;
         let wire = self.embedded.unflown_wire(&orbital, dispatch.clone()).map_err(BridgeError::Server)?;
-        Ok(self.topology().dispatch_legs(&wire))
+        Ok(self.topology()?.dispatch_legs(&wire))
     }
 
     /// The server half: post `begun`'s legs and fold them. The response carries only what the
@@ -873,7 +886,7 @@ impl ClientKernel {
             .iter()
             .map(|(_, b)| (b.trait_name.clone(), b.event.clone(), !b.dispatch.server_legs.is_empty() || b.dispatch.stateful_leg.is_some()))
             .collect();
-        let groups = in_flight_order(self.topology().mount_legs(plan.legs, plan.stateful_legs), &flown);
+        let groups = in_flight_order(self.topology()?.mount_legs(plan.legs, plan.stateful_legs), &flown);
         let flight = (!groups.is_empty() || !plan.hops.is_empty()).then(|| self.flights.open());
         Ok(BegunMount {
             announced,
@@ -965,7 +978,7 @@ impl ClientKernel {
     /// Keep what `begun` mounts on each orbital, so a mount can revive the session if the host ends it.
     fn record_mounted(&self, begun: &BegunMount) -> Result<(), BridgeError> {
         if let Some(route) = &begun.route {
-            *self.opened.lock() = Some((route.clone(), begun.crumb.clone()));
+            *self.opened.lock() = Some(OpenedRoute { route: route.clone(), crumb: begun.crumb.clone() });
         }
         let mut mounted = self.mounted.lock();
         for (seed, _) in &begun.seeds {
@@ -973,7 +986,7 @@ impl ClientKernel {
             let at = match mounted.iter().position(|m| m.orbital == orbital) {
                 Some(at) => at,
                 None => {
-                    mounted.push(MountedOrbital { orbital, seeds: Vec::new(), payload: Value::Null, route: None, crumb: None });
+                    mounted.push(MountedOrbital { orbital, seeds: Vec::new(), payload: None, route: None, crumb: None });
                     mounted.len() - 1
                 }
             };
@@ -981,17 +994,16 @@ impl ClientKernel {
             if !entry.seeds.iter().any(|kept| kept.r#trait == seed.r#trait) {
                 entry.seeds.push(seed.clone());
             }
-            entry.payload = begun.payload.clone();
+            entry.payload = Some(begun.payload.clone()).filter(|payload| !payload.is_null());
             entry.route = begun.route.clone();
             entry.crumb = begun.crumb.clone();
         }
         Ok(())
     }
 
-    /// Post `leg`; when the host refuses it because this client's session ended or was never set up there (EXEC-DIST-9,
-    /// G-CROSS-706), mount again and post it once more (the web's `sendReseeding`): the seeds this client mounted on
-    /// `orbital` with the frames it holds, else those of every orbital it mounted, else an empty mount of the route it
-    /// last opened. A second refusal is answered as is.
+    /// Post `leg`; when the host refuses it because this client's session ended or was never set up there (EXEC-DIST-19,
+    /// G-CROSS-706), post what the kernel plans to set the session up again (`plan_reseed`) and the leg once more. A
+    /// second refusal is answered as is.
     fn send_reseeding(
         &self,
         bridge: &dyn ServerBridge,
@@ -1001,56 +1013,28 @@ impl ClientKernel {
         match bridge.send_request(orbital, leg) {
             Err(BridgeError::SessionEnded(reason)) => {
                 tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, %orbital, %reason, "session refused: mounting again");
-                if !self.revive_session(bridge, Some(orbital))? && !self.revive_session(bridge, None)? {
-                    self.mount_opened_route(bridge, orbital)?;
+                let plan = plan_reseed(
+                    &self.embedded,
+                    &SessionHeld { orbital: orbital.to_string(), mounted: self.mounted.lock().clone(), opened: self.opened.lock().clone(), entity_id: None, locale: None },
+                );
+                for reseed in &plan.legs {
+                    let answer = bridge.send_request(&reseed.orbital, &reseed.leg)?;
+                    if answer.success || !reseed.fold_only_on_success {
+                        let none = std::collections::HashSet::new();
+                        self.embedded.apply_server_response_since(&answer, &none, None).map_err(BridgeError::Server)?;
+                    }
                 }
-                bridge.send_request(orbital, leg)
+                let mut answer = Err(BridgeError::SessionEnded(reason));
+                for _ in 0..plan.retries {
+                    answer = bridge.send_request(orbital, leg);
+                    if answer.is_ok() {
+                        break;
+                    }
+                }
+                answer
             }
             other => other,
         }
-    }
-
-    /// Set this client's session up on `orbital` when it holds nothing to mount (G-CROSS-706): a `$MOUNT` of no traits
-    /// naming the route it last opened, its answer folded.
-    fn mount_opened_route(&self, bridge: &dyn ServerBridge, orbital: &str) -> Result<(), BridgeError> {
-        let mut leg = self.embedded.reseed_leg(&[], None);
-        leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
-        if let Some((route, crumb)) = self.opened.lock().clone() {
-            leg.route = Some(route);
-            leg.crumb = crumb;
-        }
-        let answer = bridge.send_request(orbital, &leg)?;
-        if answer.success {
-            let none = std::collections::HashSet::new();
-            self.embedded.apply_server_response_since(&answer, &none, None).map_err(BridgeError::Server)?;
-        }
-        Ok(())
-    }
-
-    /// Mount again what this client mounted on `orbital` (every orbital when `None`), folding each answer as a push, so the
-    /// flight whose leg was refused keeps its predictions until its retry folds or fails; whether any mount was posted.
-    fn revive_session(&self, bridge: &dyn ServerBridge, orbital: Option<&str>) -> Result<bool, BridgeError> {
-        let held: Vec<(String, crate::effects::response::EventRequest)> = self
-            .mounted
-            .lock()
-            .iter()
-            .filter(|m| !m.seeds.is_empty() && orbital.is_none_or(|o| o == m.orbital))
-            .map(|m| {
-                let mut leg = self.embedded.reseed_leg(&m.seeds, None);
-                if !m.payload.is_null() {
-                    leg.payload = Some(m.payload.clone());
-                }
-                leg.route = m.route.clone();
-                leg.crumb = m.crumb.clone();
-                (m.orbital.clone(), leg)
-            })
-            .collect();
-        for (orbital, leg) in &held {
-            let answer = bridge.send_request(orbital, leg)?;
-            let none = std::collections::HashSet::new();
-            self.embedded.apply_server_response_since(&answer, &none, None).map_err(BridgeError::Server)?;
-        }
-        Ok(!held.is_empty())
     }
 
     /// Fold `answer`, which answers `layer`'s flight (none: a push), into `settled`: the host's own renders and undelivered
@@ -1084,8 +1068,7 @@ impl ClientKernel {
         let Some(client_id) = client_id else {
             return Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into()));
         };
-        let mut request = self.embedded.frames_since_leg(since);
-        request.client_id = Some(client_id);
+        let request = resync_leg(&self.embedded, &crate::kernel::FramesResync { session: client_id, since });
         let answer = self.send_reseeding(bridge, orbital, &request)?;
         if answer.success {
             self.fold(&answer, &std::collections::HashSet::new(), None, &mut settled)?;

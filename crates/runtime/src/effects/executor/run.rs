@@ -3,8 +3,15 @@
 use super::*;
 
 impl EffectExecutor {
-    /// Execute an effect
+    /// Execute an effect: through the handlers as the step `ctx` belongs to sees the host, when it belongs to one.
     pub fn execute(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
+        match &ctx.step_role().ledger {
+            Some(step) => self.in_step(step.as_ref()).run_effect(effect, ctx),
+            None => self.run_effect(effect, ctx),
+        }
+    }
+
+    pub(super) fn run_effect(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
         let _span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "effect", op = effect.operator()).entered();
         if let Effect::Custom { name, args, .. } = effect {
             if orbital_core_base::runs_on::is_trace_subscription(name, args) {

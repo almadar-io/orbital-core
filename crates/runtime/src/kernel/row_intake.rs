@@ -63,16 +63,16 @@ impl UncheckedWrites {
 }
 
 /// Each entity's declared row shape, built on its first row check and dropped on every registration.
-pub(super) type RowShapes = RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>;
-pub(super) type EntityDefinitions = RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>;
-pub(super) type Schemas = RwLock<Arc<HashMap<String, Arc<OrbitalSchema>>>>;
+pub(crate) type RowShapes = RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>;
+pub(crate) type EntityDefinitions = RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>;
+pub(crate) type Schemas = RwLock<Arc<HashMap<String, Arc<OrbitalSchema>>>>;
 
 /// The one row check, over the registry's tables: a row read from a store and a row about to be written to one are
 /// checked by the same declaration (EXEC-EVAL-10).
-pub(super) struct RowCheck<'a> {
-    pub(super) shapes: &'a RowShapes,
-    pub(super) definitions: &'a EntityDefinitions,
-    pub(super) schemas: &'a Schemas,
+pub(crate) struct RowCheck<'a> {
+    pub(crate) shapes: &'a RowShapes,
+    pub(crate) definitions: &'a EntityDefinitions,
+    pub(crate) schemas: &'a Schemas,
 }
 
 impl RowCheck<'_> {
@@ -153,12 +153,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// The declared shape of a row of `entity_type`, closed over the entities and program types it names; `None` for
-    /// an entity no registered program declares.
-    pub(crate) fn row_shape(&self, entity_type: &str) -> Result<Option<Arc<DeclaredShape>>, ShapeError> {
-        self.row_check().shape(entity_type)
-    }
-
     fn row_misfit(&self, entity_type: &str, row: &Value) -> Option<String> {
         self.row_check().misfit(entity_type, row_id(row), row)
     }
@@ -192,6 +186,14 @@ impl RuntimeKernel {
     /// `answer` to `request`, with a row that does not fit its entity's declaration turned into the store failure
     /// the asking effect answers.
     pub(crate) fn checked_answer(&self, request: &IoRequest, answer: IoAnswer) -> IoAnswer {
+        self.row_check().checked_answer(request, answer)
+    }
+}
+
+impl RowCheck<'_> {
+    /// `answer` to `request`, with a row that does not fit its entity's declaration turned into the store failure
+    /// the asking effect answers.
+    pub(crate) fn checked_answer(&self, request: &IoRequest, answer: IoAnswer) -> IoAnswer {
         let entity_type = match request {
             IoRequest::ReadRow { entity_type, .. }
             | IoRequest::ListRows { entity_type, .. }
@@ -202,17 +204,17 @@ impl RuntimeKernel {
         };
         match answer {
             IoAnswer::Row(Ok(row)) => {
-                let misfit = entity_type.and_then(|entity_type| self.row_misfit(entity_type, &row));
+                let misfit = entity_type.and_then(|entity_type| self.misfit(entity_type, row_id(&row), &row));
                 IoAnswer::Row(misfit.map_or(Ok(row), Err))
             }
             IoAnswer::Rows(Ok(rows)) => {
                 let misfit = entity_type
-                    .and_then(|entity_type| rows.iter().find_map(|row| self.row_misfit(entity_type, row)));
+                    .and_then(|entity_type| rows.iter().find_map(|row| self.misfit(entity_type, row_id(row), row)));
                 IoAnswer::Rows(misfit.map_or(Ok(rows), Err))
             }
             IoAnswer::Page(Ok(page)) => {
                 let misfit = entity_type
-                    .and_then(|entity_type| page.rows.iter().find_map(|row| self.row_misfit(entity_type, row)));
+                    .and_then(|entity_type| page.rows.iter().find_map(|row| self.misfit(entity_type, row_id(row), row)));
                 IoAnswer::Page(misfit.map_or(Ok(page), Err))
             }
             IoAnswer::Wrote(Ok(outcomes)) => {
@@ -225,7 +227,7 @@ impl RuntimeKernel {
                                 | RowWriteOutcome::Updated { row, .. } => row,
                                 _ => return None,
                             };
-                            self.row_misfit(entity_type, row)
+                            self.misfit(entity_type, row_id(row), row)
                         })
                     }
                     _ => None,
@@ -286,5 +288,48 @@ mod shape_tests {
         let misfit = row_misfit_against("Pixel", "p", &shape, &row(300)).expect("300 is no u8");
         assert!(misfit.contains("Pixel.r"), "{misfit}");
         assert!(row_misfit_against("Pixel", "p", &shape, &row(-1)).is_some(), "control: a negative is no u8");
+    }
+}
+
+impl super::RuntimeKernel {
+    /// Let the host answer the asks its steps make at the ask point until the guard drops: `answer` gives the answer to
+    /// an ask, or `None` for one it cannot answer at once, which stops the step as an ask no one answers does. An
+    /// answered ask is journaled and the step goes on, so it is evaluated once. Only rows, `os`, the clock, randomness,
+    /// secrets and plain service calls are given to it, and never a keyed `call-service` (EXEC-QUEUE-8). Hold the guard
+    /// across the start of a dispatch and its drive so the first step is answered too. Every answer passes the same row check a resumed
+    /// reply passes.
+    pub fn answer_now(&self, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
+        let shapes = Arc::clone(&self.registry.row_shapes);
+        let definitions = Arc::clone(&self.registry.entity_definitions);
+        let schemas = Arc::clone(&self.registry.schemas);
+        let checked: Arc<crate::resumable::NowFn> = Arc::new(move |request: &crate::resumable::IoRequest| {
+            let check = RowCheck { shapes: &shapes, definitions: &definitions, schemas: &schemas };
+            answer(request).map(|answer| check.checked_answer(request, answer))
+        });
+        self.io.answer_now(checked)
+    }
+
+    /// Let the kernel answer the asks its steps make at the ask point until the guard drops, with what it answers a
+    /// dispatch no host drives: its own source, service, substrate and `os` answerer. It gives what the host may give
+    /// ([`Self::answer_now`]) and passes every answer through the same row check.
+    pub(crate) fn answer_kernel_now(&self) -> crate::resumable::AnswerNow<'_> {
+        self.io.answer_kernel(super::resumable::KernelRowChecks {
+            shapes: Arc::clone(&self.registry.row_shapes),
+            definitions: Arc::clone(&self.registry.entity_definitions),
+            schemas: Arc::clone(&self.registry.schemas),
+        })
+    }
+
+    /// Hold the rows of `[runtime]` entities in the kernel's own memory, never a host ask: what a host that answers this
+    /// kernel's I/O through a completion sink serves, whichever order its schema was registered in.
+    pub fn serve_runtime_rows(&self) {
+        self.io.serve_runtime_rows(true);
+    }
+
+    /// A row read through the port as one resumable step: the ask is answered by the installed answerer, if any.
+    #[cfg(test)]
+    pub(crate) fn step_find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
+        use crate::entity_source::EntitySource;
+        self.io.run_step(Vec::new(), |io| io.find(entity_type, id)).0
     }
 }

@@ -1,0 +1,157 @@
+//! What one running unit of a kernel writes while it steps: its dispatch stamp and locale, the trait and frame its call
+//! sites are stamped with, the identity, theme, locale and `mem/*` changes it staged, the deliveries and worklist
+//! directives it made, and the origin and provisional commit it holds. The run owns its [`RunScratch`] (its context holds
+//! it), so it follows the run to whichever thread resumes it and two runs on one kernel share none of it; a thread with no
+//! unit installed writes the scratch of its host entry.
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use super::*;
+
+#[derive(Default)]
+pub(crate) struct RunScratch {
+    /// Where an introspected run is stepping (`kernel/step`).
+    pub(super) position: RwLock<super::kernel_introspect::Position>,
+    /// Keyed rows this run settled whose quiet check is pending.
+    pub(super) settled_rows: RwLock<Vec<(String, String)>>,
+    /// The in-flight dispatch's one `now` stamp; set by the outermost entry, reused by nested steps.
+    pub(super) dispatch_now: RwLock<Option<f64>>,
+    /// The in-flight dispatch's viewer locale (`EventRequest.locale`), held by a [`LocaleGuard`].
+    pub(super) dispatch_locale: RwLock<Option<String>>,
+    /// The trait whose effects are running and whether its step is a follow-on of the dispatch: what a `call-service` is
+    /// stamped with.
+    pub(crate) step_site: RwLock<Option<(String, bool)>>,
+    /// The frame the step in `step_site` runs on, for the call sites it creates.
+    pub(crate) step_frame: RwLock<Option<String>>,
+    /// The `let` scope each `render-ui` of the running step ran under, by its position in the step's results.
+    pub(super) render_scopes: RwLock<Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>>,
+    /// The identity change the running step made (session key, binding): applied when the step commits and dropped when
+    /// it suspends or fails, so a replayed step starts from the identity the first attempt started from.
+    pub(super) identity_change: RwLock<Option<(String, identity_session::IdentityBinding)>>,
+    /// The theme change the running step made (session key, bound key or `None` for cleared), settled like `identity_change`.
+    pub(super) theme_change: RwLock<Option<(String, Option<Arc<str>>)>>,
+    /// The locale the running step bound (session key, locale), settled like `theme_change`.
+    pub(super) locale_change: RwLock<Option<(String, Arc<str>)>>,
+    /// The step's working copy of the `mem/*` table, cloned from the committed one on its first `mem/*` effect and swapped
+    /// in when the step commits (EXEC-METAL-4); shared with the reads the step's expressions make.
+    pub(super) mem_change: RwLock<Option<mem_table::MemTable>>,
+    /// The `kernel/queue-front|back` directives the running step staged (event, to the front): applied to the worklist
+    /// after the step, dropped when it does not commit.
+    pub(super) queue_directives: RwLock<Vec<(String, bool)>>,
+    /// What an isolated step asked of the worklist, kept for `kernel/step`'s answer: its caller holds the worklist.
+    pub(super) isolated_directives: RwLock<Vec<(String, bool)>>,
+    /// Deliveries a viewer's dispatch made to a trait of an orbital whose every page is a protocol endpoint: taken into the
+    /// run after each unit and stepped in the program session once the viewer's own work is done (EXEC-DIST-9).
+    pub(super) program_inbox: RwLock<VecDeque<CascadeItem>>,
+    /// Deliveries a program-session step made for a viewer (its asker) to a trait that has one instance per session: taken
+    /// into the run after each unit and stepped in the asker's session (EXEC-DIST-9, owner ruling 2026-11-25).
+    pub(super) asker_inbox: RwLock<VecDeque<CascadeItem>>,
+    /// The origin of the dispatch whose unit the run is stepping, `None` between units.
+    pub(super) held_origin: RwLock<Option<envelope::Origin>>,
+    /// The state a step committed as it suspended on I/O (G-CROSS-259), for the resumable run to carry.
+    pub(crate) suspended_commit: RwLock<Option<ProvisionalCommit>>,
+}
+
+/// Which kernel's scratch to resolve, and the unit frames it is read through.
+#[derive(Clone)]
+pub(crate) struct ScratchKey {
+    id: u64,
+    units: Arc<viewer_scope::UnitStack>,
+}
+
+impl ScratchKey {
+    pub(super) fn of(id: u64, units: Arc<viewer_scope::UnitStack>) -> Self {
+        Self { id, units }
+    }
+
+    /// The kernel whose frames and scratch this key reads.
+    pub(super) fn kernel(&self) -> u64 {
+        self.id
+    }
+
+    /// The scratch of the run this thread steps on this kernel.
+    pub(crate) fn current(&self) -> Arc<RunScratch> {
+        self.units.scratch(self.id)
+    }
+
+    /// Every scratch of this kernel a unit has installed now.
+    pub(super) fn all(&self) -> Vec<Arc<RunScratch>> {
+        self.units.scratches(self.id)
+    }
+}
+
+impl RuntimeKernel {
+    /// What the unit this thread steps on this kernel writes while it runs.
+    pub(crate) fn scratch(&self) -> Arc<RunScratch> {
+        self.step.scratches.current()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default()))
+    }
+
+    #[test]
+    fn one_thread_reads_back_the_stamp_and_origin_it_set() {
+        let kernel = kernel();
+        let _stamp = kernel.hold_stamp(11.0);
+        let mut origin = envelope::Origin { seq: 7, ..Default::default() };
+        kernel.hold_origin(&mut origin);
+        assert_eq!(kernel.scratch().dispatch_now.read().unwrap(), 11.0);
+        assert_eq!(kernel.held_dispatch(), Some(7));
+    }
+
+    #[test]
+    fn two_concurrent_runs_on_one_kernel_keep_their_own_dispatch_stamp_and_origin() {
+        let kernel = kernel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let run = |now: f64, seq: u64| {
+            let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let _run = kernel.enter_context(&viewer_scope::RunContext::default());
+                let stamp = kernel.hold_stamp(now);
+                let mut origin = envelope::Origin { seq, ..Default::default() };
+                kernel.hold_origin(&mut origin);
+                barrier.wait();
+                let seen = (stamp.now, kernel.scratch().dispatch_now.read().unwrap(), kernel.held_dispatch());
+                barrier.wait();
+                seen
+            })
+        };
+        let (first, second) = (run(1.0, 1), run(2.0, 2));
+        assert_eq!(first.join().unwrap(), (1.0, 1.0, Some(1)));
+        assert_eq!(second.join().unwrap(), (2.0, 2.0, Some(2)));
+        assert!(kernel.scratch().dispatch_now.read().is_none(), "the runs' stamps leaked into this thread's scratch");
+    }
+
+    #[test]
+    fn a_run_that_parks_and_resumes_on_another_thread_keeps_its_stamp_and_origin() {
+        let kernel = kernel();
+        let context = Arc::new(viewer_scope::RunContext::default());
+        let (stamp, origin) = {
+            let _run = kernel.enter_context(&context);
+            let stamp = kernel.hold_stamp(5.0);
+            let mut origin = envelope::Origin { seq: 9, ..Default::default() };
+            kernel.hold_origin(&mut origin);
+            (stamp, origin)
+        };
+        let resumed = {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || {
+                let _run = kernel.enter_context(&context);
+                (kernel.scratch().dispatch_now.read().unwrap(), kernel.held_dispatch())
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!(resumed, (5.0, Some(9)));
+        drop((stamp, origin));
+    }
+}

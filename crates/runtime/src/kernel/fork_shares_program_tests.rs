@@ -53,11 +53,7 @@ fn a_fork_shares_the_registered_trait_definitions() {
     let template = kernel_with_program();
     let fork = fork_of(&template);
     let ours = template.registry.trait_definitions.read()["NoteView"].clone();
-    let theirs = fork
-        .state_manager
-        .read()
-        .shared_trait("NoteView")
-        .expect("the fork knows the trait");
+    let theirs = fork.registry.trait_definitions.read()["NoteView"].clone();
     assert!(
         Arc::ptr_eq(&ours, &theirs),
         "the fork's state machine must share the definition, not copy it"
@@ -76,11 +72,56 @@ fn control_a_program_registered_on_a_fork_stays_on_that_fork() {
 }
 
 #[test]
-fn a_registered_trait_is_one_definition_shared_by_the_state_manager_and_the_registry() {
+fn registering_a_trait_makes_no_instance_in_any_record() {
+    let kernel = kernel_with_program();
+    assert!(kernel.registry.trait_definitions.read().contains_key("NoteView"));
+    assert_eq!(kernel.records.state_count(), 0, "registering a trait makes no instance");
+    assert!(kernel.get_state("NoteView", None).is_none());
+}
+
+fn held_id(kernel: &RuntimeKernel) -> String {
+    kernel.get_state("NoteView", None).expect("the instance is held").entity_id.expect("an instance is held by its row")
+}
+
+#[test]
+fn a_session_instance_key_holds_no_session_separator() {
+    let kernel = kernel_with_program();
+    {
+        let _ana = kernel.enter_session("ana");
+        kernel.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
+        let id = held_id(&kernel);
+        assert!(!id.contains(SESSION_SEPARATOR), "the session is part of the instance's key: {id:?}");
+        assert_eq!(id, RUNTIME_SINGLETON);
+    }
+    kernel.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the program's instance is made");
+    assert_eq!(held_id(&kernel), RUNTIME_SINGLETON, "control: the program's instance is keyed by its row too");
+    assert_eq!(kernel.records.state_count(), 2, "control: the two sessions' instances are two instances");
+}
+
+#[test]
+fn a_fork_holds_its_own_records_and_none_of_the_templates_instances() {
+    let template = kernel_with_program();
+    template.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
+    assert_eq!(template.records.state_count(), 1, "control: the template holds an instance");
+    let fork = fork_of(&template);
+    assert_eq!(fork.records.state_count(), 0, "the fork starts with the template's instances");
+    assert!(fork.get_state("NoteView", None).is_none());
+    fork.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the fork's instance is made");
+    assert_eq!(template.records.state_count(), 1, "the fork's instance went into the template's records");
+}
+
+#[test]
+fn the_evaluator_for_a_trait_reads_the_registrys_definition() {
     let kernel = kernel_with_program();
     let registry = kernel.registry.trait_definitions.read()["NoteView"].clone();
-    let state = kernel.state_manager.read().shared_trait("NoteView").expect("the state manager knows the trait");
-    assert!(Arc::ptr_eq(&registry, &state), "registration must hold one definition, not a copy per table");
+    let (_, definition) = kernel.evaluator_for("NoteView").expect("the registry knows the trait");
+    assert!(Arc::ptr_eq(&registry, &definition), "the step reads the one definition, not a copy");
+}
+
+#[test]
+fn control_the_evaluator_for_an_unregistered_trait_names_it() {
+    let error = kernel_with_program().evaluator_for("Elsewhere").expect_err("no such trait");
+    assert!(error.to_string().contains("Elsewhere"));
 }
 
 #[test]
@@ -105,16 +146,14 @@ fn control_an_unregistered_program_is_none() {
 }
 
 #[test]
-fn a_registered_inline_trait_is_the_schemas_own_body_shared_with_the_registry_and_the_state_manager() {
+fn a_registered_inline_trait_is_the_schemas_own_body_shared_with_the_registry() {
     let kernel = kernel_with_program();
     let schemas = kernel.registry.schemas.read();
     let orbital_core_base::schema::TraitReference::Inline(in_schema) = &schemas["Notes"].orbitals[0].traits[0] else {
         panic!("the fixture trait is inline");
     };
     let registry = kernel.registry.trait_definitions.read()["NoteView"].clone();
-    let state = kernel.state_manager.read().shared_trait("NoteView").expect("the state manager knows the trait");
     assert!(Arc::ptr_eq(in_schema, &registry), "the schema and the registry must share one body");
-    assert!(Arc::ptr_eq(&registry, &state), "the registry and the state manager must share one body");
 }
 
 #[test]

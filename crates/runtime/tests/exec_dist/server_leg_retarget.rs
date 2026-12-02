@@ -617,3 +617,55 @@ fn control_a_listener_with_no_row_of_its_own_adds_no_carried_row() {
     assert_eq!(d.server_legs.len(), 1);
     assert_eq!(carried_title(&d, "NoteEdit"), None);
 }
+
+fn saver(name: &str) -> Json {
+    json!({
+        "name": name, "linkedEntity": "Note", "dispatch": "client",
+        "stateMachine": {
+            "states": [{ "name": "ready", "isInitial": true }],
+            "transitions": [{ "from": "ready", "to": "ready", "event": "SAVE", "effects": persist_update_of_payload() }]
+        }
+    })
+}
+
+fn persist_update_of_payload() -> Json {
+    json!([["persist", "update", "Note", "@payload.id", { "title": "x" }]])
+}
+
+fn client_with_collector(schema: OrbitalSchema) -> (RuntimeKernel, Arc<ServerLegCollector>) {
+    let collector = Arc::new(ServerLegCollector::new());
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Client,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector.clone() as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+    );
+    kernel.register_schema(schema).unwrap();
+    (kernel, collector)
+}
+
+fn save_from_thread(kernel: RuntimeKernel, collector: Arc<ServerLegCollector>, trait_name: &'static str, times: usize) -> std::thread::JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        for _ in 0..times {
+            kernel.dispatch(trait_name, None, "SAVE", payload("n1")).unwrap();
+        }
+        collector.drain_attributed().1.into_iter().collect()
+    })
+}
+
+// Two kernels' units delegating at once on two threads are each attributed to their own trait.
+#[test]
+fn units_delegating_at_once_on_two_threads_are_attributed_to_their_own_traits() {
+    let (a, collect_a) = client_with_collector(schema(vec![saver("SaverA")]));
+    let (b, collect_b) = client_with_collector(schema(vec![saver("SaverB")]));
+    let first = save_from_thread(a, collect_a, "SaverA", 200);
+    let second = save_from_thread(b, collect_b, "SaverB", 200);
+    assert_eq!(first.join().unwrap(), vec!["SaverA".to_string()]);
+    assert_eq!(second.join().unwrap(), vec!["SaverB".to_string()]);
+}
+
+// Control: one unit alone is attributed to its trait.
+#[test]
+fn control_one_unit_delegating_is_attributed_to_its_trait() {
+    let (kernel, collector) = client_with_collector(schema(vec![saver("SaverA")]));
+    assert_eq!(save_from_thread(kernel, collector, "SaverA", 1).join().unwrap(), vec!["SaverA".to_string()]);
+}

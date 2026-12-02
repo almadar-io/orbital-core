@@ -723,3 +723,48 @@ fn edge_a_delivery_record_reads_as_its_serde_form_did() {
     }
     assert_eq!(super::DeliveryRecord::from_value(&value_of(serde_json::json!(["E"]))), None, "a delivery record is an object; a list is not one");
 }
+
+#[test]
+fn every_client_sendable_request_field_is_a_dispatch_key_or_declared_host_only() {
+    let every_field = serde_json::json!({
+        "event": "E", "eventId": "id", "payload": {}, "entityId": "e", "targetTrait": "T", "clientId": "c", "locale": "en", "tick": "t",
+        "sourceTrait": "S", "runTick": { "trait": "T", "tick": "t" }, "traits": [{ "trait": "T", "from": "idle" }], "entityByTrait": {},
+        "behavior": "b", "delivery": { "event": "E" }, "dispatchLog": { "prevEvents": [], "prevStates": [] }, "mount": [], "unmount": ["T"],
+        "route": "/r", "crumb": "c", "residence": "server", "framesSince": 1, "framesProtocol": 2, "heldPayload": 1,
+    });
+    let request: super::EventRequest = from_json_value(&every_field).expect("every field parses");
+    let super::EventRequest {
+        event: _, event_id: _, payload: _, entity_id: _, target_trait: _, client_id: _, locale: _, tick: _, source_trait: _, run_tick: _,
+        traits: _, entity_by_trait: _, behavior: _, delivery: _, dispatch_log: _, mount: _, unmount: _, route: _, crumb: _, residence: _,
+        frames_since: _, frames_protocol: _, held_payload: _,
+    } = super::EventRequest::default();
+    let wire = serde_json::to_value(&request).unwrap();
+    let sent: Vec<&String> = wire.as_object().unwrap().keys().collect();
+    assert_eq!(sent.len(), every_field.as_object().unwrap().len(), "a field the sample misses or the wire drops: {sent:?}");
+    let known: Vec<&str> = super::DISPATCH_REQUEST_KEYS.iter().copied().chain([super::DISPATCH_TRAITS_KEY]).chain(super::HOST_ONLY_REQUEST_KEYS).collect();
+    let unlisted: Vec<&&String> = sent.iter().filter(|key| !known.contains(&key.as_str())).collect();
+    assert!(unlisted.is_empty(), "request fields neither forwarded by program/dispatch nor declared host-only: {unlisted:?}");
+    assert!(
+        super::HOST_ONLY_REQUEST_KEYS.iter().all(|key| !super::DISPATCH_REQUEST_KEYS.contains(key)),
+        "control: a key is forwarded or host-only, not both"
+    );
+}
+
+#[test]
+fn a_dispatch_option_record_carries_the_frames_protocol_the_unmount_and_the_tick() {
+    let options = serde_json::json!({ "event": "$UNMOUNT", "unmount": ["T"], "framesProtocol": 2, "tick": "beat", "clientId": "c1" });
+    let request = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(options)).expect("parses");
+    assert_eq!(request.frames_protocol, 2);
+    assert_eq!(request.unmount, Some(vec!["T".to_string()]));
+    assert_eq!(request.tick.as_deref(), Some("beat"));
+    let bare = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(serde_json::json!({ "event": "SAVE" }))).expect("parses");
+    assert_eq!((bare.frames_protocol, bare.unmount, bare.tick), (0, None, None), "control: an option the request does not name stays absent");
+}
+
+#[test]
+fn a_response_stamps_the_hops_its_outcomes_ran_and_none_for_no_outcomes() {
+    let mut response = super::EventResponse::success("");
+    response.transitions = Some(Vec::new());
+    response.stamp_hops(&[]);
+    assert!(response.transitions.is_none(), "no step ran, no hop is listed");
+}

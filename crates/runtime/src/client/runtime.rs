@@ -76,7 +76,7 @@ pub struct RuntimeConfig {
 /// delegating to `crate::RuntimeKernel`.
 pub struct OrbitalClientRuntime {
     config: RuntimeConfig,
-    kernel: RuntimeKernel,
+    kernel: Arc<RuntimeKernel>,
 }
 
 impl OrbitalClientRuntime {
@@ -92,7 +92,7 @@ impl OrbitalClientRuntime {
         // `config` and are read directly by the client; only the execution
         // environment crosses into the kernel.
         let kernel_config = KernelConfig::for_environment(RuntimeEnvironment::Client);
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, entity_source, kernel_config);
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, entity_source, kernel_config).shared();
 
         Self { config, kernel }
     }

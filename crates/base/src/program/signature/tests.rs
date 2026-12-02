@@ -3778,3 +3778,32 @@ fn a_file_value_reads_its_declared_fields_and_refuses_others() {
     assert!(matches!(walk_path(&record, "file.nope"), Path::Missing), "control: a field the file shape does not declare");
     assert!(matches!(walk_path(&record, "file.url.x"), Path::Impossible), "control: past a scalar");
 }
+
+fn bounded(min: u32, max: u32, effect: bool) -> EmbeddedOperator {
+    from_json_value(&json!({
+        "category": "std-os",
+        "minArity": min,
+        "maxArity": max,
+        "params": [],
+        "returnType": "boolean",
+        "hasSideEffects": effect,
+    }))
+    .unwrap()
+}
+
+fn operands(items: serde_json::Value) -> Vec<SExpression> {
+    from_json_value::<SExpression>(&items).unwrap().as_array().unwrap().to_vec()
+}
+
+#[test]
+fn an_effects_trailing_options_record_is_never_an_operand() {
+    let effect = bounded(1, 2, true);
+    let effect = Signature::of(&effect);
+    assert_eq!(effect.arity_breach(&operands(json!(["a", "b", { "emit": {} }]))), None, "the record is no third operand");
+    assert_eq!(effect.arity_breach(&operands(json!(["a", "b", "c"]))), Some(2), "control: a third value operand breaks the most");
+    assert_eq!(effect.arity_breach(&operands(json!(["a", "b", "c", { "emit": {} }]))), Some(2), "control: the record does not hide a value operand");
+    assert_eq!(effect.arity_breach(&operands(json!([{ "emit": {} }]))), None, "the record still counts toward the least");
+    assert_eq!(effect.arity_breach(&operands(json!([]))), Some(1));
+    let pure = bounded(1, 2, false);
+    assert_eq!(Signature::of(&pure).arity_breach(&operands(json!(["a", "b", { "k": 1 }]))), Some(2), "control: a pure operator counts every operand");
+}

@@ -6,7 +6,6 @@ use super::owner_kernels::served_with;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::kernel::owners::DetachedScope;
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
@@ -14,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn unserved(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
-    Arc::new(crate::support::TestKernel::server().register(schema))
+    crate::support::TestKernel::server().register(schema).shared()
 }
 
 fn payload(value: serde_json::Value) -> Value {
@@ -132,6 +131,9 @@ fn ticket_desk() -> OrbitalSchema {
 
 fn race_for_the_ticket(kernel: &Arc<RuntimeKernel>, sessions: usize) -> usize {
     kernel.entity_source().create("Ticket", &payload(json!({ "id": "t1", "used": false }))).unwrap();
+    // The host's store honours conditional writes, as the embedded hosts declare for theirs: the take is one write it
+    // decides, never a read and a write other sessions can slip between.
+    kernel.set_write_capabilities("Ticket", orbital_core_runtime::row_query::WriteCapabilities::full());
     let runs: Vec<_> = (0..sessions)
         .map(|s| {
             let kernel = Arc::clone(kernel);
@@ -210,7 +212,7 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
     {
-        let _detached = DetachedScope::enter();
+        let _detached = kernel.enter_detached();
         kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
     }
     let held = schedule.await_parked(1);
@@ -218,7 +220,7 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     assert!(work.starts_with("scheduler-") && work.ends_with(":unit-begin"), "WORK is held on the row's scheduler: {held:?}");
     {
         // NEXT is sent while WORK is held inside its unit on the row's owner.
-        let _detached = DetachedScope::enter();
+        let _detached = kernel.enter_detached();
         kernel.dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     }
     schedule.allow(&work);
@@ -245,15 +247,16 @@ fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
     assert!(matches!(line_state(&hosted, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&hosted, None));
     let kernel = served_with(ordered_rows());
     {
-        let _detached = DetachedScope::enter();
+        let _detached = kernel.enter_detached();
         kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     }
     wait_for(&kernel, "f", "done");
     assert!(matches!(line_state(&kernel, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&kernel, None));
 }
 
-/// A session freed while its scheduler steps it is freed in that owner's turn: the running dispatch ends whole, the
-/// session is gone after, and the other sessions carry on.
+/// A session freed while its scheduler steps it is freed in that owner's turn: the running dispatch ends whole, a later
+/// message of the session is dropped with a named end (its messages are dropped once its end is asked for), the session
+/// is gone after, and the other sessions carry on.
 #[test]
 fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on() {
     let kernel = served_with(shared_counter());
@@ -266,7 +269,7 @@ fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || {
             let _viewer = kernel.enter_session("doomed");
-            (0..200).map(|_| kernel.dispatch("View", None, "HIT", payload(json!({}))).is_ok()).all(|ok| ok)
+            (0..200).map(|_| kernel.dispatch("View", None, "HIT", payload(json!({}))).map(|_| ()).map_err(|e| e.to_string())).collect::<Vec<_>>()
         })
     };
     let held = schedule.await_parked(1);
@@ -280,12 +283,17 @@ fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on
     schedule.run_free();
     freeing.join().unwrap();
     let ran = running.join().unwrap();
-    assert!(ran, "every dispatch of the freed session ended whole, none torn by the free");
+    assert_eq!(ran[0], Ok(()), "the dispatch in hand when the free landed ended whole, never torn by the free");
+    let ended_whole = ran.iter().filter(|result| result.is_ok()).count();
+    assert!(ran.iter().all(|result| result.as_ref().err().is_none_or(|why| why.contains("ended"))), "a message to the freed session was dropped with a named end, never torn: {ran:?}");
     kernel.free_session("doomed");
     until("the session's end ran", || !kernel.owner_work_in_flight());
     assert!(!kernel.frame_sessions().contains(&"doomed".to_string()), "the session is gone once freed");
     bump_from_sessions(&kernel, 2, 5);
-    assert_eq!(field(&kernel, None, "Counter", "count"), json!(210.0), "the shared owner kept every bump, the freed session's included, and other sessions carry on");
+    // The other sessions' ten bumps are all there; the freed session adds at most one per dispatch that ended whole (a
+    // delivery it sent after its end was asked is a message of an ended session and is dropped unrun), never more.
+    let count = field(&kernel, None, "Counter", "count").as_f64().expect("the shared counter holds a number");
+    assert!(count >= 10.0 && count <= (ended_whole + 10) as f64, "the shared owner lost another session's bump or counted a dropped dispatch: {count} of {ended_whole} whole dispatches plus 10");
 }
 
 

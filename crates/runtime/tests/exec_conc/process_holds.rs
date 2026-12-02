@@ -1,6 +1,6 @@
-//! EXEC-CONC-9b, P-058 slice 1: a message for a session kernel whose lane another dispatch holds is not taken from the mailbox; it
-//! waits there, holding no thread, until the lane's release wakes the mailbox, and the first runnable message in arrival
-//! order runs first. Order is decided by a controlled schedule; a bounded wait only says that something which must end
+//! EXEC-CONC-0/1, S9 (owner 2026-12-02): a kernel is no unit of exclusion. A process's own messages wait in its mailbox
+//! while one of them runs, yields or is parked on a host ask; the other processes placed on the same kernel run meanwhile,
+//! at the same time. Order is decided by a controlled schedule; a bounded wait only says that something which must end
 //! did end.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -41,15 +41,15 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 fn viewer_tables_are_empty(kernel: &RuntimeKernel) -> bool {
-    ["viewerDispatchesOpen", "viewerDispatchesQueued", "viewerSessionsDispatching", "sessionsWaitingOnCalls", "yieldedTurns"].iter().all(|name| table(kernel, name) == 0)
+    ["viewerDispatchesOpen", "viewerDispatchesQueued", "sessionsWaitingOnCalls", "yieldedTurns"].iter().all(|name| table(kernel, name) == 0)
 }
 
-/// One instance per viewer's session. `Probe`'s `PROBE` asks `os/getenv PROBE`, unkeyed: a dispatch a host drives keeps
-/// its kernel's lane until the host answers. `Chain`'s `GO` starts a chain of `n + 1` `STEP`s, each its own unit;
+/// One instance per viewer's session. `Probe`'s `PROBE` asks `os/getenv PROBE`, unkeyed: a dispatch a host drives holds
+/// its own process until the host answers. `Chain`'s `GO` starts a chain of `n + 1` `STEP`s, each its own unit;
 /// `SECOND` after the chain ends in `second`, before it ever started in `early`.
 fn program() -> OrbitalSchema {
     let event = |name: &str| json!({ "key": name, "name": name });
-    from_json_value(&json!({ "name": "lane-postponed", "typeContractVersion": 1, "orbitals": [{
+    from_json_value(&json!({ "name": "process-holds", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
@@ -100,7 +100,7 @@ fn served() -> Served {
 }
 
 /// `viewer`'s `PROBE` started on this thread as a host's thread starts a dispatch in place: it stops at its unkeyed ask,
-/// its session kernel's lane kept for it until [`release`].
+/// its session held for it until [`release`].
 fn hold(kernel: &Arc<RuntimeKernel>, viewer: &str) -> Progress<DispatchOutcomes> {
     let _viewer = kernel.enter_session(viewer);
     let held = kernel.start_dispatch("Probe", None, "PROBE", Value::Null, None, None).expect("PROBE started");
@@ -165,7 +165,7 @@ fn steps_of(outcomes: &DispatchOutcomes) -> Vec<Step> {
         .collect()
 }
 
-/// The same dispatch in `viewer`'s session on a kernel with no owners, its lane taken by the calling thread: the twin.
+/// The same dispatch in `viewer`'s session on a kernel with no owners, run by the calling thread: the twin.
 fn twin(viewer: &str, event: &str, body: serde_json::Value) -> Vec<Step> {
     let twin = crate::support::TestKernel::server().register(program());
     let _viewer = twin.enter_session(viewer);
@@ -203,93 +203,119 @@ fn offered(schedule: &Schedule, what: &str, accept: impl Fn(&str) -> bool) -> St
     }
 }
 
+/// The points of two kernels stopped inside units at once, every other stop (a lazy load) let pass on the way.
+fn two_inside_units(schedule: &Schedule) -> Vec<String> {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let parked = schedule.await_parked(2);
+        let inside: Vec<String> = parked.iter().filter(|point| point.ends_with(":unit-begin")).cloned().collect();
+        if inside.len() >= 2 {
+            return inside;
+        }
+        for point in parked.iter().filter(|point| !point.ends_with(":unit-begin")) {
+            schedule.allow(point);
+        }
+        assert!(Instant::now() < deadline, "never two units at once: {parked:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn label(pick: &str) -> String {
     pick.strip_prefix("pick:").expect("a pick point").to_string()
 }
 
-// P-058 slice 1: a host's thread keeps a session kernel's lane for a dispatch stopped at its unkeyed ask; ten other
-// sessions' dispatches for that kernel arrive. The turn the controlled schedule picks for the kernel's mailbox takes none
-// of them: none starts, none waits on the lane, and the mailbox goes idle holding all ten. The lane's release, after
-// that check, wakes the idle mailbox (no wake is lost), and all ten then answer in the order they arrived, each with the
-// outcomes of the same dispatch on a kernel with no owners.
+// S9f (owner 2026-12-02): a host's thread starts a dispatch that stops at its unkeyed ask. It holds only its own
+// process: ten other sessions' dispatches for the same session kernel run to their ends meanwhile, each with the outcomes
+// of the same dispatch on a kernel with no owners, and the parked one then goes on.
 #[test]
-fn dispatches_for_a_session_kernel_whose_lane_another_dispatch_keeps_wait_in_its_mailbox_not_on_the_lane() {
+fn a_session_parked_on_an_unkeyed_ask_holds_only_itself_so_ten_others_on_its_kernel_run_meanwhile() {
     let served = served();
     let viewers = viewers_with(&served.kernel, "held", 11);
     assert_eq!(viewers.len(), 11);
-    let owner = served.kernel.viewer_owner(&viewers[0]).unwrap();
     let held = hold(&served.kernel, &viewers[0]);
-    let schedule = Schedule::new();
-    schedule.pick_runnables();
-    served.kernel.follow_schedule(schedule.clone(), "program");
-    schedule.let_pass("program");
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
-    let begun: Vec<Receiver<Begun>> = viewers[1..]
-        .iter()
-        .enumerate()
-        .map(|(at, viewer)| {
-            let begun = begin(&served.kernel, viewer, "SECOND", serde_json::Value::Null, &started);
-            until("the dispatch is queued", || table(&served.kernel, "viewerDispatchesQueued") == (at + 1) as u64);
-            begun
-        })
-        .collect();
-    let pick = offered(&schedule, "the held kernel's mailbox", |_| true);
-    let held_label = label(&pick);
-    schedule.let_pass(&held_label);
-    schedule.allow(&pick);
-    let postponed = format!("{held_label}:mailbox-postponed");
-    until("the picked turn left all ten in the mailbox", || schedule.passed().contains(&postponed));
-    assert_eq!(owner.dispatches_waiting(), 0, "a dispatch waits on the held lane instead of in its mailbox");
-    assert_eq!(table(&served.kernel, "viewerDispatchesQueued"), 10, "a dispatch left the mailbox while the lane was held");
-    assert_eq!(table(&served.kernel, "viewerSessionsDispatching"), 0, "a dispatch started while the lane was held");
-    assert!(started.lock().unwrap().is_empty(), "a dispatch started while the lane was held");
-    assert!(!messages(&schedule).iter().any(|(on, what)| *on == held_label && what == "dispatch"), "a dispatch started on the held kernel: {:?}", messages(&schedule));
-    assert!(!schedule.await_parked(0).contains(&pick), "the idle mailbox was offered again while the lane was held");
-    assert_eq!(new_state(&release(&served.kernel, held), "Probe"), "idle");
-    offered(&schedule, "the held kernel's mailbox again, woken by the lane's release", |point| point == pick);
-    schedule.run_free();
-    for (viewer, begun) in viewers[1..].iter().zip(&begun) {
-        let outcomes = ended(begun, viewer);
+    for viewer in &viewers[1..] {
+        let begun = begin(&served.kernel, viewer, "SECOND", serde_json::Value::Null, &started);
+        let outcomes = ended(&begun, viewer);
         assert_eq!(new_state(&outcomes, "Chain"), "early", "{viewer}");
         assert_eq!(steps_of(&outcomes), twin(viewer, "SECOND", serde_json::Value::Null), "{viewer}'s outcomes differ from the twin's");
     }
-    let order = started.lock().unwrap().clone();
-    assert_eq!(order[..], viewers[1..], "the postponed dispatches did not start in arrival order");
-    assert_eq!(owner.dispatches_waiting(), 0);
+    assert_eq!(table(&served.kernel, "sessionsWaitingOnCalls"), 1, "the parked session does not hold its process");
+    assert_eq!(new_state(&release(&served.kernel, held), "Probe"), "idle");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
 
-// Slice 1, the other order: the lane is freed while the kernel's mailbox is already offered (between its offer and the
-// turn's check). The release adds no second offer, and the one picked turn finds the lane free and runs the dispatch.
+// Control: the parked session's own next message waits in its mailbox (selective receive) until the dispatch goes on, then
+// runs.
 #[test]
-fn a_lane_freed_between_the_mailbox_offer_and_its_turn_runs_the_dispatch_in_that_turn() {
+fn control_the_parked_sessions_own_next_message_waits_for_it() {
     let served = served();
-    let viewers = viewers_with(&served.kernel, "race", 2);
+    let viewers = viewers_with(&served.kernel, "own", 1);
     let held = hold(&served.kernel, &viewers[0]);
-    let schedule = Schedule::new();
-    schedule.pick_runnables();
-    served.kernel.follow_schedule(schedule.clone(), "program");
-    schedule.let_pass("program");
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
-    let one = begin(&served.kernel, &viewers[1], "SECOND", serde_json::Value::Null, &started);
-    until("the dispatch is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
-    let pick = offered(&schedule, "the kernel's mailbox", |_| true);
-    schedule.let_pass(&label(&pick));
+    let next = begin(&served.kernel, &viewers[0], "SECOND", serde_json::Value::Null, &started);
+    until("the message is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
+    assert!(next.recv_timeout(Duration::from_millis(300)).is_err(), "the parked session's own message ran while it was parked");
+    assert!(started.lock().unwrap().is_empty());
     release(&served.kernel, held);
-    schedule.allow(&pick);
-    assert_eq!(new_state(&ended(&one, "the dispatch"), "Chain"), "early");
+    assert_eq!(new_state(&ended(&next, "the session's own next message"), "Chain"), "early");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
-    assert_eq!(schedule.passed().iter().filter(|point| **point == pick).count(), 1, "the kernel's mailbox was offered twice: {:?}", schedule.passed());
 }
 
-// Slice 1 with P5-1b: a viewer's chain longer than a turn yields between turns and keeps its kernel's lane; ten other
-// sessions' dispatches for that kernel, arriving behind it, start only after the whole chain, in arrival order, and
-// none started inside it. Every outcome equals the same dispatch's on a kernel with no owners.
+// S9 red test (owner 2026-12-02): two sessions placed on one session kernel step at the same time. Both stop inside their
+// first unit under a controlled schedule, the same kernel's two stops at once; they ran one after the other while the
+// kernel took one dispatch at a time.
 #[test]
-fn a_long_chain_keeps_its_session_kernel_and_ten_other_sessions_answer_after_it_in_arrival_order() {
+fn two_sessions_on_one_kernel_step_at_the_same_time() {
     let served = served();
-    let viewers = viewers_with(&served.kernel, "chain", 11);
-    let owner = served.kernel.viewer_owner(&viewers[0]).unwrap();
+    let viewers = viewers_with(&served.kernel, "pair", 2);
+    assert_eq!(viewers.len(), 2);
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let started: Arc<Mutex<Vec<String>>> = Arc::default();
+    let first = begin(&served.kernel, &viewers[0], "SECOND", serde_json::Value::Null, &started);
+    let second = begin(&served.kernel, &viewers[1], "SECOND", serde_json::Value::Null, &started);
+    let parked = two_inside_units(&schedule);
+    assert_eq!(parked[0], parked[1], "the two sessions did not stop inside units of one kernel: {parked:?}");
+    schedule.run_free();
+    for (viewer, begun) in viewers.iter().zip([&first, &second]) {
+        let outcomes = ended(begun, viewer);
+        assert_eq!(steps_of(&outcomes), twin(viewer, "SECOND", serde_json::Value::Null), "{viewer}'s outcomes differ from the twin's");
+    }
+    until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+}
+
+// Control: one session's second message waits for its first. The first stops inside its unit; the second sits in the
+// session's mailbox, nothing else of the session stops, and once the schedule runs free both end in arrival order.
+#[test]
+fn control_a_sessions_second_message_waits_for_its_first() {
+    let served = served();
+    let viewers = viewers_with(&served.kernel, "serial", 1);
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let started: Arc<Mutex<Vec<String>>> = Arc::default();
+    let first = begin(&served.kernel, &viewers[0], "SECOND", serde_json::Value::Null, &started);
+    schedule.await_parked(1);
+    let second = begin(&served.kernel, &viewers[0], "SECOND", serde_json::Value::Null, &started);
+    until("the second message is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(schedule.await_parked(1).len(), 1, "the second message stopped inside a unit beside the first");
+    assert_eq!(started.lock().unwrap().len(), 1, "the second message started while the first stood inside its unit");
+    schedule.run_free();
+    assert_eq!(new_state(&ended(&first, "the first message"), "Chain"), "early");
+    assert_eq!(new_state(&ended(&second, "the second message"), "Chain"), "early");
+    assert_eq!(*started.lock().unwrap(), vec![viewers[0].clone(), viewers[0].clone()]);
+    until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+}
+
+// P5-1b with S9: a viewer's chain longer than a turn yields between turns. The session's own next message waits for the
+// whole chain, while another session's dispatch for the same kernel starts between the chain's turns. Every outcome equals
+// the same dispatch's on a kernel with no owners.
+#[test]
+fn a_long_chain_yields_to_another_session_on_its_kernel_and_holds_back_only_its_own_next_message() {
+    let served = served();
+    let viewers = viewers_with(&served.kernel, "chain", 2);
+    assert_eq!(viewers.len(), 2);
     let schedule = Schedule::new();
     schedule.pick_runnables();
     served.kernel.follow_schedule(schedule.clone(), "program");
@@ -297,53 +323,28 @@ fn a_long_chain_keeps_its_session_kernel_and_ten_other_sessions_answer_after_it_
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
     let chain = begin(&served.kernel, &viewers[0], "GO", json!({ "n": LONG }), &started);
     until("the chain is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
-    let begun: Vec<Receiver<Begun>> = viewers[1..]
-        .iter()
-        .enumerate()
-        .map(|(at, viewer)| {
-            let begun = begin(&served.kernel, viewer, "SECOND", serde_json::Value::Null, &started);
-            until("the dispatch is queued", || table(&served.kernel, "viewerDispatchesQueued") == (at + 2) as u64);
-            begun
-        })
-        .collect();
     let pick = offered(&schedule, "the chain's kernel's mailbox", |_| true);
     let chain_label = label(&pick);
+    schedule.allow(&pick);
+    until("the chain began", || started.lock().unwrap().len() == 1);
+    let other = begin(&served.kernel, &viewers[1], "SECOND", serde_json::Value::Null, &started);
+    until("the other session's dispatch is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
+    let own_next = begin(&served.kernel, &viewers[0], "SECOND", serde_json::Value::Null, &started);
+    until("the chain's own next message is queued", || table(&served.kernel, "viewerDispatchesQueued") == 2);
     schedule.run_free();
     let chained = ended(&chain, "the chain");
     assert_eq!(new_state(&chained, "Chain"), "finished");
     assert_eq!(steps_of(&chained), twin(&viewers[0], "GO", json!({ "n": LONG })), "the chain's outcomes differ from the twin's");
-    for (viewer, begun) in viewers[1..].iter().zip(&begun) {
-        let outcomes = ended(begun, viewer);
-        assert_eq!(steps_of(&outcomes), twin(viewer, "SECOND", serde_json::Value::Null), "{viewer}'s outcomes differ from the twin's");
-    }
-    assert_eq!(*started.lock().unwrap(), viewers, "the dispatches did not start in arrival order");
+    let others = ended(&other, "the other session's dispatch");
+    assert_eq!(steps_of(&others), twin(&viewers[1], "SECOND", serde_json::Value::Null), "the other session's outcomes differ from the twin's");
+    ended(&own_next, "the chain's own next message");
+    assert_eq!(*started.lock().unwrap(), vec![viewers[0].clone(), viewers[1].clone(), viewers[0].clone()], "the session's own next message did not wait for its chain, or the other session waited for it");
     let own: Vec<String> = messages(&schedule).into_iter().filter(|(on, _)| *on == chain_label).map(|(_, what)| what).collect();
     let continues = own.iter().filter(|what| what.starts_with("continue:")).count();
     assert!(continues >= 2, "a chain of {LONG} units yielded {continues} times: {own:?}");
     let last_continue = own.iter().rposition(|what| what.starts_with("continue:")).unwrap();
     assert_eq!(own[0], "dispatch", "{own:?}");
-    assert!(own[1..=last_continue].iter().all(|what| what.starts_with("continue:")), "another dispatch started inside the chain: {own:?}");
-    assert_eq!(own[last_continue + 1..].iter().filter(|what| *what == "dispatch").count(), 10, "{own:?}");
-    assert_eq!(owner.dispatches_waiting(), 0);
+    assert!(own[1..=last_continue].iter().any(|what| what == "dispatch"), "the other session's dispatch did not start between the chain's turns: {own:?}");
+    assert_eq!(own[last_continue + 1..].iter().filter(|what| *what == "dispatch").count(), 1, "the chain's own next message started before its chain ended: {own:?}");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
-}
-
-// Control: on a kernel with no owners nothing is a message: a second dispatch begun on another thread while a dispatch
-// keeps the lane waits its turn on the lane, as host threads still do on a served kernel, and runs once it is free.
-#[test]
-fn control_an_unserved_kernels_second_dispatch_waits_on_the_lane_and_runs_once_it_is_free() {
-    let kernel = Arc::new(crate::support::TestKernel::server().register(program()));
-    let held = hold(&kernel, "held");
-    let second = {
-        let kernel = Arc::clone(&kernel);
-        std::thread::spawn(move || {
-            let _viewer = kernel.enter_session("other");
-            kernel.dispatch("Chain", None, "SECOND", Value::Null).map(|outcomes| new_state(&outcomes, "Chain")).map_err(|e| e.to_string())
-        })
-    };
-    until("the second dispatch waits on the lane", || kernel.dispatches_waiting() == 1);
-    assert!(!second.is_finished(), "the second dispatch ran while the lane was kept");
-    release(&kernel, held);
-    assert_eq!(second.join().unwrap(), Ok("early".to_string()));
-    assert_eq!(kernel.dispatches_waiting(), 0);
 }

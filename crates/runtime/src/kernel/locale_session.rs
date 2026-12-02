@@ -8,17 +8,11 @@ use super::*;
 use crate::effects::frame_delta::FrameLocale;
 use orbital_core_base::viewer::is_locale_effect;
 
-/// The session key of the program session (ticks, boot, hooks).
-const PROGRAM_SESSION: &str = "";
 
 impl RuntimeKernel {
-    fn locale_session_key(&self) -> Arc<str> {
-        self.thread_session().unwrap_or_else(|| Arc::from(PROGRAM_SESSION))
-    }
-
     /// The locale this thread's session is bound to; `None` when none is bound and the request's locale applies.
     pub fn session_locale(&self) -> Option<Arc<str>> {
-        self.sessions.locales.read().get(&*self.locale_session_key()).cloned()
+        self.records.locale(&self.session_key()?)
     }
 
     /// The locale the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when no
@@ -31,7 +25,7 @@ impl RuntimeKernel {
 
     /// `session`'s bound locale as the table holds it now; `None` is the program session.
     pub(super) fn live_locale(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
-        self.sessions.locales.read().get(session.map_or(PROGRAM_SESSION, |session| &**session)).cloned()
+        self.records.locale(&table_key(session.map(|session| &**session))?)
     }
 
     /// The locale a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
@@ -44,15 +38,13 @@ impl RuntimeKernel {
 
     /// A client kernel takes the server's bound locale as its own.
     pub(super) fn mirror_locale(&self, locale: &FrameLocale) {
-        let session = self.locale_session_key().to_string();
+        let Some(session) = self.session_key() else {
+            return;
+        };
         if let Some(run) = self.run_identity() {
             run.commit_locale(&session, locale.code.as_deref().map(Arc::from));
         }
-        let mut locales = self.sessions.locales.write();
-        match &locale.code {
-            Some(code) => locales.insert(session, Arc::from(code.as_str())),
-            None => locales.remove(&session),
-        };
+        self.records.set_locale(&session, locale.code.as_deref().map(Arc::from));
     }
 
     /// `locale/set code { emit }`: a code the program declares in `locales` is bound to the session when the step
@@ -87,12 +79,15 @@ impl RuntimeKernel {
 
     /// End the step: its locale binding takes hold when `committed`, and is dropped otherwise.
     pub(super) fn settle_locale(&self, committed: bool) {
-        let change = self.step.locale_change.write().take();
+        let change = self.scratch().locale_change.write().take();
         if let (true, Some((session, code))) = (committed, change) {
+            let Ok(session) = SessionKey::from_record(&session) else {
+                return;
+            };
             if let Some(run) = self.run_identity() {
                 run.commit_locale(&session, Some(Arc::clone(&code)));
             }
-            self.sessions.locales.write().insert(session, code);
+            self.records.set_locale(&session, Some(code));
         }
     }
 
@@ -104,7 +99,8 @@ impl RuntimeKernel {
         if code.is_empty() || !self.i18n.read().locales.iter().any(|declared| *declared == code) {
             return Err(("undeclared-locale", format!("locale/set: `{code}` is not one of the program's `locales`")));
         }
-        *self.step.locale_change.write() = Some((self.locale_session_key().to_string(), Arc::from(code.as_str())));
+        let session = self.session_key().ok_or_else(|| ("reserved-session", "the session this step runs in has a reserved id".to_string()))?;
+        *self.scratch().locale_change.write() = Some((session.record().to_string(), Arc::from(code.as_str())));
         Ok(code)
     }
 }

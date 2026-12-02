@@ -1,7 +1,6 @@
 use super::super::args::bytes_value;
 use super::super::{OsHandles, OsHost};
 use super::*;
-use orbital_core_base::secret::Secret;
 use orbital_core_base::os::OsErrorKind;
 use orbital_core_base::os_grants::{FsGrant, FsMode, OsGrants};
 use orbital_core_base::value::ValueMap;

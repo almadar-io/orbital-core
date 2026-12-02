@@ -45,6 +45,13 @@ impl Life {
     }
 }
 
+/// What a session's end needs to delete the entity rows of the keyed rows only it held.
+pub(super) struct RowEntities {
+    source: Arc<dyn crate::entity_source::EntitySource>,
+    listeners: Arc<ListenerManager>,
+    definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>>,
+}
+
 /// Every client session's lifetime, and what freeing one drops.
 pub(super) struct SessionLives {
     lives: Mutex<HashMap<String, Life>>,
@@ -53,7 +60,8 @@ pub(super) struct SessionLives {
     guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
     mounts: Arc<RwLock<mount_ledger::MountLedger>>,
     views: Arc<view_record::ViewRecords>,
-    tables: dispatch_scope::SessionTables,
+    tables: dispatch_scope::InstanceTables,
+    rows: std::sync::OnceLock<RowEntities>,
     ended: Arc<RwLock<HashMap<String, EndedSession>>>,
     /// Rows an ended session left waiting on a keyed ask, until the mount that revives it reads them.
     left_waiting: Mutex<HashSet<(String, String)>>,
@@ -61,12 +69,39 @@ pub(super) struct SessionLives {
     program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     /// Sessions whose end was asked for and has not run yet: its message waits for the session's scheduler's turn.
     ending: Mutex<HashSet<String>>,
-    /// Who each thread's run steps as while the thread drives it (EXEC-FIELD-3).
-    pub(super) run_identities: super::identity_session::RunIdentities,
     /// Who each keyed ask of a parked dispatch was made as, from its park to its resume (EXEC-FIELD-3).
     pub(super) ask_identities: super::identity_session::AskIdentities,
     /// The deferred asks a dropped parked dispatch ended, whose late answers are refused.
-    pub(super) dropped_asks: super::identity_session::DroppedAsks,
+    pub(super) ask_calls: super::identity_session::AskCalls,
+}
+
+/// One drop step of a session's end, a panic in it logged and contained so the steps after it still run (EXEC-DIST-9).
+fn contain_end_step<R>(session: &str, step: &str, work: impl FnOnce() -> R) -> Option<R> {
+    match super::owners::contained(work) {
+        Ok(done) => Some(done),
+        Err(cause) => {
+            tracing::error!(session, step, cause = %cause, "kernel: a step of a session's end panicked; the rest of the end went on");
+            None
+        }
+    }
+}
+
+impl RowEntities {
+    /// Delete the entity row of each keyed `(trait, row)` that no instance of the trait holds now.
+    fn delete_unheld(&self, records: &dispatch_scope::ProcessRecords, rows: &[(String, String)]) {
+        for (trait_name, row) in rows {
+            if row == RUNTIME_SINGLETON || !self.listeners.is_keyed(trait_name) {
+                continue;
+            }
+            if records.row_held_by_another_record(trait_name, row, None) {
+                continue;
+            }
+            let entity_type = self.definitions.read().get(trait_name).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| trait_name.clone());
+            if let Err(error) = self.source.delete(&entity_type, row) {
+                tracing::warn!(trait_name, row, error, "kernel: a keyed row's entity row could not be deleted when its last session ended");
+            }
+        }
+    }
 }
 
 impl SessionLives {
@@ -74,14 +109,37 @@ impl SessionLives {
         guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
         mounts: Arc<RwLock<mount_ledger::MountLedger>>,
         views: Arc<view_record::ViewRecords>,
-        tables: dispatch_scope::SessionTables,
+        tables: dispatch_scope::InstanceTables,
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, ended, left_waiting: Mutex::new(HashSet::new()), program, ending: Mutex::new(HashSet::new()), run_identities: Arc::default(), ask_identities: Arc::default(), dropped_asks: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, left_waiting: Mutex::new(HashSet::new()), program, ending: Mutex::new(HashSet::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
-    /// Whether `session`'s end was asked for and has not run yet.
+    /// Link guest `handle` to the process that opened it; a program-wide guest (`None`) is linked to the program.
+    pub(super) fn link_guest(&self, opener: Option<&str>, handle: &str) {
+        if let Some(owner) = Self::owner(opener) {
+            self.tables.records.link_guest(&owner, handle);
+        }
+    }
+
+    pub(super) fn unlink_guest(&self, opener: Option<&str>, handle: &str) {
+        if let Some(owner) = Self::owner(opener) {
+            self.tables.records.unlink_guest(&owner, handle);
+        }
+    }
+
+    fn owner(opener: Option<&str>) -> Option<dispatch_scope::ProcessKey> {
+        SessionKey::of(opener).ok().map(|session| dispatch_scope::ProcessKey::from(&session))
+    }
+
+    /// How many guest links every process holds.
+    #[cfg(test)]
+    pub(super) fn guest_link_count(&self) -> usize {
+        self.tables.records.guest_link_count()
+    }
+
+    /// Whether `session`'s end was asked for and has not finished running.
     pub(super) fn end_asked(&self, session: &str) -> bool {
         self.ending.lock().contains(session)
     }
@@ -89,11 +147,6 @@ impl SessionLives {
     /// The sessions whose end was asked for and has not run yet.
     pub(super) fn ending_count(&self) -> usize {
         self.ending.lock().len()
-    }
-
-    /// The threads driving a run now, each holding its run's identity.
-    pub(super) fn run_identity_count(&self) -> usize {
-        self.run_identities.read().len()
     }
 
     /// The keyed asks of parked dispatches holding the identity they were made as.
@@ -117,9 +170,10 @@ impl SessionLives {
     /// lifetime goes with it unless an open stream or a request of it must still find it; the last of those drops it.
     fn end_asked_for(&self, session: &str) -> bool {
         let mut lives = self.lives.lock();
-        let asked = self.ending.lock().remove(session);
+        let asked = self.ending.lock().contains(session);
         if asked {
             self.free(session);
+            self.ending.lock().remove(session);
             if lives.get(session).is_some_and(Life::unheld) {
                 lives.remove(session);
             }
@@ -130,26 +184,56 @@ impl SessionLives {
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it. A session
     /// freed again keeps every trait it held in its mark.
     pub(super) fn free(&self, session: &str) {
-        self.guests.write().retain(|name, guest| {
-            let ends = guest.opener_session.as_deref() == Some(session);
-            if ends {
-                guest.kernel.end_reply_waits(name);
+        self.end(session, true);
+    }
+
+    /// End `session`, every path alike (EXEC-DIST-9): the guests it opened, its view record, its instances, frames and
+    /// timers, its mount ledger entry, the entity row of each keyed row no other session holds (EXEC-STEP-1b), and
+    /// the host's work for it. `mark`: leave the ended mark a later request is refused by; a scratch id is never
+    /// reused, so it needs none.
+    pub(super) fn end(&self, session: &str, mark: bool) {
+        let key = match SessionKey::viewer(session) {
+            Ok(key) => key,
+            Err(reserved) => {
+                tracing::error!(session = %reserved.0, "kernel: a reserved session id was asked to end; the program session is never ended");
+                return;
             }
-            !ends
-        });
-        let (mut held, waiting) = dispatch_scope::drop_session_instances(&self.tables, session);
-        self.left_waiting.lock().extend(waiting);
-        self.views.drop_session(session);
-        self.mounts.write().release(session);
-        let mut ended = self.ended.write();
-        if let Some(before) = ended.get(session) {
-            held.extend(before.iter().map(|name| name.to_string()));
+        };
+        // Ended first, so a message checked from here on is dropped rather than stepped into what goes next.
+        if mark {
+            self.ended.write().entry(session.to_string()).or_default();
         }
-        ended.insert(session.to_string(), held.into_iter().map(String::into_boxed_str).collect());
-        drop(ended);
+        contain_end_step(session, "guests", || {
+            let linked = self.tables.records.take_guest_links(dispatch_scope::KeyRef::of(&key));
+            for name in linked {
+                let closed = self.guests.write().remove(&name);
+                if let Some(guest) = closed {
+                    guest.kernel.end_reply_waits(&name);
+                }
+            }
+        });
+        contain_end_step(session, "view record", || self.views.drop_process(&key));
+        contain_end_step(session, "renders", || self.tables.renders.write().drop_process(&key));
+        let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key)).unwrap_or_default();
+        contain_end_step(session, "mounts", || self.mounts.write().release(&key));
+        if let Some(rows) = self.rows.get() {
+            contain_end_step(session, "entity rows", || rows.delete_unheld(&self.tables.records, &dropped.rows));
+        }
+        if mark {
+            contain_end_step(session, "ended mark", || {
+                self.left_waiting.lock().extend(dropped.waiting);
+                let mut held = dropped.held;
+                let mut ended = self.ended.write();
+                if let Some(before) = ended.get(session) {
+                    held.extend(before.iter().map(|name| name.to_string()));
+                }
+                ended.insert(session.to_string(), held.into_iter().map(String::into_boxed_str).collect());
+            });
+        }
+        contain_end_step(session, "dropped asks", || self.ask_calls.release_session(session));
         let pending = self.pending.read().clone();
         if let Some(pending) = pending {
-            pending.session_freed(session);
+            contain_end_step(session, "host work", || pending.session_freed(session));
         }
     }
 
@@ -224,7 +308,7 @@ impl SessionLives {
             ended.iter().map(|name| name.to_string()).collect()
         } else {
             if !mounting && !lives.get(client).is_some_and(|life| life.admitted) {
-                return Err(SessionEnded { session: client.to_string(), never_mounted: true });
+                return Err(SessionEnded { session: client.to_string(), never_mounted: true, reserved: false });
             }
             Default::default()
         };
@@ -285,13 +369,22 @@ pub enum RequestSession {
     /// The program session: the request names no client.
     Program,
     /// A scratch session of its own, dropped when the guard drops (a client request naming no client).
-    Scratch(SessionGuard),
+    Scratch(SessionEntry),
     /// The client's session, held active while the request runs. `restored`: when the request is a mount reviving an
     /// ended session, the traits whose state that session held; the mount's carried copy restores only those.
     Client { active: SessionActive, restored: std::collections::BTreeSet<String> },
 }
 
 impl RuntimeKernel {
+    /// Hand the session lives what an end needs from this kernel; the first kernel to ask binds it.
+    pub(super) fn bind_session_ends(&self) {
+        self.session_lives.rows.get_or_init(|| RowEntities {
+            source: Arc::clone(&self.entity_source),
+            listeners: Arc::clone(&self.listener_manager),
+            definitions: Arc::clone(&self.registry.trait_definitions),
+        });
+    }
+
     /// The host's report of work in flight per session, read before a quiet session is freed.
     pub fn set_session_pending(&self, pending: Arc<dyn SessionPending>) {
         #[cfg(feature = "wire-drivers")]
@@ -301,6 +394,7 @@ impl RuntimeKernel {
 
     /// `session` opened a live stream; the returned hold is the stream, and dropping it is its end.
     pub fn open_session_stream(&self, session: &str) -> SessionStream {
+        self.bind_session_ends();
         let mut lives = self.session_lives.lives.lock();
         let life = lives.entry(session.to_string()).or_default();
         life.streams += 1;
@@ -309,16 +403,20 @@ impl RuntimeKernel {
         SessionStream { lives: Arc::clone(&self.session_lives), session: session.to_string() }
     }
 
-    /// Admit a request into its session (EXEC-DIST-9): a request naming `client` runs in that client's session, held
+    /// Admit a request into its session (EXEC-DIST-19): a request naming `client` runs in that client's session, held
     /// active until the returned hold drops. `mounting` is [`Self::request_mounts`]: a mount sets the session up and
     /// revives an ended one; any other request to an ended session, or to one this kernel never set up, is refused.
     /// A request from a client (`wire`) naming none gets a scratch session; any other runs in the program session.
     pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
+        self.bind_session_ends();
         let Some(client) = client else {
             return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session()) } else { RequestSession::Program });
         };
-        if mounting && self.session_lives.end_asked(client) {
-            self.end_session_by_message(client);
+        if let Err(reserved) = SessionKey::viewer(client) {
+            return Err(SessionEnded::reserved(&reserved));
+        }
+        if mounting && self.session_lives.end_asked(client) && !self.end_session_by_message(client) {
+            return Err(SessionEnded::ended(client));
         }
         let restored = self.session_lives.admit(client, mounting)?;
         Ok(RequestSession::Client {
@@ -346,58 +444,72 @@ impl RuntimeKernel {
     }
 
     /// Run `session`'s asked-for end in its scheduler's turn (EXEC-DIST-9): the message its mailbox holds, or a mount that
-    /// must not overtake it. The turn is taken once no dispatch of the session waits on a call and the dispatch holding the
-    /// lane has ended, so the session's dispatch in hand ends first.
-    /// The end message `session`'s mailbox runs on this, its scheduler kernel: it takes the lane only if it is free now and
-    /// no dispatch of the session waits on a call, else answers `false` and is sent again; it never waits on the lane.
+    /// must not overtake it. The turn is taken once no dispatch of the session waits on a call, so the session's
+    /// dispatch in hand ends first.
+    /// The end message `session`'s mailbox runs on this, its scheduler kernel: it runs only if no dispatch of the session
+    /// waits on a call, else answers `false` and is sent again; it never waits.
     pub(super) fn end_session_now(&self, session: &str) -> bool {
-        let Some(_turn) = self.lane.try_enter() else { return false };
+        self.bind_session_ends();
         if self.session_waits_on_call(session) {
             return false;
         }
-        if self.session_lives.end_asked_for(session) {
-            self.forget_session_deadlines(session);
-        }
+        self.session_lives.end_asked_for(session);
         true
     }
 
     /// A host's thread waits for `session`'s asked-for end (P-058 L8, owner 2026-12-01): on a served kernel it is a message
-    /// to the session's scheduler run after the end already queued, the caller waiting on its reply; in place where a
-    /// viewer's dispatch would run in place, with no owners served, or when the message went unrun.
-    pub(super) fn end_session_by_message(&self, session: &str) {
-        if self.send_end_session_waited(session).is_some_and(|ended| ended.recv().is_ok()) {
-            return;
+    /// to the session's scheduler run after the end already queued, the caller waiting on its reply. Where no owners are
+    /// served it ends in place. Answers whether the end has run: a thread running a step on the session's kernel cannot wait
+    /// for a turn that needs it, so the end stays queued, nothing blocks, and the caller is refused.
+    pub(super) fn end_session_by_message(&self, session: &str) -> bool {
+        match self.send_end_session_waited(session) {
+            Some(ended) => {
+                if let Err(down) = ended.wait() {
+                    tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, session, down = %down, "a session's asked-for end did not run");
+                }
+            }
+            None if self.owners.get().is_none() => self.end_session_in_turn(session),
+            None => {}
         }
-        self.end_session_in_turn(session);
+        !self.session_lives.end_asked(session)
     }
 
     pub(super) fn end_session_in_turn(&self, session: &str) {
+        self.bind_session_ends();
         let owner = self.viewer_owner(session);
         let kernel = owner.as_deref().unwrap_or(self);
-        let _turn = kernel.enter_lane_for(None, Some(session)).ok();
-        if self.session_lives.end_asked_for(session) {
-            self.forget_session_deadlines(session);
+        if kernel.admit_entry().is_err() {
+            return;
         }
+        self.session_lives.end_asked_for(session);
     }
 }
 
-/// A request but a mount to a session that ended, or that this kernel never set up (EXEC-DIST-9, G-CROSS-706): both are
+/// A request but a mount to a session that ended, or that this kernel never set up (EXEC-DIST-19, G-CROSS-706): both are
 /// `SESSION_ENDED`; the text says which.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEnded {
     pub session: String,
     pub never_mounted: bool,
+    /// The id is the program session's or empty: no client may be admitted under it, so it was never a session.
+    pub reserved: bool,
 }
 
 impl SessionEnded {
     fn ended(session: &str) -> Self {
-        Self { session: session.to_string(), never_mounted: false }
+        Self { session: session.to_string(), never_mounted: false, reserved: false }
+    }
+
+    fn reserved(reserved: &orbital_core_base::session_key::ReservedSession) -> Self {
+        Self { session: reserved.0.clone(), never_mounted: false, reserved: true }
     }
 }
 
 impl std::fmt::Display for SessionEnded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.never_mounted {
+        if self.reserved {
+            write!(f, "{}", orbital_core_base::session_key::ReservedSession(self.session.clone()))
+        } else if self.never_mounted {
             write!(f, "session {} was never mounted here: mount first", self.session)
         } else {
             write!(f, "session {} ended: mount again with the frames the client holds", self.session)
@@ -436,7 +548,7 @@ mod tests {
     impl crate::kernel::owners::OwnerRunner for Idle {
         fn run_owned(&self, _: &RuntimeKernel, _: (&str, &str, &str), _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {}
         fn run_completion(&self, _: &RuntimeKernel, _: crate::kernel::owners::OwnerCompletion, _: bool) {}
-        fn completion_waits(&self, _: &str) -> bool {
+        fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
             false
         }
         fn run_store_pass(&self, _: &RuntimeKernel, _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
@@ -464,7 +576,7 @@ mod tests {
         }
     }
 
-    /// EXEC-CONC-10: a session whose stream drops while its scheduler holds its turn is freed in that turn, after it.
+    /// EXEC-CONC-10: a session whose stream drops while its own message is parked is freed once that message is given back.
     #[test]
     fn a_quiet_session_is_freed_in_its_schedulers_turn() {
         let kernel = program();
@@ -473,15 +585,38 @@ mod tests {
         let stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
-        let stepping = owner.lane.enter(None).unwrap();
+        let stepping = owner.hold_session_turn(Some("ana")).expect("a session kernel holds its session's turn");
         let freeing = std::thread::spawn(move || drop(stream));
-        until("the stream's end neither waited for the owner's turn nor freed", || freeing.is_finished() || owner.lane.waiting() == 1);
-        assert_eq!(kernel.armed_rows(), 1, "the quiet path freed the session while its scheduler held its turn");
+        until("the stream's end neither queued behind the session's turn nor freed", || freeing.is_finished() || !kernel.queued_session_ends("ana").is_empty());
+        assert_eq!(kernel.armed_rows(), 1, "the quiet path freed the session while its own message was parked");
         drop(stepping);
         until("the session's end ran in its scheduler's turn", || !kernel.owner_work_in_flight());
         freeing.join().unwrap();
-        assert!(kernel.session_ended("ana"), "the session is freed once its scheduler's turn ends");
+        assert!(kernel.session_ended("ana"), "the session is freed once its parked message is given back");
         assert_eq!(kernel.armed_rows(), 0);
+    }
+
+    /// G-CROSS-686: a host thread that runs a step on the session's scheduler kernel and mounts a session whose end is queued
+    /// is refused, never blocked and never run past the queued end; once the session's parked message is given back the end
+    /// runs and the mount revives the session.
+    #[test]
+    fn a_mount_from_a_thread_stepping_on_the_sessions_kernel_is_refused_and_the_end_stays_queued() {
+        let kernel = program();
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = Arc::new(Idle);
+        kernel.serve_owners(Arc::downgrade(&runner));
+        let _stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
+        let parked = owner.hold_session_turn(Some("ana")).expect("a session kernel holds its session's turn");
+        let stepping = owner.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));
+        kernel.free_session("ana");
+        assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the end is queued behind the session's parked message");
+        assert!(kernel.admit_request(Some("ana"), true, true).is_err(), "the mount ran past the queued end");
+        assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the refused mount dropped or ran the queued end");
+        drop(stepping);
+        drop(parked);
+        until("the queued end ran in its scheduler's turn", || !kernel.owner_work_in_flight() && kernel.queued_session_ends("ana").is_empty());
+        assert!(kernel.admit_request(Some("ana"), true, true).is_ok(), "the mount after the end was refused");
     }
 
     /// Control: with no owners served, the stream's end frees its quiet session at once.
@@ -585,7 +720,7 @@ mod tests {
         fn run_completion(&self, _: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _: bool) {
             self.failures.lock().push(format!("no completion was asked for, got one for {}", completion.key));
         }
-        fn completion_waits(&self, _: &str) -> bool {
+        fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
             false
         }
         fn run_store_pass(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {

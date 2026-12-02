@@ -4,10 +4,15 @@ use std::prelude::v1::*;
 
 use crate::schema::sexpr::SExpression;
 
+/// The path of a route: its query and fragment dropped. Every matcher here reads a route through it.
+fn route_path(route: &str) -> &str {
+    route.split(['?', '#']).next().unwrap_or("")
+}
+
 /// A concrete path matches a pattern when the segment counts agree and every pattern
-/// segment is either a `:param` or the same literal.
+/// segment is either a `:param` or the same literal; a query or fragment is ignored.
 pub fn path_matches_pattern(path: &str, pattern: &str) -> bool {
-    let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let path_parts: Vec<&str> = route_path(path).split('/').filter(|s| !s.is_empty()).collect();
     let pattern_parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     if path_parts.len() != pattern_parts.len() {
         return false;
@@ -50,8 +55,7 @@ pub fn best_path_match<'a>(path: &str, patterns: impl IntoIterator<Item = &'a st
 /// seed, EXEC-ENDPOINT-3): for each prefix, the pattern `best_path_match` picks, paired with the concrete prefix.
 /// A query or fragment is ignored; the root is not an ancestor entry.
 pub fn ancestor_matches<'a>(path: &str, patterns: &[&'a str]) -> Vec<(String, &'a str)> {
-    let clean = path.split(['?', '#']).next().unwrap_or("");
-    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let segments: Vec<&str> = route_path(path).split('/').filter(|s| !s.is_empty()).collect();
     (1..segments.len())
         .filter_map(|depth| {
             let prefix = format!("/{}", segments[..depth].join("/"));
@@ -63,7 +67,7 @@ pub fn ancestor_matches<'a>(path: &str, patterns: &[&'a str]) -> Vec<(String, &'
 /// The `:param` values `path` gives `pattern`, by name (none when it does not match); a query or fragment is ignored.
 pub fn route_params(pattern: &str, path: &str) -> Option<crate::value::ValueMap> {
     let route: Vec<&str> = pattern.trim_matches('/').split('/').collect();
-    let actual: Vec<&str> = path.split(['?', '#']).next().unwrap_or("").trim_matches('/').split('/').collect();
+    let actual: Vec<&str> = route_path(path).trim_matches('/').split('/').collect();
     if route.len() != actual.len() {
         return None;
     }
@@ -115,6 +119,15 @@ mod tests {
         assert_eq!(best_path_match("/notes", declared), Some("/notes"));
         assert_eq!(best_path_match("/other", declared), None);
         assert_eq!(best_path_match("/a/b", ["/a/:x", "/a/:y"]), Some("/a/:x"));
+    }
+
+    #[test]
+    fn route_precedence_best_match_ignores_a_query_or_fragment() {
+        let declared = ["/items/:id", "/items/new"];
+        assert_eq!(best_path_match("/items/new?x=1", declared), Some("/items/new"));
+        assert_eq!(best_path_match("/items/7#top", declared), Some("/items/:id"));
+        assert!(path_matches_pattern("/items/7?x=1", "/items/:id"));
+        assert!(!path_matches_pattern("/items?x=1/7", "/items/:id"));
     }
 
     #[test]

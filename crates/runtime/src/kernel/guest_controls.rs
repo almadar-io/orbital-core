@@ -46,13 +46,13 @@ impl RuntimeKernel {
         payload: &Value,
     ) -> Option<(String, Value)> {
         let (painter, control) = event.split_once('.')?;
-        if !self.renders.read().shows_guest_view(trait_name) {
+        if !self.renders.read().shows_guest_view(self.thread_session().as_deref(), trait_name) {
             return None;
         }
         let held = self
             .renders
             .read()
-            .shown(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON));
+            .shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON)));
         let (guest, deliver) = held
             .iter()
             .find_map(|(_, content)| guest_view_painting(content, painter))?;

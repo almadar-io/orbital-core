@@ -1,11 +1,26 @@
 //! Effects the host answers: access checks, random bytes, http, redis, os, beacons, on-device models, tabs and page facts.
 
 use super::*;
+use crate::entity_access::{plan_write, read_gate, Existing, ReadScope, ReadSite, WriteActor, WriteMode};
 
 impl RuntimeKernel {
-    /// `access-check`: the registered access policy's verdict on `row` for `identity`, through the one evaluator
-    /// fetch and persist enforce (`entity_access`); no host ask.
-    pub(super) fn run_access_check(&self, effect: &Effect) -> EffectResult {
+    /// The rows a host seeds into `entity_type`, made as a persist create makes them (EXEC-DATA-1): intrinsic fields
+    /// left out, declared stamps, `@now` defaults and literal defaults set on the kernel's clock where the row leaves
+    /// them blank. An entity the kernel does not know seeds its rows as they are.
+    pub(crate) fn new_rows(&self, entity_type: &str, rows: &[Value]) -> Vec<Value> {
+        let table = Arc::clone(&*self.registry.entity_policies.read());
+        let Some(policies) = table.get(entity_type) else {
+            return rows.to_vec();
+        };
+        let now = self.clock_now();
+        rows.iter()
+            .map(|row| crate::entity_access::prepare_new_row(policies, PersistOperation::Create, row, now, crate::entity_access::Blank::NullOrEmpty))
+            .collect()
+    }
+
+    /// `access-check`: the registered access policy's verdict on `row` for `identity`, through the one plan fetch and
+    /// persist enforce (`entity_access::plan_write`, `read_gate`); no host ask.
+    pub(super) fn run_access_check(&self, effect: &Effect, step: &BindingContext) -> EffectResult {
         let Effect::AccessCheck { request, .. } = effect else {
             return EffectResult::failed(
                 effect.clone(),
@@ -69,26 +84,32 @@ impl RuntimeKernel {
         };
         let allowed = match action {
             PersistOperation::Read => {
-                let mut rows = vec![row];
-                apply_read_access(&mut rows, policies.read.as_ref(), None, &viewer_ctx, entity);
-                !rows.is_empty()
+                let site = ReadSite { program_step: false, client_step: ReadSite::of(step).client_step };
+                match read_gate(Some(&policies), entity, site) {
+                    ReadScope::Refused(_) => false,
+                    scope => {
+                        let mut rows = vec![row];
+                        apply_read_access(&mut rows, scope.policy(), None, &viewer_ctx, entity);
+                        !rows.is_empty()
+                    }
+                }
             }
             write => {
-                let (policy, open) = match write {
-                    PersistOperation::Create => (policies.create.as_ref(), policies.create_anyone),
-                    PersistOperation::Update => (policies.update.as_ref(), policies.update_anyone),
-                    _ => (policies.delete.as_ref(), policies.delete_anyone),
+                // A null identity asks for the signed-out viewer: EXEC-FIELD-4 decides before its predicate, so the
+                // question is never the program's own step; `@create server` and the field rules read the step asking.
+                let actor = WriteActor {
+                    program_step: step.step_role().program_step,
+                    seed_writer: false,
+                    unbound: signed_out,
+                    roster: self.keeps_roster(),
+                    exempt_anonymous: false,
                 };
-                // A null identity asks for the signed-out viewer: EXEC-FIELD-4 decides before its predicate.
-                super::entity_access::check_anonymous_write(write, open, self.keeps_roster(), false, signed_out, entity).is_ok()
-                    && super::entity_access::check_mutation_access(
-                    write,
-                    &row,
-                    policy,
-                    &viewer_ctx,
-                    entity,
-                )
-                .is_ok()
+                let (data, existing) = match write {
+                    PersistOperation::Create => (row, Existing::Absent),
+                    PersistOperation::Update => (Value::object(ValueMap::default()), Existing::Check(&row)),
+                    _ => (Value::Null, Existing::Check(&row)),
+                };
+                plan_write(Some(&policies), entity, write, &data, existing, actor, WriteMode::Ask, &viewer_ctx).is_ok()
             }
         };
         EffectResult::executed_with_value(
@@ -114,7 +135,7 @@ impl RuntimeKernel {
                 )
             }
         };
-        match self.io.random(count) {
+        match self.step_io().random(count) {
             Ok(raw) => EffectResult::executed_with_value(
                 effect.clone(),
                 Value::object(ValueMap::from_iter([(
@@ -192,9 +213,9 @@ impl RuntimeKernel {
                     },
                 };
                 let answer = if status {
-                    self.io.credential_status(&slot.name, principal)
+                    self.step_io().credential_status(&slot.name, principal)
                 } else {
-                    self.io
+                    self.step_io()
                         .credential_forget(&slot.name, principal)
                         .map(|()| crate::credential_admin::CredentialStanding::of(false))
                 };
@@ -223,7 +244,7 @@ impl RuntimeKernel {
                     )
                 };
                 match crate::credential_admin::CredentialGrant::from_request(request, principal.as_deref())
-                    .and_then(|grant| self.io.credential_connect(grant))
+                    .and_then(|grant| self.step_io().credential_connect(grant))
                 {
                     Ok(standing) => EffectResult::executed_with_value(
                         effect.clone(),
@@ -243,7 +264,7 @@ impl RuntimeKernel {
                     op.name()
                 ))
             })
-            .and_then(|()| crate::credential_admin::ask(&self.io, *op, request))
+            .and_then(|()| crate::credential_admin::ask(&self.step_io(), *op, request))
             .and_then(|reply| self.with_declared(*op, reply))
             {
                 Ok(reply) => EffectResult::executed_with_value(effect.clone(), reply),
@@ -283,17 +304,7 @@ impl RuntimeKernel {
                 ),
             );
         }
-        let keyed = |payload: Value| match (key, payload) {
-            (Some(key), Value::Object(mut fields)) => {
-                fields.insert("key".into(), Value::string(key.to_string()));
-                Value::Object(fields)
-            }
-            (Some(key), other) => Value::object(ValueMap::from_iter([
-                ("value".into(), other),
-                ("key".into(), Value::String(key.to_string().into())),
-            ])),
-            (None, payload) => payload,
-        };
+        let shaped = |failed: bool, payload: Value| super::keyed(crate::resumable::CompletionKind::Os, failed, payload, key);
         let caller = ServiceCaller::of_user(&ctx.user);
         let principal = caller.as_ref().map(|caller| caller.principal.as_str());
         let (orbital, _) = self.caller_position();
@@ -306,7 +317,7 @@ impl RuntimeKernel {
             .or_else(|| self.ffi_os(*op, args, host_key, principal, orbital.as_deref()))
             .or_else(|| self.gpu_os(*op, args, host_key, principal, orbital.as_deref()))
             .or_else(|| self.tls_os(*op, args, host_key, principal, orbital.as_deref()))
-            .unwrap_or_else(|| self.io.os(*op, args, host_key, principal, orbital.as_deref()));
+            .unwrap_or_else(|| self.step_io().os(*op, args, host_key, principal, orbital.as_deref()));
         #[cfg(not(feature = "wire-drivers"))]
         let outcome = if let Some(outcome) = self.mem_os(*op, args, orbital.as_deref()) {
             outcome
@@ -319,14 +330,14 @@ impl RuntimeKernel {
         } else if op.is_kernel_owned() {
             Err(OsError::new(OsErrorKind::Unsupported, format!("{}: TLS is not built into this kernel", op.name())))
         } else {
-            self.io.os(*op, args, host_key, principal, orbital.as_deref())
+            self.step_io().os(*op, args, host_key, principal, orbital.as_deref())
         };
         match outcome {
-            Ok(payload) => EffectResult::executed_with_value(effect.clone(), keyed(payload)),
+            Ok(payload) => EffectResult::executed_with_value(effect.clone(), shaped(false, payload)),
             Err(error) => {
                 self.grants.denials.note(&error);
                 let mut result = os_failure(effect, &error);
-                result.return_value = result.return_value.take().map(keyed);
+                result.return_value = result.return_value.take().map(|failure| shaped(true, failure));
                 result
             }
         }
@@ -355,7 +366,7 @@ impl RuntimeKernel {
                         "browser/prompt: the text and the response schema must be text".to_string(),
                     );
                 };
-                match self.io.prompt(text, schema, key) {
+                match self.step_io().prompt(text, schema, key) {
                     Ok(reply) => EffectResult::executed_with_value(
                         effect.clone(),
                         keyed(key, Value::object(ValueMap::from_iter([
@@ -384,7 +395,7 @@ impl RuntimeKernel {
                                                     ]))),
                     );
                 }
-                match self.io.embed(&texts, key) {
+                match self.step_io().embed(&texts, key) {
                     Ok(vectors) => EffectResult::executed_with_value(
                         effect.clone(),
                         keyed(key, Value::object(ValueMap::from_iter([
@@ -452,7 +463,7 @@ impl RuntimeKernel {
             Ok(fields) => fields,
             Err(message) => return failed(&message),
         };
-        match self.io.page_facts(&fields) {
+        match self.step_io().page_facts(&fields) {
             Ok(facts) => {
                 use orbital_core_base::ir::effects::PageFactField;
                 let live = facts.available;

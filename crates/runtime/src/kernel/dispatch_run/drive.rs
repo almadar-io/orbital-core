@@ -1,28 +1,81 @@
-//! Driving a run straight through or resumably, and the seeds a store driver answers.
+//! Driving a run, and the seeds a store driver answers.
 
 use super::*;
 use crate::kernel::owners::ChildWait;
 
 impl RuntimeKernel {
-    /// Run every unit with the host's handlers answering at the I/O point: no suspension, no replay.
-    pub(super) fn run_straight_through(&self, mut run: DispatchRun) -> Result<DispatchOutcomes, KernelError> {
-        let _context = self.enter_context(&run.context);
-        let _cost = self.observed_cost_scope();
-        loop {
-            match self.unit(&mut run, false, false) {
-                Ok(Flow::More) => {}
-                Ok(Flow::Done) => {
-                    self.observe_dispatch(&run, None);
-                    self.rearm_deadlines(&run.outcomes);
-                    return Ok(std::mem::take(&mut run.outcomes));
-                }
-                Err(fault) => {
-                    let error = fault.into_kernel();
-                    self.observe_dispatch(&run, Some(error.to_string()));
-                    return Err(error);
-                }
-            }
+    /// The kernel a host's entry is sent to: this one when it is behind the `Arc` of [`RuntimeKernel::shared`] and no host
+    /// drives it.
+    pub(crate) fn entry_program(&self) -> Option<Arc<RuntimeKernel>> {
+        self.here_program()
+    }
+
+    /// Run the dispatch `start` begins to its end for a host's thread: a message to the program's mailbox, run in turns
+    /// bounded at [`crate::kernel::owners::UNITS_PER_TURN`] units by the calling-thread scheduler while this thread drains
+    /// until the reply lands; the kernel answers its asks itself. Only an entry that runs where it is (nested in a run, on
+    /// the seam, running a step on this kernel) is [`Self::run_nested`]. A kernel a host's own threads serve takes the same send and
+    /// waits on the reply.
+    pub(in crate::kernel) fn run_here(
+        &self,
+        start: impl FnOnce(&RuntimeKernel) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let (program, here) = match self.entry_program() {
+            Some(program) => (program, true),
+            None => match self.host_served_program() {
+                Some(program) => (program, false),
+                None => return self.run_nested(self.nested_run()?, || start(self)),
+            },
+        };
+        let sent: crate::kernel::viewer_dispatch::DispatchStart = {
+            let program = Arc::clone(&program);
+            let asked_at = *self.scratch().dispatch_now.read();
+            Box::new(move || {
+                let _stamp = asked_at.map(|now| program.hold_stamp(now));
+                start(&program)
+            })
+        };
+        match program.send_guest_dispatch(crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, None, sent), false) {
+            Ok(reply) if here => program.await_entry(reply).map_err(Self::kernel_error),
+            Ok(reply) => program.await_served_entry(reply).map_err(Self::kernel_error),
+            Err(dispatch) => self.run_nested(self.nested_run()?, dispatch.into_start()),
         }
+    }
+
+    /// Run `body`, one step of the program that ends with its value, as a message of the program's mailbox like
+    /// [`Self::run_here`] and give that value back: a process event, a tick, the first or last part of a client leg.
+    pub(in crate::kernel) fn run_entry<R: Send + 'static>(
+        &self,
+        body: impl FnOnce(&RuntimeKernel) -> Result<R, KernelError> + Send + 'static,
+    ) -> Result<R, KernelError> {
+        let slot: Arc<std::sync::Mutex<Option<R>>> = Arc::default();
+        let put = Arc::clone(&slot);
+        self.run_here(move |kernel| {
+            let value = body(kernel)?;
+            *put.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+            Ok(Progress::Done(Vec::new()))
+        })?;
+        let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
+    }
+
+    /// Run the dispatch `start` begins to its end on this thread, in place: only a dispatch nested in a run of its own
+    /// owner comes here. The kernel answers its asks itself, at the ask point where it can (a row, `os`, a plain service
+    /// call: answered and journaled, so the step is evaluated once) and between steps for the rest. It never parks on a
+    /// call or yields its turn.
+    pub(in crate::kernel) fn run_nested(
+        &self,
+        run: crate::kernel::owners::NestedRun,
+        start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let _nested = self.nest(&run);
+        let _now = self.answer_kernel_now();
+        let _in_place = crate::kernel::scheduler::TurnBudget::off();
+        let started = start().map_err(Self::kernel_error)?;
+        crate::resumable::drive_blocking(self, started, &|request| self.io.answer_here(request)).map_err(Self::kernel_error)
+    }
+
+    fn kernel_error(error: DispatchError) -> KernelError {
+        error.into_kernel()
     }
 
     /// Run units until the dispatch is done or one needs an answer the journal lacks.
@@ -52,7 +105,7 @@ impl RuntimeKernel {
             let _asker = (c.run.program || seed_program).then(|| self.enter_asker(asker));
             let _seam = c.run.program.then(|| self.enter_store_seam());
             let _program_step = (c.run.program || c.run.seed.as_ref().is_some_and(|seed| seed.program))
-                .then(crate::effects::executor::ProgramStepScope::enter);
+                .then(|| self.enter_program_step(true));
             // A store ask the asker's seed made is answered in that viewer's session (EXEC-DIST-9).
             let _for_asker = c
                 .run
@@ -119,6 +172,7 @@ impl RuntimeKernel {
                     None => match call.reply() {
                         Some(reply) => {
                             if let Some(error) = crate::kernel::store_park::driver_failure(&reply) {
+                                self.end_store_frame(call.key());
                                 self.observe_dispatch(&c.run, Some(error.to_string()));
                                 return Err(error);
                             }
@@ -174,15 +228,15 @@ impl RuntimeKernel {
             }
             // The step committed its transition when it suspended: the replay takes the state it left from this slot
             // while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256).
-            *self.suspended_commit.write() = c.run.provisional.take().and_then(|p| p.reach());
+            let outer_commit = std::mem::replace(&mut *self.scratch().suspended_commit.write(), c.run.provisional.take().and_then(|p| p.reach()));
             let journal = std::mem::take(&mut c.journal);
-            let (result, end) =
+            let (result, mut end) =
                 self.io
-                    .run_step_reading(journal, std::mem::take(&mut c.reads), || {
+                    .run_step_reading(journal, std::mem::take(&mut c.reads), |io| {
                         let _unit = crate::kernel::scheduler::TurnBudget::off();
-                        self.unit(&mut c.run, parks, child)
+                        self.unit(&mut c.run, parks, child, io)
                     });
-            let committed = self.suspended_commit.write().take();
+            let committed = std::mem::replace(&mut *self.scratch().suspended_commit.write(), outer_commit);
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
             match committed {
                 Some(commit) if suspended => c.run.provisional = Some(Box::new(self.park_commit(commit))),
@@ -193,6 +247,10 @@ impl RuntimeKernel {
             if let Some(diverged) = end.diverged {
                 self.observe_dispatch(&c.run, Some(diverged.to_string()));
                 return Err(DispatchError::Resume(diverged));
+            }
+            if !suspended {
+                c.journal = std::mem::take(&mut end.journal);
+                c.journal.clear();
             }
             if suspended {
                 if result.is_ok() {
@@ -236,7 +294,7 @@ impl RuntimeKernel {
             }
             match result {
                 // A scheduler turn that spent its budget ends at this unit boundary; the dispatch goes on as its owner's
-                // next turn, its worklist, visits, memory and lane in the continuation (P5-1b).
+                // next turn, its worklist, visits and memory in the continuation (P5-1b).
                 Ok(Flow::More) if crate::kernel::scheduler::spend_unit() => {
                     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                     self.schedule_note("turn-yield");
@@ -245,7 +303,8 @@ impl RuntimeKernel {
                 Ok(Flow::More) => {}
                 // The unit sent its delivery to another owner and parks until the reply, which its next unit applies (P5-4).
                 Err(Fault::Suspended) if c.run.parked_owner_call().is_some() => {
-                    return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                    let requests = c.run.parked_owner_call().map(|slot| self.callee_requests(slot)).unwrap_or_default();
+                    return Ok(Progress::Await { continuation: c, requests });
                 }
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
@@ -254,9 +313,9 @@ impl RuntimeKernel {
                     return Ok(Progress::Done(std::mem::take(&mut c.run.outcomes)));
                 }
                 Err(fault) => {
-                    let error = fault.into_kernel();
+                    let error = fault.into_dispatch();
                     self.observe_dispatch(&c.run, Some(error.to_string()));
-                    return Err(DispatchError::Kernel(error));
+                    return Err(error);
                 }
             }
         }
@@ -363,7 +422,7 @@ impl RuntimeKernel {
                     } else {
                         Value::Null
                     };
-                    match self.resolve_listen_key(key, &item.source_payload, user) {
+                    match self.resolve_listen_key(key, &item.trait_name, &item.source_payload, user) {
                         Ok(row) => Some(row),
                         Err(reason) => {
                             tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %item.trait_name, %reason, "keyed children: a row key did not resolve, one run");
@@ -517,22 +576,31 @@ impl RuntimeKernel {
         }
     }
 
-    /// Wait in place until the first of `waits` has its reply.
-    pub(crate) fn wait_for_a_child(waits: &[ChildWait]) {
-        let woken = Arc::new((orbital_core_base::sync::Mutex::new(false), orbital_core_base::sync::Condvar::new()));
-        let signal = Arc::clone(&woken);
-        Self::when_a_child_ready(
-            waits,
-            Box::new(move || {
-                *signal.0.lock() = true;
-                signal.1.notify_all();
-            }),
-        );
-        let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::Call);
-        let mut ready = woken.0.lock();
-        while !*ready {
-            woken.1.wait(&mut ready);
-        }
+    /// Wait until the first of `waits` has its reply, for a drive no turn can park (EXEC-CONC-2): the calling-thread
+    /// scheduler runs what is runnable meanwhile, a host's thread blocks, and a scheduler thread's drive is refused.
+    pub(crate) fn wait_for_a_child(&self, waits: &[ChildWait]) -> Result<(), KernelError> {
+        let ready = || {
+            waits.iter().any(|wait| match wait {
+                ChildWait::Store(call) => call.ready(),
+                ChildWait::Owner(slot) => slot.ready(),
+            })
+        };
+        let block = || {
+            let woken = Arc::new((orbital_core_base::sync::Mutex::new(false), orbital_core_base::sync::Condvar::new()));
+            let signal = Arc::clone(&woken);
+            Self::when_a_child_ready(
+                waits,
+                Box::new(move || {
+                    *signal.0.lock() = true;
+                    signal.1.notify_all();
+                }),
+            );
+            let mut ready = woken.0.lock();
+            while !*ready {
+                woken.1.wait(&mut ready);
+            }
+        };
+        crate::kernel::owners::OwnerPool::wait_in_place(self.owners.get().map(|pool| &**pool), "a run's wait on its children", ready, block)
     }
 
     /// Every registered seed not yet landed, each under a fresh ask key: a run writes them before its first step,
@@ -558,10 +626,7 @@ impl RuntimeKernel {
     /// ([`RuntimeKernel::send_driver_pass`]).
     pub(crate) fn store_leg(&self, ask: StoreAsk, driver: DispatchContinuation, seed: Option<String>, call: crate::kernel::store_park::StoreCall) -> StoreLeg {
         // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
-        {
-            let _detached = crate::kernel::owners::DetachedScope::enter();
-            driver.run.context.carry_detachment();
-        }
+        driver.run.context.carry_detached();
         match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone() }) {
             Ok(()) => StoreLeg { ask, driver: None, seed, call, frame: None },
             Err((pass, frame)) => StoreLeg { ask, driver: Some(pass.driver), seed, call, frame },
@@ -569,11 +634,11 @@ impl RuntimeKernel {
     }
 
     /// The first pass of a store ask's driver, run as its frame's message on the row kernel the frame's key chose, under
-    /// that kernel's lane: driven to its end with the host's answers, then the call lands with the driver's reply, parks
+    /// that kernel: driven to its end with the host's answers, then the call lands with the driver's reply, parks
     /// on the work it booked, or fails.
     pub(crate) fn run_driver_pass(&self, pass: crate::kernel::store_park::DriverPass, runner: &dyn crate::kernel::owners::OwnerRunner) {
         let crate::kernel::store_park::DriverPass { driver, call } = pass;
-        match self.lane.enter(None).map_err(DispatchError::from).and_then(|lane| self.drive_entry(lane, driver)) {
+        match self.admit_entry().map_err(DispatchError::from).and_then(|()| self.drive_entry(driver)) {
             Err(error) => self.finish_driver_pass(&call, Err(error)),
             Ok(progress) => runner.drive_store_pass(self, progress, crate::kernel::owners::PassCall(call)),
         }
@@ -701,7 +766,8 @@ impl RuntimeKernel {
         ));
         driver.seeds = Some(Default::default());
         driver.run.program = true;
-        self.store_ask_frames.write().insert(ask.key.clone());
+        driver.run.context.with_own_scratch();
+        self.open_store_ask_frame(&ask.key, target);
         Ok(driver)
     }
 
@@ -779,8 +845,7 @@ impl RuntimeKernel {
 
     /// The frame of store ask `key` ends: no step reads it as the ask's any more, and what it held goes (EXEC-STORE-4).
     pub(crate) fn end_store_frame(&self, key: &str) {
-        self.store_ask_frames.write().remove(key);
-        self.retire_store_ask(key);
+        self.exit_store_frame(key);
     }
 
     /// `Wrote(Ok)` when the driver confirmed the ensure, else `Wrote(Err)` with its message.

@@ -4,28 +4,19 @@
 
 use super::*;
 use super::resumable::DispatchOutcomes;
-use orbital_core_base::sync::Mutex;
-use std::collections::BTreeMap;
 
 /// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
 pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 
-/// The armed rows of every deadline tick: `(trait, tick)` to each [`ArmedRow`] and its due instant.
+/// How many times a deadline tick's `at` failed to evaluate; the armed rows are in each process's record.
 #[derive(Default)]
 pub(crate) struct Deadlines {
-    rows: Mutex<HashMap<(String, String), BTreeMap<ArmedRow, f64>>>,
-    /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
-    fired: Mutex<HashMap<(String, String, ArmedRow), f64>>,
+    instants_failed: std::sync::atomic::AtomicUsize,
 }
 
 impl Deadlines {
-    /// Forget the rows `session` armed and the instants they fired at, for whatever ends a session without a kernel.
-    pub(super) fn forget_session(&self, session: &str) {
-        let owned = |held: &Option<Arc<str>>| held.as_deref() == Some(session);
-        for armed in self.rows.lock().values_mut() {
-            armed.retain(|(held, _, _), _| !owned(held));
-        }
-        self.fired.lock().retain(|(_, _, (held, _, _)), _| !owned(held));
+    pub(super) fn note_instant_failed(&self) {
+        self.instants_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -61,29 +52,10 @@ impl RuntimeKernel {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };
-            let row: ArmedRow = (session, state_entity, entity_id);
+            let Some(key) = table_key(session.as_deref()) else { continue };
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
-                let mut due = self.row_deadline(&def, tick, &row.1, &row.2, now);
-                let fired_key = (def.name.clone(), tick.name.clone(), row.clone());
-                {
-                    let mut fired = self.deadlines.fired.lock();
-                    match (due, fired.get(&fired_key).copied()) {
-                        (Some(at), Some(last)) if at == last => due = None,
-                        _ => {
-                            fired.remove(&fired_key);
-                        }
-                    }
-                }
-                let mut rows = self.deadlines.rows.lock();
-                let armed = rows.entry((def.name.clone(), tick.name.clone())).or_default();
-                match due {
-                    Some(due) => {
-                        armed.insert(row.clone(), due);
-                    }
-                    None => {
-                        armed.remove(&row);
-                    }
-                }
+                let due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
+                self.records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
             }
         }
     }
@@ -98,12 +70,7 @@ impl RuntimeKernel {
         entity_id: &str,
         now: f64,
     ) -> Option<f64> {
-        let (current_state, entered_at) = {
-            let states = self.state_manager.read();
-            let key = self.state_key(Some(state_entity));
-            let state = states.get_state(&def.name, key.as_deref())?;
-            (state.current_state.clone(), state.entered_at)
-        };
+        let (current_state, entered_at) = self.with_held_state(&def.name, state_entity, |state| (state.current_state.clone(), state.entered_at))?;
         if tick.applies_to.as_ref().is_some_and(|states| !states.is_empty() && !states.contains(&current_state)) {
             return None;
         }
@@ -111,7 +78,7 @@ impl RuntimeKernel {
         let at = match &tick.at {
             Some(at) => {
                 let (ctx, _) = self.tick_context(def, &current_state, entity_id, now).ok()?;
-                Some(Self::instant_of(at, &ctx)?)
+                Some(self.instant_of(&def.name, &tick.name, at, &ctx)?)
             }
             None => None,
         };
@@ -122,54 +89,39 @@ impl RuntimeKernel {
     }
 
     pub(super) fn fired_rows(&self) -> usize {
-        self.deadlines.fired.lock().len()
+        self.records.fired_rows()
+    }
+
+    pub(super) fn failed_instants(&self) -> usize {
+        self.deadlines.instants_failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(super) fn armed_rows(&self) -> usize {
-        self.deadlines.rows.lock().values().map(BTreeMap::len).sum()
+        self.records.armed_rows()
     }
 
     /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
     /// instant, and a step re-arms it only for another instant.
     /// Answers the rows taken, each with the session that owns it, in row order.
     pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> Vec<ArmedRow> {
-        let now = self.clock_now();
-        let key = (trait_name.to_string(), tick_name.to_string());
-        let mut rows = self.deadlines.rows.lock();
-        let Some(armed) = rows.get_mut(&key) else { return Vec::new() };
-        let due: Vec<(ArmedRow, f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
-        let mut fired = self.deadlines.fired.lock();
-        let mut taken = Vec::with_capacity(due.len());
-        for (row, at) in due {
-            armed.remove(&row);
-            fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
-            taken.push(row);
-        }
+        let mut taken: Vec<ArmedRow> = self
+            .records
+            .take_due_deadlines(trait_name, tick_name, self.clock_now())
+            .into_iter()
+            .map(|(session, (state_entity, entity_id))| (session.viewer_arc().cloned(), state_entity, entity_id))
+            .collect();
+        taken.sort();
         taken
-    }
-
-    /// Forget the rows `session` armed and the instants they fired at: an ended session leaves no timer behind.
-    pub(super) fn forget_session_deadlines(&self, session: &str) {
-        self.deadlines.forget_session(session);
     }
 
     /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it
     /// runs an interval tick that is due, and the tick steps only its due rows.
     pub fn due_deadline_ticks(&self) -> Vec<(String, String)> {
-        let now = self.clock_now();
-        let rows = self.deadlines.rows.lock();
-        let mut due: Vec<(String, String)> = rows
-            .iter()
-            .filter(|(_, armed): &(&(String, String), &BTreeMap<ArmedRow, f64>)| armed.values().any(|at| *at <= now))
-            .map(|(key, _)| key.clone())
-            .collect();
-        due.sort();
-        due
+        self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
     }
 
     /// The earliest instant any armed row is due, epoch milliseconds: how long a host's tick driver may sleep.
     pub fn next_deadline_ms(&self) -> Option<f64> {
-        let rows = self.deadlines.rows.lock();
-        rows.values().flat_map(|armed: &BTreeMap<ArmedRow, f64>| armed.values().copied()).reduce(f64::min)
+        self.records.next_deadline()
     }
 }

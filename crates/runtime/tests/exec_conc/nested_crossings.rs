@@ -1,6 +1,6 @@
-//! EXEC-CONC-10 (owner 2026-12-01, "Refuse, Erlang's way"): on a kernel whose host serves owners, a dispatch nested in
-//! place that would step another owner's state is refused naming the edge, on the program's and a row kernel's lane as on
-//! a session kernel's; it steps nothing in place and no foreign step is counted. A kernel no host serves owners for runs
+//! EXEC-CONC-14 (owner 2026-12-01, "Refuse, Erlang's way"): on a kernel whose host serves owners, a dispatch nested in
+//! place that would step another owner's state is refused naming the edge, on the program's and a row kernel as on a
+//! session kernel; it steps nothing in place and no foreign step is counted. A kernel no host serves owners for runs
 //! the same nesting in place, as the one-kernel schedule always has.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -99,7 +99,7 @@ fn steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
 }
 
 /// `Outer`'s `ASK` driven to its end on this thread in the program session, its `call-service` answered in place by
-/// `Desk`'s `GO` to row `k1`, nested in the outer's held lane: the outer's end and what the nested `GO` came to.
+/// `Desk`'s `GO` to row `k1`, started beside the parked outer: the outer's end and what the nested `GO` came to.
 fn nested_go(kernel: &RuntimeKernel, other: &dyn Fn(&IoRequest) -> IoAnswer) -> (Result<(), String>, Option<Result<Vec<(String, String, String)>, String>>) {
     let nested = RefCell::new(None);
     let answer = |request: &IoRequest| match request {
@@ -120,11 +120,14 @@ fn line_state(kernel: &RuntimeKernel) -> Option<String> {
     kernel.get_state("Line", Some("k1")).map(|state| state.current_state)
 }
 
-// A dispatch nested in place on the program's kernel (a host answering an unkeyed ask by dispatching into the program)
-// whose cascade reaches a keyed row a row kernel owns is refused naming the trait, the row and both owners; the outer
-// dispatch ends, the row is never stepped, and no foreign step, nested step or held-lane fallback is counted.
+// A dispatch a host starts into the program's process while it answers that process's own parked dispatch in place
+// (S9f, owner 2026-12-02): a process runs one message at a time, so a raw host start into a held process is refused as
+// `ProcessBusy` (DISPATCH_REFUSED), never run beside the parked one. The outer dispatch ends whole, the refused dispatch
+// reached no row (the row stays idle), and no foreign step, nested step or held-lane fallback is counted (those keys
+// read 0). Nested crossings stay refused for a run under a `NestedRun` token (`owners.rs`,
+// `an_untokened_entry_on_a_stepping_thread_is_refused_and_a_tokened_nested_run_is_admitted`).
 #[test]
-fn a_dispatch_nested_on_the_program_kernel_reaching_a_keyed_row_is_refused_naming_the_edge() {
+fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answered_is_refused_as_busy() {
     let (kernel, answer, sink, _handles) = served();
     let _ = kernel.viewer_owner("warm");
     let before = alarms(&kernel);
@@ -135,14 +138,11 @@ fn a_dispatch_nested_on_the_program_kernel_reaching_a_keyed_row_is_refused_namin
     };
     assert_eq!(outer, Ok(()), "the outer dispatch did not end (nested: {nested:?})");
     match nested {
-        Some(Err(text)) => {
-            assert!(text.contains("nested in place on program"), "the nested dispatch did not fail as a nested crossing: {text}");
-            assert!(text.contains("trait Line row k1 owned by scheduler-"), "the refusal does not name the row and its owner: {text}");
-        }
-        other => panic!("the nested dispatch was not refused: {other:?}"),
+        Some(Err(refused)) => assert!(refused.contains("busy with a host-driven dispatch"), "the host's dispatch was refused for another reason: {refused}"),
+        other => panic!("the host's dispatch was not refused as busy: {other:?}"),
     }
-    assert_ne!(line_state(&kernel).as_deref(), Some("worked"), "the refused nested dispatch stepped the row");
-    assert_eq!(alarms(&kernel), before, "a refused nested crossing was counted as stepped in place");
+    assert_eq!(line_state(&kernel), None, "the refused dispatch reached the keyed row");
+    assert_eq!(alarms(&kernel), before, "a crossing was counted as stepped in place");
 }
 
 // Control: on a kernel no host serves owners for, the same nested dispatch steps the keyed row in place.

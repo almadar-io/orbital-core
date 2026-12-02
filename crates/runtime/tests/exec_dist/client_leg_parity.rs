@@ -6,7 +6,7 @@
 //! `client_legs/web-replay.json`, which the web shell's `client-leg-parity.test.ts` replays through `planDispatch`.
 //! `ORB_UPDATE_CLIENT_LEGS_GOLDEN=1` rewrites both files in place (any other value names the directory to write them
 //! to); the twin and the cases' own expectations are never rewritten. Each client sets its session up as a real one
-//! does (EXEC-DIST-9, G-CROSS-706): its first refused request mounts, and the retry follows.
+//! does (EXEC-DIST-19, G-CROSS-706): its first refused request mounts, and the retry follows.
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -589,8 +589,8 @@ struct HostBridge {
 }
 
 impl ServerBridge for HostBridge {
-    fn topology(&self) -> HostTopology {
-        self.topology
+    fn register(&self, _schema: &OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        Ok(self.topology)
     }
 
     fn send_event_with_options(

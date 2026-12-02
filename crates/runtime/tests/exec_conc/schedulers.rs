@@ -6,7 +6,6 @@ use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::os::{OsError, OsErrorKind};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::kernel::owners::DetachedScope;
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -28,7 +27,7 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 }
 
 fn detached(kernel: &RuntimeKernel, event: &str, key: &str) {
-    let _detached = DetachedScope::enter();
+    let _detached = kernel.enter_detached();
     kernel.dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
 }
 
@@ -155,9 +154,10 @@ fn two_rows_apart(kernel: &Arc<RuntimeKernel>) -> Option<(String, String)> {
     Some((first, second))
 }
 
-/// The owners whose mailbox messages ran under `schedule`, in the order they started.
+/// The owners whose deliveries ran under `schedule`, in the order they started: the program's own dispatch messages, one
+/// per host entry, are another process's and are left out.
 fn message_owners(schedule: &Schedule) -> Vec<String> {
-    schedule.passed().iter().filter(|point| point.contains(":message:")).map(|point| label_of(point)).collect()
+    schedule.passed().iter().filter(|point| point.contains(":message:deliver:")).map(|point| label_of(point)).collect()
 }
 
 // EXEC-CONC-9 (owner 2026-11-30 night, R2): one message per turn. Two owners each holding three messages, run by the one
@@ -200,6 +200,48 @@ fn control_under_a_picking_schedule_one_owners_messages_keep_their_order() {
     assert_eq!(line_state(&kernel, "y"), "both12");
 }
 
+/// The mailbox messages `schedule` recorded, in the order they started.
+fn messages(schedule: &Schedule) -> Vec<String> {
+    schedule.passed().into_iter().filter(|point| point.contains(":message:")).collect()
+}
+
+/// `SEND_PROBE` run to its end under `schedule`, every point passing: the program's dispatch and the delivery to a row,
+/// whose host ask a scheduler thread answers in place (a host answer is a value, not a message).
+fn probe_messages(schedule: &Arc<Schedule>) -> Vec<String> {
+    let kernel = served_with(rows_program());
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    detached(&kernel, "SEND_PROBE", "y");
+    until("the probe's delivery ran", || schedule.passed().iter().any(|point| point.contains(":message:deliver:Line:PROBE")) && !kernel.owner_work_in_flight());
+    messages(schedule)
+}
+
+// EXEC-CONC-2, EXEC-CONC-9: a controlled schedule is the scheduler with a picker. The same program records the same
+// messages on a picking schedule's one-slot scheduler (run-next and in-turn resumes on) as on the shared scheduler.
+#[test]
+fn a_picking_schedule_records_the_same_messages_as_the_shared_scheduler() {
+    let picking = Schedule::new();
+    picking.pick_runnables();
+    let on_picker = probe_messages(&picking);
+    let on_shared = probe_messages(&Schedule::new());
+    assert!(on_picker.iter().any(|point| point.contains(":message:deliver:Line:PROBE")), "the probe never reached its row: {on_picker:?}");
+    assert_eq!(on_picker, on_shared);
+}
+
+// Control: the picking schedule's mailboxes run on its own one-slot scheduler, not the process's.
+#[test]
+fn control_a_picking_schedules_messages_run_on_its_own_scheduler_thread() {
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    let (kernel, probed) = served_probing();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    detached(&kernel, "SEND_PROBE", "y");
+    until("the row's message asked its probe", || !probed.lock().unwrap().is_empty());
+    let thread = probed.lock().unwrap()[0].clone();
+    assert!(thread.starts_with("orb-sched-pick-"), "the row's message ran on `{thread}`");
+}
+
 // P5-1 compensation: more owners stopped inside a message at once than the scheduler has slots; each stopped thread is
 // compensated by a spare, so every one of them reaches its unit. Without compensation only as many as the slots would.
 #[test]
@@ -235,7 +277,7 @@ fn the_turns_report_carries_the_schedulers_rows() {
     let slots = table(&kernel, "schedulerSlots");
     assert!(slots >= 2 && table(&kernel, "schedulerThreads") >= slots, "slots {slots}, threads {}", table(&kernel, "schedulerThreads"));
     assert!(table(&kernel, "schedulerMessagesRun") >= 1);
-    for row in ["schedulerSpares", "schedulerRunQueue", "schedulerStolen", "schedulerSpareCapReached", "schedulerBlockedLane", "schedulerBlockedHostAsk", "schedulerBlockedCall"] {
+    for row in ["schedulerSpares", "schedulerRunQueue", "schedulerStolen", "schedulerSpareCapReached", "schedulerBlockedHostAsk", "schedulerBlockedCall"] {
         table(&kernel, row);
     }
     let tables = value_to_json(&kernel.tables_fact());
@@ -260,4 +302,26 @@ fn five_hundred_kernels_made_and_dropped_leave_no_threads_behind() {
     }
     let threads = table(&first, "schedulerThreads");
     assert!(threads <= slots + 256, "500 kernels left {threads} scheduler threads for {slots} slots");
+}
+
+// S9 ratchet (one way to wait): no wait inside the kernel holds a scheduler thread; only platform I/O (a host ask, a
+// socket write, an inbound answer, a controlled schedule's stop) may. The counts are process-wide and cumulative, so the
+// test reads them before and after its own work.
+#[test]
+fn no_in_kernel_wait_blocks_a_scheduler_thread() {
+    const FORBIDDEN: [&str; 5] = ["SessionTurn", "Call", "MountLineage", "AskingDispatch", "LazyLoad"];
+    let kernel = served_with(rows_program());
+    let ever = |kernel: &RuntimeKernel| FORBIDDEN.map(|kind| table(kernel, &format!("schedulerEverBlocked{kind}")));
+    let before = ever(&kernel);
+    let Some((a, b)) = two_rows_apart(&kernel) else {
+        eprintln!("skipped: one row kernel cannot hold two rows apart");
+        return;
+    };
+    for (event, row) in [("SEND_ONE", &a), ("SEND_TWO", &a), ("SEND_TWO", &b), ("SEND_ONE", &b), ("SEND_TICK", &a), ("SEND_PROBE", &b)] {
+        detached(&kernel, event, row);
+    }
+    until("every owner ran its messages", || !kernel.owner_work_in_flight());
+    let after = ever(&kernel);
+    let blocked: Vec<(&str, u64)> = FORBIDDEN.iter().zip(before.iter().zip(after.iter())).map(|(kind, (before, after))| (*kind, after - before)).filter(|(_, n)| *n > 0).collect();
+    assert!(blocked.is_empty(), "a scheduler thread blocked inside the kernel: {blocked:?}");
 }

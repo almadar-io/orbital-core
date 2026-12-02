@@ -159,9 +159,13 @@ fn server_read_fetch_errors(waivers: serde_json::Value, dispatch: Option<&str>) 
 }
 
 fn server_read_fetch_errors_on(waivers: serde_json::Value, dispatch: Option<&str>, pages: serde_json::Value) -> Vec<String> {
+    server_read_errors_on(serde_json::json!(["fetch", "Ticket", {}]), waivers, dispatch, pages)
+}
+
+fn server_read_errors_on(effect: serde_json::Value, waivers: serde_json::Value, dispatch: Option<&str>, pages: serde_json::Value) -> Vec<String> {
     let mut desk = serde_json::json!({ "name": "Desk", "linkedEntity": "Ticket",
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
-            "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket", {}]] }] } });
+            "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK", "effects": [effect] }] } });
     if let Some(mode) = dispatch {
         desk["dispatch"] = serde_json::json!(mode);
     }
@@ -191,6 +195,21 @@ fn g_std_218_a_client_run_trait_cannot_fetch_an_entity_only_the_server_reads() {
         let errors = server_read_fetch_errors(serde_json::json!({ "read_server": "looked up before a viewer exists" }), Some(mode));
         assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{mode}: {errors:?}");
     }
+}
+
+/// EXEC-FIELD-3: `@read server` is the read gate's rule, so a door other than `fetch` applies it too.
+#[test]
+fn g_std_218_a_client_run_trait_cannot_persist_read_an_entity_only_the_server_reads() {
+    let waiver = || serde_json::json!({ "read_server": "looked up before a viewer exists" });
+    let read = || serde_json::json!(["persist", "read", "Ticket", "t1"]);
+    for mode in ["client", "optimistic"] {
+        let errors = server_read_errors_on(read(), waiver(), Some(mode), serde_json::Value::Null);
+        assert!(errors.iter().any(|e| e.contains("declares `@read server`")), "{mode}: {errors:?}");
+    }
+    let server = server_read_errors_on(read(), waiver(), None, serde_json::Value::Null);
+    assert!(server.iter().all(|e| !e.contains("@read server")), "control, the server program's own trait reads it: {server:?}");
+    let open = server_read_errors_on(read(), serde_json::json!({ "read": "a public catalogue" }), Some("client"), serde_json::Value::Null);
+    assert!(open.iter().all(|e| !e.contains("@read server")), "control, an open-read waiver refuses nobody: {open:?}");
 }
 
 #[test]
@@ -261,7 +280,7 @@ fn exec_data_a_now_default_is_the_creating_steps_instant_for_any_field_name() {
 #[test]
 fn exec_data_1_a_seeded_instance_takes_the_seeding_instant_for_a_now_default() {
     let instances: Vec<orbital_core_base::schema::sexpr::SObject> =
-        from_json_value(&json!([{ "title": "fresh" }, { "title": "kept", "seenAt": "2020-01-01T00:00:00Z" }])).unwrap();
+        from_json_value(&json!([{ "title": "fresh" }, { "title": "kept", "seenAt": "2020-01-01T00:00:00Z" }, { "title": "set", "status": "closed" }])).unwrap();
     let now_ms = 1_792_972_800_000.0;
     let fields: Vec<orbital_core_base::schema::FieldDefinition> = from_json_value(&json!([
         { "name": "seenAt", "type": "datetime", "default": "@now" },
@@ -273,7 +292,42 @@ fn exec_data_1_a_seeded_instance_takes_the_seeding_instant_for_a_now_default() {
     assert_eq!(rows[0].get_path("seenAt"), Some(&Value::from("2026-10-26T00:00:00.000Z")), "absent is the seeding instant");
     assert_eq!(rows[0].get_path("day"), Some(&Value::from("2026-10-26")), "in the shape the field's type holds it");
     assert_eq!(rows[1].get_path("seenAt"), Some(&Value::from("2020-01-01T00:00:00Z")), "an authored value is kept");
-    assert_eq!(rows[0].get_path("status"), None, "control: a literal default is not the seeder's to apply");
+    assert_eq!(rows[0].get_path("status"), Some(&Value::from("open")), "a literal default is the seeder's to apply, as a create applies it");
+    assert_eq!(rows[2].get_path("status"), Some(&Value::from("closed")), "control: an authored value is kept");
+}
+
+fn seeded_note_kernel() -> orbital_core_runtime::embed::EmbeddedKernel {
+    let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&json!({
+        "name": "Notes",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "NotesOrbital",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" },
+                    { "name": "createdAt", "type": "datetime" },
+                    { "name": "status", "type": "string", "default": "open" }] },
+            "traits": [{ "name": "Reader", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] } }]
+        }]
+    }))
+    .unwrap();
+    orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap()
+}
+
+/// EXEC-DATA-1: a host seed makes its rows as a create makes them.
+#[test]
+fn exec_data_1_a_host_seed_stamps_the_row_and_applies_its_literal_defaults() {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let kernel = seeded_note_kernel();
+    let row = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
+    kernel
+        .seed("Note", vec![row(json!({ "id": "a", "title": "fresh" })), row(json!({ "id": "b", "title": "set", "createdAt": "2020-01-01T00:00:00Z", "status": "closed" }))])
+        .unwrap();
+    let stored = |id: &str| kernel.entities().read("Note", id).expect("seeded");
+    let stamp = stored("a").get_path("createdAt").and_then(Value::as_str).map(str::to_string).expect("a declared createdAt is stamped");
+    assert!(stamp.starts_with("20") && stamp.ends_with('Z') && stamp.contains('T'), "the kernel clock's instant as ISO text: {stamp}");
+    assert_eq!(stored("a").get_path("status"), Some(&Value::from("open")), "the literal default");
+    assert_eq!(stored("b").get_path("createdAt"), Some(&Value::from("2020-01-01T00:00:00Z")), "control: an authored stamp is kept");
+    assert_eq!(stored("b").get_path("status"), Some(&Value::from("closed")), "control: an authored value is kept");
 }
 
 fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::AtomicU64>) -> orbital_core_runtime::kernel::RuntimeKernel {

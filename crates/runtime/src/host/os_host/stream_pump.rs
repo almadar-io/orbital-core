@@ -30,11 +30,20 @@ struct Stream {
     done: bool,
 }
 
+impl Stream {
+    fn crash(&self) {
+        if self.completions.claim_current(&self.key, self.lease) {
+            self.completions.deliver(&self.key, &self.site, Err(OsError::new(OsErrorKind::Crashed, "the stream pump crashed too often and was given up on")));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pump {
     streams: Vec<Stream>,
     epoch: u64,
     signalled: bool,
+    given_up: bool,
 }
 
 pub(crate) struct StreamPump {
@@ -59,7 +68,8 @@ impl StreamPump {
             crash_rounds: std::sync::atomic::AtomicUsize::new(0),
         });
         let running = Arc::clone(&pump);
-        if let Err(error) = supervise::spawn(name, move || running.run()) {
+        let heard_by = Arc::clone(&pump);
+        if let Err(error) = supervise::spawn(name, move || running.run(), move || heard_by.give_up()) {
             tracing::error!(%error, "the stream pump could not start");
         }
         pump
@@ -70,8 +80,29 @@ impl StreamPump {
     }
 
     fn add(&self, stream: Stream) {
-        self.lock().streams.push(stream);
+        {
+            let mut pump = self.lock();
+            if pump.given_up {
+                drop(pump);
+                stream.crash();
+                return;
+            }
+            pump.streams.push(stream);
+        }
         self.wake_all();
+    }
+
+    /// The pump crashed too often and is given up on: every stream it holds, and any added later, ends with its asker
+    /// hearing `Crashed`.
+    fn give_up(&self) {
+        let streams = {
+            let mut pump = self.lock();
+            pump.given_up = true;
+            std::mem::take(&mut pump.streams)
+        };
+        for stream in streams {
+            stream.crash();
+        }
     }
 
     fn wake_all(&self) {
@@ -282,5 +313,57 @@ mod tests {
         stream(&pump, &completions, "healthy", one_item(3.0));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(("healthy".to_string(), Value::Number(3.0))));
         assert_eq!(supervise::thread_named(name).map(|t| t.restarts), Some(0), "a source's crash is its stream's, not the pump's");
+    }
+
+    struct Completes(Mutex<mpsc::Sender<(String, Result<Value, OsError>)>>);
+    impl OsCompletionSink for Completes {
+        fn complete(&self, _: &CallSite, key: &str, outcome: Result<Value, OsError>) {
+            let _ = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send((key.to_string(), outcome));
+        }
+        fn message(&self, _: &CallSite, key: &str, event: Value) {
+            let _ = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send((key.to_string(), Ok(event)));
+        }
+    }
+
+    fn completing() -> (Arc<Completions>, mpsc::Receiver<(String, Result<Value, OsError>)>) {
+        let completions = Arc::new(Completions::default());
+        let (tx, rx) = mpsc::channel();
+        completions.set_sink(Arc::new(Completes(Mutex::new(tx))));
+        (completions, rx)
+    }
+
+    // EXEC-DIST-9, EXEC-CALL-1: a pump given up on ends every open stream, its asker hearing `Crashed`.
+    #[test]
+    fn past_the_restart_limit_an_open_streams_asker_hears_crashed() {
+        let name = "stream-pump-test-give-up";
+        let pump = StreamPump::start(name.to_string());
+        let (completions, rx) = completing();
+        stream(&pump, &completions, "held", one_item(1.0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).map(|(k, _)| k), Ok("held".to_string()), "control: the stream pumped before the crashes");
+        pump.crash_rounds.store(supervise::MAX_RESTARTS + 1, std::sync::atomic::Ordering::SeqCst);
+        pump.wake_all();
+        let (key, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("the held stream's asker heard nothing");
+        assert_eq!(key, "held");
+        assert!(outcome.is_err_and(|error| error.kind == OsErrorKind::Crashed));
+        assert!(supervise::thread_named(name).is_some_and(|row| row.given_up));
+        stream(&pump, &completions, "late", one_item(2.0));
+        let (key, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("a stream opened on a given-up pump heard nothing");
+        assert_eq!(key, "late");
+        assert!(outcome.is_err_and(|error| error.kind == OsErrorKind::Crashed));
+    }
+
+    #[test]
+    fn control_under_the_restart_limit_the_pump_restarts_and_the_stream_goes_on() {
+        let name = "stream-pump-test-under-limit";
+        let pump = StreamPump::start(name.to_string());
+        let (completions, rx) = completing();
+        stream(&pump, &completions, "held", one_item(1.0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).map(|(k, _)| k), Ok("held".to_string()));
+        pump.crash_rounds.store(supervise::MAX_RESTARTS, std::sync::atomic::Ordering::SeqCst);
+        pump.wake_all();
+        stream(&pump, &completions, "after", one_item(2.0));
+        let (key, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("the restarted pump pumped nothing");
+        assert_eq!((key.as_str(), outcome.is_ok()), ("after", true), "the held stream's asker heard a failure while the pump was restarting");
+        assert!(supervise::thread_named(name).is_some_and(|row| !row.given_up && row.restarts == supervise::MAX_RESTARTS as u64));
     }
 }

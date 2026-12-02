@@ -26,7 +26,7 @@ impl DispatchView {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DispatchMemory {
     deliveries: HashMap<String, SharedLog<Arc<Value>>>,
     left: HashMap<String, SharedLog<String>>,

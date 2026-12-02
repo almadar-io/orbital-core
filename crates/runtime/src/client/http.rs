@@ -35,7 +35,7 @@ pub enum BridgeError {
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
 
-    /// The host freed this client's session (EXEC-DIST-9, `409 SESSION_ENDED`): a mount with the frames the client holds
+    /// The host freed this client's session (EXEC-DIST-19, `409 SESSION_ENDED`): a mount with the frames the client holds
     /// revives it (the web transport's `SessionEndedError`).
     #[error("Session ended: {0}")]
     SessionEnded(String),
@@ -209,7 +209,8 @@ fn read_frames(
 pub struct SyncServerBridge {
     base_url: String,
     bearer: Bearer,
-    topology: crate::client::bridge::HostTopology,
+    /// What the host declared in its `/register` answer; stateless until it has answered.
+    topology: std::sync::Arc<std::sync::RwLock<crate::client::bridge::HostTopology>>,
 }
 
 /// The bearer the native host holds for its viewer, shared by every clone of a bridge and read at each request, so a
@@ -226,11 +227,8 @@ fn refused(sent: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, 
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(status, response)) => {
             let body = response.into_string().unwrap_or_default();
-            let refusal: Option<serde_json::Value> = orbital_core_base::json_value::from_json_str(&body).ok();
-            let code = refusal.as_ref().and_then(|r| r.get("code")).and_then(serde_json::Value::as_str);
-            if status == 409 && code == Some("SESSION_ENDED") {
-                let error = refusal.as_ref().and_then(|r| r.get("error")).and_then(serde_json::Value::as_str).unwrap_or("the session ended");
-                return Err(BridgeError::SessionEnded(error.to_string()));
+            if let crate::client::refusal::HostRefusal::SessionEnded { reason } = crate::client::refusal::refusal_of_answer(status, &body) {
+                return Err(BridgeError::SessionEnded(reason));
             }
             error!(status, body = %body, "Server refused the event");
             Err(BridgeError::Server(format!("status {status}: {body}")))
@@ -257,14 +255,31 @@ impl SyncServerBridge {
         Self { base_url, bearer: Bearer::default(), topology: Default::default() }
     }
 
-    /// Declare whether the host at this url holds the circuit state (`orb serve` does).
-    pub fn with_topology(mut self, topology: crate::client::bridge::HostTopology) -> Self {
-        self.topology = topology;
-        self
+    /// What the host declared when [`Self::register`] last succeeded (stateless before it has).
+    pub fn topology(&self) -> crate::client::bridge::HostTopology {
+        self.topology.read().map(|held| *held).unwrap_or_default()
     }
 
-    pub fn topology(&self) -> crate::client::bridge::HostTopology {
-        self.topology
+    /// Post `schema` to the host's `/api/orbitals/register` and keep the topology its answer declares (the web
+    /// transport's `register`).
+    pub fn register(&self, schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<crate::client::bridge::HostTopology, BridgeError> {
+        let url = format!("{}/api/orbitals/register", self.base_url);
+        let sent = authorized(ureq::post(&url), &self.bearer).send_json(serde_json::json!({ "schema": schema }));
+        if let Err(ureq::Error::Status(status @ (404 | 405), _)) = &sent {
+            warn!(url = %url, status, "the host has no register route and declared no topology: its circuit state is carried on every leg");
+            return Ok(crate::client::bridge::HostTopology::CarriesCircuitState);
+        }
+        let answer: serde_json::Value = refused(sent)?
+            .into_json()
+            .map_err(|e| BridgeError::Parse(e.to_string()))?;
+        if answer.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+            return Err(BridgeError::Server(format!("register refused: {answer}")));
+        }
+        let declared = crate::client::bridge::HostTopology::from_register_answer(&answer).map_err(BridgeError::Parse)?;
+        if let Ok(mut held) = self.topology.write() {
+            *held = declared;
+        }
+        Ok(declared)
     }
 
     /// Hold `bearer` for every later request of this bridge and its clones; `None` sends none (signed out).
@@ -459,7 +474,6 @@ fn stream_once(
 #[derive(Debug, Default)]
 pub struct ServerBridgeBuilder {
     base_url: Option<String>,
-    topology: crate::client::bridge::HostTopology,
 }
 
 impl ServerBridgeBuilder {
@@ -474,12 +488,6 @@ impl ServerBridgeBuilder {
         self
     }
 
-    /// Declare whether the host holds the circuit state.
-    pub fn topology(mut self, topology: crate::client::bridge::HostTopology) -> Self {
-        self.topology = topology;
-        self
-    }
-
     /// Build the sync server bridge
     #[cfg(feature = "client-http")]
     pub fn build_sync(self) -> Result<SyncServerBridge, BridgeError> {
@@ -487,7 +495,7 @@ impl ServerBridgeBuilder {
             .base_url
             .ok_or_else(|| BridgeError::InvalidRequest("Server URL is required".to_string()))?;
 
-        Ok(SyncServerBridge { base_url, bearer: Bearer::default(), topology: self.topology })
+        Ok(SyncServerBridge { base_url, bearer: Bearer::default(), topology: Default::default() })
     }
 }
 
@@ -501,14 +509,91 @@ mod tests {
         assert_eq!(bridge.base_url, "http://localhost:3030");
     }
 
+    /// A host that answers every request with `answer` as JSON.
+    fn answering_host(answer: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let Ok(mut connection) = connection else { return };
+                let mut reader = BufReader::new(connection.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let _ = write!(connection, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+            }
+        });
+        url
+    }
+
+    fn program() -> orbital_core_base::schema::types::OrbitalSchema {
+        orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "shop", "typeContractVersion": 1, "orbitals": [{
+                "name": "Shop",
+                "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": []
+            }]
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn the_builder_keeps_the_declared_topology_and_a_bridge_declared_none_carries_the_state() {
+    fn a_bridge_takes_its_topology_from_the_hosts_register_answer() {
         use crate::client::bridge::HostTopology;
-        let held = ServerBridgeBuilder::new().url("http://localhost:3030").topology(HostTopology::HoldsCircuitState).build_sync().unwrap();
-        assert_eq!(held.topology(), HostTopology::HoldsCircuitState);
-        let declared = SyncServerBridge::new("http://localhost:3030").with_topology(HostTopology::HoldsCircuitState);
-        assert_eq!(declared.topology(), HostTopology::HoldsCircuitState);
-        assert_eq!(SyncServerBridge::new("http://localhost:3030").topology(), HostTopology::CarriesCircuitState);
+        let bridge = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"stateful"}"#));
+        assert_eq!(bridge.topology(), HostTopology::CarriesCircuitState, "nothing is declared before the host answers");
+        assert_eq!(bridge.register(&program()).unwrap(), HostTopology::HoldsCircuitState);
+        assert_eq!(bridge.topology(), HostTopology::HoldsCircuitState);
+        assert_eq!(bridge.clone().topology(), HostTopology::HoldsCircuitState, "a clone shares the one answer");
+    }
+
+    #[test]
+    fn control_a_host_that_declares_no_topology_or_a_stateless_one_is_carried_the_state() {
+        use crate::client::bridge::HostTopology;
+        for answer in [r#"{"success":true}"#, r#"{"success":true,"topology":"stateless"}"#] {
+            let bridge = SyncServerBridge::new(answering_host(answer));
+            assert_eq!(bridge.register(&program()).unwrap(), HostTopology::CarriesCircuitState);
+        }
+    }
+
+    #[test]
+    fn control_a_host_with_no_register_route_declares_nothing_and_keeps_carrying_the_state() {
+        use crate::client::bridge::HostTopology;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for connection in listener.incoming() {
+                let Ok(mut connection) = connection else { return };
+                let mut buffer = [0u8; 65536];
+                let _ = connection.read(&mut buffer);
+                let _ = write!(connection, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let bridge = SyncServerBridge::new(url);
+        assert_eq!(bridge.register(&program()).unwrap(), HostTopology::CarriesCircuitState);
+        assert_eq!(bridge.topology(), HostTopology::CarriesCircuitState);
+    }
+
+    #[test]
+    fn edge_a_host_that_refuses_the_program_or_names_an_unknown_topology_declares_nothing() {
+        use crate::client::bridge::HostTopology;
+        let refusing = SyncServerBridge::new(answering_host(r#"{"success":false,"error":"no"}"#));
+        assert!(matches!(refusing.register(&program()), Err(BridgeError::Server(_))));
+        let unknown = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"holds"}"#));
+        assert!(matches!(unknown.register(&program()), Err(BridgeError::Parse(_))));
+        assert_eq!(unknown.topology(), HostTopology::CarriesCircuitState);
     }
 
     #[test]

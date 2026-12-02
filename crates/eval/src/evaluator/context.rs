@@ -221,8 +221,41 @@ pub struct BindingContext {
     /// A local the scope reads at most once (a reduce accumulator its body reads once): the read moves it out,
     /// so a write to it (`array/append @acc …`) is in place instead of a copy of the whole accumulator.
     linear: Option<Arc<LinearLocal>>,
+    /// What kind of step this evaluation belongs to, for the effects that gate a read or a write on it.
+    step_role: StepRole,
     /// What the render slot being resolved kept from its last render's maps (EXEC-RENDER-9); `None` elsewhere.
     map_memo: Option<super::map_memo::SharedMapMemo>,
+}
+
+/// The run a step belongs to, as the write rule of a persist reads it (EXEC-FIELD-4).
+pub trait StepRun: Send + Sync + std::fmt::Debug {
+    /// Whether no identity is bound for the session the run steps for, so its `@user` is the anonymous viewer.
+    fn unbound(&self) -> bool;
+}
+
+/// The ledger of the step a context belongs to: the journal its asks to the host are recorded in. The kernel that minted it
+/// is the only one that reads it back.
+pub trait StepLedgerRef: Send + Sync + std::fmt::Debug {
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// What a step is, carried with the step's own context so that a nested step never reads its parent's: the program
+/// acting on no viewer's behalf (EXEC-IDENTITY-1, EXEC-FIELD-1), a guest's declared seed writer, a step that runs in
+/// the client, the run it steps in, and the ledger its asks are journaled in.
+#[derive(Debug, Clone, Default)]
+pub struct StepRole {
+    pub program_step: bool,
+    pub seed_writer: bool,
+    pub client_step: bool,
+    pub run: Option<Arc<dyn StepRun>>,
+    pub ledger: Option<Arc<dyn StepLedgerRef>>,
+}
+
+impl StepRole {
+    /// Whether the run this step belongs to has no identity bound; `false` when it belongs to no run.
+    pub fn run_unbound(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.unbound())
+    }
 }
 
 /// The locale an `i18n/*` read answers under, and the catalogs it reads.
@@ -605,8 +638,19 @@ impl BindingContext {
             kernel_mem: self.kernel_mem.clone(),
             kernel_introspect: self.kernel_introspect.clone(),
             linear: self.linear.clone(),
+            step_role: self.step_role.clone(),
             map_memo: self.map_memo.clone(),
         }
+    }
+
+    /// Give this evaluation the role of the step it belongs to.
+    pub fn set_step_role(&mut self, role: StepRole) -> &mut Self {
+        self.step_role = role;
+        self
+    }
+
+    pub fn step_role(&self) -> &StepRole {
+        &self.step_role
     }
 
     /// Resolve under `memo`: an `array/map` keeps what it makes per element there and answers from it.
@@ -672,7 +716,7 @@ use super::operators;
 
 mod builder;
 mod resolve;
-pub use builder::BindingContextBuilder;
+pub use builder::{BindingContextBuilder, StepFacts};
 
 #[cfg(test)]
 mod tests;

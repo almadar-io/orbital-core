@@ -21,7 +21,7 @@ use orbital_core_base::agent_ports::AgentPortFailure;
 use orbital_core_base::client_effect::ClientEffect;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::value_to_json;
-use orbital_core_base::os_grants::{covers, narrow_program_grants, union, KernelKind, OsGrants};
+use orbital_core_base::os_grants::{covers, narrow, narrow_program_egress, narrow_program_grants, union, KernelKind, OsGrants};
 use orbital_core_base::protocols::ProtocolSide;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::RwLock;
@@ -53,7 +53,7 @@ pub struct GuestSession {
     /// The host a hosted guest runs under (EXEC-CONC-7): its dispatches and mounts go through it.
     pub(crate) host: Option<Arc<dyn super::guest_hosting::GuestHost>>,
     pub(crate) grants: Option<OsGrants>,
-    /// The session that opened the guest; the guest ends with it (EXEC-CONC-7).
+    /// The session that opened the guest (`None`: the program): the guest ends with it and only it may address the guest (EXEC-CONC-7).
     pub(crate) opener_session: Option<String>,
     /// The opener's viewer runs the guest's `[client]` traits and mounts its pages; the guest answers its server legs.
     pub(crate) split: bool,
@@ -92,45 +92,11 @@ fn guest_ticks_now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// An unwatched guest's tick pass as a scheduler thread runs it (P-058 P5-2): one pass per turn, at most one queued or
-/// running; a pass that panics is dropped with a `crashed` error and later passes still run.
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-struct GuestTickRun {
-    handle: String,
-    host: Arc<dyn super::guest_hosting::GuestHost>,
-    pending: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl super::scheduler::Runnable for GuestTickRun {
-    fn turn(&self) -> super::scheduler::TurnEnd {
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::scheduler::note_message();
-            if let Err(error) = self.host.tick_pass() {
-                tracing::error!(guest = %self.handle, %error, "an unwatched guest's tick pass failed");
-            }
-            drop(self.host.take_host_dispatches());
-        }));
-        if ran.is_err() {
-            tracing::error!(guest = %self.handle, "crashed: an unwatched guest's tick pass panicked; it is dropped and later passes still run");
-        }
-        self.pending.store(false, std::sync::atomic::Ordering::Release);
-        super::scheduler::TurnEnd::Empty
-    }
-
-    fn label(&self) -> String {
-        format!("guest-ticks:{}", self.handle)
-    }
-
-    fn abandoned(&self) {
-        self.pending.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
 /// A served program's server ticks with no viewer, so a hosted split guest does too: its host fires every
 /// [`UNWATCHED_TICK_EVERY`] while no viewer's stream has ticked it for [`VIEWER_TICKS_FOR_MS`]. The timer thread only
-/// sends: the pass runs on a scheduler thread, a firing while one is queued or running is coalesced, and the paints and
-/// pushes no viewer is there to take are dropped. The timer ends once the guest is closed; it is supervised.
+/// sends: the pass is a message in the guest kernel's program mailbox, a firing while one is queued or running is
+/// coalesced, and the paints and pushes no viewer is there to take are dropped. The timer ends once the guest is closed;
+/// it is supervised.
 fn tick_while_unwatched(
     guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
     handle: String,
@@ -140,11 +106,7 @@ fn tick_while_unwatched(
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
         use crate::os_host::supervise::{self, Exit};
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        handle.hash(&mut hasher);
-        let home = usize::try_from(hasher.finish() % 1_000_003).unwrap_or_default();
-        let run = Arc::new(GuestTickRun { handle: handle.clone(), host, pending: std::sync::atomic::AtomicBool::new(false) });
+        let kernel = host.kernel();
         let spawned = supervise::spawn(format!("guest-ticks-{handle}"), move || loop {
             std::thread::sleep(UNWATCHED_TICK_EVERY);
             let Some(open) = guests.upgrade() else { return Exit::Done };
@@ -156,14 +118,10 @@ fn tick_while_unwatched(
             if last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS {
                 continue;
             }
-            if run.pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                continue;
+            if kernel.send_guest_tick_pass(&handle, &host) == super::owners::GuestTickSent::GivenUp {
+                return Exit::Done;
             }
-            let ready: super::scheduler::Ready = Arc::clone(&run) as super::scheduler::Ready;
-            if let Err(ready) = super::scheduler::Schedulers::shared().enqueue(ready, home) {
-                ready.turn();
-            }
-        });
+        }, supervise::host_unhealthy);
         if let Err(error) = spawned {
             tracing::error!(%error, "the unwatched-guest ticker could not start");
         }
@@ -234,6 +192,7 @@ struct GuestPrepare {
     keep_declared: bool,
     live: bool,
     opener_held: Option<OsGrants>,
+    opener_egress: Option<Vec<String>>,
     granted: Option<OsGrants>,
     withhold: Vec<GuestWithhold>,
 }
@@ -263,12 +222,21 @@ fn withhold_grants(grants: &mut OsGrants, withhold: &[GuestWithhold]) {
 }
 
 impl GuestPrepare {
+    /// The one way a guest keeps its declared grants and egress unnarrowed: `declared`, live, under an opener holding
+    /// `kernel: guest [declared]` (owner 2026-11-09).
+    fn keeps_declared_whole(&self) -> bool {
+        self.keep_declared && self.live && self.opener_held.as_ref().is_some_and(|held| held.kernel_allows(KernelKind::Declared, None))
+    }
+
     fn apply(&self, schema: &mut OrbitalSchema) {
         if self.mock {
             unbind_stores(schema);
         }
         if self.apply_grants {
             self.apply_grants(schema);
+        }
+        if let (Some(held), false) = (&self.opener_egress, self.keeps_declared_whole()) {
+            narrow_program_egress(schema, held);
         }
         if !self.withhold.is_empty() {
             if let Some(grants) = schema.os_grants.as_mut() {
@@ -283,23 +251,17 @@ impl GuestPrepare {
     }
 
     fn apply_grants(&self, schema: &mut OrbitalSchema) {
-        // A guest holds exactly the grants it was passed, plus with `declared` its own declared grants narrowed to the
-        // opener's: none when neither was asked, even under a host.
+        // A guest holds the grants it was passed and, with `declared`, its own declared grants, each narrowed to the
+        // opener's, whole when the opener holds `kernel: guest [declared]` and the guest is live: none when neither was
+        // asked, even under a host.
+        let passed = self.granted.as_ref().zip(self.opener_held.as_ref()).map(|(passed, held)| narrow(held, passed));
         match (self.keep_declared, &self.opener_held) {
-            (true, Some(held)) if self.live && held.kernel_allows(KernelKind::Declared, None) => {
-                let passed = self.granted.clone().unwrap_or_default();
-                schema.os_grants = Some(union(
-                    &passed,
-                    &schema.os_grants.clone().unwrap_or_default(),
-                ));
+            (true, Some(_)) if self.keeps_declared_whole() => {
+                schema.os_grants = Some(union(&passed.unwrap_or_default(), &schema.os_grants.clone().unwrap_or_default()));
             }
-            (true, Some(held)) => narrow_program_grants(
-                schema,
-                held,
-                self.granted.as_ref().unwrap_or(&OsGrants::default()),
-            ),
+            (true, Some(held)) => narrow_program_grants(schema, held, &passed.unwrap_or_default()),
             _ => {
-                schema.os_grants = self.granted.clone();
+                schema.os_grants = passed;
                 schema
                     .orbitals
                     .iter_mut()
@@ -719,16 +681,17 @@ fn guest_event_request(
     })
 }
 
-/// Admit `request` into its session as a host admits one (EXEC-DIST-9): a mount sets the session up or revives it and is
+/// Admit `request` into its session as a host admits one (EXEC-DIST-19): a mount sets the session up or revives it and is
 /// recorded in the mount ledger; any other request to a session this guest never set up, or that ended, is refused
 /// `SESSION_ENDED`, its reason also given as data.
 fn admit_guest_request(guest: &RuntimeKernel, request: &crate::effects::response::EventRequest) -> Result<impl Sized, AgentPortFailure> {
     let admitted = guest
-        .admit_request(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), false)
-        .map_err(|ended| AgentPortFailure {
-            error: format!("program/dispatch: SESSION_ENDED: {ended}"),
+        .admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), false)
+        .map_err(|refused| AgentPortFailure {
+            error: format!("program/dispatch: {}: {}", refused.code, refused.message),
             errors: vec![record(vec![
-                ("code", Value::string("SESSION_ENDED")),
+                ("code", Value::string(refused.code)),
+                ("status", Value::Int(i64::from(refused.status))),
                 ("trait", Value::string(request.target_trait.clone().unwrap_or_default())),
                 ("event", Value::string(request.event.clone())),
             ])],
@@ -762,13 +725,8 @@ fn run_guest_request(
     })
 }
 
-/// EXEC-FIELD-4: a guest step is never its opener's program step; the guest's own units say when it is the guest's program.
-fn guest_step_scope() -> crate::effects::executor::ProgramStepScope {
-    crate::effects::executor::ProgramStepScope::of(false)
-}
-
 /// A test-only served guest (`program/open { serve: true }`, P-058 parity): its owners are served in this process, the
-/// mailboxes of its owner kernels run on one picking thread in the order they became ready (the canonical schedule),
+/// mailboxes of its owner kernels run on its schedule's one-slot scheduler, picked by the one pick rule (the canonical schedule),
 /// every point passing and recorded, and its asks answered from its own rows as a guest with no host answers them. The
 /// answer is the runner, which the guest's session holds for its life.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -792,7 +750,7 @@ fn serve_guest(_guest: &Arc<RuntimeKernel>) -> Result<Arc<dyn std::any::Any + Se
     Err(failure("program/open: `serve` needs a host with threads to serve the guest's owners"))
 }
 
-/// One dispatch into a served guest, begun as a host's request thread begins one, on a thread of its own: sent to its
+/// One dispatch into a served guest, begun as a host's request thread begins one: sent to its
 /// owner's mailbox (the viewer's session kernel, else the program's, or the keyed row's) and run there by the guest's
 /// schedule; this thread waits for its result. A refused keyed delivery answers its reason as data, as in place.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -807,29 +765,18 @@ fn dispatch_served(
     for kernel in guest.program_kernels() {
         kernel.take_key_refusal();
     }
-    let (kernel, viewer) = (Arc::clone(guest), viewer.map(str::to_string));
-    let (trait_name, row, event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
-    let begun = std::thread::Builder::new().name("orb-guest-request".to_string()).spawn(move || {
-        let _viewer = viewer.as_deref().map(|name| kernel.enter_session(name));
-        let program = Arc::clone(&kernel);
-        let (start_trait, start_row, start_event) = (trait_name.clone(), row.clone(), event.clone());
-        let start: super::viewer_dispatch::DispatchStart =
-            Box::new(move || program.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
-        let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.clone(), None, None, start);
-        if let Some(row) = &row {
-            dispatch = dispatch.addressed_to(&trait_name, row);
-        }
-        let sent = if viewer.is_some() { kernel.send_viewer_dispatch(dispatch) } else { kernel.send_program_dispatch(dispatch) };
-        match sent {
-            Ok(reply) => reply.wait(),
-            Err(_) => Err(super::KernelError::Internal("a served guest's dispatch was answered back to run in place".to_string()).into()),
-        }
-    });
-    let ran = match begun {
-        Ok(thread) => thread
-            .join()
-            .unwrap_or_else(|_| Err(super::KernelError::Internal("a served guest's request thread panicked".to_string()).into())),
-        Err(error) => Err(super::KernelError::Internal(format!("a served guest's request thread could not start: {error}")).into()),
+    let _viewer = viewer.map(|name| guest.enter_session(name));
+    let program = Arc::clone(guest);
+    let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
+    let start: super::viewer_dispatch::DispatchStart =
+        Box::new(move || program.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, None, start);
+    if let Some(row) = row {
+        dispatch = dispatch.addressed_to(trait_name, row);
+    }
+    let ran = match guest.send_guest_dispatch(dispatch, false) {
+        Ok(reply) => reply.wait(),
+        Err(_) => Err(super::KernelError::Internal("a served guest's dispatch was answered back to run in place".to_string()).into()),
     };
     ran.map_err(|e| AgentPortFailure {
         error: format!("program/dispatch: {e}"),
@@ -969,6 +916,7 @@ fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> Result<(), 
                 "{op}: `rows` names {entity}, which the program does not declare"
             )));
         }
+        let list = guest.new_rows(entity, &list.iter().cloned().collect::<Vec<_>>());
         if let Some(misfit) = guest.rows_misfit(entity, list.iter()) {
             return Err(failure(format!(
                 "{op}: a seeded row does not fit: {misfit}"
@@ -1426,6 +1374,222 @@ fn mount_seeds(
     mounted.map_err(|e| failure(format!("{op}: mounting {}: {e}", route.unwrap_or_default())))
 }
 
+/// What `program/open` asked of a server guest, read once from its options: every option's refusal is here.
+struct GuestSpec {
+    budget: Option<u64>,
+    serve: bool,
+    path: Option<String>,
+    give_program: bool,
+    program_if_declared: bool,
+    split: bool,
+    mount: bool,
+    log_tags: Option<serde_json::Map<String, serde_json::Value>>,
+    draw_seed: Option<String>,
+    lolo: bool,
+    client_kernel: Option<(orbital_core_base::schema::DispatchKernel, Option<Value>)>,
+    seed_writer: Option<String>,
+    local: bool,
+    grants: Option<Value>,
+    arenas: Option<Value>,
+    keep_declared: bool,
+    withhold: Vec<GuestWithhold>,
+    integrations: GuestIntegrations,
+    cwd: Option<String>,
+    env: Vec<(String, Option<String>)>,
+    rows: Option<Value>,
+    route: Option<String>,
+}
+
+/// Which kind of guest `program/open` asked for.
+enum GuestOpen {
+    Client,
+    Server(Box<GuestSpec>),
+}
+
+fn invalid(message: &str) -> AgentPortFailure {
+    guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, message)
+}
+
+impl GuestSpec {
+    /// `options` of `program/open program`, or the first refusal. `test_hosts` is whether this kernel may open a served guest.
+    fn parse(program: &Value, options: Option<&ValueMap>, test_hosts: bool) -> Result<GuestOpen, AgentPortFailure> {
+        let get = |name: &str| options.and_then(|o| o.get(name));
+        let budget = match get("stepBudget") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(steps)) if *steps > 0 => Some(*steps as u64),
+            Some(Value::Number(steps)) if *steps > 0.0 && steps.fract() == 0.0 => Some(*steps as u64),
+            Some(_) => return Err(failure("program/open: `stepBudget` is a unit's step budget, a whole number above 0")),
+        };
+        let serve = match get("serve") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if test_hosts => true,
+            Some(Value::Bool(true)) => {
+                return Err(guest_refusal(
+                    orbital_core_base::os::OsErrorKind::Denied,
+                    "program/open: `serve` opens a test-only served guest, which only a replay kernel (program/step, as orb goldens runs it) may open",
+                ))
+            }
+            Some(_) => return Err(failure("program/open: `serve` is true or false")),
+        };
+        match get("role") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(role)) if role.as_str() == "server" => {}
+            Some(Value::String(role)) if role.as_str() == "client" => return Ok(GuestOpen::Client),
+            Some(_) => return Err(invalid("program/open: `role` is \"server\" or \"client\"")),
+        }
+        let path = match get("path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) if matches!(program, Value::Null) => Some(path.to_string()),
+            Some(Value::String(_)) => return Err(failure("program/open: name the program or its `path`, not both: the program is null when `path` is given")),
+            Some(_) => return Err(failure("program/open: `path` is a file path")),
+        };
+        // `program: "declared"` gives the program port only to a guest whose own program grants declare `kernel: guest [program]`.
+        let (give_program, program_if_declared) = match get("program") {
+            None => (false, false),
+            Some(Value::Bool(give)) => (*give, false),
+            Some(Value::String(word)) if word.as_str() == "declared" => (false, true),
+            Some(_) => return Err(invalid("program/open: `program` is true, false or \"declared\"")),
+        };
+        let split = match get("split") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(split)) => *split,
+            Some(_) => return Err(invalid("program/open: `split` is true or false")),
+        };
+        let mount = match get("mount") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(mount)) => *mount,
+            Some(_) => return Err(invalid("program/open: `mount` is true or false")),
+        };
+        let log_tags = match get("log") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(tags)) if tags.values().all(|v| matches!(v, Value::String(_))) => Some(
+                tags.iter()
+                    .filter_map(|(key, value)| match value {
+                        Value::String(text) => Some((key.to_string(), serde_json::Value::String(text.to_string()))),
+                        _ => None,
+                    })
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
+            ),
+            Some(_) => return Err(invalid("program/open: `log` is a record of text values")),
+        };
+        let draw_seed = match get("drawSeed") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if !text.is_empty() => Some(text.to_string()),
+            Some(_) => return Err(invalid("program/open: `drawSeed` is non-empty text")),
+        };
+        let lolo = match get("kernel") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(kernel)) if kernel.as_str() == "native" => false,
+            Some(Value::String(kernel)) if kernel.as_str() == "lolo" => true,
+            Some(_) => return Err(invalid("program/open: `kernel` is \"native\" or \"lolo\"")),
+        };
+        let client_kernel = match get("clientKernel") {
+            None | Some(Value::Null) => None,
+            Some(named) if lolo => Some((
+                orbital_core_base::json_value::from_json_value::<orbital_core_base::schema::DispatchKernel>(&orbital_core_base::json_value::value_to_json(named))
+                    .map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel` is {{ trait, mount, program? }}: {e}")))?,
+                named.get("program").filter(|program| !matches!(program, Value::Null)).cloned(),
+            )),
+            Some(_) => return Err(invalid("program/open: `clientKernel` names the .lolo kernel a client program dispatches through; it needs kernel: \"lolo\"")),
+        };
+        let seed_writer = match get("seed") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) if !name.as_str().is_empty() => Some(name.to_string()),
+            Some(_) => return Err(invalid("program/open: `seed` names the guest's seed-writer trait")),
+        };
+        let local = match get("local") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(local)) => *local,
+            Some(_) => return Err(invalid("program/open: `local` is true or false")),
+        };
+        if local {
+            let held = ["grants", "arenas", "declared", "split", "program", "cwd"]
+                .into_iter()
+                .filter(|name| get(name).is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))))
+                .collect::<Vec<_>>();
+            if !held.is_empty() {
+                return Err(guest_refusal(
+                    orbital_core_base::os::OsErrorKind::Invalid,
+                    format!("program/open: a `local` guest runs in this kernel with no host, so it takes no {}", held.join(", ")),
+                ));
+            }
+        }
+        let grants = get("grants").cloned();
+        let arenas = get("arenas").cloned();
+        let keep_declared = match get("declared") {
+            None => false,
+            Some(Value::Bool(keep)) => *keep,
+            Some(_) => return Err(invalid("program/open: `declared` is true or false")),
+        };
+        let withhold_refusal = "program/open: `withhold` is a list of \"listen\" and \"self-signal\"";
+        let withhold = match get("withhold") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(kinds)) => kinds
+                .iter()
+                .map(|kind| match kind {
+                    Value::String(word) if word.as_str() == "listen" => Ok(GuestWithhold::Listen),
+                    Value::String(word) if word.as_str() == "self-signal" => Ok(GuestWithhold::SelfSignal),
+                    _ => Err(invalid(withhold_refusal)),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err(invalid(withhold_refusal)),
+        };
+        let integrations = match get("integrations") {
+            None | Some(Value::Null) => GuestIntegrations::Live,
+            Some(Value::String(word)) if word.as_str() == "live" => GuestIntegrations::Live,
+            Some(Value::String(word)) if word.as_str() == "mock" => GuestIntegrations::Mock,
+            Some(_) => return Err(invalid("program/open: `integrations` is \"live\" or \"mock\"")),
+        };
+        let cwd = match get("cwd") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) if integrations == GuestIntegrations::Live => Some(path.to_string()),
+            Some(Value::String(_)) => return Err(failure("program/open: `cwd` is for a live guest; a mocked guest has no files of its own")),
+            Some(_) => return Err(failure("program/open: `cwd` is a directory path")),
+        };
+        let env = match get("env") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Object(fields)) => fields
+                .iter()
+                .map(|(name, value)| match value {
+                    Value::Null => Ok((name.to_string(), None)),
+                    Value::String(text) => Ok((name.to_string(), Some(text.to_string()))),
+                    _ => Err(failure("program/open: an `env` value is text, or null for unset")),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(failure("program/open: `env` is a record of variable names")),
+        };
+        let route = match get("route") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(route)) => Some(route.to_string()),
+            Some(_) => return Err(failure("program/open: `route` is a path string")),
+        };
+        Ok(GuestOpen::Server(Box::new(Self {
+            budget,
+            serve,
+            path,
+            give_program,
+            program_if_declared,
+            split,
+            mount,
+            log_tags,
+            draw_seed,
+            lolo,
+            client_kernel,
+            seed_writer,
+            local,
+            grants,
+            arenas,
+            keep_declared,
+            withhold,
+            integrations,
+            cwd,
+            env,
+            rows: get("rows").cloned(),
+            route,
+        })))
+    }
+}
+
 impl RuntimeKernel {
     /// The guest `handle` names, or the failure naming it.
     fn guest(&self, handle: &Value, op: &str) -> Result<GuestSession, AgentPortFailure> {
@@ -1434,7 +1598,8 @@ impl RuntimeKernel {
                 "{op}: guest must be the handle program/open answered"
             )));
         };
-        self.guests
+        let session = self
+            .guests
             .read()
             .get(name.as_str())
             .cloned()
@@ -1443,7 +1608,15 @@ impl RuntimeKernel {
                     orbital_core_base::os::OsErrorKind::Closed,
                     format!("{op}: no open guest '{}' (it was never opened or is closed)", name.as_str()),
                 )
-            })
+            })?;
+        let caller = self.thread_session();
+        if caller.as_deref() != session.opener_session.as_deref() {
+            return Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Denied,
+                format!("{op}: guest '{}' belongs to the session that opened it (EXEC-CONC-7)", name.as_str()),
+            ));
+        }
+        Ok(session)
     }
 
     /// The grants the calling orbital holds, after checking they let it give a guest its own lane or host ports.
@@ -1508,249 +1681,49 @@ impl RuntimeKernel {
         if hosted {
             return None;
         }
-        let now = (*self.step.dispatch_now.read())?;
+        let now = (*self.scratch().dispatch_now.read())?;
         Some(guest.hold_stamp(now))
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        let _program_step = guest_step_scope();
-        let asked_budget = match args.get(1).and_then(|options| options.get("stepBudget")) {
-            None | Some(Value::Null) => None,
-            Some(Value::Int(steps)) if *steps > 0 => Some(*steps as u64),
-            Some(Value::Number(steps)) if *steps > 0.0 && steps.fract() == 0.0 => Some(*steps as u64),
-            Some(_) => return Err(failure("program/open: `stepBudget` is a unit's step budget, a whole number above 0")),
-        };
-        let guest_step_budget = asked_budget.unwrap_or(self.config.step_budget);
-        let serve = match args.get(1).and_then(|options| options.get("serve")) {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-            Some(Value::Bool(true)) if self.config.test_hosts => true,
-            Some(Value::Bool(true)) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Denied,
-                    "program/open: `serve` opens a test-only served guest, which only a replay kernel (program/step, as orb goldens runs it) may open",
-                ))
-            }
-            Some(_) => return Err(failure("program/open: `serve` is true or false")),
-        };
-        let asker_now = *self.step.dispatch_now.read();
         let program = args
             .first()
             .ok_or_else(|| failure("program/open: name the program to open"))?;
         let options = match args.get(1) {
-            Some(Value::Object(options)) => Some(options.clone()),
+            Some(Value::Object(options)) => Some(&**options),
             _ => None,
         };
-        match options.as_ref().and_then(|o| o.get("role")) {
-            None | Some(Value::Null) => {}
-            Some(Value::String(role)) if role.as_str() == "server" => {}
-            Some(Value::String(role)) if role.as_str() == "client" => return self.open_client_guest(program, options.as_deref()),
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `role` is \"server\" or \"client\"",
-                ))
-            }
-        }
-        let path = match options.as_ref().and_then(|o| o.get("path")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(path)) if matches!(program, Value::Null) => Some(path.to_string()),
-            Some(Value::String(_)) => return Err(failure("program/open: name the program or its `path`, not both: the program is null when `path` is given")),
-            Some(_) => return Err(failure("program/open: `path` is a file path")),
+        let spec = match GuestSpec::parse(program, options, self.config.test_hosts)? {
+            GuestOpen::Client => return self.open_client_guest(program, options),
+            GuestOpen::Server(spec) => *spec,
         };
-        // `program: "declared"` gives the program port only to a guest whose own program grants declare `kernel: guest [program]`.
-        let (give_program, program_if_declared) = match options.as_ref().and_then(|o| o.get("program").cloned()) {
-            None => (false, false),
-            Some(Value::Bool(give)) => (give, false),
-            Some(Value::String(word)) if word.as_str() == "declared" => (false, true),
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `program` is true, false or \"declared\"",
-                ))
-            }
-        };
-        let split = match options.as_ref().and_then(|o| o.get("split")) {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(split)) => *split,
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `split` is true or false",
-                ))
-            }
-        };
-        let mount = match options.as_ref().and_then(|o| o.get("mount")) {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(mount)) => *mount,
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `mount` is true or false",
-                ))
-            }
-        };
-        let log_tags = match options.as_ref().and_then(|o| o.get("log")) {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(tags)) if tags.values().all(|v| matches!(v, Value::String(_))) => Some(
-                tags.iter()
-                    .filter_map(|(key, value)| match value {
-                        Value::String(text) => Some((key.to_string(), serde_json::Value::String(text.to_string()))),
-                        _ => None,
-                    })
-                    .collect::<serde_json::Map<String, serde_json::Value>>(),
-            ),
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `log` is a record of text values",
-                ))
-            }
-        };
+        let GuestSpec {
+            budget: asked_budget,
+            serve,
+            path,
+            give_program,
+            program_if_declared,
+            split,
+            mount,
+            log_tags,
+            draw_seed,
+            lolo,
+            client_kernel,
+            seed_writer,
+            local,
+            grants: asked_grants,
+            arenas: asked_arenas,
+            keep_declared,
+            withhold,
+            integrations,
+            cwd,
+            env,
+            rows,
+            route,
+        } = spec;
+        let guest_step_budget = asked_budget.unwrap_or(self.config.step_budget);
+        let asker_now = *self.scratch().dispatch_now.read();
         let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
-        let draw_seed = match options.as_ref().and_then(|o| o.get("drawSeed")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(text)) if !text.is_empty() => Some(text.to_string()),
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `drawSeed` is non-empty text",
-                ))
-            }
-        };
-        let lolo = match options.as_ref().and_then(|o| o.get("kernel")) {
-            None | Some(Value::Null) => false,
-            Some(Value::String(kernel)) if kernel.as_str() == "native" => false,
-            Some(Value::String(kernel)) if kernel.as_str() == "lolo" => true,
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `kernel` is \"native\" or \"lolo\"",
-                ))
-            }
-        };
-        let client_kernel = match options.as_ref().and_then(|o| o.get("clientKernel")) {
-            None | Some(Value::Null) => None,
-            Some(named) if lolo => Some((
-                orbital_core_base::json_value::from_json_value::<orbital_core_base::schema::DispatchKernel>(&orbital_core_base::json_value::value_to_json(named))
-                    .map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel` is {{ trait, mount, program? }}: {e}")))?,
-                named.get("program").filter(|program| !matches!(program, Value::Null)).cloned(),
-            )),
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `clientKernel` names the .lolo kernel a client program dispatches through; it needs kernel: \"lolo\"",
-                ))
-            }
-        };
-        let seed_writer = match options.as_ref().and_then(|o| o.get("seed")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) if !name.as_str().is_empty() => Some(name.to_string()),
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `seed` names the guest's seed-writer trait",
-                ))
-            }
-        };
-        let local = match options.as_ref().and_then(|o| o.get("local")) {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(local)) => *local,
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `local` is true or false",
-                ))
-            }
-        };
-        if local {
-            let held = ["grants", "arenas", "declared", "split", "program", "cwd"]
-                .into_iter()
-                .filter(|name| {
-                    options.as_ref().is_some_and(|o| {
-                        o.get(*name)
-                            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))
-                    })
-                })
-                .collect::<Vec<_>>();
-            if !held.is_empty() {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    format!("program/open: a `local` guest runs in this kernel with no host, so it takes no {}", held.join(", ")),
-                ));
-            }
-        }
-        let asked_grants = options.as_ref().and_then(|o| o.get("grants").cloned());
-        let asked_arenas = options.as_ref().and_then(|o| o.get("arenas").cloned());
-        let keep_declared = match options.as_ref().and_then(|o| o.get("declared").cloned()) {
-            None => false,
-            Some(Value::Bool(keep)) => keep,
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `declared` is true or false",
-                ))
-            }
-        };
-        let withhold = match options.as_ref().and_then(|o| o.get("withhold")) {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(kinds)) => kinds
-                .iter()
-                .map(|kind| match kind {
-                    Value::String(word) if word.as_str() == "listen" => Ok(GuestWithhold::Listen),
-                    Value::String(word) if word.as_str() == "self-signal" => {
-                        Ok(GuestWithhold::SelfSignal)
-                    }
-                    _ => Err(()),
-                })
-                .collect::<Result<Vec<_>, ()>>()
-                .map_err(|()| {
-                    guest_refusal(
-                        orbital_core_base::os::OsErrorKind::Invalid,
-                        "program/open: `withhold` is a list of \"listen\" and \"self-signal\"",
-                    )
-                })?,
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `withhold` is a list of \"listen\" and \"self-signal\"",
-                ))
-            }
-        };
-        let integrations = match options.as_ref().and_then(|o| o.get("integrations")) {
-            None | Some(Value::Null) => GuestIntegrations::Live,
-            Some(Value::String(word)) if word.as_str() == "live" => GuestIntegrations::Live,
-            Some(Value::String(word)) if word.as_str() == "mock" => GuestIntegrations::Mock,
-            Some(_) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Invalid,
-                    "program/open: `integrations` is \"live\" or \"mock\"",
-                ))
-            }
-        };
-        let cwd = match options.as_ref().and_then(|o| o.get("cwd")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(path)) if integrations == GuestIntegrations::Live => {
-                Some(path.to_string())
-            }
-            Some(Value::String(_)) => return Err(failure(
-                "program/open: `cwd` is for a live guest; a mocked guest has no files of its own",
-            )),
-            Some(_) => return Err(failure("program/open: `cwd` is a directory path")),
-        };
-        let env: Vec<(String, Option<String>)> = match options.as_ref().and_then(|o| o.get("env")) {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Object(fields)) => fields
-                .iter()
-                .map(|(name, value)| match value {
-                    Value::Null => Ok((name.to_string(), None)),
-                    Value::String(text) => Ok((name.to_string(), Some(text.to_string()))),
-                    _ => Err(failure(
-                        "program/open: an `env` value is text, or null for unset",
-                    )),
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => return Err(failure("program/open: `env` is a record of variable names")),
-        };
         let mut granted: Option<OsGrants> = None;
         let mut opener_held: Option<OsGrants> = None;
         if asked_grants.is_some() || asked_arenas.is_some() || keep_declared || give_program {
@@ -1845,10 +1818,12 @@ impl RuntimeKernel {
                 "program/open: a split guest needs a host that offers guest hosting; this one runs guests in its own kernel",
             ));
         }
+        let opener_egress = self.egress();
         let cost_meter = self.cost_meter();
         let guest_seq = Arc::clone(&self.guest_seq);
         let opener_session = self.thread_session().map(|session| session.to_string());
         let guests = Arc::clone(&self.guests);
+        let lives = Arc::clone(&self.session_lives);
         let settler = self.memory_settler.read().clone();
         let finish = move |mut schema: OrbitalSchema,
                            carried: Option<std::collections::HashMap<String, OrbitalSchema>>,
@@ -1880,6 +1855,7 @@ impl RuntimeKernel {
                 keep_declared,
                 live: integrations == GuestIntegrations::Live,
                 opener_held: opener_held.clone(),
+                opener_egress: Some(opener_egress.clone()),
                 granted: granted.clone(),
                 withhold,
             };
@@ -1918,7 +1894,7 @@ impl RuntimeKernel {
                     if local && !env.is_empty() {
                         guest.set_direct_os(Some(Arc::new(LocalGuestEnv::of(&env))));
                     }
-                    (Arc::new(guest), Some(source))
+                    (guest.shared(), Some(source))
                 }
             };
             guest.set_runs_client_traits(!split);
@@ -1961,7 +1937,7 @@ impl RuntimeKernel {
                 }
                 guest.set_seed_writer(Some(name));
             }
-            if let Some(rows) = options.as_ref().and_then(|o| o.get("rows")) {
+            if let Some(rows) = &rows {
                 seed_guest_rows(&guest, rows, "program/open")?;
             }
             let mut arenas = Vec::with_capacity(handed.len());
@@ -1971,11 +1947,6 @@ impl RuntimeKernel {
                     .map_err(|e| guest_refusal(e.kind, e.message))?;
                 arenas.push((id, handle));
             }
-            let route = match options.as_ref().and_then(|o| o.get("route")) {
-                None | Some(Value::Null) => None,
-                Some(Value::String(route)) => Some(route.to_string()),
-                Some(_) => return Err(failure("program/open: `route` is a path string")),
-            };
             let mut seeds = guest.boot_mounts(ProtocolSide::Server);
             let RoutedPage {
                 route: resolved,
@@ -1995,6 +1966,7 @@ impl RuntimeKernel {
                 (true, Some(now)) => Some(guest.hold_stamp(now)),
                 _ => None,
             };
+            let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let outcomes = if mount {
                 mount_seeds(&guest, host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
             } else {
@@ -2003,7 +1975,6 @@ impl RuntimeKernel {
             if !split {
                 view_page(&guest, &page, &embedded);
             }
-            let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let orbitals = painter_orbitals(&guest, &outcomes);
             let handle = format!("guest-{}", guest_seq.fetch_add(1, Ordering::SeqCst) + 1);
             let mounted = seeds.iter().map(|s| s.r#trait.clone()).collect();
@@ -2031,6 +2002,7 @@ impl RuntimeKernel {
                 (Some(host), true) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms))),
                 _ => None,
             };
+            lives.link_guest(session.opener_session.as_deref(), &handle);
             guests.write().insert(handle.clone(), session);
             if let Some((host, viewer_ticked_ms)) = ticker {
                 tick_while_unwatched(Arc::downgrade(&guests), handle.clone(), host, viewer_ticked_ms);
@@ -2094,7 +2066,7 @@ impl RuntimeKernel {
                         }
                     })
                 }));
-                self.io
+                self.step_io()
                     .guest_open(work, args.to_vec())
                     .map(|answer| answer.unwrap_or(Value::Null))
                     .map_err(|refused| AgentPortFailure {
@@ -2175,6 +2147,7 @@ impl RuntimeKernel {
                     keep_declared: false,
                     live: false,
                     opener_held: None,
+                    opener_egress: None,
                     granted: None,
                     withhold: Vec::new(),
                 },
@@ -2191,6 +2164,7 @@ impl RuntimeKernel {
             client: Some(ClientGuest { embedded, holds }),
             served: None,
         };
+        self.session_lives.link_guest(session.opener_session.as_deref(), &handle);
         self.guests.write().insert(handle.clone(), session);
         let mut answer = guest_answer(
             &kernel,
@@ -2349,7 +2323,6 @@ impl RuntimeKernel {
     /// `program/lazy { guest, file }`: the client program of the lazy program the split guest carries under `file`, for
     /// its viewer's kernel to load when a route first needs it (EXEC-CONC-7, EXEC-LOAD-2).
     pub(super) fn lazy_guest_page(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        let _program_step = guest_step_scope();
         let Some(Value::Object(options)) = args.first() else {
             return Err(failure("program/lazy: name `{ guest, file }`"));
         };
@@ -2385,7 +2358,6 @@ impl RuntimeKernel {
     /// traits of the route the guest has not mounted yet (every trait of it with `remount: true`) and answer as
     /// `program/open` does.
     pub(super) fn navigate_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        let _program_step = guest_step_scope();
         let Some(Value::Object(options)) = args.first() else {
             return Err(failure("program/navigate: name `{ guest, route }`"));
         };
@@ -2526,6 +2498,11 @@ impl RuntimeKernel {
         Ok(answer)
     }
 
+    /// The kernel the open guest `handle` runs on, for a host or test that sends it messages of its own.
+    pub fn guest_kernel(&self, handle: &str) -> Option<Arc<RuntimeKernel>> {
+        self.guests.read().get(handle).map(|session| Arc::clone(&session.kernel))
+    }
+
     /// `program/live { kind: "guest", guest }`, polled by the host's stream: one tick pass of the hosted guest `handle`,
     /// with what its deferred completions moved, painted and emitted since the last pass (EXEC-DIST-14, EXEC-CONC-7). A guest without a host of its own has no clock to tick on and is refused.
     pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
@@ -2595,8 +2572,9 @@ impl RuntimeKernel {
         let handle = args
             .first()
             .ok_or_else(|| failure("program/close: name the guest to close"))?;
-        self.guest(handle, "program/close")?;
+        let opened = self.guest(handle, "program/close")?;
         if let Value::String(name) = handle {
+            self.session_lives.unlink_guest(opened.opener_session.as_deref(), name.as_str());
             let closed = self.guests.write().remove(name.as_str());
             if let Some(closed) = &closed {
                 closed.kernel.end_reply_waits(name.as_str());
@@ -2618,7 +2596,6 @@ impl RuntimeKernel {
         args: &[Value],
         handle: &Value,
     ) -> Result<Value, AgentPortFailure> {
-        let _program_step = guest_step_scope();
         let session = self.guest(handle, "program/dispatch")?;
         if let Some(client) = &session.client {
             return self.dispatch_client_guest(&session, client, args);
@@ -2755,7 +2732,9 @@ impl RuntimeKernel {
                 })
             })?;
         let outcome = match (text("answer"), text("refuse")) {
-            (Some(given), None) => answer(given).map_err(failure)?,
+            (Some(given), None) => answer(given)
+                .map_err(failure)?
+                .refuse_unprovided(|op| crate::resumable::unprovided_message(op)),
             (None, Some(reason)) => RelayedAnswer::Refused {
                 error: reason.to_string(),
                 kind: "unavailable".to_string(),
@@ -2806,7 +2785,7 @@ impl RuntimeKernel {
     ) -> Result<Value, AgentPortFailure> {
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         let guest = &session.kernel;
-        let keyed = self.io.keyed_call();
+        let keyed = self.step_io().keyed_call();
         let reply = guest_reply(args, &payload, keyed)?;
         let viewer = session_option(args.get(2), "program/dispatch")?;
         if viewer.is_some() && (keyed || session.grants.is_some() || session.host.is_some() || leg.is_some()) {
@@ -2825,7 +2804,7 @@ impl RuntimeKernel {
             };
             let grants = session.grants.clone().unwrap_or_default();
             return self
-                .io
+                .step_io()
                 .guest(
                     name.to_string(),
                     crate::resumable::GuestKernel(Some(session.clone())),
@@ -2924,7 +2903,6 @@ impl RuntimeKernel {
     /// session (an interval tick of a session trait steps that session's instance); a deadline tick's due rows fire each
     /// in the session that armed it (EXEC-TICK-9), and each `ran` row names the session it ran in when it has one.
     pub(super) fn tick_guest(&self, args: &[Value], handle: &Value) -> Result<Value, AgentPortFailure> {
-        let _program_step = guest_step_scope();
         let session = self.guest(handle, "program/tick")?;
         if session.host.is_some() {
             return Err(failure(
@@ -2932,8 +2910,8 @@ impl RuntimeKernel {
             ));
         }
         let viewer: Option<Arc<str>> = session_option(args.first(), "program/tick")?.map(Arc::from);
-        let now_ms = (*self.step.dispatch_now.read()).unwrap_or_else(|| self.clock_now()).max(0.0) as u64;
-        let interval = session.ticks.lock().due(now_ms, crate::tick_clock::Calendar::local_now);
+        let now_ms = (*self.scratch().dispatch_now.read()).unwrap_or_else(|| self.clock_now()).max(0.0) as u64;
+        let interval = session.ticks.lock().due(now_ms, || crate::tick_clock::Calendar::at(self.clock_now() as i64));
         // A pass named for an ended session steps nothing in it: its instances ended with it (EXEC-DIST-9).
         let ended = viewer.as_deref().is_some_and(|name| session.kernel.session_ended(name));
         let interval: Vec<_> = interval.into_iter().filter(|_| !ended).collect();
@@ -3359,6 +3337,7 @@ impl GuestSession {
                     keep_declared: false,
                     live: false,
                     opener_held: None,
+                    opener_egress: None,
                     granted: None,
                     withhold: Vec::new(),
                 },
@@ -3429,85 +3408,5 @@ mod withhold_tests {
         let mut held = before.clone();
         withhold_grants(&mut held, &[]);
         assert_eq!(held, before);
-    }
-}
-
-#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
-mod tick_supervision_tests {
-    use super::*;
-    use crate::os_host::supervise::thread_named;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::{Duration, Instant};
-
-    struct CrashesOnce {
-        kernel: Arc<RuntimeKernel>,
-        passes: Arc<AtomicUsize>,
-        threads: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    impl super::super::guest_hosting::GuestHost for CrashesOnce {
-        fn kernel(&self) -> Arc<RuntimeKernel> {
-            self.kernel.clone()
-        }
-        fn environment_of(&self, _name: &str) -> Option<String> {
-            None
-        }
-        fn credential_of(&self, _name: &str) -> Option<String> {
-            None
-        }
-        fn deferred_denials(&self) -> Vec<(String, u64)> {
-            Vec::new()
-        }
-        fn register(&self, _schema: OrbitalSchema) -> Result<(), String> {
-            Ok(())
-        }
-        fn mount(&self, _route: Option<&str>, _seeds: &[MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
-            Ok(Vec::new())
-        }
-        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
-            Ok(Vec::new())
-        }
-        fn request(&self, _payload: &Value, _options: &ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {
-            Ok(Value::Null)
-        }
-        fn tick_pass(&self) -> Result<crate::resumable::DispatchOutcomes, String> {
-            self.threads.lock().unwrap().push(std::thread::current().name().unwrap_or("unnamed").to_string());
-            if self.passes.fetch_add(1, Ordering::SeqCst) == 0 {
-                panic!("an injected guest tick crash");
-            }
-            Ok(Vec::new())
-        }
-    }
-
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn an_unwatched_guests_tick_pass_that_panics_does_not_stop_later_passes_and_closing_ends_its_timer() {
-        let source = Arc::new(InMemoryEntityCache::new());
-        let kernel = Arc::new(RuntimeKernel::new(
-            RuntimeEnvironment::Server,
-            source.clone(),
-            KernelConfig { environment: RuntimeEnvironment::Server, runtime_rows_in_kernel: true, ..Default::default() },
-        ));
-        let handle = "guest-supervision-test".to_string();
-        let name = format!("guest-ticks-{handle}");
-        let guests = Arc::new(RwLock::new(std::collections::HashMap::new()));
-        guests.write().insert(handle.clone(), GuestSession::fresh(kernel.clone(), source, None));
-        let passes = Arc::new(AtomicUsize::new(0));
-        let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let host = Arc::new(CrashesOnce { kernel, passes: passes.clone(), threads: threads.clone() });
-        tick_while_unwatched(Arc::downgrade(&guests), handle.clone(), host, Arc::new(std::sync::atomic::AtomicU64::new(0)));
-        wait_until("passes after the one that panicked", || passes.load(Ordering::SeqCst) >= 3);
-        let row = thread_named(&name).expect("the guest's timer is supervised");
-        assert!(row.restarts == 0 && !row.given_up, "the panicking pass reached the timer thread: {row:?}");
-        assert!(threads.lock().unwrap().iter().all(|thread| thread.starts_with("orb-sched-")), "a pass ran off the scheduler threads: {:?}", threads.lock().unwrap());
-        guests.write().remove(&handle);
-        wait_until("control: closing the guest ends its timer on purpose", || thread_named(&name).is_none());
     }
 }

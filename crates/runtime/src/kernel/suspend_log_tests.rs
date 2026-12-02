@@ -25,6 +25,16 @@ fn take() -> IoRequest {
     }
 }
 
+fn stepping(io: &IoPort) -> orbital_core_eval::evaluator::context::BindingContext {
+    use orbital_core_eval::evaluator::context::{BindingContext, StepLedgerRef, StepRole};
+    let mut ctx = BindingContext::new();
+    ctx.set_step_role(StepRole {
+        ledger: io.step_handle().cloned().map(|step| Arc::new(step) as Arc<dyn StepLedgerRef>),
+        ..StepRole::default()
+    });
+    ctx
+}
+
 fn bound_executor(port: &Arc<IoPort>) -> EffectExecutor {
     let rows = Arc::new(EntitySourceHandler {
         source: port.clone(),
@@ -32,7 +42,7 @@ fn bound_executor(port: &Arc<IoPort>) -> EffectExecutor {
         entity_policies: Arc::default(),
         entity_definitions: Arc::default(),
         written: Arc::default(),
-            identities: Arc::default(),
+        records: Arc::default(),
         row_shapes: Arc::default(),
         schemas: Arc::default(),
         unchecked: Arc::default(),
@@ -74,11 +84,8 @@ fn delete_of(id: &str) -> Effect {
 fn run_logged(port: &Arc<IoPort>, journal: Vec<Exchange>, effect: &Effect) -> Vec<String> {
     let executor = bound_executor(port);
     let lines = super::set_eval_failure_tests::capture_lines(|| {
-        port.run_step(journal, || {
-            executor.execute(
-                effect,
-                &orbital_core_eval::evaluator::context::BindingContext::new(),
-            )
+        port.run_step(journal, |io| {
+            executor.execute(effect, &stepping(io))
         });
     });
     lines
@@ -198,11 +205,8 @@ fn replayed_to_the_end(
     let mut journal: Vec<Exchange> = Vec::new();
     let mut seen = Vec::new();
     for _ in 0..8 {
-        let (result, end) = port.run_step(journal.clone(), || {
-            executor.execute(
-                effect,
-                &orbital_core_eval::evaluator::context::BindingContext::new(),
-            )
+        let (result, end) = port.run_step(journal.clone(), |io| {
+            executor.execute(effect, &stepping(io))
         });
         if end.pending.is_empty() {
             return (result, seen);
@@ -261,11 +265,8 @@ fn replayed_store_to_the_end(
     let mut journal: Vec<Exchange> = Vec::new();
     let mut seen = Vec::new();
     for _ in 0..8 {
-        let (result, end) = port.run_step(journal.clone(), || {
-            executor.execute(
-                effect,
-                &orbital_core_eval::evaluator::context::BindingContext::new(),
-            )
+        let (result, end) = port.run_step(journal.clone(), |io| {
+            executor.execute(effect, &stepping(io))
         });
         let asks: Vec<IoRequest> = end
             .pending
@@ -342,8 +343,8 @@ fn control_a_batch_op_the_host_really_refuses_is_compensated_and_answers_its_fai
         Exchange::new(IoRequest::CreateRow { entity_type: "Note".into(), data: data.clone() }, IoAnswer::Row(answer.map(|_| data)))
     };
     let journal = vec![read("a"), create("a", Ok(Value::Null)), read("b"), create("b", Err("disk full".into()))];
-    let (result, _) = port.run_step(journal, || {
-        executor.execute(&effect, &orbital_core_eval::evaluator::context::BindingContext::new())
+    let (result, _) = port.run_step(journal, |io| {
+        executor.execute(&effect, &stepping(io))
     });
     assert!(result.is_failed(), "{result:?}");
     assert!(result.error.unwrap().contains("disk full"));

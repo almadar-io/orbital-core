@@ -26,9 +26,7 @@ pub fn lower_sexpr(sexpr: &SExpression) -> Result<OirExpr, LowerError> {
 /// The existing lowering decision that distinguishes a registered call from literal array data.
 pub fn recognized_call_head(sexpr: &SExpression) -> Option<&str> {
     let op = sexpr.operator()?;
-    (orbital_core_base::language::registry::is_known_operator(op)
-        || crate::evaluator::operators::get_operator(op).is_some()
-        || orbital_core_base::effect_types::is_known_effect_name(op))
+    (orbital_core_base::effect_types::is_known_head(op) || crate::evaluator::operators::get_operator(op).is_some())
     .then_some(op)
 }
 
@@ -385,29 +383,13 @@ impl NodeLowerer {
     }
 
     fn resolve_sexpr_call(&self, op: &str, args: &[SExpression]) -> Result<OirExpr, LowerError> {
-        // Enforce canonical maxArity (canonical-operators.json). Variadic ops
-        // (maxArity null) skip. Catches the silent-drop bug in binary_op /
-        // unary_op, which keep only the first 1–2 args and discard the rest
-        // (C-EMIT-MAX-ARITY-SILENT-DROP).
         if let Some(meta) = orbital_core_base::language::registry::get_operator(op) {
-            // Effect operators are async EFFECTS — like fetch/persist
-            // (EFFECT_OPERATORS) they carry a trailing `{ emit }` envelope
-            // that is not part of the operator's logical arity and have their
-            // own validation, so they skip the static value-operator
-            // max-arity check. Covers substrate ops (llm/*, workspace/*, …)
-            // and every registry op flagged `has_side_effects` (os/*,
-            // browser/*, set, …). Consistent with `get_arity_rule` (sexpr
-            // validator), which returns None for them (C-EMIT-SUBSTRATE).
-            if !orbital_core_base::ir::effects::is_substrate_operator(op) && !meta.has_side_effects
-            {
-                if let Some(max) = meta.max_arity {
-                    if (args.len() as u32) > max {
-                        return Err(LowerError::InvalidSExpr(format!(
-                            "Operator '{op}' takes at most {max} argument(s), got {}",
-                            args.len()
-                        )));
-                    }
-                }
+            if let Some(bound) = orbital_core_base::signature::Signature::of(meta).arity_breach(args) {
+                let side = if args.len() < bound { "at least" } else { "at most" };
+                return Err(LowerError::InvalidSExpr(format!(
+                    "Operator '{op}' takes {side} {bound} argument(s), got {}",
+                    args.len()
+                )));
             }
         }
 

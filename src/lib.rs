@@ -28,6 +28,7 @@ pub use orbital_core_base::error;
 pub use orbital_core_base::event_wires;
 pub use orbital_core_base::events;
 pub use orbital_core_base::expects;
+pub use orbital_core_base::failure;
 pub use orbital_core_base::fixtures;
 pub use orbital_core_base::generate;
 pub use orbital_core_base::i18n;

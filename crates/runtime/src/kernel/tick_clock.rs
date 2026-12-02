@@ -38,8 +38,13 @@ impl Calendar {
     /// The host's wall clock in its own zone (`time_util::local_offset_minutes`: the browser's or the OS zone, UTC on a
     /// bare-metal host), the same zone `time/format` reads for `"local"`.
     pub fn local_now() -> Self {
+        Self::at(orbital_core_base::time_util::now_millis())
+    }
+
+    /// The calendar moment of the instant `ms` (Unix milliseconds) in the host's zone: a kernel's tick pass reads its own
+    /// clock here, so a configured or recorded clock moves cron as it moves deadlines.
+    pub fn at(ms: i64) -> Self {
         use chrono::{Datelike, Timelike};
-        let ms = orbital_core_base::time_util::now_millis();
         let shifted = ms + i64::from(orbital_core_base::time_util::local_offset_minutes(ms)) * 60_000;
         let now = chrono::DateTime::from_timestamp_millis(shifted)
             .expect("the host clock answers a representable instant")
@@ -328,6 +333,13 @@ mod tests {
             weekday: 1,
             minute_key,
         }
+    }
+
+    #[test]
+    fn a_calendar_at_an_instant_follows_that_instant() {
+        let at = 1_700_000_000_000;
+        assert_eq!(Calendar::at(at), Calendar::at(at));
+        assert_ne!(Calendar::at(at).minute_key, Calendar::at(at + 60_000).minute_key);
     }
 
     fn names(due: Vec<(String, String)>) -> Vec<String> {

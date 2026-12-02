@@ -10,9 +10,8 @@ pub struct MountPlan {
     pub restored_rows: ValueMap,
 }
 
-/// A client dispatch begun by [`RuntimeKernel::begin_client_dispatch`]: its lane held until it is finished.
+/// A client dispatch begun by [`RuntimeKernel::begin_client_dispatch`]: what its cascade and its leg start from.
 pub(crate) struct ClientDispatchBegun {
-    lane: super::lane::LaneGuard,
     trait_name: String,
     eid: String,
     entity_id: Option<String>,
@@ -67,8 +66,8 @@ impl RuntimeKernel {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatch, KernelError> {
-        let begun = self.begin_client_dispatch(orbital, trait_name, entity_id, event, payload, client_id)?;
-        let _restore = self.restore_on_crash(begun.lane.is_outermost());
+        let begin = (orbital.to_string(), trait_name.to_string(), entity_id.map(str::to_string), event.to_string(), client_id.map(str::to_string));
+        let begun = self.run_entry(move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
         let through = self
             .dispatch_kernel
             .read()
@@ -79,24 +78,24 @@ impl RuntimeKernel {
             Some(kernel_trait) => self.run_client_dispatch_through(&begun, &kernel_trait)?,
             None => self.run_client_dispatch(&begun)?,
         };
-        Ok(self.finish_begun_client_dispatch(begun, &outcomes))
+        self.run_entry(move |kernel| Ok(kernel.finish_begun_client_dispatch(begun, &outcomes)))
     }
 
     /// A begun client dispatch run by the program's `.lolo` kernel (`dispatchKernel`): KERNEL_DISPATCH to `kernel_trait`
-    /// under the dispatch's lane turn, which steps this kernel's traits with `kernel/step "self"`. The dispatch's outcomes
-    /// are those steps', never the `.lolo` kernel's own.
+    /// as a message of the program's mailbox, which steps this kernel's traits with `kernel/step "self"`. The dispatch's
+    /// outcomes are those steps', never the `.lolo` kernel's own.
     pub(crate) fn run_client_dispatch_through(&self, begun: &ClientDispatchBegun, kernel_trait: &str) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let mut request = ValueMap::default();
         request.insert("trait".into(), Value::string(begun.trait_name.as_str()));
         request.insert("event".into(), Value::string(begun.event.as_str()));
         request.insert("payload".into(), begun.payload.clone());
-        *self.client_run.write() = Some(Vec::new());
-        let ran = self.dispatch_in_turn(begun.lane.turn(), kernel_trait, None, "KERNEL_DISPATCH", Value::object(request));
-        let outcomes = self.client_run.write().take().unwrap_or_default();
+        *self.introspect.client_run.lock() = Some(Vec::new());
+        let ran = self.dispatch(kernel_trait, None, "KERNEL_DISPATCH", Value::object(request));
+        let outcomes = self.introspect.client_run.lock().take().unwrap_or_default();
         ran.map(|_| outcomes)
     }
 
-    /// A client dispatch up to its cascade: the lane held, the dispatch mode read, the optimistic snapshot taken before
+    /// A client dispatch up to its cascade: the dispatch mode read, the optimistic snapshot taken before
     /// anything commits (DIST-3) and the pre-dispatch row its leg replays from (DIST-2).
     pub(crate) fn begin_client_dispatch(
         &self,
@@ -107,7 +106,7 @@ impl RuntimeKernel {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatchBegun, KernelError> {
-        let lane = self.enter_lane(None)?;
+        self.admit_entry()?;
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         let trait_def = self
             .registry
@@ -129,7 +128,6 @@ impl RuntimeKernel {
             "dispatch_with_server_leg",
         );
         Ok(ClientDispatchBegun {
-            lane,
             trait_name: trait_name.to_string(),
             eid,
             entity_id: entity_id.map(str::to_string),
@@ -142,9 +140,9 @@ impl RuntimeKernel {
         })
     }
 
-    /// A begun client dispatch's cascade, run natively under its lane turn.
+    /// A begun client dispatch's cascade, run natively in its turn.
     pub(crate) fn run_client_dispatch(&self, begun: &ClientDispatchBegun) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.dispatch_in_turn(begun.lane.turn(), &begun.trait_name, Some(&begun.eid), &begun.event, begun.payload.clone())
+        self.dispatch(&begun.trait_name, Some(&begun.eid), &begun.event, begun.payload.clone())
     }
 
     /// A begun client dispatch settled from the outcomes its cascade made: the response, its rerenders and its legs.
@@ -164,7 +162,6 @@ impl RuntimeKernel {
             outcomes,
             response,
         });
-        drop(begun.lane);
         dispatched
     }
 
@@ -800,7 +797,7 @@ impl RuntimeKernel {
         let mapped = match listener.payload_mapping.as_deref() {
             Some(mapping) => envelope::mapped_listen_payload(
                 &Evaluator::new(),
-                &BindingContextBuilder::new().payload(payload.clone()).build(),
+                &BindingContextBuilder::new().payload(payload.clone()).now(self.entry_ms() as f64).build(),
                 Some(mapping),
                 &payload,
             ),
@@ -843,7 +840,18 @@ impl RuntimeKernel {
         pushed: bool,
         host_left: &[String],
     ) -> Result<Vec<EventRequest>, KernelError> {
-        let _lane = self.enter_lane(None)?;
+        let (outcomes, client_id, host_left) = (outcomes.to_vec(), client_id.map(str::to_string), host_left.to_vec());
+        self.run_entry(move |kernel| kernel.fold_follow_on_legs_in_turn(&outcomes, client_id.as_deref(), pushed, &host_left))
+    }
+
+    fn fold_follow_on_legs_in_turn(
+        &self,
+        outcomes: &[(String, ProcessEventResult)],
+        client_id: Option<&str>,
+        pushed: bool,
+        host_left: &[String],
+    ) -> Result<Vec<EventRequest>, KernelError> {
+        self.admit_entry()?;
         let _ = self.drain_server_leg_collector();
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             self.registry.entity_definitions.read().values(),
@@ -1116,9 +1124,7 @@ impl RuntimeKernel {
                 self.rows_misfit(entity_type, keyed.iter().map(|row| row.as_ref()))
             });
         if let Some(misfit) = misfit {
-            return Err(KernelError::Internal(format!(
-                "server response refused: {misfit}"
-            )));
+            return Err(KernelError::InvalidResponse(misfit));
         }
         if let Some(data) = &response.data {
             for (entity_type, rows) in data {
@@ -1196,7 +1202,7 @@ impl RuntimeKernel {
                 if let orbital_core_base::client_effect::ClientEffect::RenderUi { slot, config } =
                     &painted.effect
                 {
-                    renders.host_painted(&painted.trait_name, slot, config.as_ref());
+                    self.with_render_viewer(|viewer| renders.host_painted(viewer, &painted.trait_name, slot, config.as_ref()));
                 }
             }
         }
@@ -1216,16 +1222,12 @@ impl RuntimeKernel {
         };
 
         let frames_applied = {
-            let key = self.state_key(Some(RUNTIME_SINGLETON));
             // A snapshot that lists no steps is the session's record as the host holds it (a frames-since answer).
             let record = response.frames.as_ref().is_some_and(|delta| delta.is_snapshot()) && response.transitions.is_none();
             let kept_here = |t: &str| {
-                let states = self.state_manager.read();
-                let now = states
-                    .get_state(t, key.as_deref())
-                    .map(|s| s.current_state.as_str());
+                let now = self.with_held_state(t, RUNTIME_SINGLETON, |s| s.current_state.clone());
                 client_only.contains(t)
-                    || (!record && !self.host_report_continues(t, now, response))
+                    || (!record && !self.host_report_continues(t, now.as_deref(), response))
             };
             self.apply_server_frames(response.frames.as_ref(), &kept_here, flight)?
         };
@@ -1237,18 +1239,15 @@ impl RuntimeKernel {
         let track = self.inbound_views.tracking();
         let mut adopted = super::view_record::client_fold::Moved::new();
         {
-            let mut state_manager = self.state_manager.write();
+            let now_ms = self.entry_ms();
             for (trait_name, state_name) in &response.states {
                 if versioned && !self.committed_here(trait_name) {
                     continue;
                 }
                 let frame_id = frames_applied.ids.get(&self.trait_frame_key(trait_name));
                 let row = frame_id.map_or(RUNTIME_SINGLETON, String::as_str);
-                let entity_id = self.state_key(Some(row));
-                let now = state_manager
-                    .get_state(trait_name, entity_id.as_deref())
-                    .map(|s| s.current_state.as_str());
-                if !self.host_report_continues(trait_name, now, response) {
+                let now = self.with_held_state(trait_name, row, |s| s.current_state.clone());
+                if !self.host_report_continues(trait_name, now.as_deref(), response) {
                     continue;
                 }
                 // A step that owed the host nothing ran here; a host that did not run the trait reports its own copy.
@@ -1258,22 +1257,15 @@ impl RuntimeKernel {
                 {
                     continue;
                 }
-                if state_manager
-                    .get_or_create_state(trait_name, entity_id.as_deref())
-                    .is_ok()
-                {
-                    if let Some(state) =
-                        state_manager.get_state_mut(trait_name, entity_id.as_deref())
-                    {
-                        if track && state.current_state != *state_name {
-                            adopted.insert(
-                                super::view_record::state_instance(trait_name, row),
-                                (state.current_state.clone(), state_name.clone()),
-                            );
-                        }
-                        state.transition_to(state_name);
+                let _ = self.create_instance_then(trait_name, row, now_ms, |state| {
+                    if track && state.current_state != *state_name {
+                        adopted.insert(
+                            super::view_record::state_instance(trait_name, row),
+                            (state.current_state.clone(), state_name.clone()),
+                        );
                     }
-                }
+                    state.transition_to(state_name, now_ms);
+                });
             }
         }
         if !adopted.is_empty() {
@@ -1510,19 +1502,18 @@ impl RuntimeKernel {
         }
         // A restored trait still waiting on an ask the ended session deferred will never hear its answer: its stale
         // asks are dropped and it hears its lifecycle event from the restored state (owner 2026-11-12, G-CROSS-388).
-        let row = self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON));
-        let orphaned: HashSet<String> = {
-            let mut asks = self.deferred_asks.write();
-            carried
-                .iter()
-                .filter(|name| {
-                    let key = ((*name).clone(), row.clone());
-                    let left_waiting = self.session_lives.take_left_waiting(&key);
-                    asks.remove(&key).is_some_and(|list| !list.is_empty()) || left_waiting
-                })
-                .cloned()
-                .collect()
-        };
+        let bare_row = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let row = self.session_eid(bare_row);
+        let session = self.session_key();
+        let orphaned: HashSet<String> = carried
+            .iter()
+            .filter(|name| {
+                let key = ((*name).clone(), row.clone());
+                let left_waiting = self.session_lives.take_left_waiting(&key);
+                session.as_ref().is_some_and(|session| self.records.take_deferred(session, name, bare_row)) || left_waiting
+            })
+            .cloned()
+            .collect();
         MountPlan {
             unseeded: seeds
                 .iter()
@@ -1605,18 +1596,8 @@ impl RuntimeKernel {
             {
                 continue;
             }
-            let mut state_manager = self.state_manager.write();
-            let state_key = self.state_key(Some(eid));
-            if state_manager
-                .get_or_create_state(&carried.r#trait, state_key.as_deref())
-                .is_ok()
-            {
-                if let Some(state) =
-                    state_manager.get_state_mut(&carried.r#trait, state_key.as_deref())
-                {
-                    state.transition_to(&carried.from);
-                }
-            }
+            let now_ms = self.entry_ms();
+            let _ = self.create_instance_then(&carried.r#trait, eid, now_ms, |state| state.transition_to(&carried.from, now_ms));
         }
         for (trait_name, row) in entity_by_trait.into_iter().flatten() {
             let entity_type = match self
@@ -1651,10 +1632,7 @@ impl RuntimeKernel {
                 continue;
             }
             let slot = self.frame_slot(trait_name, &entity_type, eid);
-            match carried_id {
-                Some(id) => self.carried_rows.write().insert(slot, id),
-                None => self.carried_rows.write().remove(&slot),
-            };
+            self.set_carried_row(slot, carried_id);
             let held = self.browser_held(trait_name, row);
             self.write_trait_frame(
                 trait_name,
@@ -1687,21 +1665,21 @@ impl RuntimeKernel {
     /// Commit a replayed step's transition from the state it left, in one write, unless another dispatch moved the
     /// trait off the state the step entered (EXEC-QUEUE-11: the moved state stands). Readers never see `from`.
     pub(crate) fn commit_replayed(&self, commit: ProvisionalCommit, new_state: &str, at_millis: i64) {
-        let mut state_manager = self.state_manager.write();
-        let state_key = self.state_key(Some(&commit.entity_id));
-        if let Some(held) = state_manager.get_state_mut(&commit.trait_name, state_key.as_deref()) {
-            if held.current_state == commit.to {
-                *held = commit.from;
-                held.transition_to_at(new_state, at_millis);
+        let Some(process) = commit.process.as_ref() else { return };
+        self.records.write_existing(process.key_ref(), |record| {
+            if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
+                if held.current_state == commit.to {
+                    *held = commit.from.clone();
+                    held.transition_to(new_state, at_millis);
+                }
             }
-        }
+        });
     }
 
     /// Put a trait whose replayed step ended without its transition back to the state the step left, unless another
     /// dispatch moved it meanwhile.
     pub(crate) fn return_unmoved(&self, commit: &ProvisionalCommit) {
-        let state_key = self.state_key(Some(&commit.entity_id));
-        super::dispatch_run::unmove(&mut self.state_manager.write(), state_key.as_deref(), commit);
+        super::dispatch_run::unmove(&self.records, commit);
     }
 
     /// The browser's view of `response` (EXEC-DIST-8): the one projection a response takes on its way to a browser. An
@@ -1923,8 +1901,6 @@ impl RuntimeKernel {
     /// the steps the host ran before it reached the client's state. A paint names its step by `event` and `fromState`;
     /// one that names none belongs to the trait's first step.
     pub fn stale_host_paints(&self, response: &EventResponse) -> HashSet<usize> {
-        let key = self.state_key(Some(RUNTIME_SINGLETON));
-        let states = self.state_manager.read();
         let mut cursors: HashMap<&str, usize> = HashMap::new();
         let mut stale = HashSet::new();
         for (index, paint) in response.client_effects_by_trait.iter().flatten().enumerate() {
@@ -1932,10 +1908,8 @@ impl RuntimeKernel {
             if !self.committed_here(trait_name) {
                 continue;
             }
-            let now = states
-                .get_state(trait_name, key.as_deref())
-                .map(|s| s.current_state.as_str());
-            let Some(reached) = Self::host_reached(trait_name, now, response) else {
+            let now = self.with_held_state(trait_name, RUNTIME_SINGLETON, |s| s.current_state.clone());
+            let Some(reached) = Self::host_reached(trait_name, now.as_deref(), response) else {
                 stale.insert(index);
                 continue;
             };

@@ -8,6 +8,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, DispatchScope, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -219,25 +220,28 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
     rx
 }
 
-/// The host answers `Outer`'s unkeyed `call-service` in place by driving `Desk`'s `LOOK` to its end on the same thread:
-/// that dispatch re-enters the lane its parked holder keeps, so it is not the outermost one. `held` records whether,
-/// as the nesting began, another thread's dispatch to the same owner was left waiting for that lane.
-fn serve_nesting(kernel: &RuntimeKernel, scope: &DispatchScope, answer: &CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, request: &IoRequest) -> IoAnswer {
+/// The host answers `Outer`'s unkeyed `call-service` in place by starting `Desk`'s `LOOK` on the same thread: a start into
+/// the process whose parked dispatch it is answering. `held` records whether the session's own next message, sent by the
+/// answering thread as the nesting began, was refused with a named end (the thread's wait on it would be its own answer's
+/// wait) rather than queued.
+fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, request: &IoRequest) -> IoAnswer {
     match request {
         IoRequest::CallService { key: None, .. } => {
-            if held.get().is_none() {
-                let owner = kernel.thread_session().and_then(|session| kernel.viewer_owner(&session));
-                held.set(Some(owner.is_some_and(|owner| {
-                    let probe = Arc::clone(&owner);
-                    std::thread::spawn(move || {
-                        let _ = probe.dispatch("Outer", None, "TOUCH", Value::Null);
-                    });
-                    within_bound(|| owner.dispatches_waiting() >= 1)
-                })));
-            }
+            let own_next = match (held.get().is_none(), kernel.thread_session()) {
+                (true, Some(session)) => {
+                    let program = Arc::clone(kernel);
+                    let start = Box::new(move || program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
+                    kernel.send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start)).ok()
+                }
+                _ => None,
+            };
             let result = kernel
                 .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
                 .and_then(|progress| drive_blocking(kernel, progress, &|inner| serve_nesting(kernel, scope, answer, nested, held, inner)));
+            if let Some(reply) = own_next {
+                let refused = reply.wait().err().is_some_and(|error| error.to_string().contains("waits on the host's answer"));
+                held.set(Some(refused));
+            }
             *nested.borrow_mut() = Some(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
             IoAnswer::Service(Ok(Value::Null))
         }
@@ -245,8 +249,13 @@ fn serve_nesting(kernel: &RuntimeKernel, scope: &DispatchScope, answer: &Complet
     }
 }
 
-/// `Outer`'s `ASK` in `session` on a thread of its own: its end, what the nested `LOOK` reported, and whether the outer
-/// held its owner's lane as the nesting began.
+fn queued_dispatches(kernel: &RuntimeKernel) -> u64 {
+    let tables = value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == "viewerDispatchesQueued").unwrap_or_else(|| panic!("no viewer dispatch table: {tables}"))["entries"].as_f64().unwrap() as u64
+}
+
+/// `Outer`'s `ASK` in `session` on a thread of its own: its end, what the nested `LOOK` reported, and whether the
+/// session's own next message waited behind the parked outer.
 fn nested_look_on_a_thread(served: &Served, session: &'static str) -> Receiver<(Result<(), String>, Option<Looked>, Option<bool>)> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
@@ -264,38 +273,24 @@ fn nested_look_on_a_thread(served: &Served, session: &'static str) -> Receiver<(
     rx
 }
 
-// EXEC-STORE-4: a store ask made by a dispatch nested in place under a parked holder waits for the reply its driver's
-// deferred work sends, as an outermost dispatch's does, instead of failing with "sent no reply".
+// EXEC-CONC-1 (S9f, owner 2026-12-02): a process runs one message at a time. The host answers `Outer`'s unkeyed ask by
+// starting a dispatch into the very session whose parked dispatch it is answering: that start is refused as busy (it would
+// run beside the parked one), never run in place, so no store ask of it is ever made and no driver defers. The session's own
+// next message the answering thread sends is refused with a named end, never queued behind the answer it keeps waiting for.
+// The outer dispatch ends whole. (Replaces the pre-S9f test that a nested in-place dispatch's store ask waits for the
+// driver's deferred reply; an outermost dispatch's does, see the control below.)
 #[test]
-fn a_nested_in_place_dispatch_whose_store_driver_defers_gets_the_drivers_reply() {
+fn a_dispatch_a_host_starts_into_the_session_whose_parked_dispatch_it_answers_is_refused_busy() {
     let served = served_answering_calls();
     let asker = nested_look_on_a_thread(&served, "tab-a");
-    let early = RefCell::new(None);
-    let reached = within_bound(|| {
-        if early.borrow().is_none() {
-            if let Ok(done) = asker.try_recv() {
-                *early.borrow_mut() = Some(done);
-            }
-        }
-        early.borrow().is_some() || !served.asked.lock().unwrap().is_empty()
-    });
-    assert!(reached, "the asking dispatch neither ended nor had its driver defer within {BOUND:?}: it blocked before its store driver's ask");
-    let (outer, nested, held) = match early.into_inner() {
-        Some(done) => done,
-        None => {
-            let completer = complete_on_a_thread(&served, deferred(&served));
-            let done = asker
-                .recv_timeout(BOUND)
-                .unwrap_or_else(|_| panic!("the asking dispatch is still blocked {BOUND:?} after its driver's ask completed"));
-            completer.join().unwrap();
-            done
-        }
-    };
-    let driver_deferred = !served.asked.lock().unwrap().is_empty();
-    assert_eq!(outer, Ok(()), "the outer dispatch ran to its end (nested: {nested:?}, driver deferred: {driver_deferred})");
-    assert!(nested.is_some(), "the host never ran the nested dispatch: the outer's call-service was not answered in place");
-    assert_eq!(held, Some(true), "the nested dispatch did not start while the outer held its owner's lane");
-    assert_eq!(nested, Some(Ok(Some("seen".to_string()))), "the nested dispatch's store ask did not wait for its driver's deferred reply (driver deferred: {driver_deferred})");
+    let (outer, nested, held) = asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asking dispatch did not end within {BOUND:?}"));
+    assert_eq!(outer, Ok(()), "the outer dispatch ran to its end (nested: {nested:?})");
+    match nested {
+        Some(Err(refused)) => assert!(refused.contains("busy with a host-driven dispatch"), "the host's dispatch was refused for another reason: {refused}"),
+        other => panic!("the host's dispatch into the held session was not refused as busy: {other:?}"),
+    }
+    assert_eq!(held, Some(true), "the session's own next message, sent by the answering thread, was not refused with a named end");
+    assert!(served.asked.lock().unwrap().is_empty(), "a refused dispatch reached its store driver");
 }
 
 /// `Outer`'s `ASK` in the program session on a thread of its own, its `call-service` answered in place by a nested
@@ -316,31 +311,19 @@ fn nested_program_look_on_a_thread(served: &Served) -> Receiver<(Result<(), Stri
     rx
 }
 
-// EXEC-STORE-4 / EXEC-CONC-10 (owner 2026-11-30 night, Q2): a dispatch nested in place on the program's kernel holds the
-// lane its store driver's deferred reply needs, so it cannot wait: it fails loudly naming the edge (`NestedCrossing`)
-// instead of quietly answering its ask "sent no reply".
+// EXEC-CONC-1 (S9f, owner 2026-12-02): the same on the program's process. A dispatch the host starts into the Program while
+// it answers the Program's own parked dispatch is refused busy; it reaches no store driver, so none defers.
 #[test]
-fn a_dispatch_nested_in_place_on_the_program_kernel_whose_store_driver_defers_fails_naming_the_edge() {
+fn a_dispatch_a_host_starts_into_the_program_whose_parked_dispatch_it_answers_is_refused_busy() {
     let served = served_answering_calls();
     let asker = nested_program_look_on_a_thread(&served);
-    let (outer, nested) = match asker.recv_timeout(BOUND) {
-        Ok(done) => done,
-        Err(_) => {
-            let completer = complete_on_a_thread(&served, deferred(&served));
-            let done = asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the outer dispatch is still blocked {BOUND:?} after its nested driver's ask completed"));
-            completer.join().unwrap();
-            done
-        }
-    };
+    let (outer, nested) = asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the outer dispatch did not end within {BOUND:?}"));
     assert_eq!(outer, Ok(()), "the outer dispatch ran to its end (nested: {nested:?})");
     match nested {
-        Some(Err(text)) => {
-            assert!(text.contains("nested in place on program"), "the nested dispatch did not fail as a nested crossing: {text}");
-            assert!(text.contains("store driver Rows"), "the refusal does not name the store driver it could not wait for: {text}");
-            assert!(text.contains("Desk"), "the refusal does not name the asking trait: {text}");
-        }
-        other => panic!("the nested dispatch on the program's kernel did not fail naming its edge: {other:?}"),
+        Some(Err(refused)) => assert!(refused.contains("busy with a host-driven dispatch"), "the host's dispatch was refused for another reason: {refused}"),
+        other => panic!("the host's dispatch into the held program was not refused as busy: {other:?}"),
     }
+    assert!(served.asked.lock().unwrap().is_empty(), "a refused dispatch reached its store driver");
 }
 
 // Control: the same ask from an outermost dispatch in the same session parks until the driver replies.
@@ -567,7 +550,7 @@ fn neighbour_of_tab_a(served: &Served) -> String {
     (0..512).map(|i| format!("b{i}")).find(|b| served.kernel.viewer_owner(b).is_some_and(|other| Arc::ptr_eq(&other, &owner))).expect("a session on tab-a's kernel")
 }
 
-// EXEC-CONC-10 (owner 2026-11-30, Q1: a process in a call handles nothing else): while a session's dispatch waits on a
+// EXEC-CONC-13 (owner 2026-11-30, Q1: a process in a call handles nothing else): while a session's dispatch waits on a
 // call to another owner, a second dispatch of the same session does not step until the first has ended.
 #[test]
 fn a_sessions_second_dispatch_waits_while_its_first_waits_on_a_call() {
@@ -576,7 +559,7 @@ fn a_sessions_second_dispatch_waits_while_its_first_waits_on_a_call() {
     let asked = deferred(&served);
     until("the asker waits on its call holding its session's turn", || table(&served, "sessionsWaitingOnCalls") == 1);
     let second = touch_on_a_thread(&served, "tab-a".to_string());
-    until("the second dispatch waits for its session's turn", || table(&served, "dispatchesWaitingOnSessions") == 1);
+    until("the second dispatch waits in its session's mailbox", || queued_dispatches(&served.kernel) == 1);
     assert!(second.try_recv().is_err(), "the session's second dispatch ran while its first waited on a call");
     complete_on_a_thread(&served, asked).join().unwrap();
     let seen = asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked {BOUND:?} after its driver's ask completed"));
@@ -601,8 +584,8 @@ fn control_another_sessions_dispatch_on_the_same_kernel_runs_while_one_waits_on_
     until("the session tables return to zero", || table(&served, "sessionsWaitingOnCalls") == 0 && table(&served, "dispatchesWaitingOnSessions") == 0);
 }
 
-// The waiting session's turn is given back on every way its call ends: the host ending the driver's ask, and the
-// driver registered again.
+// The waiting session's turn is given back on every way its call ends: the host ending the driver's ask (the queued
+// dispatch then runs), and the program registered again (the queued dispatch ends naming the registration).
 #[test]
 fn a_sessions_turn_held_for_a_call_is_given_back_when_the_call_ends_without_a_reply() {
     for ending in ["ended", "registered"] {
@@ -611,6 +594,7 @@ fn a_sessions_turn_held_for_a_call_is_given_back_when_the_call_ends_without_a_re
         let (key, site) = deferred(&served);
         until("the asker waits on its call", || table(&served, "sessionsWaitingOnCalls") == 1);
         let second = touch_on_a_thread(&served, "tab-a".to_string());
+        until("the second dispatch waits in its session's mailbox", || queued_dispatches(&served.kernel) == 1);
         match ending {
             "ended" => {
                 let sink = Arc::clone(&served.sink);
@@ -619,7 +603,12 @@ fn a_sessions_turn_held_for_a_call_is_given_back_when_the_call_ends_without_a_re
             _ => served.kernel.register_schema(program()).map(|_| ()).expect("the program registers again"),
         }
         asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked after its call {ending}"));
-        assert_eq!(second.recv_timeout(BOUND).expect("the second dispatch ran once the first had ended"), Ok(()));
+        let second = second.recv_timeout(BOUND).expect("the second dispatch was answered once the first had ended");
+        match ending {
+            "ended" => assert_eq!(second, Ok(()), "the second dispatch ran once the first had ended"),
+            // Registering the program again ends the program: every dispatch still queued for it ends with the named end.
+            _ => assert!(second.as_ref().err().is_some_and(|why| why.contains("registered again")), "the queued dispatch was not ended naming the registration: {second:?}"),
+        }
         until("the session tables return to zero", || table(&served, "sessionsWaitingOnCalls") == 0 && table(&served, "dispatchesWaitingOnSessions") == 0);
     }
 }

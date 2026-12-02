@@ -9,7 +9,6 @@ pub mod eval_wire;
 mod client_gpu;
 mod fold_order;
 mod tick_relay;
-pub(crate) mod ticket_queue;
 pub mod memory;
 pub mod server;
 pub mod wire;
@@ -18,7 +17,7 @@ pub use crate::kernel::contract_query::contract_query_without_program;
 pub use fold_order::{FoldProgress, FoldedNext};
 pub use server::{
     call_completion_event_json, substrate_completion_event_json, os_completion_event_json, os_deferring_ops_json, os_stream_ops_json, tab_url_matches,
-    EmbeddedServer, HeldGpuAsk, HeldGpuCompletion, ServerProgress, ServerResolve,
+    EmbeddedServer, HeldGpuAsk, HeldGpuCompletion, ServerProgress, ServerRefusal, ServerResolve,
 };
 #[cfg(feature = "std")]
 pub use server::os_glob_matches;
@@ -248,11 +247,12 @@ impl EmbeddedKernel {
             step_budget: crate::config::SERVED_STEP_BUDGET,
             ..KernelConfig::default()
         };
-        let kernel = Arc::new(RuntimeKernel::new(
+        let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Client,
             Arc::clone(&entities) as Arc<dyn EntitySource>,
             config,
-        ));
+        )
+        .shared();
         kernel.attach_self();
         kernel
             .register_schema(schema)
@@ -1181,7 +1181,7 @@ impl EmbeddedKernel {
         let due = {
             let mounted = self.mounted.lock();
             let mut clock = self.ticks.lock();
-            let mut due = clock.due_among(now_ms, Calendar::local_now, mounted.as_ref());
+            let mut due = clock.due_among(now_ms, || Calendar::at(self.kernel.clock_now() as i64), mounted.as_ref());
             if !clock.is_paused() {
                 due.extend(
                     self.kernel
@@ -1447,8 +1447,10 @@ impl EmbeddedKernel {
         self.kernel.resolve_rows(reference)
     }
 
-    /// Seed `entity_type` rows into the entity cache; each row's own `id` is honored.
+    /// Seed `entity_type` rows into the entity cache; each row's own `id` is honored, and a blank stamp or default is
+    /// set as a create sets it (EXEC-DATA-1).
     pub fn seed(&self, entity_type: &str, rows: Vec<Value>) -> Result<(), String> {
+        let rows = self.kernel.new_rows(entity_type, &rows);
         if let Some(misfit) = self.kernel.created_rows_misfit(entity_type, &rows) {
             return Err(format!("seed: {misfit}"));
         }

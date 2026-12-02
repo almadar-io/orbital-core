@@ -257,6 +257,39 @@ fn served_keyed() {
     });
 }
 
+/// `served_keyed` from two threads at once, each delivering to its own row's scheduler; the time is the wall clock of a
+/// batch over every delivery both made, so a lock the two owners share shows as a number above `served_keyed`'s half.
+#[test]
+#[ignore = "G-ORBITAL-CORE-259: benchmark, run by name"]
+fn served_two_owners() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let kernel = served_keyed_kernel();
+    assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", ROWS[0]), &kernel.owner_of_site("Line", ROWS[1])), "rows r0 and r1 are two schedulers'");
+    let bodies: Vec<Value> = ROWS[..2].iter().map(|row| payload(json!({ "key": row }))).collect();
+    let run = |count: usize| {
+        std::thread::scope(|scope| {
+            for body in &bodies {
+                let kernel = &kernel;
+                scope.spawn(move || {
+                    for _ in 0..count {
+                        kernel.dispatch("Desk", None, "SEND", body.clone()).unwrap();
+                    }
+                });
+            }
+        });
+    };
+    run(WARM);
+    let mut per_op: Vec<u128> = (0..BATCHES)
+        .map(|_| {
+            let started = Instant::now();
+            run(BATCH);
+            started.elapsed().as_nanos() / (BATCH * bodies.len()) as u128
+        })
+        .collect();
+    per_op.sort_unstable();
+    println!("BENCH served_two_owners {} {}", per_op[BATCHES / 2], BATCH * bodies.len() * BATCHES);
+}
+
 /// A clean mid-size program: 24 traits, each with four guarded transitions of a `let`, two `set`s, an `if` and a
 /// `render-ui` of a small tree, over one entity of eight fields.
 fn mid_size_program() -> OrbitalSchema {

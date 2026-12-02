@@ -41,13 +41,12 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 /// Every table a parked dispatch, its session's turn, its store call or its driver's frame holds.
-const PARK_TABLES: [&str; 11] = [
+const PARK_TABLES: [&str; 10] = [
     "parkedCalls",
     "sessionsWaitingOnCalls",
     "dispatchesWaitingOnSessions",
     "viewerDispatchesOpen",
     "viewerDispatchesQueued",
-    "viewerSessionsDispatching",
     "yieldedTurns",
     "sharedReads",
     "storeCallBookings",
@@ -406,7 +405,7 @@ fn a_session_ended_while_its_dispatch_is_parked_drops_it_and_its_waiter_hears_th
     assert!(sent);
     assert!(result.is_err(), "a dispatch whose session ended while it was parked answered {result:?}");
     until("the session's turn and the viewer's dispatch are given back", || {
-        ["sessionsWaitingOnCalls", "viewerDispatchesOpen", "viewerSessionsDispatching"].iter().all(|name| table(&served.kernel, name) == 0)
+        ["sessionsWaitingOnCalls", "viewerDispatchesOpen"].iter().all(|name| table(&served.kernel, name) == 0)
     });
     assert!(served.kernel.session_ended("ending"));
     complete_asks_until(&served, "the driver answered and the call's frame ended", || left_over(&served.kernel).is_empty());
@@ -414,20 +413,19 @@ fn a_session_ended_while_its_dispatch_is_parked_drops_it_and_its_waiter_hears_th
     assert!(table(&served.kernel, "endedSessions") >= 1);
 }
 
-// Control: a dispatch nested in place inside a viewer's dispatch that parks (its host ask answered on the scheduler
-// thread by a second dispatch of the same session) does not park: it waits on its store call in place and gets the
-// driver's reply, and the outer dispatch ends after it.
+// A dispatch nested in place inside a viewer's dispatch that parks (its host ask answered on the scheduler thread by a
+// second dispatch of the same session) is a nested crossing: it is refused, never waited out on the scheduler thread
+// (owner 2026-12-02), and the outer dispatch ends. The control that follows is the same look driven by a host's thread.
 #[test]
-fn control_a_dispatch_nested_in_place_inside_a_viewers_message_waits_on_its_call_and_gets_the_reply() {
+fn a_dispatch_nested_in_place_inside_a_viewers_message_is_refused_and_the_outer_one_ends() {
     let served = served();
     let ask = begin(&served.kernel, "nest", "Outer", "ASK");
-    until("the nested look's driver asked", || !served.asked.lock().unwrap().is_empty() && table(&served.kernel, "sharedReads") == 1);
-    assert_eq!(table(&served.kernel, "parkedCalls"), 0, "the nested dispatch parked");
-    assert!(served.nested.lock().unwrap().is_empty(), "the nested look ended before its driver answered");
-    complete_asks_until(&served, "the outer ask ended", || !served.nested.lock().unwrap().is_empty());
     ended(&ask, "the outer ask");
-    assert_eq!(*served.nested.lock().unwrap(), vec![Ok(Some("seen".to_string()))]);
-    nothing_left(&served.kernel, "the nested look");
+    let nested = served.nested.lock().unwrap().clone();
+    assert_eq!(nested.len(), 1, "{nested:?}");
+    assert!(nested[0].is_err(), "the nested look waited out on a scheduler thread: {nested:?}");
+    complete_asks_until(&served, "the refused look's driver settled", || left_over(&served.kernel).is_empty());
+    nothing_left(&served.kernel, "the refused nested look");
 }
 
 // Control: a dispatch a host's thread drives on a served kernel, never a message, waits on its store call in place: its
@@ -459,7 +457,7 @@ fn control_an_unserved_kernel_answers_a_viewers_dispatch_back_and_parks_nothing(
 // the unit to that owner and parks until the reply, which its next unit applies where it popped the delivery.
 
 /// Every table a dispatch parked on a call to another owner, its session's turn or the call holds.
-const CALL_TABLES: [&str; 9] = [
+const CALL_TABLES: [&str; 8] = [
     "parkedCalls",
     "parkedOwnerCalls",
     "ownerCallsOpen",
@@ -467,7 +465,6 @@ const CALL_TABLES: [&str; 9] = [
     "sessionsWaitingOnCalls",
     "dispatchesWaitingOnSessions",
     "viewerDispatchesOpen",
-    "viewerSessionsDispatching",
     "yieldedTurns",
 ];
 
@@ -741,12 +738,56 @@ fn a_session_ended_while_its_dispatch_is_parked_on_a_call_drops_it() {
     assert!(sent);
     assert!(result.is_err(), "a dispatch whose session ended while it was parked answered {result:?}");
     until("the session's turn and the viewer's dispatch are given back", || {
-        ["sessionsWaitingOnCalls", "viewerDispatchesOpen", "viewerSessionsDispatching"].iter().all(|name| table(&served.kernel, name) == 0)
+        ["sessionsWaitingOnCalls", "viewerDispatchesOpen"].iter().all(|name| table(&served.kernel, name) == 0)
     });
     served.hold.open();
     no_call_left(&served.kernel, "the callee replied to a dropped caller");
     until("the session's end ran", || !served.kernel.owner_work_in_flight());
     assert!(served.kernel.session_ended("ending-call"));
+    assert!(!served.kernel.frame_sessions().contains(&"ending-call".to_string()), "the callee stepped for the ended session and left its frame");
+}
+
+/// A `GATE` of `holder` holds the process of row `kh` inside its host answer; `queued`'s `HIT` of the same row waits in
+/// that process's mailbox (a process runs one message at a time; another row on the same kernel is another process and
+/// would run meanwhile). Answers the row's key.
+fn call_queued_behind_a_held_owner(served: &CallServed, queued: &str) -> (String, Receiver<Begun>) {
+    let _ = begin_call(&served.kernel, "holder", "GATE", json!({ "key": "kh" }));
+    until("the holder's callee is held", || served.held.load(Ordering::SeqCst) == 1);
+    let row = "kh".to_string();
+    let call = begin_call(&served.kernel, queued, "HIT", json!({ "key": row, "n": 1 }));
+    until("the queued caller is parked", || table(&served.kernel, "parkedOwnerCalls") == 2);
+    (row, call)
+}
+
+// EXEC-DIST-9, EXEC-CALL-1 (a message to a process that ended is dropped, its sender hears DOWN): a call queued behind a
+// busy owner when its caller's session is freed steps nothing and leaves no state of that session.
+#[test]
+fn a_call_queued_when_its_session_is_freed_steps_nothing_and_leaves_no_state() {
+    let _one_held = held_one_at_a_time();
+    let served = call_served();
+    let (row, call) = call_queued_behind_a_held_owner(&served, "queued-dead");
+    served.kernel.free_session("queued-dead");
+    let (sent, result) = call.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the parked caller's waiter heard nothing within {BOUND:?} of its session's end"));
+    assert!(sent);
+    assert!(result.is_err(), "a dispatch whose session ended while its call was queued answered {result:?}");
+    served.hold.open();
+    until("the owner drained its mailbox", || !served.kernel.owner_work_in_flight());
+    assert!(!served.kernel.frame_sessions().contains(&"queued-dead".to_string()), "the queued call stepped row {row} for the ended session");
+    no_call_left(&served.kernel, "the queued call was dropped");
+}
+
+// Control: the same queued call of a live session steps once its owner is free.
+#[test]
+fn control_a_call_queued_behind_a_held_owner_steps_for_a_live_session() {
+    let _one_held = held_one_at_a_time();
+    let served = call_served();
+    let (_, call) = call_queued_behind_a_held_owner(&served, "queued-live");
+    served.hold.open();
+    let (sent, result) = call.recv_timeout(BOUND).expect("the queued call's caller ended");
+    assert!(sent);
+    result.expect("the queued call of a live session stepped");
+    assert!(served.kernel.frame_sessions().contains(&"queued-live".to_string()), "the live session's call left no frame");
+    no_call_left(&served.kernel, "the queued call ran");
 }
 
 // Control: a dispatch a host's thread drives, never a message, waits on its call in place: nothing parks, its caller is
@@ -865,7 +906,7 @@ fn owner_store_program() -> OrbitalSchema {
 }
 
 fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
-    let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
+    let _detached = kernel.enter_detached();
     kernel.dispatch(trait_name, None, event, payload(body)).unwrap();
 }
 
@@ -1247,6 +1288,79 @@ fn a_program_session_step_for_a_viewer_resumed_after_its_store_read_creates_as_t
     );
     assert_eq!(claimed_by(&served, "c-a"), Some(Value::string("u1")), "the resumed step did not create as the viewer that asked: {:?}", refusals(&outcomes));
     nothing_left(&served.kernel, "claim-a's step ended");
+}
+
+/// [`claims_program`] where `Peeker` creates a claim at each hop of one chain: on the call into the program (`c-call`),
+/// on the completion of its store read (`c-done`), and `Counter`, which hears the emit `Peeker` sends on, creates `c-sent`.
+/// A claim is created only when `@user` is its owner `u1`.
+fn hops_program() -> OrbitalSchema {
+    let claim = |id: &str| json!(["persist", "create", "Claim", { "id": id, "owner": "u1", "by": "@user.id" }]);
+    from_json_value(&json!({ "name": "parked-hops", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string", "default": "" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "PEEK", "scope": "external" }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "ASKPEEK", "effects": [["emit", "PEEK", {}]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "auxiliaryEntities": [{ "name": "Claim", "persistence": "persistent", "collection": "claims",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }, { "name": "by", "type": "string" }],
+              "create_policy": ["=", "@entity.owner", "@user.id"] }],
+          "traits": [
+              { "name": "Peeker", "linkedEntity": "Job",
+                "emits": [{ "event": "PEEKED", "scope": "external" }],
+                "listens": [{ "event": "PEEK", "triggers": "PEEK", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }], claim("c-call")] },
+                    { "from": "idle", "to": "idle", "event": "SEEN", "effects": [claim("c-done"), ["emit", "PEEKED", {}]] },
+                    { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [] }] } },
+              { "name": "Counter", "linkedEntity": "Job",
+                "listens": [{ "event": "PEEKED", "triggers": "SENT", "source": { "kind": "orbital", "orbital": "Back", "trait": "Peeker" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "SENT", "effects": [claim("c-sent")] }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Peeker" }, { "ref": "Counter" }] }] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+          "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+// C3 (one carrier): a chain that crosses a call (the viewer's emit to the program-wide `Peeker`), a completion (its store
+// read) and a send (its emit to `Counter`) steps as the same viewer at every hop: `@user` is `u1` in each, so each
+// claim is created, none as the anonymous viewer (seam) and none as the program (`program_step`).
+#[test]
+fn a_called_unit_and_a_completion_and_a_sent_unit_step_with_one_identical_context() {
+    let served = served_with(hops_program(), |kernel| {
+        identity::enable(kernel, &[]);
+        identity::sign_in_as(kernel, "claim-a", "u1", json!({}));
+    });
+    let begun = begin_call(&served.kernel, "claim-a", "ASKPEEK", json!({}));
+    let results: Mutex<Vec<Option<Begun>>> = Mutex::new(vec![None]);
+    complete_asks_until(&served, "the chain ended", || collect(std::slice::from_ref(&begun), &results));
+    let (sent, outcomes) = results.into_inner().unwrap().remove(0).expect("the chain ended");
+    assert!(sent);
+    let outcomes = outcomes.unwrap_or_else(|error| panic!("the chain failed: {error}"));
+    for hop in ["c-call", "c-done", "c-sent"] {
+        let by = served.store.find("Claim", hop).expect("the store answers").and_then(|row| row.get_path("by").cloned());
+        assert_eq!(by, Some(Value::string("u1")), "the {hop} hop did not step as u1: {:?}", refusals(&outcomes));
+    }
 }
 
 // Control: the same program-session step with no store read to park on creates as the viewer that asked, and the
@@ -1957,4 +2071,96 @@ fn control_an_unserved_kernel_answers_a_keyed_dispatch_back() {
     let program = Arc::clone(&kernel);
     let start = Box::new(move || program.start_dispatch("Line", Some("u"), "TOUCH", payload(json!({ "key": "u" })), None, None));
     assert!(kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", "u")).is_err());
+}
+
+// A host's answerer for an UNKEYED ask that itself dispatches to the very trait and session that is waiting on the ask
+// before it answers, and waits for that dispatch. A message to a busy process queues behind it, so the answer would wait for
+// the process and the process for the answer: that host thread's own request is refused with a named Down (EXEC-CALL-1),
+// so the kernel never hangs on it. Any other thread's request queues (see the control below). The deadline makes a hang
+// fail.
+#[test]
+fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_before_answering_does_not_hang() {
+    const DEADLINE: Duration = Duration::from_secs(10);
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let config = orbital_core_runtime::config::KernelConfig {
+        service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
+        ..Default::default()
+    };
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    kernel.register_schema(store_program()).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let program = Arc::downgrade(&kernel);
+    let dispatched: Arc<Mutex<Vec<Result<(), String>>>> = Arc::default();
+    let answer: Arc<CompletionAnswerer> = {
+        let dispatched = Arc::clone(&dispatched);
+        Arc::new(move |request: &IoRequest| match request {
+            IoRequest::CallService { key: None, .. } => {
+                if let Some(kernel) = program.upgrade() {
+                    let _viewer = kernel.enter_session("dl");
+                    let touch = Arc::clone(&kernel);
+                    let start = Box::new(move || touch.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
+                    let ran = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some("dl".to_string()), None, None, start)) {
+                        Ok(reply) => reply.wait().map(|_| ()).map_err(|error| error.to_string()),
+                        Err(_) => Err("answered back to run in place".to_string()),
+                    };
+                    dispatched.lock().unwrap().push(ran);
+                }
+                IoAnswer::Service(Ok(Value::Null))
+            }
+            _ => IoAnswer::Service(Ok(Value::Null)),
+        })
+    };
+    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+    handles.completions.set_sink(sink.clone());
+    let ask = begin(&kernel, "dl", "Outer", "ASK");
+    let ended = ask.recv_timeout(DEADLINE + Duration::from_secs(2));
+    assert!(ended.is_ok(), "the parked ask and the answerer's own dispatch to the same trait waited on each other: deadlock");
+    let dispatched = dispatched.lock().unwrap().clone();
+    assert!(
+        matches!(dispatched.as_slice(), [Err(why)] if why.contains("waits on the host's answer")),
+        "the answerer's dispatch to the waiting trait was not refused with a named end: {dispatched:?}"
+    );
+}
+
+// Control: a request from another thread while the ask is open is a message to a busy process: it queues, and runs after
+// the ask ended, whatever the host's answerer does meanwhile.
+#[test]
+fn a_request_from_another_thread_during_an_unkeyed_ask_queues_and_runs_after_it() {
+    const DEADLINE: Duration = Duration::from_secs(10);
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let config = orbital_core_runtime::config::KernelConfig {
+        service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
+        ..Default::default()
+    };
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    kernel.register_schema(store_program()).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let program = Arc::downgrade(&kernel);
+    let queued: Arc<Mutex<Option<Receiver<Begun>>>> = Arc::default();
+    let order: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let answer: Arc<CompletionAnswerer> = {
+        let (queued, order) = (Arc::clone(&queued), Arc::clone(&order));
+        Arc::new(move |request: &IoRequest| match request {
+            IoRequest::CallService { key: None, .. } => {
+                if let Some(kernel) = program.upgrade() {
+                    *queued.lock().unwrap() = Some(begin(&kernel, "dl", "Outer", "TOUCH"));
+                    std::thread::sleep(Duration::from_millis(300));
+                    order.lock().unwrap().push("answered");
+                }
+                IoAnswer::Service(Ok(Value::Null))
+            }
+            _ => IoAnswer::Service(Ok(Value::Null)),
+        })
+    };
+    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+    handles.completions.set_sink(sink.clone());
+    let ask = begin(&kernel, "dl", "Outer", "ASK");
+    assert!(ask.recv_timeout(DEADLINE).is_ok(), "the ask did not end");
+    order.lock().unwrap().push("ask ended");
+    let touch = queued.lock().unwrap().take().expect("the answerer sent no request");
+    let (sent, result) = touch.recv_timeout(DEADLINE).expect("the queued request never ran");
+    assert!(sent && result.is_ok(), "the queued request was refused or answered back (sent: {sent})");
+    assert_eq!(*order.lock().unwrap(), vec!["answered", "ask ended"]);
 }

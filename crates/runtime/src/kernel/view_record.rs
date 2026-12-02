@@ -16,8 +16,8 @@ pub mod client_fold;
 use client_fold::{Confirmed, Folded, Layer, Message, Moved, Owners, Paint, Predicted};
 pub use client_fold::FoldFlight;
 
-/// The session of dispatches that name no client (ticks, boot, the client-role kernel's own responses).
-pub const PROGRAM_SESSION: &str = "$program";
+/// The session of dispatches that name no client (ticks, boot, the client-role kernel's own responses), as the wire spells it.
+pub use orbital_core_base::session_key::PROGRAM_WIRE as PROGRAM_SESSION;
 
 /// What a dispatch did to one frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -278,12 +278,27 @@ impl Epochs {
     }
 }
 
-/// Every session's record. A request served by a session that keeps none (a scratch session, a fork) gets an
-/// unversioned delta: ops with no cursor, applied wherever they land.
+/// What one process keeps of its view: whether it is a scratch session, and its record. A request served by a process
+/// that keeps no record (a scratch session, a fork) gets an unversioned delta: ops with no cursor, applied wherever
+/// they land. It is dropped as one value with the process.
+#[derive(Default)]
+pub(super) struct ProcessView {
+    scratch: bool,
+    record: Option<ViewRecord>,
+}
+
+impl ProcessView {
+    /// What this part holds: its record and its scratch mark.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        usize::from(self.record.is_some()) + usize::from(self.scratch)
+    }
+}
+
+/// Every process's view, by process.
 #[derive(Default)]
 pub(super) struct ViewRecords {
-    records: Mutex<HashMap<String, ViewRecord>>,
-    scratch: Mutex<HashSet<String>>,
+    parts: Mutex<HashMap<SessionKey, ProcessView>>,
     unversioned: std::sync::atomic::AtomicBool,
     epochs: Epochs,
 }
@@ -295,31 +310,42 @@ impl ViewRecords {
     }
 
     pub(super) fn mark_scratch(&self, session: &str) {
-        self.scratch.lock().insert(session.to_string());
+        if let Some(key) = table_key(Some(session)) {
+            self.parts.lock().entry(key).or_default().scratch = true;
+        }
+    }
+
+    fn is_scratch(&self, key: &SessionKey) -> bool {
+        self.parts.lock().get(key).is_some_and(|view| view.scratch)
     }
 
     /// Whether `session` is a scratch session whose guard has not dropped.
     pub(super) fn scratch_live(&self, session: &str) -> bool {
-        self.scratch.lock().contains(session)
+        table_key(Some(session)).is_some_and(|key| self.is_scratch(&key))
     }
 
-    /// `session` ended: its record goes with it.
-    pub(super) fn drop_session(&self, session: &str) {
-        self.records.lock().remove(session);
-        self.scratch.lock().remove(session);
+    /// `process` ended: its view goes with it.
+    pub(super) fn drop_process(&self, process: &SessionKey) {
+        self.parts.lock().remove(process);
+    }
+
+    /// What `process` holds of its view.
+    #[cfg(test)]
+    pub(super) fn held_for(&self, process: &SessionKey) -> usize {
+        self.parts.lock().get(process).map_or(0, ProcessView::held)
     }
 
     pub(super) fn retained(&self) -> usize {
-        self.records.lock().len()
+        self.parts.lock().values().filter(|view| view.record.is_some()).count()
     }
 
     pub(super) fn frame_count(&self) -> usize {
-        self.records.lock().values().map(|record| record.frames.len()).sum()
+        self.parts.lock().values().filter_map(|view| view.record.as_ref()).map(|record| record.frames.len()).sum()
     }
 
     pub(super) fn frame_bytes(&self) -> u64 {
         let mut held = orbital_core_base::held::HeldBytes::default();
-        for record in self.records.lock().values() {
+        for record in self.parts.lock().values().filter_map(|view| view.record.as_ref()) {
             for (frame, entity) in &record.frames {
                 held.raw(frame.capacity() as u64);
                 held.entity(&entity.entity);
@@ -329,17 +355,17 @@ impl ViewRecords {
     }
 
     pub(super) fn scratch_count(&self) -> usize {
-        self.scratch.lock().len()
+        self.parts.lock().values().filter(|view| view.scratch).count()
     }
 
     /// The deltas every record's log keeps, summed over sessions.
     pub(super) fn log_entries(&self) -> usize {
-        self.records.lock().values().map(|record| record.log.len()).sum()
+        self.parts.lock().values().filter_map(|view| view.record.as_ref()).map(|record| record.log.len()).sum()
     }
 
     /// The held bytes every record's log keeps, summed over sessions.
     pub(super) fn log_bytes(&self) -> u64 {
-        self.records.lock().values().map(|record| record.log.bytes()).sum()
+        self.parts.lock().values().filter_map(|view| view.record.as_ref()).map(|record| record.log.bytes()).sum()
     }
 }
 
@@ -350,7 +376,7 @@ thread_local! {
 
 /// Where a delta is cursored: the record of one session, or nowhere.
 enum Cursor {
-    Session(String),
+    Session(SessionKey),
     None,
 }
 
@@ -363,11 +389,13 @@ impl RuntimeKernel {
         {
             return Cursor::None;
         }
-        match self.thread_session() {
-            None => Cursor::Session(PROGRAM_SESSION.to_string()),
-            Some(session) if self.view_records.scratch.lock().contains(&*session) => Cursor::None,
-            Some(session) => Cursor::Session(session.to_string()),
+        let Some(key) = self.session_key() else {
+            return Cursor::None;
+        };
+        if self.view_records.is_scratch(&key) {
+            return Cursor::None;
         }
+        Cursor::Session(key)
     }
 
     /// Put the diff of `writes` against this session's record on `response`, then advance the record. An empty diff
@@ -431,10 +459,12 @@ impl RuntimeKernel {
                     let endpoint = self.registry.endpoint_traits.read();
                     writes.into_iter().filter(|(frame, _)| !endpoint.contains(frame)).collect()
                 };
-                let mut records = self.view_records.records.lock();
-                let record = records
+                let mut parts = self.view_records.parts.lock();
+                let record = parts
                     .entry(session.clone())
-                    .or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
+                    .or_default()
+                    .record
+                    .get_or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
                 let mut ops = record.diff(writes);
                 let sent = record.identity.clone().or_else(|| ops.is_empty().then(FrameIdentity::default));
                 let changed = identity.filter(|current| sent.as_ref() != Some(current));
@@ -457,7 +487,7 @@ impl RuntimeKernel {
                 }
                 let from = record.advance(&mut ops, changed.as_ref(), theme_changed.as_ref(), locale_changed.as_ref());
                 Some(FrameDelta {
-                    session: Some(session),
+                    session: Some(session.wire().to_string()),
                     epoch: record.wire_epoch(),
                     from,
                     to: record.version,
@@ -509,11 +539,13 @@ impl RuntimeKernel {
         let Cursor::Session(session) = self.view_cursor() else {
             return None;
         };
-        let mut records = self.view_records.records.lock();
-        let record = records
+        let mut parts = self.view_records.parts.lock();
+        let record = parts
             .entry(session.clone())
-            .or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
-        Some(f(&session, record))
+            .or_default()
+            .record
+            .get_or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
+        Some(f(session.wire(), record))
     }
 
     /// The frames of the current session a dispatch wrote, as [`FrameWrite`]s by frame key: each executed step's
@@ -541,24 +573,25 @@ impl RuntimeKernel {
                     }
                 }
             }
-            let eid = self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON));
-            let frames = self.frames.read();
-            let mut held: Vec<(&String, &SharedEntity)> = frames
-                .iter()
-                .filter(|((_, frame_eid), frame)| {
-                    *frame_eid == eid && frame.fields().is_some_and(|f| !f.is_empty())
-                })
-                .map(|((key, _), frame)| (key, frame))
-                .collect();
-            held.sort_by(|a, b| a.0.cmp(b.0));
-            for (key, frame) in held {
-                if let Some(fields) = frame.fields() {
-                    whole
-                        .entry(key.clone())
-                        .or_default()
-                        .extend(fields.iter().map(|(k, v)| (k.clone(), (**v).clone())));
+            let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
+            self.with_frames(|frames| {
+                let mut held: Vec<(&String, &SharedEntity)> = frames
+                    .iter()
+                    .filter(|((_, frame_eid), frame)| {
+                        frame_eid == eid && frame.fields().is_some_and(|f| !f.is_empty())
+                    })
+                    .map(|((key, _), frame)| (key, frame))
+                    .collect();
+                held.sort_by(|a, b| a.0.cmp(b.0));
+                for (key, frame) in held {
+                    if let Some(fields) = frame.fields() {
+                        whole
+                            .entry(key.clone())
+                            .or_default()
+                            .extend(fields.iter().map(|(k, v)| (k.clone(), (**v).clone())));
+                    }
                 }
-            }
+            });
             let mut writes: Vec<(String, FrameWrite)> = whole
                 .into_iter()
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
@@ -570,7 +603,6 @@ impl RuntimeKernel {
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
         let boot = self.registry.boot_traits.read();
-        let session = self.thread_session();
         for (trait_name, outcome) in outcomes {
             // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
             if !outcome.executed || boot.contains(trait_name) {
@@ -583,10 +615,9 @@ impl RuntimeKernel {
             let shared_slot = self.entity_is_shared(&outcome.linked_entity);
             SEAL_SLOT.with(|slot| {
                 let mut slot = slot.borrow_mut();
-                let frames = self.frames.read();
                 let look = |slot: &mut (String, String), own: bool, field: &str, wrote: &Value| -> Value {
-                    super::frames::frame_slot_into(slot, trait_name, &outcome.linked_entity, &outcome.entity_id, session.as_deref(), shared_slot && !own);
-                    frames.get(&*slot).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone()
+                    super::frames::frame_slot_into(slot, trait_name, &outcome.linked_entity, &outcome.entity_id, shared_slot && !own);
+                    self.with_frames(|frames| frames.get(&*slot).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone())
                 };
                 let fields = written.entry(shared_key.clone()).or_default();
                 match &intrinsic {
@@ -636,13 +667,10 @@ impl RuntimeKernel {
     /// For a protocol 2 record only (EXEC-DIST-4): the state of each server-run trait instance a step of `outcomes` ran,
     /// keyed `Trait` or `Trait#row`, so it moves with the frames under the delta's version.
     fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, writes: &mut Vec<(String, FrameWrite)>) {
-        let session = self.thread_session();
-        let logs = self
-            .view_records
-            .records
-            .lock()
-            .get(session.as_deref().unwrap_or(PROGRAM_SESSION))
-            .is_some_and(ViewRecord::logs);
+        let Some(session) = self.session_key() else {
+            return;
+        };
+        let logs = self.view_records.parts.lock().get(&session).and_then(|view| view.record.as_ref()).is_some_and(ViewRecord::logs);
         if !logs {
             return;
         }
@@ -655,14 +683,14 @@ impl RuntimeKernel {
         }
     }
 
-    /// Whether keyed `row` of `trait_name` no longer exists: no instance in this session or the program session.
-    fn keyed_row_gone(&self, trait_name: &str, row: &str) -> bool {
+    /// Whether keyed `row` of `trait_name` no longer exists: no instance in this session's record or the keyed row's own.
+    pub(super) fn keyed_row_gone(&self, trait_name: &str, row: &str) -> bool {
         if !self.is_keyed_row(trait_name, row) {
             return false;
         }
-        let in_session = self.session_eid(row);
-        let states = self.state_manager.read();
-        states.get_state(trait_name, Some(row)).is_none() && states.get_state(trait_name, Some(in_session.as_str())).is_none()
+        let in_session = self.session_key().is_some_and(|session| self.records.holds_state(KeyRef::of(&session), trait_name, row));
+        let in_row = self.records.holds_state(KeyRef::Row(&self.row_owner(trait_name), row), trait_name, row);
+        !in_session && !in_row
     }
 
     /// Seal what `outcomes` wrote onto `response`: [`Self::frame_writes`] then [`Self::seal_frames`].
@@ -886,7 +914,7 @@ impl RuntimeKernel {
                 FrameOp::State { frame, .. } => {
                     let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame.as_str(), |(t, _)| t);
                     if self.trait_dispatch_mode(trait_name).is_none() {
-                        return Err(KernelError::Internal(format!("server response refused: it moves the state of trait `{trait_name}`, which this program does not declare")));
+                        return Err(KernelError::InvalidResponse(format!("it moves the state of trait `{trait_name}`, which this program does not declare")));
                     }
                 }
                 FrameOp::Del { .. } | FrameOp::Clear => {}
@@ -897,7 +925,7 @@ impl RuntimeKernel {
                 continue;
             }
             let Some((_, entity_type)) = self.frame_home(frame) else {
-                return Err(KernelError::Internal(format!("server response refused: it writes frame `{frame}`, which this program does not declare")));
+                return Err(KernelError::InvalidResponse(format!("it writes frame `{frame}`, which this program does not declare")));
             };
             let row = Value::object(fields.clone());
             let keyed = match &row {
@@ -909,7 +937,7 @@ impl RuntimeKernel {
                 _ => row.clone(),
             };
             if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
-                return Err(KernelError::Internal(format!("server response refused: {misfit}")));
+                return Err(KernelError::InvalidResponse(misfit));
             }
         }
         Ok(())
@@ -941,11 +969,33 @@ impl RuntimeKernel {
     /// Paint what a fold answers onto this kernel's frames; the writes a painter of them is owed.
     fn paint_client(&self, paint: &[(String, Paint)], here: &dyn Fn(&str, &str) -> bool) -> Vec<(String, FrameWrite)> {
         let mut writes = Vec::with_capacity(paint.len());
-        let mut frames = self.frames.write();
+        // `here` reads held state, which the write of the frames' record excludes: it is decided before the write for
+        // each field a removed frame holds, and a field that arrives meanwhile is kept.
+        let owned: std::collections::HashMap<(String, String), bool> = self.with_frames(|frames| {
+            paint
+                .iter()
+                .filter(|(_, painted)| matches!(painted, Paint::Remove))
+                .flat_map(|(frame, _)| {
+                    let slot = match frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
+                        Some((key, row)) => (key.to_string(), row.to_string()),
+                        None => (frame.clone(), RUNTIME_SINGLETON.to_string()),
+                    };
+                    let fields = frames.get(&slot).and_then(|held| held.to_value().as_object().cloned()).unwrap_or_default();
+                    fields.into_iter().map(|(field, _)| (frame.clone(), field.to_string())).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .map(|(frame, field)| {
+            let owned = here(&frame, &field);
+            ((frame, field), owned)
+        })
+        .collect();
+        self.with_frames_mut(|frames| {
         for (frame, painted) in paint {
             let slot = match frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
-                Some((key, row)) => (key.to_string(), self.session_eid(row)),
-                None => (frame.clone(), self.session_eid(RUNTIME_SINGLETON)),
+                Some((key, row)) => (key.to_string(), row.to_string()),
+                None => (frame.clone(), RUNTIME_SINGLETON.to_string()),
             };
             match painted {
                 Paint::Merge(fields) => {
@@ -963,7 +1013,7 @@ impl RuntimeKernel {
                         .and_then(|held| held.to_value().as_object().cloned())
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|(field, _)| here(frame, field.as_str()))
+                        .filter(|(field, _)| owned.get(&(frame.clone(), field.to_string())).copied().unwrap_or(true))
                         .collect();
                     if kept.is_empty() {
                         frames.remove(&slot);
@@ -983,6 +1033,7 @@ impl RuntimeKernel {
                 }
             }
         }
+        });
         writes
     }
 
@@ -996,17 +1047,14 @@ impl RuntimeKernel {
         if states.is_empty() {
             return;
         }
-        let mut state_manager = self.state_manager.write();
+        let now_ms = self.entry_ms();
         for (instance, state) in states {
             let (trait_name, row) = state_instance_parts(instance);
-            let entity_id = self.state_key(Some(row));
-            if state_manager.get_or_create_state(trait_name, entity_id.as_deref()).is_ok() {
-                if let Some(held) = state_manager.get_state_mut(trait_name, entity_id.as_deref()) {
-                    if held.current_state != *state {
-                        held.transition_to(state);
-                    }
+            let _ = self.create_instance_then(trait_name, row, now_ms, |held| {
+                if held.current_state != *state {
+                    held.transition_to(state, now_ms);
                 }
-            }
+            });
         }
     }
 
@@ -1053,7 +1101,7 @@ impl RuntimeKernel {
 
     /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
     pub(super) fn client_frame_key(&self, slot: &(String, String)) -> String {
-        if slot.1 == self.session_eid(RUNTIME_SINGLETON) {
+        if slot.1 == RUNTIME_SINGLETON {
             slot.0.clone()
         } else {
             format!("{}{}{}", slot.0, super::keyed_rows::ROW_FRAME_SEPARATOR, slot.1)
@@ -1146,12 +1194,11 @@ impl RuntimeKernel {
         if self.shared_intrinsic_fields(&entity_type).is_some() {
             slots.push(self.own_frame_slot(trait_name, eid));
         }
-        let frames = self.frames.read();
         let mut entity: Option<SharedEntity> = None;
         for slot in &slots {
             let part = match predictions.covered.get(&self.client_frame_key(slot)) {
                 Some(acknowledged) => acknowledged.as_ref().map(|fields| SharedEntity::from_value_ref(&Value::object(fields.clone()))),
-                None => frames.get(slot).cloned(),
+                None => self.with_frames(|frames| frames.get(slot).cloned()),
             };
             entity = match (entity, part) {
                 (Some(held), Some(part)) => Some(held.merged(&part)),

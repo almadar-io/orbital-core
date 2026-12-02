@@ -537,10 +537,11 @@ pub(super) fn listen(
     let started = std::thread::Builder::new().name(thread_name.clone()).spawn({
         let (completions, socks) = (completions.clone(), socks.clone());
         move || {
-            let ended = super::supervise::supervise(&thread_name, || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease));
-            if ended == super::supervise::Supervised::GaveUp && completions.claim_current(&owned_key, lease) {
-                completions.deliver(&owned_key, &owned_site, Err(err(op, OsErrorKind::Crashed, "the listener's accept loop crashed too often and was given up on")));
-            }
+            super::supervise::supervise(&thread_name, || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease), || {
+                if completions.claim_current(&owned_key, lease) {
+                    completions.deliver(&owned_key, &owned_site, Err(err(op, OsErrorKind::Crashed, "the listener's accept loop crashed too often and was given up on")));
+                }
+            });
         }
     });
     if let Err(e) = started {

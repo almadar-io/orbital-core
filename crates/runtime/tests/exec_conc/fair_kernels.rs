@@ -1,6 +1,6 @@
 //! EXEC-CONC-9 (P-057 Phase 5): fairness between owners comes from the OS scheduler, not from a reduction budget. Each
-//! kernel runs on whatever thread holds its lane, and threads are preempted by the OS, so one kernel's long dispatch
-//! never holds another kernel's request. Inside one kernel the lane still runs one dispatch at a time.
+//! kernel runs on whatever thread serves it, and threads are preempted by the OS, so one kernel's long dispatch
+//! never holds another kernel's request, nor another request of the same kernel (a kernel is no unit of exclusion).
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -9,7 +9,6 @@ use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "fair", "typeContractVersion": 1, "orbitals": [{
@@ -36,15 +35,6 @@ fn light(kernel: &RuntimeKernel) {
     kernel.dispatch("Desk", None, "LIGHT", Value::Null).unwrap();
 }
 
-/// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
-fn until(what: &str, ready: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ready() {
-        assert!(Instant::now() < deadline, "never reached: {what}");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
 #[test]
 fn a_held_dispatch_in_one_kernel_does_not_hold_a_request_to_another() {
     let (busy, other) = (kernel(), kernel());
@@ -65,9 +55,10 @@ fn a_held_dispatch_in_one_kernel_does_not_hold_a_request_to_another() {
     worker.join().unwrap();
 }
 
-/// Control: inside one kernel the lane runs one dispatch at a time, so a light request waits for the held one.
+/// S9 (owner 2026-12-02): inside one kernel a light request is neither refused nor held back by the dispatch another
+/// thread stands inside of: it stands inside a unit of its own beside it.
 #[test]
-fn control_inside_one_kernel_a_light_request_waits_for_the_held_dispatch() {
+fn inside_one_kernel_a_light_request_runs_beside_the_held_dispatch() {
     let busy = kernel();
     let schedule = Schedule::new();
     busy.follow_schedule(schedule.clone(), "k");
@@ -78,13 +69,10 @@ fn control_inside_one_kernel_a_light_request_waits_for_the_held_dispatch() {
     schedule.await_at("k:unit-begin");
     let waiter = {
         let busy = Arc::clone(&busy);
-        std::thread::spawn(move || light(&busy))
+        std::thread::spawn(move || busy.dispatch("Desk", None, "LIGHT", Value::Null).is_ok())
     };
-    until("the light request waits for the lane", || busy.dispatches_waiting() == 1);
-    assert!(!waiter.is_finished(), "a light request in the same kernel ran while the held dispatch was inside its unit");
+    assert_eq!(schedule.await_parked(2), ["k:unit-begin", "k:unit-begin"], "the light request did not stand inside a unit beside the held dispatch");
     schedule.run_free();
     worker.join().unwrap();
-    waiter.join().unwrap();
-    let passed = schedule.passed();
-    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one kernel ran two units at once: {passed:?}");
+    assert!(waiter.join().unwrap(), "a light request in the same kernel was refused while another dispatch was inside its unit");
 }

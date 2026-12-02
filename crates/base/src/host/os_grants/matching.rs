@@ -744,6 +744,17 @@ pub fn union(a: &OsGrants, b: &OsGrants) -> OsGrants {
     out
 }
 
+/// The `declared` egress origins an opener holding `held` also holds, by the exact scheme, host and port match an `os/fetch`
+/// is held to: a guest program never reaches an origin its opener cannot (EXEC-CONC-7).
+pub fn narrow_egress(held: &[String], declared: &[String]) -> Vec<String> {
+    declared.iter().filter(|origin| crate::http_wire::origin_allowed(origin, held)).cloned().collect()
+}
+
+/// `schema`'s own `egress` narrowed to what the opener holds; a program that declares none still declares none.
+pub fn narrow_program_egress(schema: &mut crate::schema::types::OrbitalSchema, held: &[String]) {
+    schema.egress = schema.egress.take().map(|declared| narrow_egress(held, &declared));
+}
+
 /// What a guest opened with `declared` holds (EXEC-CONC-7): each orbital's declared grants and the app level's narrowed
 /// to `held`, with `passed` added at the app level.
 pub fn narrow_program_grants(schema: &mut crate::schema::types::OrbitalSchema, held: &OsGrants, passed: &OsGrants) {

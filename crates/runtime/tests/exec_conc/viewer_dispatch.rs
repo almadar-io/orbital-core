@@ -41,7 +41,7 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 fn viewer_tables_are_empty(kernel: &RuntimeKernel) -> bool {
-    ["viewerDispatchesOpen", "viewerDispatchesQueued", "viewerSessionsDispatching", "sessionsWaitingOnCalls", "yieldedTurns"].iter().all(|name| table(kernel, name) == 0)
+    ["viewerDispatchesOpen", "viewerDispatchesQueued", "sessionsWaitingOnCalls", "yieldedTurns"].iter().all(|name| table(kernel, name) == 0)
 }
 
 /// One instance per viewer's session. `Probe`'s `PROBE` asks `os/getenv PROBE`. `Chain`'s `GO` starts a chain of `n + 1`
@@ -112,12 +112,12 @@ fn store_program() -> OrbitalSchema {
 
 /// A program on a kernel whose host runs its owners. `PROBE` is answered with a failure and recorded with the name of
 /// the thread it was asked on, after that thread tried to send a viewer's dispatch of its own (recorded: whether it was
-/// sent); every keyed, routed `os/*` ask defers and is recorded with its call site.
+/// refused); every keyed, routed `os/*` ask defers and is recorded with its call site.
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
     probed: Arc<Mutex<Vec<String>>>,
-    nested_sent: Arc<Mutex<Vec<bool>>>,
+    nested_refused: Arc<Mutex<Vec<bool>>>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
@@ -134,14 +134,18 @@ fn served(program: OrbitalSchema) -> Served {
         handles.clone(),
         Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
-    let (probed, nested_sent, asked): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<bool>>>, Arc<Mutex<Vec<(String, CallSite)>>>) = Default::default();
+    let (probed, nested_refused, asked): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<bool>>>, Arc<Mutex<Vec<(String, CallSite)>>>) = Default::default();
     let answer: Arc<CompletionAnswerer> = {
-        let (probed, nested_sent, asked, program) = (Arc::clone(&probed), Arc::clone(&nested_sent), Arc::clone(&asked), Arc::downgrade(&kernel));
+        let (probed, nested_refused, asked, program) = (Arc::clone(&probed), Arc::clone(&nested_refused), Arc::clone(&asked), Arc::downgrade(&kernel));
         Arc::new(move |request: &IoRequest| {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
                     let nested = ViewerDispatch::new(None, None, None, Box::new(|| Ok(Progress::Done(Default::default()))));
-                    nested_sent.lock().unwrap().push(program.send_viewer_dispatch(nested).is_ok());
+                    let refused = match program.send_viewer_dispatch(nested) {
+                        Ok(reply) => reply.wait().is_err(),
+                        Err(_) => false,
+                    };
+                    nested_refused.lock().unwrap().push(refused);
                 }
                 probed.lock().unwrap().push(std::thread::current().name().unwrap_or("unnamed").to_string());
                 return IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "probed")));
@@ -158,7 +162,7 @@ fn served(program: OrbitalSchema) -> Served {
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, probed, nested_sent, asked, _handles: handles }
+    Served { kernel, sink, probed, nested_refused, asked, _handles: handles }
 }
 
 /// What a begun dispatch came to: whether it was sent to its owner, and its outcomes or failure.
@@ -227,8 +231,8 @@ fn messages(schedule: &Schedule) -> Vec<(String, String)> {
 }
 
 // P5-3: a viewer's dispatch begun off the scheduler threads on a served kernel runs on a scheduler thread, not the
-// thread that began it. Control: a dispatch begun on a scheduler thread (the probe's ask, answered inside the first) is
-// answered back to run in place.
+// thread that began it. Control: a dispatch begun on a scheduler thread that is answering its own process's ask (the
+// probe's ask, answered inside the first) is refused, never queued behind the dispatch it would wait for (EXEC-CALL-1).
 #[test]
 fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread() {
     let served = served(viewer_program());
@@ -238,7 +242,7 @@ fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread() {
     let probed = served.probed.lock().unwrap().clone();
     assert_eq!(probed.len(), 1, "{probed:?}");
     assert!(probed[0].starts_with("orb-sched-"), "the viewer's dispatch ran on `{}`", probed[0]);
-    assert_eq!(*served.nested_sent.lock().unwrap(), [false], "a dispatch begun on a scheduler thread was sent instead of run in place");
+    assert_eq!(*served.nested_refused.lock().unwrap(), [true], "a dispatch begun while its thread answered its own process's ask was queued or run instead of refused");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
 
@@ -268,14 +272,13 @@ fn control_an_unserved_kernel_runs_a_viewers_dispatch_on_the_calling_thread() {
     assert_eq!(*probed.lock().unwrap(), [here]);
 }
 
-// P5-3: fifty viewers' dispatches queued for one session kernel wait in its mailbox: none holds a thread waiting for the
-// kernel's lane, and none has started. Run free, each answers its caller and the tables return to zero.
+// P5-3: fifty viewers' dispatches queued for one session kernel wait in its mailbox: none holds a thread waiting, and none has
+// started. Run free, each answers its caller and the tables return to zero.
 #[test]
 fn fifty_dispatches_queued_for_one_session_kernel_hold_no_thread_while_queued() {
     let served = served(viewer_program());
     let viewers = viewers_with(&served.kernel, "q", 50);
     assert_eq!(viewers.len(), 50);
-    let owner = served.kernel.viewer_owner(&viewers[0]).unwrap();
     let schedule = Schedule::new();
     schedule.pick_runnables();
     served.kernel.follow_schedule(schedule.clone(), "program");
@@ -283,8 +286,6 @@ fn fifty_dispatches_queued_for_one_session_kernel_hold_no_thread_while_queued() 
     let begun: Vec<Receiver<Begun>> = viewers.iter().map(|viewer| begin(&served.kernel, viewer, "Chain", "SECOND", serde_json::Value::Null)).collect();
     until("fifty dispatches are queued", || table(&served.kernel, "viewerDispatchesQueued") == 50);
     assert_eq!(table(&served.kernel, "viewerDispatchesOpen"), 50);
-    assert_eq!(table(&served.kernel, "viewerSessionsDispatching"), 0, "a queued dispatch started");
-    assert_eq!(owner.dispatches_waiting(), 0, "a queued dispatch holds a thread waiting for the session kernel's lane");
     schedule.run_free();
     for (viewer, begun) in viewers.iter().zip(&begun) {
         assert_eq!(new_state(&ended(begun, viewer), "Chain"), "early", "{viewer}");

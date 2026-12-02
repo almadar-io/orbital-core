@@ -189,7 +189,7 @@ fn control_an_embedded_child_that_reads_no_payload_mounts_with_the_page() {
 #[test]
 fn control_a_child_its_composer_has_composed_is_mounted_again() {
     let kernel = composer_kernel(true);
-    kernel.composed_callsite.write().insert("Child".into(), Value::object(ValueMap::default()));
+    kernel.set_composed("Child", Some(Value::object(ValueMap::default())));
     assert_eq!(names(kernel.route_mounts("/")), ["Host", "Child"]);
 }
 

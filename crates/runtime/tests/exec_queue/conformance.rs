@@ -193,7 +193,7 @@ type Parked = (
     Vec<orbital_core_runtime::resumable::PendingRequest>,
 );
 
-/// Start GO and answer every ask until the keyed call is outstanding; the lane is free while it is parked (EXEC-CONC-0).
+/// Start GO and answer every ask until the keyed call is outstanding; its process is free while it is parked (EXEC-CONC-0).
 fn parked_on_the_keyed_call(kernel: &orbital_core_runtime::kernel::RuntimeKernel) -> Parked {
     use orbital_core_runtime::resumable::{BlockingHost, IoReply, IoRequest, Progress};
     let store = orbital_core_runtime::entity_source::InMemoryEntityCache::new();

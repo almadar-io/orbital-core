@@ -458,7 +458,7 @@ fn guest_open_memory_of_a_resolved_program() {
                 "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", { "mount": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
-                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.guest", "@payload"]] }
                 ] } }]
         }]

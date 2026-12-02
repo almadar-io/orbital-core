@@ -320,7 +320,7 @@ fn navigating_sets_the_viewer_locale_from_the_route() {
     core.navigate_to("/ar/notes", None);
     assert_eq!(core.locale().as_deref(), Some("ar"));
     core.navigate_to("/notes/42", None);
-    assert_eq!(core.locale().as_deref(), Some("en"), "a path naming no locale takes the first declared, as the web does");
+    assert_eq!(core.locale().as_deref(), Some("ar"), "a path naming no locale takes the viewer's locale, here the one the last route set");
 }
 
 #[test]
@@ -627,6 +627,47 @@ fn navigating_to_another_orbitals_page_mounts_it() {
     assert_eq!(main[0].source_trait.as_deref(), Some("SettingsTrait"));
 }
 
+fn items_schema() -> OrbitalSchema {
+    let orbital = |name: &str, page: &str, path: &str, trait_name: &str| {
+        serde_json::json!({
+            "name": name,
+            "entity": { "name": format!("{name}Row"), "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": trait_name, "dispatch": "client", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": trait_name }]] }
+                ] } }],
+            "pages": [{ "name": page, "path": path, "traits": [{ "ref": trait_name }] }]
+        })
+    };
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [
+            orbital("Home", "HomePage", "/items/:id", "HomeTrait"),
+            orbital("Settings", "SettingsPage", "/items/new", "SettingsTrait")
+        ]
+    })))
+    .unwrap()
+}
+
+/// A route opens its most specific page across every orbital (EXEC-ENDPOINT-3): the current orbital's `/items/:id`
+/// does not shadow another orbital's literal `/items/new`.
+#[test]
+fn navigate_to_ranks_the_route_across_every_orbital() {
+    let schema = items_schema();
+    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
+    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    core.init_all_traits_blocking();
+    assert_eq!(core.current_page.as_deref(), Some("HomePage"));
+    core.navigate_to("/items/new", None);
+    assert_eq!(core.current_orbital_idx, 1);
+    assert_eq!(core.current_page.as_deref(), Some("SettingsPage"));
+    core.navigate_to("/items/7", None);
+    assert_eq!(core.current_orbital_idx, 0);
+    assert_eq!(core.current_page.as_deref(), Some("HomePage"));
+    assert_eq!(core.route_params.get("id"), Some(&Value::string("7")), "control: a value opens the parameter page");
+}
+
 /// A dispatch the kernel refuses is reported, never dropped silently.
 #[test]
 fn a_refused_dispatch_is_reported() {
@@ -753,12 +794,12 @@ fn a_trait_two_pages_name_starts_again_with_the_params_of_the_page_opened() {
     core.navigate_to("/home", None);
     core.mount_page_blocking();
     assert_eq!(main_prop(&core, "title"), ["plain"], "back on the plain page the param is gone");
-    assert_eq!(core.locale().as_deref(), Some("en"));
+    assert_eq!(core.locale().as_deref(), Some("sl"), "a path naming no locale keeps the viewer's locale");
 
     core.navigate_to("/zz/home", None);
     core.mount_page_blocking();
     assert_eq!(main_prop(&core, "title"), ["zz"], "edge: a segment that is no declared locale still reaches the trait as the param");
-    assert_eq!(core.locale().as_deref(), Some("en"), "edge: and the viewer's locale is the first declared one");
+    assert_eq!(core.locale().as_deref(), Some("sl"), "edge: and the viewer's locale stays the one it had");
 }
 
 /// `navigate-back` returns to the previous page and its params; with no history it stays.
@@ -1482,7 +1523,7 @@ impl crate::LazySource for BlogFile {
             return Err(format!("no file {file}"));
         }
         let schema = from_json_value(&(serde_json::json!({
-            "name": "App",
+            "name": "BlogProgram",
             "typeContractVersion": 1, "orbitals": [{
                 "name": "Blog",
                 "entity": { "name": "Post", "fields": [{ "name": "id", "type": "string" }] },

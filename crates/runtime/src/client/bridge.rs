@@ -12,14 +12,16 @@ use crate::client::http::BridgeError;
 use crate::row_query::RowPage;
 use orbital_core_base::row_set::RowSetRef;
 use crate::effects::response::{EventRequest, EventResponse};
-use crate::embed::wire::{DispatchWire, MountLegWire, RoutedLeg};
+use crate::effects::response::MountSeed;
+use crate::embed::wire::{DispatchWire, RoutedLeg, StatefulLegWire};
+use serde::{Deserialize, Serialize};
 use crate::kernel::AwaitingTrait;
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::value::Value;
 
 /// Whether a host keeps the circuit state between requests: the one declared fact of a connection that picks which of
-/// the kernel's planned legs a client posts (EXEC-DIST-2, -5, -11). The web reads it from the host's `/register` answer
-/// (`topology`, absent meaning stateless); a native bridge is told it by whoever builds it.
+/// the kernel's planned legs a client posts (EXEC-DIST-2, -5, -11). The host declares it in its `/register` answer
+/// (`topology`, absent meaning stateless); no client chooses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HostTopology {
     /// Each leg carries the circuit state the host runs it against.
@@ -29,8 +31,23 @@ pub enum HostTopology {
     HoldsCircuitState,
 }
 
+impl HostTopology {
+    /// The topology a host's `/register` answer declares: `"stateful"` holds the circuit state, `"stateless"` or no
+    /// `topology` carries it; anything else is refused.
+    pub fn from_register_answer(answer: &serde_json::Value) -> Result<Self, String> {
+        match answer.get("topology") {
+            None | Some(serde_json::Value::Null) => Ok(Self::CarriesCircuitState),
+            Some(serde_json::Value::String(declared)) if declared == "stateless" => Ok(Self::CarriesCircuitState),
+            Some(serde_json::Value::String(declared)) if declared == "stateful" => Ok(Self::HoldsCircuitState),
+            Some(other) => Err(format!("register: `topology` is \"stateless\" or \"stateful\", not {other}")),
+        }
+    }
+}
+
 /// One request a client posts and what folding its answer needs (the web's `PlannedLeg`).
-#[derive(Debug, Clone)]
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlannedLeg {
     pub orbital: String,
     pub leg: EventRequest,
@@ -47,18 +64,53 @@ impl PlannedLeg {
 }
 
 /// What a dispatch posts to a host of one topology, and the traits awaiting it.
-#[derive(Debug, Clone, Default)]
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlannedDispatch {
     pub legs: Vec<PlannedLeg>,
     pub awaiting: Vec<AwaitingTrait>,
     /// The kernel flight the dispatch's predictions are layered under until its answer folds (EXEC-DIST-7a).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub layer: Option<u64>,
+}
+
+/// What a dispatch wire says about its legs: the part of a [`DispatchWire`] a plan reads, so a host that holds the wire
+/// as JSON asks the kernel for its plan without the kernel owning a second reading of it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchLegs {
+    pub server_legs: Vec<RoutedLeg>,
+    pub mode: DispatchMode,
+    pub already_delivered: Vec<(String, String)>,
+    pub awaiting: Vec<AwaitingTrait>,
+    #[serde(default)]
+    pub flight: Option<u64>,
+    pub stateful_leg: Option<StatefulLegWire>,
+}
+
+impl From<&DispatchWire> for DispatchLegs {
+    fn from(wire: &DispatchWire) -> Self {
+        Self {
+            server_legs: wire.server_legs.clone(),
+            mode: wire.mode,
+            already_delivered: wire.already_delivered.clone(),
+            awaiting: wire.awaiting.clone(),
+            flight: wire.flight,
+            stateful_leg: wire.stateful_leg.clone(),
+        }
+    }
 }
 
 impl HostTopology {
     /// The legs `wire` posts: its server legs when it has any (a client-only seed's keep the state they carry, since no
     /// host holds it), else its stateful leg on a host that holds the circuit state, so that host advances its copy.
     pub fn dispatch_legs(self, wire: &DispatchWire) -> PlannedDispatch {
+        self.plan_dispatch(&DispatchLegs::from(wire))
+    }
+
+    /// [`Self::dispatch_legs`] over the legs a dispatch wire carries, however the host holds it.
+    pub fn plan_dispatch(self, wire: &DispatchLegs) -> PlannedDispatch {
         if !wire.server_legs.is_empty() {
             let keeps_state = self == Self::CarriesCircuitState || matches!(wire.mode, DispatchMode::HybridClientOnly);
             return PlannedDispatch {
@@ -92,7 +144,7 @@ impl HostTopology {
     }
 
     /// The mount legs a host of this topology is posted, of the two the kernel plans.
-    pub fn mount_legs(self, legs: Vec<MountLegWire>, stateful_legs: Vec<MountLegWire>) -> Vec<MountLegWire> {
+    pub fn mount_legs<T>(self, legs: Vec<T>, stateful_legs: Vec<T>) -> Vec<T> {
         match self {
             Self::CarriesCircuitState => legs,
             Self::HoldsCircuitState => stateful_legs,
@@ -100,12 +152,154 @@ impl HostTopology {
     }
 }
 
+/// What a client mounted on one orbital, for the mount that revives its ended session.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountedOrbital {
+    pub orbital: String,
+    pub seeds: Vec<MountSeed>,
+    #[serde(default)]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub crumb: Option<String>,
+}
+
+/// The route a client last opened and the crumb of the navigate that opened it.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenedRoute {
+    pub route: String,
+    #[serde(default)]
+    pub crumb: Option<String>,
+}
+
+/// What a client holds when its host refuses a leg with `SESSION_ENDED`.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHeld {
+    /// The orbital the refused leg was posted to.
+    pub orbital: String,
+    pub mounted: Vec<MountedOrbital>,
+    #[serde(default)]
+    pub opened: Option<OpenedRoute>,
+    #[serde(default)]
+    pub entity_id: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+/// One request that sets a client's session up again.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReseedLeg {
+    pub orbital: String,
+    pub leg: EventRequest,
+    /// Its answer is folded only when it succeeded (an empty mount of the opened route); otherwise always.
+    pub fold_only_on_success: bool,
+}
+
+/// What a client posts when its host refuses a leg with `SESSION_ENDED` (EXEC-DIST-19, G-CROSS-706): `legs` in order, each
+/// answer folded as a push, then the refused leg `retries` times; a refusal of that retry is the client's failure.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReseedPlan {
+    pub legs: Vec<ReseedLeg>,
+    pub retries: u32,
+}
+
+/// The mounts that revive a session the host ended: what the client mounted on the refused orbital with the frames it
+/// holds, else what it mounted on every orbital, else an empty `$MOUNT` of the route it last opened.
+pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld) -> ReseedPlan {
+    let revive = |mounted: &MountedOrbital| {
+        let mut leg = embedded.reseed_leg(&mounted.seeds, held.entity_id.as_deref());
+        leg.payload = mounted.payload.clone().filter(|payload| !payload.is_null());
+        leg.route = mounted.route.clone();
+        leg.crumb = mounted.crumb.clone();
+        leg.locale = held.locale.clone();
+        ReseedLeg { orbital: mounted.orbital.clone(), leg, fold_only_on_success: false }
+    };
+    let mounts: Vec<&MountedOrbital> = held.mounted.iter().filter(|mounted| !mounted.seeds.is_empty()).collect();
+    let here: Vec<&MountedOrbital> = mounts.iter().copied().filter(|mounted| mounted.orbital == held.orbital).collect();
+    let legs = if !here.is_empty() {
+        here.into_iter().map(revive).collect()
+    } else if !mounts.is_empty() {
+        mounts.into_iter().map(revive).collect()
+    } else {
+        let mut leg = embedded.reseed_leg(&[], None);
+        leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
+        if let Some(opened) = &held.opened {
+            leg.route = Some(opened.route.clone());
+            leg.crumb = opened.crumb.clone();
+        }
+        leg.locale = held.locale.clone();
+        vec![ReseedLeg { orbital: held.orbital.clone(), leg, fold_only_on_success: true }]
+    };
+    ReseedPlan { legs, retries: 1 }
+}
+
+/// The `$FRAMES` request that answers `resync`: this client's frames of the session the host numbered past, from the
+/// version it holds.
+pub fn resync_leg(embedded: &crate::embed::EmbeddedKernel, resync: &crate::kernel::FramesResync) -> EventRequest {
+    let mut leg = embedded.frames_since_leg(resync.since);
+    leg.client_id = Some(resync.session.clone());
+    leg
+}
+
+/// The kernel's client plans for a host that holds a dispatch wire, a mount wire or its mount ledger as text (wasm, the
+/// C ABI): the wires are read as JSON and the typed plan is handed back for the host to write as it writes every wire.
+pub mod plans {
+    use super::{plan_reseed, resync_leg, DispatchLegs, HostTopology, PlannedDispatch, ReseedPlan, SessionHeld};
+    use crate::effects::response::EventRequest;
+
+    fn read<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result<T, String> {
+        serde_json::from_str(json).map_err(|e| format!("{what}: {e}"))
+    }
+
+    /// The topology a host's `/register` answer (JSON) declares.
+    pub fn declare_topology(register_answer_json: &str) -> Result<HostTopology, String> {
+        HostTopology::from_register_answer(&read(register_answer_json, "register answer")?)
+    }
+
+    /// The legs a dispatch wire (`DispatchWire` JSON) posts to a host of `topology`.
+    pub fn plan_dispatch(topology: HostTopology, dispatch_wire_json: &str) -> Result<PlannedDispatch, String> {
+        let wire: DispatchLegs = read(dispatch_wire_json, "dispatch wire")?;
+        Ok(topology.plan_dispatch(&wire))
+    }
+
+    /// The mount legs a host of `topology` is posted: a `MountWire`'s `legs` or `statefulLegs`, each a JSON array.
+    pub fn mount_legs(topology: HostTopology, legs_json: &str, stateful_legs_json: &str) -> Result<Vec<serde_json::Value>, String> {
+        let legs: Vec<serde_json::Value> = read(legs_json, "mount legs")?;
+        let stateful: Vec<serde_json::Value> = read(stateful_legs_json, "stateful mount legs")?;
+        Ok(topology.mount_legs(legs, stateful))
+    }
+
+    /// What to post when the host refuses a leg with `SESSION_ENDED` (`SessionHeld` JSON).
+    pub fn reseed(embedded: &crate::embed::EmbeddedKernel, held_json: &str) -> Result<ReseedPlan, String> {
+        let held: SessionHeld = read(held_json, "session held")?;
+        Ok(plan_reseed(embedded, &held))
+    }
+
+    /// The `$FRAMES` request for a host that numbered `session`'s frames past version `since`.
+    pub fn resync(embedded: &crate::embed::EmbeddedKernel, session: &str, since: u64) -> EventRequest {
+        resync_leg(embedded, &crate::kernel::FramesResync { session: session.to_string(), since })
+    }
+}
+
 /// Abstract event transport. `Send + Sync` so the desktop/game clients can move an
 /// `Arc<dyn ServerBridge>` into their background request thread.
 pub trait ServerBridge: Send + Sync {
-    /// Whether the host behind this bridge holds the circuit state, as declared by whoever built the bridge.
-    fn topology(&self) -> HostTopology {
-        HostTopology::CarriesCircuitState
+    /// Tell the host the program this client runs and learn from its answer whether it holds the circuit state. A bridge
+    /// whose requests run in this process carries the state on every leg.
+    fn register(&self, _schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        Ok(HostTopology::CarriesCircuitState)
     }
 
     fn send_event_with_options(
@@ -188,8 +382,8 @@ pub trait ServerBridge: Send + Sync {
 
 #[cfg(feature = "client-http")]
 impl ServerBridge for crate::client::http::SyncServerBridge {
-    fn topology(&self) -> HostTopology {
-        crate::client::http::SyncServerBridge::topology(self)
+    fn register(&self, schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        crate::client::http::SyncServerBridge::register(self, schema)
     }
 
     fn send_event_with_options(
@@ -239,10 +433,11 @@ pub(crate) fn seed_into(
     rows: &[Value],
 ) -> Result<(), String> {
     use crate::entity_source::EntitySource;
-    if let Some(misfit) = kernel.created_rows_misfit(entity_type, rows) {
+    let rows = kernel.new_rows(entity_type, rows);
+    if let Some(misfit) = kernel.created_rows_misfit(entity_type, &rows) {
         return Err(format!("seed: {misfit}"));
     }
-    for row in rows {
+    for row in &rows {
         entities.create(entity_type, row)?;
     }
     Ok(())

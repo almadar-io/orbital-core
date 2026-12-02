@@ -38,7 +38,7 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 /// Every table a parked dispatch, its session's turn or its call holds.
-const CALL_TABLES: [&str; 9] = [
+const CALL_TABLES: [&str; 8] = [
     "parkedCalls",
     "parkedOwnerCalls",
     "ownerCallsOpen",
@@ -46,7 +46,6 @@ const CALL_TABLES: [&str; 9] = [
     "sessionsWaitingOnCalls",
     "dispatchesWaitingOnSessions",
     "viewerDispatchesOpen",
-    "viewerSessionsDispatching",
     "yieldedTurns",
 ];
 
@@ -397,7 +396,7 @@ fn a_reply_landed_in_a_turn_runs_its_callers_rest_next_on_that_thread() {
     assert_eq!(view, row, "the caller's rest ran on {view}, not next on {row}, the thread whose turn landed its reply");
     assert!(table(&served.kernel, "runNextUsed") > used, "no turn was taken from a run-next slot");
     let grown = grew(&rows, &park_rows(&served.kernel));
-    for (row, count) in [("parksOnOwnerCalls", 1), ("parkResumes", 1), ("viewerDispatchesRun", 1), ("sessionTurnWakes", 1), ("parksOnStoreCalls", 0), ("parkResumesNotReady", 0), ("resumesRunNext", 1)] {
+    for (row, count) in [("parksOnOwnerCalls", 1), ("parkResumes", 1), ("viewerDispatchesRun", 1), ("sessionTurnWakes", 0), ("parksOnStoreCalls", 0), ("parkResumesNotReady", 0), ("resumesRunNext", 1)] {
         assert_eq!(grown[row], count, "{row}: {grown:?}; parks {parks:?}");
     }
     no_call_left(&served.kernel, "the parked caller ended");
@@ -405,7 +404,7 @@ fn a_reply_landed_in_a_turn_runs_its_callers_rest_next_on_that_thread() {
 
 // A dispatch that sends two `MARK`s to one new row of its session's own (see [`session_program`]) parks exactly twice,
 // once on each `Line:MARK`: the first call creates the row and steps its `INIT` and `MARK`, the second finds it `marked`.
-// Each park's session turn wakes only its own mailbox; no resume finds its call unanswered; its outcomes equal the same
+// A parked process holds only itself: handing its turn back wakes no other mailbox; no resume finds its call unanswered; its outcomes equal the same
 // dispatch whose calls wait in place and the same dispatch on a kernel with no owners; nothing is left. (`TWICE` to two
 // keys would not park: two distinct rows of the program session run as keyed children, which wait on their calls in
 // place, EXEC-CONC-1a.)
@@ -426,7 +425,7 @@ fn a_dispatch_parked_on_several_calls_ends_as_its_twin_waited_in_place() {
     println!("the parks of one TWICE on one new row: {parks:?}");
     assert_eq!(parked_on(&served, since), [MARK, MARK], "{parks:?}");
     let grown = grew(&rows, &park_rows(&served.kernel));
-    for (row, count) in [("parksOnOwnerCalls", 2), ("parkResumes", 2), ("viewerDispatchesRun", 1), ("sessionTurnWakes", 2), ("parksOnStoreCalls", 0), ("parkResumesNotReady", 0)] {
+    for (row, count) in [("parksOnOwnerCalls", 2), ("parkResumes", 2), ("viewerDispatchesRun", 1), ("sessionTurnWakes", 0), ("parksOnStoreCalls", 0), ("parkResumesNotReady", 0)] {
         assert_eq!(grown[row], count, "{row}: {grown:?}; parks {parks:?}");
     }
     assert_eq!(served.inits_asked.load(Ordering::SeqCst) - inits, 1, "the row's INIT ran other than once");
@@ -459,7 +458,7 @@ fn a_first_delivery_to_a_new_row_is_one_call() {
     println!("the parks of one GO on a new row: {parks:?}");
     assert_eq!(parked_on(&served, since), [MARK], "{parks:?}");
     let grown = grew(&rows, &park_rows(&served.kernel));
-    for (row, count) in [("parksOnOwnerCalls", 1), ("parkResumes", 1), ("viewerDispatchesRun", 1), ("sessionTurnWakes", 1), ("parksOnStoreCalls", 0), ("parkResumesNotReady", 0)] {
+    for (row, count) in [("parksOnOwnerCalls", 1), ("parkResumes", 1), ("viewerDispatchesRun", 1), ("sessionTurnWakes", 0), ("parksOnStoreCalls", 0), ("parkResumesNotReady", 0)] {
         assert_eq!(grown[row], count, "{row}: {grown:?}; parks {parks:?}");
     }
     assert_eq!((served.rows_asked.load(Ordering::SeqCst) - rows_base, served.inits_asked.load(Ordering::SeqCst) - inits_base), (1, 1));

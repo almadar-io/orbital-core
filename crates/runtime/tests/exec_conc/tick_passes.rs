@@ -1,6 +1,4 @@
-//! P-058 Phase 5 (P5-2): a host's tick timer only sends; its pass is the program's message, run by a scheduler thread,
-//! and a pass still queued or running when the timer fires again is not queued a second time.
-//! P-058 L4: the pass only finds the due ticks; each is a program message of its own, run in bounded turns that park on a
+//! P-058 L4: a tick pass is data, the due ticks it found; each is a program message of its own, run in bounded turns that park on a
 //! store call, sent again only once its last firing has ended, dropped and counted when the mailbox is full.
 
 use super::owner_kernels::served_with;
@@ -11,8 +9,7 @@ use orbital_core_base::json_value::value_to_json;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::owners::{DetachedScope, DueTickSent};
-use orbital_core_runtime::kernel::owners::{TickPassFn, TickPassSent};
+use orbital_core_runtime::kernel::owners::DueTickSent;
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -20,9 +17,9 @@ use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDo
 use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn program() -> OrbitalSchema {
@@ -43,75 +40,23 @@ fn until(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
-fn recording() -> (TickPassFn, Arc<Mutex<Vec<String>>>) {
-    let ran: Arc<Mutex<Vec<String>>> = Arc::default();
-    let seen = Arc::clone(&ran);
-    let pass: TickPassFn = Arc::new(move || seen.lock().unwrap().push(std::thread::current().name().unwrap_or("unnamed").to_string()));
-    (pass, ran)
-}
-
-// P5-2: the timer's thread runs no kernel code; the pass runs on a scheduler thread.
+// A due tick is the program's own message: it runs on a scheduler thread, never the sender's, and a schedule records it
+// on the program's mailbox.
 #[test]
-fn a_tick_pass_runs_on_a_scheduler_thread_not_the_timers() {
-    let kernel = served_with(program());
-    let (pass, ran) = recording();
-    assert_eq!(kernel.send_tick_pass(&pass), TickPassSent::Sent);
-    until("the pass ran", || !ran.lock().unwrap().is_empty());
-    let thread = ran.lock().unwrap()[0].clone();
-    assert!(thread.starts_with("orb-sched-"), "the tick pass ran on `{thread}`");
-}
-
-// Control: a kernel with no owners served runs the pass on the timer's own thread, as before.
-#[test]
-fn control_with_no_owners_served_the_pass_runs_on_the_timers_thread() {
-    let kernel = crate::support::TestKernel::server().register(program());
-    let (pass, ran) = recording();
-    assert_eq!(kernel.send_tick_pass(&pass), TickPassSent::RanHere);
-    let here = std::thread::current().name().unwrap_or("unnamed").to_string();
-    assert_eq!(*ran.lock().unwrap(), [here]);
-}
-
-// The pass is the program's own message: a schedule records it on the program's mailbox.
-#[test]
-fn a_tick_pass_is_recorded_as_the_programs_message() {
+fn a_due_tick_is_recorded_as_the_programs_message_and_runs_on_a_scheduler_thread() {
     let kernel = served_with(program());
     let schedule = Schedule::new();
     schedule.run_free();
     kernel.follow_schedule(schedule.clone(), "program");
-    let (pass, ran) = recording();
-    kernel.send_tick_pass(&pass);
-    until("the pass ran", || !ran.lock().unwrap().is_empty() && !kernel.owner_work_in_flight());
-    assert!(schedule.passed().iter().any(|point| point == "program:message:tick-pass"), "{:?}", schedule.passed());
+    assert_eq!(kernel.send_due_tick("Desk", "t"), DueTickSent::Sent);
+    until("the tick's message ran", || schedule.passed().iter().any(|point| point == "program:message:due-tick:Desk:t") && !kernel.owner_work_in_flight());
 }
 
-// A slow pass does not pile passes up: firings while one is queued or running are coalesced, and the next firing after
-// it ends is sent again.
+// Control: a kernel with no owners served sends nothing; the host fires the tick where it is.
 #[test]
-fn a_slow_tick_pass_does_not_pile_up_passes() {
-    let kernel = served_with(program());
-    let runs = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let pass: TickPassFn = {
-        let (runs, gate) = (Arc::clone(&runs), Arc::clone(&gate));
-        Arc::new(move || {
-            runs.fetch_add(1, Ordering::SeqCst);
-            let (open, opened) = &*gate;
-            let mut open = open.lock().unwrap();
-            while !*open {
-                open = opened.wait(open).unwrap();
-            }
-        })
-    };
-    assert_eq!(kernel.send_tick_pass(&pass), TickPassSent::Sent);
-    until("the first pass is running", || runs.load(Ordering::SeqCst) == 1);
-    let firings: Vec<TickPassSent> = (0..10).map(|_| kernel.send_tick_pass(&pass)).collect();
-    assert!(firings.iter().all(|sent| *sent == TickPassSent::Coalesced), "{firings:?}");
-    *gate.0.lock().unwrap() = true;
-    gate.1.notify_all();
-    until("the pass ended", || !kernel.owner_work_in_flight());
-    assert_eq!(runs.load(Ordering::SeqCst), 1, "coalesced firings ran");
-    assert_eq!(kernel.send_tick_pass(&pass), TickPassSent::Sent, "control: a firing after the pass ended is sent");
-    until("the next pass ran", || runs.load(Ordering::SeqCst) == 2);
+fn control_with_no_owners_served_a_due_tick_is_not_sent() {
+    let kernel = crate::support::TestKernel::server().register(program());
+    assert_eq!(kernel.send_due_tick("Desk", "t"), DueTickSent::Unserved);
 }
 
 fn payload(value: serde_json::Value) -> Value {
@@ -201,7 +146,6 @@ struct Served {
 }
 
 fn served(crash: Option<Arc<AtomicBool>>) -> Served {
-    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let clock = crash.map(|armed| {
         let clock: orbital_core_runtime::config::DispatchClock = Arc::new(move || {
             if armed.swap(false, Ordering::SeqCst) {
@@ -211,6 +155,22 @@ fn served(crash: Option<Arc<AtomicBool>>) -> Served {
         });
         clock
     });
+    served_clocked(clock)
+}
+
+/// [`served`] whose clock panics on every read while `broken` holds.
+fn served_broken(broken: Arc<AtomicBool>) -> Served {
+    let clock: orbital_core_runtime::config::DispatchClock = Arc::new(move || {
+        if broken.load(Ordering::SeqCst) {
+            panic!("an injected clock crash on every read");
+        }
+        1_000.0
+    });
+    served_clocked(Some(clock))
+}
+
+fn served_clocked(clock: Option<orbital_core_runtime::config::DispatchClock>) -> Served {
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig { clock, ..Default::default() };
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
     kernel.register_schema(due_program()).unwrap();
@@ -382,26 +342,31 @@ fn due_ticks_run_one_message_each_in_the_order_sent_and_a_queued_tick_is_not_que
     assert_eq!(table(&served.kernel, "lockPathForeignSteps"), foreign);
 }
 
-// P-058 L4, decided by the schedule: a pass's due ticks are bounded, one message per turn, so a row's message sent after
-// the first of them runs before the last. Red under the one-message pass: every tick ran in the pass's one turn.
+// P-058 L4 under one process (EXEC-CONC-15): the program is one process with one mailbox. Each due tick is one message
+// and one scheduler turn of its own, and a message the program sends after them (the `SEND_TOUCH` dispatch, whose
+// delivery to the row exists only once it ran) waits its turn behind them in arrival order; the row's message follows.
+// Replaces the pass-era claim that another owner's message runs between the pass's ticks: the program's own messages
+// never interleave with each other.
 #[test]
-fn a_pass_of_many_due_ticks_lets_another_owners_message_run_between_its_ticks() {
+fn a_pass_of_many_due_ticks_is_one_turn_per_tick_and_the_programs_next_message_waits_behind_them() {
     let served = served(None);
     let schedule = picks_held(&served.kernel);
     for tick in ["a", "b", "c"] {
         assert_eq!(served.kernel.send_due_tick("Clock", tick), DueTickSent::Sent, "{tick}");
     }
     {
-        let _detached = DetachedScope::enter();
+        let _detached = served.kernel.enter_detached();
         served.kernel.dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
     }
-    // `let_pass` wakes no waiting picker; running free does, and picks the mailbox ready longest as `pick` would.
     schedule.run_free();
     until("the ticks and the row's message ran", || settled(&served.kernel) && line_state(&served.kernel, "between") == "touched");
     let passed = schedule.passed();
     let at = |suffix: &str| passed.iter().position(|point| point.ends_with(suffix)).unwrap_or_else(|| panic!("{suffix} never ran: {passed:?}"));
-    let (first, row, last) = (at(":message:due-tick:Clock:a"), at(":message:deliver:Line:TOUCH"), at(":message:due-tick:Clock:c"));
-    assert!(first < row && row < last, "the row's message did not run between the ticks: {passed:?}");
+    let (first, second, last) = (at(":message:due-tick:Clock:a"), at(":message:due-tick:Clock:b"), at(":message:due-tick:Clock:c"));
+    let (dispatch, row) = (at("program:message:dispatch"), at(":message:deliver:Line:TOUCH"));
+    assert!(first < second && second < last && last < dispatch && dispatch < row, "the program's messages did not run in arrival order, the row's after them: {passed:?}");
+    let turns = |from: usize, to: usize| passed[from..to].iter().filter(|point| *point == "pick:program").count();
+    assert!(turns(first, second) >= 1 && turns(second, last) >= 1, "two due ticks ran in one turn: {passed:?}");
 }
 
 // P-058 L4: a due tick that panics is its own message: it is contained, its tick may be sent again, and the next ticks
@@ -418,12 +383,49 @@ fn a_due_tick_that_panics_is_contained_and_the_next_due_tick_runs() {
     until("the next ticks ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(2.0));
 }
 
+// EXEC-TICK-10 (owner 2026-12-01, Erlang restart intensity): a tick whose run crashes every time is sent again only
+// until it has crashed more than the supervisor's limit within its window; then it is given up on, counted, and no
+// longer sent, while another tick goes on.
+#[test]
+fn a_due_tick_that_panics_every_time_is_given_up_after_the_restart_limit() {
+    use orbital_core_runtime::os_host::supervise::MAX_RESTARTS;
+    let broken = Arc::new(AtomicBool::new(true));
+    let served = served_broken(Arc::clone(&broken));
+    for sent in 0..=MAX_RESTARTS {
+        assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Sent, "send {sent} is within the limit");
+        until("the crashed tick is no longer open", || settled(&served.kernel));
+    }
+    assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::GivenUp, "a tick past the limit was sent again");
+    assert_eq!(table(&served.kernel, "ticksGivenUp"), 1);
+    assert_eq!(table(&served.kernel, "dueTicksOpen"), 0, "a given-up tick was left open");
+    broken.store(false, Ordering::SeqCst);
+    assert_eq!(served.kernel.send_due_tick("Clock", "b"), DueTickSent::Sent, "another tick of the trait stopped with it");
+    until("the other tick ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(1.0));
+    assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::GivenUp, "the given-up tick came back with a healthy clock");
+}
+
+// Control: a tick that panics once and then succeeds is never given up on, however often it is sent after.
+#[test]
+fn control_a_due_tick_that_panics_once_keeps_running() {
+    use orbital_core_runtime::os_host::supervise::MAX_RESTARTS;
+    let armed = Arc::new(AtomicBool::new(true));
+    let served = served(Some(Arc::clone(&armed)));
+    for _ in 0..=MAX_RESTARTS + 4 {
+        assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Sent);
+        until("the tick ended", || settled(&served.kernel));
+    }
+    assert_eq!(table(&served.kernel, "ticksGivenUp"), 0);
+    assert_eq!(field(&served.kernel, "Clock", "count"), json!((MAX_RESTARTS + 4) as f64));
+}
+
 // P-058 L4: a due tick a full program mailbox refuses is dropped and counted, never waited for and never left open.
 #[test]
 fn a_due_tick_a_full_program_mailbox_refuses_is_dropped_and_counted() {
     const MAILBOX_BOUND: usize = 65_536;
     let served = served(None);
-    let schedule = picks_held(&served.kernel);
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
     for index in 0..MAILBOX_BOUND {
         assert_eq!(served.kernel.send_due_tick("Clock", &format!("filler-{index}")), DueTickSent::Sent);
     }
@@ -469,4 +471,138 @@ fn control_with_no_owners_served_a_due_tick_is_answered_back() {
     let kernel = crate::support::TestKernel::server().register(due_program());
     assert_eq!(kernel.send_due_tick("Clock", "a"), DueTickSent::Unserved);
     assert_eq!(table(&kernel, "dueTicksOpen"), 0);
+}
+
+// One scheduler: an unwatched hosted guest's tick pass is a message in its own kernel's program mailbox, recorded by a
+// schedule that follows that kernel, never work a timer thread queues or runs itself.
+mod guest_ticker {
+    use super::*;
+    use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations};
+
+    struct Host {
+        kernel: Arc<RuntimeKernel>,
+        crashing: bool,
+    }
+
+    impl GuestHost for Host {
+        fn kernel(&self) -> Arc<RuntimeKernel> {
+            Arc::clone(&self.kernel)
+        }
+        fn environment_of(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn credential_of(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn deferred_denials(&self) -> Vec<(String, u64)> {
+            Vec::new()
+        }
+        fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
+            self.kernel.register_schema(schema).map_err(|e| e.to_string())
+        }
+        fn mount(&self, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
+            Ok(Default::default())
+        }
+        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<DispatchOutcomes, String> {
+            Ok(Default::default())
+        }
+        fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+            Ok(Value::Null)
+        }
+        fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
+            if self.crashing {
+                panic!("an injected tick pass crash");
+            }
+            Ok(Default::default())
+        }
+    }
+
+    struct Hosting(Arc<Host>);
+
+    impl GuestHosting for Hosting {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+            Arc::clone(&self.0) as Arc<dyn GuestHost>
+        }
+    }
+
+    fn opener(guest_kernel: Arc<RuntimeKernel>) -> (RuntimeKernel, String) {
+        opener_of(guest_kernel, false)
+    }
+
+    fn opener_of(guest_kernel: Arc<RuntimeKernel>, crashing: bool) -> (RuntimeKernel, String) {
+        let schema = from_json_value(&json!({ "name": "opener", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string", "default": "" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                        ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] }] } }] }] }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
+        kernel.register_schema(schema).unwrap();
+        kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(Host { kernel: guest_kernel, crashing }))));
+        let guest = kernel.dispatch("Opener", None, "GO", payload(json!({ "program": serde_json::to_value(program()).unwrap() }))).unwrap();
+        drop(guest);
+        let handle = serde_json::to_value(&kernel.snapshot_trait("Opener", None).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
+        (kernel, handle)
+    }
+
+    fn passes(schedule: &Schedule) -> usize {
+        schedule.passed().iter().filter(|point| point.starts_with("guest:message:guest-tick-pass")).count()
+    }
+
+    #[test]
+    fn an_unwatched_guests_tick_pass_is_recorded_as_a_message_of_its_kernel() {
+        let guest_kernel = served_with(program());
+        let schedule = Schedule::new();
+        schedule.run_free();
+        guest_kernel.follow_schedule(schedule.clone(), "guest");
+        let (_opener, handle) = opener(guest_kernel);
+        assert!(handle.starts_with("guest-"), "{handle}");
+        until("the unwatched guest's tick pass was a recorded message", || passes(&schedule) >= 2);
+    }
+
+    // EXEC-TICK-10: a guest whose tick pass panics every time is given up on after the restart limit: its passes stop,
+    // it is counted, and the guest itself goes on.
+    #[test]
+    fn a_guests_tick_pass_that_panics_every_time_is_given_up_after_the_restart_limit() {
+        use orbital_core_runtime::os_host::supervise::MAX_RESTARTS;
+        let guest_kernel = served_with(program());
+        let schedule = Schedule::new();
+        schedule.run_free();
+        guest_kernel.follow_schedule(schedule.clone(), "guest");
+        let (_opener, _handle) = opener_of(Arc::clone(&guest_kernel), true);
+        until("the guest's tick pass was given up on", || table(&guest_kernel, "ticksGivenUp") == 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(passes(&schedule), MAX_RESTARTS + 1, "a given-up pass was sent again: {:?}", schedule.passed());
+    }
+
+    // Control: a pass that never panics is never given up on.
+    #[test]
+    fn control_a_guests_tick_pass_that_does_not_panic_is_never_given_up() {
+        let guest_kernel = served_with(program());
+        let schedule = Schedule::new();
+        schedule.run_free();
+        guest_kernel.follow_schedule(schedule.clone(), "guest");
+        let (_opener, _handle) = opener(Arc::clone(&guest_kernel));
+        until("twelve passes ran", || passes(&schedule) >= 12);
+        assert_eq!(table(&guest_kernel, "ticksGivenUp"), 0);
+    }
+
+    // Control: while a viewer's stream ticks the guest, the timer sends nothing.
+    #[test]
+    fn control_a_watched_guest_is_not_ticked_by_the_timer() {
+        let guest_kernel = served_with(program());
+        let schedule = Schedule::new();
+        schedule.run_free();
+        guest_kernel.follow_schedule(schedule.clone(), "guest");
+        let (opener, handle) = opener(guest_kernel);
+        for _ in 0..30 {
+            opener.guest_tick_pass(&handle).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(passes(&schedule), 0, "{:?}", schedule.passed());
+    }
 }

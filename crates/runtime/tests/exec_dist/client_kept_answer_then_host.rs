@@ -212,7 +212,7 @@ fn host(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, leg
                     .collect();
                 progress = server.resume(flight, replies).unwrap();
             }
-            ServerProgress::Queued { .. } => panic!("the host lane is free"),
+            ServerProgress::Queued { .. } => panic!("the host's process is free"),
         }
     }
 }

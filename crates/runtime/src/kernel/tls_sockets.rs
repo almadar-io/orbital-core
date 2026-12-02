@@ -672,7 +672,7 @@ impl RuntimeKernel {
             OsOp::TcpConnect if args.len() > 2 => Some(self.tls_handshake(op, args, key, principal, orbital)),
             OsOp::Send | OsOp::Recv | OsOp::Close => {
                 let sock = sock_id(args.first())?;
-                if self.io.in_step() || self.tls.contains(sock) {
+                if self.step_io().in_step() || self.tls.contains(sock) {
                     return Some(self.socket_call(op, args, key, principal, orbital));
                 }
                 if self.tls.tombstoned(sock, op) {
@@ -723,10 +723,11 @@ impl RuntimeKernel {
         principal: Option<&str>,
         orbital: Option<&str>,
     ) -> Result<Value, OsError> {
-        if !self.io.in_step() {
+        let io = self.step_io();
+        if !io.in_step() {
             return Err(fail(op, OsErrorKind::Unsupported, "a TLS socket is the kernel's, reached only from a resumable dispatch"));
         }
-        self.io.socket_os(op, args, key, principal, orbital, self.io.step_owner())
+        io.socket_os(op, args, key, principal, orbital, io.step_owner())
     }
 
     /// The socket leg for the step's one pending request, when it is a socket call.
@@ -1314,6 +1315,10 @@ mod tests {
             .map(|e| serde_json::to_value(e.payload.as_ref()).expect("payload"))
     }
 
+    fn answer_value(response: &EventResponse, event: &str) -> Option<Json> {
+        payload(response, event).and_then(|p| p.get("value").cloned())
+    }
+
     fn connect_tls(ca: bool, server_name: &str) -> Json {
         let mut tls = json!({ "serverName": server_name });
         if ca {
@@ -1334,11 +1339,11 @@ mod tests {
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         assert_eq!(
-            payload(&response, "SENT"),
+            answer_value(&response, "SENT"),
             Some(json!({ "bytes": 4.0 })),
             "the program sees its plaintext length"
         );
-        let got = payload(&response, "GOT").expect("received");
+        let got = answer_value(&response, "GOT").expect("received");
         assert_eq!(got["data"], json!(codec::base64_encode(b"pong")));
         assert!(payload(&response, "CLOSED").is_some());
         assert!(payload(&response, "BAD").is_none());
@@ -1375,7 +1380,7 @@ mod tests {
         let mut wire = Wire::new(7);
         wire.secrets.push(("REDIS_PASSWORD".to_string(), "hunter2-pass".to_string()));
         let response = run(&server, &mut wire);
-        assert_eq!(payload(&response, "SENT"), Some(json!({ "bytes": 19.0 })), "the program sees the plaintext length, credential included");
+        assert_eq!(answer_value(&response, "SENT"), Some(json!({ "bytes": 19.0 })), "the program sees the plaintext length, credential included");
         assert_eq!(wire.server.app_received(), b"AUTH hunter2-pass\r\n", "the peer decrypted the credential");
         assert_eq!(wire.asked, vec!["REDIS_PASSWORD".to_string()], "the kernel asked the credential by name");
         assert!(wire.sent.iter().all(|raw| !contains(raw, b"hunter2-pass")), "the host sees only ciphertext");
@@ -1420,7 +1425,7 @@ mod tests {
         let response = run(&server, &mut wire);
         let bad = payload(&response, "BAD").expect("the send failed");
         assert_eq!(bad["kind"], json!("denied"), "{bad}");
-        assert!(payload(&response, "SENT").is_none());
+        assert!(answer_value(&response, "SENT").is_none());
         assert!(wire.server.app_received().is_empty(), "no application byte reached the peer");
         assert_eq!(wire.asked, vec!["MISSING".to_string()]);
     }
@@ -1500,7 +1505,7 @@ mod tests {
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         assert!(payload(&response, "BAD").is_none(), "{:?}", payload(&response, "BAD"));
-        assert_eq!(payload(&response, "GOT").expect("received")["data"], json!(codec::base64_encode(b"pong")));
+        assert_eq!(answer_value(&response, "GOT").expect("received")["data"], json!(codec::base64_encode(b"pong")));
         assert!(payload(&response, "CLOSED").is_some());
     }
 
@@ -1549,7 +1554,7 @@ mod tests {
             payload(&response, "BAD").expect("failure")["kind"],
             json!("tls")
         );
-        assert!(payload(&response, "CONNECTED").is_none());
+        assert!(answer_value(&response, "CONNECTED").is_none());
         assert_eq!(
             wire.ops.last(),
             Some(&OsOp::Close),
@@ -1567,7 +1572,7 @@ mod tests {
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         assert_eq!(
-            payload(&response, "GOT").expect("received")["data"],
+            answer_value(&response, "GOT").expect("received")["data"],
             json!(codec::base64_encode(b"pong"))
         );
         assert!(wire.sent.iter().all(|raw| !contains(raw, b"ping")));
@@ -1653,7 +1658,7 @@ mod tests {
             deferred_ask.expect("the host was asked to defer the raw recv under the program's key");
         assert_eq!(key, host_key("r1"));
         assert!(
-            payload(&response, "GOT").is_none(),
+            answer_value(&response, "GOT").is_none(),
             "a deferring ask fires no route in its own dispatch"
         );
         assert!(server.kernel().tls_pending(&host_key("r1")));
@@ -1811,7 +1816,7 @@ mod tests {
         wire.defer_recv = true;
         let response = run(&server, &mut wire);
         assert_eq!(
-            payload(&response, "SENT"),
+            answer_value(&response, "SENT"),
             Some(json!({ "bytes": 4.0 })),
             "the send completed while the recv was parked"
         );
@@ -1877,7 +1882,7 @@ mod tests {
         let before = wire.sent.len();
         for _ in 0..3 {
             let response = run_event(&server, &mut wire, "MORE");
-            assert_eq!(payload(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
+            assert_eq!(answer_value(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
             let parked = wire.deferred.first().expect("the long recv was deferred");
             assert_eq!(crate::resumable::program_call_key(parked), "sse");
             assert!(
@@ -1932,7 +1937,7 @@ mod tests {
                     .expect("server");
             let mut wire = Wire::new(7);
             let response = run(&server, &mut wire);
-            payload(&response, "CONNECTED")
+            answer_value(&response, "CONNECTED")
                 .or_else(|| payload(&response, "BAD"))
                 .expect("answered")
         };
@@ -1960,7 +1965,7 @@ mod tests {
                 .expect("server");
         let response = run(&server, &mut Wire::new(7));
         assert_eq!(
-            payload(&response, "CONNECTED"),
+            answer_value(&response, "CONNECTED"),
             Some(json!({ "sock": 5.0, "alpn": "http/1.1" }))
         );
     }
@@ -1987,7 +1992,7 @@ mod tests {
         .expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
-        assert_eq!(payload(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
+        assert_eq!(answer_value(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
         assert!(
             payload(&response, "BAD").is_none(),
             "a replay of the step does not write twice: {:?}",
@@ -2024,7 +2029,7 @@ mod tests {
     fn received(response: &EventResponse, recvs: usize) -> Vec<u8> {
         (0..recvs)
             .flat_map(|i| {
-                let got = payload(response, &format!("R{i}")).expect("each receive answered");
+                let got = answer_value(response, &format!("R{i}")).expect("each receive answered");
                 codec::base64_decode(got["data"].as_str().expect("data")).expect("base64")
             })
             .collect()
@@ -2142,7 +2147,7 @@ mod tests {
         let _ = run(&server, &mut wire);
         assert!(server.kernel().tls_pending(&host_key("r1")), "Host's receive is parked on the socket");
         let refused = run_on(&server, &mut wire, "Other", "POKE");
-        assert!(payload(&refused, "PEER_SENT").is_none(), "another owner's send does not run beside Host's receive");
+        assert!(answer_value(&refused, "PEER_SENT").is_none(), "another owner's send does not run beside Host's receive");
         let bad = payload(&refused, "PEER_BAD").expect("the send was refused");
         assert_eq!(bad["kind"], json!("invalid"), "{bad}");
         assert_eq!(
@@ -2157,7 +2162,7 @@ mod tests {
         assert!(matches!(done, TlsCompletion::Done(Ok(_))), "{done:?}");
         let reused = run_on(&server, &mut wire, "Other", "POKE");
         assert_eq!(
-            payload(&reused, "PEER_SENT"),
+            answer_value(&reused, "PEER_SENT"),
             Some(json!({ "bytes": 4.0 })),
             "control: once Host's operation ended, the next owner uses the socket, as a pooled socket is handed on"
         );
@@ -2186,12 +2191,12 @@ mod tests {
             }
             _ => None,
         });
-        assert!(payload(&read, "GOT").is_none());
+        assert!(answer_value(&read, "GOT").is_none());
         assert!(payload(&read, "BAD").is_some(), "the session failed on a record it cannot decrypt");
         assert_eq!(server.kernel().tls.tombstone_count(), 1);
         let sent_before = wire.sent.len();
         let write = run_event(&server, &mut wire, "WRITE");
-        assert!(payload(&write, "SENT").is_none(), "the send did not reach the host");
+        assert!(answer_value(&write, "SENT").is_none(), "the send did not reach the host");
         let bad = payload(&write, "BAD").expect("the send failed");
         assert_eq!(bad["kind"], json!("closed"), "{bad}");
         assert_eq!(bad["error"], json!("os/send: not an open socket"), "{bad}");
@@ -2244,7 +2249,7 @@ mod tests {
             }
         }
         let next = run_event(&server, &mut wire, "READ2");
-        let got = payload(&next, "GOT2").expect("the next read answered");
+        let got = answer_value(&next, "GOT2").expect("the next read answered");
         assert_eq!(
             got["data"],
             json!(codec::base64_encode(b"ng")),
@@ -2296,7 +2301,7 @@ mod tests {
         let read = run_event(&server, &mut wire, "READ");
         let bad = payload(&read, "BAD").expect("the read is refused");
         assert_eq!(bad["kind"], json!("closed"), "{bad}");
-        assert!(payload(&read, "GOT").is_none());
+        assert!(answer_value(&read, "GOT").is_none());
     }
 
     #[test]
@@ -2368,7 +2373,7 @@ mod tests {
         let later = run_on(&server, &mut wire, "Other", "POKE");
         let bad = payload(&later, "PEER_BAD").expect("the send is refused");
         assert_eq!(bad["kind"], json!("closed"), "{bad}");
-        assert!(payload(&later, "PEER_SENT").is_none());
+        assert!(answer_value(&later, "PEER_SENT").is_none());
     }
 
     #[test]
@@ -2406,7 +2411,7 @@ mod tests {
         assert_eq!(tables(&server), (1, 0, 0, 0, 0));
         in_session(&mut wire, None);
         let next = run_on(&server, &mut wire, "Other", "POKE");
-        assert_eq!(payload(&next, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "{:?}", payload(&next, "PEER_BAD"));
+        assert_eq!(answer_value(&next, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "{:?}", payload(&next, "PEER_BAD"));
     }
 
     #[test]
@@ -2419,7 +2424,7 @@ mod tests {
         assert!(server.kernel().tls_pending(&host_key("r1")), "Host's receive is parked on the plain socket");
         assert_eq!(tables(&server), (0, 1, 1, 0, 0));
         let refused = run_on(&server, &mut wire, "Other", "POKE");
-        assert!(payload(&refused, "PEER_SENT").is_none(), "another owner's send does not run beside Host's receive");
+        assert!(answer_value(&refused, "PEER_SENT").is_none(), "another owner's send does not run beside Host's receive");
         let bad = payload(&refused, "PEER_BAD").expect("the send was refused");
         assert_eq!(bad["kind"], json!("invalid"), "{bad}");
         assert_eq!(
@@ -2433,7 +2438,7 @@ mod tests {
         assert_eq!(answer.get_path("data"), Some(&Value::bytes(b"pong".to_vec())), "the host's outcome is the program's as it stands");
         assert_eq!(tables(&server), (0, 0, 0, 0, 0));
         let reused = run_on(&server, &mut wire, "Other", "POKE");
-        assert_eq!(payload(&reused, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "control: once Host's receive ended, the next owner uses the socket");
+        assert_eq!(answer_value(&reused, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "control: once Host's receive ended, the next owner uses the socket");
         assert_eq!(tables(&server), (0, 0, 0, 0, 0));
     }
 
@@ -2465,7 +2470,7 @@ mod tests {
         assert_eq!(tables(&server), (0, 0, 0, 0, 0), "nothing is in flight once Host's receive answered");
         for _ in 0..2 {
             let next = run_on(&server, &mut wire, "Other", "POKE");
-            assert_eq!(payload(&next, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "{:?}", payload(&next, "PEER_BAD"));
+            assert_eq!(answer_value(&next, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "{:?}", payload(&next, "PEER_BAD"));
         }
         assert_eq!(wire.sent.len(), 3);
         assert_eq!(tables(&server), (0, 0, 0, 0, 0));

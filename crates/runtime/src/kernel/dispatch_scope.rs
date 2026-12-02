@@ -4,7 +4,7 @@ use super::*;
 
 /// Clears the dispatch stamp when the outermost entry that set it returns (or unwinds).
 pub(super) struct DispatchStamp {
-    pub(super) slot: Option<Arc<RwLock<Option<f64>>>>,
+    pub(super) scratch: Option<Arc<run_scratch::RunScratch>>,
     pub(super) now: f64,
 }
 
@@ -35,80 +35,874 @@ pub(super) fn sealed_from(io: Arc<IoPort>) -> SealedOutputs {
     SealedOutputs::new(move |op, args, compute| io.sealed(op, args, compute))
 }
 
-/// Holds a request thread's session; dropping it restores the outer one, and a scratch session's frames go with it.
-/// A thread steps a store driver's run until the guard drops (EXEC-STORE-4): its `@user` is the anonymous viewer.
-pub struct SeamGuard {
-    pub(super) slot: Arc<RwLock<HashSet<orbital_core_base::sync::ThreadKey>>>,
-    pub(super) thread: orbital_core_base::sync::ThreadKey,
-    pub(super) entered: bool,
-}
+pub(super) use orbital_core_base::session_key::{escape_key_part, push_key_part, split_held_key, unescape_key_part, SessionKey, SESSION_SEPARATOR};
 
-impl Drop for SeamGuard {
-    fn drop(&mut self) {
-        if self.entered {
-            self.slot.write().remove(&self.thread);
+/// A session as the kernel's tables key it. A reserved id is refused at admission and in `program/step`, so one here
+/// came past both: it is logged and no table is read or written for it.
+pub(super) fn table_key(session: Option<&str>) -> Option<SessionKey> {
+    match SessionKey::of(session) {
+        Ok(key) => Some(key),
+        Err(reserved) => {
+            tracing::error!(session = %reserved.0, "kernel: a reserved session id reached a session table; no record is read or written for it");
+            None
         }
     }
 }
 
-pub struct SessionGuard {
-    pub(super) slot: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
-    pub(super) thread: orbital_core_base::sync::ThreadKey,
-    pub(super) outer: Option<Arc<str>>,
-    pub(super) scratch: Option<(SessionTables, Arc<view_record::ViewRecords>, String)>,
-}
+impl RuntimeKernel {
+    /// This thread's session as the tables key it.
+    pub(super) fn session_key(&self) -> Option<SessionKey> {
+        table_key(self.thread_session().as_deref())
+    }
 
-impl Drop for SessionGuard {
-    fn drop(&mut self) {
-        {
-            let mut slot = self.slot.write();
-            match self.outer.take() {
-                Some(outer) => slot.insert(self.thread, outer),
-                None => slot.remove(&self.thread),
-            };
-        }
-        if let Some((tables, views, session)) = self.scratch.take() {
-            // Ended first, so a completion checked from here on is dropped rather than stepped into what goes next.
-            views.drop_session(&session);
-            drop_session_instances(&tables, &session);
+    /// The payload `trait_name` was last composed with in this thread's session.
+    pub(super) fn composed_of(&self, trait_name: &str) -> Option<Value> {
+        self.records.composed(&self.session_key()?, trait_name)
+    }
+
+    pub(super) fn has_composed(&self, trait_name: &str) -> bool {
+        self.session_key().is_some_and(|key| self.records.has_composed(&key, trait_name))
+    }
+
+    pub(super) fn set_composed(&self, trait_name: &str, payload: Option<Value>) {
+        if let Some(key) = self.session_key() {
+            self.records.set_composed(&key, trait_name, payload);
         }
     }
 }
 
-pub struct AskerGuard {
-    pub(super) slot: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
-    pub(super) thread: orbital_core_base::sync::ThreadKey,
-    pub(super) outer: Option<Arc<str>>,
+pub(super) use super::process::{AsKey, KeyRef, ProcessKey};
+
+/// `key` as the record table looks it up: borrowed, so a read of a record builds no key.
+fn by<'a>(key: &'a KeyRef<'a>) -> &'a (dyn AsKey + 'a) {
+    key
 }
 
-impl Drop for AskerGuard {
-    fn drop(&mut self) {
-        let mut slot = self.slot.write();
-        match self.outer.take() {
-            Some(outer) => slot.insert(self.thread, outer),
-            None => slot.remove(&self.thread),
+/// What a store ask's frame keeps beside what every process holds.
+#[derive(Default)]
+pub(super) struct FrameLife {
+    /// Whether the ask's frame is still the one a driver answers; false once the ask ended, while deferred asks of its
+    /// instances wait on the host.
+    pub(super) open: bool,
+    /// The traits whose instances the frame holds under its key.
+    pub(super) held: Vec<String>,
+}
+
+/// The deadline ticks a process armed: `(trait, tick)` to each armed `(state entity, entity id)` and its due instant.
+#[derive(Default)]
+pub(super) struct ArmedDeadlines {
+    pub(super) rows: HashMap<(String, String), std::collections::BTreeMap<(String, String), f64>>,
+    /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
+    pub(super) fired: HashMap<(String, String, (String, String)), f64>,
+}
+
+/// What a process is linked to: its end closes each (EXEC-DIST-9).
+#[derive(Default)]
+pub(super) struct Links {
+    /// The handles of the guests the process opened.
+    pub(super) guests: Vec<String>,
+}
+
+/// What one process owns, as one value: dropping it drops all of it (EXEC-DIST-9).
+#[derive(Default)]
+pub(super) struct ProcessState {
+    /// The traits awaiting their lifecycle event and the deliveries held for them.
+    pub(super) mount: super::SessionMount,
+    /// Deliveries postponed for an instance, by `(trait, row)` (EXEC-QUEUE, owner ruling 2026-12-01).
+    pub(super) postponed: HashMap<(String, String), VecDeque<CascadeItem>>,
+    pub(super) deadlines: ArmedDeadlines,
+    /// Keyed asks a row's step deferred and the host has not completed, by `(trait, row)`.
+    pub(super) deferred_asks: HashMap<(String, String), Vec<super::keyed_rows::DeferredAsk>>,
+    /// Trait frames (`(set @entity.X)` writes), keyed `(frame key, row id)`: a `[shared]` entity's frame is
+    /// `$shared::<Entity>` for every trait bound to it, any other trait's is its own name (Runtime Spec Clause 2.3).
+    /// `@entity` is the row with the frame over it.
+    pub(super) frames: super::frame_table::FrameTable,
+    /// Frame slot -> the id of the row a carried row named: that trait reads that row under its frame, not the
+    /// dispatch's address (G-CROSS-256).
+    pub(super) carried_rows: HashMap<super::frame_table::FrameSlot, String>,
+    /// The theme key `theme/set` bound (G-CROSS-395).
+    pub(super) theme: Option<Arc<str>>,
+    /// The locale `locale/set` bound (G-CROSS-941).
+    pub(super) locale: Option<Arc<str>>,
+    /// What each rendered instance's `@entity` was read from at the last repaint check, by trait then entity id: its
+    /// frame versions, its store row and the frame epoch.
+    pub(super) repaint_seen: HashMap<String, HashMap<String, super::repaint::Seen>>,
+    /// Keyed rows dropped and not yet reported to the session's client, as frame keys.
+    pub(super) removed_rows: Vec<String>,
+    /// Trait -> the payload its composer last composed it with: what its own `@callsitePayload` reads.
+    pub(super) composed: HashMap<String, Value>,
+    /// Who the session is now, once it took part in the identity effects (EXEC-IDENTITY-1).
+    pub(super) identity: Option<super::identity_session::IdentityBinding>,
+    /// The page the session opened by its last route mount (EXEC-DIST-15).
+    pub(super) page: Option<SessionPage>,
+    pub(super) live: Option<super::LiveFrames>,
+    /// Mem ids a step of this process minted and did not commit, kept for its replay.
+    pub(super) mem_spare: std::collections::VecDeque<i64>,
+    /// A store frame's life; empty for every other process.
+    pub(super) frame: FrameLife,
+    /// The trait instances this process owns, by `(trait, row)`: no session is part of a key, the record is the owner.
+    pub(super) states: StateMachineManager,
+    pub(super) links: Links,
+    /// Set, under the record's lock, by the removal that took it out of the table: a writer that found the record
+    /// before then looks it up again.
+    gone: bool,
+}
+
+/// One process's record behind its own lock.
+type Slot = Arc<RwLock<ProcessState>>;
+
+/// Every process's record by its key.
+///
+/// Lock order: the table lock first, then at most one record's lock. A closure runs under its record's lock and never
+/// calls back into the table. The table lock is held only to find, insert or remove a record, or to walk it one record
+/// at a time, so two processes' commits never wait on each other.
+#[derive(Default)]
+pub(super) struct ProcessRecords {
+    records: RwLock<HashMap<ProcessKey, Slot>>,
+    /// Bumped when something every frame reads changes (the registered entity defaults): a record not made yet reads it too.
+    frame_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl ProcessRecords {
+    pub(super) fn mark_all_frames(&self) {
+        self.frame_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn frame_epoch(&self) -> u64 {
+        self.frame_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn read<R>(&self, session: &SessionKey, f: impl FnOnce(&ProcessState) -> R) -> Option<R> {
+        self.read_at(KeyRef::of(session), f)
+    }
+
+    /// `f` over the record of the process `key` names; `None` when it has none.
+    pub(super) fn read_at<R>(&self, key: KeyRef<'_>, f: impl FnOnce(&ProcessState) -> R) -> Option<R> {
+        let slot = self.slot(&key)?;
+        let record = slot.read();
+        if record.gone {
+            return None;
+        }
+        Some(f(&record))
+    }
+
+    fn slot(&self, key: &KeyRef<'_>) -> Option<Slot> {
+        self.records.read().get(by(key)).cloned()
+    }
+
+    fn slot_or_insert(&self, key: &ProcessKey) -> Slot {
+        if let Some(slot) = self.slot(&key.key_ref()) {
+            return slot;
+        }
+        self.records.write().entry(key.clone()).or_default().clone()
+    }
+
+    /// `f` over every record's mutable state, one record's lock at a time.
+    fn each_mut(&self, mut f: impl FnMut(&ProcessKey, &mut ProcessState)) {
+        for (key, slot) in self.records.read().iter() {
+            f(key, &mut slot.write());
+        }
+    }
+
+    /// Takes the record `key` names out of the table when `spent` holds of it, decided under the record's lock.
+    fn remove_if(&self, key: KeyRef<'_>, spent: impl Fn(&ProcessState) -> bool) {
+        if !self.read_at(key, &spent).unwrap_or(false) {
+            return;
+        }
+        let mut records = self.records.write();
+        let Some(slot) = records.get(by(&key)).cloned() else { return };
+        let mut record = slot.write();
+        if spent(&record) {
+            record.gone = true;
+            drop(record);
+            records.remove(by(&key));
+        }
+    }
+
+    /// [`Self::read`] for a process with no record yet: `f` sees a record that holds nothing.
+    pub(super) fn read_or_empty<R>(&self, session: &SessionKey, f: impl FnOnce(&ProcessState) -> R) -> R {
+        let Some(slot) = self.slot(&KeyRef::of(session)) else { return f(&ProcessState::default()) };
+        let record = slot.read();
+        if record.gone {
+            drop(record);
+            return f(&ProcessState::default());
+        }
+        f(&record)
+    }
+
+    /// `f` for every record, with its key.
+    pub(super) fn each(&self, mut f: impl FnMut(&ProcessKey, &ProcessState)) {
+        for (key, slot) in self.records.read().iter() {
+            f(key, &slot.read());
+        }
+    }
+
+    pub(super) fn write<R>(&self, session: &SessionKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+        self.write_key(&ProcessKey::from(session), f)
+    }
+
+    /// `f` over the record of the process `key` names, made when it has none.
+    pub(super) fn write_key<R>(&self, key: &ProcessKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+        loop {
+            let slot = self.slot_or_insert(key);
+            let mut record = slot.write();
+            if !record.gone {
+                return f(&mut record);
+            }
+        }
+    }
+
+    /// `f` over the record of the process `key` names when it has one: a process with none gets none made.
+    pub(super) fn write_existing<R>(&self, key: KeyRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
+        loop {
+            let slot = self.slot(&key)?;
+            let mut record = slot.write();
+            if !record.gone {
+                return Some(f(&mut record));
+            }
+        }
+    }
+
+    pub(super) fn theme(&self, session: &SessionKey) -> Option<Arc<str>> {
+        self.read(session, |record| record.theme.clone()).flatten()
+    }
+
+    pub(super) fn locale(&self, session: &SessionKey) -> Option<Arc<str>> {
+        self.read(session, |record| record.locale.clone()).flatten()
+    }
+
+    /// Binds `theme` to `session`; `None` unbinds it and creates no record.
+    pub(super) fn set_theme(&self, session: &SessionKey, theme: Option<Arc<str>>) {
+        match theme {
+            Some(theme) => self.write(session, |record| record.theme = Some(theme)),
+            None => {
+                self.write_existing(KeyRef::of(session), |record| record.theme = None);
+            }
+        }
+    }
+
+    /// Binds `locale` to `session`; `None` unbinds it and creates no record.
+    pub(super) fn set_locale(&self, session: &SessionKey, locale: Option<Arc<str>>) {
+        match locale {
+            Some(locale) => self.write(session, |record| record.locale = Some(locale)),
+            None => {
+                self.write_existing(KeyRef::of(session), |record| record.locale = None);
+            }
+        }
+    }
+
+    pub(super) fn composed(&self, session: &SessionKey, trait_name: &str) -> Option<Value> {
+        self.read(session, |record| record.composed.get(trait_name).cloned()).flatten()
+    }
+
+    /// Reads the identity binding of `session` in place; `None` when it has none.
+    pub(super) fn identity_with<R>(&self, session: &SessionKey, f: impl FnOnce(&super::identity_session::IdentityBinding) -> R) -> Option<R> {
+        self.read(session, |record| record.identity.as_ref().map(f)).flatten()
+    }
+
+    pub(super) fn identity(&self, session: &SessionKey) -> Option<super::identity_session::IdentityBinding> {
+        self.identity_with(session, Clone::clone)
+    }
+
+    /// Binds `binding` to `session`; answers what it was bound to before.
+    pub(super) fn set_identity(&self, session: &SessionKey, binding: super::identity_session::IdentityBinding) -> Option<super::identity_session::IdentityBinding> {
+        self.write(session, |record| record.identity.replace(binding))
+    }
+
+    /// Puts back what `session` was bound to: `None` unbinds it and creates no record.
+    pub(super) fn restore_identity(&self, session: &SessionKey, previous: Option<super::identity_session::IdentityBinding>) {
+        match previous {
+            Some(previous) => {
+                self.set_identity(session, previous);
+            }
+            None => {
+                self.write_existing(KeyRef::of(session), |record| record.identity = None);
+            }
+        }
+    }
+
+    /// Changes the identity binding of `session` in place when it has one.
+    pub(super) fn identity_mut(&self, session: &SessionKey, f: impl FnOnce(&mut super::identity_session::IdentityBinding)) {
+        self.write_existing(KeyRef::of(session), |record| {
+            if let Some(binding) = record.identity.as_mut() {
+                f(binding);
+            }
+        });
+    }
+
+    /// Changes every session's identity binding in place.
+    pub(super) fn each_identity_mut(&self, mut f: impl FnMut(&mut super::identity_session::IdentityBinding)) {
+        self.each_mut(|_, record| {
+            if let Some(binding) = record.identity.as_mut() {
+                f(binding);
+            }
+        });
+    }
+
+    /// Takes every session's identity binding from `other`, as a fork starts with them.
+    pub(super) fn copy_identities_from(&self, other: &ProcessRecords) {
+        let mut bound: Vec<(SessionKey, super::identity_session::IdentityBinding)> = Vec::new();
+        other.each(|process, record| bound.extend(process.session().zip(record.identity.clone())));
+        for (session, binding) in bound {
+            self.set_identity(&session, binding);
+        }
+    }
+
+    pub(super) fn page(&self, session: &SessionKey) -> Option<SessionPage> {
+        self.read(session, |record| record.page.clone()).flatten()
+    }
+
+    pub(super) fn has_composed(&self, session: &SessionKey, trait_name: &str) -> bool {
+        self.read(session, |record| record.composed.contains_key(trait_name)).unwrap_or(false)
+    }
+
+    /// Records the payload `trait_name` was composed with in `session`; `None` forgets it and creates no record.
+    pub(super) fn set_composed(&self, session: &SessionKey, trait_name: &str, payload: Option<Value>) {
+        match payload {
+            Some(payload) => self.write(session, |record| {
+                record.composed.insert(trait_name.to_string(), payload);
+            }),
+            None => {
+                self.write_existing(KeyRef::of(session), |record| {
+                    record.composed.remove(trait_name);
+                });
+            }
+        }
+    }
+
+    /// The frame keys of the keyed rows `session` dropped since its client was last told.
+    pub(super) fn take_removed_rows(&self, session: &SessionKey) -> Vec<String> {
+        self.write_existing(KeyRef::of(session), |record| std::mem::take(&mut record.removed_rows)).unwrap_or_default()
+    }
+
+    /// Drops the record of `session`, with every table it holds, and answers it.
+    pub(super) fn drop_session(&self, session: &SessionKey) -> Option<ProcessState> {
+        self.drop_process(KeyRef::of(session))
+    }
+
+    /// Link guest `handle` to the process `owner`.
+    pub(super) fn link_guest(&self, owner: &ProcessKey, handle: &str) {
+        self.write_key(owner, |record| record.links.guests.push(handle.to_string()));
+    }
+
+    pub(super) fn unlink_guest(&self, owner: &ProcessKey, handle: &str) {
+        self.write_existing(owner.key_ref(), |record| record.links.guests.retain(|linked| linked != handle));
+    }
+
+    /// The guests `owner` is linked to, taken out of its record.
+    pub(super) fn take_guest_links(&self, owner: KeyRef<'_>) -> Vec<String> {
+        self.write_existing(owner, |record| std::mem::take(&mut record.links.guests)).unwrap_or_default()
+    }
+
+    /// How many guest links every record holds.
+    #[cfg(test)]
+    pub(super) fn guest_link_count(&self) -> usize {
+        self.count(|record| record.links.guests.len())
+    }
+
+    /// The exit of the process `key` names: its record goes with every table it holds, and is answered.
+    pub(super) fn drop_process(&self, key: KeyRef<'_>) -> Option<ProcessState> {
+        let slot = self.records.write().remove(by(&key))?;
+        let mut record = slot.write();
+        let taken = std::mem::take(&mut *record);
+        record.gone = true;
+        Some(taken)
+    }
+
+    /// Whether the process `key` names has a record.
+    pub(super) fn holds(&self, key: KeyRef<'_>) -> bool {
+        self.records.read().contains_key(by(&key))
+    }
+
+    /// `trait_name`'s instance `row` as the process `process` names holds it, copied; `None` when it holds none.
+    pub(super) fn state_in(&self, process: KeyRef<'_>, trait_name: &str, row: &str) -> Option<TraitState> {
+        self.read_at(process, |record| record.states.get_state(trait_name, Some(row)).cloned()).flatten()
+    }
+
+    /// Whether the process `process` names holds `trait_name`'s instance `row`.
+    pub(super) fn holds_state(&self, process: KeyRef<'_>, trait_name: &str, row: &str) -> bool {
+        self.read_at(process, |record| record.states.get_state(trait_name, Some(row)).is_some()).unwrap_or(false)
+    }
+
+    /// Whether a record other than the one `except` names holds `trait_name`'s instance `row`: another session's, the
+    /// program's or a keyed row's.
+    pub(super) fn row_held_by_another_record(&self, trait_name: &str, row: &str, except: Option<KeyRef<'_>>) -> bool {
+        let mut held = false;
+        self.each(|process, record| {
+            held = held || (Some(process.key_ref()) != except && record.states.get_state(trait_name, Some(row)).is_some());
+        });
+        held
+    }
+
+    /// Removes `trait_name`'s instance `row` from the process `process` names; a keyed row's record goes when that
+    /// leaves it holding nothing.
+    pub(super) fn remove_state(&self, process: KeyRef<'_>, trait_name: &str, row: &str) {
+        self.write_existing(process, |record| record.states.remove_trait_instance(trait_name, Some(row)));
+        if matches!(process, KeyRef::Row(..)) {
+            self.remove_if(process, ProcessState::is_idle);
+        }
+    }
+
+    /// `(row, state)` of each instance of `trait_name` the session `session` owns. The program owns its own record, every
+    /// keyed row's and every store frame's; a viewer owns its session's.
+    pub(super) fn instances_of(&self, session: &SessionKey, trait_name: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        let mut take = |record: &ProcessState| {
+            found.extend(record.states.instances().filter(|state| state.trait_name == trait_name).filter_map(|state| Some((state.entity_id.clone()?, state.current_state.clone()))));
         };
+        match session {
+            SessionKey::Viewer(_) => {
+                self.read(session, |record| take(record));
+            }
+            SessionKey::Program => self.each(|process, record| {
+                if !matches!(process, ProcessKey::Session(_)) {
+                    take(record);
+                }
+            }),
+        }
+        found
+    }
+
+    /// Drops every instance of `traits` the session `session` owns, in the records it owns (as [`Self::instances_of`]).
+    pub(super) fn drop_instances_of_traits(&self, session: &SessionKey, traits: &[String]) {
+        let clear = |record: &mut ProcessState| {
+            let held: Vec<(String, Option<String>)> = record
+                .states
+                .instances()
+                .filter(|state| traits.contains(&state.trait_name))
+                .map(|state| (state.trait_name.clone(), state.entity_id.clone()))
+                .collect();
+            for (trait_name, row) in held {
+                record.states.remove_trait_instance(&trait_name, row.as_deref());
+            }
+        };
+        match session {
+            SessionKey::Viewer(_) => {
+                self.write_existing(KeyRef::of(session), clear);
+            }
+            SessionKey::Program => {
+                let mut emptied = Vec::new();
+                self.each_mut(|process, record| {
+                    if matches!(process, ProcessKey::Session(_)) {
+                        return;
+                    }
+                    clear(record);
+                    if matches!(process, ProcessKey::Row(..)) && record.is_idle() {
+                        emptied.push(process.clone());
+                    }
+                });
+                for process in emptied {
+                    self.remove_if(process.key_ref(), ProcessState::is_idle);
+                }
+            }
+        }
+    }
+
+    /// How many instances every record holds.
+    pub(super) fn state_count(&self) -> usize {
+        self.count(|record| record.states.stats().active_instances)
+    }
+
+    pub(super) fn count(&self, mut of: impl FnMut(&ProcessState) -> usize) -> usize {
+        let mut total = 0;
+        self.each(|_, record| total += of(record));
+        total
     }
 }
 
-/// The tables a session's trait instances live in, by the session-folded id.
+impl ProcessRecords {
+    /// `f` over the mount of `session`, made when it has none.
+    pub(super) fn with_mount<R>(&self, session: &SessionKey, f: impl FnOnce(&mut super::SessionMount) -> R) -> R {
+        self.write(session, |record| f(&mut record.mount))
+    }
+
+    pub(super) fn mount_awaits(&self, session: &SessionKey, trait_name: &str) -> bool {
+        self.read(session, |record| record.mount.awaiting.contains(trait_name)).unwrap_or(false)
+    }
+
+    pub(super) fn mount_awaiting(&self, session: &SessionKey) -> Vec<String> {
+        self.read(session, |record| record.mount.awaiting.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    pub(super) fn mount_holds_row(&self, session: &SessionKey, trait_name: &str, row: &str) -> bool {
+        self.read(session, |record| record.mount.held.get(trait_name).is_some_and(|held| held.iter().any(|i| i.row.as_deref() == Some(row)))).unwrap_or(false)
+    }
+
+    /// Holds `item` in `session`'s mount; answers it back when its trait no longer awaits its lifecycle event.
+    pub(super) fn mount_hold(&self, session: &SessionKey, item: CascadeItem) -> Option<CascadeItem> {
+        if !self.mount_awaits(session, &item.trait_name) {
+            return Some(item);
+        }
+        self.write(session, |record| {
+            if record.mount.awaiting.contains(&item.trait_name) {
+                record.mount.held.entry(item.trait_name.clone()).or_default().push(item);
+                None
+            } else {
+                Some(item)
+            }
+        })
+    }
+
+    /// The held deliveries and the awaiting traits, summed over every process.
+    pub(super) fn mount_counts(&self) -> (usize, usize) {
+        let mut counts = (0, 0);
+        self.each(|_, record| {
+            counts.0 += record.mount.held.values().map(Vec::len).sum::<usize>();
+            counts.1 += record.mount.awaiting.len();
+        });
+        counts
+    }
+
+    /// Keeps `item` for its instance until its next state change; at the bound the oldest goes. Answers whether one did.
+    pub(super) fn postpone(&self, session: &SessionKey, instance: (String, String), item: CascadeItem) -> bool {
+        self.write(session, |record| {
+            let held = record.postponed.entry(instance).or_default();
+            let dropped = held.len() >= super::POSTPONED_BOUND;
+            if dropped {
+                held.pop_front();
+            }
+            held.push_back(item);
+            dropped
+        })
+    }
+
+    /// The deliveries postponed for `instance`, in arrival order.
+    pub(super) fn take_postponed(&self, session: &SessionKey, instance: &(String, String)) -> Vec<CascadeItem> {
+        if !self.read(session, |record| !record.postponed.is_empty()).unwrap_or(false) {
+            return Vec::new();
+        }
+        self.write(session, |record| record.postponed.remove(instance).map(Vec::from_iter).unwrap_or_default())
+    }
+
+    pub(super) fn postponed_holds(&self, session: &SessionKey, instance: &(String, String)) -> bool {
+        self.read(session, |record| record.postponed.contains_key(instance)).unwrap_or(false)
+    }
+
+    pub(super) fn forget_postponed(&self, session: &SessionKey, instance: &(String, String)) {
+        self.write_existing(KeyRef::of(session), |record| {
+            record.postponed.remove(instance);
+        });
+    }
+
+    /// Forgets the rows `session` armed for `traits` and the instants they fired at.
+    pub(super) fn forget_deadlines_of(&self, session: &SessionKey, traits: &[String]) {
+        self.write_existing(KeyRef::of(session), |record| {
+            for ((trait_name, _), armed) in record.deadlines.rows.iter_mut() {
+                if traits.contains(trait_name) {
+                    armed.clear();
+                }
+            }
+            record.deadlines.fired.retain(|(trait_name, _, _), _| !traits.contains(trait_name));
+        });
+    }
+
+    /// Arms `row` of `tick` at `due`, or disarms it when `due` is `None`; a row fires once per instant, so one that
+    /// already fired at `due` is disarmed.
+    pub(super) fn rearm_deadline(&self, session: &SessionKey, trait_name: &str, tick: &str, row: (String, String), due: Option<f64>) {
+        let arm = |record: &mut ProcessState| {
+            let deadlines = &mut record.deadlines;
+            let fired_key = (trait_name.to_string(), tick.to_string(), row.clone());
+            let due = match (due, deadlines.fired.get(&fired_key).copied()) {
+                (Some(at), Some(last)) if at == last => None,
+                (due, _) => {
+                    deadlines.fired.remove(&fired_key);
+                    due
+                }
+            };
+            let slot = (trait_name.to_string(), tick.to_string());
+            match due {
+                Some(due) => {
+                    deadlines.rows.entry(slot).or_default().insert(row.clone(), due);
+                }
+                None => {
+                    if let Some(armed) = deadlines.rows.get_mut(&slot) {
+                        armed.remove(&row);
+                    }
+                }
+            }
+        };
+        match due {
+            Some(_) => self.write(session, arm),
+            None => {
+                self.write_existing(KeyRef::of(session), arm);
+            }
+        }
+    }
+
+    /// Takes the rows of `tick` due by `now` off every process's table, each recorded as fired at its instant.
+    pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: &str, now: f64) -> Vec<(ProcessKey, (String, String))> {
+        let key = (trait_name.to_string(), tick.to_string());
+        let mut taken = Vec::new();
+        self.each_mut(|session, record| {
+            let deadlines = &mut record.deadlines;
+            let Some(armed) = deadlines.rows.get_mut(&key) else { return };
+            let due: Vec<((String, String), f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
+            for (row, at) in due {
+                armed.remove(&row);
+                deadlines.fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
+                taken.push((session.clone(), row));
+            }
+        });
+        taken
+    }
+
+    /// The deadline ticks some process has a row due for by `now`.
+    pub(super) fn due_deadline_ticks(&self, now: f64) -> std::collections::BTreeSet<(String, String)> {
+        let mut ticks = std::collections::BTreeSet::new();
+        self.each(|_, record| ticks.extend(record.deadlines.rows.iter().filter(|(_, armed)| armed.values().any(|at| *at <= now)).map(|(key, _)| key.clone())));
+        ticks
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<f64> {
+        let mut next: Option<f64> = None;
+        self.each(|_, record| {
+            let soonest = record.deadlines.rows.values().flat_map(|armed| armed.values().copied()).reduce(f64::min);
+            next = next.into_iter().chain(soonest).reduce(f64::min);
+        });
+        next
+    }
+
+    pub(super) fn armed_rows(&self) -> usize {
+        self.count(|record| record.deadlines.rows.values().map(std::collections::BTreeMap::len).sum())
+    }
+
+    pub(super) fn fired_rows(&self) -> usize {
+        self.count(|record| record.deadlines.fired.len())
+    }
+
+    /// Forgets the armed instants and the fired ones of `trait_name`'s `row` held by the process `process` names.
+    pub(super) fn forget_row_deadlines(&self, process: KeyRef<'_>, trait_name: &str, row: &str) {
+        self.write_existing(process, |record| {
+            let deadlines = &mut record.deadlines;
+            for ((owner, _), armed) in deadlines.rows.iter_mut() {
+                if owner == trait_name {
+                    armed.retain(|(state_entity, entity_id), _| state_entity != row && entity_id != row);
+                }
+            }
+            deadlines.fired.retain(|(owner, _, (state_entity, entity_id)), _| owner != trait_name || (state_entity != row && entity_id != row));
+        });
+    }
+}
+
+impl ProcessRecords {
+    /// A store ask's frame opens, holding the instance of its driver `driver` under `key`.
+    pub(super) fn open_frame(&self, key: &str, driver: &str) {
+        self.write_key(&ProcessKey::frame(key), |record| {
+            record.frame.open = true;
+            if !record.frame.held.iter().any(|held| held == driver) {
+                record.frame.held.push(driver.to_string());
+            }
+        });
+    }
+
+    /// An instance of `trait_name` is created under `key`: when `key` is an open frame, its record holds it.
+    pub(super) fn hold_in_frame(&self, key: &str, trait_name: &str) {
+        self.write_existing(KeyRef::Frame(key), |record| {
+            if record.frame.open && !record.frame.held.iter().any(|held| held == trait_name) {
+                record.frame.held.push(trait_name.to_string());
+            }
+        });
+    }
+
+    /// Whether `key` names the frame of a store ask a driver is answering now.
+    pub(super) fn frame_open(&self, key: &str) -> bool {
+        self.read_at(KeyRef::Frame(key), |record| record.frame.open).unwrap_or(false)
+    }
+
+    /// Whether `key` names a frame whose ask ended but whose instances still wait on the host.
+    pub(super) fn frame_retired(&self, key: &str) -> bool {
+        self.read_at(KeyRef::Frame(key), |record| !record.frame.open).unwrap_or(false)
+    }
+
+    /// The open frames and the retired ones.
+    pub(super) fn frame_counts(&self) -> (usize, usize) {
+        let mut counts = (0, 0);
+        self.each(|process, record| match process {
+            ProcessKey::Frame(_) if record.frame.open => counts.0 += 1,
+            ProcessKey::Frame(_) => counts.1 += 1,
+            _ => {}
+        });
+        counts
+    }
+
+    /// The ask of frame `key` ended: it is no longer the frame a driver answers. Answers the traits it holds.
+    pub(super) fn close_frame(&self, key: &str) -> Vec<String> {
+        self.write_existing(KeyRef::Frame(key), |record| {
+            record.frame.open = false;
+            record.frame.held.clone()
+        })
+        .unwrap_or_default()
+    }
+
+    /// `trait_name`'s instance under frame `key` is gone: the frame holds it no more, and its record goes when that was
+    /// its last and no deferred ask remains.
+    pub(super) fn release_from_frame(&self, key: &str, trait_name: &str) {
+        self.write_existing(KeyRef::Frame(key), |record| record.frame.held.retain(|held| held != trait_name));
+        self.settle_frame(key);
+    }
+
+    /// Whether frame `key` holds `trait_name`'s instance.
+    pub(super) fn frame_holds(&self, key: &str, trait_name: &str) -> bool {
+        self.read_at(KeyRef::Frame(key), |record| record.frame.held.iter().any(|held| held == trait_name)).unwrap_or(false)
+    }
+
+    /// The record of frame `key` goes once its ask ended and it holds no instance and no deferred ask.
+    pub(super) fn settle_frame(&self, key: &str) {
+        self.remove_if(KeyRef::Frame(key), |record| !record.frame.open && record.frame.held.is_empty() && record.deferred_asks.is_empty() && record.states.instances().next().is_none());
+    }
+
+    /// Ends `trait_name`'s `row` in the process `process` names: its deferred asks and postponed deliveries go, and the
+    /// record goes when that leaves it holding nothing.
+    pub(super) fn exit_row(&self, process: KeyRef<'_>, trait_name: &str, row: &str) {
+        let slot = (trait_name.to_string(), row.to_string());
+        let idle = self.write_existing(process, |record| {
+            record.deferred_asks.remove(&slot);
+            record.postponed.remove(&slot);
+            record.is_idle()
+        });
+        if idle == Some(true) && matches!(process, KeyRef::Row(..)) {
+            self.remove_if(process, ProcessState::is_idle);
+        }
+    }
+
+    /// Ends the deferred ask a host key names, in whichever process holds it: the session the key carries, the store
+    /// frame at `row`, or the keyed row. Answers whether one ended.
+    pub(super) fn end_ask_of_host_key(&self, session: &SessionKey, trait_name: &str, row: &str, key: &str) -> bool {
+        [KeyRef::of(session), KeyRef::Frame(row)].into_iter().any(|process| self.end_deferred_ask(process, trait_name, row, key).is_some_and(|(removed, _)| removed))
+            || self.end_row_ask(trait_name, row, key)
+    }
+
+    fn end_row_ask(&self, trait_name: &str, row: &str, key: &str) -> bool {
+        let slot = (trait_name.to_string(), row.to_string());
+        let mut ended = false;
+        self.each_mut(|process, record| {
+            if ended || !matches!(process, ProcessKey::Row(_, at) if &**at == row) {
+                return;
+            }
+            let Some(list) = record.deferred_asks.get_mut(&slot) else { return };
+            let before = list.len();
+            list.retain(|ask| ask.key != key);
+            ended = list.len() < before;
+            if list.is_empty() {
+                record.deferred_asks.remove(&slot);
+            }
+        });
+        ended
+    }
+}
+
+impl ProcessState {
+    /// Whether the record holds no table and no instance: a keyed row's process ends with the last thing it held.
+    pub(super) fn is_idle(&self) -> bool {
+        self.deferred_asks.is_empty()
+            && self.postponed.is_empty()
+            && self.deadlines.rows.values().all(std::collections::BTreeMap::is_empty)
+            && self.deadlines.fired.is_empty()
+            && self.frames.is_empty()
+            && self.carried_rows.is_empty()
+            && self.links.guests.is_empty()
+            && self.mem_spare.is_empty()
+            && self.states.instances().next().is_none()
+    }
+}
+
+impl ProcessRecords {
+    pub(super) fn has_deferred(&self, process: KeyRef<'_>, trait_name: &str, row: &str) -> bool {
+        self.read_at(process, |record| record.deferred_asks.get(&(trait_name.to_string(), row.to_string())).is_some_and(|asks| !asks.is_empty())).unwrap_or(false)
+    }
+
+    pub(super) fn deferred_count(&self) -> usize {
+        self.count(|record| record.deferred_asks.values().map(Vec::len).sum())
+    }
+
+    /// Removes the deferred asks of `trait_name`'s `row`; answers whether it held any.
+    pub(super) fn take_deferred(&self, session: &SessionKey, trait_name: &str, row: &str) -> bool {
+        self.write_existing(KeyRef::of(session), |record| {
+            record.deferred_asks.remove(&(trait_name.to_string(), row.to_string())).is_some_and(|list| !list.is_empty())
+        })
+        .unwrap_or(false)
+    }
+
+    /// Records `ask` for `trait_name`'s `row` unless one with its key and routes is there already.
+    pub(super) fn note_deferred(&self, process: &ProcessKey, trait_name: String, row: String, ask: impl FnOnce() -> super::keyed_rows::DeferredAsk, key: &str, routes: &[String]) {
+        self.write_key(process, |record| {
+            let list = record.deferred_asks.entry((trait_name, row)).or_default();
+            if !list.iter().any(|held| held.key == key && held.routes == routes) {
+                list.push(ask());
+            }
+        });
+    }
+
+    /// The deferred asks of every process, as `(trait, ask)`.
+    pub(super) fn all_deferred(&self) -> Vec<(String, super::keyed_rows::DeferredAsk)> {
+        let mut all = Vec::new();
+        self.each(|_, record| {
+            all.extend(record.deferred_asks.iter().flat_map(|((trait_name, _), list)| list.iter().map(move |ask| (trait_name.clone(), ask.clone()))));
+        });
+        all
+    }
+
+    /// Ends every deferred ask whose key is in `keys`; answers the `(process, trait, row)` of each row left with none.
+    pub(super) fn end_deferred_of_keys(&self, keys: &[&str]) -> Vec<(ProcessKey, String, String)> {
+        let mut emptied = Vec::new();
+        self.each_mut(|session, record| {
+            for ((trait_name, row), list) in record.deferred_asks.iter_mut() {
+                let before = list.len();
+                list.retain(|ask| !keys.contains(&ask.key.as_str()));
+                if list.is_empty() && before > 0 {
+                    emptied.push((session.clone(), trait_name.clone(), row.clone()));
+                }
+            }
+            record.deferred_asks.retain(|_, list| !list.is_empty());
+        });
+        emptied
+    }
+
+    /// Ends the ask `key` of `trait_name`'s `row`; answers whether it held one and whether that left the row with none,
+    /// `None` when the row held none at all.
+    pub(super) fn end_deferred_ask(&self, process: KeyRef<'_>, trait_name: &str, row: &str, key: &str) -> Option<(bool, bool)> {
+        self.write_existing(process, |record| {
+            let asks = &mut record.deferred_asks;
+            let slot = (trait_name.to_string(), row.to_string());
+            let list = asks.get_mut(&slot)?;
+            let before = list.len();
+            list.retain(|ask| ask.key != key);
+            let removed = list.len() < before;
+            let emptied = list.is_empty() && before > 0;
+            if list.is_empty() {
+                asks.remove(&slot);
+            }
+            Some((removed, emptied))
+        })
+        .flatten()
+    }
+
+    /// Ends the asks of `trait_name`'s `row` that `event` answers under the payload key `answer`; answers whether that
+    /// left the row with none, `None` when it held none.
+    pub(super) fn settle_deferred(&self, process: KeyRef<'_>, trait_name: &str, row: &str, event: &str, answer: Option<&str>) -> Option<bool> {
+        if !self.read_at(process, |record| !record.deferred_asks.is_empty()).unwrap_or(false) {
+            return None;
+        }
+        self.write_existing(process, |record| {
+            let asks = &mut record.deferred_asks;
+            let slot = (trait_name.to_string(), row.to_string());
+            let list = asks.get_mut(&slot)?;
+            list.retain(|ask| !(ask.routes.iter().any(|r| r == event) && answer == Some(ask.key.as_str())));
+            let emptied = list.is_empty();
+            if emptied {
+                asks.remove(&slot);
+            }
+            Some(emptied)
+        })
+        .flatten()
+    }
+}
+
+/// The tables a session's trait instances live in: its record, and its renders by the session-folded id.
 #[derive(Clone)]
-pub(super) struct SessionTables {
-    pub(super) frames: Arc<RwLock<super::frame_table::FrameTable>>,
-    pub(super) carried: Arc<RwLock<HashMap<(String, String), String>>>,
-    pub(super) states: Arc<RwLock<StateMachineManager>>,
+pub(super) struct InstanceTables {
+    pub(super) records: Arc<ProcessRecords>,
     pub(super) renders: Arc<RwLock<crate::render_store::RenderStore>>,
-    pub(super) composed: Arc<RwLock<ValueMap>>,
-    pub(super) deadlines: Arc<super::deadlines::Deadlines>,
-    pub(super) repaint_seen: Arc<RwLock<HashMap<String, HashMap<String, super::repaint::Seen>>>>,
-    pub(super) deferred_asks: Arc<RwLock<HashMap<(String, String), Vec<super::keyed_rows::DeferredAsk>>>>,
-    /// Keyed rows dropped and not yet reported, by the session that dropped them.
-    pub(super) removed_rows: Arc<RwLock<Vec<(Option<String>, String)>>>,
-    pub(super) identities: Arc<RwLock<HashMap<String, super::identity_session::IdentityBinding>>>,
-    pub(super) themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
-    pub(super) locales: Arc<RwLock<HashMap<String, Arc<str>>>>,
-    pub(super) pages: Arc<RwLock<HashMap<String, SessionPage>>>,
-    pub(super) mounts: super::SessionMounts,
     #[cfg(feature = "wire-drivers")]
     pub(super) sockets: Arc<super::tls_sockets::TlsSockets>,
 }
@@ -122,68 +916,62 @@ pub(super) struct SessionPage {
     pub(super) params: Value,
 }
 
-/// Drop everything `session` owned. Answers the traits whose state it held and the rows it left waiting on a keyed
-/// ask, `(trait, row)`: an ended session's mark keeps both (EXEC-DIST-9).
-pub(super) fn drop_session_instances(tables: &SessionTables, session: &str) -> (std::collections::BTreeSet<String>, Vec<(String, String)>) {
-    let SessionTables { frames, carried, states, renders, composed, deadlines, repaint_seen, deferred_asks, removed_rows, identities, themes, locales, pages, mounts, .. } = tables;
-    #[cfg(feature = "wire-drivers")]
-    tables.sockets.end_session(session);
-    deadlines.forget_session(session);
-    let suffix = session_suffix(session);
-    frames.write().retain(|(_, eid), _| !eid.ends_with(&suffix));
-    carried.write().retain(|(_, eid), _| !eid.ends_with(&suffix));
-    renders.write().forget_held_under(&suffix);
-    composed.write().retain(|held_under, _| !held_under.ends_with(suffix.as_str()));
-    repaint_seen.write().retain(|_, by_id| {
-        by_id.retain(|held_under, _| !held_under.ends_with(suffix.as_str()));
-        !by_id.is_empty()
-    });
-    let mut waiting = Vec::new();
-    deferred_asks.write().retain(|key, asks| {
-        let mine = key.1.ends_with(suffix.as_str());
-        if mine && !asks.is_empty() {
-            waiting.push(key.clone());
-        }
-        !mine
-    });
-    removed_rows.write().retain(|(owner, _)| owner.as_deref() != Some(session));
-    identities.write().remove(session);
-    themes.write().remove(session);
-    locales.write().remove(session);
-    pages.write().remove(session);
-    mounts.write().remove(&Some(Arc::<str>::from(session)));
-    let mut held = std::collections::BTreeSet::new();
-    states.write().retain_instances(|state| {
-        let mine = state.entity_id.as_deref().is_some_and(|eid| eid.ends_with(&suffix));
-        if mine {
-            held.insert(state.trait_name.clone());
-        }
-        !mine
-    });
-    (held, waiting)
+/// What a session's end took from the instance tables.
+#[derive(Default)]
+pub(super) struct Dropped {
+    /// The traits whose state it held.
+    pub(super) held: std::collections::BTreeSet<String>,
+    /// The rows it left waiting on a keyed ask, `(trait, row)`: an ended session's mark keeps both (EXEC-DIST-9).
+    pub(super) waiting: Vec<(String, String)>,
+    /// The `(trait, row)` of every instance it held, `row` as the program names it.
+    pub(super) rows: Vec<(String, String)>,
 }
 
-pub(super) const SESSION_SEPARATOR: char = '\u{1f}';
-
-pub(super) fn session_suffix(session: &str) -> String {
-    format!("{SESSION_SEPARATOR}{session}")
+/// Drop everything `session` owned from the instance tables; the program session owns what is never dropped.
+pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionKey) -> Dropped {
+    let InstanceTables {
+        records,
+        renders: _,
+        #[cfg(feature = "wire-drivers")]
+        sockets,
+    } = tables;
+    let Some(id) = session.viewer_id() else {
+        return Dropped::default();
+    };
+    #[cfg(feature = "wire-drivers")]
+    sockets.end_session(id);
+    let mut held = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    let waiting = records
+        .drop_session(session)
+        .map(|record| {
+            for state in record.states.instances() {
+                held.insert(state.trait_name.clone());
+                if let Some(row) = state.entity_id.as_deref() {
+                    rows.push((state.trait_name.clone(), row.to_string()));
+                }
+            }
+            record.deferred_asks.into_iter().filter(|(_, asks)| !asks.is_empty()).map(|((trait_name, row), _)| (trait_name, session.held_key(&row))).collect()
+        })
+        .unwrap_or_default();
+    Dropped { held, waiting, rows }
 }
 
 /// Holds a dispatch's viewer locale; dropping it clears the slot. JS twin: `OrbitalEventRequest.locale`.
 pub struct LocaleGuard {
-    pub(super) slot: Arc<RwLock<Option<String>>>,
+    pub(super) scratch: Arc<run_scratch::RunScratch>,
 }
 
 impl Drop for LocaleGuard {
     fn drop(&mut self) {
-        *self.slot.write() = None;
+        *self.scratch.dispatch_locale.write() = None;
     }
 }
 
 impl Drop for DispatchStamp {
     fn drop(&mut self) {
-        if let Some(slot) = &self.slot {
-            *slot.write() = None;
+        if let Some(scratch) = &self.scratch {
+            *scratch.dispatch_now.write() = None;
         }
     }
 }
@@ -199,22 +987,26 @@ mod session_end_tests {
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
 
+    fn key(session: &str) -> SessionKey {
+        SessionKey::viewer(session).expect("an ordinary viewer id")
+    }
+
     /// Binds a theme, a locale, a page and an identity to the session this thread is in; answers that session.
-    fn bind_viewer(kernel: &RuntimeKernel) -> String {
-        let session = kernel.thread_session().expect("a session is entered").to_string();
-        kernel.sessions.themes.write().insert(session.clone(), Arc::from("dark"));
-        kernel.sessions.locales.write().insert(session.clone(), Arc::from("ar"));
+    fn bind_viewer(kernel: &RuntimeKernel) -> SessionKey {
+        let session = kernel.session_key().expect("a viewer session is entered");
+        kernel.records.set_theme(&session, Some(Arc::from("dark")));
+        kernel.records.set_locale(&session, Some(Arc::from("ar")));
         kernel.record_session_page("Home", "/");
-        kernel.sessions.identities.write().insert(session.clone(), super::super::identity_session::IdentityBinding::Anonymous);
+        kernel.records.set_identity(&session, super::super::identity_session::IdentityBinding::Anonymous);
         session
     }
 
-    fn holds_viewer(kernel: &RuntimeKernel, session: &str) -> [bool; 4] {
+    fn holds_viewer(kernel: &RuntimeKernel, session: &SessionKey) -> [bool; 4] {
         [
-            kernel.sessions.themes.read().contains_key(session),
-            kernel.sessions.locales.read().contains_key(session),
-            kernel.sessions.pages.read().contains_key(session),
-            kernel.sessions.identities.read().contains_key(session),
+            kernel.records.theme(session).is_some(),
+            kernel.records.locale(session).is_some(),
+            kernel.records.page(session).is_some(),
+            kernel.records.identity(session).is_some(),
         ]
     }
 
@@ -237,7 +1029,7 @@ mod session_end_tests {
             let _session = kernel.enter_session("ana");
             bind_viewer(&kernel);
         }
-        assert_eq!(holds_viewer(&kernel, "ana"), [true; 4]);
+        assert_eq!(holds_viewer(&kernel, &key("ana")), [true; 4]);
     }
 
     #[test]
@@ -248,15 +1040,157 @@ mod session_end_tests {
             bind_viewer(&kernel);
         }
         kernel.free_session("ana");
-        assert_eq!(holds_viewer(&kernel, "ana"), [false; 4]);
+        assert_eq!(holds_viewer(&kernel, &key("ana")), [false; 4]);
+    }
+
+    fn mail(trait_name: &str) -> CascadeItem {
+        CascadeItem {
+            trait_name: trait_name.to_string(),
+            event: "E".to_string(),
+            payload: null_payload(),
+            payload_digest: None,
+            delivery: null_payload(),
+            source_payload: null_payload(),
+            listen_guard: None,
+            fans_out: false,
+            repaint: None,
+            completion: false,
+            listen_key: None,
+            row: Some("r1".to_string()),
+        }
+    }
+
+    /// Puts one entry in each of the four tables of `session`'s record: its mount, postponed mail, deadlines and deferred asks.
+    fn fill_record(kernel: &RuntimeKernel, session: &SessionKey) {
+        let row = || ("T".to_string(), "r1".to_string());
+        kernel.records.with_mount(session, |mount| {
+            mount.awaiting.insert("T".to_string());
+        });
+        kernel.records.postpone(session, row(), mail("T"));
+        kernel.records.rearm_deadline(session, "T", "tick", row(), Some(1.0));
+        let ask = super::super::keyed_rows::DeferredAsk {
+            key: "k1".to_string(),
+            routes: vec!["DONE".to_string()],
+            call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
+            seq: kernel.deferred_asks_mark(),
+        };
+        kernel.records.write(session, |record| record.deferred_asks.entry(row()).or_default().push(ask));
+    }
+
+    /// What the record of `session` holds in the four tables; zeros when it has no record.
+    fn held_in_record(kernel: &RuntimeKernel, session: &SessionKey) -> [usize; 4] {
+        kernel
+            .records
+            .read(session, |record| {
+                [
+                    record.mount.awaiting.len(),
+                    record.postponed.len(),
+                    record.deadlines.rows.values().map(std::collections::BTreeMap::len).sum(),
+                    record.deferred_asks.len(),
+                ]
+            })
+            .unwrap_or([0; 4])
+    }
+
+    #[test]
+    fn a_session_end_drops_one_record_that_holds_every_table() {
+        let kernel = kernel();
+        fill_record(&kernel, &key("ana"));
+        fill_record(&kernel, &key("ben"));
+        assert_eq!(held_in_record(&kernel, &key("ana")), [1; 4], "control: ana's record holds one entry in each table");
+        kernel.free_session("ana");
+        assert_eq!(held_in_record(&kernel, &key("ana")), [0; 4], "a freed session's record still holds mounts, mail, deadlines or asks");
+        assert_eq!(held_in_record(&kernel, &key("ben")), [1; 4], "control: another live session keeps its entries");
+        assert_eq!(kernel.records.armed_rows(), 1, "the deadline count reads through the records");
+        assert_eq!(kernel.records.deferred_count(), 1, "the deferred ask count reads through the records");
+    }
+
+    fn viewing_kernel() -> RuntimeKernel {
+        let kernel = kernel();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "views", "typeContractVersion": 1, "orbitals": [{
+                "name": "Ui",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "View", "linkedEntity": "Note",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "NOOP" }] } }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn hold_view(kernel: &RuntimeKernel, session: &str) {
+        let _session = kernel.enter_session(session);
+        kernel.create_instance("View", RUNTIME_SINGLETON, 0).expect("the instance is made");
+    }
+
+    fn views_in(kernel: &RuntimeKernel, session: &str) -> Option<usize> {
+        kernel.records.read(&key(session), |record| record.states.instances().count())
+    }
+
+    #[test]
+    fn a_session_end_takes_its_instances_with_its_record() {
+        let kernel = viewing_kernel();
+        hold_view(&kernel, "ana");
+        hold_view(&kernel, "ben");
+        assert_eq!((views_in(&kernel, "ana"), kernel.records.state_count()), (Some(1), 2), "control: each session's record holds its own instance");
+        kernel.free_session("ana");
+        assert_eq!(views_in(&kernel, "ana"), None, "a freed session's record still holds its instances");
+        assert_eq!(views_in(&kernel, "ben"), Some(1), "control: another live session keeps its instance");
+        assert_eq!(kernel.records.state_count(), 1, "the instance count reads through the records");
+    }
+
+    #[test]
+    fn introspection_answers_only_the_sessions_own_instances() {
+        let kernel = viewing_kernel();
+        hold_view(&kernel, "ana");
+        hold_view(&kernel, "ben");
+        let _ana = kernel.enter_session("ana");
+        let Value::Array(rows) = kernel.session_instances("View") else { panic!("the instances are an array") };
+        assert_eq!(rows.len(), 1, "a second session's instance is listed in ana's");
+        let by_trait = orbital_core_base::json_value::value_to_json(&Value::array(kernel.instances_by_trait()));
+        assert_eq!((by_trait[0]["instances"].as_f64(), by_trait[0]["sessions"].as_f64()), (Some(2.0), Some(2.0)), "control: the program-wide count sees both sessions");
+    }
+
+    fn fill_frames(kernel: &RuntimeKernel, session: &SessionKey) {
+        kernel.records.write(session, |record| {
+            record.frames.insert_at("T", "r1", SharedEntity::empty_object());
+            record.carried_rows.insert(("T".to_string(), "r1".to_string()), "row".to_string());
+        });
+    }
+
+    fn held_frames(kernel: &RuntimeKernel, session: &SessionKey) -> [usize; 2] {
+        kernel.records.read(session, |record| [record.frames.len(), record.carried_rows.len()]).unwrap_or([0; 2])
+    }
+
+    #[test]
+    fn a_session_end_leaves_its_frames_and_carried_rows_nowhere_and_a_live_sessions_stay() {
+        let kernel = kernel();
+        fill_frames(&kernel, &key("ana"));
+        fill_frames(&kernel, &key("ben"));
+        assert_eq!(held_frames(&kernel, &key("ana")), [1; 2], "control: ana's record holds a frame and a carried row");
+        kernel.free_session("ana");
+        assert_eq!(held_frames(&kernel, &key("ana")), [0; 2], "a freed session's frames or carried rows are still held");
+        assert_eq!(held_frames(&kernel, &key("ben")), [1; 2], "control: another live session keeps its frames and carried rows");
+        assert!(kernel.frame_sessions().iter().all(|session| session != "ana"), "an ended session still names a frame");
     }
 
     fn removed_for(kernel: &RuntimeKernel) -> Vec<Option<String>> {
-        kernel.removed_rows.read().iter().map(|(owner, _)| owner.clone()).collect()
+        kernel
+            .records
+            .records
+            .read()
+            .iter()
+            .flat_map(|(owner, record)| {
+                let removed = record.read().removed_rows.len();
+                std::iter::repeat_n(owner.viewer_id().map(str::to_string), removed)
+            })
+            .collect()
     }
 
     fn note_removed(kernel: &RuntimeKernel, session: &str) {
-        kernel.removed_rows.write().push((Some(session.to_string()), "Row\u{1e}r1".to_string()));
+        kernel.records.write(&key(session), |record| record.removed_rows.push("Row\u{1e}r1".to_string()));
     }
 
     #[test]
@@ -306,6 +1240,12 @@ mod session_end_tests {
     /// `Src`'s `GO` emits `OPEN` with the payload's key; the page trait `SessionRow` and, with `program_wide`, the boot
     /// trait `Keyed` hear it `per` that key and move to `open`, so the row is not quiet.
     fn keyed_rows(program_wide: bool) -> RuntimeKernel {
+        let kernel = kernel();
+        kernel.register_schema(keyed_rows_schema(program_wide)).unwrap();
+        kernel
+    }
+
+    fn keyed_rows_schema(program_wide: bool) -> OrbitalSchema {
         use orbital_core_base::json_value::from_json_value;
         use serde_json::json;
         let listener = |name: &str| json!({ "name": name, "linkedEntity": "Row",
@@ -324,13 +1264,10 @@ mod session_end_tests {
             traits.push(listener("Keyed"));
             pages.push(json!({ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Keyed" }] }));
         }
-        let schema = from_json_value(&json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{ "name": "Rows",
+        from_json_value(&json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{ "name": "Rows",
             "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": traits, "pages": pages }] }))
-        .unwrap();
-        let kernel = kernel();
-        kernel.register_schema(schema).unwrap();
-        kernel
+        .unwrap()
     }
 
     fn open_row(kernel: &RuntimeKernel, session: &str, key: &str) {
@@ -352,7 +1289,6 @@ mod session_end_tests {
     /// EXEC-DIST-9 with EXEC-STEP-1a: a program-session row whose payload-chosen key ends like `ana`'s session suffix
     /// is no instance of `ana`'s, so `ana`'s end leaves it, while `ana`'s own row goes.
     #[test]
-    #[ignore = "G-ORBITAL-CORE-278: red until P-058 removes the defect"]
     fn a_program_rows_key_that_ends_like_a_session_id_survives_that_sessions_end() {
         let kernel = keyed_rows(true);
         let lookalike = format!("x{SESSION_SEPARATOR}ana");
@@ -367,9 +1303,22 @@ mod session_end_tests {
         assert!(holds_open(&kernel, None, "Keyed", &lookalike), "ana's end dropped a program row whose key only ends like her session id");
     }
 
+    /// EXEC-DIST-9 with EXEC-STEP-1a: a program row `x<sep>ana` and session ana's row `x` are two instances.
+    #[test]
+    fn a_program_row_that_looks_like_a_session_row_is_not_that_sessions_row() {
+        let kernel = keyed_rows(true);
+        let lookalike = format!("x{SESSION_SEPARATOR}ana");
+        open_row(&kernel, "ben", &lookalike);
+        assert!(holds_open(&kernel, None, "Keyed", &lookalike), "control: the program row exists");
+        assert!(!kernel.frame_sessions().iter().any(|session| session == "ana"), "a program row's key made ana look like a frame holder");
+        open_row(&kernel, "ana", "x");
+        assert!(holds_open(&kernel, Some("ana"), "SessionRow", "x"), "control: ana's own row exists");
+        assert!(!holds_open(&kernel, None, "SessionRow", &lookalike), "the program session reads ana's row through the lookalike key");
+        assert!(holds_open(&kernel, None, "Keyed", &lookalike) && holds_open(&kernel, None, "Keyed", "x"), "the two program rows are not two");
+    }
+
     /// EXEC-STEP-1b with EXEC-DIST-9: a keyed row's entity row goes with the end of the only session that held an instance of it.
     #[test]
-    #[ignore = "G-ORBITAL-CORE-280: red until P-058 removes the defect"]
     fn a_keyed_rows_entity_row_goes_with_the_only_session_that_held_it() {
         let kernel = keyed_rows(false);
         open_row(&kernel, "ana", "solo");
@@ -389,17 +1338,84 @@ mod session_end_tests {
         assert!(entity_row(&kernel, "both"));
     }
 
+    /// An entity source that records, at each delete, whether its kernel already reads `session` as ended.
+    struct EndWatch {
+        inner: InMemoryEntityCache,
+        kernel: std::sync::OnceLock<std::sync::Weak<RuntimeKernel>>,
+        session: &'static str,
+        seen: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl EntitySource for EndWatch {
+        fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
+            self.inner.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
+            self.inner.find(entity_type, id)
+        }
+        fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.inner.write(entity_type, id, data)
+        }
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.inner.create(entity_type, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            let ended = self.kernel.get().and_then(std::sync::Weak::upgrade).is_some_and(|kernel| kernel.session_ended(self.session));
+            self.seen.lock().unwrap().push(ended);
+            self.inner.delete(entity_type, id)
+        }
+        fn clear(&self) {
+            self.inner.clear();
+        }
+        fn count(&self) -> usize {
+            self.inner.count()
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+            self.inner.list(entity_type)
+        }
+    }
+
+    fn watched_kernel(session: &'static str) -> (Arc<RuntimeKernel>, Arc<EndWatch>) {
+        let watch = Arc::new(EndWatch { inner: InMemoryEntityCache::new(), kernel: Default::default(), session, seen: Default::default() });
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, watch.clone() as Arc<dyn EntitySource>, Default::default()));
+        watch.kernel.set(Arc::downgrade(&kernel)).ok();
+        kernel.register_schema(keyed_rows_schema(false)).unwrap();
+        (kernel, watch)
+    }
+
+    /// EXEC-DIST-9: the session reads as ended before any of its end's drop steps run, a store delete included.
+    #[test]
+    fn a_session_reads_as_ended_while_its_end_deletes_its_rows() {
+        let (kernel, watch) = watched_kernel("ana");
+        open_row(&kernel, "ana", "solo");
+        assert!(watch.seen.lock().unwrap().is_empty(), "control: nothing was deleted before the end");
+        kernel.free_session("ana");
+        assert_eq!(*watch.seen.lock().unwrap(), vec![true], "the keyed row's entity row was deleted while its session still read as live");
+    }
+
+    #[test]
+    fn control_a_live_session_reads_as_live_while_another_ends() {
+        let (kernel, watch) = watched_kernel("ana");
+        open_row(&kernel, "ben", "solo");
+        kernel.free_session("ben");
+        assert_eq!(*watch.seen.lock().unwrap(), vec![false], "ana reads as ended while only ben's session ended");
+    }
+
     fn open_guest_for(kernel: &RuntimeKernel, opener: &str) {
+        open_named_guest_for(kernel, opener, "guest-1");
+    }
+
+    fn open_named_guest_for(kernel: &RuntimeKernel, opener: &str, handle: &str) {
         let source = Arc::new(InMemoryEntityCache::new());
         let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default()));
         let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
         guest.opener_session = Some(opener.to_string());
-        kernel.guests.write().insert("guest-1".to_string(), guest);
+        kernel.session_lives.link_guest(Some(opener), handle);
+        kernel.guests.write().insert(handle.to_string(), guest);
     }
 
     /// EXEC-CONC-7 with EXEC-DIST-9: a guest belongs to the session that opened it, a scratch session included.
     #[test]
-    #[ignore = "G-ORBITAL-CORE-280: red until P-058 removes the defect"]
     fn a_scratch_sessions_guest_goes_with_its_guard() {
         let kernel = kernel();
         {
@@ -417,6 +1433,19 @@ mod session_end_tests {
         open_guest_for(&kernel, "ana");
         kernel.free_session("ana");
         assert!(kernel.guests.read().is_empty());
+    }
+
+    /// A process's links end with it: an ended session leaves no guest and no link entry anywhere.
+    #[test]
+    fn an_ended_sessions_guest_links_leave_with_its_record() {
+        let kernel = kernel();
+        open_named_guest_for(&kernel, "ana", "guest-ana");
+        open_named_guest_for(&kernel, "ben", "guest-ben");
+        assert_eq!(kernel.session_lives.guest_link_count(), 2, "control: each session's guest is linked");
+        kernel.free_session("ana");
+        assert!(!kernel.guests.read().contains_key("guest-ana"), "the ended session's guest is still open");
+        assert_eq!(kernel.session_lives.guest_link_count(), 1, "a link entry of the ended session remains");
+        assert!(kernel.guests.read().contains_key("guest-ben"), "another session's guest was closed");
     }
 
     #[derive(Default)]
@@ -440,7 +1469,6 @@ mod session_end_tests {
 
     /// EXEC-DIST-9: a scratch session's end is a session end, so the host is told to drop the work it holds for it.
     #[test]
-    #[ignore = "G-ORBITAL-CORE-280: red until P-058 removes the defect"]
     fn a_scratch_sessions_end_is_told_to_the_host() {
         let kernel = kernel();
         let freed = told_freed(&kernel);
@@ -457,5 +1485,54 @@ mod session_end_tests {
         let freed = told_freed(&kernel);
         kernel.free_session("ana");
         assert_eq!(*freed.0.lock().unwrap(), vec!["ana".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod record_lock_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_process_writing_its_record_does_not_wait_for_another_process_holding_its_own() {
+        let records = Arc::new(ProcessRecords::default());
+        let (held_a, a_holds) = mpsc::channel();
+        let (release_a, a_released) = mpsc::channel::<()>();
+        let holder = {
+            let records = records.clone();
+            std::thread::spawn(move || {
+                records.write_key(&ProcessKey::row("Owner", "a"), |record| {
+                    record.removed_rows.push("a".to_string());
+                    held_a.send(()).expect("the test waits for it");
+                    a_released.recv().expect("the test releases it");
+                });
+            })
+        };
+        a_holds.recv().expect("the holder holds its record");
+        let (wrote_b, b_wrote) = mpsc::channel();
+        let writer = {
+            let records = records.clone();
+            std::thread::spawn(move || {
+                records.write_key(&ProcessKey::row("Owner", "b"), |record| record.removed_rows.push("b".to_string()));
+                wrote_b.send(()).expect("the test waits for it");
+            })
+        };
+        let wrote = b_wrote.recv_timeout(Duration::from_secs(5)).is_ok();
+        release_a.send(()).expect("the holder waits for it");
+        holder.join().expect("the holder ends");
+        writer.join().expect("the writer ends");
+        assert!(wrote, "a write to row b waited for row a's record lock");
+    }
+
+    #[test]
+    fn a_dropped_record_answers_what_it_held_and_a_later_write_makes_a_new_one() {
+        let records = ProcessRecords::default();
+        let key = ProcessKey::row("Owner", "a");
+        records.write_key(&key, |record| record.removed_rows.push("a".to_string()));
+        let dropped = records.drop_process(key.key_ref()).expect("the record existed");
+        assert_eq!(dropped.removed_rows, vec!["a".to_string()]);
+        assert!(!records.holds(key.key_ref()));
+        records.write_key(&key, |record| assert!(record.removed_rows.is_empty()));
     }
 }

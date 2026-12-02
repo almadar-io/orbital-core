@@ -235,6 +235,26 @@ impl LiveBroadcastItem {
         }
     }
 
+    /// The item as a `program/live` stream event: `{ event, payload?, source }`, the `/api/events` frame without its
+    /// transport fields, or `{ type: dispatch, orbitalName, request, response }` for a dispatch the host ran on its own.
+    pub fn frame_value(&self) -> Value {
+        let mut fields = orbital_core_base::value::ValueMap::new();
+        let to_value = |value: serde_json::Result<serde_json::Value>| value.ok().and_then(|json| serde_json::from_value::<Value>(json).ok());
+        if let Some(dispatch) = &self.dispatch {
+            fields.insert("type".to_string().into(), Value::string("dispatch"));
+            fields.insert("orbitalName".to_string().into(), Value::string(dispatch.orbital_name.clone()));
+            fields.insert("request".to_string().into(), dispatch.request.clone());
+            fields.insert("response".to_string().into(), to_value(serde_json::to_value(&dispatch.response)).unwrap_or(Value::Null));
+            return Value::object(fields);
+        }
+        fields.insert("event".to_string().into(), Value::string(self.event.clone()));
+        if let Some(payload) = &self.payload {
+            fields.insert("payload".to_string().into(), payload.clone());
+        }
+        fields.insert("source".to_string().into(), to_value(serde_json::to_value(&self.source)).unwrap_or(Value::Null));
+        Value::object(fields)
+    }
+
     /// Whether the connection `client_id` receives this item: an `Origin` item only the connection that made the
     /// request; a `Peers` item every other connection whose viewer `readable` admits (the JS twin: `liveRecipients`).
     pub fn delivered_to(&self, client_id: Option<&str>, readable: impl FnOnce(&Self) -> bool) -> bool {

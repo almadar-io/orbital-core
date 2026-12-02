@@ -298,6 +298,17 @@ impl TabFailureKind {
             TabFailureKind::Failed => "failed",
         }
     }
+
+    /// The class this kind belongs to.
+    pub fn failure(self) -> crate::failure::FailureKind {
+        use crate::failure::FailureKind;
+        match self {
+            TabFailureKind::Unavailable | TabFailureKind::NotReady => FailureKind::Unavailable,
+            TabFailureKind::NotFound => FailureKind::NotFound,
+            TabFailureKind::Invalid => FailureKind::Invalid,
+            TabFailureKind::Failed => FailureKind::Failed,
+        }
+    }
 }
 
 /// A host's failure answer to a [`TabAsk`].

@@ -5,7 +5,7 @@
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::kernel::owners::{DetachedScope, UNITS_PER_TURN};
+use orbital_core_runtime::kernel::owners::UNITS_PER_TURN;
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink, OsSessionPending};
@@ -118,7 +118,7 @@ fn served() -> Served {
 }
 
 fn detached(kernel: &RuntimeKernel, event: &str, key: &str, n: usize) {
-    let _detached = DetachedScope::enter();
+    let _detached = kernel.enter_detached();
     kernel.dispatch("Desk", None, event, payload(json!({ "key": key, "n": n }))).unwrap();
 }
 
@@ -158,9 +158,9 @@ fn unbounded_twin(row: &str, n: usize) -> Vec<Step> {
 
 const LONG: usize = 3 * UNITS_PER_TURN;
 
-// P5-1b: a chain of more units than a turn's budget, on one row kernel, yields its turn: a message to another owner,
-// queued behind it, runs before the chain ends; a message to the chain's own owner, queued behind it too, runs only
-// after the whole chain; and the chain's steps are exactly those of the same chain run unbounded on a kernel with no
+// P5-1b with S9: a chain of more units than a turn's budget, on one row kernel, yields its turn: a message to another
+// owner, queued behind it, runs before the chain ends, and so does a message to another row of the chain's own kernel
+// (another process); and the chain's steps are exactly those of the same chain run unbounded on a kernel with no
 // owners.
 #[test]
 fn a_cascade_longer_than_its_turn_lets_another_owner_run_and_stays_one_dispatch() {
@@ -175,22 +175,27 @@ fn a_cascade_longer_than_its_turn_lets_another_owner_run_and_stays_one_dispatch(
     served.kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
     detached(&served.kernel, "SEND_GO", "a", LONG);
+    let go_pick = schedule.await_parked(1);
+    assert!(go_pick[0].starts_with("pick:"), "{go_pick:?}");
+    let chain_owner = go_pick[0].strip_prefix("pick:").expect("a pick point").to_string();
+    schedule.allow(&go_pick[0]);
+    schedule.await_at(&format!("{chain_owner}:unit-begin"));
     detached(&served.kernel, "SEND_POKE", &stranger, 0);
     detached(&served.kernel, "SEND_POKE", &neighbour, 0);
-    let offered = schedule.await_parked(2);
-    assert!(offered.iter().all(|point| point.starts_with("pick:")), "{offered:?}");
+    let offered = schedule.await_parked(3);
+    assert!(offered.iter().filter(|point| point.starts_with("pick:")).count() == 2, "{offered:?}");
     schedule.run_free();
     until("the chain and both pokes ran", || {
         line_state(&served.kernel, "a") == "finished" && line_state(&served.kernel, &stranger) == "poked" && line_state(&served.kernel, &neighbour) == "poked" && !served.kernel.owner_work_in_flight()
     });
-    let ran = messages(&schedule);
-    let chain_owner = ran.first().map(|(owner, _)| owner.clone()).expect("a message ran");
+    let ran: Vec<(String, String)> = messages(&schedule).into_iter().filter(|(owner, _)| owner != "program").collect();
     let own: Vec<&str> = ran.iter().filter(|(owner, _)| *owner == chain_owner).map(|(_, what)| what.as_str()).collect();
     assert_eq!(own.first().copied(), Some("deliver:Line:GO"), "{ran:?}");
-    assert_eq!(own.last().copied(), Some("deliver:Line:POKE"), "the neighbour's poke did not run after the whole chain: {ran:?}");
-    let continued = &own[1..own.len() - 1];
-    assert!(continued.len() >= 2, "a chain of {LONG} units yielded {} times: {ran:?}", continued.len());
-    assert!(continued.iter().all(|what| *what == "continue:Line:GO"), "another message of the chain's owner ran inside the chain: {ran:?}");
+    let continued = own.iter().filter(|what| what.starts_with("continue:")).count();
+    assert!(continued >= 2, "a chain of {LONG} units yielded {continued} times: {ran:?}");
+    let last_continue = own.iter().rposition(|what| what.starts_with("continue:")).expect("a continue ran");
+    let neighbour_poke = own.iter().position(|what| *what == "deliver:Line:POKE").expect("the neighbour's poke ran");
+    assert!(neighbour_poke < last_continue, "the neighbour's poke waited for the whole chain: {ran:?}");
     let first_continue = ran.iter().position(|(owner, what)| *owner == chain_owner && what.starts_with("continue:")).expect("a continue ran");
     let stranger_poke = ran.iter().position(|(owner, what)| *owner != chain_owner && what == "deliver:Line:POKE").expect("the stranger's poke ran");
     assert!(stranger_poke < first_continue, "the other owner's message waited for the whole chain: {ran:?}");

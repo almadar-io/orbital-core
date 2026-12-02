@@ -735,18 +735,18 @@ impl MemTable {
 /// What a pure `mem/*` read sees: the running step's staged table when it has one, else the committed one.
 pub(super) struct StepMem {
     committed: Arc<RwLock<MemTable>>,
-    staged: Arc<RwLock<Option<MemTable>>>,
-    /// The ids this kernel's last uncommitted step minted, handed to its next step so a replay mints them again.
-    spare: Mutex<VecDeque<i64>>,
+    scratches: super::run_scratch::ScratchKey,
 }
 
 impl StepMem {
-    pub(super) fn new(committed: Arc<RwLock<MemTable>>, staged: Arc<RwLock<Option<MemTable>>>) -> Self {
-        Self { committed, staged, spare: Mutex::new(VecDeque::new()) }
+    pub(super) fn new(committed: Arc<RwLock<MemTable>>, scratches: super::run_scratch::ScratchKey) -> Self {
+        Self { committed, scratches }
     }
 
     fn seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
-        match &*self.staged.read() {
+        let scratch = self.scratches.current();
+        let staged = scratch.mem_change.read();
+        match &*staged {
             Some(table) => f(table),
             None => f(&self.committed.read()),
         }
@@ -812,24 +812,40 @@ impl RuntimeKernel {
     }
 
     fn with_staged_mem<R>(&self, f: impl FnOnce(&mut MemTable) -> R) -> R {
-        let mut staged = self.step.mem_change.write();
+        let scratch = self.scratch();
+        let mut staged = scratch.mem_change.write();
         f(staged.get_or_insert_with(|| {
             let mut table = self.mem.read().clone();
-            table.staging = Some(Staging { spare: std::mem::take(&mut *self.mem_view.spare.lock()), ..Staging::default() });
+            table.staging = Some(Staging { spare: self.take_mem_spare(), ..Staging::default() });
             table
         }))
     }
 
+    /// The ids an uncommitted step of this thread's process minted, which its replay mints again.
+    fn take_mem_spare(&self) -> VecDeque<i64> {
+        let Some(session) = self.session_key() else { return VecDeque::new() };
+        self.records.write_existing(KeyRef::of(&session), |record| std::mem::take(&mut record.mem_spare)).unwrap_or_default()
+    }
+
+    fn keep_mem_spare(&self, spare: VecDeque<i64>) {
+        let Some(session) = self.session_key() else { return };
+        if spare.is_empty() {
+            self.records.write_existing(KeyRef::of(&session), |record| record.mem_spare.clear());
+        } else {
+            self.records.write(&session, |record| record.mem_spare = spare);
+        }
+    }
+
     /// End the step: the `mem/*` entries it touched take hold when `committed`, and are dropped otherwise.
     pub(super) fn settle_mem(&self, committed: bool) {
-        let Some(mut table) = self.step.mem_change.write().take() else { return };
+        let Some(mut table) = self.scratch().mem_change.write().take() else { return };
         let mut staging = table.staging.take().unwrap_or_default();
         if !committed {
             staging.give_back();
-            *self.mem_view.spare.lock() = staging.minted.iter().copied().chain(staging.spare).collect();
+            self.keep_mem_spare(staging.minted.iter().copied().chain(staging.spare).collect());
             return;
         }
-        *self.mem_view.spare.lock() = std::mem::take(&mut staging.spare);
+        self.keep_mem_spare(std::mem::take(&mut staging.spare));
         table.publish();
         self.mem.write().apply(table, &staging);
     }
@@ -906,7 +922,7 @@ impl RuntimeKernel {
         self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
         let shared = self.mem_seen(|table| table.shared_block(block))?;
         let recorded = self
-            .io
+            .step_io()
             .sealed(op.name(), args, &mut |_| encode_atomic(shared.atomic(offset, action)))
             .map_err(|message| OsError::new(OsErrorKind::Io, message))?;
         decode_atomic(&recorded)
@@ -1263,6 +1279,37 @@ mod tests {
         assert_ne!(other, first, "control: the other owner minted its own id");
         let held = program.mem.read();
         assert!(held.arenas.contains_key(&first) && held.arenas.contains_key(&other));
+    }
+
+    fn made_failed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
+        let _session = kernel.enter_session(session);
+        let made = arena_made_in_a_step(kernel);
+        kernel.settle_mem(false);
+        made
+    }
+
+    fn replayed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
+        let _session = kernel.enter_session(session);
+        let made = arena_made_in_a_step(kernel);
+        kernel.settle_mem(true);
+        made
+    }
+
+    #[test]
+    fn two_processes_on_one_kernel_each_replay_the_ids_their_own_step_minted() {
+        let kernel = program();
+        let ana = made_failed_in(&kernel, "ana");
+        let ben = made_failed_in(&kernel, "ben");
+        assert_ne!(ana, ben, "ben's step took the ids ana's failed step left");
+        assert_eq!(replayed_in(&kernel, "ana"), ana, "ana's replay minted a different handle");
+        assert_eq!(replayed_in(&kernel, "ben"), ben, "ben's replay minted a different handle");
+    }
+
+    #[test]
+    fn control_one_process_replays_the_ids_its_failed_step_minted() {
+        let kernel = program();
+        let ana = made_failed_in(&kernel, "ana");
+        assert_eq!(replayed_in(&kernel, "ana"), ana);
     }
 
     fn allocated(kernel: &RuntimeKernel, arena: i64, length: u64) -> Result<i64, OsError> {

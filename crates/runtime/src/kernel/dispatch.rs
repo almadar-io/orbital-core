@@ -1,8 +1,88 @@
 //! Processing an event on a trait: the composed step and its payload checks.
 
 use super::*;
+use orbital_core_eval::evaluator::context::StepFacts;
+use orbital_core_eval::state_machine::core::StateMachineCore;
 
 impl RuntimeKernel {
+    /// The one place a trait instance of row `row` is created: held in the record of the process that owns the row at its
+    /// initial state, and, when `row` is an open store frame's key, held by that frame's record so the frame's exit drops
+    /// it (EXEC-STORE-4). The instance, made or already there, is a copy.
+    pub(super) fn create_instance(&self, trait_name: &str, row: &str, now_ms: i64) -> Result<TraitState, OrbitalError> {
+        self.create_instance_then(trait_name, row, now_ms, |state| state.clone())
+    }
+
+    /// [`Self::create_instance`] with `f` applied to the instance under the same hold of its record.
+    pub(super) fn create_instance_then<R>(&self, trait_name: &str, row: &str, now_ms: i64, f: impl FnOnce(&mut TraitState) -> R) -> Result<R, OrbitalError> {
+        let trait_def = self
+            .registry
+            .trait_definitions
+            .read()
+            .get(trait_name)
+            .cloned()
+            .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
+        let (created, applied) = self
+            .write_states(trait_name, row, |states| {
+                let created = states.get_state(trait_name, Some(row)).is_none();
+                states.get_or_create_state(&trait_def, Some(row), now_ms)?;
+                let state = states
+                    .get_state_mut(trait_name, Some(row))
+                    .ok_or_else(|| OrbitalError::StateMachine(format!("Trait instance not held: {}", trait_name)))?;
+                Ok::<_, OrbitalError>((created, f(state)))
+            })
+            .ok_or_else(|| OrbitalError::StateMachine(format!("No process holds {trait_name} at {row}")))??;
+        if created {
+            self.records.hold_in_frame(row, trait_name);
+        }
+        Ok(applied)
+    }
+
+    /// `f` over the states of the record that owns `trait_name`'s instance `row`, made when it has none.
+    pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
+        let process = self.row_process(trait_name, row)?;
+        Some(self.records.write_key(&process, |record| f(&mut record.states)))
+    }
+
+    /// What evaluating `trait_name`'s guards and transitions needs, held apart from the states: the step evaluates with
+    /// no lock on them, so owners stepping other instances evaluate at once, and `commit_transition` writes the state
+    /// chosen (P-057).
+    pub(super) fn evaluator_for(&self, trait_name: &str) -> Result<(StateMachineCore, Arc<TraitDefinition>), OrbitalError> {
+        let trait_def = self
+            .registry
+            .trait_definitions
+            .read()
+            .get(trait_name)
+            .cloned()
+            .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
+        Ok((self.machine.clone(), trait_def))
+    }
+
+    /// The one context every step reads (EXEC-STEP-1a): the dispatch stamp, the viewer, locale, theme, pages and the
+    /// trait's `config`, with the kernel's hooks. A transition, a tick and a listener's `when` guard all build it here;
+    /// each adds only what it alone holds (entity, dispatch view, callsite).
+    pub(super) fn step_context(&self, facts: StepFacts) -> BindingContext {
+        let mut ctx = self.with_viewer_i18n(BindingContext::for_step(facts)).build();
+        ctx.set_prob_entropy(self.prob_entropy());
+        ctx.set_sealed_outputs(self.sealed_outputs());
+        ctx.set_kernel_mem(self.kernel_mem());
+        ctx.set_kernel_introspect(self.kernel_introspect());
+        ctx
+    }
+
+    /// The facts of a step of `trait_def` in `state` at `now`: `payload` is the event's, `user` the viewer, the config the
+    /// trait's resolved defaults with its `@user` forwards bound.
+    pub(super) fn step_facts(&self, trait_def: &TraitDefinition, state: &str, payload: Value, user: &Value, now: f64) -> StepFacts {
+        StepFacts {
+            now,
+            payload,
+            state: Value::string(state.to_string()),
+            user: user.clone(),
+            current_theme: Value::String(self.current_theme_key_for_trait(&trait_def.name).into()),
+            pages: self.presentation.nav_pages.read().clone(),
+            config: self.step_config(trait_def, user),
+        }
+    }
+
     /// Process an event for a specific entity.
     pub fn process_event(
         &self,
@@ -21,11 +101,22 @@ impl RuntimeKernel {
         event_name: &str,
         payload: Value,
     ) -> Result<ProcessEventResult, KernelError> {
-        if let Some(owner) = self.session_owner() {
+        if let Some(owner) = self.session_entry_owner() {
             return owner.process_event(trait_name, entity_id, event_name, payload);
         }
-        let _lane = self.enter_lane(None)?;
-        let _restore = self.restore_on_crash(_lane.is_outermost());
+        let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
+        self.run_entry(move |kernel| kernel.process_event_in_turn(&trait_name, entity_id.as_deref(), &event_name, payload))
+    }
+
+    fn process_event_in_turn(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<ProcessEventResult, KernelError> {
+        self.admit_entry()?;
+        let _restore = self.restore_on_crash();
         // It steps as who it started as (EXEC-FIELD-3), so its writes know whether that is the anonymous viewer (EXEC-FIELD-4).
         let _identity = self
             .run_identity()
@@ -65,9 +156,9 @@ impl RuntimeKernel {
         callsite: Option<&Value>,
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
-        let began = super::lane::clock_ns();
+        let began = super::scheduler::clock_ns();
         let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
-        let spent = super::lane::clock_ns().saturating_sub(began);
+        let spent = super::scheduler::clock_ns().saturating_sub(began);
         {
             let mut costs = self.step_costs.lock();
             let entry = costs.entry((trait_name.to_string(), event_name.to_string())).or_default();
@@ -112,7 +203,6 @@ impl RuntimeKernel {
         tracing::trace!(trait_name = %trait_name, event = %event_name, payload = ?payload, "event payload");
 
         self.ensure_trait_loaded(trait_name)?;
-        let _seed_writes = crate::effects::executor::SeedWriteScope::enter(self.is_seed_writer(trait_name));
         self.settle_deferred_asks(trait_name, entity_id, event_name, &payload);
         let trait_def = self
             .registry.trait_definitions
@@ -121,9 +211,9 @@ impl RuntimeKernel {
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
 
-        let state_key = self.state_key(Some(entity_id));
         let handed = {
-            let mut slot = self.suspended_commit.write();
+            let scratch = self.scratch();
+            let mut slot = scratch.suspended_commit.write();
             if slot.as_ref().is_some_and(|c| c.trait_name == trait_name && c.entity_id == entity_id) {
                 slot.take()
             } else {
@@ -134,15 +224,11 @@ impl RuntimeKernel {
         let current_state = match replay.as_ref().and_then(|r| r.commit.as_ref()) {
             Some(commit) => commit.from.clone(),
             None => {
-                let held = self.state_manager.read().get_state(trait_name, state_key.as_deref()).cloned();
-                match held {
+                match self.held_state(trait_name, entity_id) {
                     Some(state) => state,
                     None => self
-                        .state_manager
-                        .write()
-                        .get_or_create_state(trait_name, state_key.as_deref())
-                        .map_err(|e| KernelError::Internal(e.to_string()))?
-                        .clone(),
+                        .create_instance(trait_name, entity_id, stamp.now as i64)
+                        .map_err(|e| KernelError::Internal(e.to_string()))?,
                 }
             }
         };
@@ -155,38 +241,27 @@ impl RuntimeKernel {
         };
 
         let user = self.session_user()?;
-        let ctx = BindingContextBuilder::new()
-            .payload(effective_payload.clone())
-            .state(Value::string(current_state.current_state.clone()))
-            .user(user.clone())
-            .now(stamp.now)
-            .current_theme(Value::String(
-                self.current_theme_key_for_trait(trait_name).into(),
-            ))
-            .pages(self.presentation.nav_pages.read().clone());
-        let mut ctx = self.with_viewer_i18n(ctx).build();
-        ctx.set_prob_entropy(self.prob_entropy());
-        ctx.set_sealed_outputs(self.sealed_outputs());
-        ctx.set_kernel_mem(self.kernel_mem());
-        ctx.set_kernel_introspect(self.kernel_introspect());
-        self.note_frame(trait_name, &current_state.current_state, event_name, entity_id, stamp.now);
-        ctx.set_config(bind_user_forwards(
-            self.trait_config_defaults(&trait_def),
+        let mut ctx = self.step_context(self.step_facts(
+            &trait_def,
+            &current_state.current_state,
+            effective_payload.clone(),
             &user,
+            stamp.now,
         ));
+        self.note_frame(trait_name, &current_state.current_state, event_name, entity_id, stamp.now);
         if let Some(view) = view {
             view.apply(&mut ctx);
         }
         let capture = callsite
             .cloned()
-            .or_else(|| self.composed_callsite.read().get(self.session_eid(trait_name).as_str()).cloned());
+            .or_else(|| self.composed_of(trait_name));
         if let Some(capture) = &capture {
             ctx.set_callsite_payload(capture.clone());
         }
 
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
         let entity_data = self.read_trait_entity(trait_name, entity_type, entity_id);
-        if self.io.suspended() {
+        if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
         let entity_data = self.with_store_ask_id(entity_data, entity_id);
@@ -206,7 +281,7 @@ impl RuntimeKernel {
             event: event_name.to_string(),
             data: Value::clone(&payload),
             source: Some(entity_id.to_string()),
-            timestamp: orbital_core_base::time_util::now_millis(),
+            timestamp: stamp.now as i64,
         };
 
         // Guard/transition evaluation runs against `ctx` — the SAME context
@@ -221,11 +296,7 @@ impl RuntimeKernel {
         let unit_steps = self.enter_unit_steps(trait_name, event_name, entity_id);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("guard-begin");
-        let (machine, definition) = self
-            .state_manager
-            .read()
-            .evaluator_for(trait_name)
-            .map_err(|e| KernelError::Internal(e.to_string()))?;
+        let (machine, definition) = self.evaluator_for(trait_name).map_err(|e| KernelError::Internal(e.to_string()))?;
         let result = machine
             .process_event_shared(&definition, &current_state.current_state, &event_payload, &ctx.child())
             .map_err(|e| KernelError::Internal(e.to_string()))?;
@@ -236,9 +307,8 @@ impl RuntimeKernel {
                 (Some(commit), Some(new_state)) => self.commit_replayed(commit, new_state, ctx.now_millis() as i64),
                 (Some(commit), None) => self.return_unmoved(&commit),
                 (None, Some(new_state)) => {
-                    self.state_manager
-                        .write()
-                        .commit_transition(trait_name, state_key.as_deref(), new_state, ctx.now_millis() as i64)
+                    self.write_states(trait_name, entity_id, |states| states.commit_transition(&definition, Some(entity_id), new_state, ctx.now_millis() as i64))
+                        .ok_or_else(|| KernelError::ProcessNotFound { trait_name: trait_name.to_string(), entity_id: entity_id.to_string() })?
                         .map_err(|e| KernelError::Internal(e.to_string()))?;
                 }
                 (None, None) => {}
@@ -253,16 +323,11 @@ impl RuntimeKernel {
             ctx.set_state(Value::string(new_state.clone()));
             ctx.from_state = Some(std::sync::Arc::from(current_state.current_state.as_str()));
             ctx.to_state = Some(std::sync::Arc::from(new_state.as_str()));
-            *self.step.step_site.write() = Some((trait_name.to_string(), follow_on));
-            *self.step.step_frame.write() = Some(entity_id.to_string());
-            let traced = match self.server_leg_collector() {
-                Some(collector) => collector.attribute(trait_name, || {
-                    self.execute_effects_traced(result.effects(), &ctx)
-                }),
-                None => self.execute_effects_traced(result.effects(), &ctx),
-            };
-            *self.step.step_site.write() = None;
-            *self.step.step_frame.write() = None;
+            *self.scratch().step_site.write() = Some((trait_name.to_string(), follow_on));
+            *self.scratch().step_frame.write() = Some(entity_id.to_string());
+            let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name));
+            *self.scratch().step_site.write() = None;
+            *self.scratch().step_frame.write() = None;
             let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
             drop(unit_steps);
 
@@ -322,15 +387,15 @@ impl RuntimeKernel {
                     self.read_trait_entity(trait_name, entity_type, entity_id)
                         .merged(&captured_entity_data)
                 });
-            if self.io.suspended() {
+            if self.step_io().suspended() {
                 // The transition is committed before its effects' I/O answers: an overlapping dispatch sees the
                 // state it entered. The replay runs the step again from `from` (G-CROSS-259).
-                *self.suspended_commit.write() = Some(ProvisionalCommit {
+                *self.scratch().suspended_commit.write() = Some(ProvisionalCommit {
                     trait_name: trait_name.to_string(),
                     entity_id: entity_id.to_string(),
                     from: current_state,
                     to: new_state,
-                    session: self.thread_session(),
+                    process: self.row_process(trait_name, entity_id),
                 });
                 return Err(Fault::Suspended);
             }
@@ -399,7 +464,7 @@ impl RuntimeKernel {
             // holds now (EXEC-RENDER-4), and a trait that has painted nothing shows the entering transition's render.
             // What a slot holds is the kernel's own render or, on a client, what the host painted there since.
             drop(unit_steps);
-            let held = self.renders.read().shown(trait_name, &self.session_eid(entity_id));
+            let held = self.renders.read().shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id));
             let sources = state_render_sources(&trait_def, &current_state.current_state)?
                 .into_iter()
                 .map(|(slot, content)| (slot, content, None))
@@ -598,8 +663,8 @@ struct Replay<'a> {
 impl Drop for Replay<'_> {
     fn drop(&mut self) {
         let Some(commit) = self.commit.take() else { return };
-        if self.kernel.io.suspended() {
-            *self.kernel.suspended_commit.write() = Some(commit);
+        if self.kernel.step_io().suspended() {
+            *self.kernel.scratch().suspended_commit.write() = Some(commit);
         } else {
             self.kernel.return_unmoved(&commit);
         }

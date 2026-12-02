@@ -21,12 +21,25 @@ pub struct RelayedAsk {
     pub completion: Option<HostAskCompletion>,
 }
 
-/// The outcome a viewer's host reached for a relayed ask: `{ ok }` with the op's success payload, or `{ error, kind }`.
+/// The outcome a viewer's host reached for a relayed ask: `{ ok }` with the op's success payload, `{ error, kind }`, or
+/// `{ unprovided }` naming the op when the host has no action for it (the kernel words that refusal, see
+/// [`RelayedAnswer::refuse_unprovided`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayedAnswer {
     Ok { ok: Value },
     Refused { error: String, kind: String },
+    Unprovided { unprovided: String },
+}
+
+impl RelayedAnswer {
+    /// An `Unprovided` answer as the `unavailable` refusal `message` words for its op; any other answer unchanged.
+    pub fn refuse_unprovided(&self, message: impl FnOnce(&str) -> String) -> RelayedAnswer {
+        match self {
+            RelayedAnswer::Unprovided { unprovided } => RelayedAnswer::Refused { error: message(unprovided), kind: "unavailable".to_string() },
+            other => other.clone(),
+        }
+    }
 }
 
 /// The ask as the text a guest answer carries.
@@ -57,7 +70,8 @@ pub fn answer(text: &str) -> Result<RelayedAnswer, String> {
 
 /// The route event and payload the asking trait receives, as a browser host returns a host ask (EXEC-DIST-13): the
 /// success route with the answer's fields and `key`, or the failure route with `{ error, kind, key }`. `None` when the
-/// ask declared no route for that outcome, so nothing fires.
+/// ask declared no route for that outcome, so nothing fires. An `Unprovided` answer is worded and refused first by the
+/// kernel (`refuse_unprovided`); it has no route here.
 pub fn route(ask: &RelayedAsk, outcome: &RelayedAnswer) -> Option<(String, Value)> {
     return_route(ask.completion.as_ref()?, outcome)
 }
@@ -75,6 +89,7 @@ pub fn return_route(completion: &HostAskCompletion, outcome: &RelayedAnswer) -> 
             }
             completion.success.clone()?
         }
+        RelayedAnswer::Unprovided { .. } => return None,
         RelayedAnswer::Refused { error, kind } => {
             payload.insert("error".into(), Value::string(error.clone()));
             payload.insert("kind".into(), Value::string(kind.clone()));

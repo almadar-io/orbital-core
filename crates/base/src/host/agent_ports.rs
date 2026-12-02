@@ -13,7 +13,7 @@ use std::prelude::v1::*;
 
 use crate::external_inputs::ExternalInput;
 pub use crate::payload_check::{find_input_by_address, PayloadIssue, PayloadIssueReason};
-use crate::schema::types::{EntityRef, OrbitalSchema, PayloadField, Persistence};
+use crate::schema::types::{OrbitalSchema, PayloadField};
 use crate::value::{Value, ValueMap};
 
 pub const AGENT_PORT_OPERATORS: [&str; 8] = [

@@ -2,11 +2,10 @@
 //! entity source, `os/` under the program's declared grants, credentials, random and clock from the secret source and
 //! the operating system. Each piece is the existing answerer (`BlockingHost`, `PortHost`,
 //! `answer_os`); this owns them so a host can share one answerer across threads and rebuild it when a program registers.
-use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::effects::executor::{ServiceCaller, ServiceHandler, SubstrateFailure, SubstrateHandler};
+use crate::effects::executor::{SubstrateFailure, SubstrateHandler};
 use crate::entity_source::EntitySource;
 use crate::secret_source::SecretSource;
 use crate::os_host::{OsGrantTable, OsHandles, OsHost};
@@ -32,21 +31,6 @@ pub type SubstrateSource = Box<dyn FnMut() -> crate::os_host::completion::Stream
 
 /// Opens the [`SubstrateSource`] of a streaming op from its name and arguments; `None` for an op that does not stream.
 pub type SubstrateStreams = dyn Fn(&str, &[Value]) -> Option<SubstrateSource> + Send + Sync;
-
-/// The refusal every `call-service` gets from a native host: it has no provider for any service (hosting and the registry
-/// are `@almadar-io/hosting`'s, answered by the JS host; see G-CROSS-170). The wording is the JS host's `NOT_CONFIGURED`
-/// integration error, so a program sees one refusal on every host.
-struct NoProviders;
-
-impl ServiceHandler for NoProviders {
-    fn call(&self, service: &str, method: &str, _: &Value, _: Option<&str>, _: Option<&ServiceCaller>) -> Result<Value, String> {
-        Err(format!("Integration not configured: {service}.{method}"))
-    }
-
-    fn cancel(&self, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 /// The credentials a guest kernel holds: none.
 struct NoSecrets;
@@ -209,7 +193,7 @@ impl NativeHost {
         };
         BlockingHost {
             source: self.source.as_ref(),
-            service: Some(&NoProviders),
+            service: None,
             substrate: self.substrate.as_deref(),
         }
         .answer_with_ports(&ports, request)
@@ -219,6 +203,7 @@ impl NativeHost {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use orbital_core_base::json_value::from_json_value;
     use crate::effects::executor::SubstrateFailure;
     use crate::entity_source::InMemoryEntityCache;
     use crate::kernel::RuntimeKernel;
@@ -328,7 +313,7 @@ pub(crate) mod tests {
         assert!(matches!(host.answer(&keyed("program/read", Some("k1"))), IoAnswer::ServiceDeferred));
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the deferred op settles");
         assert_eq!(key, "k1");
-        assert_eq!(outcome, Ok(object(&[("result", Value::string("program/read/1"))])));
+        assert_eq!(outcome, Ok(Value::string("program/read/1")));
     }
 
     #[test]
@@ -376,7 +361,7 @@ pub(crate) mod tests {
         release.send(()).unwrap();
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the keyed read settles");
         assert_eq!(key, "deps");
-        assert_eq!(outcome, Ok(object(&[("result", Value::string("behavior/dependencies"))])));
+        assert_eq!(outcome, Ok(Value::string("behavior/dependencies")));
     }
 
     #[test]
@@ -408,7 +393,7 @@ pub(crate) mod tests {
         assert!(matches!(host.answer(&ask), IoAnswer::ServiceDeferred));
         let (_, outcome) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the deferred op settles");
         let answer = Value::string("program/dispatch/1");
-        assert_eq!(outcome, Ok(object(&[("result", answer)])), "the result once, with no text copy");
+        assert_eq!(outcome, Ok(answer), "the result once, with no text copy");
     }
 
     use crate::resumable::GuestKernel;
@@ -422,7 +407,7 @@ pub(crate) mod tests {
             crate::config::KernelConfig { environment: RuntimeEnvironment::Server, runtime_rows_in_kernel: true, ..Default::default() },
         );
         kernel.register_schema(schema).unwrap();
-        GuestKernel(Some(crate::kernel::GuestSession::fresh(Arc::new(kernel), source, None)))
+        GuestKernel(Some(crate::kernel::GuestSession::fresh(kernel.shared(), source, None)))
     }
 
     fn guest_ask(kernel: GuestKernel, target: &str, key: Option<&str>) -> IoRequest {
@@ -472,7 +457,7 @@ pub(crate) mod tests {
         let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(10)).expect("the guest settles");
         assert_eq!(key, "g1");
         let outcome = outcome.expect("the guest dispatch succeeded");
-        assert_eq!(moved_to(outcome.get("result").expect("a result")), Some(Value::string("done")));
+        assert_eq!(moved_to(&outcome), Some(Value::string("done")));
         assert!(outcome.get("text").is_none(), "the result arrives once, with no text copy");
         let Some(live) = session.0.as_ref() else { unreachable!() };
         assert_eq!(live.kernel.get_state("Work", None).map(|state| state.current_state), Some("done".to_string()), "the session kept the move");
@@ -502,7 +487,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A split guest's host that answers every request leg as an ended session, as a served host does (EXEC-DIST-9).
+    /// A split guest's host that answers every request leg as an ended session, as a served host does (EXEC-DIST-19).
     struct EndedSessionHost(Arc<RuntimeKernel>);
 
     impl crate::kernel::guest_hosting::GuestHost for EndedSessionHost {

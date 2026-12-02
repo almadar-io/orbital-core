@@ -27,7 +27,7 @@ fn program(kernel: bool) -> OrbitalSchema {
                         { "from": "ready", "to": "ready", "event": "INIT" },
                         { "from": "ready", "to": "ready", "event": "KERNEL_DISPATCH", "effects": [
                             ["kernel/commit", "self", { "trait": "@payload.trait", "event": "@payload.event", "payload": {} }, { "emit": { "success": "KEPT" } }]] },
-                        { "from": "ready", "to": "ready", "event": "KEPT", "effects": [["set", "@entity.last", ["json/stringify", "@payload.step"]]] }] } }],
+                        { "from": "ready", "to": "ready", "event": "KEPT", "effects": [["set", "@entity.last", ["json/stringify", "@payload.value.step"]]] }] } }],
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Ui" }] }] }]
     });
     if kernel {

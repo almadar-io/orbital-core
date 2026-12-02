@@ -4,11 +4,12 @@
 //! state, re-entered around every turn; the thread that began it waits for its result. A dispatch begun on a scheduler
 //! thread, on a kernel no host serves owners for, or nested in place runs where it is, as before.
 
-use super::{AskerGuard, KernelError, RuntimeKernel, SessionGuard};
+use super::call::{CallSlot, Callee, Down, OpenCalls};
+use super::RuntimeKernel;
 use crate::resumable::{DispatchError, DispatchOutcomes, Progress};
 use std::sync::Arc;
 
-pub use super::viewer_scope::ContextGuard;
+pub use super::viewer_scope::RunEntry;
 pub(crate) use super::viewer_scope::RunContext;
 
 /// Enters a host's per-thread state for one turn of a dispatch; what it returns is held for the turn and dropped after.
@@ -25,13 +26,16 @@ pub struct ViewerDispatch {
     pub(crate) start: DispatchStart,
     /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
     pub(crate) target: Option<(String, String)>,
+    /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
+    pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
 
 impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7), with `host` re-entering the host's
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
-        ViewerDispatch { client_id, lineage, host, start, target: None }
+        let _ticket = lineage.as_ref().map(|l| l.ticket());
+        ViewerDispatch { client_id, lineage, host, start, target: None, _ticket }
     }
 
     /// This dispatch addressed to `trait_name`'s keyed `row` (P-058 L8b): a host's thread sends it to that row's owner.
@@ -46,39 +50,33 @@ impl ViewerDispatch {
     }
 }
 
-/// Who a viewer's dispatch runs as on whichever thread runs its turn: the session and asker the thread that began it had
-/// entered, its detachment, and the host's per-thread state.
+/// Who a viewer's dispatch runs as on whichever thread runs its turn: the context the thread that began it stepped in
+/// (its session, asker, detachment and who it stepped as), and the host's per-thread state.
 #[derive(Clone)]
 pub struct ViewerThread {
-    pub(crate) session: Option<Arc<str>>,
-    pub(crate) asker: Option<Arc<str>>,
-    pub(crate) detached: bool,
+    pub(crate) context: Arc<RunContext>,
     pub(crate) host: Option<ThreadEntry>,
-    /// Who the thread that began it stepped as, when it began it inside a run or a completion (EXEC-FIELD-3).
-    pub(crate) identity: Option<Arc<super::identity_session::RunIdentity>>,
+}
+
+impl ViewerThread {
+    /// The thread `kernel` steps on now, as a turn of a dispatch it began enters it.
+    pub(crate) fn of_thread(kernel: &RuntimeKernel, host: Option<ThreadEntry>) -> Self {
+        ViewerThread { context: Arc::new(kernel.thread_context().viewer_entry(kernel.thread_detached())), host }
+    }
 }
 
 /// The scopes one turn of a viewer's dispatch holds on its thread; each puts back what the thread had when it drops.
 pub(crate) struct ViewerThreadGuard {
     _host: Option<Box<dyn std::any::Any>>,
-    _detached: super::owners::DetachedScope,
-    _asker: AskerGuard,
-    _session: SessionGuard,
-    _identity: Option<super::identity_session::RunIdentityGuard>,
+    _context: super::viewer_scope::FrameGuard,
 }
 
 impl RuntimeKernel {
     /// Run this thread as `thread` until the guard drops.
     pub(crate) fn enter_viewer_thread(&self, thread: &ViewerThread) -> ViewerThreadGuard {
-        let session = match &thread.session {
-            Some(session) => self.enter_session(session),
-            None => self.enter_program_session(),
-        };
-        let asker = self.enter_asker(thread.asker.clone());
-        let detached = super::owners::DetachedScope::set(thread.detached);
+        let context = self.enter_viewer_context(&thread.context);
         let host = thread.host.as_ref().map(|enter| enter());
-        let identity = thread.identity.clone().map(|identity| self.enter_run_identity(identity));
-        ViewerThreadGuard { _host: host, _detached: detached, _asker: asker, _session: session, _identity: identity }
+        ViewerThreadGuard { _host: host, _context: context }
     }
 }
 
@@ -117,57 +115,44 @@ impl ViewerTimes {
 /// Where a viewer's dispatch's result goes: answered once; dropped unanswered (its mailbox, its kernel or its turn went),
 /// it answers that.
 pub struct ViewerReplyTo {
-    tx: Option<std::sync::mpsc::SyncSender<Sent>>,
-    pub(crate) active: Option<ActiveViewer>,
+    callee: Callee<Sent>,
+    pub(crate) wake: Option<WakeOnEnd>,
     _open: OpenDispatch,
     /// When the dispatch was sent to its owner.
     pub(crate) sent_ns: u64,
 }
 
 impl ViewerReplyTo {
-    pub(crate) fn send(mut self, result: Reply) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send((super::lane::clock_ns(), result));
-        }
-    }
-}
-
-impl Drop for ViewerReplyTo {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let why = if std::thread::panicking() {
-                "crashed: a turn of the viewer's dispatch panicked; the message was dropped"
-            } else {
-                "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended"
-            };
-            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, why, "a viewer's dispatch ended unrun");
-            let _ = tx.send((super::lane::clock_ns(), Err(DispatchError::Kernel(KernelError::Internal(why.to_string())))));
-        }
+    pub(crate) fn send(self, result: Reply) {
+        self.callee.answer(Ok((super::scheduler::clock_ns(), result)));
     }
 }
 
 /// The caller's end of a viewer's dispatch sent to its owner.
 pub struct ViewerReply {
-    rx: std::sync::mpsc::Receiver<Sent>,
+    slot: Arc<CallSlot<Sent>>,
     sent_ns: u64,
     times: Arc<ViewerTimes>,
 }
 
 impl ViewerReply {
+    /// Whether the dispatch's result has landed.
+    pub(crate) fn ready(&self) -> bool {
+        self.slot.ready()
+    }
+
     /// Wait for the dispatch's result.
     pub fn wait(self) -> Reply {
-        // Only a guest's opener's turn waits here on a scheduler thread (P-058): its slot goes to a spare meanwhile.
-        let received = {
-            let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::Call);
-            self.rx.recv()
-        };
-        match received {
+        match self.slot.wait() {
             Ok((replied_ns, result)) => {
                 self.times.reply.since(replied_ns);
                 self.times.total.since(self.sent_ns);
                 result
             }
-            Err(_) => Err(DispatchError::Kernel(KernelError::Internal("the viewer's dispatch ended with no reply".to_string()))),
+            Err(down) => {
+                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, why = %down, "a viewer's dispatch ended unrun");
+                Err(DispatchError::Down(down))
+            }
         }
     }
 }
@@ -181,61 +166,52 @@ impl Drop for OpenDispatch {
     }
 }
 
-/// A viewer one of whose dispatches has started and not ended: its other dispatches wait in the mailbox until it ends.
-pub struct ActiveViewer {
-    active: Arc<orbital_core_base::sync::Mutex<std::collections::HashMap<String, usize>>>,
-    viewer: String,
-    program: std::sync::Weak<RuntimeKernel>,
+/// A viewer's dispatch that has started: when it ends, its owners' postponed completions may run.
+pub struct WakeOnEnd(std::sync::Weak<RuntimeKernel>);
+
+impl WakeOnEnd {
+    pub(crate) fn new(program: std::sync::Weak<RuntimeKernel>) -> Self {
+        Self(program)
+    }
 }
 
-impl Drop for ActiveViewer {
+impl Drop for WakeOnEnd {
     fn drop(&mut self) {
-        {
-            let mut active = self.active.lock();
-            if let Some(count) = active.get_mut(&self.viewer) {
-                *count -= 1;
-                if *count == 0 {
-                    active.remove(&self.viewer);
-                }
-            }
-        }
-        if let Some(program) = self.program.upgrade() {
+        if let Some(program) = self.0.upgrade() {
             program.wake_postponed();
         }
     }
 }
 
-/// An owner pool's book of viewers' dispatches: those sent and not answered, and the viewers with one running.
+/// An owner pool's book of viewers' dispatches sent and not answered.
 #[derive(Default)]
 pub(crate) struct ViewerBook {
     open: Arc<std::sync::atomic::AtomicUsize>,
-    active: Arc<orbital_core_base::sync::Mutex<std::collections::HashMap<String, usize>>>,
     pub(crate) times: Arc<ViewerTimes>,
+    calls: OpenCalls<Sent>,
 }
 
 impl ViewerBook {
     pub(crate) fn reply_to(&self) -> (ViewerReplyTo, ViewerReply) {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let slot = Arc::new(CallSlot::new("viewer dispatch".to_string(), None));
+        self.calls.enroll(&slot);
         self.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let sent_ns = super::lane::clock_ns();
-        (ViewerReplyTo { tx: Some(tx), active: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { rx, sent_ns, times: Arc::clone(&self.times) })
+        let sent_ns = super::scheduler::clock_ns();
+        let callee = Callee::new(
+            Arc::clone(&slot),
+            "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended",
+            "a turn of the viewer's dispatch panicked; the message was dropped",
+        );
+        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times) })
     }
 
-    pub(crate) fn activate(&self, viewer: &str, program: std::sync::Weak<RuntimeKernel>) -> ActiveViewer {
-        *self.active.lock().entry(viewer.to_string()).or_insert(0) += 1;
-        ActiveViewer { active: Arc::clone(&self.active), viewer: viewer.to_string(), program }
-    }
-
-    pub(crate) fn active(&self, viewer: &str) -> bool {
-        self.active.lock().contains_key(viewer)
+    /// End every dispatch sent and not answered with `down`.
+    pub(crate) fn end_open(&self, down: &Down) {
+        self.calls.end_all(down);
     }
 
     pub(crate) fn open(&self) -> usize {
         self.open.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub(crate) fn active_count(&self) -> usize {
-        self.active.lock().len()
     }
 }
 

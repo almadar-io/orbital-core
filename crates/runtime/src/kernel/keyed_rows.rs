@@ -6,25 +6,17 @@ use crate::step_replay::PendingAsk;
 use orbital_core_base::envelope::DELIVERY_REJECTED;
 use std::collections::BTreeMap;
 
-/// End the deferred asks `host_keys` name, each in the slot of the session, trait and row its key carries: the asks of a
+/// End the deferred asks `host_keys` name, each in the process that holds the trait and row its key carries: the asks of a
 /// dispatch dropped while parked, which no completion answers. The host keys whose ask ended are returned.
-pub(super) fn end_asks_of_host_keys(asks: &mut HashMap<(String, String), Vec<DeferredAsk>>, host_keys: &[String]) -> Vec<String> {
+pub(super) fn end_asks_of_host_keys(records: &dispatch_scope::ProcessRecords, host_keys: &[String]) -> Vec<String> {
     let mut ended = Vec::new();
     for host_key in host_keys {
         let Some(([session, trait_name, row], key)) = crate::resumable::host_call_parts(host_key) else { continue };
         // A host key names the singleton frame as the empty row; the table keeps it under its reserved key.
         let row = if row.is_empty() { RUNTIME_SINGLETON } else { row };
-        let eid = if session.is_empty() { row.to_string() } else { format!("{row}{}", super::dispatch_scope::session_suffix(session)) };
-        let slot = (trait_name.to_string(), eid);
-        if let Some(list) = asks.get_mut(&slot) {
-            let before = list.len();
-            list.retain(|ask| ask.key != key);
-            if list.len() < before {
-                ended.push(host_key.clone());
-            }
-            if list.is_empty() {
-                asks.remove(&slot);
-            }
+        let Ok(owner) = SessionKey::from_record(session) else { continue };
+        if records.end_ask_of_host_key(&owner, trait_name, row, key) {
+            ended.push(host_key.clone());
         }
     }
     ended
@@ -68,18 +60,21 @@ impl RuntimeKernel {
             .unwrap_or_else(|| trait_name.to_string())
     }
 
-    /// The row a `per` clause names: its expression over the raw source payload, read as a `when` guard is (EXEC-STEP-1a),
-    /// so `@user` is the dispatching session's viewer (EXEC-IDENTITY-1); a non-empty string.
+    /// The row a `per` clause names: its expression over the raw source payload, read in the one step context a `when`
+    /// guard reads (EXEC-STEP-1a) for the listener `trait_name` in its initial state, so `@user` is the dispatching
+    /// session's viewer (EXEC-IDENTITY-1); a non-empty string.
     pub(super) fn resolve_listen_key(
         &self,
         key: &ListenKey,
+        trait_name: &str,
         source_payload: &Value,
         user: Value,
     ) -> Result<String, String> {
-        let ctx = BindingContextBuilder::new()
-            .payload(source_payload.clone())
-            .user(user)
-            .build();
+        let Some(trait_def) = self.registry.trait_definitions.read().get(trait_name).cloned() else {
+            return Err(format!("the `per` key's listener `{trait_name}` is not registered"));
+        };
+        let initial = self.get_initial_state(trait_name).unwrap_or_default();
+        let ctx = self.step_context(self.step_facts(&trait_def, &initial, source_payload.clone(), &user, self.stamp_now()));
         match Evaluator::new().evaluate(&key.expr, &ctx) {
             Ok(value) => match value.as_str() {
                 Some(row) if !row.is_empty() => Ok(row.to_string()),
@@ -100,16 +95,18 @@ impl RuntimeKernel {
     /// default) unless the entity already holds it.
     pub(super) fn create_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
         let entity_type = self.entity_type_of(trait_name);
-        let found = self.entity_source.find(&entity_type, row);
-        if self.io.suspended() {
+        let io = self.step_io();
+        let found = io.find(&entity_type, row);
+        if io.suspended() {
             return Err(Fault::Suspended);
         }
         if found.map_err(KernelError::Internal)?.is_some() {
             return Ok(());
         }
         let id: ValueMap = ValueMap::from_iter([("id".into(), Value::string(row.to_string()))]);
-        let created = self.entity_source.create(&entity_type, &Value::object(id));
-        if self.io.suspended() {
+        let made = self.new_rows(&entity_type, &[Value::object(id)]).remove(0);
+        let created = io.create(&entity_type, &made);
+        if io.suspended() {
             return Err(Fault::Suspended);
         }
         created.map_err(KernelError::Internal)?;
@@ -189,10 +186,10 @@ impl RuntimeKernel {
         if initial != Some(state) {
             return false;
         }
-        if self.mount_holds_row(&def.name, row) {
+        if self.mount_holds_row(&def.name, row) || self.postponed_holds(&def.name, row) {
             return false;
         }
-        if self.deferred_asks.read().get(&(def.name.clone(), self.session_eid(row))).is_some_and(|asks| !asks.is_empty()) {
+        if self.has_deferred_asks(&def.name, row) {
             return false;
         }
         let defaults = self.registry.entity_defaults.read().get(entity_type).cloned().unwrap_or_default();
@@ -232,7 +229,7 @@ impl RuntimeKernel {
         }
         // The quiet check reads the row; a read the dispatch has not made yet parks the drop like any unit's ask.
         let quiet = self.keyed_row_is_quiet(trait_name, row);
-        if self.io.suspended() {
+        if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
         if !quiet {
@@ -241,97 +238,153 @@ impl RuntimeKernel {
         self.drop_keyed_row(trait_name, row)
     }
 
-    /// EXEC-STORE-4: the frame of a store ask ends once the kernel has read the driver's answer. Every trait instance
-    /// held under the ask's key goes now; one still waiting on deferred I/O goes when that settles.
-    pub(super) fn retire_store_ask(&self, key: &str) {
-        let _program = self.enter_program_session();
-        let holders: Vec<String> = self
-            .state_manager
-            .read()
-            .get_instances_for_entity(key)
-            .into_iter()
-            .map(|state| state.trait_name.clone())
-            .collect();
-        let mut waiting = false;
-        for trait_name in holders {
-            if self.has_deferred_asks(&trait_name, key) {
-                waiting = true;
+    /// Frame exit (EXEC-STORE-4): the frame of a store ask ends once the kernel has read the driver's answer. Each
+    /// instance its record holds goes now, with no search of the instance table and no change of the thread's session;
+    /// one still waiting on deferred I/O goes when that settles, and the record with the last of them.
+    pub(super) fn exit_store_frame(&self, key: &str) {
+        for trait_name in self.records.close_frame(key) {
+            if self.records.has_deferred(KeyRef::Frame(key), &trait_name, key) {
                 continue;
             }
-            if let Err(fault) = self.drop_keyed_row(&trait_name, key) {
+            self.drop_held_frame_instance(key, &trait_name);
+        }
+        self.records.settle_frame(key);
+    }
+
+    fn drop_held_frame_instance(&self, key: &str, trait_name: &str) {
+        match self.drop_frame_instance(key, trait_name) {
+            Ok(()) => self.records.release_from_frame(key, trait_name),
+            Err(fault) => {
                 let error = match fault {
                     Fault::Kernel(error) => error.to_string(),
+                    Fault::Down(down) => down.to_string(),
                     Fault::Suspended => "it waits on the host".to_string(),
                 };
                 tracing::warn!(key, trait_name, error, "kernel: an answered store ask's frame could not be dropped");
             }
         }
-        if waiting {
-            self.retired_store_asks.write().insert(key.to_string());
+    }
+
+    /// The process whose record holds the deferred asks of `trait_name`'s `row`: the store frame at `row`, else for a
+    /// keyed row of the program the keyed row, else the thread's session. A keyed row of a `[shared]` entity is the
+    /// entity's row, so every trait bound to the entity is one process there.
+    pub(super) fn row_process(&self, trait_name: &str, row: &str) -> Option<ProcessKey> {
+        self.with_row_process(trait_name, row, |process| process.owned()).flatten()
+    }
+
+    /// [`Self::row_process`], read by a borrowed key: a lookup that finds nothing to do allocates no key.
+    pub(super) fn with_row_process<R>(&self, trait_name: &str, row: &str, read: impl FnOnce(KeyRef<'_>) -> R) -> Option<R> {
+        if self.records.holds(KeyRef::Frame(row)) {
+            return Some(read(KeyRef::Frame(row)));
+        }
+        let session = self.thread_session();
+        if session.is_none() && self.is_keyed_row(trait_name, row) {
+            return Some(read(KeyRef::Row(&self.row_owner(trait_name), row)));
+        }
+        let key = table_key(session.as_deref())?;
+        Some(read(KeyRef::of(&key)))
+    }
+
+    /// What names the process of a keyed row of `trait_name`: its entity when that is `[shared]`, else the trait.
+    pub(super) fn row_owner(&self, trait_name: &str) -> String {
+        let entity = self.entity_type_of(trait_name);
+        if self.entity_is_shared(&entity) {
+            entity
+        } else {
+            trait_name.to_string()
         }
     }
 
     fn has_deferred_asks(&self, trait_name: &str, row: &str) -> bool {
-        self.deferred_asks
-            .read()
-            .get(&(trait_name.to_string(), self.session_eid(row)))
-            .is_some_and(|asks| !asks.is_empty())
+        self.with_row_process(trait_name, row, |process| self.records.has_deferred(process, trait_name, row)).unwrap_or(false)
     }
 
-    /// A trait of an answered store ask whose deferred I/O settled: it goes, and the ask is forgotten with its last one.
+    /// A trait of an answered store ask whose deferred I/O settled: it goes, and the frame's record with the last one.
     fn drop_retired_ask_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
         if self.has_deferred_asks(trait_name, row) {
             return Ok(());
         }
-        if self.state_manager.read().get_state(trait_name, Some(row)).is_some() {
-            self.drop_keyed_row(trait_name, row)?;
+        if self.records.frame_holds(row, trait_name) {
+            self.drop_frame_instance(row, trait_name)?;
+            self.records.release_from_frame(row, trait_name);
         }
-        if self.state_manager.read().get_instances_for_entity(row).is_empty() {
-            self.retired_store_asks.write().remove(row);
-        }
+        self.records.settle_frame(row);
         Ok(())
+    }
+
+    /// Drop the instance of `trait_name` a store frame holds under `key`: its state, its frames and its entity row, all
+    /// in the program session the driver ran in.
+    fn drop_frame_instance(&self, key: &str, trait_name: &str) -> Result<(), Fault> {
+        let entity_type = self.entity_type_of(trait_name);
+        let io = self.step_io();
+        let deleted = io.delete(&entity_type, key);
+        if io.suspended() {
+            return Err(Fault::Suspended);
+        }
+        self.records.remove_state(KeyRef::Frame(key), trait_name, key);
+        self.forget_row_frames(&SessionKey::Program, trait_name, &entity_type, key);
+        #[cfg(feature = "wire-drivers")]
+        self.tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
+        deleted.map_err(KernelError::Internal)?;
+        Ok(())
+    }
+
+    /// Forget the frames and the carried row of `trait_name`'s instance `row` in the record of `session`.
+    fn forget_row_frames(&self, session: &SessionKey, trait_name: &str, entity_type: &str, row: &str) {
+        let key = self.frame_key_for(trait_name, entity_type).into_owned();
+        let own = self.shared_intrinsic_fields(entity_type).is_some();
+        self.records.write(session, |record| {
+            record.frames.remove_at(&key, row);
+            if own {
+                record.frames.remove_at(trait_name, row);
+            }
+            record.carried_rows.remove(&(key, row.to_string()));
+        });
+    }
+
+    /// Row exit: the armed instants of `trait_name`'s `row` go with it, in every record one could have been armed in
+    /// (the thread's session, the program, the keyed row's own).
+    fn forget_row_deadlines(&self, trait_name: &str, row: &str) {
+        let session = self.thread_session();
+        if let Some(here) = table_key(session.as_deref()) {
+            self.records.forget_row_deadlines(KeyRef::of(&here), trait_name, row);
+        }
+        if session.is_some() {
+            self.records.forget_row_deadlines(KeyRef::Program, trait_name, row);
+        }
+        self.records.forget_row_deadlines(KeyRef::Row(&self.row_owner(trait_name), row), trait_name, row);
     }
 
     /// Drop the row of `trait_name` named `row`: its state, frame and entity row. The entity row stays while another
     /// session still holds an instance of it.
     pub(super) fn drop_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
+        self.forget_postponed(self.thread_session().as_deref(), trait_name, row);
         let entity_type = self.entity_type_of(trait_name);
-        let state_key = self.state_key(Some(row));
-        let held_elsewhere = self
-            .state_manager
-            .read()
-            .get_instances_for_trait(trait_name)
-            .iter()
-            .any(|state| {
-                state.entity_id.as_deref() != state_key.as_deref()
-                    && state
-                        .entity_id
-                        .as_deref()
-                        .is_some_and(|eid| eid.split(SESSION_SEPARATOR).next() == Some(row))
-            });
+        let here = self.row_process(trait_name, row);
+        let held_elsewhere = self.records.row_held_by_another_record(trait_name, row, here.as_ref().map(|process| process.key_ref()));
         // The host ask comes before any change to the kernel's own state: a drop that parks on it replays from the
         // state it started in and asks what it asked (EXEC-STEP-7).
+        let io = self.step_io();
         let deleted = if held_elsewhere {
             Ok(())
         } else {
-            self.entity_source.delete(&entity_type, row)
+            io.delete(&entity_type, row)
         };
-        if self.io.suspended() {
+        if io.suspended() {
             return Err(Fault::Suspended);
         }
         let frame = self.row_frame_key(trait_name, row);
-        self.removed_rows
-            .write()
-            .push((self.thread_session().map(|s| s.to_string()), frame));
-        self.state_manager
-            .write()
-            .remove_trait_instance(trait_name, state_key.as_deref());
-        let slot = self.frame_slot(trait_name, &entity_type, row);
-        self.frames.write().remove(&slot);
-        if self.shared_intrinsic_fields(&entity_type).is_some() {
-            self.frames.write().remove(&self.own_frame_slot(trait_name, row));
+        if let Some(session) = self.session_key() {
+            self.records.write(&session, |record| record.removed_rows.push(frame));
         }
-        self.carried_rows.write().remove(&slot);
+        if let Some(session) = self.session_key() {
+            self.forget_row_frames(&session, trait_name, &entity_type, row);
+        }
+        if let Some(process) = &here {
+            self.records.remove_state(process.key_ref(), trait_name, row);
+            self.records.exit_row(process.key_ref(), trait_name, row);
+        }
+        self.forget_row_deadlines(trait_name, row);
         #[cfg(feature = "wire-drivers")]
         self.end_socket_holder_row(trait_name, row);
         deleted.map_err(KernelError::Internal)?;
@@ -369,23 +422,18 @@ impl RuntimeKernel {
 
     /// The keyed rows the current session dropped since its client was last told, as frames to remove (EXEC-DIST-7).
     pub(super) fn take_removed_rows(&self) -> Vec<String> {
-        let session = self.thread_session().map(|s| s.to_string());
-        let mut removed = self.removed_rows.write();
-        let (mine, rest): (Vec<_>, Vec<_>) =
-            removed.drain(..).partition(|(owner, _)| *owner == session);
-        *removed = rest;
-        mine.into_iter().map(|(_, frame)| frame).collect()
+        self.session_key().map(|session| self.records.take_removed_rows(&session)).unwrap_or_default()
     }
 
     /// Record a keyed ask the step in flight deferred, to be ended by an event of `routes` carrying its `key`.
     pub(super) fn note_deferred_ask(&self, key: Option<&str>, routes: Vec<String>) {
-        let call = self.io.take_deferred_call();
+        let call = self.step_io().take_deferred_call();
         let Some(key) = key else { return };
-        let Some((trait_name, _)) = self.step.step_site.read().clone() else {
+        let Some((trait_name, _)) = self.scratch().step_site.read().clone() else {
             return;
         };
         let row = self
-            .step
+            .scratch()
             .step_frame
             .read()
             .clone()
@@ -394,24 +442,21 @@ impl RuntimeKernel {
             tracing::error!(key, "kernel: a deferred ask carries no call");
             return;
         };
-        let mut asks = self.deferred_asks.write();
-        let list = asks
-            .entry((trait_name, self.session_eid(&row)))
-            .or_default();
-        if !list
-            .iter()
-            .any(|ask| ask.key == key && ask.routes == routes)
-        {
-            let seq = self
-                .deferred_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            list.push(DeferredAsk {
+        let Some(process) = self.row_process(&trait_name, &row) else { return };
+        let held = routes.clone();
+        self.records.note_deferred(
+            &process,
+            trait_name,
+            row,
+            || DeferredAsk {
                 key: key.to_string(),
                 routes,
                 call,
-                seq,
-            });
-        }
+                seq: self.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            },
+            key,
+            &held,
+        );
     }
 
     /// The keyed asks the host deferred and no event has ended yet, in the order they were recorded.
@@ -426,22 +471,12 @@ impl RuntimeKernel {
 
     /// The pending asks recorded at or after `mark`, in the order they were recorded.
     pub fn pending_asks_since(&self, mark: u64) -> Vec<PendingAsk> {
-        let asks = self.deferred_asks.read();
-        let mut pending: Vec<(u64, PendingAsk)> = asks
-            .iter()
-            .flat_map(|((trait_name, _), list)| {
-                list.iter().filter(move |ask| ask.seq >= mark).map(move |ask| {
-                    (
-                        ask.seq,
-                        PendingAsk {
-                            trait_name: trait_name.clone(),
-                            operator: ask.call.operator.clone(),
-                            args: ask.call.args.clone(),
-                            key: ask.key.clone(),
-                        },
-                    )
-                })
-            })
+        let mut pending: Vec<(u64, PendingAsk)> = self
+            .records
+            .all_deferred()
+            .into_iter()
+            .filter(|(_, ask)| ask.seq >= mark)
+            .map(|(trait_name, ask)| (ask.seq, PendingAsk { trait_name, operator: ask.call.operator, args: ask.call.args, key: ask.key }))
             .collect();
         pending.sort_by_key(|(seq, _)| *seq);
         pending.into_iter().map(|(_, ask)| ask).collect()
@@ -450,81 +485,49 @@ impl RuntimeKernel {
     /// The deferred asks named by `keys` end, as `cancel-call` of those keys ends them on the host: a row left with
     /// none is checked for quiet when the step that cancelled them is over.
     pub(super) fn end_asks_of_keys(&self, keys: &[&str]) {
-        let emptied = {
-            let mut asks = self.deferred_asks.write();
-            let mut emptied = Vec::new();
-            for (slot, list) in asks.iter_mut() {
-                let before = list.len();
-                list.retain(|ask| !keys.contains(&ask.key.as_str()));
-                if list.is_empty() && before > 0 {
-                    emptied.push(slot.clone());
-                }
-            }
-            asks.retain(|_, list| !list.is_empty());
-            emptied
-        };
-        self.queue_quiet_checks(emptied);
+        self.queue_quiet_checks(self.records.end_deferred_of_keys(keys));
     }
 
     /// A keyed ask of `row` ended outside any dispatch, as a stream does when its source ends and the host closes the
     /// key: its record goes, and the row is dropped if that leaves it quiet (EXEC-STEP-1b).
     pub fn end_keyed_ask(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {
-        if self.refuses_dropped_ask(key, true) {
+        if self.refuses_closed_ask(key, true) {
             return Ok(());
         }
-        let _lane = self
-            .lane
-            .enter(None)
-            .map_err(|e| KernelError::Internal(e.to_string()))?;
+        self.admit_entry()?;
         self.end_asks_of_row_key(trait_name, row, super::resumable::program_call_key(key));
         self.drop_settled_rows(&[], &VecDeque::new(), RUNTIME_SINGLETON)
             .map_err(|fault| match fault {
                 Fault::Kernel(error) => error,
+                Fault::Down(down) => down.into(),
                 Fault::Suspended => KernelError::Internal(
                     "the end of a keyed ask suspended outside a dispatch".to_string(),
                 ),
             })
     }
 
-    /// Whether host key `key` names a deferred ask a dropped parked dispatch ended: its late answer is refused and steps
-    /// nothing, as an ended session's is. A terminal answer lets the record go; a stream's message keeps it.
-    pub(super) fn refuses_dropped_ask(&self, key: &str, terminal: bool) -> bool {
-        if self.session_lives.dropped_asks.read().is_empty() {
-            return false;
-        }
-        let mut dropped = self.session_lives.dropped_asks.write();
-        if terminal { dropped.remove(key) } else { dropped.contains(key) }
-    }
-
     /// The row of `trait_name` named `row` lost its last deferred ask outside a step of its own.
     pub(super) fn end_asks_of_row_key(&self, trait_name: &str, row: &str, key: &str) {
-        let slot = (trait_name.to_string(), self.session_eid(row));
-        let emptied = {
-            let mut asks = self.deferred_asks.write();
-            let Some(list) = asks.get_mut(&slot) else {
-                return;
-            };
-            let before = list.len();
-            list.retain(|ask| ask.key != key);
-            let emptied = list.is_empty() && before > 0;
-            if list.is_empty() {
-                asks.remove(&slot);
-            }
-            emptied
-        };
-        if emptied {
-            self.queue_quiet_checks(vec![slot]);
+        let Some(process) = self.row_process(trait_name, row) else { return };
+        if self.records.end_deferred_ask(process.key_ref(), trait_name, row, key).is_some_and(|(_, emptied)| emptied) {
+            self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
         }
     }
 
-    fn queue_quiet_checks(&self, slots: Vec<(String, String)>) {
-        let mut checks = self.settled_rows.write();
-        for (trait_name, eid) in slots {
-            let row = eid.split(SESSION_SEPARATOR).next().unwrap_or_default();
-            if self.session_eid(row) == eid
-                && !checks.iter().any(|(t, r)| *t == trait_name && r == row)
-            {
-                checks.push((trait_name, row.to_string()));
+    /// Queue the quiet check of each row this thread's process holds: its session's, a keyed row of the program, or a
+    /// store frame's; a row of another process is checked by its own.
+    fn queue_quiet_checks(&self, slots: Vec<(ProcessKey, String, String)>) {
+        let Some(here) = self.session_key() else { return };
+        let scratch = self.scratch();
+        let mut checks = scratch.settled_rows.write();
+        for (process, trait_name, row) in slots {
+            let ours = match &process {
+                ProcessKey::Frame(_) => true,
+                ProcessKey::Row(..) => here == SessionKey::Program,
+                _ => process.session().is_some_and(|session| session == here),
+            };
+            if ours && !checks.iter().any(|(t, r)| *t == trait_name && *r == row) {
+                checks.push((trait_name, row));
             }
         }
     }
@@ -549,9 +552,9 @@ impl RuntimeKernel {
         Self::row_drops_of(quiet, self.take_settled_rows(), default_row)
     }
 
-    /// The rows whose pending ask the step that just ran ended, taken from the kernel that ran it.
+    /// The rows whose pending ask the step that just ran ended, taken from the run that ran it.
     pub(super) fn take_settled_rows(&self) -> Vec<(String, String)> {
-        std::mem::take(&mut *self.settled_rows.write())
+        std::mem::take(&mut *self.scratch().settled_rows.write())
     }
 
     /// [`Self::row_drops_after`] with the `settled` rows the step's kernel gave up.
@@ -571,7 +574,7 @@ impl RuntimeKernel {
         queue: &VecDeque<CascadeItem>,
         drop: &RowDrop,
     ) -> Result<(), Fault> {
-        if self.retired_store_asks.read().contains(&drop.row) {
+        if self.records.frame_retired(&drop.row) {
             return self.drop_retired_ask_row(&drop.trait_name, &drop.row);
         }
         if drop.settled && (!self.is_keyed_row(&drop.trait_name, &drop.row) || self.keyed_instance_missing(&drop.trait_name, &drop.row)) {
@@ -588,26 +591,12 @@ impl RuntimeKernel {
         event: &str,
         payload: &Value,
     ) {
-        if self.deferred_asks.read().is_empty() {
-            return;
-        }
-        let mut asks = self.deferred_asks.write();
-        let slot = (trait_name.to_string(), self.session_eid(row));
-        let Some(list) = asks.get_mut(&slot) else {
-            return;
-        };
         let key = payload
             .get_path("key")
             .and_then(|k| k.as_str().map(str::to_string));
-        list.retain(|ask| {
-            !(ask.routes.iter().any(|r| r == event) && key.as_deref() == Some(ask.key.as_str()))
-        });
-        if list.is_empty() {
-            asks.remove(&slot);
-            drop(asks);
-            if self.retired_store_asks.read().contains(row) {
-                self.queue_quiet_checks(vec![slot]);
-            }
+        let settled = self.with_row_process(trait_name, row, |process| (self.records.settle_deferred(process, trait_name, row, event, key.as_deref()) == Some(true)).then(|| process.owned()).flatten());
+        if let Some(Some(process)) = settled.filter(|_| self.records.frame_retired(row)) {
+            self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
         }
     }
 }
@@ -630,7 +619,8 @@ mod session_end_tests {
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
-        kernel.deferred_asks.write().entry(("Fetch".to_string(), kernel.session_eid("row-1"))).or_default().push(ask);
+        let session = kernel.session_key().expect("a session is entered");
+        kernel.records.write(&session, |record| record.deferred_asks.entry(("Fetch".to_string(), "row-1".to_string())).or_default().push(ask));
     }
 
     fn defer_in(kernel: &RuntimeKernel, session: &str, key: &str) {
@@ -668,6 +658,49 @@ mod session_end_tests {
     }
 
     #[test]
+    fn a_program_row_whose_key_holds_the_separator_is_quiet_checked_as_itself() {
+        let kernel = kernel();
+        let row = format!("x{SESSION_SEPARATOR}ana");
+        kernel.queue_quiet_checks(vec![(ProcessKey::Program, "Keyed".to_string(), row.clone())]);
+        assert_eq!(*kernel.scratch().settled_rows.read(), vec![("Keyed".to_string(), row)]);
+    }
+
+    #[test]
+    fn two_threads_on_one_kernel_each_keep_the_rows_their_own_run_settled() {
+        let kernel = Arc::new(kernel());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let run = |session: &'static str| {
+            let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                let _session = kernel.enter_session(session);
+                kernel.queue_quiet_checks(vec![(ProcessKey::from(&SessionKey::viewer(session).unwrap()), "Keyed".to_string(), session.to_string())]);
+                barrier.wait();
+                kernel.take_settled_rows()
+            })
+        };
+        let (ana, ben) = (run("ana"), run("ben"));
+        assert_eq!(ana.join().unwrap(), vec![("Keyed".to_string(), "ana".to_string())]);
+        assert_eq!(ben.join().unwrap(), vec![("Keyed".to_string(), "ben".to_string())]);
+    }
+
+    #[test]
+    fn control_one_thread_takes_the_rows_it_settled_once() {
+        let kernel = kernel();
+        let _session = kernel.enter_session("ana");
+        kernel.queue_quiet_checks(vec![(ProcessKey::from(&SessionKey::viewer("ana").unwrap()), "Keyed".to_string(), "ana".to_string())]);
+        assert_eq!(kernel.take_settled_rows(), vec![("Keyed".to_string(), "ana".to_string())]);
+        assert!(kernel.take_settled_rows().is_empty(), "the rows were not taken");
+    }
+
+    #[test]
+    fn control_a_session_rows_quiet_check_names_its_row() {
+        let kernel = kernel();
+        let _session = kernel.enter_session("ana");
+        kernel.queue_quiet_checks(vec![(ProcessKey::from(&SessionKey::viewer("ana").unwrap()), "Keyed".to_string(), "x".to_string())]);
+        assert_eq!(*kernel.scratch().settled_rows.read(), vec![("Keyed".to_string(), "x".to_string())]);
+    }
+
+    #[test]
     fn the_end_of_a_freed_sessions_keyed_ask_is_a_quiet_drop() {
         let kernel = kernel();
         defer_in(&kernel, "ana", "k1");
@@ -676,5 +709,223 @@ mod session_end_tests {
         kernel.end_keyed_ask("Fetch", "row-1", "k1").expect("ending a freed session's ask is not an error");
         assert!(kernel.pending_asks().is_empty());
         assert!(kernel.get_state("Fetch", Some("row-1")).is_none(), "ending the ask recreated the row's state");
+    }
+
+    fn keyed(name: &str, entity: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "linkedEntity": entity,
+            "listens": [{ "event": "GO", "triggers": "GO", "source": { "kind": "trait", "trait": "Src" }, "key": "@payload.id" }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO" }] }
+        })
+    }
+
+    fn rows_kernel() -> RuntimeKernel {
+        let kernel = kernel();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "rows", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Doc", "shared": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "auxiliaryEntities": [{ "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
+                "traits": [
+                    { "name": "Src", "linkedEntity": "Doc", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
+                    keyed("A", "Doc"), keyed("B", "Doc"), keyed("C", "Note"), keyed("D", "Note")
+                ]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn two_keyed_traits_on_one_shared_entity_at_one_row_are_one_process() {
+        let kernel = rows_kernel();
+        assert!(kernel.is_keyed_row("A", "r1") && kernel.is_keyed_row("B", "r1"), "control: both traits are keyed");
+        assert_eq!(kernel.row_process("A", "r1"), kernel.row_process("B", "r1"));
+        assert_eq!(kernel.row_process("A", "r1"), Some(ProcessKey::row("Doc", "r1")));
+    }
+
+    #[test]
+    fn control_two_keyed_traits_on_a_plain_entity_at_one_row_are_two_processes() {
+        let kernel = rows_kernel();
+        assert_ne!(kernel.row_process("C", "r1"), kernel.row_process("D", "r1"));
+        assert_ne!(kernel.row_process("A", "r1"), kernel.row_process("A", "r2"), "control: one trait's two rows are two processes");
+    }
+
+    #[test]
+    fn a_keyed_rows_exit_drops_its_record_with_its_asks() {
+        let kernel = rows_kernel();
+        let process = kernel.row_process("C", "r1").expect("a process");
+        kernel.records.write_key(&process, |record| {
+            record.postponed.entry(("C".to_string(), "r1".to_string())).or_default();
+        });
+        assert!(kernel.records.holds(process.key_ref()), "control: the row has a record");
+        let _ = kernel.drop_keyed_row("C", "r1");
+        assert!(!kernel.records.holds(process.key_ref()), "the dropped row's record is still held");
+    }
+
+    #[test]
+    fn control_a_keyed_rows_exit_leaves_its_neighbours_record() {
+        let kernel = rows_kernel();
+        let other = kernel.row_process("C", "r2").expect("a process");
+        kernel.records.write_key(&other, |record| {
+            record.postponed.entry(("C".to_string(), "r2".to_string())).or_default();
+        });
+        let _ = kernel.drop_keyed_row("C", "r1");
+        assert!(kernel.records.holds(other.key_ref()));
+    }
+
+    fn made(kernel: &RuntimeKernel, trait_name: &str, row: &str) {
+        kernel.create_instance(trait_name, row, 0).expect("the instance is made");
+    }
+
+    #[test]
+    fn a_keyed_row_is_gone_unless_this_sessions_record_or_the_rows_own_holds_it() {
+        let kernel = rows_kernel();
+        assert!(kernel.keyed_row_gone("C", "r1"), "control: nothing holds it");
+        made(&kernel, "C", "r1");
+        assert!(!kernel.keyed_row_gone("C", "r1"), "the keyed row's own record holds it");
+        assert_eq!(kernel.records.state_in(KeyRef::Row("C", "r1"), "C", "r1").map(|state| state.current_state), Some("idle".to_string()));
+        {
+            let _ana = kernel.enter_session("ana");
+            assert!(kernel.keyed_row_gone("C", "r2"), "control: ana holds no r2");
+            made(&kernel, "C", "r2");
+            assert!(!kernel.keyed_row_gone("C", "r2"), "ana's record holds it");
+        }
+        let _ben = kernel.enter_session("ben");
+        assert!(kernel.keyed_row_gone("C", "r2"), "another session's instance keeps the row alive for ben");
+    }
+
+    #[test]
+    fn a_row_is_held_by_another_record_only_while_a_record_beside_the_named_one_holds_it() {
+        let kernel = rows_kernel();
+        let (ana, ben) = (SessionKey::viewer("ana").unwrap(), SessionKey::viewer("ben").unwrap());
+        for session in [&ana, &ben] {
+            instance_in(&kernel, &ProcessKey::from(session), "C", "r1");
+        }
+        assert!(kernel.records.row_held_by_another_record("C", "r1", Some(KeyRef::of(&ana))), "ben holds it beside ana");
+        kernel.records.remove_state(KeyRef::of(&ben), "C", "r1");
+        assert!(!kernel.records.row_held_by_another_record("C", "r1", Some(KeyRef::of(&ana))), "only ana's own record holds it");
+        assert!(kernel.records.row_held_by_another_record("C", "r1", None), "control: no record is excepted, ana's holds it");
+    }
+
+    #[test]
+    fn a_row_dropped_outside_a_dispatch_forgets_its_armed_deadline() {
+        let kernel = kernel();
+        for row in ["r1", "r2"] {
+            kernel.records.rearm_deadline(&SessionKey::Program, "Keyed", "expire", (row.to_string(), row.to_string()), Some(10.0));
+        }
+        let _ = kernel.drop_keyed_row("Keyed", "r1");
+        assert_eq!(kernel.records.armed_rows(), 1, "the dropped row is still armed");
+    }
+
+    #[test]
+    fn control_a_row_not_dropped_keeps_its_armed_deadline() {
+        let kernel = kernel();
+        for row in ["r1", "r2"] {
+            kernel.records.rearm_deadline(&SessionKey::Program, "Keyed", "expire", (row.to_string(), row.to_string()), Some(10.0));
+        }
+        let _ = kernel.drop_keyed_row("Keyed", "r3");
+        assert_eq!(kernel.records.armed_rows(), 2);
+    }
+
+    fn frame_kernel() -> RuntimeKernel {
+        let kernel = kernel();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "frames", "typeContractVersion": 1, "orbitals": [{
+                "name": "Rows",
+                "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": (["Driver", "Bystander"].map(|name| serde_json::json!({
+                    "name": name, "linkedEntity": "Mirror",
+                    "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [{ "from": "ready", "to": "ready", "event": "NOOP" }] }
+                })))
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn held_anywhere(kernel: &RuntimeKernel, trait_name: &str, key: &str) -> bool {
+        kernel.records.row_held_by_another_record(trait_name, key, None)
+    }
+
+    fn instance_in(kernel: &RuntimeKernel, process: &ProcessKey, trait_name: &str, key: &str) {
+        let trait_def = kernel.registry.trait_definitions.read()[trait_name].clone();
+        kernel.records.write_key(process, |record| {
+            record.states.get_or_create_state(&trait_def, Some(key), 0).expect("the instance is made");
+        });
+    }
+
+    #[test]
+    fn a_frame_exit_drops_the_instances_its_record_holds_with_no_scan_and_no_session_switch() {
+        let kernel = frame_kernel();
+        let _ana = kernel.enter_session("ana");
+        kernel.open_store_ask_frame("store-1", "Driver");
+        instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
+        instance_in(&kernel, &ProcessKey::Program, "Bystander", "store-1");
+        kernel.end_store_frame("store-1");
+        assert!(!held_anywhere(&kernel, "Driver", "store-1"), "the frame's own instance outlived its exit");
+        assert!(held_anywhere(&kernel, "Bystander", "store-1"), "an instance the frame's record does not hold went with it: a scan of the table");
+        assert!(!kernel.records.holds(KeyRef::Frame("store-1")), "the frame's record outlived its exit");
+        assert_eq!(kernel.thread_session().as_deref(), Some("ana"));
+        assert_eq!(kernel.records.read(&SessionKey::Program, |record| record.removed_rows.len()).unwrap_or(0), 0, "the exit was told to the program session's client");
+    }
+
+    fn step_noop(kernel: &RuntimeKernel, trait_name: &str, key: &str) {
+        kernel.process_event(trait_name, Some(key), "NOOP", orbital_core_base::value::Value::Null).expect("the instance steps");
+    }
+
+    #[test]
+    fn a_frame_exit_drops_an_instance_of_another_trait_created_under_its_key() {
+        let kernel = frame_kernel();
+        kernel.open_store_ask_frame("store-1", "Driver");
+        step_noop(&kernel, "Bystander", "store-1");
+        assert!(kernel.records.holds_state(KeyRef::Frame("store-1"), "Bystander", "store-1"), "control: the instance was created in the frame's record");
+        kernel.end_store_frame("store-1");
+        assert!(!held_anywhere(&kernel, "Bystander", "store-1"), "an instance created under the frame key outlived the frame");
+    }
+
+    #[test]
+    fn control_a_frame_exit_leaves_an_instance_created_under_another_key() {
+        let kernel = frame_kernel();
+        kernel.open_store_ask_frame("store-1", "Driver");
+        step_noop(&kernel, "Bystander", "other");
+        kernel.end_store_frame("store-1");
+        assert!(held_anywhere(&kernel, "Bystander", "other"));
+    }
+
+    #[test]
+    fn control_a_frame_that_has_not_ended_is_the_frame_a_driver_answers() {
+        let kernel = frame_kernel();
+        kernel.open_store_ask_frame("store-1", "Driver");
+        instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
+        assert!(kernel.is_store_ask_frame("store-1") && !kernel.is_retired_store_ask("store-1"));
+        assert!(held_anywhere(&kernel, "Driver", "store-1"));
+        kernel.end_store_frame("store-1");
+        assert!(!kernel.is_store_ask_frame("store-1"));
+    }
+
+    #[test]
+    fn a_frame_exit_with_a_deferred_ask_open_keeps_its_record_until_the_ask_ends() {
+        let kernel = frame_kernel();
+        kernel.open_store_ask_frame("store-1", "Driver");
+        instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
+        let ask = DeferredAsk {
+            key: "k1".to_string(),
+            routes: vec!["DONE".to_string()],
+            call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
+            seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        let routes = ask.routes.clone();
+        kernel.records.note_deferred(&kernel.row_process("Driver", "store-1").expect("the frame"), "Driver".to_string(), "store-1".to_string(), || ask, "k1", &routes);
+        kernel.end_store_frame("store-1");
+        assert!(kernel.is_retired_store_ask("store-1"), "the frame ended with a deferred ask open and is not retired");
+        assert!(held_anywhere(&kernel, "Driver", "store-1"), "an instance waiting on the host went with the exit");
+        kernel.end_asks_of_row_key("Driver", "store-1", "k1");
+        assert!(kernel.drop_settled_rows(&[], &VecDeque::new(), RUNTIME_SINGLETON).is_ok(), "the drop of the settled frame row failed");
+        assert!(!held_anywhere(&kernel, "Driver", "store-1"));
+        assert_eq!(kernel.records.frame_counts(), (0, 0), "the frame's record outlived its last ask");
+        assert!(kernel.pending_asks().is_empty());
     }
 }

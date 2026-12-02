@@ -57,6 +57,90 @@ impl SubstrateHandler for HostAnswered {
     }
 }
 
+/// What `kind` an unprovided ask is refused with: a host that has no such action (`Unavailable`), or one that cannot have it (`Unsupported`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnprovidedKind {
+    Unavailable,
+    Unsupported,
+}
+
+/// How a host that did not declare an ask kind refuses it: the one table every answerer reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Unprovided {
+    pub message: String,
+    pub kind: UnprovidedKind,
+}
+
+impl Unprovided {
+    pub(super) fn substrate_failure(self) -> SubstrateFailure {
+        match self.kind {
+            UnprovidedKind::Unavailable => crate::agent_ports::no_host_failure(self.message),
+            UnprovidedKind::Unsupported => crate::agent_ports::guest_failure(OsErrorKind::Unsupported, self.message),
+        }
+    }
+}
+
+/// The refusal of `request` by a host that did not declare its kind. The wording of a service refusal is the JS host's
+/// `NOT_CONFIGURED` integration error, so a program sees one refusal on every host.
+pub(super) fn unprovided(request: &IoRequest) -> Unprovided {
+    use UnprovidedKind::{Unavailable, Unsupported};
+    let (kind, message) = match request {
+        IoRequest::CallService { service, method, .. } => (Unavailable, format!("Integration not configured: {service}.{method}")),
+        IoRequest::Substrate { op, .. } => return unprovided_ask(op),
+        IoRequest::Guest { .. } | IoRequest::GuestOpen { .. } => {
+            (Unsupported, "program/dispatch: this host starts no guest kernels".to_string())
+        }
+        IoRequest::PageFacts { .. } => (Unavailable, NO_PAGE_FACTS_HOST.to_string()),
+        IoRequest::Tab { .. } => (Unavailable, NO_TAB_HOST.to_string()),
+        IoRequest::Prompt { .. } => (Unavailable, NO_PROMPT_HOST.to_string()),
+        IoRequest::Embed { .. } => (Unavailable, NO_EMBED_HOST.to_string()),
+        IoRequest::Os { .. } => (Unsupported, NO_PORT_HOST.to_string()),
+        _ => (Unavailable, NO_PORT_HOST.to_string()),
+    };
+    Unprovided { message, kind }
+}
+
+/// The refusal of a host ask the host did not declare: the one wording a host's `unprovided` outcome of `op` is given when
+/// the kernel builds its failure route (EXEC-STEP-7). The operator table's `host` says which: a substrate operator that does not run on
+/// the client names a missing substrate host, any other op a missing client host action.
+pub(crate) fn unprovided_message(op: &str) -> String {
+    unprovided_ask(op).message
+}
+
+pub(super) fn unprovided_ask(op: &str) -> Unprovided {
+    let client_run = orbital_core_base::language::registry::try_get_operator(op).is_some_and(|operator| operator.runs_on.as_deref() == Some("client"));
+    if orbital_core_base::ir::effects::is_substrate_operator(op) && !client_run {
+        return Unprovided { message: format!("no substrate host configured for {op}"), kind: UnprovidedKind::Unavailable };
+    }
+    let message = match op {
+        "auth/sign-out" => format!("no host sign-out is configured for {op}"),
+        "auth/sign-in" => format!("no host sign-in is configured for {op}"),
+        "auth/consent" => format!("no host consent is configured for {op}"),
+        "audio/schedule" => format!("no host audio scheduler is configured for {op}"),
+        "audio/clock" => format!("no host audio clock is configured for {op}"),
+        _ if op.starts_with("audio/") => format!("no host audio is configured for {op}"),
+        "browser/open-file-picker" => format!("no host file picker is configured for {op}"),
+        "browser/push-subscribe" => format!("no host push service is configured for {op}"),
+        "browser/page-facts" => NO_PAGE_FACTS_HOST.to_string(),
+        "os/fetch" => format!("no browser fetch answers {op} on this host"),
+        _ if op.starts_with("kv/") => format!("no browser kv store answers {op} on this host"),
+        _ => format!("no host action is configured for {op}"),
+    };
+    Unprovided { message, kind: UnprovidedKind::Unavailable }
+}
+
+/// The answer a host that provides nothing for `request` gives it: the refusal [`unprovided`] words, in the answer kind
+/// the request calls for.
+pub(super) fn unprovided_answer(request: &IoRequest) -> IoAnswer {
+    match request {
+        IoRequest::CallService { .. } => IoAnswer::Service(Err(unprovided(request).message)),
+        IoRequest::Substrate { .. } | IoRequest::Guest { .. } | IoRequest::GuestOpen { .. } => {
+            IoAnswer::Substrate(Err(unprovided(request).substrate_failure()))
+        }
+        other => answer_ports(None, other),
+    }
+}
+
 /// The synchronous handlers of a blocking host, as one answerer of [`IoRequest`]s.
 pub struct BlockingHost<'a> {
     pub source: &'a dyn EntitySource,
@@ -66,6 +150,11 @@ pub struct BlockingHost<'a> {
 
 impl BlockingHost<'_> {
     pub fn answer(&self, request: &IoRequest) -> IoAnswer {
+        self.answer_at(None, request)
+    }
+
+    /// [`Self::answer`] with `Clock` read from the kernel's configured `clock` when it has one.
+    pub fn answer_at(&self, clock: Option<&crate::config::DispatchClock>, request: &IoRequest) -> IoAnswer {
         match request {
             IoRequest::ReadRow { entity_type, id } => IoAnswer::Row(
                 self.source
@@ -120,21 +209,18 @@ impl BlockingHost<'_> {
                 Some(handler) => {
                     handler.call(service, method, args, key.as_deref(), caller.as_ref())
                 }
-                None => Err("no service handler configured".to_string()),
+                None => Err(unprovided(request).message),
             }),
             IoRequest::CancelCall { key } => IoAnswer::Cancelled(match self.service {
                 Some(handler) => handler.cancel(key),
-                None => Err("no service handler configured".to_string()),
+                None => Ok(()),
             }),
             IoRequest::Substrate { op, args, .. } => IoAnswer::Substrate(match self.substrate {
                 Some(handler) => handler.run(op, args),
-                None => Err(crate::agent_ports::no_host_failure(format!("no substrate host configured for {op}"))),
+                None => Err(unprovided(request).substrate_failure()),
             }),
             IoRequest::GuestOpen { work, .. } => IoAnswer::Substrate(work.run()),
-            IoRequest::Guest { .. } => IoAnswer::Substrate(Err(crate::agent_ports::guest_failure(
-                OsErrorKind::Unsupported,
-                "program/dispatch: this host starts no guest kernels",
-            ))),
+            IoRequest::Guest { .. } => IoAnswer::Substrate(Err(unprovided(request).substrate_failure())),
             IoRequest::PageFacts { .. }
             | IoRequest::Prompt { .. }
             | IoRequest::Embed { .. }
@@ -157,7 +243,7 @@ impl BlockingHost<'_> {
             | IoRequest::CredentialStoreRotate
             | IoRequest::CredentialModeRead
             | IoRequest::CredentialModeWrite { .. }
-            | IoRequest::Deliver { .. } => answer_ports(None, request),
+            | IoRequest::Deliver { .. } => answer_ports_at(None, clock, request),
         }
     }
 
@@ -201,4 +287,52 @@ pub struct PortHost<'a> {
     /// The native `os/` answerer's grants and handles; `None` denies every `os/` ask.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub os: Option<&'a crate::os_host::OsHost<'a>>,
+}
+
+#[cfg(test)]
+mod unprovided_tests {
+    use super::*;
+    use crate::embed::wire::IoAnswerWire;
+
+    fn accepted(request: IoRequest) -> IoAnswer {
+        let wire: IoAnswerWire = serde_json::from_str(r#"{"kind":"unprovided"}"#).expect("decodes");
+        let pending = vec![PendingRequest { id: RequestId::from_raw(0), request }];
+        let reply = IoReply { id: RequestId::from_raw(0), answer: wire.into() };
+        let mut exchanges = accept_replies(&pending, vec![reply], &|_, answer| answer).expect("accepted");
+        exchanges.remove(0).answer
+    }
+
+    #[test]
+    fn an_unprovided_reply_is_answered_from_the_one_table() {
+        let os = IoRequest::Os { op: OsOp::Cwd, args: Vec::new(), key: None, site: None, principal: None, orbital: None };
+        assert_eq!(accepted(os.clone()), unprovided_answer(&os));
+        assert!(matches!(accepted(os), IoAnswer::Os(Err(_))));
+
+        let sign_out = IoRequest::Substrate { op: "auth/sign-out".to_string(), args: Vec::new(), key: None, site: None };
+        let IoAnswer::Substrate(Err(failure)) = accepted(sign_out.clone()) else { panic!("a substrate refusal") };
+        assert_eq!(failure.message, "no host sign-out is configured for auth/sign-out");
+        assert_eq!(accepted(sign_out.clone()), unprovided_answer(&sign_out));
+    }
+
+    #[test]
+    fn a_relayed_unprovided_client_ask_reaches_the_failure_route_with_the_tables_message() {
+        use orbital_core_base::client_effect::HostAskCompletion;
+        use orbital_core_base::host_ask::RelayedAnswer;
+        use orbital_core_base::value::Value;
+        let completion = HostAskCompletion {
+            trait_name: "Clock".into(),
+            success: Some("TICKED".into()),
+            failure: Some("FAILED".into()),
+            key: Some("k1".into()),
+            ..HostAskCompletion::default()
+        };
+        let answer = orbital_core_base::host_ask::answer(r#"{"unprovided":"audio/clock"}"#).expect("decodes");
+        assert_eq!(answer, RelayedAnswer::Unprovided { unprovided: "audio/clock".into() });
+        let (event, payload) = crate::client::client_core::host_ask_route(&completion, &answer).expect("the failure route");
+        assert_eq!(event, "FAILED");
+        let fields = payload.as_object().expect("an object payload");
+        assert_eq!(fields.get("error"), Some(&Value::string(unprovided_ask("audio/clock").message)));
+        assert_eq!(fields.get("kind"), Some(&Value::string("unavailable")));
+        assert_eq!(fields.get("key"), Some(&Value::string("k1")));
+    }
 }

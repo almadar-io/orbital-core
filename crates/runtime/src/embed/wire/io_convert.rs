@@ -380,6 +380,7 @@ impl From<&IoAnswer> for IoAnswerWire {
             },
             IoAnswer::ServiceCancelled => Self::ServiceCancelled,
             IoAnswer::ServiceDeferred => Self::ServiceDeferred,
+            IoAnswer::Unprovided => Self::Unprovided,
             IoAnswer::Cancelled(r) => Self::Cancelled {
                 result: r.clone().into(),
             },
@@ -473,6 +474,7 @@ impl From<IoAnswerWire> for IoAnswer {
             IoAnswerWire::Service { result } => Self::Service(result.into()),
             IoAnswerWire::ServiceCancelled => Self::ServiceCancelled,
             IoAnswerWire::ServiceDeferred => Self::ServiceDeferred,
+            IoAnswerWire::Unprovided => Self::Unprovided,
             IoAnswerWire::Cancelled { result } => Self::Cancelled(result.into()),
             IoAnswerWire::Substrate { result } => {
                 let result: Result<Value, SubstrateFailureWire> = result.into();

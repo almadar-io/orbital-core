@@ -188,7 +188,7 @@ fn kill_term_ends_a_sleeping_child_with_a_signal() {
         other => panic!("unexpected signal value: {other:?}"),
     };
     assert_eq!(
-        shape.iter().find(|field| field.name == "signal").unwrap().field_type,
+        shape.iter().find(|field| field.name == "value").unwrap().fields.iter().find(|field| field.name == "signal").unwrap().field_type,
         actual_type
     );
 }

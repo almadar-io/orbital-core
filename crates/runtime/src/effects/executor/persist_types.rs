@@ -6,33 +6,8 @@ use super::*;
 /// `@derived` recompute reads these before the store, so the pushed path sees the run's own earlier writes.
 pub(super) type RunRows = HashMap<(String, String), Option<Value>>;
 
-/// Why a derived-field step stopped a write: the expression failed (`derived-failed`), or the store read it needed did.
-pub(super) enum DerivedFault {
-    Failed(String),
-    Store(String),
-}
-
-/// The access directive, required columns and `@intrinsic` fields that govern one persist.
-#[derive(Default)]
-pub(super) struct PersistScope {
-    pub(super) policy: Option<Value>,
-    pub(super) required_fields: Vec<String>,
-    pub(super) declared_required: Vec<String>,
-    pub(super) intrinsic: Vec<String>,
-    pub(super) derived: Vec<(String, orbital_core_base::schema::sexpr::SExpression)>,
-    pub(super) field_updates: Vec<(String, orbital_core_base::schema::types::FieldUpdate)>,
-    pub(super) create_server: Option<String>,
-    /// The declared defaults a `persist create` stores for the fields it does not pass; empty for every other operation.
-    pub(super) defaults: Vec<(String, Value)>,
-    /// The declared stamps this write sets when it passes no value: both on a create or upsert, `updatedAt` on an update.
-    pub(super) stamps: Vec<(String, crate::entity_access::StampShape)>,
-    /// The `@now` defaults a `persist create` sets to the step's instant for the fields it does not pass; empty otherwise.
-    pub(super) now_defaults: Vec<(String, crate::entity_access::StampShape)>,
-    /// `@<op> anyone` opens this operation to the anonymous viewer (an upsert needs create and update).
-    pub(super) open_to_anyone: bool,
-    /// The kernel's access table holds the entity: only a declared entity's write is under EXEC-FIELD-4.
-    pub(super) declared: bool,
-}
+/// Why a write has no plan: the message, and the code a failed persist carries (`None` for a plain failure).
+pub(super) type Refusal = (String, Option<ServerEffectCode>);
 
 /// One evaluated persist, ready to be sent to the store as a conditional write.
 pub(super) struct PreparedWrite {

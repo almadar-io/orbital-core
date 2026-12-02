@@ -313,3 +313,35 @@ fn a_sessions_row_fires_once_at_its_instant() {
     assert!(due(&kernel).is_empty(), "ana's step leaves its entry and instant unchanged: its row stays fired");
     assert!(run_tick_outcomes(&kernel, "askingStateTimeout").is_empty());
 }
+
+fn failed_instants(kernel: &RuntimeKernel) -> u64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == "deadlineInstantsFailed").unwrap()["entries"].as_f64().unwrap() as u64
+}
+
+fn broken_at_schema() -> OrbitalSchema {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["ticks"][0]["at"] = json!(["no/such/operator", "@entity.dueAt"]);
+    from_json_value(&program).unwrap()
+}
+
+#[test]
+fn a_deadline_whose_at_fails_to_evaluate_is_counted() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let now = Arc::clone(&clock);
+    let kernel = crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(broken_at_schema());
+    arm(&kernel, 500);
+    assert!(failed_instants(&kernel) > 0, "the failed `at` was read as naming no instant");
+    assert_eq!(kernel.next_deadline_ms(), None);
+}
+
+#[test]
+fn control_an_at_that_names_no_instant_is_not_counted() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm(&kernel, 500);
+    kernel.dispatch("Timer", None, "DISARM", Value::Null).unwrap();
+    assert_eq!(failed_instants(&kernel), 0);
+}

@@ -1,4 +1,4 @@
-//! EXEC-CONC-10 (P-057 Phase 4): an owner kernel has its own lane, step scope and journal over its parent's program
+//! EXEC-CONC-10 (P-057 Phase 4): an owner kernel has its own step scope and journal over its parent's program
 //! and instance tables. Two owners' dispatches run in parallel, and what each commits is the one state every kernel of
 //! the program reads.
 
@@ -79,20 +79,20 @@ fn two_owner_kernels_step_two_rows_in_parallel_and_the_program_reads_both() {
     assert_eq!(state(&two, "a"), "done", "and so does every other owner");
 }
 
-/// Control: two dispatches on one kernel take turns on its one lane.
+/// S9 (owner 2026-12-02): a kernel is no unit of exclusion. A second thread's entry into a kernel one thread stands inside
+/// is neither refused nor queued: both stand inside a unit of the one kernel at once, and both commit.
 #[test]
-fn control_two_rows_on_one_kernel_run_one_after_the_other() {
+fn a_second_entry_into_a_kernel_another_thread_steps_in_runs_at_the_same_time() {
     let program = Arc::new(crate::support::TestKernel::server().register(program()));
     let schedule = Schedule::new();
     program.follow_schedule(schedule.clone(), "k");
     let a = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "a", 1)) };
     schedule.await_at("k:unit-begin");
     let b = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "b", 1)) };
-    until("the second dispatch waits for the lane", || program.dispatches_waiting() == 1);
+    let stopped = schedule.await_parked(2);
+    assert_eq!(stopped, ["k:unit-begin", "k:unit-begin"], "the second entry did not stand inside a unit beside the first");
     schedule.run_free();
     (a.join().unwrap(), b.join().unwrap());
-    let passed = schedule.passed();
-    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one kernel ran two units at once: {passed:?}");
     assert_eq!((state(&program, "a"), state(&program, "b")), ("done".to_string(), "done".to_string()));
 }
 
@@ -102,6 +102,15 @@ fn served() -> Arc<RuntimeKernel> {
 }
 
 pub(crate) fn served_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
+    served_on(schema, false)
+}
+
+/// [`served_with`] whose owners' mailboxes run on the calling thread (EXEC-CONC-2).
+pub(crate) fn served_here_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
+    served_on(schema, true)
+}
+
+fn served_on(schema: OrbitalSchema, calling_thread: bool) -> Arc<RuntimeKernel> {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
@@ -115,11 +124,12 @@ pub(crate) fn served_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
         handles.clone(),
         Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: orbital_core_base::value::Value| {}),
     ));
-    let sink = Arc::new(orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
+    let sink = orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),
         Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
         Arc::new(|_: &orbital_core_runtime::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {}),
-    ));
+    );
+    let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
     handles.completions.set_sink(sink.clone());
     std::mem::forget(sink);
     std::mem::forget(handles);
@@ -146,7 +156,7 @@ fn a_served_program_steps_its_rows_on_their_owners_in_parallel() {
     let rows: Vec<String> = (0..16).map(|i| format!("r{i}")).collect();
     {
         // As a completion no one awaits (a socket read on the central orb) fans out: its deliveries are sent.
-        let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
+        let _detached = kernel.enter_detached();
         for row in &rows {
             kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap();
         }
@@ -207,7 +217,7 @@ fn an_owners_running_message_is_work_in_flight_until_it_ends() {
     let kernel = served();
     let n = sized(&kernel, Duration::from_millis(200));
     {
-        let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
+        let _detached = kernel.enter_detached();
         kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "w1", "n": n })).unwrap()).unwrap();
     }
     assert!(kernel.owner_work_in_flight(), "the row's message is waiting or running");
@@ -259,11 +269,10 @@ fn a_served_programs_sessions_run_in_parallel() {
             std::thread::spawn(move || heavy_in(&kernel, &format!("s{i}"), 1))
         })
         .collect();
-    // With two schedulers or more, two viewers' dispatches are each inside a unit on their own scheduler at once.
+    // With two schedulers or more, two viewers' dispatches are each inside a unit at once, on a scheduler.
     if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
         let stopped = schedule.await_parked(2);
         assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
-        assert_ne!(stopped[0], stopped[1], "two sessions stepped on one scheduler at once");
     }
     schedule.run_free();
     for run in runs {
@@ -344,20 +353,26 @@ fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
     }
 }
 
-/// Control: on a kernel no host serves owners for, sessions take turns on its one lane.
+/// S9 (owner 2026-12-02): on a kernel no host serves owners for, a second session's entry runs beside the first's, in a
+/// unit of its own, never refused and never queued.
 #[test]
-fn control_unserved_sessions_take_turns() {
+fn unserved_second_session_entry_runs_beside_the_first() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(session_program()));
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "k");
-    let first = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s1", 1)) };
+    let first = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s1", 4)) };
     schedule.await_at("k:unit-begin");
-    let second = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s2", 1)) };
-    until("the second session waits for the lane", || kernel.dispatches_waiting() == 1);
+    let second = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s2", 4)) };
+    let stopped = schedule.await_parked(2);
+    assert_eq!(stopped, ["k:unit-begin", "k:unit-begin"], "the second session's entry did not stand inside a unit beside the first's");
     schedule.run_free();
-    (first.join().unwrap(), second.join().unwrap());
-    let passed = schedule.passed();
-    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one kernel ran two sessions at once: {passed:?}");
+    first.join().unwrap();
+    second.join().unwrap();
+    for session in ["s1", "s2"] {
+        let _viewer = kernel.enter_session(session);
+        let entity = serde_json::to_value(&kernel.snapshot_trait("View", None).entity).unwrap();
+        assert_eq!(entity["sum"], json!(12.0), "session {session} committed its own step");
+    }
 }
 
 /// Control: a host's dispatch awaits its whole cascade, so the rows it reaches are stepped (on their owners' turns)
@@ -403,7 +418,7 @@ fn a_served_programs_singletons_stay_on_the_program_kernel_one_after_the_other()
     schedule.run_free();
     let singleton = |name: &str| kernel.get_state(name, None).map(|s| s.current_state).unwrap_or_default();
     {
-        let _detached = orbital_core_runtime::kernel::owners::DetachedScope::enter();
+        let _detached = kernel.enter_detached();
         kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
     }
     assert!((1..8).all(|i| singleton(&format!("S{i}")) == "done"), "the detached dispatch stepped every singleton in place, none was sent");
@@ -412,7 +427,7 @@ fn a_served_programs_singletons_stay_on_the_program_kernel_one_after_the_other()
     assert!(!passed.windows(2).any(|pair| pair[0] == "program:unit-begin" && pair[1] == "program:unit-begin"), "two singletons stepped at once: {passed:?}");
 }
 
-/// Control: with no host serving owners the same work runs on the program's one lane.
+/// Control: with no host serving owners the same work runs one singleton after the other.
 #[test]
 fn control_unserved_singletons_run_one_after_the_other() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(singletons_program()));
@@ -422,11 +437,11 @@ fn control_unserved_singletons_run_one_after_the_other() {
     kernel.dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
     let passed = schedule.passed();
     assert!(passed.len() >= 16, "the hub and its seven singletons each stepped: {passed:?}");
-    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one lane ran two singletons at once: {passed:?}");
+    assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one process ran two singletons at once: {passed:?}");
 }
 
 // EXEC-CONC-10 (owner 2026-11-30, Q3): sessions and program-wide rows run on separate scheduler kernels, so a row's
-// owner is never a kernel whose lane a viewer's dispatch holds.
+// owner is never a kernel a viewer's dispatch runs on.
 #[test]
 fn no_row_is_owned_by_a_viewers_session_kernel() {
     let kernel = served();

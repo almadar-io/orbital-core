@@ -92,5 +92,5 @@ fn control_program_inputs_owners_on_the_registered_program_gives_the_same_fact()
     let snapshot = kernel.snapshot_trait("Probe", None);
     let got = serde_json::to_value(&snapshot.entity).unwrap()["got"].clone();
     assert_eq!(snapshot.state, "done", "{got}");
-    assert_eq!(got["result"]["owners"], read);
+    assert_eq!(got["value"]["owners"], read);
 }

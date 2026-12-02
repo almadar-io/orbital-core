@@ -231,12 +231,15 @@ struct Staging {
     table: GpuTable,
 }
 
+/// A kernel (by id) and the thread whose unit stages on it.
+pub(super) type StageKey = (u64, orbital_core_base::sync::ThreadKey);
+
 #[derive(Debug, Default)]
 struct GpuInner {
     committed: GpuTable,
-    /// Each kernel's staged copy for the step it is running, by that kernel's id: an owner's step stages and settles
-    /// its own, never another owner's.
-    staged: BTreeMap<u64, Staging>,
+    /// Each running unit's staged copy, by its kernel's id and the thread it steps on: a unit stages and settles its own,
+    /// never another owner's or another process's.
+    staged: std::collections::HashMap<StageKey, Staging>,
     /// A keyed ask the host deferred, by host key: its op and what its answer does to the table once the completion
     /// brings it (a device-open mints the device, a create mints its handle, a release or close takes hold).
     pending: BTreeMap<String, (OsOp, After)>,
@@ -255,12 +258,12 @@ impl GpuState {
         inner.committed.devices.len() + inner.committed.handles.len() + inner.staged.len() + inner.pending.len()
     }
 
-    fn seen<R>(&self, kernel: u64, f: impl FnOnce(&GpuTable) -> R) -> R {
+    fn seen<R>(&self, kernel: StageKey, f: impl FnOnce(&GpuTable) -> R) -> R {
         let inner = self.inner.lock();
         f(inner.staged.get(&kernel).map_or(&inner.committed, |staging| &staging.table))
     }
 
-    fn staged<R>(&self, kernel: u64, f: impl FnOnce(&mut GpuTable) -> R) -> R {
+    fn staged<R>(&self, kernel: StageKey, f: impl FnOnce(&mut GpuTable) -> R) -> R {
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
         let committed = &inner.committed;
@@ -271,7 +274,7 @@ impl GpuState {
         f(&mut staging.table)
     }
 
-    pub(super) fn settle(&self, kernel: u64, committed: bool) {
+    pub(super) fn settle(&self, kernel: StageKey, committed: bool) {
         let mut inner = self.inner.lock();
         if let (Some(staging), true) = (inner.staged.remove(&kernel), committed) {
             inner.committed.merge(&staging.base, &staging.table);
@@ -852,10 +855,11 @@ impl RuntimeKernel {
         let run = || -> Result<Value, OsError> {
             let plan = self
                 .gpu
-                .seen(self.id, |table| self.gpu_plan(table, op, args, orbital))?;
-            let answer = self.io.os(op, &plan.ask, host_key, principal, orbital)?;
+                .seen(self.stage_key(), |table| self.gpu_plan(table, op, args, orbital))?;
+            let io = self.step_io();
+            let answer = io.os(op, &plan.ask, host_key, principal, orbital)?;
             let deferred =
-                answer.is_null() && self.io.peek_call_verdict() == Some(CallVerdict::Deferred);
+                answer.is_null() && io.peek_call_verdict() == Some(CallVerdict::Deferred);
             self.gpu_answered(op, plan.after, answer, deferred, host_key)
         };
         Some(
@@ -883,15 +887,15 @@ impl RuntimeKernel {
             After::Nothing => Ok(answer),
             After::Open { max_bytes } => {
                 let (id, minted) = mint_device(&answer, max_bytes)?;
-                self.gpu.staged(self.id, |table| table.add_device(id, max_bytes))?;
+                self.gpu.staged(self.stage_key(), |table| table.add_device(id, max_bytes))?;
                 Ok(minted)
             }
             After::Close { device } => {
-                self.gpu.staged(self.id, |table| table.close_device(device));
+                self.gpu.staged(self.stage_key(), |table| table.close_device(device));
                 Ok(answer)
             }
             After::Release { id } => {
-                self.gpu.staged(self.id, |table| table.release(id));
+                self.gpu.staged(self.stage_key(), |table| table.release(id));
                 Ok(answer)
             }
             After::Mint {
@@ -902,7 +906,7 @@ impl RuntimeKernel {
             } => {
                 let id = answered_id(&answer, field)?;
                 self.gpu
-                    .staged(self.id, |table| table.add_handle(id, minted.kind(), device, bytes))?;
+                    .staged(self.stage_key(), |table| table.add_handle(id, minted.kind(), device, bytes))?;
                 with_field(&answer, field, minted.value(id, device))
             }
         }
@@ -952,9 +956,13 @@ impl RuntimeKernel {
         }
     }
 
+    pub(super) fn stage_key(&self) -> StageKey {
+        (self.id, orbital_core_base::sync::current_thread())
+    }
+
     /// End the step: its gpu table changes take hold when `committed`, and are dropped otherwise.
     pub(super) fn settle_gpu(&self, committed: bool) {
-        self.gpu.settle(self.id, committed);
+        self.gpu.settle(self.stage_key(), committed);
     }
 
     fn gpu_plan(
@@ -1267,9 +1275,9 @@ mod owner_staging_tests {
     /// `a` stages a gpu change in a step still running; `b`'s step fails and settles. Answers whether `a` still holds
     /// what it staged.
     fn a_keeps_its_staging_after_bs_failed_step(a: &RuntimeKernel, b: &RuntimeKernel) -> bool {
-        a.gpu.staged(a.id, |_| ());
+        a.gpu.staged(a.stage_key(), |_| ());
         b.settle_gpu(false);
-        a.gpu.inner.lock().staged.contains_key(&a.id)
+        a.gpu.inner.lock().staged.contains_key(&a.stage_key())
     }
 
     #[test]
@@ -1302,7 +1310,7 @@ mod owner_staging_tests {
     }
 
     fn adds_device(kernel: &RuntimeKernel, id: i64) {
-        kernel.gpu.staged(kernel.id, |table| table.add_device(id, 64)).expect("add device");
+        kernel.gpu.staged(kernel.stage_key(), |table| table.add_device(id, 64)).expect("add device");
     }
 
     #[test]
@@ -1334,11 +1342,11 @@ mod owner_staging_tests {
         let program = program();
         seed_devices(&program, &[1, 2]);
         let (a, b) = (program.owner_kernel(), program.owner_kernel());
-        a.gpu.staged(a.id, |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
+        a.gpu.staged(a.stage_key(), |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
         if !overlap {
             a.settle_gpu(true);
         }
-        b.gpu.staged(b.id, |table| table.close_device(2));
+        b.gpu.staged(b.stage_key(), |table| table.close_device(2));
         if overlap {
             a.settle_gpu(true);
         }
@@ -1398,7 +1406,7 @@ mod owner_staging_tests {
         seed_devices(&program, &[1]);
         let a = program.owner_kernel();
         let step = |a: &RuntimeKernel| {
-            a.gpu.staged(a.id, |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
+            a.gpu.staged(a.stage_key(), |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
         };
         if overlap {
             step(&a);

@@ -81,13 +81,18 @@ fn server() -> EmbeddedServer {
 fn resolve(server: &EmbeddedServer, store: &InMemoryEntityCache, reference: &RowSetRef, viewer: &str) -> (RowPage, Vec<IoRequest>) {
     let mut log = Vec::new();
     identity::enable(server.kernel(), &[]);
-    identity::sign_in_as(server.kernel(), viewer, viewer, json!({}));
+    identity::sign_in_server(server, viewer, viewer, json!({}));
     let mut progress = server.resolve_rows(reference, Some(viewer)).unwrap();
     loop {
         match progress {
             ServerResolve::Done(page) => return (page, log),
             ServerResolve::Await { flight, requests } => {
                 assert!(log.len() < 8, "the flight does not settle: {log:?}");
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    assert!(server.when_resolve_ready(flight, Box::new(move || drop(landed.send(())))));
+                    wait.recv().unwrap();
+                }
                 let replies = requests
                     .iter()
                     .map(|p| {
@@ -191,7 +196,7 @@ fn the_json_api_round_trips_a_flight() {
     let host = BlockingHost { source: &store as &dyn EntitySource, service: None, substrate: None };
     for server in [&server, &twin] {
         identity::enable(server.kernel(), &[]);
-        identity::sign_in_as(server.kernel(), "u1", "u1", json!({}));
+        identity::sign_in_server(server, "u1", "u1", json!({}));
     }
     let mut typed = twin.resolve_rows(&reference, Some("u1")).unwrap();
     let mut out: Json = from_json_str(

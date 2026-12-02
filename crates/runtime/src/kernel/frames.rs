@@ -11,7 +11,48 @@ impl RuntimeKernel {
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
-        self.frame_slot(trait_name, &entity_type, "").0
+        self.frame_key_for(trait_name, &entity_type).into_owned()
+    }
+
+    /// The key of the frame `trait_name` reads when it is bound to `entity_type`.
+    pub(super) fn frame_key_for<'a>(&self, trait_name: &'a str, entity_type: &str) -> std::borrow::Cow<'a, str> {
+        if self.entity_is_shared(entity_type) {
+            std::borrow::Cow::Owned(format!("{SHARED_FRAME_PREFIX}{entity_type}"))
+        } else {
+            std::borrow::Cow::Borrowed(trait_name)
+        }
+    }
+
+    /// `f` over this thread's session's frame table: an empty one when the session holds none.
+    pub(super) fn with_frames<R>(&self, f: impl FnOnce(&frame_table::FrameTable) -> R) -> R {
+        match self.session_key() {
+            Some(session) => self.records.read_or_empty(&session, |record| f(&record.frames)),
+            None => f(&frame_table::FrameTable::default()),
+        }
+    }
+
+    /// `f` over this thread's session's frame table, which it holds the record to write.
+    pub(super) fn with_frames_mut<R>(&self, f: impl FnOnce(&mut frame_table::FrameTable) -> R) -> R {
+        match self.session_key() {
+            Some(session) => self.records.write(&session, |record| f(&mut record.frames)),
+            None => f(&mut frame_table::FrameTable::default()),
+        }
+    }
+
+    /// The row id a carried row named for the frame at `(key, row)` in this thread's session, if one did.
+    pub(super) fn carried_row(&self, key: &str, row: &str) -> Option<String> {
+        let session = self.session_key()?;
+        self.records.read_or_empty(&session, |record| frame_table::slot_get(&record.carried_rows, key, row).cloned())
+    }
+
+    /// Note that the frame at `slot` reads the row `id` named, or that it reads its own.
+    pub(super) fn set_carried_row(&self, slot: (String, String), id: Option<String>) {
+        if let Some(session) = self.session_key() {
+            self.records.write(&session, |record| match id {
+                Some(id) => record.carried_rows.insert(slot, id),
+                None => record.carried_rows.remove(&slot),
+            });
+        }
     }
 
     /// Whether `trait_name` reads its entity's one `[shared]` frame.
@@ -30,13 +71,8 @@ impl RuntimeKernel {
 
     /// `(frame key, entity id)` of `trait_name`'s frame (Runtime Spec Clause 2.3).
     pub(super) fn frame_slot(&self, trait_name: &str, entity_type: &str, entity_id: &str) -> (String, String) {
-        let shared = self.entity_is_shared(entity_type);
-        let session = self.thread_session();
-        let mut slot = (
-            String::with_capacity(frame_key_len(trait_name, entity_type, shared)),
-            String::with_capacity(session_eid_len(entity_id, session.as_deref())),
-        );
-        frame_slot_into(&mut slot, trait_name, entity_type, entity_id, session.as_deref(), shared);
+        let mut slot = (String::new(), String::new());
+        frame_slot_into(&mut slot, trait_name, entity_type, entity_id, self.entity_is_shared(entity_type));
         slot
     }
 
@@ -56,7 +92,7 @@ impl RuntimeKernel {
 
     /// The slot holding `trait_name`'s own `@intrinsic` fields of a `[shared]` entity: the trait's own frame key.
     pub(super) fn own_frame_slot(&self, trait_name: &str, entity_id: &str) -> (String, String) {
-        (trait_name.to_string(), self.session_eid(entity_id))
+        (trait_name.to_string(), entity_id.to_string())
     }
 
     /// `fields` split into what the `[shared]` frame holds and what `trait_name`'s own frame holds.
@@ -71,22 +107,37 @@ impl RuntimeKernel {
         Some((shared, own))
     }
 
-    /// The key a trait instance's state is held under: its frame's session-folded entity id (the one fold, so state and
-    /// frames cannot drift apart). `None` stays `None` in the program session.
-    pub(super) fn state_key<'a>(&self, entity_id: Option<&'a str>) -> Option<std::borrow::Cow<'a, str>> {
-        match self.thread_session() {
-            None => entity_id.map(std::borrow::Cow::Borrowed),
-            Some(_) => Some(std::borrow::Cow::Owned(self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON)))),
-        }
+    /// `trait_name`'s instance `row`, copied. It lives in the record of the process that owns the row, keyed by trait and
+    /// row alone (see [`Self::row_process`]).
+    pub(super) fn held_state(&self, trait_name: &str, row: &str) -> Option<TraitState> {
+        self.with_row_process(trait_name, row, |process| self.records.state_in(process, trait_name, row)).flatten()
+    }
+
+    /// `f` over `trait_name`'s instance `row` when it is held.
+    pub(super) fn with_held_state<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&TraitState) -> R) -> Option<R> {
+        self.with_row_process(trait_name, row, |process| self.records.read_at(process, |record| record.states.get_state(trait_name, Some(row)).map(f)))
+            .flatten()
+            .flatten()
+    }
+
+    /// `trait_name`'s instance `row` goes from the record that holds it.
+    pub(super) fn remove_instance(&self, trait_name: &str, row: &str) {
+        self.with_row_process(trait_name, row, |process| self.records.remove_state(process, trait_name, row));
     }
 
     /// The instance's own entity id when it belongs to the current session, else `None`.
     pub(crate) fn session_instance_id(&self, held_key: Option<&str>) -> Option<Option<String>> {
-        let suffix = self.thread_session().map(|s| session_suffix(&s));
-        match (held_key, suffix) {
-            (Some(key), Some(suffix)) => key.strip_suffix(suffix.as_str()).map(|id| Some(id.to_string())),
-            (Some(key), None) if key.contains(SESSION_SEPARATOR) => None,
-            (key, None) => Some(key.map(str::to_string)),
+        let session = self.thread_session();
+        match (held_key, session) {
+            (Some(key), Some(session)) => match split_held_key(key) {
+                (entity, Some(owner)) if owner == escape_key_part(&session) => Some(Some(unescape_key_part(entity).into_owned())),
+                _ => None,
+            },
+            (Some(key), None) => match split_held_key(key) {
+                (entity, None) => Some(Some(unescape_key_part(entity).into_owned())),
+                (_, Some(_)) => None,
+            },
+            (None, None) => Some(None),
             (None, Some(_)) => None,
         }
     }
@@ -106,7 +157,7 @@ impl RuntimeKernel {
         entity_type: &str,
         entity_id: &str,
     ) -> SharedEntity {
-        self.read_trait_entity_at(&self.frame_slot(trait_name, entity_type, entity_id), trait_name, entity_type, entity_id)
+        self.read_entity_under(&self.frame_key_for(trait_name, entity_type), trait_name, entity_type, entity_id)
     }
 
     /// [`Self::read_trait_entity`] for the frame slot already found.
@@ -117,16 +168,16 @@ impl RuntimeKernel {
         entity_type: &str,
         entity_id: &str,
     ) -> SharedEntity {
-        self.stamp_new_instance(slot, entity_type, entity_id);
-        let frame = self.frames.read().get(slot).cloned().unwrap_or_default();
-        let entity = self.unframed_entity_at(slot, entity_type, entity_id).merged(&frame);
+        self.read_entity_under(&slot.0, trait_name, entity_type, entity_id)
+    }
+
+    /// A trait's `@entity` with its frame found under `key`.
+    fn read_entity_under(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
+        self.stamp_new_instance(key, entity_type, entity_id);
+        let frame = self.with_frames(|frames| frames.get_at(key, entity_id).cloned()).unwrap_or_default();
+        let entity = self.unframed_entity_under(key, entity_type, entity_id).merged(&frame);
         if self.shared_intrinsic_fields(entity_type).is_some() {
-            let own = self
-                .frames
-                .read()
-                .get(&self.own_frame_slot(trait_name, entity_id))
-                .cloned()
-                .unwrap_or_default();
+            let own = self.with_frames(|frames| frames.get_at(trait_name, entity_id).cloned()).unwrap_or_default();
             return entity.merged(&own);
         }
         entity
@@ -135,7 +186,7 @@ impl RuntimeKernel {
     /// `entity` as a step in the frame of store ask `entity_id` reads it: with the ask key as its `id` when it has none,
     /// in the step's view only (EXEC-STORE-4).
     pub(super) fn with_store_ask_id(&self, entity: SharedEntity, entity_id: &str) -> SharedEntity {
-        if !self.store_ask_frames.read().contains(entity_id) {
+        if !self.is_store_ask_frame(entity_id) {
             return entity;
         }
         if entity.fields().is_some_and(|fields| fields.get("id").is_some_and(|id| !id.is_null())) {
@@ -148,27 +199,27 @@ impl RuntimeKernel {
 
     /// A trait's `@entity` before any frame: declared field defaults, then its row.
     pub(super) fn unframed_trait_entity(&self, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
-        self.unframed_entity_at(&self.frame_slot(trait_name, entity_type, entity_id), entity_type, entity_id)
+        self.unframed_entity_under(&self.frame_key_for(trait_name, entity_type), entity_type, entity_id)
     }
 
     /// The store row the instance at frame `slot` reads under its frame, as the store holds it.
     pub(super) fn instance_row_at(&self, slot: &(String, String), entity_type: &str, entity_id: &str) -> Option<Arc<Value>> {
-        let carried = self.carried_rows.read();
-        let row_id = carried.get(slot).map(String::as_str).unwrap_or(store_row_id(entity_id));
-        self.entity_source.read(entity_type, row_id).ok()
+        let carried = self.carried_row(&slot.0, &slot.1);
+        let row_id = carried.as_deref().unwrap_or(store_row_id(entity_id));
+        self.step_io().read(entity_type, row_id).ok()
     }
 
-    /// [`Self::unframed_trait_entity`] for the frame slot already found.
-    fn unframed_entity_at(&self, slot: &(String, String), entity_type: &str, entity_id: &str) -> SharedEntity {
+    /// [`Self::unframed_trait_entity`] for the frame found under `key`.
+    fn unframed_entity_under(&self, key: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
         let defaults = self
             .registry.entity_defaults
             .read()
             .get(entity_type)
             .cloned()
             .unwrap_or_default();
-        let row_id = self.carried_rows.read().get(slot).cloned();
+        let row_id = self.carried_row(key, entity_id);
         let row = self
-            .entity_source
+            .step_io()
             .read(entity_type, row_id.as_deref().unwrap_or(store_row_id(entity_id)))
             .ok()
             .map(|row| SharedEntity::from_value_ref(&row))
@@ -178,7 +229,7 @@ impl RuntimeKernel {
 
     /// A `[runtime]` instance's `@now` defaults its row does not hold, resolved once on the step's clock when its frame
     /// first exists and kept in that frame, so a read before the first write and every later read show one instant.
-    fn stamp_new_instance(&self, slot: &(String, String), entity_type: &str, entity_id: &str) {
+    fn stamp_new_instance(&self, key: &str, entity_type: &str, entity_id: &str) {
         let Some(def) = self
             .registry.entity_definitions
             .read()
@@ -188,12 +239,12 @@ impl RuntimeKernel {
         else {
             return;
         };
-        if self.frames.read().contains_key(slot) {
+        if self.with_frames(|frames| frames.get_at(key, entity_id).is_some()) {
             return;
         }
         let stamps = crate::entity_access::now_defaults(&def);
-        let unframed = self.unframed_entity_at(slot, entity_type, entity_id);
-        let now = self.step.dispatch_now.read().unwrap_or_else(|| self.clock_now());
+        let unframed = self.unframed_entity_under(key, entity_type, entity_id);
+        let now = self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now());
         let mut stamp = SharedEntity::empty_object();
         for (name, shape) in stamps {
             if unframed.get(&name).is_none_or(|held| held.is_null()) {
@@ -203,10 +254,11 @@ impl RuntimeKernel {
         if stamp.fields().is_none_or(|fields| fields.is_empty()) {
             return;
         }
-        let mut frames = self.frames.write();
-        if !frames.contains_key(slot) {
-            frames.insert(slot.clone(), stamp);
-        }
+        self.with_frames_mut(|frames| {
+            if frames.get_at(key, entity_id).is_none() {
+                frames.insert_at(key, entity_id, stamp);
+            }
+        });
     }
 
     /// The `@entity` a step of `trait_name` would read now, for the cascade's visit key.
@@ -234,36 +286,33 @@ impl RuntimeKernel {
         writes: &SharedEntity,
     ) {
         let split = self.split_intrinsic(entity_type, writes);
-        let own_slot = split.is_some().then(|| self.own_frame_slot(trait_name, entity_id));
         let (shared_writes, own_writes) = match &split {
             Some((shared, own)) => (shared, Some(own)),
             None => (writes, None),
         };
-        let slot = self.frame_slot(trait_name, entity_type, entity_id);
-        self.stamp_new_instance(&slot, entity_type, entity_id);
+        let key = self.frame_key_for(trait_name, entity_type);
+        self.stamp_new_instance(&key, entity_type, entity_id);
         // A client's local write is a prediction of the dispatch running now, or acknowledged at once (EXEC-DIST-7a).
         let track = self.inbound_views.tracking();
         let mut noted: Vec<((String, String), Option<SharedEntity>, SharedEntity)> = Vec::new();
-        let mut frames = self.frames.write();
-        if shared_writes.fields().is_some_and(|f| !f.is_empty()) || own_writes.is_none() {
-            let before = frames.get(&slot).cloned();
-            if track {
-                noted.push((slot.clone(), before.clone(), shared_writes.clone()));
-            }
-            let merged = before.unwrap_or_default().merged(shared_writes);
-            frames.insert(slot, merged);
-        }
-        if let (Some(own_slot), Some(own_writes)) = (own_slot, own_writes) {
-            if own_writes.fields().is_some_and(|f| !f.is_empty()) {
-                let before = frames.get(&own_slot).cloned();
+        self.with_frames_mut(|frames| {
+            if shared_writes.fields().is_some_and(|f| !f.is_empty()) || own_writes.is_none() {
+                let before = frames.get_at(&key, entity_id).cloned();
                 if track {
-                    noted.push((own_slot.clone(), before.clone(), own_writes.clone()));
+                    noted.push(((key.to_string(), entity_id.to_string()), before.clone(), shared_writes.clone()));
+                }
+                let merged = before.unwrap_or_default().merged(shared_writes);
+                frames.insert_at(&key, entity_id, merged);
+            }
+            if let Some(own_writes) = own_writes.filter(|own| own.fields().is_some_and(|f| !f.is_empty())) {
+                let before = frames.get_at(trait_name, entity_id).cloned();
+                if track {
+                    noted.push(((trait_name.to_string(), entity_id.to_string()), before.clone(), own_writes.clone()));
                 }
                 let merged = before.unwrap_or_default().merged(own_writes);
-                frames.insert(own_slot, merged);
+                frames.insert_at(trait_name, entity_id, merged);
             }
-        }
-        drop(frames);
+        });
         let fields = |entity: &SharedEntity| entity.to_value().as_object().cloned();
         for (slot, before, written) in noted {
             self.inbound_views.note_write(self.client_frame_key(&slot), before.as_ref().and_then(fields), fields(&written).unwrap_or_default());
@@ -276,47 +325,42 @@ impl RuntimeKernel {
     /// server's response.
     ///
     /// Lock order (documented once, honored by every kernel method that reads
-    /// more than one of these): **`state_manager` before `trait_definitions`
-    /// before `entity_source`** (`process_event` holds the state lock only to
-    /// read the instance's state, to evaluate its guards under a shared lock,
-    /// and to commit the chosen state). `snapshot_trait`/`restore_trait` never hold more than one
+    /// more than one of these): **a process's record before the registry
+    /// (`trait_definitions`) before `entity_source`**, and at most one record at
+    /// a time (`process_event` holds a record only to read the instance's
+    /// state and to commit the chosen state, and evaluates its guards with
+    /// none held). `snapshot_trait`/`restore_trait` never hold more than one
     /// of these at a time (each `.read()`/`.write()` call is a temporary,
     /// dropped before the next is taken), so they trivially satisfy the order
     /// and can never deadlock against a concurrent `dispatch`/`process_event`.
     pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
-        let state_key = self.state_key(Some(eid));
-        let state = self
-            .state_manager
-            .read()
-            .get_state(trait_name, state_key.as_deref())
-            .map(|s| s.current_state.clone())
-            .unwrap_or_default();
+        let state = self.with_held_state(trait_name, eid, |state| state.current_state.clone()).unwrap_or_default();
         let entity_type = self
             .registry.trait_definitions
             .read()
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
-        let slot = self.frame_slot(trait_name, &entity_type, eid);
-        let frames = self.frames.read();
-        let shared = frames.get(&slot);
-        let own = self
-            .shared_intrinsic_fields(&entity_type)
-            .and_then(|_| frames.get(&self.own_frame_slot(trait_name, eid)));
-        let entity = match (shared, own) {
-            (None, None) => Value::Null,
-            (Some(shared), None) => shared.to_value(),
-            (None, Some(own)) => own.to_value(),
-            (Some(shared), Some(own)) => shared.merged(own).to_value(),
-        };
+        let key = self.frame_key_for(trait_name, &entity_type);
+        let intrinsic = self.shared_intrinsic_fields(&entity_type).is_some();
+        let entity = self.with_frames(|frames| {
+            let shared = frames.get_at(&key, eid);
+            let own = intrinsic.then(|| frames.get_at(trait_name, eid)).flatten();
+            match (shared, own) {
+                (None, None) => Value::Null,
+                (Some(shared), None) => shared.to_value(),
+                (None, Some(own)) => own.to_value(),
+                (Some(shared), Some(own)) => shared.merged(own).to_value(),
+            }
+        });
         TraitSnapshot { state, entity }
     }
 
     /// Restore a trait instance to a prior [`TraitSnapshot`] — the
     /// `RuntimeOptimistic` rollback path. Write-through in the SAME lock order
-    /// `snapshot_trait` reads them (`state_manager` then `entity_source`,
-    /// `trait_definitions` read only to resolve the entity type). A REPLACE of
+    /// `snapshot_trait` reads them (the record then `entity_source`,
+    /// the registry read only to resolve the entity type). A REPLACE of
     /// the entity, not the usual merge `EntitySource::write` performs — the
     /// optimistic commit may have ADDED fields since the snapshot that the
     /// rollback must remove, which a merge would silently keep.
@@ -332,16 +376,8 @@ impl RuntimeKernel {
     ) {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         if !snapshot.state.is_empty() {
-            let mut state_manager = self.state_manager.write();
-            let state_key = self.state_key(Some(eid));
-            if state_manager
-                .get_or_create_state(trait_name, state_key.as_deref())
-                .is_ok()
-            {
-                if let Some(state) = state_manager.get_state_mut(trait_name, state_key.as_deref()) {
-                    state.transition_to(&snapshot.state);
-                }
-            }
+            let now_ms = self.entry_ms();
+            let _ = self.create_instance_then(trait_name, eid, now_ms, |state| state.transition_to(&snapshot.state, now_ms));
         }
         let entity_type = self
             .registry.trait_definitions
@@ -351,27 +387,27 @@ impl RuntimeKernel {
             .unwrap_or_else(|| trait_name.to_string());
         // REPLACE the frame, never merge: the optimistic commit may have added
         // fields a merge would keep. A `Null` snapshot means there was no frame.
-        let slot = self.frame_slot(trait_name, &entity_type, eid);
+        let key = self.frame_key_for(trait_name, &entity_type);
         let restored = SharedEntity::from_value(snapshot.entity);
         let split = self.split_intrinsic(&entity_type, &restored).or_else(|| {
             (restored.is_null() && self.shared_intrinsic_fields(&entity_type).is_some())
                 .then(|| (SharedEntity::empty_object(), SharedEntity::empty_object()))
         });
-        let mut frames = self.frames.write();
-        if let Some((shared, own)) = split {
-            let own_slot = self.own_frame_slot(trait_name, eid);
-            for (slot, part) in [(slot, shared), (own_slot, own)] {
-                if part.fields().is_some_and(|f| !f.is_empty()) {
-                    frames.insert(slot, part);
-                } else {
-                    frames.remove(&slot);
+        self.with_frames_mut(|frames| {
+            if let Some((shared, own)) = split {
+                for (key, part) in [(&*key, shared), (trait_name, own)] {
+                    if part.fields().is_some_and(|f| !f.is_empty()) {
+                        frames.insert_at(key, eid, part);
+                    } else {
+                        frames.remove_at(key, eid);
+                    }
                 }
+            } else if restored.is_null() {
+                frames.remove_at(&key, eid);
+            } else {
+                frames.insert_at(&key, eid, restored);
             }
-        } else if restored.is_null() {
-            frames.remove(&slot);
-        } else {
-            frames.insert(slot, restored);
-        }
+        });
     }
 
     /// Every registered trait's state (its initial one while untouched) and derived dispatch mode.
@@ -391,27 +427,36 @@ impl RuntimeKernel {
     }
 
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> Option<TraitState> {
-        let state_key = self.state_key(Some(entity_id.unwrap_or(RUNTIME_SINGLETON)));
-        self.state_manager
-            .read()
-            .get_state(trait_name, state_key.as_deref())
-            .cloned()
+        self.held_state(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON))
+    }
+
+    /// The instant a state is entered at: the in-flight dispatch's stamp, else the kernel clock, so every entry (a seed,
+    /// a restore, a client adoption, a reset) reads the clock the ticks that bound the state read (EXEC-TICK-8).
+    pub(super) fn entry_ms(&self) -> i64 {
+        self.stamp_now() as i64
+    }
+
+    /// The in-flight dispatch's `now` stamp, else the kernel clock.
+    pub(super) fn stamp_now(&self) -> f64 {
+        self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now())
     }
 
     /// Reset a trait instance to its initial state.
     pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {
-        let state_key = self.state_key(Some(entity_id.unwrap_or(RUNTIME_SINGLETON)));
-        let _ = self
-            .state_manager
-            .write()
-            .reset_trait(trait_name, state_key.as_deref());
+        let row = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let now_ms = self.entry_ms();
+        let Some(trait_def) = self.registry.trait_definitions.read().get(trait_name).cloned() else {
+            return;
+        };
+        let _ = self.with_row_process(trait_name, row, |process| {
+            self.records.write_existing(process, |record| record.states.reset_trait(&trait_def, Some(row), now_ms))
+        });
     }
 
     /// The state a trait instance is in now, or the one it will be created in; empty for an unknown trait.
     pub(super) fn current_state_name(&self, trait_name: &str, entity_id: Option<&str>) -> String {
-        let state_key = self.state_key(entity_id);
-        if let Some(state) = self.state_manager.read().get_state(trait_name, state_key.as_deref()) {
-            return state.current_state.clone();
+        if let Some(state) = self.with_held_state(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON), |state| state.current_state.clone()) {
+            return state;
         }
         self.registry.trait_definitions
             .read()
@@ -454,8 +499,8 @@ impl RuntimeKernel {
 }
 
 /// The one rule of a frame slot (Runtime Spec Clause 2.3): the `[shared]` entity's group key or the trait's own name, and
-/// the entity id folded into `session`. Written into `slot`'s own buffers, so a caller that reuses them builds no key.
-pub(super) fn frame_slot_into(slot: &mut (String, String), trait_name: &str, entity_type: &str, entity_id: &str, session: Option<&str>, shared: bool) {
+/// the entity's own id. Written into `slot`'s own buffers, so a caller that reuses them builds no key.
+pub(super) fn frame_slot_into(slot: &mut (String, String), trait_name: &str, entity_type: &str, entity_id: &str, shared: bool) {
     let (key, eid) = slot;
     key.clear();
     if shared {
@@ -465,14 +510,10 @@ pub(super) fn frame_slot_into(slot: &mut (String, String), trait_name: &str, ent
         key.push_str(trait_name);
     }
     eid.clear();
-    push_session_eid(eid, entity_id, session);
+    eid.push_str(entity_id);
 }
 
 const SHARED_FRAME_PREFIX: &str = "$shared::";
-
-fn frame_key_len(trait_name: &str, entity_type: &str, shared: bool) -> usize {
-    if shared { SHARED_FRAME_PREFIX.len() + entity_type.len() } else { trait_name.len() }
-}
 
 fn session_eid_len(entity_id: &str, session: Option<&str>) -> usize {
     entity_id.len() + session.map_or(0, |session| SESSION_SEPARATOR.len_utf8() + session.len())
@@ -480,9 +521,9 @@ fn session_eid_len(entity_id: &str, session: Option<&str>) -> usize {
 
 /// `entity_id` as `session`'s frames key it, appended to `eid`: unchanged in the program session.
 fn push_session_eid(eid: &mut String, entity_id: &str, session: Option<&str>) {
-    eid.push_str(entity_id);
+    push_key_part(eid, entity_id);
     if let Some(session) = session {
         eid.push(SESSION_SEPARATOR);
-        eid.push_str(session);
+        push_key_part(eid, session);
     }
 }

@@ -51,7 +51,7 @@ pub(crate) use super::call::Wake;
 /// The error that ends the asking dispatch when `reply` says the driver's pass crashed or was refused.
 pub(crate) fn driver_failure(reply: &CallReply) -> Option<DispatchError> {
     match reply {
-        Err(down @ (Down::Crashed(_) | Down::Refused(_))) => Some(DispatchError::Kernel(super::KernelError::Internal(down.to_string()))),
+        Err(down @ (Down::Crashed(_) | Down::Refused(_))) => Some(DispatchError::Down(down.clone())),
         _ => None,
     }
 }
@@ -214,9 +214,13 @@ impl StoreCalls {
     /// The age in whole milliseconds of the oldest open call, 0 when none; each call open past
     /// [`OPEN_CALL_REPORT_MS`] is logged once. The calls stay open.
     pub(crate) fn oldest_age_ms(&self) -> usize {
+        let mut open = self.0.lock();
+        if open.is_empty() {
+            return 0;
+        }
         let now = self.now();
         let mut oldest: f64 = 0.0;
-        for call in self.0.lock().iter_mut() {
+        for call in open.iter_mut() {
             let age = (now - call.opened_ms).max(0.0);
             oldest = oldest.max(age);
             if age >= OPEN_CALL_REPORT_MS && !call.reported {
@@ -243,7 +247,17 @@ impl StoreCalls {
         };
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its driver was registered again");
-            let down = Down::Ended(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
+            let down = Down::ReRegistered(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
+            end_callers(call, &down);
+        }
+    }
+
+    /// The program was registered again: every open call ends, whatever its driver, each asker failing with the ask named.
+    pub(crate) fn end_all(&self) {
+        let ended: Vec<OpenCall> = std::mem::take(&mut *self.0.lock());
+        for call in ended {
+            tracing::debug!(key = %call.key, driver = %call.driver, "store-call: the program was registered again");
+            let down = Down::ReRegistered(format!("the program was registered again before store driver {} replied to ask {}", call.driver, call.key));
             end_callers(call, &down);
         }
     }
@@ -400,12 +414,22 @@ impl Drop for BookedWork {
 impl RuntimeKernel {
     /// Whether `row` is the frame of a store ask a driver is answering now (EXEC-STORE-4).
     pub(crate) fn is_store_ask_frame(&self, row: &str) -> bool {
-        self.store_ask_frames.read().contains(row)
+        self.records.frame_open(row)
+    }
+
+    /// Whether `row` is the frame of a store ask that ended while an instance of it still waits on deferred I/O.
+    pub(crate) fn is_retired_store_ask(&self, row: &str) -> bool {
+        self.records.frame_retired(row)
+    }
+
+    /// The frame of store ask `key` opens: its record holds the driver `driver`'s instance under the key.
+    pub(crate) fn open_store_ask_frame(&self, key: &str, driver: &str) {
+        self.records.open_frame(key, driver);
     }
 
     #[cfg(test)]
     pub(crate) fn open_store_ask_frame_for_test(&self, key: &str) {
-        self.store_ask_frames.write().insert(key.to_string());
+        self.records.write_key(&super::process::ProcessKey::frame(key), |record| record.frame.open = true);
     }
 }
 

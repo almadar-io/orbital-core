@@ -6,7 +6,8 @@ use crate::resumable::{
     completion_event, drive_blocking, program_call_key, CallSite, DispatchError, DispatchOutcomes,
     IoAnswer, IoRequest, Progress,
 };
-use orbital_core_base::os::{OsError, OsErrorKind};
+use orbital_core_base::failure::FailureKind;
+use orbital_core_base::os::OsError;
 
 /// A route event a completion dispatched: the event and payload that ran (the failure route when the success payload was
 /// refused), whether that is the failure route, and the outcomes of its dispatch.
@@ -59,9 +60,8 @@ impl RuntimeKernel {
 
     /// The refusal of a late answer to an ask a dropped parked dispatch ended: it steps nothing.
     pub(crate) fn refused_route(&self, site: &CallSite, key: &str, event: &str) -> Option<DispatchError> {
-        self.bound_dropped_asks();
         let terminal = site.emit.on_message.as_deref() != Some(event);
-        if !self.refuses_dropped_ask(key, terminal) {
+        if !self.refuses_closed_ask(key, terminal) {
             return None;
         }
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, "completion:dispatch-dropped");
@@ -69,31 +69,30 @@ impl RuntimeKernel {
         Some(DispatchError::Kernel(KernelError::Internal(refusal)))
     }
 
-    /// The asks a dropped parked dispatch ended are kept at most [`DROPPED_ASKS`]: past it, the surplus is forgotten.
-    fn bound_dropped_asks(&self) {
-        if self.session_lives.dropped_asks.read().len() <= DROPPED_ASKS {
-            return;
+    /// Whether host key `key` names a deferred ask whose call a dropped parked dispatch closed: its late answer is refused
+    /// at the slot and steps nothing, as an ended session's is. A terminal answer lets the call go; a stream's message
+    /// keeps it.
+    pub(crate) fn refuses_closed_ask(&self, key: &str, terminal: bool) -> bool {
+        let calls = &self.session_lives.ask_calls;
+        if calls.closed_count() == 0 {
+            return false;
         }
-        let mut dropped = self.session_lives.dropped_asks.write();
-        let surplus = dropped.len().saturating_sub(DROPPED_ASKS);
-        let forgotten: Vec<String> = dropped.iter().take(surplus).cloned().collect();
-        for key in &forgotten {
-            dropped.remove(key);
-        }
-        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, forgotten = forgotten.len(), bound = DROPPED_ASKS, "completion: more dropped asks than the bound are kept; the surplus is forgotten");
+        if terminal { calls.release(key) } else { calls.is_closed(key) }
     }
 
-    /// `session` ended: the asks its dropped dispatches ended need no refusal any more, as its completions are dropped.
-    pub(crate) fn forget_dropped_asks_of(&self, session: &str) {
-        if self.session_lives.dropped_asks.read().is_empty() {
-            return;
-        }
-        self.session_lives.dropped_asks.write().retain(|key| crate::resumable::call_key_session(key) != Some(Some(session)));
+    /// The host settled `key`: no answer to its closed ask can arrive, so its refusal goes.
+    pub fn release_closed_ask(&self, key: &str) {
+        self.session_lives.ask_calls.release(key);
+    }
+
+    /// The host keys of the asks whose dispatch was dropped since the last call, whose host work the host cancels.
+    pub fn take_dropped_ask_keys(&self) -> Vec<String> {
+        self.session_lives.ask_calls.take_to_cancel()
     }
 
     /// The asks a dropped parked dispatch ended whose late answers are refused.
     pub(crate) fn dropped_ask_count(&self) -> usize {
-        self.session_lives.dropped_asks.read().len()
+        self.session_lives.ask_calls.closed_count()
     }
 
     /// A completion's route about to run `event` (P-058 L3): the site instance is kept first when a failure route may undo
@@ -112,7 +111,7 @@ impl RuntimeKernel {
 
     /// Start the run of `route`'s event on its site's row.
     pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch(&site.trait_name, Some(site.entity_id.as_str()), &route.event, route.payload.clone(), None, None)
+        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), &route.event, route.payload.clone(), None, None, self.program_step())
     }
 
     /// The route's run parked or yielded: the site instance as the run left it is kept, when it may be undone.
@@ -154,7 +153,24 @@ impl RuntimeKernel {
             );
             let Some(failure) = failure else { return RouteEnd::Done(result) };
             let error = format!("{} was refused: {refusal}", route.event);
-            Self::to_failure_route(route, key, failure, error);
+            Self::to_failure_route(route, key, failure, error, FailureKind::Invalid);
+            return RouteEnd::Again;
+        }
+        if let Err(error) = &result {
+            // Any other end of a success route's run reaches the asker too, as the named end it is (EXEC-CALL-1): a crash
+            // is `crashed`, never a warn line the waiting asker cannot hear.
+            let kind = error.failure_kind();
+            tracing::warn!(
+                target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                trait_name = %site.trait_name, event = %route.event, error = %error, kind = kind.as_str(), routed_to_failure = failure.is_some(),
+                "a completion's success route ended in an error",
+            );
+            let Some(failure) = failure else { return RouteEnd::Done(result) };
+            let text = format!("{} failed: {error}", route.event);
+            if let (Some(before), false) = (before, superseded) {
+                self.restore_trait(&site.trait_name, Some(site.entity_id.as_str()), before);
+            }
+            Self::to_failure_route(route, key, failure, text, kind);
             return RouteEnd::Again;
         }
         if let (Ok(outcomes), Some(failure), Some(before)) = (&result, failure, before) {
@@ -183,24 +199,21 @@ impl RuntimeKernel {
                     self.restore_trait(&site.trait_name, Some(site.entity_id.as_str()), before);
                 }
                 let error = format!("{} failed: {error}", route.event);
-                Self::to_failure_route(route, key, failure, error);
+                Self::to_failure_route(route, key, failure, error, FailureKind::Invalid);
                 return RouteEnd::Again;
             }
         }
         RouteEnd::Done(result)
     }
 
-    fn to_failure_route(route: &mut RouteRun, key: &str, failure: String, error: String) {
+    fn to_failure_route(route: &mut RouteRun, key: &str, failure: String, error: String, kind: FailureKind) {
         let mut fields = ValueMap::default();
         fields.insert("error".into(), Value::string(error));
-        fields.insert("kind".into(), Value::string(OsErrorKind::Invalid.as_str().to_string()));
+        fields.insert("kind".into(), Value::string(kind.as_str().to_string()));
         fields.insert("key".into(), Value::string(program_call_key(key).to_string()));
         (route.event, route.payload, route.failed) = (failure, Value::object(fields), true);
     }
 }
-
-/// The asks a dropped parked dispatch ended kept to refuse their late answers, at most.
-const DROPPED_ASKS: usize = 1024;
 
 /// Which run of a completion's route is in flight (P-058 L3).
 enum RoutePhase {

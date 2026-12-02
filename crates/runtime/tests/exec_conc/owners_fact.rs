@@ -138,9 +138,9 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
         table_entries(&tables, table);
     }
     for table in [
-        "sessionLives", "leftWaiting", "sessionThreads", "askerThreads", "seamThreads", "themes", "locales", "pages",
+        "sessionLives", "leftWaiting", "themes", "locales", "pages",
         "viewRecords", "viewRecordFrames", "viewRecordBytes", "scratchSessions", "inboundViews", "mountClients", "mountedTraits",
-        "deadlinesFired", "keyedParks", "sharedReads", "deliveriesSeen", "storeAskFrames", "retiredStoreAsks", "storeSeeds",
+        "deadlinesFired", "deadlineInstantsFailed", "keyedParks", "sharedReads", "deliveriesSeen", "storeAskFrames", "retiredStoreAsks", "storeSeeds",
         "carriedRows", "composedCallsite", "composedCallsiteBytes", "repaintSeen", "removedRows", "captureChildren", "guests",
         "replyWaiters", "renderSlots", "renderHostPaints", "renderRowsWritten", "memEntries", "gpuEntries", "lazyPending",
         "rows", "mountHeld", "mountAwaiting", "programInbox", "askerInbox", "settledRows", "renderScopes", "clientRun",
@@ -152,6 +152,18 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
     #[cfg(feature = "wire-drivers")]
     for table in ["tlsSockets", "tlsPending", "tlsParks", "tlsTombstones", "plainSocketHolds"] {
         table_entries(&tables, table);
+    }
+}
+
+/// C4: who a unit steps for travels in its context, so no table keyed by thread exists: a dispatch on a thread that never
+/// entered a session counts no session, asker, seam or run-identity thread.
+#[test]
+fn a_dispatch_on_a_thread_that_never_entered_a_session_leaves_no_thread_table() {
+    let kernel = crate::support::TestKernel::server().register(painting_program());
+    kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    let tables = value_to_json(&kernel.tables_fact());
+    for gone in ["sessionThreads", "askerThreads", "seamThreads", "runIdentities"] {
+        assert!(tables.as_array().unwrap().iter().all(|t| t["table"] != gone), "{gone} is still a table: {tables}");
     }
 }
 

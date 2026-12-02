@@ -1,6 +1,6 @@
 //! P-058 L8: a dispatch a host's thread begins on the program's own state with no viewer is a message to the program's
 //! mailbox; its crossing into a keyed row is a call from the program's turn, which parks, so no host's thread steps a
-//! row or holds the program's lane. The caller waits on the reply; a kernel no host serves owners for runs it in place.
+//! row or holds the program's turn. The caller waits on the reply; a kernel no host serves owners for runs it in place.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
@@ -108,7 +108,7 @@ fn lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
 
 // P-058 L8, the box's shape: a host's thread begins a program-session dispatch on the `boot` singleton `Sender`, whose
 // step sends `TOUCH` per key to a keyed row a row kernel owns. It is sent to the program's mailbox; the program's turn
-// steps on the store seam and calls the row's kernel, parking on the call; no host's thread enters an owner's lane and
+// steps on the store seam and calls the row's kernel, parking on the call; no host's thread steps an owner's state and
 // nothing steps another owner in place. Two in sequence from the thread keep their order and end as the same dispatches
 // on a kernel with no owners.
 #[test]

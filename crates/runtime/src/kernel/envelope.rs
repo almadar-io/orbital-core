@@ -126,16 +126,22 @@ impl RuntimeKernel {
 
     /// The sequence number of the dispatch whose unit is running, `None` outside one.
     pub(super) fn held_dispatch(&self) -> Option<u64> {
-        self.step.held_origin.read().as_ref().map(|origin| origin.seq)
+        self.scratch().held_origin.read().as_ref().map(|origin| origin.seq)
+    }
+
+    /// The origins every unit running on this kernel holds now, whichever thread runs it.
+    #[cfg(test)]
+    pub(super) fn held_dispatches(&self) -> Vec<u64> {
+        self.step.scratches.all().iter().filter_map(|scratch| scratch.held_origin.read().as_ref().map(|origin| origin.seq)).collect()
     }
 
     pub(super) fn hold_origin(&self, origin: &mut Origin) {
-        *self.step.held_origin.write() = Some(std::mem::take(origin));
+        *self.scratch().held_origin.write() = Some(std::mem::take(origin));
     }
 
     /// Give the held origin back to its run. A unit that did not commit hands back the delivery count it began with.
     pub(super) fn release_origin(&self, origin: &mut Origin, committed_from: u32, committed: bool) {
-        let mut held = self.step.held_origin.write().take().unwrap_or_default();
+        let mut held = self.scratch().held_origin.write().take().unwrap_or_default();
         if !committed {
             held.emits = committed_from;
         }
@@ -144,9 +150,16 @@ impl RuntimeKernel {
 
     /// The refusal of a delivery whose `per` key is not a non-empty string.
     pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
+        let refused = self.refusal_of(trait_name, event, DeliverRefusalKind::KeyInvalid);
+        self.deliveries.write().key_refused = Some(refused.clone());
+        refused
+    }
+
+    /// The refusal of a delivery of `event` to `trait_name` for `reason`, numbered in the dispatch whose unit is running.
+    pub(super) fn refusal_of(&self, trait_name: &str, event: &str, reason: DeliverRefusalKind) -> DeliveryRefused {
         let instance = self.config.unit.clone().unwrap_or_default();
         let (seq, ordinal) = {
-            match self.step.held_origin.write().as_mut() {
+            match self.scratch().held_origin.write().as_mut() {
                 Some(held) => {
                     let at = (held.seq, held.emits);
                     held.emits += 1;
@@ -156,7 +169,7 @@ impl RuntimeKernel {
             }
         };
         let causal_id = format!("{instance}#{seq}");
-        let refused = DeliveryRefused {
+        DeliveryRefused {
             id: envelope_id(&instance, &causal_id, seq, ordinal),
             to: InstanceRef {
                 instance,
@@ -164,11 +177,14 @@ impl RuntimeKernel {
                 trait_name: Some(trait_name.to_string()),
             },
             event: event.to_string(),
-            reason: DeliverRefusalKind::KeyInvalid,
+            reason,
             causal_id,
-        };
-        self.deliveries.write().key_refused = Some(refused.clone());
-        refused
+        }
+    }
+
+    /// Queue the `DELIVERY_REJECTED` of `refused` for the declared listeners of `emitter`, whose emit `source` names.
+    pub(super) fn queue_refusal(&self, source: &BusEventSource, emitter: &str, refused: &DeliveryRefused, out: &mut Vec<CascadeItem>) {
+        self.collect_listener_targets(source, emitter, DELIVERY_REJECTED, &refused.payload(), &[], out);
     }
 
     /// The last keyed delivery this kernel refused, taken: `{ code, trait, event }`, the refusal's reason and where it was
@@ -205,7 +221,8 @@ impl RuntimeKernel {
             if deliveries.deployment.is_empty() {
                 return None;
             }
-            let held = self.step.held_origin.read();
+            let scratch = self.scratch();
+            let held = scratch.held_origin.read();
             let held = held.as_ref()?;
             (held.seq, held.emits, held.inbound.clone())
         };
@@ -282,7 +299,7 @@ impl RuntimeKernel {
                         entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(),
                         emit: CallRoutes::default(),
                     };
-                    match self.io.deliver(&envelope, site) {
+                    match self.step_io().deliver(&envelope, site) {
                         DeliverAsk::Suspended => return None,
                         DeliverAsk::Answered(Ok(Accepted)) => None,
                         DeliverAsk::Answered(Err(refusal)) => Some(refusal),
@@ -302,7 +319,7 @@ impl RuntimeKernel {
                 }
             }
         }
-        if let Some(held) = self.step.held_origin.write().as_mut() {
+        if let Some(held) = self.scratch().held_origin.write().as_mut() {
             held.emits = ordinal;
         }
         if refusals.is_empty() {
@@ -343,14 +360,7 @@ impl RuntimeKernel {
     ) {
         for emit in &result.effect_results {
             for refused in &emit.refused {
-                self.collect_listener_targets(
-                    source,
-                    trait_name,
-                    DELIVERY_REJECTED,
-                    &refused.payload(),
-                    &[],
-                    fanned,
-                );
+                self.queue_refusal(source, trait_name, refused, fanned);
             }
         }
     }

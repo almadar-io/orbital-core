@@ -259,8 +259,18 @@ fn frames_protocol_1(protocol: &u8) -> bool {
 }
 
 /// The option keys of a `program/dispatch` event request that become request fields as they are named.
-const DISPATCH_REQUEST_KEYS: [&str; 13] =
-    ["event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait", "framesSince"];
+const DISPATCH_REQUEST_KEYS: [&str; 15] = [
+    "event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait",
+    "framesSince", "framesProtocol", "tick",
+];
+
+/// The option key carrying the traits a delegated leg carries: kept when it is not null, so an empty list stays.
+const DISPATCH_TRAITS_KEY: &str = "traits";
+
+/// The `EventRequest` fields no `program/dispatch` option names: the payload is its own argument, and the rest are
+/// set by the host or the kernel, never sent by a client.
+#[cfg(test)]
+const HOST_ONLY_REQUEST_KEYS: [&str; 7] = ["payload", "eventId", "sourceTrait", "runTick", "behavior", "residence", "heldPayload"];
 
 /// An empty text, record or list in an event request is absent, as the HTTP routes read it.
 fn dispatch_option_present(value: &serde_json::Value) -> bool {
@@ -288,8 +298,8 @@ impl EventRequest {
                 request.insert(key.to_string(), value);
             }
         }
-        if let Some(traits) = option("traits").filter(|v| !v.is_null()) {
-            request.insert("traits".to_string(), traits);
+        if let Some(traits) = option(DISPATCH_TRAITS_KEY).filter(|v| !v.is_null()) {
+            request.insert(DISPATCH_TRAITS_KEY.to_string(), traits);
         }
         // A route opens a mount batch (EXEC-SEED-7): an absent mount is the mount of no traits, whose event is none.
         if request.contains_key("route") {
@@ -745,6 +755,13 @@ impl EventResponse {
             }]),
             ..Default::default()
         }
+    }
+
+    /// The steps the host ran, on a response a tab folds: a tab adopts a client-run trait's state only from a step the
+    /// host ran from the state it holds (EXEC-DIST-4).
+    pub fn stamp_hops(&mut self, outcomes: &[(String, crate::process_result::ProcessEventResult)]) {
+        let hops = TransitionHop::of_outcomes(outcomes);
+        self.transitions = (!hops.is_empty()).then_some(hops);
     }
 
     /// A client-facing request naming an inbound hook's event: only `/api/hooks/<name>` delivers it.

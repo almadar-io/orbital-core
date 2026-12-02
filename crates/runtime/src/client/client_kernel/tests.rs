@@ -1533,7 +1533,7 @@ fn control_a_client_seed_that_emits_nothing_leaves_its_page_waiting() {
 }
 
 /// The in-process server behind a bridge that ends the client's session once: the first request that is not a mount,
-/// after `end_after` requests, is refused `SESSION_ENDED` (EXEC-DIST-9), as `orb serve` answers 409 once a session's streams
+/// after `end_after` requests, is refused `SESSION_ENDED` (EXEC-DIST-19), as `orb serve` answers 409 once a session's streams
 /// dropped. A mount is always admitted, since it revives the session.
 struct EndingServer {
     server: crate::client::bridge::KernelBridge,
@@ -1889,12 +1889,15 @@ fn control_a_remount_carries_the_payload_the_page_was_mounted_with() {
 /// A host of a declared topology that answers each request with `answer` and records it.
 struct TopologyHost {
     topology: HostTopology,
+    /// The program names the client told the host when it asked for its topology.
+    registered: Mutex<Vec<String>>,
     sent: Mutex<Vec<crate::effects::response::EventRequest>>,
     answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
 }
 impl ServerBridge for TopologyHost {
-    fn topology(&self) -> HostTopology {
-        self.topology
+    fn register(&self, schema: &OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        self.registered.lock().push(schema.name.clone());
+        Ok(self.topology)
     }
     fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
         panic!("TopologyHost only answers send_request");
@@ -1914,7 +1917,7 @@ fn topology_kernel(
     topology: HostTopology,
     answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
 ) -> (ClientKernel, Arc<TopologyHost>) {
-    let host = Arc::new(TopologyHost { topology, sent: Mutex::new(Vec::new()), answer });
+    let host = Arc::new(TopologyHost { topology, registered: Mutex::new(Vec::new()), sent: Mutex::new(Vec::new()), answer });
     let kernel = ClientKernel::new(schema, Some(Arc::clone(&host) as Arc<dyn ServerBridge>)).unwrap();
     (kernel, host)
 }
@@ -1965,6 +1968,18 @@ fn a_host_that_holds_the_circuit_state_is_posted_the_stateful_leg_of_a_dispatch_
     assert_eq!(begun.awaiting().iter().map(|a| a.trait_name.as_str()).collect::<Vec<_>>(), ["Lister"]);
     kernel.settle(&begun).unwrap();
     assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string()))]);
+}
+
+/// The client learns the topology from the host's answer to its program, once, and posts the legs that answer selects
+/// (G-CROSS-923): no builder names it.
+#[test]
+fn a_client_posts_the_stateful_leg_once_the_host_it_registered_with_declares_it_holds_the_circuit_state() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    assert!(host.registered.lock().is_empty(), "nothing is asked before the first leg is planned");
+    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
+    kernel.dispatch("Lister", None, "LOAD", Value::Null).unwrap();
+    assert_eq!(*host.registered.lock(), ["shop"], "asked once");
+    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string())), ("LOAD".to_string(), Some("Lister".to_string()))]);
 }
 
 /// Control: a host that carries the circuit state is posted nothing for it, as before, and a client-only dispatch posts

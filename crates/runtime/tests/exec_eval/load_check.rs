@@ -179,6 +179,25 @@ fn a_call_outside_its_declared_arity_is_refused() {
 }
 
 #[test]
+fn an_effect_is_held_to_its_declared_arity_beside_its_options_record() {
+    let routes = || json!({ "emit": { "success": "UP", "failure": "DOWN" } });
+    let found = |effect: Json| -> Vec<String> { load_check::check(&program(id_only(), on_go(json!([effect])))).into_iter().map(|finding| finding.code).collect() };
+    assert!(!found(json!(["os/tcp-connect", "example.com", 443, routes()])).contains(&load_check::ARITY.to_string()), "the envelope is no operand");
+    let crowded = found(json!(["os/tcp-connect", "a", 1, "b", "c", "d", "e", "f", routes()]));
+    assert_eq!(crowded, [load_check::EFFECT_UNPARSEABLE], "control: value operands past the op's own count are refused at load, as an effect the kernel cannot read");
+}
+
+#[test]
+fn a_let_binding_is_a_pair_in_the_bindings_list_and_the_flat_bracket_form_is_refused() {
+    let pair = refused(program(id_only(), on_go(json!([["let", [["hit", ["nope/never", 1]]], ["set", "@entity.n", 1]]]))));
+    assert_eq!(codes(&pair), [load_check::HEAD_UNKNOWN], "control: the pair's value is walked");
+    let flat = refused(program(id_only(), on_go(json!([["let", ["hit", ["nope/never", 1]], ["set", "@entity.n", 1]]]))));
+    assert_eq!(codes(&flat)[0], load_check::EFFECT_UNPARSEABLE, "{flat}");
+    assert_eq!(flat.findings[0].path, "Main.Flow.transitions[0].effects[0][1][0]");
+    registers_under_enforce(program(id_only(), on_go(json!([["let", [["hit", 1]], ["set", "@entity.n", "@hit"]]]))));
+}
+
+#[test]
 fn an_entity_whose_row_shape_cannot_be_built_is_refused_naming_the_field() {
     let shapeless = json!([{ "name": "id", "type": "string" }, { "name": "meta", "type": "object" }]);
     let refusal = refused(program(shapeless, json!([])));

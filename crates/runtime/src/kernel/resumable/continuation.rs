@@ -67,6 +67,47 @@ pub enum DispatchError {
     Kernel(#[from] KernelError),
     #[error(transparent)]
     Resume(#[from] ResumeError),
+    /// A named end of a call (EXEC-CALL-1), passed on as it is.
+    #[error("{0}")]
+    Down(crate::kernel::call::Down),
+}
+
+impl From<crate::kernel::call::Down> for DispatchError {
+    fn from(down: crate::kernel::call::Down) -> Self {
+        DispatchError::Down(down)
+    }
+}
+
+impl DispatchError {
+    /// The class of failure a failure route's `kind` names for this error.
+    pub fn failure_kind(&self) -> orbital_core_base::failure::FailureKind {
+        use orbital_core_base::failure::FailureKind;
+        match self {
+            DispatchError::Kernel(error) => error.failure(),
+            DispatchError::Resume(_) => FailureKind::Invalid,
+            DispatchError::Down(down) => down.failure(),
+        }
+    }
+
+    /// The `(code, status)` a host answers this error with.
+    pub fn refusal(&self) -> orbital_core_base::failure::Refusal {
+        use orbital_core_base::failure::Refusal;
+        match self {
+            DispatchError::Kernel(error) => error.refusal(),
+            DispatchError::Resume(ResumeError::Diverged { .. }) => Refusal::EVENT_PROCESSING_ERROR,
+            DispatchError::Resume(_) => Refusal::RESUME_REFUSED,
+            DispatchError::Down(down) => down.refusal(),
+        }
+    }
+
+    /// The error as a kernel error: a named end is told as the text it renders.
+    pub fn into_kernel(self) -> KernelError {
+        match self {
+            DispatchError::Kernel(error) => error,
+            DispatchError::Resume(error) => KernelError::Internal(error.to_string()),
+            DispatchError::Down(down) => down.into(),
+        }
+    }
 }
 
 /// A dispatch stopped at its I/O: the whole of what [`RuntimeKernel::resume`] needs to go on.
@@ -76,15 +117,22 @@ pub struct DispatchContinuation {
     pub(crate) pending: Vec<PendingRequest>,
     pub(crate) next_id: u64,
     /// The rows the host has answered for this dispatch, kept across its steps (see [`ReadCache`]).
-    pub(crate) reads: Arc<ReadCache>,
+    pub(crate) reads: Reads,
     /// The store ask this dispatch is parked on and the driver orbital's dispatch answering it (EXEC-STORE-4).
     pub(crate) store: Option<Box<StoreLeg>>,
     /// The boot seeds still to write before this dispatch's first step; `None` until taken (the seed barrier).
     pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
-    /// The kernel's dispatch lane, held while this dispatch is parked (EXEC-CONC-1).
-    pub(crate) lane: Option<crate::kernel::lane::LaneHold>,
-    /// The keyed calls this dispatch is parked on without the lane: their completions wait for it to end.
-    pub(crate) keyed: Option<Box<crate::kernel::lane::KeyedHold>>,
+    /// Whether this dispatch yielded at a unit boundary: its rest is its process's own next message, ahead of the
+    /// process's other mail, whatever the process holds.
+    pub(crate) running: bool,
+    /// Whether this dispatch is parked on host asks: it holds only its own process, whose other messages wait for it.
+    pub(crate) asks_open: bool,
+    /// The process hold the parked dispatch keeps on an owner pool's mailbox (selective receive); given back when it resumes.
+    pub(crate) held: Option<crate::kernel::owners::SessionCallTurn>,
+    /// The hold a host-driven run keeps on its process from its start to its end, or to its being dropped (EXEC-CONC-1).
+    pub(crate) host_hold: Option<crate::kernel::owners::SessionCallTurn>,
+    /// The keyed calls this dispatch is parked on: their completions wait for it to end.
+    pub(crate) keyed: Option<Box<crate::kernel::keyed_parks::KeyedHold>>,
     /// Program deliveries to distinct keyed rows, each its own run, driven whenever one is ready (EXEC-CONC-1a).
     pub(crate) children: std::collections::VecDeque<DispatchContinuation>,
     /// The owner kernel that runs this dispatch when it is not the kernel a host resumes it on (EXEC-CONC-10): a
@@ -141,14 +189,10 @@ impl DispatchContinuation {
         self.parked_on_call().is_none_or(crate::kernel::store_park::StoreCall::ready)
     }
 
-    /// Mark this thread as answering the parked dispatch's ask in place: a turnless dispatch it starts re-enters the lane.
-    pub(crate) fn answering_lane(&self) -> Option<crate::kernel::lane::AnsweringScope> {
-        self.lane.as_ref().and_then(|hold| hold.answering())
-    }
-
-    /// The lane turn this parked dispatch holds (EXEC-CONC-0): the token a call made on its behalf carries.
-    pub fn turn(&self) -> Option<crate::kernel::LaneTurn> {
-        self.lane.as_ref().map(|hold| hold.turn())
+    /// Whether this dispatch is parked on host asks and so holds its own process (EXEC-CONC-0): the process's other
+    /// messages wait until it resumes; every other process goes on.
+    pub fn holds_process(&self) -> bool {
+        self.asks_open
     }
 }
 
@@ -217,6 +261,21 @@ pub struct ResolveContinuation {
     pub(crate) store: Option<Box<StoreLeg>>,
     /// The boot seeds still to write before the resolve reads; `None` until taken (the seed barrier).
     pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
+}
+
+impl ResolveContinuation {
+    /// Whether the reply this resolve is parked on has landed (`true` when it is parked on none).
+    pub fn reply_ready(&self) -> bool {
+        self.store.as_ref().is_none_or(|leg| leg.driver.is_some() || leg.call.ready())
+    }
+
+    /// Run `wake` once the reply this resolve is parked on has landed, at once when it has or none is awaited: the kernel's wake for a resolve that awaited no host request.
+    pub fn when_reply_ready(&self, wake: Box<dyn FnOnce() + Send>) {
+        match self.store.as_ref().filter(|leg| leg.driver.is_none()) {
+            Some(leg) => leg.call.when_ready(wake),
+            None => wake(),
+        }
+    }
 }
 
 impl std::fmt::Debug for ResolveContinuation {

@@ -1,4 +1,4 @@
-// EXEC-DIST-9 on the embedded server (the JS hosts' kernel): a request naming a client runs in that client's session,
+// EXEC-DIST-19 on the embedded server (the JS hosts' kernel): a request naming a client runs in that client's session,
 // and the kernel frees a session once its live streams have all dropped and nothing of its own runs. Native twins:
 // the session tests of orbital-shell-rust `host::runtime`.
 
@@ -30,7 +30,7 @@ fn schema_json() -> serde_json::Value {
                         { "from": "idle", "to": "idle", "event": "ASK_LATER", "effects": [["call-service", "svc", "work", {}, { "key": "work", "emit": { "success": "WORKED" } }]] },
                         { "from": "idle", "to": "idle", "event": "WORKED", "effects": [] },
                         { "from": "idle", "to": "idle", "event": "READ_ENDED", "effects": [["program/inputs", { "ended": ["tab-a", "tab-b"] }, { "emit": { "success": "ENDED_READ" } }]] },
-                        { "from": "idle", "to": "idle", "event": "ENDED_READ", "effects": [["set", "@entity.seen", ["str/join", "@payload.result.ended", ","]]] }
+                        { "from": "idle", "to": "idle", "event": "ENDED_READ", "effects": [["set", "@entity.seen", ["str/join", "@payload.value.ended", ","]]] }
                     ] } }]
         }]
     })
@@ -83,7 +83,7 @@ fn exec_dist_9_a_session_is_freed_once_its_live_stream_drops_and_a_later_request
     assert!(server.close_session_stream(stream));
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "the quiet session was freed");
     let refused = server.start("Main", request("LOOK", "tab-a", None)).expect_err("an ended session refuses a request");
-    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(refused.code == "SESSION_ENDED", "{refused}");
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn exec_dist_9_a_session_whose_stream_never_opened_is_freed_once_quiet_past_the_
     past_the_expiry(&server);
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "freed past the expiry");
     let refused = server.start("Main", request("LOOK", "tab-a", None)).expect_err("an expired session refuses a request");
-    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(refused.code == "SESSION_ENDED", "{refused}");
 }
 
 #[test]
@@ -284,17 +284,17 @@ fn exec_dist_9_a_mount_reviving_a_session_that_held_no_state_runs_the_lifecycle_
 }
 
 #[test]
-fn exec_dist_9_a_request_waiting_for_the_lane_keeps_its_session() {
+fn exec_dist_9_a_request_waiting_for_its_process_keeps_its_session() {
     let server = EmbeddedServer::new(schema()).unwrap();
     mount_session(&server, "Main", "tab-a");
     mount_session(&server, "Main", "tab-b");
     let stream = server.open_session_stream("tab-a");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
-    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
-        panic!("tab-b's unkeyed call parks holding the lane");
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+        panic!("tab-a's unkeyed call parks holding its process");
     };
     let ServerProgress::Queued { ticket } = server.start("Main", request("LOOK", "tab-a", None)).unwrap() else {
-        panic!("tab-a's request waits for the lane");
+        panic!("tab-a's request waits for its process");
     };
     server.close_session_stream(stream);
     let replies = requests
@@ -302,7 +302,7 @@ fn exec_dist_9_a_request_waiting_for_the_lane_keeps_its_session() {
         .map(|p| IoReply { id: p.id, answer: IoAnswer::Service(Ok(orbital_core_base::value::Value::Null)) })
         .collect();
     done(server.resume(flight, replies).unwrap());
-    let (ran, progress) = server.next().expect("the lane is free");
+    let (ran, progress) = server.next().expect("the process is free");
     assert_eq!(ran, ticket);
     assert_eq!(name_in(&done(progress.expect("the waiting request kept its session"))), json!("app"));
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "freed once its waiting request ended");
@@ -380,7 +380,7 @@ fn g_cross_706_a_request_but_a_mount_for_a_session_this_kernel_never_saw_is_refu
     let server = EmbeddedServer::new(schema()).unwrap();
     let views = server.kernel().view_records_held();
     let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("a never-seen session refuses a request");
-    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(refused.code == "SESSION_ENDED", "{refused}");
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "the refused request made a frame");
     assert_eq!(server.kernel().view_records_held(), views, "the refused request made a view record");
     assert!(!server.kernel().trait_mounted("Editor"), "the refused request mounted a trait");
@@ -399,7 +399,7 @@ fn g_cross_706_a_live_stream_alone_does_not_set_up_a_session() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let _stream = server.open_session_stream("tab-a");
     let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("a reopened stream is no mount");
-    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(refused.code == "SESSION_ENDED", "{refused}");
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()));
 }
 
@@ -435,7 +435,7 @@ fn g_cross_706_control_a_session_freed_by_its_host_keeps_refusing_until_a_mount(
     done(server.start("Main", mount("tab-a", None)).unwrap());
     server.kernel().free_session("tab-a");
     let refused = server.start("Main", request("LOOK", "tab-a", None)).expect_err("an ended session refuses a request");
-    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(refused.code == "SESSION_ENDED", "{refused}");
     done(server.start("Main", mount("tab-a", Some("kept"))).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("kept"));
 }
@@ -445,7 +445,7 @@ fn g_cross_706_edge_another_clients_mount_sets_up_only_its_own_session() {
     let server = EmbeddedServer::new(schema()).unwrap();
     done(server.start("Main", mount("tab-b", None)).unwrap());
     let refused = server.start("Main", request("SET", "tab-a", Some("app"))).expect_err("tab-b's mount is not tab-a's");
-    assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+    assert!(refused.code == "SESSION_ENDED", "{refused}");
 }
 
 /// G-CROSS-706 (owner 2026-12-01): a never-seen session's request is refused every time until a mount sets it up.
@@ -454,7 +454,7 @@ fn g_cross_706_a_never_seen_session_keeps_refusing_until_a_mount_sets_it_up() {
     let server = EmbeddedServer::new(schema()).unwrap();
     for event in ["SET", "LOOK"] {
         let refused = server.start("Main", request(event, "tab-a", Some("app"))).expect_err("a never-seen session refuses a request");
-        assert!(refused.starts_with("SESSION_ENDED"), "{refused}");
+        assert!(refused.code == "SESSION_ENDED", "{refused}");
     }
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "a refused request made a frame");
     done(server.start("Main", mount("tab-a", None)).unwrap());
@@ -590,7 +590,7 @@ fn tab_a_reconnects_and_tab_b_is_served(ending: Option<Ending>) {
     match ending {
         Some(ending) => {
             let refused = first.expect_err("a request to the ended tab-a is refused");
-            assert!(refused.starts_with("SESSION_ENDED"), "{ending:?}: {refused}");
+            assert!(refused.code == "SESSION_ENDED", "{ending:?}: {refused}");
         }
         None => assert_eq!(name_in(&done(first.unwrap())), json!("app")),
     }
@@ -629,32 +629,28 @@ fn g_cross_686_control_a_tab_never_freed_is_served_mounts_again_and_another_tab_
     tab_a_reconnects_and_tab_b_is_served(None);
 }
 
-/// G-CROSS-686, EXEC-CONC-9a: a host's free of tab-a while tab-a's dispatch is parked holding the lane drops that dispatch
-/// with the lane: tab-a's queued request is refused, tab-b's queued request is served without waiting for tab-a's answer,
-/// the host's late answer to the dropped dispatch is refused and re-creates nothing, and tab-a's reconnecting mount runs.
+/// G-CROSS-686, EXEC-CONC-9a: a host's free of tab-a while tab-a's dispatch is parked holding its process drops that
+/// dispatch with the hold: tab-a's queued request is refused, tab-b's request is served at once without waiting for
+/// tab-a's answer (tab-b is another process), the host's late answer to the dropped dispatch is refused and re-creates
+/// nothing, and tab-a's reconnecting mount runs.
 #[test]
-fn g_cross_686_a_tab_freed_while_its_dispatch_holds_the_lane_drops_it_and_the_queued_tabs_are_answered() {
+fn g_cross_686_a_tab_freed_while_its_dispatch_holds_its_process_drops_it_and_the_other_tab_is_answered() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let _b_stream = tab_a_ended_beside_tab_b(&server, None);
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
-        panic!("tab-a's unkeyed call parks holding the lane");
+        panic!("tab-a's unkeyed call parks holding its process");
     };
     let ServerProgress::Queued { ticket: a_look } = server.start("Main", request("LOOK", "tab-a", None)).unwrap() else {
-        panic!("tab-a's request waits for the lane");
+        panic!("tab-a's request waits for its process");
     };
-    let ServerProgress::Queued { ticket: b_look } = server.start("Main", request("LOOK", "tab-b", None)).unwrap() else {
-        panic!("tab-b's request waits for the lane");
-    };
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-b", None)).unwrap())), json!("cli"), "tab-b waited for tab-a's parked dispatch");
     server.kernel().free_session("tab-a");
-    let (ran, a_refused) = server.next().expect("the ended tab-a's parked dispatch still holds the lane");
+    let (ran, a_refused) = server.next().expect("the ended tab-a's parked dispatch still holds its process");
     assert_eq!(ran, a_look);
     let a_refused = a_refused.expect_err("tab-a's queued request ran in its ended session");
-    assert!(a_refused.starts_with("SESSION_ENDED"), "{a_refused}");
-    let (ran, b_served) = server.next().expect("tab-b's queued request was not started");
-    assert_eq!(ran, b_look);
-    assert_eq!(name_in(&done(b_served.unwrap())), json!("cli"));
+    assert!(a_refused.code == "SESSION_ENDED", "{a_refused}");
     let late = server.resume(flight, answered(requests)).expect_err("the dropped dispatch's waiter was not answered with an error");
-    assert!(late.starts_with("SESSION_ENDED"), "{late}");
+    assert!(late.code == "SESSION_ENDED", "{late}");
     assert!(!server.kernel().frame_sessions().contains(&"tab-a".to_string()), "the dropped dispatch re-created tab-a's frame");
     assert_eq!(server.in_flight(), 0);
     let _a_stream = server.open_session_stream("tab-a");
@@ -664,45 +660,42 @@ fn g_cross_686_a_tab_freed_while_its_dispatch_holds_the_lane_drops_it_and_the_qu
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-b", None)).unwrap())), json!("again"), "tab-b was not served after tab-a's reconnect");
 }
 
-/// Control: with no free, tab-a's parked dispatch keeps the lane until its answer; then both queued requests run in order.
+/// Control: with no free, tab-a's parked dispatch keeps its process until its answer, and tab-b is served meanwhile; then
+/// tab-a's queued request runs.
 #[test]
-fn g_cross_686_control_a_parked_dispatch_of_a_live_tab_keeps_the_lane_until_answered() {
+fn g_cross_686_control_a_parked_dispatch_of_a_live_tab_keeps_its_process_until_answered() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let _b_stream = tab_a_ended_beside_tab_b(&server, None);
     let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
-        panic!("tab-a's unkeyed call parks holding the lane");
+        panic!("tab-a's unkeyed call parks holding its process");
     };
     let ServerProgress::Queued { ticket: a_look } = server.start("Main", request("LOOK", "tab-a", None)).unwrap() else {
-        panic!("tab-a's request waits for the lane");
+        panic!("tab-a's request waits for its process");
     };
-    let ServerProgress::Queued { ticket: b_look } = server.start("Main", request("LOOK", "tab-b", None)).unwrap() else {
-        panic!("tab-b's request waits for the lane");
-    };
-    assert!(server.next().is_none(), "a request started while a live tab's dispatch held the lane");
+    assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-b", None)).unwrap())), json!("cli"), "tab-b waited for tab-a's parked dispatch");
+    assert!(server.next().is_none(), "a request of tab-a started while its own dispatch was parked");
     done(server.resume(flight, answered(requests)).unwrap());
     let (ran, a_served) = server.next().expect("tab-a's queued request");
     assert_eq!((ran, name_in(&done(a_served.unwrap()))), (a_look, json!("app")));
-    let (ran, b_served) = server.next().expect("tab-b's queued request");
-    assert_eq!((ran, name_in(&done(b_served.unwrap()))), (b_look, json!("cli")));
 }
 
-/// A mount queued behind the lane when its session ended revives the session when it starts, and its mount is recorded
-/// again, since the end released the one recorded when it arrived (EXEC-DIST-9, EXEC-TICK-4).
+/// A mount queued behind its process's parked dispatch when its session ended revives the session when it starts, and its
+/// mount is recorded again, since the end released the one recorded when it arrived (EXEC-DIST-9, EXEC-TICK-4).
 #[test]
 fn g_cross_686_a_mount_queued_before_its_session_ended_revives_it_when_it_starts() {
     let server = EmbeddedServer::new(schema()).unwrap();
     mount_session(&server, "Main", "tab-b");
     done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
-    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
-        panic!("tab-b's unkeyed call parks holding the lane");
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+        panic!("tab-a's unkeyed call parks holding its process");
     };
     let ServerProgress::Queued { ticket } = server.start("Main", mount("tab-a", None)).unwrap() else {
-        panic!("tab-a's mount waits for the lane");
+        panic!("tab-a's mount waits for its process");
     };
     server.kernel().free_session("tab-a");
-    assert!(!server.kernel().trait_mounted("Editor"), "control: the end released tab-a's mounts");
-    done(server.resume(flight, answered(requests)).unwrap());
+    assert!(server.resume(flight, answered(requests)).is_err(), "the dropped dispatch's late answer was not refused");
+    assert!(!server.kernel().trait_mounted("Editor"), "control: the end, queued behind the parked dispatch's hold, ran once the server dropped it and released tab-a's mounts");
     let (ran, mounted) = server.next().expect("tab-a's queued mount");
     assert_eq!(ran, ticket);
     assert_eq!(mounted_name(&done(mounted.expect("the queued mount revives its ended session"))), json!("fresh"));
@@ -712,22 +705,171 @@ fn g_cross_686_a_mount_queued_before_its_session_ended_revives_it_when_it_starts
     assert!(done(server.start("Main", request("LOOK", "tab-b", None)).unwrap()).success, "tab-b was not served");
 }
 
-/// Control: a mount queued behind the lane for a live session starts as it was admitted.
+/// Control: a mount queued behind its process's parked dispatch for a live session starts as it was admitted.
 #[test]
 fn g_cross_686_control_a_mount_queued_for_a_live_session_starts_as_admitted() {
     let server = EmbeddedServer::new(schema()).unwrap();
     mount_session(&server, "Main", "tab-b");
     done(server.start("Main", mount("tab-a", None)).unwrap());
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
-    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
-        panic!("tab-b's unkeyed call parks holding the lane");
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-a", None)).unwrap() else {
+        panic!("tab-a's unkeyed call parks holding its process");
     };
     let ServerProgress::Queued { ticket } = server.start("Main", mount("tab-a", None)).unwrap() else {
-        panic!("tab-a's mount waits for the lane");
+        panic!("tab-a's mount waits for its process");
     };
     done(server.resume(flight, answered(requests)).unwrap());
     let (ran, mounted) = server.next().expect("tab-a's queued mount");
     assert_eq!(ran, ticket);
     assert_eq!(mounted_name(&done(mounted.unwrap())), json!("fresh"));
     assert!(server.kernel().trait_mounted("Editor"));
+}
+
+/// EXEC-CONC-2, one scheduler: the rest of a dispatch parked on a host answer is a process ready to run, and it runs before
+/// a request that has not started, whichever arrived first. tab-b's parked dispatch holds its process, a request of tab-b
+/// queues behind it, then tab-b's keyed answer arrives.
+#[test]
+fn exec_conc_2_a_resume_runs_before_a_later_start() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-b");
+    let ServerProgress::Await { flight: keyed, requests: keyed_requests } = server.start("Main", request("ASK_LATER", "tab-b", None)).unwrap() else {
+        panic!("the keyed call asks the host");
+    };
+    let ServerProgress::Await { flight: holder, requests: holder_requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
+        panic!("tab-b's unkeyed call parks holding its process");
+    };
+    let ServerProgress::Queued { ticket: start } = server.start("Main", request("LOOK", "tab-b", None)).unwrap() else {
+        panic!("the request waits for its process");
+    };
+    let deferred = keyed_requests.into_iter().map(|p| IoReply { id: p.id, answer: IoAnswer::ServiceDeferred }).collect();
+    let ServerProgress::Queued { ticket: resume } = server.resume(keyed, deferred).unwrap() else {
+        panic!("the keyed answer waits for its process");
+    };
+    done(server.resume(holder, answered(holder_requests)).unwrap());
+    let (ran, first) = server.next().expect("the resume waits");
+    assert_eq!(ran, resume, "the later start ran before the resume of a parked dispatch");
+    done(first.unwrap());
+    let (ran, second) = server.next().expect("the start waits");
+    assert_eq!(ran, start);
+    done(second.unwrap());
+    assert!(server.next().is_none());
+}
+
+/// Control: two starts queued behind their process's parked dispatch run in arrival order.
+#[test]
+fn exec_conc_2_control_two_starts_run_in_arrival_order() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-b");
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("ASK", "tab-b", None)).unwrap() else {
+        panic!("tab-b's unkeyed call parks holding its process");
+    };
+    let ServerProgress::Queued { ticket: first } = server.start("Main", request("LOOK", "tab-b", None)).unwrap() else {
+        panic!("the request waits for its process");
+    };
+    let ServerProgress::Queued { ticket: second } = server.start("Main", request("LOOK", "tab-b", None)).unwrap() else {
+        panic!("the request waits for its process");
+    };
+    done(server.resume(flight, answered(requests)).unwrap());
+    assert_eq!(server.next().map(|(ticket, _)| ticket), Some(first));
+    assert_eq!(server.next().map(|(ticket, _)| ticket), Some(second));
+}
+
+fn crossing_schema() -> OrbitalSchema {
+    crossing_schema_calling(json!([["call-service", "svc", "work", {}]]))
+}
+
+fn crossing_schema_calling(line_effects: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&json!({ "name": "crossings", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "sent" }], "transitions": [
+                  { "from": "idle", "to": "sent", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
+            { "name": "Line", "linkedEntity": "Job",
+              "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
+                  { "from": "idle", "to": "done", "event": "WORK", "effects": line_effects }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+/// S8: a dispatch whose crossing reaches a row that asks the host without a key is parked on that ask; the host gets
+/// `Await` with the row's requests, and its answer ends the dispatch whole. Never the internal self-wait error of a drain
+/// that goes idle while a process waits on the host.
+#[test]
+fn exec_conc_2_a_crossing_whose_callee_asks_the_host_hands_the_host_its_requests() {
+    let server = EmbeddedServer::new(crossing_schema()).unwrap();
+    mount_session(&server, "Work", "tab-a");
+    let go = EventRequest {
+        event: "GO".to_string(),
+        target_trait: Some("Desk".to_string()),
+        client_id: Some("tab-a".to_string()),
+        payload: Some(from_json_value(&json!({ "key": "k1" })).unwrap()),
+        ..Default::default()
+    };
+    let ServerProgress::Await { flight, requests } = server.start("Work", go).expect("the callee's ask is not a self-wait error") else {
+        panic!("the row's unkeyed call asks the host");
+    };
+    assert_eq!(requests.len(), 1, "the host is handed the row's one request");
+    let ServerProgress::Done(response) = server.resume(flight, answered(requests)).unwrap() else {
+        panic!("the answer ends the dispatch");
+    };
+    assert!(response.success);
+    assert_eq!(server.kernel().get_state("Line", Some("k1")).map(|state| state.current_state).as_deref(), Some("done"));
+}
+
+/// Control: a crossing whose callee asks the host nothing ends in the one `start`.
+#[test]
+fn exec_conc_2_control_a_crossing_whose_callee_asks_nothing_completes_in_one_start() {
+    let server = EmbeddedServer::new(crossing_schema_calling(json!([]))).unwrap();
+    mount_session(&server, "Work", "tab-a");
+    let go = EventRequest {
+        event: "GO".to_string(),
+        target_trait: Some("Desk".to_string()),
+        client_id: Some("tab-a".to_string()),
+        payload: Some(from_json_value(&json!({ "key": "k1" })).unwrap()),
+        ..Default::default()
+    };
+    let ServerProgress::Done(response) = server.start("Work", go).unwrap() else {
+        panic!("a callee that asks nothing ends the dispatch in one start");
+    };
+    assert!(response.success);
+    assert_eq!(server.kernel().get_state("Line", Some("k1")).map(|state| state.current_state).as_deref(), Some("done"));
+}
+
+fn drafts_ref() -> orbital_core_base::row_set::RowSetRef {
+    from_json_value(&json!({
+        "entityType": "Draft", "ids": [], "total": 0,
+        "query": { "filter": { "kind": "compare", "field": "name", "op": "==", "value": "x" } }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn exec_dist_19_a_row_resolve_for_an_ended_session_is_refused_session_ended_409() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    let stream = server.open_session_stream("tab-a");
+    assert!(server.close_session_stream(stream));
+    let refused = server.resolve_rows(&drafts_ref(), Some("tab-a")).expect_err("an ended session refuses a row resolve");
+    assert!((refused.code, refused.status) == ("SESSION_ENDED", 409), "{refused}");
+}
+
+#[test]
+fn exec_dist_19_control_a_row_resolve_for_a_live_session_is_answered() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    let _stream = server.open_session_stream("tab-a");
+    assert!(server.resolve_rows(&drafts_ref(), Some("tab-a")).is_ok());
+}
+
+#[test]
+fn exec_dist_19_a_reserved_client_id_is_refused_invalid_request_400() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let refused = server.start("Main", request("LOOK", "$program", None)).expect_err("the program session is no client's");
+    assert!((refused.code, refused.status) == ("INVALID_REQUEST", 400), "{refused}");
+    let refused = server.resolve_rows(&drafts_ref(), Some("$program")).expect_err("the program session is no client's");
+    assert!((refused.code, refused.status) == ("INVALID_REQUEST", 400), "{refused}");
 }

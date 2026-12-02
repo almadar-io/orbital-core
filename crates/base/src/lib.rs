@@ -39,7 +39,9 @@ pub mod schema;
 pub mod slots;
 #[path = "program/stamp.rs"]
 pub mod stamp;
+pub mod failure;
 pub mod read_set;
+pub mod session_key;
 #[path = "program/signature/mod.rs"]
 pub mod signature;
 

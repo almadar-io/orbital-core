@@ -62,7 +62,7 @@ pub(super) fn answer(op: OsOp, args: &[Value], _key: Option<&str>, _site: Option
 }
 
 /// `ffi/call` under a completion route: the grant is checked now and the foreign call runs on a thread of its own, so
-/// a call that blocks holds the thread and not the lane.
+/// a call that blocks holds the thread and not its process.
 pub(super) fn later(op: OsOp, args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
     #[cfg(feature = "ffi")]
     {

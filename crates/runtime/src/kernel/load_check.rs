@@ -344,13 +344,17 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// A `let`'s `[[name, value], …]`: each value is an expression (the step's and `LetOp`'s one reading).
+    /// A `let`'s `[[name, value], …]`: each value is an expression (the step's and `LetOp`'s one reading). A binding
+    /// that is not a `[name, value]` or `[name, value, shape]` pair, such as the flat `let [name value]`, is refused.
     fn binding_pairs(&mut self, bindings: &'a [SExpression]) {
         self.within(Seg::Index(1), |walk| {
             for (index, binding) in bindings.iter().enumerate() {
-                if let Some(value) = binding.as_array().and_then(|pair| pair.get(1)) {
-                    walk.within(Seg::Index(index), |walk| walk.within(Seg::Index(1), |walk| walk.expr(value)));
-                }
+                walk.within(Seg::Index(index), |walk| match binding.as_array().map(|pair| pair.as_slice()) {
+                    Some([SExpression::String(_), value]) | Some([SExpression::String(_), value, SExpression::String(_)]) => {
+                        walk.within(Seg::Index(1), |walk| walk.expr(value));
+                    }
+                    _ => walk.find(EFFECT_UNPARSEABLE, "a `let` binding is a `[name, value]` pair inside the bindings list (`let [[name value]] body`); this one is not".to_string()),
+                });
             }
         });
     }
@@ -418,15 +422,14 @@ impl<'a> Walk<'a> {
             return;
         }
         let dispatched = get_operator(op);
-        if let Some(kind) = &dispatched {
-            if let Some(bound) = arg_types::declared_signature(kind).and_then(|signature| signature.arity_breach(operands.len())) {
-                let side = if operands.len() < bound { "at least" } else { "at most" };
-                self.find(ARITY, format!("`{op}` takes {side} {bound} operand(s); this call has {}", operands.len()));
-            }
-        }
         let declared = orbital_core_base::language::registry::try_get_operator(op);
+        let signature = dispatched.as_ref().and_then(arg_types::declared_signature).or_else(|| declared.map(Signature::of));
+        if let Some(bound) = signature.and_then(|signature| signature.arity_breach(operands)) {
+            let side = if operands.len() < bound { "at least" } else { "at most" };
+            self.find(ARITY, format!("`{op}` takes {side} {bound} operand(s); this call has {}", operands.len()));
+        }
         if dispatched.is_none() && declared.is_none() {
-            let unknown = self.table && !orbital_core_base::effect_types::is_known_effect_name(op);
+            let unknown = self.table && !orbital_core_base::effect_types::is_known_head(op);
             match effect {
                 Some(true) if unknown => {
                     self.find(HEAD_UNKNOWN, format!("`{op}` is no operator or effect the installed operator table declares"));
@@ -445,7 +448,6 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        let signature = declared.map(Signature::of);
         let last = operands.len().wrapping_sub(1);
         for (index, operand) in operands.iter().enumerate() {
             self.within(Seg::Index(index + 1), |walk| match operand {

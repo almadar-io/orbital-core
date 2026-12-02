@@ -224,45 +224,30 @@ fn a_bound_entitys_instances_are_seeded_through_its_driver_never_dropped() {
     assert!(mirrored_batches(&unseeded).is_empty(), "{unseeded:?}");
 }
 
-// The seed batch is a barrier: under the one dispatch lane (EXEC-CONC-0) a dispatch started while another's seed
-// leg is parked on the host waits for that dispatch to commit, so it never steps before the seed landed.
+// The seed batch is a barrier: a dispatch writes each unlanded seed before its first step (EXEC-STORE-4). A raw host start
+// holds its process until it ends and a second is refused busy (EXEC-CONC-1), so no dispatch steps while another's seed is
+// still being written; the next one finds it landed and writes it no more.
 #[test]
-fn a_dispatch_started_while_the_seed_is_in_flight_writes_the_seed_before_its_first_step() {
-    use orbital_core_runtime::resumable::Progress;
-    let kernel = Arc::new(RuntimeKernel::new(
+fn a_dispatch_writes_the_seed_before_its_first_step_and_a_later_one_finds_it_landed() {
+    let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
         Default::default(),
-    ));
+    )
+    .shared();
     kernel.register_schema(store_program_seeded(true, true)).unwrap();
     let payload = || -> Value { from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap() };
-    let first = kernel.start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
-    let seed_asks = match &first {
-        Progress::Await { requests, .. } => requests
-            .iter()
-            .filter(|r| matches!(&r.request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Mirror"))
-            .count(),
-        Progress::Done(_) => 0,
-    };
-    assert_eq!(seed_asks, 1, "{first:?}");
     let host_rows = Arc::new(InMemoryEntityCache::new());
-    let (tx, rx) = std::sync::mpsc::channel();
-    let second = std::thread::spawn({
-        let (kernel, host_rows) = (kernel.clone(), host_rows.clone());
-        move || {
-            let progress = kernel.start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
-            tx.send(()).unwrap();
-            let asked = std::sync::Mutex::new(Vec::new());
-            let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-                asked.lock().unwrap().push(request.clone());
-                BlockingHost { source: host_rows.as_ref(), service: None, substrate: None }.answer(request)
-            })
-            .unwrap();
-            (outcomes, asked.into_inner().unwrap())
-        }
-    });
-    assert!(rx.recv_timeout(std::time::Duration::from_millis(250)).is_err(), "the second dispatch stepped while the seed was in flight");
-    let host = |request: &IoRequest| BlockingHost { source: host_rows.as_ref(), service: None, substrate: None }.answer(request);
+    let run = || {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let progress = kernel.start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
+        let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: host_rows.as_ref(), service: None, substrate: None }.answer(request)
+        })
+        .unwrap();
+        (outcomes, asked.into_inner().unwrap())
+    };
     let seen = |outcomes: &orbital_core_runtime::resumable::DispatchOutcomes| {
         EventResponse::from_process_results(outcomes, "Desk", "LOOK")
             .effect_results
@@ -270,9 +255,9 @@ fn a_dispatch_started_while_the_seed_is_in_flight_writes_the_seed_before_its_fir
             .flatten()
             .any(|r| serde_json::to_value(r).unwrap()["target"] == "SEEN")
     };
-    let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, first, &host).unwrap();
-    assert!(seen(&outcomes));
-    let (outcomes, asked) = second.join().unwrap();
+    let (outcomes, _) = run();
+    assert!(seen(&outcomes), "the first dispatch's step read the seeded row");
+    let (outcomes, asked) = run();
     assert!(seen(&outcomes));
     assert!(mirrored_batches(&asked).is_empty(), "a landed seed is written once: {asked:?}");
 }
@@ -297,6 +282,11 @@ fn resolve_t1_in(program: OrbitalSchema, bound: bool) -> Result<orbital_core_run
         match progress {
             ResolveProgress::Done(page) => return Ok(page),
             ResolveProgress::Await { continuation, requests } => {
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                    wait.recv().map_err(|e| e.to_string())?;
+                }
                 let replies = requests
                     .iter()
                     .map(|p| {
@@ -839,4 +829,91 @@ fn a_driver_that_reads_a_host_file_before_replying_answers_the_fetch() {
     assert!(seen.iter().any(|r| r["effect"] == "emit" && r["target"] == "SEEN"), "{seen:?}");
     let control = store_run(true, "LOOK", "t1");
     assert!(control.iter().any(|r| r["effect"] == "emit" && r["target"] == "SEEN"), "control: a driver that replies at once: {control:?}");
+}
+
+struct PanicOnMirror {
+    inner: InMemoryEntityCache,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl PanicOnMirror {
+    fn trip(&self, entity_type: &str) {
+        if entity_type == "Mirror" && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("the source's read panicked");
+        }
+    }
+}
+
+impl EntitySource for PanicOnMirror {
+    fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
+        self.trip(entity_type);
+        self.inner.read(entity_type, id)
+    }
+    fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+        self.inner.write(entity_type, id, data)
+    }
+    fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+        self.inner.create(entity_type, data)
+    }
+    fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+        self.inner.delete(entity_type, id)
+    }
+    fn clear(&self) {
+        self.inner.clear()
+    }
+    fn count(&self) -> usize {
+        self.inner.count()
+    }
+    fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+        self.trip(entity_type);
+        self.inner.list(entity_type)
+    }
+}
+
+// A host's source answers every ask a driver makes outside a step (the kernel reads no source itself): a source read that
+// panics ends on the host's own thread, the resolve it was answering is dropped with its continuation, and the kernel goes on
+// to serve the next request.
+#[test]
+fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_request() {
+    use orbital_core_runtime::resumable::{IoReply, ResolveProgress};
+    let source = Arc::new(PanicOnMirror { inner: InMemoryEntityCache::new(), armed: std::sync::atomic::AtomicBool::new(true) });
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(store_program(true)).unwrap();
+    let reference: orbital_core_base::row_set::RowSetRef = from_json_value(&(serde_json::json!({ "entityType": "Ticket", "ids": ["t1"], "total": 1, "query": {} }))).unwrap();
+    let host = |request: &IoRequest| BlockingHost { source: source.as_ref(), service: None, substrate: None }.answer(request);
+    let mut progress = kernel.start_resolve_rows(&reference, None).unwrap();
+    let panicked = loop {
+        match progress {
+            ResolveProgress::Done(page) => panic!("the resolve ended without asking the host's source: {page:?}"),
+            ResolveProgress::Await { continuation, requests } if requests.is_empty() => {
+                let (landed, wait) = std::sync::mpsc::channel();
+                continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                wait.recv().unwrap();
+                progress = kernel.resume_resolve_rows(continuation, Vec::new()).unwrap();
+            }
+            ResolveProgress::Await { continuation, requests } => {
+                let panicked = requests.iter().any(|ask| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host(&ask.request))).is_err());
+                drop(continuation);
+                break panicked;
+            }
+        }
+    };
+    assert!(panicked, "the driver's Mirror read reaches the host's source, which panics there");
+    source.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut progress = kernel.start_resolve_rows(&reference, None).expect("control: the kernel serves the next request");
+    let page = loop {
+        match progress {
+            ResolveProgress::Done(page) => break page,
+            ResolveProgress::Await { continuation, requests } => {
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                    wait.recv().unwrap();
+                }
+                let replies = requests.iter().map(|ask| IoReply { id: ask.id, answer: host(&ask.request) }).collect();
+                progress = kernel.resume_resolve_rows(continuation, replies).unwrap();
+            }
+        }
+    };
+    assert_eq!(page.rows.len(), 1, "{page:?}");
 }

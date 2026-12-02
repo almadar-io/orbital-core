@@ -27,6 +27,7 @@ use crate::ir::types::{OirField, OirType};
 use crate::language::registry::{
     EmbeddedOperator, EmbeddedOperatorParam, OperatorTypeRef, OperatorTypeRefKind,
 };
+use crate::schema::sexpr::SExpression;
 use crate::type_compat::{oir_type_kind, sub};
 
 /// The slot of a run-time tuple whose value is null: it is absent, so it passes its declared type and binds nothing.
@@ -293,6 +294,7 @@ pub struct Signature<'a> {
     required: usize,
     most: Option<usize>,
     unbounded: bool,
+    effect: bool,
     checks: bool,
     returns: &'a OperatorTypeRef,
     semantics: Option<&'a str>,
@@ -305,6 +307,7 @@ impl<'a> Signature<'a> {
             required: op.min_arity as usize,
             most: op.max_arity.map(|m| m as usize),
             unbounded: op.max_arity.is_none(),
+            effect: op.has_side_effects || op.host.is_some(),
             checks: op.params.iter().any(|p| checks(&p.ty)),
             returns: &op.return_type,
             semantics: op.return_semantics.as_deref(),
@@ -320,12 +323,16 @@ impl<'a> Signature<'a> {
         !placeholder && self.formal(index).is_some_and(|ty| !ty.admits_null())
     }
 
-    /// The declared arity a call of `count` arguments breaks: the bound it falls outside of, or `None` when it fits.
-    pub fn arity_breach(&self, count: usize) -> Option<usize> {
+    /// The declared arity a call breaks: the bound it falls outside of, or `None` when it fits. An effect's trailing
+    /// options record is never an operand: it counts toward the least, not toward the most.
+    pub fn arity_breach(&self, operands: &[SExpression]) -> Option<usize> {
+        let count = operands.len();
         if count < self.required {
             return Some(self.required);
         }
-        self.most.filter(|most| count > *most)
+        let options = self.effect && matches!(operands.last(), Some(SExpression::Object(_)));
+        let counted = count - usize::from(options);
+        self.most.filter(|most| counted > *most)
     }
 
     /// The declared type of the argument at `index`: its own parameter, or the rest parameter past the last.

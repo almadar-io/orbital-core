@@ -622,10 +622,20 @@ impl RenderItemLambda<'_> {
     }
 
     fn eval_expr(&self, node: &Value, ctx: &BindingContext, item: &Value, index: &Value) -> Value {
-        SExpression::try_from(node.clone())
-            .ok()
-            .and_then(|expr| Evaluator::new().evaluate(&expr, ctx).ok())
-            .unwrap_or_else(|| self.structural(node, item, index))
+        let Ok(expr) = SExpression::try_from(node.clone()) else {
+            return self.structural(node, item, index);
+        };
+        match Evaluator::new().evaluate(&expr, ctx) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!(
+                    target: "almadar::client",
+                    expression = ?node, error = %error,
+                    "a row expression failed to evaluate; its structural render stands in",
+                );
+                self.structural(node, item, index)
+            }
+        }
     }
 }
 
@@ -1059,28 +1069,6 @@ pub fn inject_entity_data(pattern: &mut Value, entity_type: &str, data: &[Value]
     }
 }
 
-/// Build a payload object from form data
-pub fn build_form_payload(form_data: &HashMap<String, String>) -> Value {
-    let mut payload = ValueMap::default();
-
-    for (key, value) in form_data {
-        // Try to parse as number or boolean
-        let parsed_value = if value == "true" {
-            Value::Bool(true)
-        } else if value == "false" {
-            Value::Bool(false)
-        } else if let Ok(num) = value.parse::<f64>() {
-            Value::Number(num)
-        } else {
-            Value::string(value.clone())
-        };
-
-        payload.insert(key.clone().into(), parsed_value);
-    }
-
-    Value::object(payload)
-}
-
 /// Convert serde_json::Value to crate::Value
 pub fn from_json(json: serde_json::Value) -> Value {
     match json {
@@ -1460,21 +1448,6 @@ mod tests {
         assert_eq!(get_color_or(&props, "stroke", "#5B8DB8"), "#965AC8");
         assert_eq!(get_color_or(&props, "bad", "#5B8DB8"), "#5B8DB8");
         assert_eq!(get_color_or(&props, "missing", "#5B8DB8"), "#5B8DB8");
-    }
-
-    #[test]
-    fn test_build_form_payload() {
-        let mut form_data = HashMap::new();
-        form_data.insert("name".to_string(), "Alice".to_string());
-        form_data.insert("age".to_string(), "30".to_string());
-        form_data.insert("active".to_string(), "true".to_string());
-
-        let payload = build_form_payload(&form_data);
-        let obj = payload.as_object().unwrap();
-
-        assert_eq!(obj.get("name"), Some(&Value::string("Alice")));
-        assert_eq!(obj.get("age"), Some(&Value::Number(30.0)));
-        assert_eq!(obj.get("active"), Some(&Value::Bool(true)));
     }
 
     #[test]

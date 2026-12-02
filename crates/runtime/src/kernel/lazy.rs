@@ -1,6 +1,7 @@
 //! Lazy orbitals (EXEC-LOAD-2): a stub per `uses lazy` orbital, loaded by the first request or event that reaches it.
 
 use super::*;
+use super::call::CallSlot;
 use orbital_core_base::schema::types::LazyPage;
 
 /// A lazy orbital's program as its host read it: the resolved schema, which carries its own messages.
@@ -47,30 +48,44 @@ struct Stub {
     traits: Vec<orbital_core_base::schema::types::LazyTrait>,
 }
 
-/// One kernel's claim on loading an orbital; dropping it lets the kernels waiting for that orbital look again.
+impl Stub {
+    /// The route patterns this orbital's pages declare, protocol endpoints left out.
+    fn route_patterns(&self) -> impl Iterator<Item = &str> {
+        self.pages.iter().filter(|(_, protocol)| protocol.is_none()).map(|(path, _)| path.as_str())
+    }
+}
+
+/// One kernel's claim on loading an orbital; dropping it fills the load's reply slot, which the kernels waiting for that orbital are parked on.
 pub(super) struct Loading<'a> {
     lazy: &'a LazyOrbitals,
     orbital: String,
+    slot: Arc<CallSlot<()>>,
 }
 
 impl Drop for Loading<'_> {
     fn drop(&mut self) {
         self.lazy.loading.lock().remove(&self.orbital);
-        self.lazy.loaded.notify_all();
+        self.slot.fill(Ok(()));
     }
 }
 
 impl LazyOrbitals {
-    /// Wait until no kernel is loading `orbital`, then claim it.
+    /// Claim `orbital`'s load; while another kernel sharing this registry loads it, wait on that load's reply slot and look again.
     fn claim(&self, orbital: &str) -> Loading<'_> {
-        let mut loading = self.loading.lock();
-        let mut blocked = None;
-        while loading.contains(orbital) {
-            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(super::scheduler::BlockKind::LazyLoad));
-            self.loaded.wait(&mut loading);
+        loop {
+            let slot = {
+                let mut loading = self.loading.lock();
+                match loading.get(orbital) {
+                    Some(open) => Arc::clone(open),
+                    None => {
+                        let slot = Arc::new(CallSlot::new(format!("lazy-load {orbital}"), None));
+                        loading.insert(orbital.to_string(), Arc::clone(&slot));
+                        return Loading { lazy: self, orbital: orbital.to_string(), slot };
+                    }
+                }
+            };
+            slot.wait_landed();
         }
-        loading.insert(orbital.to_string());
-        Loading { lazy: self, orbital: orbital.to_string() }
     }
 }
 
@@ -83,10 +98,9 @@ pub(super) struct LazyOrbitals {
     source: RwLock<Option<Arc<dyn LazySource>>>,
     observer: RwLock<Option<Arc<LazyObserver>>>,
     pending: RwLock<Vec<Stub>>,
-    /// The orbitals being loaded now: a second kernel that needs one waits for the first to finish (as Erlang's
-    /// `code:ensure_loaded` lets one process load a module while the others wait).
-    loading: orbital_core_base::sync::Mutex<std::collections::HashSet<String>>,
-    loaded: orbital_core_base::sync::Condvar,
+    /// The orbitals being loaded now, each with its reply slot: an owner kernel sharing this registry that needs one waits on that slot
+    /// (as Erlang's `code:ensure_loaded` lets one process load a module while the others wait). A fork has its own registry and copy.
+    loading: orbital_core_base::sync::Mutex<std::collections::HashMap<String, Arc<CallSlot<()>>>>,
 }
 
 fn joined(importer_file: &str, orb_ref: &str) -> String {
@@ -103,7 +117,6 @@ impl LazyOrbitals {
             observer: RwLock::new(self.observer.read().clone()),
             pending: RwLock::new(self.pending.read().clone()),
             loading: Default::default(),
-            loaded: Default::default(),
         }
     }
 
@@ -234,11 +247,10 @@ impl RuntimeKernel {
             .iter()
             .find(|s| !s.listeners_registered && s.schema == schema)
         {
-            Some(stub) => Err(KernelError::Internal(format!(
-                "program '{schema}': lazy orbital `{}` follows `{}`, which the program does not hold",
-                stub.orbital,
-                stub.after.as_deref().unwrap_or("")
-            ))),
+            Some(stub) => Err(KernelError::LazyLoad {
+                orbital: stub.orbital.clone(),
+                reason: format!("program '{schema}': it follows `{}`, which the program does not hold", stub.after.as_deref().unwrap_or("")),
+            }),
             None => Ok(()),
         }
     }
@@ -367,25 +379,17 @@ impl RuntimeKernel {
         }
     }
 
-    /// Load every pending lazy orbital with a route page matching `route_path`.
-    /// Open `route_path`: load the pending lazy orbitals with a route page matching it, so [`Self::route_mounts`] lists their traits.
+    /// Open `route_path`: load the pending lazy orbitals that declare the route page it resolves to, the most specific
+    /// pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3), so [`Self::route_mounts`] lists their traits.
     pub fn ensure_route_loaded(&self, route_path: &str) -> Result<(), KernelError> {
-        let owners: Vec<String> = self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .filter(|s| {
-                s.pages.iter().any(|(path, protocol)| {
-                    protocol.is_none()
-                        && orbital_core_base::route::path_matches_pattern(route_path, path)
-                })
-            })
-            .map(|s| s.orbital.clone())
-            .collect();
-        owners
-            .iter()
-            .try_for_each(|orbital| self.ensure_orbital_loaded(orbital))
+        let loaded = self.route_patterns();
+        let owners: Vec<String> = {
+            let pending = self.lazy.pending.read();
+            let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
+            let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns) else { return Ok(()) };
+            pending.iter().filter(|s| s.route_patterns().any(|path| path == best)).map(|s| s.orbital.clone()).collect()
+        };
+        owners.iter().try_for_each(|orbital| self.ensure_orbital_loaded(orbital))
     }
 
     /// Drop the stubs `schema` resolves: its orbitals are registered now.
@@ -557,6 +561,33 @@ mod tests {
             "Hear handles no lifecycle event, so it is not seeded"
         );
         assert!(kernel.trait_snapshot(None).contains_key("Hear"));
+    }
+
+    #[test]
+    fn a_route_loads_only_the_lazy_orbital_whose_page_is_its_most_specific_match() {
+        let source = files(false, false);
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig::default(),
+        );
+        kernel.set_lazy_source(source.clone());
+        let main = orbital(
+            "Main",
+            "Note",
+            emitter(),
+            serde_json::json!([{ "name": "Fresh", "path": "/items/new", "traits": [{ "ref": "Emitter" }] }]),
+        );
+        let lazy_pages = serde_json::json!([{
+            "path": "/items/:id", "orbital": "Late", "orbRef": "lazy/Late.orb",
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD" }], "backgroundTicks": false }]
+        }]);
+        kernel.register_schema(program(vec![main], lazy_pages)).unwrap();
+        kernel.ensure_route_loaded("/items/new").unwrap();
+        assert_eq!(source.reads.load(Ordering::SeqCst), 0, "the loaded /items/new page is the more specific match: the lazy /items/:id stays unloaded");
+        assert_eq!(kernel.lazy_pending(), ["Late"]);
+        kernel.ensure_route_loaded("/items/7").unwrap();
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1, "control: a route only the lazy page matches loads it");
     }
 
     #[test]
@@ -820,6 +851,44 @@ mod tests {
             .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
             .unwrap();
         assert_eq!(fan_out(&fork), fan_out(&parent));
+    }
+
+    struct Named(&'static str);
+
+    impl LazySource for Named {
+        fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+            let mut schema = late_program(false);
+            schema.name = self.0.into();
+            Ok(LazyProgram { schema })
+        }
+    }
+
+    #[test]
+    fn a_lazy_file_named_like_the_host_program_is_refused_and_the_hosts_pages_stay() {
+        let kernel = kernel_with(None, false);
+        kernel.set_lazy_source(Arc::new(Named("App")));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(false))).unwrap();
+        let refused = kernel.ensure_orbital_loaded("Late").unwrap_err();
+        assert!(matches!(refused, KernelError::LazyLoad { .. }), "{refused}");
+        let text = refused.to_string();
+        assert!(text.contains("App") && text.contains("Late"), "{text}");
+        let host = kernel.registered_schema("App").unwrap();
+        assert_eq!(host.orbitals.len(), 1);
+        assert_eq!(host.orbitals[0].name, "Main");
+    }
+
+    #[test]
+    fn a_lazy_file_with_its_own_name_loads_and_the_host_registering_again_replaces_itself() {
+        let kernel = kernel_with(None, false);
+        kernel.set_lazy_source(Arc::new(Named("Late")));
+        let main = || orbital("Main", "Note", emitter(), serde_json::json!([]));
+        kernel.register_schema(program(vec![main()], late_page(false))).unwrap();
+        kernel.ensure_orbital_loaded("Late").unwrap();
+        assert!(kernel.registered_schema("Late").is_some(), "control: its own name loads");
+        assert!(kernel.registered_schema("App").is_some());
+        kernel.register_schema(program(vec![main(), listener_orbital("Extra", "Pre")], serde_json::json!([]))).unwrap();
+        assert_eq!(kernel.registered_schema("App").unwrap().orbitals.len(), 2, "control: the host program registered again replaces it");
     }
 
     #[test]

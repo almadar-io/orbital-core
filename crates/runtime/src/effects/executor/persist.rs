@@ -1,6 +1,10 @@
 //! One persist: its scope, policy and derived fields, guards, and the create, update and upsert writes.
 
 use super::*;
+use crate::entity_access::{
+    admit_write, check_update_write, plan_write, read_gate, Denied, EntityAccessPolicies, Existing, Planned, ReadScope,
+    ReadSite, WriteActor, WriteMode,
+};
 
 impl EffectExecutor {
     pub(super) fn do_persist(
@@ -105,255 +109,138 @@ impl EffectExecutor {
         }
     }
 
-    /// The access directive, required columns and `@intrinsic` fields that govern one persist.
-    pub(super) fn persist_scope(&self, entity_type: &str, operation: PersistOperation) -> PersistScope {
-        let Some(table) = self.entity_policies.as_ref() else {
-            return PersistScope::default();
-        };
-        let table = table.read();
-        let Some(policies) = table.get(entity_type) else {
-            return PersistScope::default();
-        };
-        PersistScope {
-            policy: match operation {
-                PersistOperation::Create if SeedWriteScope::active() => None,
-                PersistOperation::Create | PersistOperation::Upsert => policies.create.clone(),
-                PersistOperation::Update => policies.update.clone(),
-                PersistOperation::Delete => policies.delete.clone(),
-                PersistOperation::Read => None,
-            },
-            required_fields: policies.required_create_fields.clone(),
-            declared_required: policies.required_fields.clone(),
-            intrinsic: policies.intrinsic_fields.clone(),
-            derived: policies.derived_fields.clone(),
-            field_updates: policies.field_updates.clone(),
-            create_server: match operation {
-                PersistOperation::Create | PersistOperation::Upsert if !SeedWriteScope::active() => policies.create_server.clone(),
-                _ => None,
-            },
-            defaults: match operation {
-                PersistOperation::Create => policies.declared_defaults.clone(),
-                _ => Vec::new(),
-            },
-            stamps: match operation {
-                PersistOperation::Create => policies.stamps.iter().filter(|(name, _)| policies.now_defaults.iter().all(|(now, _)| now != name)).cloned().collect(),
-                PersistOperation::Upsert => policies.stamps.clone(),
-                PersistOperation::Update => policies.stamps.iter().filter(|(name, _)| name == "updatedAt").cloned().collect(),
-                _ => Vec::new(),
-            },
-            now_defaults: match operation {
-                PersistOperation::Create => policies.now_defaults.clone(),
-                _ => Vec::new(),
-            },
-            open_to_anyone: match operation {
-                PersistOperation::Create => policies.create_anyone,
-                PersistOperation::Upsert => policies.create_anyone && policies.update_anyone,
-                PersistOperation::Update => policies.update_anyone,
-                PersistOperation::Delete => policies.delete_anyone,
-                PersistOperation::Read => true,
-            },
-            declared: true,
+    /// The entities' access table as it stands: one `Arc` clone, held for the whole persist.
+    pub(super) fn access_table(&self) -> Arc<EntityAccessTable> {
+        self.entity_policies.as_ref().map(|table| Arc::clone(&*table.read())).unwrap_or_default()
+    }
+
+    /// Who acts in a write of the step `ctx` belongs to (EXEC-FIELD-1/2/4): `declared` is whether the access table holds
+    /// the entity, since only a declared entity's write is under the anonymous-viewer rule.
+    pub(super) fn write_actor(declared: bool, ctx: &BindingContext) -> WriteActor {
+        let role = ctx.step_role();
+        let (program_step, seed_writer) = (role.program_step, role.seed_writer);
+        WriteActor {
+            program_step,
+            seed_writer,
+            unbound: role.run_unbound(),
+            roster: declared && crate::entity_access::keeps_roster(&ctx.user),
+            exempt_anonymous: program_step || seed_writer,
         }
     }
 
-    /// `data` with each of `stamps` it does not carry (absent or `null`) set to `now` in its declared shape.
-    pub(super) fn with_stamps(data: Value, stamps: &[(String, crate::entity_access::StampShape)], now_ms: f64) -> Value {
-        match data {
-            Value::Object(mut fields) if !stamps.is_empty() => {
-                for (name, shape) in stamps {
-                    if fields.get(name.as_str()).is_none_or(Value::is_null) {
-                        fields.insert(name.clone().into(), shape.value(now_ms));
-                    }
-                }
-                Value::Object(fields)
-            }
-            other => other,
+    /// A refused plan as the message and the code a failed persist carries.
+    fn refusal(denied: Denied) -> Refusal {
+        match denied {
+            Denied::Access(denied) => (denied.into_message(), Some(ServerEffectCode::Denied)),
+            Denied::Missing(message) => (message, None),
+            Denied::Derived(message) => (message, Some(ServerEffectCode::DerivedFailed)),
         }
     }
 
-    /// EXEC-FIELD-4, before any other check of a write: the anonymous viewer's own step is refused a write no
-    /// `@<op> anyone` opens. The declared seed writer is the program seeding, as a program-session step is the program.
-    pub(super) fn check_anonymous(
-        operation: PersistOperation,
-        scope: &PersistScope,
-        ctx: &BindingContext,
-        entity_type: &str,
-        code: &mut Option<ServerEffectCode>,
-    ) -> Result<(), String> {
-        crate::entity_access::check_anonymous_write(
-            operation,
-            scope.open_to_anyone,
-            scope.declared && crate::entity_access::keeps_roster(&ctx.user),
-            ProgramStepScope::active() || SeedWriteScope::active(),
-            crate::kernel::RunIdentity::stepping_unbound(),
-            entity_type,
-        )
-        .map_err(|denied| Self::refused(denied, code))
-    }
-
-    /// `data` with each of `defaults` it does not carry (absent or `null`) set to its declared value.
-    pub(super) fn with_declared_defaults(data: Value, defaults: &[(String, Value)]) -> Value {
-        match data {
-            Value::Object(mut fields) if !defaults.is_empty() => {
-                for (name, value) in defaults {
-                    if fields.get(name.as_str()).is_none_or(Value::is_null) {
-                        fields.insert(name.clone().into(), value.clone());
-                    }
-                }
-                Value::Object(fields)
-            }
-            other => other,
-        }
-    }
-
-    /// `data` with the entity's `@derived` fields computed from the row being written, so the policies, the
-    /// required-column check and the store all see them. A create or upsert computes from the incoming row; an
-    /// update computes from the row as it stands with the patch laid over it and adds the derived values to the
-    /// patch. The row as it stands is the batch's own earlier write when `view` holds one, else the stored row, so
-    /// a create followed by an update in one run recomputes from the created row. An expression that fails is a
-    /// named failure: nothing is written.
+    /// The one plan of a write, with the store reads it needs: the row an update's `@derived` fields are computed over is
+    /// the run's own earlier write when `view` holds one, else the stored row, so a create followed by an update in one
+    /// run recomputes from the created row. The plan's derived row is recorded in `view` for the run's later writes.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn with_derived(
+    pub(super) fn plan_run_write(
         &self,
         persistence: &dyn PersistenceHandler,
+        policies: Option<&EntityAccessPolicies>,
         operation: PersistOperation,
         entity_type: &str,
-        data: Value,
+        data: &Value,
         id: Option<&str>,
-        scope: &PersistScope,
         ctx: &BindingContext,
         view: &mut RunRows,
-    ) -> Result<Value, DerivedFault> {
-        if scope.derived.is_empty() {
-            return Ok(data);
+    ) -> Result<Planned, Refusal> {
+        let actor = Self::write_actor(policies.is_some(), ctx);
+        if let Some(policies) = policies {
+            admit_write(policies, entity_type, operation, actor).map_err(|denied| Self::refusal(Denied::Access(denied)))?;
         }
-        match operation {
-            PersistOperation::Create | PersistOperation::Upsert => {
-                let computed = apply_derived(&scope.derived, &data, ctx, operation, entity_type)
-                    .map_err(|f| DerivedFault::Failed(f.0))?;
-                if let Some(row_id) = Self::row_id_of(&computed) {
-                    view.insert((entity_type.to_string(), row_id.to_string()), Some(computed.clone()));
-                }
-                Ok(computed)
-            }
-            PersistOperation::Update => {
-                let Ok(entity_id) = self.resolve_update_id(id, &data, ctx) else {
-                    return Ok(data);
-                };
-                let key = (entity_type.to_string(), entity_id);
-                let existing = match view.get(&key) {
-                    Some(row) => row.clone(),
-                    None => persistence.find(entity_type, &key.1).map_err(DerivedFault::Store)?,
-                };
-                let Some(existing) = existing else {
-                    return Ok(data);
-                };
-                let mut merged = existing.as_object().cloned().unwrap_or_default();
-                for (field, value) in data.as_object().cloned().unwrap_or_default() {
-                    merged.insert(field, value);
-                }
-                let computed = apply_derived(&scope.derived, &Value::object(merged), ctx, operation, entity_type)
-                    .map_err(|f| DerivedFault::Failed(f.0))?;
-                let mut patch = data.as_object().cloned().unwrap_or_default();
-                for (name, _) in &scope.derived {
-                    if let Some(value) = computed.as_object().and_then(|o| o.get(name)) {
-                        patch.insert(name.clone().into(), value.clone());
+        let mut key = None;
+        let mut basis = None;
+        if policies.is_some_and(|p| !p.derived_fields.is_empty()) {
+            match operation {
+                PersistOperation::Update => {
+                    if let Ok(entity_id) = self.resolve_update_id(id, data, ctx) {
+                        let held = (entity_type.to_string(), entity_id);
+                        basis = match view.get(&held) {
+                            Some(row) => row.clone(),
+                            None => persistence.find(entity_type, &held.1).map_err(|message| (message, None))?,
+                        };
+                        key = Some(held);
                     }
                 }
-                view.insert(key, Some(computed));
-                Ok(Value::object(patch))
-            }
-            PersistOperation::Delete => {
-                if let Ok(entity_id) = self.resolve_id(id, ctx) {
-                    if !entity_id.is_empty() {
-                        view.insert((entity_type.to_string(), entity_id), None);
+                PersistOperation::Delete => {
+                    if let Ok(entity_id) = self.resolve_id(id, ctx) {
+                        if !entity_id.is_empty() {
+                            view.insert((entity_type.to_string(), entity_id), None);
+                        }
                     }
                 }
-                Ok(data)
+                _ => {}
             }
-            PersistOperation::Read => Ok(data),
         }
+        let existing = basis.as_ref().map_or(Existing::Absent, Existing::Derive);
+        let planned = plan_write(policies, entity_type, operation, data, existing, actor, WriteMode::Apply, ctx)
+            .map_err(Self::refusal)?;
+        if let Some(row) = &planned.derived_row {
+            match operation {
+                PersistOperation::Create | PersistOperation::Upsert => {
+                    if let Some(row_id) = Self::row_id_of(row) {
+                        view.insert((entity_type.to_string(), row_id.to_string()), Some(row.clone()));
+                    }
+                }
+                PersistOperation::Update => {
+                    if let Some(key) = key {
+                        view.insert(key, Some(row.clone()));
+                    }
+                }
+                PersistOperation::Delete | PersistOperation::Read => {}
+            }
+        }
+        Ok(planned)
     }
 
-    /// `@intrinsic` fields are the trait's frame, never a column: a write leaves them out.
-    pub(super) fn without_intrinsic(resolved_data: &Value, intrinsic: &[String]) -> Value {
-        match resolved_data {
-            Value::Object(fields) if fields.keys().any(|k| intrinsic.contains(k)) => Value::Object(
-                fields
-                    .iter()
-                    .filter(|(k, _)| !intrinsic.contains(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-
-    /// The checks of a `persist create` that read only the incoming data: required columns, then the
-    /// `@create` directive.
-    pub(super) fn check_create(
+    /// The plan of an update or delete on the row as it stands: the entity's directive and the field rules are tested
+    /// on `existing`, the row the store holds and the `where:` guard accepted.
+    pub(super) fn plan_on_row(
+        policies: Option<&EntityAccessPolicies>,
+        operation: PersistOperation,
         entity_type: &str,
         data: &Value,
-        scope: &PersistScope,
+        existing: &Value,
         ctx: &BindingContext,
-        code: &mut Option<ServerEffectCode>,
-    ) -> Result<(), String> {
-        let missing = missing_required_fields(&scope.required_fields, data);
-        if !missing.is_empty() {
-            return Err(format!(
-                "persist create {entity_type}: required field(s) {} missing",
-                missing.join(", ")
-            ));
-        }
-        let rule = crate::entity_access::create_rule(
-            scope.create_server.as_deref(),
-            scope.policy.is_some(),
-            ProgramStepScope::active(),
+    ) -> Result<Planned, Refusal> {
+        plan_write(
+            policies,
             entity_type,
-        )
-        .map_err(|denied| Self::refused(denied, code))?;
-        if rule == crate::entity_access::CreateRule::Allowed {
-            return Ok(());
-        }
-        check_mutation_access(
-            PersistOperation::Create,
+            operation,
             data,
-            scope.policy.as_ref(),
+            Existing::Check(existing),
+            Self::write_actor(policies.is_some(), ctx),
+            WriteMode::Apply,
             ctx,
-            entity_type,
         )
-        .map_err(|denied| Self::refused(denied, code))
+        .map_err(Self::refusal)
+    }
+
+    /// The `@update`/`@delete` directive that guards a pushed write of `operation`.
+    pub(super) fn guard_directive(policies: Option<&EntityAccessPolicies>, operation: PersistOperation) -> Option<&Value> {
+        match operation {
+            PersistOperation::Update => policies?.update.as_ref(),
+            PersistOperation::Delete => policies?.delete.as_ref(),
+            _ => None,
+        }
     }
 
     /// Whether `patch` names a field that carries its own `@update`: such a write reads the row first, so the
     /// fields it changes are known, and is never pushed to the store as a guarded write.
-    pub(super) fn names_ruled_field(scope: &PersistScope, patch: &Value) -> bool {
-        patch
-            .as_object()
-            .is_some_and(|fields| scope.field_updates.iter().any(|(name, _)| fields.contains_key(name.as_str())))
-    }
-
-    /// The checks of a persist update on the row as it stands: the entity's `@update` (not asked of a program-session
-    /// step that changes only `server` fields), then the `@update` of each field the write changes.
-    pub(super) fn check_update(
-        existing: &Value,
-        patch: &Value,
-        scope: &PersistScope,
-        ctx: &BindingContext,
-        entity_type: &str,
-        code: &mut Option<ServerEffectCode>,
-    ) -> Result<(), String> {
-        let program_step = ProgramStepScope::active();
-        let changed = changed_fields(existing, patch);
-        // A program step that changes nothing, or only `server` fields, leaves no viewer-guarded field for `@update` to protect.
-        let server_only = program_step && (changed.is_empty() || changes_only_server_fields(&changed, &scope.field_updates));
-        tracing::debug!(entity_type, program_step, server_only, ?changed, user = ?ctx.resolve("user.id"), "persist update access");
-        if scope.policy.is_some() && !server_only {
-            check_mutation_access(PersistOperation::Update, existing, scope.policy.as_ref(), ctx, entity_type)
-                .map_err(|denied| Self::refused(denied, code))?;
-        }
-        check_field_updates(existing, &changed, &scope.field_updates, program_step, ctx, entity_type)
-            .map_err(|denied| Self::refused(denied, code))
+    pub(super) fn names_ruled_field(policies: Option<&EntityAccessPolicies>, patch: &Value) -> bool {
+        policies.is_some_and(|policies| {
+            patch
+                .as_object()
+                .is_some_and(|fields| policies.field_updates.iter().any(|(name, _)| fields.contains_key(name.as_str())))
+        })
     }
 
     /// An access policy refused a mutation: the failure is coded `denied` from the typed refusal.
@@ -578,18 +465,28 @@ impl EffectExecutor {
             *code = Some(ServerEffectCode::NoRowKey);
             return Err(format!("persist upsert {entity_type}: the row names no id"));
         };
-        let scope = self.persist_scope(entity_type, PersistOperation::Update);
-        let existing = if scope.policy.is_some() || !scope.field_updates.is_empty() {
+        let table = self.access_table();
+        let policies = table.get(entity_type);
+        let existing = if policies.is_some_and(|p| p.update.is_some() || !p.field_updates.is_empty()) {
             persistence.find(entity_type, id)?
         } else {
             None
         };
-        if let Some(existing) = &existing {
+        if let (Some(existing), Some(policies)) = (&existing, policies) {
             let mut replacement = data.as_object().cloned().unwrap_or_default();
-            for (name, _) in &scope.field_updates {
+            for (name, _) in &policies.field_updates {
                 replacement.entry(name.clone().into()).or_insert(Value::Null);
             }
-            Self::check_update(existing, &Value::object(replacement), &scope, ctx, entity_type, code)?;
+            check_update_write(
+                policies,
+                existing,
+                &Value::object(replacement),
+                ctx.step_role().program_step,
+                WriteMode::Apply,
+                ctx,
+                entity_type,
+            )
+            .map_err(|denied| Self::refused(denied, code))?;
         }
         let op = RowWriteOp::Upsert {
             entity_type: entity_type.to_string(),
@@ -615,6 +512,30 @@ impl EffectExecutor {
         persistence.create(entity_type, &Value::object(row))
     }
 
+    /// A `persist read`: the row, once the read gate (`@read server`, `@read`) lets this step see it. A row the entity's
+    /// `@read` hides is refused `denied`, as the fetch that returns no row for it.
+    pub(super) fn read_row(
+        &self,
+        persistence: &dyn PersistenceHandler,
+        policies: Option<&EntityAccessPolicies>,
+        entity_type: &str,
+        entity_id: &str,
+        ctx: &BindingContext,
+        code: &mut Option<ServerEffectCode>,
+    ) -> Result<Value, String> {
+        let scope = read_gate(policies, entity_type, ReadSite::of(ctx));
+        if let ReadScope::Refused(message) = &scope {
+            *code = Some(ServerEffectCode::Denied);
+            return Err(message.clone());
+        }
+        let mut rows = vec![persistence.read(entity_type, entity_id)?];
+        crate::entity_access::apply_read_access(&mut rows, scope.policy(), None, ctx, entity_type);
+        rows.pop().ok_or_else(|| {
+            *code = Some(ServerEffectCode::Denied);
+            format!("@Read denied: the declared `@read` of `{entity_type}` hides this row")
+        })
+    }
+
     /// One persist whose `data` is already evaluated: the access-policy gate,
     /// required-column check and store write shared by the single forms and each
     /// op of a `persist batch`.
@@ -628,35 +549,34 @@ impl EffectExecutor {
         effect: Effect,
     ) -> EffectResult {
         if let Some(persistence) = &self.persistence {
-            let scope = self.persist_scope(entity_type, operation);
-            let mut refused = None;
-            if let Err(denial) = Self::check_anonymous(operation, &scope, ctx, entity_type, &mut refused) {
-                self.log_store_failure("Persist", entity_type, &denial);
-                return EffectResult::failed(effect, &denial).with_code(ServerEffectCode::Denied);
-            }
-            let data = Self::with_declared_defaults(Self::with_stamps(Self::with_stamps(Self::without_intrinsic(resolved_data, &scope.intrinsic), &scope.stamps, ctx.now_millis()), &scope.now_defaults, ctx.now_millis()), &scope.defaults);
-            let data = match self.with_derived(
-                persistence.as_ref(),
-                operation,
-                entity_type,
-                data,
-                id,
-                &scope,
-                ctx,
-                &mut RunRows::new(),
-            ) {
-                Ok(data) => data,
-                Err(DerivedFault::Failed(message)) => {
-                    error!(entity_type = entity_type, error = %message, "Persist effect failed");
-                    return EffectResult::failed(effect, &message).with_code(ServerEffectCode::DerivedFailed);
-                }
-                Err(DerivedFault::Store(message)) => {
-                    self.log_store_failure("Persist", entity_type, &message);
-                    return EffectResult::failed(effect, &message);
+            let table = self.access_table();
+            let policies = table.get(entity_type);
+            let planned = if operation == PersistOperation::Read {
+                Planned { data: resolved_data.clone(), derived_row: None }
+            } else {
+                match self.plan_run_write(
+                    persistence.as_ref(),
+                    policies,
+                    operation,
+                    entity_type,
+                    resolved_data,
+                    id,
+                    ctx,
+                    &mut RunRows::new(),
+                ) {
+                    Ok(planned) => planned,
+                    Err((message, code)) => {
+                        self.log_store_failure("Persist", entity_type, &message);
+                        let failed = EffectResult::failed(effect, &message);
+                        return match code {
+                            Some(code) => failed.with_code(code),
+                            None => failed,
+                        };
+                    }
                 }
             };
-            let resolved_data = &data;
-            let policy = scope.policy.as_ref();
+            let resolved_data = &planned.data;
+            let policy = Self::guard_directive(policies, operation);
             let wants_before = matches!(effect, Effect::Persist { before: true, .. });
             let before_key = match (wants_before, operation) {
                 (false, _) => None,
@@ -670,44 +590,32 @@ impl EffectExecutor {
                 .and_then(|key| persistence.read(entity_type, &key).ok().map(|row| (key, row)));
 
             let mut code: Option<ServerEffectCode> = None;
-            let row_where = match Self::row_where(&effect, ctx, &scope.declared_required) {
+            let declared_required: &[String] = match policies {
+                Some(policies) => &policies.required_fields,
+                None => &[],
+            };
+            let row_where = match Self::row_where(&effect, ctx, declared_required) {
                 Ok(row_where) => row_where,
                 Err(message) => return EffectResult::failed(effect, &message),
             };
             let result = match operation {
-                PersistOperation::Create => {
-                    match Self::check_create(entity_type, resolved_data, &scope, ctx, &mut code) {
-                        Err(denial) => Err(denial),
-                        Ok(()) => self.create_row(
-                            persistence.as_ref(),
-                            entity_type,
-                            resolved_data,
-                            &mut code,
-                        ),
-                    }
-                }
+                PersistOperation::Create => self.create_row(persistence.as_ref(), entity_type, resolved_data, &mut code),
                 PersistOperation::Upsert => {
-                    match Self::check_create(entity_type, resolved_data, &scope, ctx, &mut code) {
-                        Err(denial) => Err(denial),
-                        Ok(()) => self.upsert_row(
-                            persistence.as_ref(),
-                            entity_type,
-                            resolved_data,
-                            ctx,
-                            &mut code,
-                        ),
-                    }
+                    self.upsert_row(persistence.as_ref(), entity_type, resolved_data, ctx, &mut code)
                 }
-                PersistOperation::Read => match self.resolve_id(id, ctx) {
-                    Err(e) => Err(e),
-                    Ok(entity_id) => persistence.read(entity_type, entity_id.as_str()),
+                PersistOperation::Read => match self.resolve_update_id(id, resolved_data, ctx) {
+                    Err(e) => {
+                        code = Some(ServerEffectCode::NoRowKey);
+                        Err(e)
+                    }
+                    Ok(entity_id) => self.read_row(persistence.as_ref(), policies, entity_type, &entity_id, ctx, &mut code),
                 },
                 PersistOperation::Update => match self.resolve_update_id(id, resolved_data, ctx) {
                     Err(e) => {
                         code = Some(ServerEffectCode::NoRowKey);
                         Err(e)
                     }
-                    Ok(entity_id) => match if Self::names_ruled_field(&scope, resolved_data) {
+                    Ok(entity_id) => match if Self::names_ruled_field(policies, resolved_data) {
                         None
                     } else {
                         self.pushed_write(
@@ -717,7 +625,7 @@ impl EffectExecutor {
                             &entity_id,
                             resolved_data,
                             policy,
-                            &scope.declared_required,
+                            declared_required,
                             row_where.as_ref(),
                             ctx,
                             &mut code,
@@ -732,8 +640,12 @@ impl EffectExecutor {
                         )
                         .and_then(|existing| Self::where_holds(row_where.as_ref(), existing, entity_type, &entity_id, &mut code))
                         .and_then(|existing| {
-                            Self::check_update(&existing, resolved_data, &scope, ctx, entity_type, &mut code)?;
-                            persistence.update(entity_type, &entity_id, resolved_data)
+                            let checked = Self::plan_on_row(policies, operation, entity_type, resolved_data, &existing, ctx)
+                                .map_err(|(message, refused)| {
+                                    code = refused;
+                                    message
+                                })?;
+                            persistence.update(entity_type, &entity_id, &checked.data)
                         }),
                     },
                 },
@@ -753,7 +665,7 @@ impl EffectExecutor {
                         &entity_id,
                         resolved_data,
                         policy,
-                        &scope.declared_required,
+                        declared_required,
                         row_where.as_ref(),
                         ctx,
                         &mut code,
@@ -767,16 +679,12 @@ impl EffectExecutor {
                         )
                         .and_then(|existing| Self::where_holds(row_where.as_ref(), existing, entity_type, &entity_id, &mut code))
                         .and_then(|existing| {
-                            if policy.is_some() {
-                                check_mutation_access(
-                                    operation,
-                                    &existing,
-                                    policy,
-                                    ctx,
-                                    entity_type,
-                                )
-                                .map_err(|denied| Self::refused(denied, &mut code))?;
-                            }
+                            Self::plan_on_row(policies, operation, entity_type, resolved_data, &existing, ctx).map_err(
+                                |(message, refused)| {
+                                    code = refused;
+                                    message
+                                },
+                            )?;
                             persistence
                                 .delete(entity_type, &entity_id)
                                 .map(|()| Value::Null)
@@ -806,56 +714,3 @@ impl EffectExecutor {
     }
 }
 
-thread_local! {
-    static SEED_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The step of a guest's declared seed writer (`program/open { seed }`): while it is entered on this thread a
-/// `persist create` carries no `@create` policy. Nested scopes restore the outer one.
-pub struct SeedWriteScope(bool);
-
-impl SeedWriteScope {
-    pub fn enter(seed_writer: bool) -> Self {
-        Self(SEED_WRITE.with(|scope| scope.replace(seed_writer)))
-    }
-
-    pub(super) fn active() -> bool {
-        SEED_WRITE.with(std::cell::Cell::get)
-    }
-}
-
-thread_local! {
-    static PROGRAM_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A step the program session runs, on no viewer's behalf (EXEC-IDENTITY-1, EXEC-FIELD-1): while it is entered on
-/// this thread a persist update may change a `server` field, and an update that changes only `server` fields is
-/// not tested against the entity's `@update`. Nested scopes restore the outer one.
-pub struct ProgramStepScope(bool);
-
-impl ProgramStepScope {
-    pub fn enter() -> Self {
-        Self::of(true)
-    }
-
-    /// The scope of a step whose own kernel says whether it is the program acting: a guest's step is never its opener's.
-    pub(crate) fn of(program: bool) -> Self {
-        Self(PROGRAM_STEP.with(|scope| scope.replace(program)))
-    }
-
-    pub(crate) fn active() -> bool {
-        PROGRAM_STEP.with(std::cell::Cell::get)
-    }
-}
-
-impl Drop for ProgramStepScope {
-    fn drop(&mut self) {
-        PROGRAM_STEP.with(|scope| scope.set(self.0));
-    }
-}
-
-impl Drop for SeedWriteScope {
-    fn drop(&mut self) {
-        SEED_WRITE.with(|scope| scope.set(self.0));
-    }
-}

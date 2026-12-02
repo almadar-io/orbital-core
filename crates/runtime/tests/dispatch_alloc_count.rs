@@ -138,7 +138,8 @@ fn search_dispatch_allocation_count_is_pinned() {
 // 822 -> 700: `ValueMap` keys are the program's interned `Shared<String>` names, so a step that builds or merges a record
 // bumps a count instead of allocating each name (R3, G-ORBITAL-CORE-070, 2026-10-29; 985 was the pin before it, 822 measured on main).
 // 700 -> 701: +1, unattributed. Measured 2026-10-29: `OirType::erased()` is not on the dispatch path (same count with a per-call allocating or a shared name), so the earlier attribution to it was wrong.
-const PINNED_SEARCH: usize = 701;
+// 701 -> 697 (estimate, not yet measured): a frame is found by borrowed `(key, row)` in its process's own table, so the read and the write of `@entity` build no slot (2 `String`s each).
+const PINNED_SEARCH: usize = 697;
 
 fn fetch_schema() -> OrbitalSchema {
     from_json_value(&json!({
@@ -199,7 +200,8 @@ fn fetch_dispatch_allocation_count_is_pinned() {
 // 201: copy-on-write `Value` and `SExpression` strings, lists and maps (P-014, 2026-10-26).
 // 185 -> 184 measured on main -> after R3 (interned `ValueMap` keys), 2026-10-29.
 // 184 -> 185: +1, unattributed. Measured 2026-10-29: `OirType::erased()` is not on the dispatch path (same count with a per-call allocating or a shared name), so the earlier attribution to it was wrong.
-const PINNED_FETCH: usize = 185;
+// 185 -> 183 (estimate, not yet measured): the one read of `@entity` builds no slot (2 `String`s).
+const PINNED_FETCH: usize = 183;
 
 /// Allocations and bytes `f` allocates, freed or not.
 fn count_bytes<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
@@ -221,7 +223,7 @@ fn outcome_shape(outcomes: &[(String, orbital_core_runtime::process_result::Proc
         .collect()
 }
 
-/// One workload's second dispatch, measured once through `dispatch` (straight-through) and once through
+/// One workload's second dispatch, measured once through `dispatch` (the kernel answering its own asks) and once through
 /// `start_dispatch` driven by `drive_blocking` (resumable), each on a fresh kernel warmed by a first dispatch; prints
 /// both and asserts only that they did the same. Answers the asks the measured resumable dispatch made.
 fn engine_pair(workload: &str, kernel: impl Fn() -> (RuntimeKernel, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
@@ -272,6 +274,22 @@ fn fetch_kernel() -> (RuntimeKernel, Arc<dyn EntitySource>) {
 fn engine_pair_fetch_allocations() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     engine_pair("fetch", fetch_kernel, "Tickets", "LIST", serde_json::Value::Null);
+}
+
+const STRAIGHT_THROUGH_FETCH_ALLOCATIONS: usize = 166;
+const STRAIGHT_THROUGH_FETCH_BYTES: usize = 12_238;
+
+/// What the straight-through engine cost on the fetch workload when it was measured: `dispatch` runs the one engine,
+/// the kernel answering its asks at the ask point, and must cost no more.
+#[test]
+fn the_resumable_engine_costs_no_more_than_straight_through_did() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (kernel, _store) = fetch_kernel();
+    kernel.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    let (allocs, bytes, _) = count_bytes(|| kernel.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
+    println!("ENGINE_RESUMABLE_ANSWER_NOW fetch allocs={allocs} bytes={bytes}");
+    assert!(allocs <= STRAIGHT_THROUGH_FETCH_ALLOCATIONS, "allocations rose: {allocs} > {STRAIGHT_THROUGH_FETCH_ALLOCATIONS}");
+    assert!(bytes <= STRAIGHT_THROUGH_FETCH_BYTES, "bytes rose: {bytes} > {STRAIGHT_THROUGH_FETCH_BYTES}");
 }
 
 /// The cascade workload of [`a_long_cascade_retains_linear_memory_per_step`] (a self-emitting counter), its rows in the

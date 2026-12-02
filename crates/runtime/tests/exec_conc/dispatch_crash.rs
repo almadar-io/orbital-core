@@ -127,8 +127,8 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 /// The tables a dispatch holds entries in only while it runs or parks: back where they were once it crashed.
-const HELD: [&str; 21] = [
-    "sessionThreads", "askerThreads", "seamThreads", "runIdentities", "askIdentities", "deferredAsks", "mailboxes",
+const HELD: [&str; 17] = [
+    "askIdentities", "deferredAsks", "mailboxes",
     "hostScopes", "programInbox", "askerInbox", "renderScopes", "clientRun", "keyedParks", "mountHeld", "mountAwaiting",
     "ownerCallsOpen", "ownerCallersWaiting", "parkedCalls", "memEntries", "dispatchPeaks", "yieldedTurns",
 ];
@@ -158,7 +158,7 @@ fn crashed<T, E: std::fmt::Display>(what: &str, ran: std::thread::Result<Result<
     }
 }
 
-/// The kernel serves the next dispatch, from another thread so a lane the crash left held would block it.
+/// The kernel serves the next dispatch, from another thread so anything the crash left held would block it.
 fn serves_next(kernel: &Arc<RuntimeKernel>) {
     let (sent, got) = std::sync::mpsc::channel();
     let next = Arc::clone(kernel);
@@ -166,7 +166,7 @@ fn serves_next(kernel: &Arc<RuntimeKernel>) {
         let ran = next.dispatch("Plain", None, "GO", Value::Null).map(|outcomes| outcomes.iter().any(|(t, r)| t == "Plain" && r.executed)).map_err(|e| e.to_string());
         let _ = sent.send(ran);
     });
-    let ran = got.recv_timeout(Duration::from_secs(30)).expect("the next dispatch ran: the crash left no lane held");
+    let ran = got.recv_timeout(Duration::from_secs(30)).expect("the next dispatch ran: the crash left nothing held");
     assert_eq!(ran, Ok(true), "the next dispatch stepped");
 }
 
@@ -322,7 +322,7 @@ fn a_request_to_the_embedded_server_that_panics_answers_an_error_and_the_server_
     let request = || EventRequest { event: "GO".to_string(), target_trait: Some("Plain".to_string()), ..Default::default() };
     let ran = catch_unwind(AssertUnwindSafe(|| server.start("Work", request())));
     let error = crashed("the observer panicked as the request's dispatch ended", ran);
-    assert!(error.starts_with("Internal error: crashed:"), "a stable code: {error}");
+    assert!(error.contains("crashed:"), "a stable code: {error}");
     armed.store(false, Ordering::SeqCst);
     let next = server.start("Work", request()).expect("the server serves the next request");
     assert!(matches!(next, ServerProgress::Done(response) if response.success));

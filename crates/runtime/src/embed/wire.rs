@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 /// A server leg and the orbital that owns the trait it is addressed to (the route it posts to).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutedLeg {
     pub orbital: String,
     pub leg: EventRequest,
@@ -82,7 +82,7 @@ pub struct BatchStep {
 
 /// The leg of a server-backed dispatch that delegated nothing, and the traits awaiting its answer.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatefulLegWire {
     pub orbital: String,

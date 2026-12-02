@@ -68,7 +68,7 @@ impl TestKernel {
 }
 
 /// Set `client`'s session up on an embedded server the way a client does before its first request that is no mount
-/// (EXEC-DIST-9, G-CROSS-706): an empty mount batch, which runs nothing.
+/// (EXEC-DIST-19, G-CROSS-706): an empty mount batch, which runs nothing.
 pub fn mount_session(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, client: &str) {
     let request = orbital_core_runtime::effects::response::EventRequest {
         client_id: Some(client.to_string()),

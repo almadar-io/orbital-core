@@ -1363,14 +1363,17 @@ fn the_embedded_server_refuses_what_it_cannot_run() {
     assert!(server
         .start_json("Nowhere", &json!({ "event": "CREATE" }).to_string())
         .unwrap_err()
+        .message
         .contains("Orbital not found"));
     assert!(server
         .resume_json(99, "[]")
         .unwrap_err()
+        .message
         .contains("flight 99"));
     assert!(server
         .start_json("Main", "{")
         .unwrap_err()
+        .message
         .contains("parse request_json"));
 }
 
@@ -1387,7 +1390,7 @@ fn a_flight_resumed_with_a_wrong_kind_of_answer_is_refused_and_forgotten() {
     };
     let wrong = json!([{ "id": requests[0]["id"], "answer": { "kind": "deleted", "result": { "ok": null } } }]);
     let err = server.resume_json(flight, &wrong.to_string()).unwrap_err();
-    assert!(err.contains("not the kind"), "{err}");
+    assert!(err.message.contains("not the kind"), "{err}");
     assert_eq!(server.in_flight(), 0);
 
     let Wire::Await(flight, _) = wire_of(

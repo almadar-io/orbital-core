@@ -570,10 +570,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Browse": "browsing",
-                  "NoteEdit": "ready"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Main",
@@ -680,10 +677,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Browse": "browsing",
-                  "NoteEdit": "ready"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Main",
@@ -881,10 +875,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Fit": "idle",
-                  "Page": "resting"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Setup",
@@ -1010,10 +1001,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Fit": "idle",
-                  "Page": "resting"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Setup",
@@ -1150,11 +1138,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Fit": "idle",
-                  "Page": "resting",
-                  "Stats": "reading"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Setup",
@@ -1260,11 +1244,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Fit": "idle",
-                  "Page": "resting",
-                  "Stats": "reading"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Setup",
@@ -1388,11 +1368,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Fit": "idle",
-                  "Page": "resting",
-                  "Stats": "reading"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Setup",
@@ -1526,10 +1502,7 @@
             },
             {
               "answer": {
-                "states": {
-                  "Badge": "off",
-                  "Lister": "idle"
-                },
+                "states": {},
                 "success": true
               },
               "orbital": "Shop",

@@ -670,7 +670,7 @@ pub fn replay_dispatch(
             completions.push(StepCompletion {
                 event,
                 payload,
-                failed: matches!(outcome, RelayedAnswer::Refused { .. }),
+                failed: matches!(outcome, RelayedAnswer::Refused { .. } | RelayedAnswer::Unprovided { .. }),
                 outcomes: hops.map_err(|e| e.to_string()),
             });
         }
@@ -788,7 +788,10 @@ fn play_step(
     }
     let session = match &step["session"] {
         serde_json::Value::Null => None,
-        serde_json::Value::String(session) if !session.is_empty() => Some(kernel.enter_session(session)),
+        serde_json::Value::String(session) => match orbital_core_base::session_key::SessionKey::viewer(session) {
+            Ok(key) => Some(kernel.enter_session(key.wire())),
+            Err(_) => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in, and not `{}`", orbital_core_base::session_key::PROGRAM_WIRE)),
+        },
         _ => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in")),
     };
     let in_session = session.is_some();
@@ -1234,7 +1237,7 @@ mod tests {
 
     const GPU: &str = r#"{"name":"GpuApp","typeContractVersion":1,"osGrants":{"gpu":[{"target":"device:1024","kinds":["open"]}]},"orbitals":[{"name":"Gpu","entity":{"name":"Job","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Host","linkedEntity":"Job","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"opening"},{"name":"opened"},{"name":"made"},{"name":"failed"}],"transitions":[
         {"from":"idle","to":"opening","event":"OPEN","effects":[["gpu/device-open",{},{"key":"dev","emit":{"success":"OPENED","failure":"FAILED"}}]]},
-        {"from":"opening","to":"opened","event":"OPENED","effects":[["gpu/buffer-create","@payload.device",{"size":16,"usage":["storage"]},{"key":"buf","emit":{"success":"MADE","failure":"FAILED"}}]]},
+        {"from":"opening","to":"opened","event":"OPENED","effects":[["gpu/buffer-create","@payload.value.device",{"size":16,"usage":["storage"]},{"key":"buf","emit":{"success":"MADE","failure":"FAILED"}}]]},
         {"from":"opened","to":"made","event":"MADE"},
         {"from":"opening","to":"failed","event":"FAILED"},
         {"from":"opened","to":"failed","event":"FAILED"}
@@ -1268,7 +1271,7 @@ mod tests {
     #[test]
     fn control_a_device_fed_as_a_payload_is_a_forged_number_and_the_kernel_refuses_it() {
         let report = play_on(GPU, serde_json::json!([
-            { "trait": "Host", "from": "opening", "event": "OPENED", "payload": { "device": 1, "key": "dev" }, "answers": [] }
+            { "trait": "Host", "from": "opening", "event": "OPENED", "payload": { "value": { "device": 1 }, "key": "dev" }, "answers": [] }
         ]))
         .unwrap();
         assert_eq!(last_state(&report), "failed", "{report}");
@@ -1301,8 +1304,8 @@ mod tests {
     }
 
     const CONSENT: &str = r#"{"name":"ConsentApp","typeContractVersion":1,"orbitals":[{"name":"Consents","entity":{"name":"Grant","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"seen","type":"string","default":""}]},"pages":[],"traits":[{"name":"Caller","linkedEntity":"Grant","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"granted"},{"name":"failed"}],"transitions":[
-        {"from":"idle","to":"idle","event":"GO","effects":[["audio/clock",{"authorizeUrl":"https://idp.example/authorize"},{"key":"c1","emit":{"success":"GRANTED","failure":"FAILED"}}]]},
-        {"from":"idle","to":"idle","event":"GO_SUCCESS_ONLY","effects":[["audio/clock",{"authorizeUrl":"https://idp.example/authorize"},{"key":"c2","emit":{"success":"GRANTED"}}]]},
+        {"from":"idle","to":"idle","event":"GO","effects":[["audio/clock",{"key":"c1","emit":{"success":"GRANTED","failure":"FAILED"}}]]},
+        {"from":"idle","to":"idle","event":"GO_SUCCESS_ONLY","effects":[["audio/clock",{"key":"c2","emit":{"success":"GRANTED"}}]]},
         {"from":"idle","to":"granted","event":"GRANTED","effects":[["set","@entity.seen",["str/concat","@payload.code","-","@payload.key"]]]},
         {"from":"idle","to":"failed","event":"FAILED","effects":[["set","@entity.seen",["str/concat","@payload.kind","-","@payload.error","-","@payload.key"]]]}
     ]}}]}]}"#;

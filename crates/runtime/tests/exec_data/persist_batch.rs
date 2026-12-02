@@ -200,3 +200,46 @@ fn control_a_failure_no_single_operation_caused_has_no_index_and_nothing_complet
     let ok = send(&kernel(), "SEED", Json::Null);
     assert!(ok[0].1.get("index").is_none(), "control: a success carries no failure fields");
 }
+
+/// One plan makes the row: a create with declared defaults, stamps and a derived field stores the same row through a
+/// single persist (the read-then-write path) and through a batch (the pushed path).
+#[test]
+fn a_create_stores_the_same_row_through_a_single_persist_and_through_a_batch() {
+    use orbital_core_runtime::config::KernelConfig;
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    let now = 1_792_972_800_000.0;
+    let cache = std::sync::Arc::new(InMemoryEntityCache::new());
+    let kernel = crate::support::TestKernel::server()
+        .source(cache.clone())
+        .config(KernelConfig { clock: Some(std::sync::Arc::new(move || now)), ..KernelConfig::default() })
+        .build(json!({
+            "name": "persist-plan",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" },
+                        { "name": "qty", "type": "number", "default": 1 }, { "name": "tag", "type": "string", "default": "x" },
+                        { "name": "createdAt", "type": "number" }, { "name": "updatedAt", "type": "number" },
+                        { "name": "label", "type": "string", "derived": ["str/lower", ["object/get", "@entity", "name"]] }] },
+                "traits": [{ "name": "Items", "linkedEntity": "Item",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        arm("ONE", json!([["persist", "create", "Item", { "id": "one", "name": "AbC" }]])),
+                        arm("MANY", json!([["persist", "batch", [["create", "Item", { "id": "many", "name": "AbC" }]]]]))
+                    ] } }]
+            }]
+        }));
+    kernel.dispatch("Items", None, "ONE", Value::Null).unwrap();
+    kernel.dispatch("Items", None, "MANY", Value::Null).unwrap();
+    let stored = |id: &str| {
+        let mut row = serde_json::to_value(&*cache.read("Item", id).expect("the row is stored")).unwrap();
+        row["id"] = Json::Null;
+        row
+    };
+    assert_eq!(stored("one"), stored("many"), "the same data makes the same row on both paths");
+    let row = stored("one");
+    assert_eq!(row["label"], json!("abc"), "the derived field");
+    assert_eq!(row["qty"].as_f64(), Some(1.0), "the number default");
+    assert_eq!(row["tag"], json!("x"), "the text default");
+    assert_eq!(row["createdAt"].as_f64(), Some(now), "the stamp, on the configured clock");
+    assert_eq!(row["updatedAt"].as_f64(), Some(now));
+}

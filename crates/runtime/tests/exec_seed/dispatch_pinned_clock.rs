@@ -7,6 +7,10 @@ use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_
 use std::sync::Arc;
 
 fn schema() -> OrbitalSchema {
+    schema_with(None)
+}
+
+fn schema_with(guard: Option<serde_json::Value>) -> OrbitalSchema {
     from_json_value(&(serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -33,7 +37,7 @@ fn schema() -> OrbitalSchema {
                 {
                     "name": "Listener",
                     "linkedEntity": "Item",
-                    "listens": [{ "event": "PING", "triggers": "PONG", "source": { "kind": "trait", "trait": "Source" } }],
+                    "listens": [{ "event": "PING", "triggers": "PONG", "guard": guard, "source": { "kind": "trait", "trait": "Source" } }],
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{
@@ -49,6 +53,10 @@ fn schema() -> OrbitalSchema {
 }
 
 fn kernel(clock: Option<f64>) -> RuntimeKernel {
+    kernel_over(clock, schema())
+}
+
+fn kernel_over(clock: Option<f64>, schema: OrbitalSchema) -> RuntimeKernel {
     let config = KernelConfig {
         clock: clock.map(|t| Arc::new(move || t) as orbital_core_runtime::config::DispatchClock),
         ..KernelConfig::default()
@@ -58,7 +66,7 @@ fn kernel(clock: Option<f64>) -> RuntimeKernel {
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
         config,
     );
-    kernel.register_schema(schema()).unwrap();
+    kernel.register_schema(schema).unwrap();
     kernel
 }
 
@@ -129,4 +137,40 @@ fn control_without_a_clock_the_wall_clock_stamps() {
     let stamped = field(&go(&kernel), "Source", "viaBinding");
     assert_ne!(stamped, PINNED_ISO);
     assert!(stamped.as_str() > PINNED_ISO, "an ISO instant orders by its text");
+}
+
+fn heard(outcomes: &[(String, orbital_core_runtime::process_result::ProcessEventResult)]) -> bool {
+    outcomes.iter().any(|(trait_name, result)| trait_name == "Listener" && result.executed)
+}
+
+#[test]
+fn a_listener_guard_reads_now_from_the_dispatch_stamp() {
+    let guard = serde_json::json!(["=", "@now", PINNED_ISO]);
+    let kernel = kernel_over(Some(PINNED), schema_with(Some(guard)));
+    assert!(heard(&go(&kernel)), "@now in the guard is the configured clock's instant");
+}
+
+#[test]
+fn control_a_listener_guard_naming_another_instant_blocks_the_delivery() {
+    let guard = serde_json::json!(["=", "@now", "2020-01-01T00:00:00.000Z"]);
+    let kernel = kernel_over(Some(PINNED), schema_with(Some(guard)));
+    assert!(!heard(&go(&kernel)));
+}
+
+#[test]
+fn a_listener_guard_reads_the_signed_in_viewer() {
+    let guard = serde_json::json!(["=", "@user.role", "admin"]);
+    let kernel = kernel_over(Some(PINNED), schema_with(Some(guard)));
+    crate::support::identity::enable(&kernel, &["role"]);
+    crate::support::identity::sign_in(&kernel, "u1", serde_json::json!({ "role": "admin" }));
+    assert!(heard(&go(&kernel)), "@user.role in the guard is the signed-in viewer's");
+}
+
+#[test]
+fn control_a_listener_guard_blocks_a_viewer_of_another_role() {
+    let guard = serde_json::json!(["=", "@user.role", "admin"]);
+    let kernel = kernel_over(Some(PINNED), schema_with(Some(guard)));
+    crate::support::identity::enable(&kernel, &["role"]);
+    crate::support::identity::sign_in(&kernel, "u2", serde_json::json!({ "role": "member" }));
+    assert!(!heard(&go(&kernel)));
 }

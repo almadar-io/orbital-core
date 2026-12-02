@@ -383,6 +383,11 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
             } => {
                 awaits += 1;
                 assert!(awaits < 8, "the resolve does not settle");
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                    wait.recv().unwrap();
+                }
                 progress = server
                     .kernel()
                     .resume_resolve_rows(continuation, replies(&store, &requests))
@@ -568,7 +573,9 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // the orb-erlang worktree 2026-11-30, for the owner to confirm).
     // 976: -8, a store leg holds its call by reference and no longer the flag that a child waited (P-058 Phase 3).
     // 984: +8, the continuation's boxed socket leg (a TLS operation is a call to its connection, P-058 Phase 4).
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 984, "Progress");
+    // 968: -16, the continuation holds no kernel lane (an `Option<LaneHold>`; the lane is gone, S9, owner 2026-12-02) and
+    // marks a yield with one bool beside `asks_open`; not yet re-measured.
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 968, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
     assert_eq!(size_of::<ResolveProgress>(), 384, "ResolveProgress");

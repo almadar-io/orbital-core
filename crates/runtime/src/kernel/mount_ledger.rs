@@ -6,58 +6,68 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The `(orbital, trait)` pairs one process has mounted; a process that holds none has no part.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProcessMounts(BTreeSet<(String, String)>);
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(super) struct MountLedger {
-    by_client: BTreeMap<String, BTreeSet<(String, String)>>,
+    parts: BTreeMap<SessionKey, ProcessMounts>,
 }
 
 impl MountLedger {
     pub(super) fn mount(
         &mut self,
-        client: &str,
+        process: &SessionKey,
         orbital: &str,
         traits: impl IntoIterator<Item = String>,
     ) {
-        let held = self.by_client.entry(client.to_string()).or_default();
+        let held = &mut self.parts.entry(process.clone()).or_default().0;
         held.extend(traits.into_iter().map(|t| (orbital.to_string(), t)));
         if held.is_empty() {
-            self.by_client.remove(client);
+            self.parts.remove(process);
         }
     }
 
     pub(super) fn unmount(
         &mut self,
-        client: &str,
+        process: &SessionKey,
         orbital: &str,
         traits: impl IntoIterator<Item = String>,
     ) {
-        let Some(held) = self.by_client.get_mut(client) else {
+        let Some(held) = self.parts.get_mut(process) else {
             return;
         };
         for t in traits {
-            held.remove(&(orbital.to_string(), t));
+            held.0.remove(&(orbital.to_string(), t));
         }
-        if held.is_empty() {
-            self.by_client.remove(client);
+        if held.0.is_empty() {
+            self.parts.remove(process);
         }
     }
 
-    pub(super) fn release(&mut self, client: &str) {
-        self.by_client.remove(client);
+    pub(super) fn release(&mut self, process: &SessionKey) {
+        self.parts.remove(process);
+    }
+
+    /// What `process` has mounted.
+    #[cfg(test)]
+    pub(super) fn held_for(&self, process: &SessionKey) -> usize {
+        self.parts.get(process).map_or(0, |held| held.0.len())
     }
 
     pub(super) fn client_count(&self) -> usize {
-        self.by_client.len()
+        self.parts.len()
     }
 
     pub(super) fn mounted_count(&self) -> usize {
-        self.by_client.values().map(BTreeSet::len).sum()
+        self.parts.values().map(|held| held.0.len()).sum()
     }
 
     pub(super) fn holds(&self, trait_name: &str) -> bool {
-        self.by_client
+        self.parts
             .values()
-            .any(|held| held.iter().any(|(_, t)| t == trait_name))
+            .any(|held| held.0.iter().any(|(_, t)| t == trait_name))
     }
 }
 
@@ -68,9 +78,9 @@ impl RuntimeKernel {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.mount_ledger
-            .write()
-            .mount(client, orbital, traits.into_iter().map(Into::into));
+        if let Some(process) = table_key(Some(client)) {
+            self.mount_ledger.write().mount(&process, orbital, traits.into_iter().map(Into::into));
+        }
     }
 
     /// Whether `request` mounts (EXEC-TICK-6): a mount batch, an empty one included, or a lone lifecycle event. The one
@@ -102,9 +112,9 @@ impl RuntimeKernel {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.mount_ledger
-            .write()
-            .unmount(client, orbital, traits.into_iter().map(Into::into));
+        if let Some(process) = table_key(Some(client)) {
+            self.mount_ledger.write().unmount(&process, orbital, traits.into_iter().map(Into::into));
+        }
     }
 
     /// `$UNMOUNT` (EXEC-TICK-6): releases, for its client, the traits the request names in `unmount`, and dispatches
@@ -126,7 +136,9 @@ impl RuntimeKernel {
 
     /// `client` is gone: everything it had mounted is released.
     pub fn release_client(&self, client: &str) {
-        self.mount_ledger.write().release(client);
+        if let Some(process) = table_key(Some(client)) {
+            self.mount_ledger.write().release(&process);
+        }
     }
 
     /// Whether some client has `trait_name` mounted.

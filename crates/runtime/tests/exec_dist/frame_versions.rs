@@ -585,3 +585,28 @@ fn control_a_frame_without_an_id_is_the_frame_the_traits_own_step_reads() {
     .unwrap();
     assert_eq!(frame_of(&k)["v"], json!("one"));
 }
+
+/// EXEC-DIST-9: the program session's spellings (`$program` on the wire, the empty id in a host key) name no viewer, so
+/// a client under one is refused at admission and never reads or writes the program session's records.
+#[test]
+fn a_client_named_for_the_program_session_is_refused_and_leaves_its_records_alone() {
+    for reserved in ["$program", ""] {
+        let server = EmbeddedServer::new(schema()).unwrap();
+        let program_before = server.kernel().frames_since(0);
+        let mount = EventRequest { client_id: Some(reserved.to_string()), mount: Some(Vec::new()), ..Default::default() };
+        let refused = server.start("Main", mount).err().unwrap_or_else(|| panic!("a client named {reserved:?} was admitted"));
+        assert!(refused.message.contains("reserved"), "{reserved:?}: {refused}");
+        let write = server.start("Main", request("SET_V", reserved, "v", "stolen")).err();
+        assert!(write.is_some(), "{reserved:?}: a write under the reserved id was admitted");
+        assert_eq!(server.kernel().frames_since(0), program_before, "{reserved:?}: the program session's frames moved");
+    }
+}
+
+#[test]
+fn control_an_ordinary_client_id_is_admitted_and_its_frames_are_its_own() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
+    let wrote = send(&server, request("SET_V", "tab", "v", "mine"));
+    assert_eq!(delta(&wrote).session.as_deref(), Some("tab"));
+    assert!(server.kernel().frames_since(0).is_none_or(|program| program.ops.iter().all(|op| !format!("{op:?}").contains("mine"))), "the tab's write reached the program session");
+}

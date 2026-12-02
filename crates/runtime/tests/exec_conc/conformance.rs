@@ -12,13 +12,22 @@ fn fetch_errors(store: Option<&str>) -> Vec<String> {
     if let Some(driver) = store {
         ticket["store"] = json!(driver);
     }
+    let mut orbitals = vec![json!({ "name": "Tickets", "entity": ticket,
+        "traits": [{ "name": "Desk", "linkedEntity": "Ticket",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK",
+                    "effects": [["fetch", "Ticket", { "id": "t1" }]] }] } }] })];
+    if let Some(driver) = store {
+        orbitals.push(json!({ "name": driver,
+            "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                    "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "ROW_READ" }] } }],
+            "pages": [{ "name": driver, "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }));
+    }
     let kernel = TestKernel::server().build(json!({
-        "name": "Desk",
-        "typeContractVersion": 1, "orbitals": [{ "name": "Tickets", "entity": ticket,
-            "traits": [{ "name": "Desk", "linkedEntity": "Ticket",
-                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
-                    "transitions": [{ "from": "idle", "to": "idle", "event": "LOOK",
-                        "effects": [["fetch", "Ticket", { "id": "t1" }]] }] } }] }]
+        "name": "Desk", "typeContractVersion": 1, "orbitals": orbitals
     }));
     let outcomes = kernel.dispatch("Desk", None, "LOOK", Value::Null).unwrap();
     outcomes
@@ -30,9 +39,9 @@ fn fetch_errors(store: Option<&str>) -> Vec<String> {
 }
 
 #[test]
-fn exec_conc_4_the_straight_through_dispatch_refuses_a_store_bound_row_ask() {
+fn exec_conc_4_a_store_bound_row_ask_of_a_kernel_with_no_owners_runs_its_driver_and_a_silent_driver_fails_the_ask() {
     let errors = fetch_errors(Some("Rows"));
-    assert!(errors.iter().any(|e| e.contains("bound to store driver Rows")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("store driver Rows sent no reply")), "{errors:?}");
 }
 
 #[test]
@@ -124,7 +133,7 @@ fn exec_conc_5_control_a_dispatch_on_a_fork_leaves_the_parent_session_alone() {
     assert_ne!(parent.snapshot_trait("T", None).state, "busy", "the parent shares no mutable state with the fork");
 }
 
-fn lane_schema() -> orbital_core_base::schema::types::OrbitalSchema {
+fn held_schema() -> orbital_core_base::schema::types::OrbitalSchema {
     from_json_value(&(serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -172,23 +181,23 @@ fn answered(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) -> V
 #[test]
 fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeyed_ask() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(lane_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema()).unwrap();
     let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
-    assert!(server.holds_lane(flight), "an unkeyed ask keeps the lane");
+    assert!(server.holds_process(flight), "an unkeyed ask holds its process");
     let ServerProgress::Queued { ticket: first } = server.start("Main", targeted("TOUCH", "Counter")).unwrap() else {
-        panic!("a request arriving while the lane is held waits");
+        panic!("a request for a process whose dispatch is parked waits");
     };
     let ServerProgress::Queued { ticket: second } = server.start("Main", targeted("TOUCH", "Counter")).unwrap() else {
         panic!("a second request queues behind the first");
     };
-    assert!(server.next().is_none(), "nothing starts while the parked dispatch holds the lane");
+    assert!(server.next().is_none(), "nothing starts while the parked dispatch holds its process");
     assert_eq!(server.get_state("Counter", None), "zero", "a queued request has not run");
     let ServerProgress::Done(_) = server.resume(flight, answered(requests)).unwrap() else {
         panic!("the answered dispatch commits");
     };
-    let (ticket, started) = server.next().expect("the lane is free, so the oldest queued request starts");
+    let (ticket, started) = server.next().expect("its process is free, so the oldest queued request starts");
     assert_eq!(ticket, first);
     assert!(matches!(started, Ok(ServerProgress::Done(_))));
     assert_eq!(server.get_state("Counter", None), "one");
@@ -199,17 +208,17 @@ fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeye
 }
 
 #[test]
-fn exec_conc_2_control_a_request_with_the_lane_free_starts_at_once() {
+fn exec_conc_2_control_a_request_with_its_process_free_starts_at_once() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(lane_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema()).unwrap();
     assert!(matches!(server.start("Main", targeted("TOUCH", "Counter")).unwrap(), ServerProgress::Done(_)));
     assert!(server.next().is_none());
 }
 
 #[test]
-fn exec_conc_2_control_an_abandoned_dispatch_frees_the_lane_for_the_queue() {
+fn exec_conc_2_control_an_abandoned_dispatch_frees_its_process_for_the_queue() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-    let server = EmbeddedServer::new(lane_schema()).unwrap();
+    let server = EmbeddedServer::new(held_schema()).unwrap();
     let ServerProgress::Await { flight, .. } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
@@ -217,8 +226,8 @@ fn exec_conc_2_control_an_abandoned_dispatch_frees_the_lane_for_the_queue() {
         panic!("queued behind the parked dispatch");
     };
     assert!(server.abandon(flight));
-    assert!(!server.holds_lane(flight));
-    let (started, _) = server.next().expect("the abandoned dispatch released the lane");
+    assert!(!server.holds_process(flight));
+    let (started, _) = server.next().expect("the abandoned dispatch released its process");
     assert_eq!(started, ticket);
 }
 

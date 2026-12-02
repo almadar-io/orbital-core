@@ -180,21 +180,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// The `@config` root a listener's guard reads: the listening trait's own resolved config defaults.
-    pub(super) fn listener_config(&self, trait_name: &str) -> Result<Value, Fault> {
-        let user = self.session_user()?;
-        if let Some(built) = self.registry.config_defaults.read().get(trait_name) {
-            return Ok(bind_user_forwards(built.clone(), &user));
-        }
-        let defs = self.registry.trait_definitions.read();
-        let Some(def) = defs.get(trait_name) else {
-            return Ok(Value::Null);
-        };
-        let built = config_defaults_value(def, &defs);
-        self.registry.config_defaults.write().insert(trait_name.to_string(), built.clone());
-        Ok(bind_user_forwards(built, &user))
-    }
-
     /// Whether an orbital the client program leaves out listens for `event` from `source` (`_metadata.serverListens`,
     /// matched by the delivery's own source rule): only the host can deliver it, so the emitting step is server work.
     pub(super) fn heard_off_client(&self, event: &str, source: &BusEventSource) -> bool {
@@ -264,7 +249,7 @@ impl RuntimeKernel {
         let ctx = listeners
             .iter()
             .any(|l| l.payload_mapping.is_some())
-            .then(|| BindingContextBuilder::new().payload(source_payload.clone()).build());
+            .then(|| BindingContextBuilder::new().payload(source_payload.clone()).now(self.entry_ms() as f64).build());
         let delivery = Arc::new(delivery_record_value(event, source_payload, source));
         let shared_digest = Arc::new(std::sync::OnceLock::new());
         for l in listeners {

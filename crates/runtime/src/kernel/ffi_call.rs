@@ -59,7 +59,7 @@ impl RuntimeKernel {
                 Value::string(signature_text(&signature)),
                 Value::array(marshalled),
             ];
-            let answer = self.io.os(op, &ask, host_key, principal, orbital)?;
+            let answer = self.step_io().os(op, &ask, host_key, principal, orbital)?;
             if mutptrs.is_empty() {
                 return Ok(answer);
             }

@@ -39,6 +39,7 @@ fn writes(name: &str) -> Vec<serde_json::Value> {
         json!({ "from": "idle", "to": "idle", "event": format!("ADD_{name}"), "effects": [["persist", "create", name, "@payload.data", route]] }),
         json!({ "from": "idle", "to": "idle", "event": format!("EDIT_{name}"), "effects": [["persist", "update", name, "@payload.data", route]] }),
         json!({ "from": "idle", "to": "idle", "event": format!("DROP_{name}"), "effects": [["persist", "delete", name, "@payload.id", route]] }),
+        json!({ "from": "idle", "to": "idle", "event": format!("READ_{name}"), "effects": [["persist", "read", name, "@payload.id", route]] }),
     ]
 }
 
@@ -46,7 +47,7 @@ fn writes(name: &str) -> Vec<serde_json::Value> {
 /// `none`. `Composer` is a page trait (a viewer's step); `Writer` is a `boot` trait (the program's step).
 fn schema() -> OrbitalSchema {
     let entities = [
-        entity("Message", "messages", json!({ "create_policy": owner_rule(), "update_policy": owner_rule(), "delete_policy": owner_rule() })),
+        entity("Message", "messages", json!({ "read_policy": owner_rule(), "create_policy": owner_rule(), "update_policy": owner_rule(), "delete_policy": owner_rule() })),
         entity("Inquiry", "inquiries", json!({ "access_waivers": { "create_anyone": true, "update_anyone": true, "delete_anyone": true } })),
         entity("Note", "notes", json!({})),
         entity("Waived", "waived", json!({ "access_waivers": { "create": "x", "update": "x", "delete": "x" } })),
@@ -169,6 +170,29 @@ fn control_a_program_session_step_is_not_the_anonymous_viewer() {
     let persist = ran.iter().flat_map(|(_, r)| r.effect_results.iter()).find(|r| matches!(r.effect, Effect::Persist { .. })).cloned();
     executed(&persist.expect("the program step persisted"));
     assert!(cache.find("Message", "m1").unwrap().is_some());
+}
+
+/// EXEC-FIELD-3: `persist read` is a door of the read gate; the entity's `@read` hides another viewer's row from it.
+#[test]
+fn a_persist_read_of_another_viewers_row_is_refused_and_returns_no_row() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = kernel(&cache, true);
+    cache.write("Message", "m1", &v(row("m1", "u1"))).unwrap();
+    let other = {
+        let _session = kernel.enter_session("s2");
+        identity::sign_in(&kernel, "u2", json!({}));
+        step(&kernel, "READ_Message", json!({ "id": "m1" }))
+    };
+    assert!(matches!(other.outcome, EffectOutcome::Failed), "{other:?}");
+    assert_eq!(other.code, Some(ServerEffectCode::Denied), "{other:?}");
+    assert!(other.return_value.is_none(), "no row: {other:?}");
+    let owner = {
+        let _session = kernel.enter_session("s1");
+        identity::sign_in(&kernel, "u1", json!({}));
+        step(&kernel, "READ_Message", json!({ "id": "m1" }))
+    };
+    executed(&owner);
+    assert_eq!(owner.return_value.as_ref().and_then(|row| row.get_path("sender")), Some(&Value::string("u1")), "control: the owner reads its own row");
 }
 
 #[test]

@@ -383,8 +383,8 @@ fn awaiting_call(
     }
 }
 
-/// Run `body` on its own thread and fail, not hang, when it has not finished in ten seconds: a dispatch parked on
-/// the kernel's lane never lets the next one in (EXEC-CONC-1).
+/// Run `body` on its own thread and fail, not hang, when it has not finished in ten seconds: a dispatch parked
+/// on its process never lets the next one of that process in (EXEC-CONC-1).
 fn within<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -392,7 +392,7 @@ fn within<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send + 'stat
     });
     match rx.recv_timeout(std::time::Duration::from_secs(10)) {
         Ok(done) => done,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what}: still waiting after 10 s, the lane stayed held"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what}: still waiting after 10 s, the process stayed held"),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: the body panicked"),
     }
 }
@@ -449,9 +449,9 @@ fn a_call_result_after_another_dispatch_moved_the_trait_is_handled_from_the_move
     });
 }
 
-// EXEC-CONC-0/1: a KEYED ask commits its dispatch and frees the lane (the answer is handled as its own dispatch,
-// FIFO behind whatever holds the lane then); only an UNKEYED parked ask keeps the lane until the dispatch commits.
-fn lane_schema() -> OrbitalSchema {
+// EXEC-CONC-0/1: a KEYED ask commits its dispatch and frees its process (the answer is handled as its own dispatch,
+// FIFO behind whatever holds the process then); only an UNKEYED parked ask holds the process until the dispatch commits.
+fn held_schema() -> OrbitalSchema {
     from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -483,34 +483,34 @@ fn answer_calls(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) 
 }
 
 #[test]
-fn control_an_unkeyed_parked_ask_keeps_the_lane_until_its_dispatch_commits() {
-    within("unkeyed lane control", || {
-        let server = EmbeddedServer::new(lane_schema()).unwrap();
+fn control_an_unkeyed_parked_ask_holds_its_process_until_its_dispatch_commits() {
+    within("unkeyed hold control", || {
+        let server = EmbeddedServer::new(held_schema()).unwrap();
         let (flight, requests) = awaiting_call(server.start("Main", request("SLOW", "Slow")).unwrap());
         let ServerProgress::Queued { ticket } = server.start("Main", judge("CALL")).unwrap() else {
-            panic!("a dispatch entered while an unkeyed ask held the lane");
+            panic!("a dispatch entered while an unkeyed ask held its process");
         };
-        assert!(server.next().is_none(), "nothing starts while the unkeyed ask holds the lane");
+        assert!(server.next().is_none(), "nothing starts while the unkeyed ask holds its process");
         let done = server.resume(flight, answer_calls(requests)).unwrap();
         assert!(matches!(done, ServerProgress::Done(_)));
-        let (started, progress) = server.next().expect("the lane was freed when the dispatch committed");
+        let (started, progress) = server.next().expect("the process was freed when the dispatch committed");
         assert_eq!(started, ticket);
         awaiting_call(progress.unwrap());
     });
 }
 
 #[test]
-fn a_keyed_calls_answer_waits_its_turn_behind_a_dispatch_that_holds_the_lane() {
-    within("keyed answer behind the lane holder", || {
-        let server = EmbeddedServer::new(lane_schema()).unwrap();
+fn a_keyed_calls_answer_waits_its_turn_behind_a_dispatch_that_holds_the_process() {
+    within("keyed answer behind the process holder", || {
+        let server = EmbeddedServer::new(held_schema()).unwrap();
         let (keyed_flight, keyed_requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
         let (slow_flight, slow_requests) = awaiting_call(server.start("Main", request("SLOW", "Slow")).unwrap());
         let ServerProgress::Queued { ticket } = server.resume(keyed_flight, answer_calls(keyed_requests)).unwrap() else {
-            panic!("the keyed answer ran while an unkeyed ask held the lane");
+            panic!("the keyed answer ran while an unkeyed ask held the process");
         };
         assert_eq!(server.get_state("Judge", None), "busy", "the queued answer has not run");
         assert!(matches!(server.resume(slow_flight, answer_calls(slow_requests)).unwrap(), ServerProgress::Done(_)));
-        let (resumed, progress) = server.next().expect("the keyed answer runs once the lane is free");
+        let (resumed, progress) = server.next().expect("the keyed answer runs once the process is free");
         assert_eq!(resumed, ticket);
         assert!(matches!(progress.unwrap(), ServerProgress::Done(_)));
         assert_eq!(server.get_state("Judge", None), "idle");
@@ -518,9 +518,9 @@ fn a_keyed_calls_answer_waits_its_turn_behind_a_dispatch_that_holds_the_lane() {
 }
 
 #[test]
-fn a_keyed_call_leaves_the_lane_free_for_an_unkeyed_dispatch() {
-    within("keyed call frees the lane", || {
-        let server = EmbeddedServer::new(lane_schema()).unwrap();
+fn a_keyed_call_leaves_the_process_free_for_an_unkeyed_dispatch() {
+    within("keyed call frees the process", || {
+        let server = EmbeddedServer::new(held_schema()).unwrap();
         awaiting_call(server.start("Main", judge("CALL")).unwrap());
         awaiting_call(server.start("Main", request("SLOW", "Slow")).unwrap());
     });

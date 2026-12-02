@@ -4113,6 +4113,32 @@ fn union_adds_the_passed_set_to_the_narrowed_one_without_duplicates() {
     assert_eq!(union(&a, &b), grants_of(json!({ "env": ["HOME", "AUTH_EMULATOR_HOST"] })));
 }
 
+fn origins(list: &[&str]) -> Vec<String> {
+    list.iter().map(|origin| origin.to_string()).collect()
+}
+
+#[test]
+fn narrowing_egress_keeps_only_the_origins_the_opener_holds() {
+    let held = origins(&["https://api.example.com"]);
+    let declared = origins(&["https://api.example.com", "https://evil.example.com"]);
+    assert_eq!(narrow_egress(&held, &declared), origins(&["https://api.example.com"]));
+}
+
+#[test]
+fn edge_narrowing_egress_matches_scheme_host_and_port_exactly() {
+    let held = origins(&["https://api.example.com"]);
+    let declared = origins(&["http://api.example.com", "https://api.example.com:8443", "https://api.example.com"]);
+    assert_eq!(narrow_egress(&held, &declared), origins(&["https://api.example.com"]));
+    assert!(narrow_egress(&[], &declared).is_empty(), "an opener holding none gives none");
+}
+
+#[test]
+fn a_program_with_no_egress_declared_stays_without_after_narrowing() {
+    let mut schema: crate::schema::types::OrbitalSchema = from_json_value(&json!({ "name": "p", "typeContractVersion": 1, "orbitals": [] })).unwrap();
+    narrow_program_egress(&mut schema, &origins(&["https://api.example.com"]));
+    assert_eq!(schema.egress, None);
+}
+
 #[test]
 fn a_computed_gpu_command_list_may_use_every_command_kind() {
     let gpu = |kind| OsRequirement::Gpu { kind };

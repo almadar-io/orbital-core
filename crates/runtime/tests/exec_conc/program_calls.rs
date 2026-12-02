@@ -1,7 +1,7 @@
-//! EXEC-CONC-10 (owner 2026-11-30 night, P-058 step 4d): a viewer's unit on the program's own state (a `boot`
-//! singleton) is a call to the program's kernel. The program's mailbox runs it as one message under the program's lane,
+//! EXEC-CONC-13 (owner 2026-11-30 night, P-058 step 4d): a viewer's unit on the program's own state (a `boot`
+//! singleton) is a call to the program's kernel. The program's mailbox runs it as one message on the program's kernel,
 //! so the program's singletons still step on the program's kernel one after the other; the viewer's dispatch keeps its
-//! own kernel's lane meanwhile and applies the reply where it popped the unit. Each test has a twin on one kernel.
+//! own kernel's thread meanwhile and applies the reply where it popped the unit. Each test has a twin on one kernel.
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;

@@ -33,6 +33,11 @@ impl RuntimeKernel {
         self.registry.config_defaults.write().insert(trait_def.name.clone(), built.clone());
         built
     }
+
+    /// The `@config` root a step of `trait_def` reads for `user`: its resolved defaults with the `@user` forwards bound.
+    pub(super) fn step_config(&self, trait_def: &TraitDefinition, user: &Value) -> Value {
+        bind_user_forwards(self.trait_config_defaults(trait_def), user)
+    }
 }
 
 /// A config value that is exactly a `@user.<path>` binding reads the viewer one hop; a field the viewer

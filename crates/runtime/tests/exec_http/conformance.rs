@@ -270,7 +270,9 @@ fn exec_inbound_1_the_kernel_serves_declared_hooks_and_decides_the_answer_and_th
     let unparsed = deliver(&kernel, "echo", &[("X-Mode", "parsed")], "not json", &none);
     assert_eq!(unparsed.status, 500, "control: a body that is not JSON is null, so the arm does not take it");
     assert!(!unparsed.body.contains("parsed-five"));
-    assert_eq!(pair(&deliver(&kernel, "echo", &[], raw, &none)), (500, r#"{"error":"inbound-unanswered"}"#), "a handler that emits no answer is unanswered");
+    let unanswered = deliver(&kernel, "echo", &[], raw, &none);
+    assert_eq!(unanswered.status, 500, "a handler that emits no answer is unanswered");
+    assert!(unanswered.body.contains(r#""code":"inbound-unanswered""#), "{}", unanswered.body);
 
     assert_eq!(pair(&deliver(&kernel, "echo", &[("x-mode", "twice")], "", &none)), (202, "first"), "the first emit of the answers event is the answer");
     assert_eq!(

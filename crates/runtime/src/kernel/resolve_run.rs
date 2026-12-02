@@ -11,6 +11,17 @@ use crate::resumable::{
 };
 
 impl RuntimeKernel {
+    /// [`Self::resolve_rows`] with the reads it makes asked for the step `io` views: the store's handler asks through `io`.
+    fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
+        let viewer = self.session_viewer().map_err(|e| e.to_string())?;
+        let mut ctx = BindingContext::new();
+        ctx.set_user(viewer);
+        match io.step_handle().and_then(|step| self.rows.stepped(step)) {
+            Some(rows) => rows.resolve_rows(reference, &ctx),
+            None => self.rows.resolve_rows(reference, &ctx),
+        }
+    }
+
     /// [`Self::resolve_rows`] as a resumable step, read in `session` (the program session when `None`): it returns [`ResolveProgress::Await`] at the first read the
     /// host has not answered, and [`ResolveProgress::Done`] with the page once every read is answered.
     pub fn start_resolve_rows(
@@ -63,16 +74,20 @@ impl RuntimeKernel {
             let Some(leg) = c.store.take() else { break };
             let StoreLeg { ask, driver, seed, call, frame } = *leg;
             let Some(driver) = driver else {
-                // The driver's pass runs on its frame's worker; a resolve holds no lane, so it waits for the reply here.
-                call.wait();
+                // The driver's pass runs on its frame's worker; a resolve holds no thread: it parks until the reply lands.
+                if !call.ready() {
+                    c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame }));
+                    return Ok(ResolveProgress::Await { continuation: c, requests: Vec::new() });
+                }
                 let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
                 if let Some(error) = super::store_park::driver_failure(&reply) {
+                    self.end_store_frame(call.key());
                     return Err(error);
                 }
                 self.resolve_answered(&mut c, ask, seed, reply);
                 continue;
             };
-            let driven = match self.drive_resumable(driver) {
+            let driven = match self.contain_dispatch(|| self.drive_resumable(driver)) {
                 Ok(driven) => driven,
                 Err(error) => {
                     self.store_calls.land(call.key(), &DispatchOutcomes::default());
@@ -105,17 +120,15 @@ impl RuntimeKernel {
                     } else {
                         self.store_calls.park(&call);
                         drop(frame);
-                        call.wait();
-                        call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()))
+                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame: None }));
+                        continue;
                     };
                     self.resolve_answered(&mut c, ask, seed, reply);
                 }
             }
         }
         let journal = std::mem::take(&mut c.journal);
-        let (result, end) = self
-            .io
-            .run_step(journal, || self.resolve_rows(&c.reference));
+        let (result, end) = self.io.run_step(journal, |io| self.resolve_rows_in(&c.reference, io));
         if let Some(diverged) = end.diverged {
             return Err(DispatchError::Resume(diverged));
         }

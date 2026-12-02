@@ -2,7 +2,7 @@
 // viewer's locale (`EventRequest.locale`). JS twin: `almadar-runtime/test/i18n-viewer-locale.test.ts`.
 
 use orbital_core_base::json_value::from_json_value;
-use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress, ServerRefusal};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 use {orbital_core_runtime::effects::response::{EventRequest, EventResponse}, orbital_core_base::schema::types::OrbitalSchema};
 use serde_json::json;
@@ -45,7 +45,7 @@ fn server() -> EmbeddedServer {
     EmbeddedServer::new(with_messages()).unwrap()
 }
 
-fn init(server: &EmbeddedServer, locale: Option<&str>) -> Result<EventResponse, String> {
+fn init(server: &EmbeddedServer, locale: Option<&str>) -> Result<EventResponse, ServerRefusal> {
     let request = EventRequest {
         event: "INIT".to_string(),
         target_trait: Some("HomePage".to_string()),
@@ -93,15 +93,12 @@ fn control_a_request_without_a_locale_renders_the_first_declared() {
     assert!(page.contains("\"content\":\"en\""), "{page}");
 }
 
-// EXEC-DIST-12: a locale the program does not declare is refused at admission.
+// EXEC-DIST-12: a locale the program does not declare is a typed refusal at admission (LOCALE_NOT_DECLARED, 400).
 #[test]
 fn edge_a_locale_the_program_does_not_declare_is_refused() {
-    let refused = init(&server(), Some("fr")).unwrap();
-    assert!(!refused.success);
-    assert!(refused.error.as_deref().is_some_and(|e| e.contains("\"fr\"")), "{:?}", refused.error);
-    let rejections = refused.rejections.as_ref().expect("a typed rejection");
-    assert_eq!(rejections[0].code, orbital_core_runtime::effects::response::TransitionRejectionCode::LocaleNotDeclared);
-    assert!(refused.client_effects().is_empty(), "nothing ran");
+    let refused = init(&server(), Some("fr")).unwrap_err();
+    assert_eq!((refused.code, refused.status), ("LOCALE_NOT_DECLARED", 400));
+    assert!(refused.message.contains("\"fr\""), "{}", refused.message);
 }
 
 #[test]

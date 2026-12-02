@@ -100,7 +100,10 @@ impl RuntimeKernel {
         entity_id: Option<&str>,
         tick_name: &str,
     ) -> Result<ProcessEventResult, KernelError> {
-        self.contain_dispatch(move || self.process_tick_in_turn(None, trait_name, entity_id, tick_name))
+        self.contain_dispatch(move || {
+            let (trait_name, entity_id, tick_name) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string());
+            self.run_entry(move |kernel| kernel.process_tick_in_turn(&trait_name, entity_id.as_deref(), &tick_name))
+        })
     }
 
     /// The binding context a tick of `trait_def` reads on row `entity_id` in `current_state` at `now`: no payload (drift
@@ -114,21 +117,13 @@ impl RuntimeKernel {
     ) -> Result<(orbital_core_eval::evaluator::BindingContext, SharedEntity), Fault> {
         let trait_name = trait_def.name.as_str();
         let user = self.session_user()?;
-        let ctx = BindingContextBuilder::new()
-            .payload(Value::object(ValueMap::default()))
-            .state(Value::string(current_state.to_string()))
-            .user(user.clone())
-            .now(now)
-            .current_theme(Value::String(
-                self.current_theme_key_for_trait(trait_name).into(),
-            ))
-            .pages(self.presentation.nav_pages.read().clone());
-        let mut ctx = self.with_viewer_i18n(ctx).build();
-        ctx.set_prob_entropy(self.prob_entropy());
-        ctx.set_sealed_outputs(self.sealed_outputs());
-        ctx.set_kernel_mem(self.kernel_mem());
-        ctx.set_kernel_introspect(self.kernel_introspect());
-        ctx.set_config(bind_user_forwards(self.trait_config_defaults(trait_def), &user));
+        let mut ctx = self.step_context(self.step_facts(
+            trait_def,
+            current_state,
+            Value::object(ValueMap::default()),
+            &user,
+            now,
+        ));
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
         let entity_data = self.read_trait_entity(trait_name, entity_type, entity_id);
         if !entity_data.is_null() {
@@ -139,27 +134,54 @@ impl RuntimeKernel {
 
     /// Whether a deadline tick's `at` names an instant at or before `now` (EXEC-TICK-9); null or a value that is no
     /// instant leaves the row unarmed.
-    pub(super) fn instant_reached(at: &SExpression, ctx: &orbital_core_eval::evaluator::BindingContext, now: f64) -> bool {
-        Self::instant_of(at, ctx).is_some_and(|due| due <= now)
+    pub(super) fn instant_reached(
+        &self,
+        trait_name: &str,
+        tick_name: &str,
+        at: &SExpression,
+        ctx: &orbital_core_eval::evaluator::BindingContext,
+        now: f64,
+    ) -> bool {
+        self.instant_of(trait_name, tick_name, at, ctx).is_some_and(|due| due <= now)
     }
 
-    /// The epoch milliseconds `at` names on this row, or `None` when it names no instant.
-    pub(super) fn instant_of(at: &SExpression, ctx: &orbital_core_eval::evaluator::BindingContext) -> Option<f64> {
-        match Evaluator::new().evaluate(at, ctx).ok()? {
-            Value::String(text) => orbital_core_eval::evaluator::parse_iso(&text).map(|(ms, _)| ms as f64),
-            _ => None,
+    /// The epoch milliseconds `at` names on this row, or `None` when it names no instant. An `at` that fails to
+    /// evaluate is reported and counted, never read as naming no instant.
+    pub(super) fn instant_of(
+        &self,
+        trait_name: &str,
+        tick_name: &str,
+        at: &SExpression,
+        ctx: &orbital_core_eval::evaluator::BindingContext,
+    ) -> Option<f64> {
+        match Evaluator::new().evaluate(at, ctx) {
+            Ok(Value::String(text)) => orbital_core_eval::evaluator::parse_iso(&text).map(|(ms, _)| ms as f64),
+            Ok(_) => None,
+            Err(error) => {
+                self.deadlines.note_instant_failed();
+                tracing::error!(
+                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                    trait_name = %trait_name, tick = %tick_name, error = %error,
+                    "a deadline tick's `at` failed to evaluate, so its row is not armed",
+                );
+                None
+            }
         }
     }
 
     pub(super) fn process_tick_in_turn(
         &self,
-        turn: Option<LaneTurn>,
         trait_name: &str,
         entity_id: Option<&str>,
         tick_name: &str,
     ) -> Result<ProcessEventResult, KernelError> {
-        let _lane = self.enter_lane(turn)?;
-        let _restore = self.restore_on_crash(_lane.is_outermost());
+        self.admit_entry()?;
+        let _restore = self.restore_on_crash();
+        self.process_tick_admitted(trait_name, entity_id, tick_name)
+    }
+
+    /// [`Self::process_tick_in_turn`] once the caller has been admitted.
+    fn process_tick_admitted(&self, trait_name: &str, entity_id: Option<&str>, tick_name: &str) -> Result<ProcessEventResult, KernelError> {
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
         self.process_tick_in_dispatch(trait_name, entity_id, entity_id, tick_name)
             .map_err(Fault::into_kernel)
@@ -201,18 +223,11 @@ impl RuntimeKernel {
             .ticks
             .as_ref()
             .and_then(|ticks| ticks.iter().find(|t| t.name == tick_name))
-            .ok_or_else(|| {
-                KernelError::Internal(format!("tick '{tick_name}' not found on '{trait_name}'"))
-            })?;
+            .ok_or_else(|| KernelError::TickNotFound { trait_name: trait_name.to_string(), tick: tick_name.to_string() })?;
 
-        let (current_state, entered_at) = {
-            let mut state_manager = self.state_manager.write();
-            let state_key = self.state_key(Some(state_entity));
-            let state = state_manager
-                .get_or_create_state(trait_name, state_key.as_deref())
-                .map_err(|e| KernelError::Internal(e.to_string()))?;
-            (state.current_state.clone(), state.entered_at)
-        };
+        let (current_state, entered_at) = self
+            .create_instance_then(trait_name, state_entity, stamp.now as i64, |state| (state.current_state.clone(), state.entered_at))
+            .map_err(|e| KernelError::Internal(e.to_string()))?;
 
         // `appliesTo` lists the trait states the tick runs in; none listed = every state. A tick with `afterEntryMs`
         // also waits until its row has been in that state that long (EXEC-TICK-8).
@@ -260,10 +275,10 @@ impl RuntimeKernel {
         self.note_frame(trait_name, &current_state, tick_name, entity_id, stamp.now);
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
         let (mut ctx, entity_data) = self.tick_context(&trait_def, &current_state, entity_id, stamp.now)?;
-        if self.io.suspended() {
+        if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
-        let not_due = tick.at.as_ref().is_some_and(|at| !Self::instant_reached(at, &ctx, stamp.now));
+        let not_due = tick.at.as_ref().is_some_and(|at| !self.instant_reached(trait_name, tick_name, at, &ctx, stamp.now));
 
         let unit_steps = self.enter_unit_steps(trait_name, tick_name, entity_id);
         // Guard gates the tick exactly like the JS runtime — evaluated through the one
@@ -301,9 +316,11 @@ impl RuntimeKernel {
             }
         }
 
-        *self.step.step_site.write() = Some((trait_name.to_string(), false));
+        *self.scratch().step_site.write() = Some((trait_name.to_string(), false));
+        let tick_step = self.enter_tick_step();
         let executed = self.execute_effects_with_entity(&tick.effects, &ctx);
-        *self.step.step_site.write() = None;
+        drop(tick_step);
+        *self.scratch().step_site.write() = None;
         drop(unit_steps);
         let (effect_results, captured_entity_data, scopes) = executed?;
 
@@ -324,7 +341,7 @@ impl RuntimeKernel {
             .collect::<Vec<_>>();
         self.inject_relation_options(trait_name, &mut effect_results);
         let failure = self.deliver_remote_emits(trait_name, false, &mut effect_results);
-        if self.io.suspended() {
+        if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
 
@@ -388,12 +405,10 @@ impl RuntimeKernel {
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
         self.contain_dispatch(move || {
-        let _lane = self.enter_lane(None)?;
-        let _restore = self.restore_on_crash(_lane.is_outermost());
         let mut dispatched =
             self.dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)?;
         if dispatched.outcome.executed {
-            dispatched.rerenders = self.rerender_stale();
+            dispatched.rerenders = self.run_entry(|kernel| Ok(kernel.rerender_stale()))?;
         }
         Ok(dispatched)
         })
@@ -411,8 +426,6 @@ impl RuntimeKernel {
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
         self.contain_dispatch(move || {
-        let _lane = self.enter_lane(None)?;
-        let _restore = self.restore_on_crash(_lane.is_outermost());
         let mut dispatched = self.dispatch_tick_own(trait_name, entity_id, tick_name, client_id)?;
         dispatched.emits = self.dispatch_tick_emits(orbital, trait_name, entity_id, tick_name, client_id, &dispatched.outcome)?;
         Ok(dispatched)
@@ -439,8 +452,19 @@ impl RuntimeKernel {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
-        let lane = self.enter_lane(None)?;
-        let _restore = self.restore_on_crash(lane.is_outermost());
+        let (trait_name, entity_id, tick_name, client_id) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string));
+        self.run_entry(move |kernel| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
+    }
+
+    fn dispatch_tick_own_in_turn(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<TickDispatch, KernelError> {
+        self.admit_entry()?;
+        let _restore = self.restore_on_crash();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         self.ensure_trait_loaded(trait_name)?;
         if !self.registry.trait_definitions.read().contains_key(trait_name) {
@@ -449,8 +473,7 @@ impl RuntimeKernel {
         // The leg replays the tick from the pre-tick row, so the store applies its writes once.
         let pre_tick_row = self.snapshot_trait(trait_name, Some(&eid)).entity;
 
-        let outcome =
-            self.process_tick_in_turn(Some(lane.turn()), trait_name, Some(&eid), tick_name)?;
+        let outcome = self.process_tick_admitted(trait_name, Some(&eid), tick_name)?;
         let (tick_own, _) = self.drain_server_leg_collector();
         // The tick's own delegated effects, by where their data lives: browser-stored data
         // leaves as one `runTick` leg; server-owned work in a browser-run tick is an
@@ -537,21 +560,11 @@ impl RuntimeKernel {
         if !outcome.executed || !outcome.effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
             return Ok(Vec::new());
         }
-        let _lane = self.enter_lane(None)?;
-        let _restore = self.restore_on_crash(_lane.is_outermost());
-        let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
-        let trait_def = self
-            .registry.trait_definitions
-            .read()
-            .get(trait_name)
-            .cloned()
-            .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
         debug!(
             target: "almadar::kernel",
             orbital = %orbital, trait_name = %trait_name, tick = %tick_name,
             "dispatch_tick",
         );
-        let mut emit_context: Option<(DispatchMode, BusEventSource)> = None;
         let mut emits = Vec::new();
         for er in outcome.effect_results.iter().filter(|er| !er.is_failed()) {
             let Effect::Emit {
@@ -561,54 +574,29 @@ impl RuntimeKernel {
             else {
                 continue;
             };
-            let (mode, source) = emit_context.get_or_insert_with(|| {
-                let mut source = self.emit_source(trait_name);
-                source.tick = Some(tick_name.to_string());
-                (self.dispatch_mode_of(&trait_def), source)
-            });
-            let mode = *mode;
-            let source = &*source;
-            let snapshot = matches!(mode, DispatchMode::RuntimeOptimistic)
-                .then(|| self.snapshot_trait(trait_name, Some(&eid)));
-            let seed_row = self.snapshot_trait(trait_name, Some(&eid)).entity;
-
-            let _stamp = self.begin_dispatch();
-            let mut own = Vec::new();
-            let mut fanned = Vec::new();
-            let handled = self.trait_handles(trait_name, &outcome.new_state, emitted);
-            self.emit_followup(
-                trait_name,
-                source,
-                handled,
-                false,
-                emitted,
-                ep,
-                &mut own,
-                &mut fanned,
-            );
-            let queue: VecDeque<CascadeItem> = own.into_iter().chain(fanned).collect();
-            let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
-            self.run_cascade(
-                &eid,
-                queue,
-                &mut DispatchVisits::default(),
-                &mut DispatchMemory::default(),
-                &mut outcomes,
-            )?;
-            let response = self.response_for(&outcomes, trait_name, emitted);
-            let dispatch = self.finish_client_dispatch(LegSeed {
-                trait_name,
-                event: emitted,
-                payload: ep.clone(),
-                entity_id,
-                client_id,
-                tick: Some(tick_name),
-                mode,
-                snapshot,
-                seed_row: &seed_row,
-                outcomes: &outcomes,
-                response,
-            });
+            let begin = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), outcome.new_state.clone(), emitted.clone(), ep.clone());
+            let begun = self.run_entry(move |kernel| kernel.begin_tick_emit(&begin.0, begin.1.as_deref(), &begin.2, &begin.3, &begin.4, &begin.5))?;
+            let TickEmitBegun { queue, mode, snapshot, seed_row } = begun;
+            let row = entity_id.map(str::to_string);
+            let outcomes = self.run_here(move |kernel| kernel.start_dispatch_announce(queue, row.as_deref()))?;
+            let finish = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string), emitted.clone(), ep.clone());
+            let dispatch = self.run_entry(move |kernel| {
+                let _stamp = kernel.begin_dispatch();
+                let response = kernel.response_for(&outcomes, &finish.0, &finish.4);
+                Ok(kernel.finish_client_dispatch(LegSeed {
+                    trait_name: &finish.0,
+                    event: &finish.4,
+                    payload: finish.5.clone(),
+                    entity_id: finish.1.as_deref(),
+                    client_id: finish.3.as_deref(),
+                    tick: Some(&finish.2),
+                    mode,
+                    snapshot,
+                    seed_row: &seed_row,
+                    outcomes: &outcomes,
+                    response,
+                }))
+            })?;
             emits.push(TickEmit {
                 event: emitted.clone(),
                 payload: ep.clone(),
@@ -617,4 +605,45 @@ impl RuntimeKernel {
         }
         Ok(emits)
     }
+
+    /// What one emit of a tick leaves to its cascade: the deliveries it reaches, the dispatch mode and the rows the leg
+    /// its dispatch makes replays from, all read before the cascade begins.
+    fn begin_tick_emit(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        new_state: &str,
+        emitted: &str,
+        payload: &Value,
+    ) -> Result<TickEmitBegun, KernelError> {
+        self.admit_entry()?;
+        let _restore = self.restore_on_crash();
+        let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let trait_def = self
+            .registry.trait_definitions
+            .read()
+            .get(trait_name)
+            .cloned()
+            .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
+        let mut source = self.emit_source(trait_name);
+        source.tick = Some(tick_name.to_string());
+        let mode = self.dispatch_mode_of(&trait_def);
+        let snapshot = matches!(mode, DispatchMode::RuntimeOptimistic).then(|| self.snapshot_trait(trait_name, Some(eid)));
+        let seed_row = self.snapshot_trait(trait_name, Some(eid)).entity;
+        let _stamp = self.begin_dispatch();
+        let mut own = Vec::new();
+        let mut fanned = Vec::new();
+        let handled = self.trait_handles(trait_name, new_state, emitted);
+        self.emit_followup(trait_name, &source, handled, false, emitted, payload, &mut own, &mut fanned);
+        Ok(TickEmitBegun { queue: own.into_iter().chain(fanned).collect(), mode, snapshot, seed_row })
+    }
+}
+
+/// An emit of a tick read for its cascade ([`RuntimeKernel::begin_tick_emit`]).
+struct TickEmitBegun {
+    queue: VecDeque<CascadeItem>,
+    mode: DispatchMode,
+    snapshot: Option<TraitSnapshot>,
+    seed_row: Value,
 }

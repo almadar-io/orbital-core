@@ -59,8 +59,14 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "a panic with no message".to_string())
 }
 
-/// Run `body` on this thread until it ends on purpose or is given up on.
-pub fn supervise(name: &str, mut body: impl FnMut() -> Exit) -> Supervised {
+/// The give-up reaction of a thread whose only dependent is the host's health: the given-up row it leaves in the table
+/// (`supervisedGivenUp`) is the whole report.
+pub fn host_unhealthy() {}
+
+/// Run `body` on this thread until it ends on purpose or is given up on. `on_give_up` runs once, after the row is
+/// marked and before this returns, and tells whoever depends on the thread (EXEC-DIST-9, EXEC-CALL-1: what a process
+/// leaves behind is heard as a named end); [`host_unhealthy`] names a thread nobody else waits on.
+pub fn supervise(name: &str, mut body: impl FnMut() -> Exit, on_give_up: impl FnOnce()) -> Supervised {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     with_rows(|rows| rows.insert(id, SupervisedThread { name: name.to_string(), restarts: 0, given_up: false, last_crash: None }));
@@ -88,6 +94,7 @@ pub fn supervise(name: &str, mut body: impl FnMut() -> Exit) -> Supervised {
                 })
             });
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_OS, thread = name, crash = %why, restarts, max_restarts = MAX_RESTARTS, window_secs = RESTART_WINDOW.as_secs(), "a supervised thread crashed too often and is given up on: it no longer runs");
+            on_give_up();
             return Supervised::GaveUp;
         }
         let restarts = with_rows(|rows| {
@@ -102,9 +109,9 @@ pub fn supervise(name: &str, mut body: impl FnMut() -> Exit) -> Supervised {
     }
 }
 
-/// Spawn a thread named `name` that runs `body` under [`supervise`].
-pub fn spawn(name: String, body: impl FnMut() -> Exit + Send + 'static) -> std::io::Result<std::thread::JoinHandle<Supervised>> {
-    std::thread::Builder::new().name(name.clone()).spawn(move || supervise(&name, body))
+/// Spawn a thread named `name` that runs `body` under [`supervise`], `on_give_up` telling its dependents.
+pub fn spawn(name: String, body: impl FnMut() -> Exit + Send + 'static, on_give_up: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<Supervised>> {
+    std::thread::Builder::new().name(name.clone()).spawn(move || supervise(&name, body, on_give_up))
 }
 
 /// Every supervised thread still running or given up on (a thread that ended on purpose leaves the table).
@@ -143,7 +150,7 @@ mod tests {
             }
             assert!(thread_named("supervise-test-restart").is_some_and(|t| t.restarts == 2 && t.last_crash.as_deref() == Some("crash 2")));
             Exit::Done
-        });
+        }, host_unhealthy);
         assert_eq!((ended, runs), (Supervised::Ended, 3), "the state held outside the body survived both restarts");
         assert!(thread_named("supervise-test-restart").is_none(), "control: a thread that ended on purpose leaves the table");
     }
@@ -154,18 +161,20 @@ mod tests {
         let ended = supervise("supervise-test-failed", || {
             runs += 1;
             if runs == 1 { Exit::Failed("poll failed".to_string()) } else { Exit::Done }
-        });
+        }, host_unhealthy);
         assert_eq!((ended, runs), (Supervised::Ended, 2));
     }
 
     #[test]
     fn a_body_that_always_panics_is_given_up_on_after_the_limit_and_reported() {
         let mut runs = 0;
+        let mut told = 0;
         let ended = supervise("supervise-test-give-up", || {
             runs += 1;
             panic!("always");
-        });
+        }, || told += 1);
         assert_eq!(ended, Supervised::GaveUp);
+        assert_eq!(told, 1, "the dependents were told once");
         assert_eq!(runs, MAX_RESTARTS + 1, "the limit's restarts, then the crash that passes it");
         let row = thread_named("supervise-test-give-up").expect("a given-up thread stays in the table");
         assert!(row.given_up && row.restarts == MAX_RESTARTS as u64 && row.last_crash.as_deref() == Some("always"), "{row:?}");
@@ -176,7 +185,7 @@ mod tests {
     #[test]
     fn control_a_body_that_ends_at_once_runs_once() {
         let mut runs = 0;
-        assert_eq!(supervise("supervise-test-once", || { runs += 1; Exit::Done }), Supervised::Ended);
+        assert_eq!(supervise("supervise-test-once", || { runs += 1; Exit::Done }, || panic!("a thread that ended on purpose told its dependents it was given up on")), Supervised::Ended);
         assert_eq!(runs, 1);
     }
 }

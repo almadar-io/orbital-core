@@ -83,9 +83,7 @@ impl RuntimeKernel {
             .zip(resolved)
             .map(|((_, source, scope), (slot, content))| (slot, source, content, scope))
             .collect();
-        self.renders
-            .write()
-            .record(trait_name, entity_id, renders, ctx);
+        self.with_render_viewer(|viewer| self.renders.write().record(viewer, trait_name, entity_id, renders, ctx));
     }
 
     /// Repaint every mounted trait whose last `render-ui` reads an entity that has changed since
@@ -129,29 +127,33 @@ impl RuntimeKernel {
                 let slot = self.frame_slot(trait_name, &entity_type, entity_id);
                 let own = self.shared_intrinsic_fields(&entity_type).map(|_| self.own_frame_slot(trait_name, entity_id));
                 let now = {
-                    let frames = self.frames.read();
+                    let (frame, own) = self.with_frames(|frames| {
+                        (frames.version_at(&slot.0, &slot.1), own.as_ref().and_then(|own| frames.version_at(&own.0, &own.1)))
+                    });
                     Seen {
-                        frame: frames.version(&slot),
-                        own: own.as_ref().and_then(|own| frames.version(own)),
-                        epoch: frames.epoch(),
+                        frame,
+                        own,
+                        epoch: self.records.frame_epoch(),
                         row: self.instance_row_at(&slot, &entity_type, entity_id),
                     }
                 };
-                let held_under = self.session_eid(entity_id);
-                let mut seen = self.repaint_seen.write();
-                let last = seen.get_mut(trait_name).and_then(|by_id| by_id.get_mut(&held_under));
-                let moved = match last {
-                    Some(last) => {
-                        let moved = !last.same(&now);
-                        *last = now;
-                        moved
-                    }
-                    None => {
-                        seen.entry(trait_name.to_string()).or_default().insert(held_under, now);
-                        true
-                    }
+                let Some(session) = self.session_key() else {
+                    return None;
                 };
-                drop(seen);
+                let moved = self.records.write(&session, |record| {
+                    let last = record.repaint_seen.get_mut(trait_name).and_then(|by_id| by_id.get_mut(entity_id));
+                    match last {
+                        Some(last) => {
+                            let moved = !last.same(&now);
+                            *last = now;
+                            moved
+                        }
+                        None => {
+                            record.repaint_seen.entry(trait_name.to_string()).or_default().insert(entity_id.to_string(), now);
+                            true
+                        }
+                    }
+                });
                 (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },
@@ -161,7 +163,7 @@ impl RuntimeKernel {
                 ctx.set_user(user.clone());
                 let def = self.registry.trait_definitions.read().get(trait_name).cloned();
                 if let Some(def) = def {
-                    ctx.set_config(bind_user_forwards(self.trait_config_defaults(&def), user));
+                    ctx.set_config(self.step_config(&def, user));
                 }
                 ctx
             },
@@ -234,7 +236,8 @@ mod session_render_tests {
 
     fn painted(kernel: &RuntimeKernel, session: &str) -> usize {
         let _session = kernel.enter_session(session);
-        kernel.renders.read().shown("Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
+        let session = kernel.thread_session();
+        kernel.renders.read().shown(session.as_deref(), "Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
     }
 
     #[test]
@@ -257,6 +260,33 @@ mod session_render_tests {
         }
         kernel.free_session("ana");
         assert_eq!(painted(&kernel, "ana"), 0, "a freed session's renders are still held");
+    }
+
+    fn held_by(kernel: &RuntimeKernel, session: &str) -> usize {
+        let process = orbital_core_base::session_key::SessionKey::viewer(session).unwrap();
+        kernel.renders.read().held_for(&process) + kernel.view_records.held_for(&process) + kernel.mount_ledger.read().held_for(&process)
+    }
+
+    fn hold_everything(kernel: &RuntimeKernel, session: &str) {
+        let _session = kernel.enter_session(session);
+        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        let process = kernel.session_key().unwrap();
+        let guest = from_json_value(&json!({ "type": "guest-view" })).unwrap();
+        kernel.renders.write().host_painted(&process, "Page", "side", Some(&guest));
+        kernel.declare_frames_protocol(2);
+        kernel.mount_client(session, "Home", ["Page"]);
+    }
+
+    #[test]
+    fn a_freed_session_leaves_nothing_of_its_renders_view_or_mounts_behind() {
+        let kernel = page();
+        hold_everything(&kernel, "ana");
+        hold_everything(&kernel, "ben");
+        assert!(held_by(&kernel, "ana") >= 5, "control: a live session holds its renders, host paint, guest view, view record and mount");
+        let ben = held_by(&kernel, "ben");
+        kernel.free_session("ana");
+        assert_eq!(held_by(&kernel, "ana"), 0, "a freed session still holds renders, a view record or mounts");
+        assert_eq!(held_by(&kernel, "ben"), ben, "control: another session's parts are untouched by the end");
     }
 
     fn kept(kernel: &RuntimeKernel, session: &str) -> (Value, Value) {
@@ -369,9 +399,9 @@ mod session_render_tests {
         mount(&kernel, "ana");
         kernel.set_runs_client_traits(true);
         assert!(repaint(&kernel, "ana").is_empty());
-        assert!(!kernel.repaint_seen.read().is_empty(), "control: the repaint recorded what ana saw");
+        assert!(kernel.records.count(|record| record.repaint_seen.len()) > 0, "control: the repaint recorded what ana saw");
         kernel.free_session("ana");
-        assert!(kernel.repaint_seen.read().is_empty(), "a freed session's repaint record is still held");
+        assert!(kernel.records.count(|record| record.repaint_seen.len()) == 0, "a freed session's repaint record is still held");
     }
 
     #[test]
@@ -386,7 +416,6 @@ mod session_render_tests {
 
     /// EXEC-STEP-5 with EXEC-DIST-9: another session mounting the page forgets only its own render, never `ana`'s.
     #[test]
-    #[ignore = "G-ORBITAL-CORE-279: red until P-058 removes the defect"]
     fn a_page_mounted_in_one_session_keeps_another_sessions_render_of_it() {
         let kernel = page();
         mount(&kernel, "ana");
@@ -400,7 +429,6 @@ mod session_render_tests {
 
     /// EXEC-STEP-5 with EXEC-DIST-9: another session's page switch clears only its own renders, never `ana`'s.
     #[test]
-    #[ignore = "G-ORBITAL-CORE-279: red until P-058 removes the defect"]
     fn a_page_remounted_in_one_session_keeps_another_sessions_render() {
         let kernel = page();
         mount(&kernel, "ana");
@@ -411,5 +439,20 @@ mod session_render_tests {
         }
         assert_eq!(painted(&kernel, "ana"), 1, "ben's remount forgot ana's render");
     }
-}
 
+    /// EXEC-STEP-5 with EXEC-DIST-9: another session unmounting the page forgets only its own render, never `ana`'s.
+    #[test]
+    fn a_page_unmounted_in_one_session_keeps_another_sessions_render() {
+        let kernel = page();
+        mount(&kernel, "ana");
+        mount(&kernel, "ben");
+        assert_eq!(painted(&kernel, "ana"), 1, "control: ana painted the page");
+        assert_eq!(painted(&kernel, "ben"), 1, "control: ben painted the page");
+        {
+            let _session = kernel.enter_session("ben");
+            kernel.unmount_traits(["Page"]);
+        }
+        assert_eq!(painted(&kernel, "ben"), 0, "control: ben's unmount forgot ben's own render");
+        assert_eq!(painted(&kernel, "ana"), 1, "ben's unmount forgot ana's render");
+    }
+}

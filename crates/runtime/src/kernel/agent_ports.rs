@@ -99,7 +99,7 @@ impl RuntimeKernel {
 
     /// The orbital and trait whose step is running: the position a relative address resolves from.
     pub(super) fn caller_position(&self) -> (Option<String>, String) {
-        let (caller_trait, _) = self.step.step_site.read().clone().unwrap_or_default();
+        let (caller_trait, _) = self.scratch().step_site.read().clone().unwrap_or_default();
         let caller_orbital = self.emit_source(&caller_trait).orbital;
         (caller_orbital, caller_trait)
     }
@@ -262,34 +262,14 @@ impl RuntimeKernel {
             let mut traits = Vec::new();
             for trait_name in &detail.traits {
                 // The instance table is a hash map: a trait's rows are answered in the order of their ids, never in table order.
-                let mut instances: Vec<(Option<String>, String)> = self
-                    .state_manager
-                    .read()
-                    .get_instances_for_trait(trait_name)
-                    .into_iter()
-                    .filter_map(|s| {
-                        Some((
-                            self.session_instance_id(s.entity_id.as_deref())?,
-                            s.current_state.clone(),
-                        ))
-                    })
-                    .collect();
+                let mut instances: Vec<(String, String)> = self.session_key().map(|session| self.records.instances_of(&session, trait_name)).unwrap_or_default();
                 instances.sort();
                 for (entity_id, state) in instances {
-                    let snapshot = self.snapshot_trait(trait_name, entity_id.as_deref());
-                    let entity = match (reads.frames, &entity_id) {
-                        (true, id) => self.step_frame(trait_name, id.as_deref().unwrap_or(crate::process_result::RUNTIME_SINGLETON)).to_value(),
-                        (false, _) => snapshot.entity,
-                    };
+                    let snapshot = self.snapshot_trait(trait_name, Some(entity_id.as_str()));
+                    let entity = if reads.frames { self.step_frame(trait_name, &entity_id).to_value() } else { snapshot.entity };
                     let mut row = ValueMap::default();
                     row.insert("trait".into(), Value::string(trait_name.clone()));
-                    row.insert(
-                        "entityId".into(),
-                        Value::string(entity_id.map_or_else(
-                            || "singleton".to_string(),
-                            |id| crate::process_result::public_entity_id(&id).to_string(),
-                        )),
-                    );
+                    row.insert("entityId".into(), Value::string(crate::process_result::public_entity_id(&entity_id).to_string()));
                     row.insert("state".into(), Value::string(state));
                     row.insert("entity".into(), entity);
                     traits.push(Value::object(row));
@@ -312,10 +292,7 @@ impl RuntimeKernel {
                 let mut row = ValueMap::default();
                 row.insert("owner".into(), Value::string(owner));
                 row.insert("entries".into(), Value::Number(t.entries as f64));
-                row.insert("waits".into(), Value::Number(t.waits as f64));
-                row.insert("waitedMs".into(), Value::Number(t.waited_ns as f64 / 1e6));
                 row.insert("heldMs".into(), Value::Number(t.held_ns as f64 / 1e6));
-                row.insert("parkedMs".into(), Value::Number(t.parked_ns as f64 / 1e6));
                 Value::object(row)
             });
             answer.insert("turns".into(), Value::array(turns.collect::<Vec<_>>()));
@@ -355,7 +332,7 @@ impl RuntimeKernel {
             let mut ask = ValueMap::default();
             ask.insert("trace".into(), Value::Number(steps as f64));
             let trace = self
-                .io
+                .step_io()
                 .run("program/inputs", &[Value::object(ask)])
                 .map_err(|failure| AgentPortFailure {
                     error: failure.message,
@@ -369,37 +346,41 @@ impl RuntimeKernel {
     /// `program/inputs { stats }`'s `traits`: every trait holding an instance, by name, with its instance count, the
     /// sessions they are held under, the entities they key and how many sit in each state, so a count that keeps climbing
     /// names its trait and where its instances stopped.
-    fn instances_by_trait(&self) -> Vec<Value> {
+    pub(super) fn instances_by_trait(&self) -> Vec<Value> {
         let mut names: Vec<String> = self.registry.trait_definitions.read().keys().cloned().collect();
         names.sort();
-        let manager = self.state_manager.read();
+        #[derive(Default)]
+        struct Held {
+            instances: usize,
+            sessions: std::collections::BTreeSet<String>,
+            entities: std::collections::BTreeSet<String>,
+            in_state: std::collections::BTreeMap<String, usize>,
+        }
+        let mut held: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
+        self.records.each(|process, record| {
+            for state in record.states.instances() {
+                let at = held.entry(state.trait_name.clone()).or_default();
+                at.instances += 1;
+                *at.in_state.entry(state.current_state.clone()).or_default() += 1;
+                at.sessions.insert(process.viewer_id().unwrap_or_default().to_string());
+                at.entities.insert(state.entity_id.clone().unwrap_or_default());
+            }
+        });
         names
             .into_iter()
             .filter_map(|name| {
-                let held = manager.get_instances_for_trait(&name);
-                if held.is_empty() {
-                    return None;
-                }
-                let mut sessions = std::collections::BTreeSet::new();
-                let mut entities = std::collections::BTreeSet::new();
-                let mut in_state: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-                for state in &held {
-                    *in_state.entry(state.current_state.as_str()).or_default() += 1;
-                    let key = state.entity_id.as_deref().unwrap_or_default();
-                    let (entity, session) = key.split_once(super::dispatch_scope::SESSION_SEPARATOR).unwrap_or((key, ""));
-                    sessions.insert(session.to_string());
-                    entities.insert(entity.to_string());
-                }
+                let held = held.remove(&name)?;
                 let mut row = ValueMap::default();
                 row.insert("trait".into(), Value::string(name));
-                row.insert("instances".into(), Value::Number(held.len() as f64));
-                row.insert("sessions".into(), Value::Number(sessions.len() as f64));
-                row.insert("entities".into(), Value::Number(entities.len() as f64));
-                let states: Vec<Value> = in_state
+                row.insert("instances".into(), Value::Number(held.instances as f64));
+                row.insert("sessions".into(), Value::Number(held.sessions.len() as f64));
+                row.insert("entities".into(), Value::Number(held.entities.len() as f64));
+                let states: Vec<Value> = held
+                    .in_state
                     .into_iter()
                     .map(|(name, count)| {
                         let mut at = ValueMap::default();
-                        at.insert("state".into(), Value::string(name.to_string()));
+                        at.insert("state".into(), Value::string(name));
                         at.insert("instances".into(), Value::Number(count as f64));
                         Value::object(at)
                     })
@@ -516,7 +497,7 @@ impl RuntimeKernel {
             }
         };
         match self
-            .io
+            .step_io()
             .run("program/dispatch", &ask)
             .and_then(|answer| crate::agent_ports::program_answer("program/dispatch", &ask, answer))
         {
@@ -532,7 +513,7 @@ impl RuntimeKernel {
     }
 }
 
-/// An agent-port effect's declared completion: `emit.success` carries `{ result }` (the one writing both paths share),
+/// An agent-port effect's declared completion: `emit.success` carries the answer (the one writing both paths share),
 /// `emit.failure` `{ error, errors? }`.
 pub(super) fn agent_port_completion_emit(
     emit: &FetchEmit,
@@ -541,14 +522,10 @@ pub(super) fn agent_port_completion_emit(
 ) -> Option<EffectResult> {
     match &result.outcome {
         EffectOutcome::Executed => {
-            let op = match &result.effect {
-                Effect::Custom { name, .. } => name.as_str(),
-                _ => "",
-            };
             let value = result.return_value.clone().unwrap_or(Value::Null);
             Some(EffectResult::executed(Effect::Emit {
                 event: emit.success.clone()?,
-                payload: super::with_key(crate::agent_ports::completion_result(op, value), key),
+                payload: super::keyed(crate::resumable::CompletionKind::Substrate, false, value, key),
             }))
         }
         EffectOutcome::Failed => super::substrate_completion_emit(emit, result, key).map(|mut done| {

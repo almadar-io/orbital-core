@@ -18,7 +18,7 @@ pub(crate) type Wake = Box<dyn FnOnce() + Send>;
 /// Why a call has no answer.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Down {
+pub enum Down {
     /// The callee's step panicked or its work failed.
     Crashed(String),
     /// The callee ended (its owner, session, kernel or guest went) before it answered.
@@ -29,6 +29,8 @@ pub(crate) enum Down {
     Cancelled,
     /// The callee's work settled with nothing to answer.
     NoReply,
+    /// The program was registered again: nothing booked under its earlier definition answers.
+    ReRegistered(String),
     /// The caller's wait ran out.
     Timeout,
 }
@@ -36,10 +38,40 @@ pub(crate) enum Down {
 impl std::fmt::Display for Down {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Down::Crashed(why) | Down::Ended(why) | Down::Refused(why) => f.write_str(why),
+            Down::Crashed(why) => write!(f, "crashed: {why}"),
+            Down::Ended(why) | Down::Refused(why) | Down::ReRegistered(why) => f.write_str(why),
             Down::Cancelled => f.write_str("the call was cancelled"),
             Down::NoReply => f.write_str("the call's work ended with no reply"),
             Down::Timeout => f.write_str("the call's wait timed out"),
+        }
+    }
+}
+
+impl Down {
+    /// The class of failure this end names.
+    pub fn failure(&self) -> orbital_core_base::failure::FailureKind {
+        use orbital_core_base::failure::FailureKind;
+        match self {
+            Down::Crashed(_) => FailureKind::Crashed,
+            Down::Ended(_) | Down::ReRegistered(_) => FailureKind::Ended,
+            Down::Refused(_) => FailureKind::Unavailable,
+            Down::Cancelled => FailureKind::Cancelled,
+            Down::NoReply => FailureKind::Failed,
+            Down::Timeout => FailureKind::Timeout,
+        }
+    }
+
+    /// The `(code, status)` a host answers this end with.
+    pub fn refusal(&self) -> orbital_core_base::failure::Refusal {
+        use orbital_core_base::failure::Refusal;
+        match self {
+            Down::Crashed(_) => Refusal::DISPATCH_CRASHED,
+            Down::Ended(_) => Refusal::DISPATCH_ENDED,
+            Down::Refused(_) => Refusal::DISPATCH_REFUSED,
+            Down::Cancelled => Refusal::DISPATCH_CANCELLED,
+            Down::NoReply => Refusal::DISPATCH_NO_REPLY,
+            Down::ReRegistered(_) => Refusal::PROGRAM_REREGISTERED,
+            Down::Timeout => Refusal::DISPATCH_TIMEOUT,
         }
     }
 }
@@ -83,6 +115,34 @@ impl RuntimeKernel {
         {
             let _ = label;
             None
+        }
+    }
+}
+
+/// The calls of one kind that are open, so a registration of the program again can end them all ([`Down::ReRegistered`]).
+pub(crate) struct OpenCalls<T> {
+    slots: Mutex<Vec<std::sync::Weak<CallSlot<T>>>>,
+}
+
+impl<T> Default for OpenCalls<T> {
+    fn default() -> Self {
+        OpenCalls { slots: Mutex::new(Vec::new()) }
+    }
+}
+
+impl<T> OpenCalls<T> {
+    /// `slot` is an open call; the calls that have ended since are forgotten.
+    pub(crate) fn enroll(&self, slot: &Arc<CallSlot<T>>) {
+        let mut slots = self.slots.lock();
+        slots.retain(|held| held.upgrade().is_some_and(|held| !held.ready()));
+        slots.push(Arc::downgrade(slot));
+    }
+
+    /// End every open call with `down`.
+    pub(crate) fn end_all(&self, down: &Down) {
+        let open = std::mem::take(&mut *self.slots.lock());
+        for slot in open.into_iter().filter_map(|held| held.upgrade()) {
+            slot.fill(Err(down.clone()));
         }
     }
 }
@@ -259,6 +319,7 @@ mod tests {
         })
     }
 
+    /// EXEC-CALL-1: a reply slot is filled once and every caller waiting on it is woken.
     #[test]
     fn every_caller_waiting_on_one_slot_is_woken_once_and_the_first_fill_stands() {
         let slot: CallSlot<u32> = CallSlot::default();
@@ -279,6 +340,19 @@ mod tests {
         let answered: Arc<CallSlot<u32>> = Arc::default();
         Callee::new(Arc::clone(&answered), "gone", "crashed").answer(Ok(7));
         assert_eq!(answered.reply(), Some(Ok(7)));
+    }
+
+    #[test]
+    fn every_open_call_ends_named_re_registered_and_an_ended_one_keeps_its_reply() {
+        let calls: OpenCalls<u32> = OpenCalls::default();
+        let open: Arc<CallSlot<u32>> = Arc::default();
+        let answered: Arc<CallSlot<u32>> = Arc::default();
+        calls.enroll(&open);
+        calls.enroll(&answered);
+        answered.fill(Ok(3));
+        calls.end_all(&Down::ReRegistered("again".to_string()));
+        assert_eq!(open.reply(), Some(Err(Down::ReRegistered("again".to_string()))));
+        assert_eq!(answered.reply(), Some(Ok(3)));
     }
 
     #[test]

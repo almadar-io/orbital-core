@@ -8,7 +8,6 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::{DispatchClock, KernelConfig};
-use orbital_core_runtime::kernel::owners::DetachedScope;
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::{RuntimeKernel, CROSS_TRAIT_CASCADE_CAP};
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, DispatchScope, KernelCompletionSink, OsCompletionSink, OsSessionPending};
@@ -32,7 +31,7 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 }
 
 fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
-    let _detached = DetachedScope::enter();
+    let _detached = kernel.enter_detached();
     kernel.dispatch(trait_name, None, event, payload(body)).unwrap();
 }
 
@@ -192,7 +191,7 @@ fn one_sender_two_messages(first: &str, second: &str) -> String {
     line_state(&kernel, "y")
 }
 
-// EXEC-CONC-10 (Erlang: FIFO per sender and receiver): one sender's two messages to one row step in the order sent.
+// EXEC-CONC-11 (Erlang: FIFO per sender and receiver): one sender's two messages to one row step in the order sent.
 #[test]
 fn one_senders_two_messages_to_one_row_step_in_the_order_sent() {
     assert_eq!(one_sender_two_messages("SEND_ONE", "SEND_TWO"), "both12");
@@ -304,7 +303,7 @@ fn row_asked(served: &Served) -> (String, CallSite) {
     served.asked.lock().unwrap()[0].clone()
 }
 
-// EXEC-CONC-10 / EXEC-QUEUE-10 (Erlang: one message at a time): a completion arriving while its row's owner is inside a
+// EXEC-CONC-13 / EXEC-QUEUE-10 (Erlang: one message at a time): a completion arriving while its row's owner is inside a
 // unit of another message runs only after that unit's message ends, and both effects are in the row's state.
 #[test]
 fn a_completion_arriving_while_its_rows_owner_is_busy_runs_after_the_message_in_hand() {
@@ -359,6 +358,7 @@ fn session_asking_program() -> OrbitalSchema {
         "traits": [{ "name": "View", "linkedEntity": "Note",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "answered" }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "TOUCH" },
+                { "from": "waiting", "to": "waiting", "event": "TOUCH" },
                 { "from": "idle", "to": "waiting", "event": "ASK", "effects": [["set", "@entity.mark", "asked"], ["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]] },
                 { "from": "waiting", "to": "answered", "event": "DONE", "effects": [["set", "@entity.mark", "done"], ["render-ui", "main", { "type": "stack", "children": [] }]] },
                 { "from": "idle", "to": "answered", "event": "DONE", "effects": [["set", "@entity.mark", "done"], ["render-ui", "main", { "type": "stack", "children": [] }]] }] } }],
@@ -404,39 +404,34 @@ fn a_completion_for_a_freed_session_creates_nothing_for_it() {
     assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"), "the completion made the freed session's state again");
 }
 
-// EXEC-CONC-10 (a session is freed in its owner's turn): a completion already queued on the session's busy owner when
-// the free is asked for leaves nothing of that session behind once both have run.
+// EXEC-CONC-10 (a session is freed in its process's turn): a completion already queued on the session's busy process
+// when the free is asked for leaves nothing of that session behind once both have run. The session's process is busy
+// with a dispatch of its own; a sibling process on its kernel is not (it runs beside), so the busy one is the session's.
 #[test]
-fn a_completion_waiting_on_a_busy_session_owner_when_the_session_is_freed_leaves_nothing_behind() {
+fn a_completion_waiting_on_a_busy_session_process_when_the_session_is_freed_leaves_nothing_behind() {
     let served = served_deferring(session_asking_program());
     let asked = asked_in_session(&served, "s1");
-    let owner = served.kernel.viewer_owner("s1").expect("a served program has schedulers");
-    let neighbour = (0..512)
-        .map(|i| format!("b{i}"))
-        .find(|b| served.kernel.viewer_owner(b).is_some_and(|other| Arc::ptr_eq(&other, &owner)))
-        .expect("a session on the same owner");
     let schedule = Schedule::new();
     served.kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
     let busy = {
         let kernel = Arc::clone(&served.kernel);
         std::thread::spawn(move || {
-            let _viewer = kernel.enter_session(&neighbour);
+            let _viewer = kernel.enter_session("s1");
             kernel.dispatch("View", None, "TOUCH", payload(json!({}))).unwrap();
         })
     };
     only_parked(&schedule);
     complete_on_a_thread(&served, asked).join().unwrap();
-    assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"), "the completion ran while its owner was busy");
+    assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"), "the completion ran while its process was busy");
     let freeing = {
         let kernel = Arc::clone(&served.kernel);
         std::thread::spawn(move || kernel.free_session("s1"))
     };
-    until("the free waits for the session's owner", || owner.dispatches_waiting() >= 1 || freeing.is_finished());
     schedule.run_free();
     busy.join().unwrap();
     freeing.join().unwrap();
-    until("the session's owner drained its mailbox", || !served.kernel.owner_work_in_flight());
+    until("the session's process drained its mailbox", || !served.kernel.owner_work_in_flight());
     assert!(!served.kernel.frame_sessions().contains(&"s1".to_string()), "a frame of the freed session was left behind");
     assert_ne!(view_state_in(&served.kernel, "s1").as_deref(), Some("answered"), "a state of the freed session was left behind");
 }
@@ -483,7 +478,7 @@ fn within(ready: impl Fn() -> bool) -> bool {
     true
 }
 
-// EXEC-CONC-1 / EXEC-CONC-10 (Erlang: selective receive): a completion whose asking dispatch is still open is postponed
+// EXEC-CONC-1 / EXEC-CONC-10 / EXEC-QUEUE-14 (Erlang: selective receive): a completion whose asking dispatch is still open is postponed
 // in its owner's mailbox; a later message to that owner runs meanwhile, and the completion runs once the dispatch ends.
 #[test]
 fn a_completion_postponed_for_its_open_asking_dispatch_lets_a_later_message_to_its_owner_run() {
@@ -584,7 +579,7 @@ fn a_cancelled_key_whose_completion_is_postponed_leaves_no_requester_once_it_run
     assert_eq!(table(&served.kernel, "completionOwners"), owners, "the ended dispatch's owner gate was kept");
 }
 
-/// The mailbox messages each owner started, in order, for one row: two deliveries and the completion of its ask.
+/// The mailbox messages each owner started, in order, for one row: the program's two host entries, two deliveries and the completion of its ask.
 fn recorded_messages() -> Vec<String> {
     let served = served_deferring(asking_rows_program());
     let schedule = Schedule::new();
@@ -599,15 +594,18 @@ fn recorded_messages() -> Vec<String> {
 }
 
 // P-058 recorded schedule: every mailbox message an owner starts is a point naming the owner, the kind and, for a
-// completion, its key; the same program under the same schedule records the same sequence.
+// completion, its key; every host entry is a Program message (`dispatch`); the same program under the same schedule
+// records the same sequence.
 #[test]
 fn a_recorded_sequence_of_mailbox_messages_is_the_same_on_a_second_run() {
     let first = recorded_messages();
     let kinds: Vec<&str> = first.iter().map(|point| point.split(':').nth(2).unwrap_or_default()).collect();
-    assert_eq!(kinds, ["deliver", "completion", "deliver"], "{first:?}");
-    assert!(first[0].ends_with(":message:deliver:Line:ASK"), "{first:?}");
-    assert!(first[1].contains(":message:completion:complete:"), "{first:?}");
-    assert!(first[2].ends_with(":message:deliver:Line:POKE"), "{first:?}");
+    assert_eq!(kinds, ["dispatch", "deliver", "completion", "dispatch", "deliver"], "{first:?}");
+    assert!(first[0].starts_with("program:"), "{first:?}");
+    assert!(first[1].ends_with(":message:deliver:Line:ASK"), "{first:?}");
+    assert!(first[2].contains(":message:completion:complete:"), "{first:?}");
+    assert!(first[3].starts_with("program:"), "{first:?}");
+    assert!(first[4].ends_with(":message:deliver:Line:POKE"), "{first:?}");
     assert_eq!(recorded_messages(), first);
 }
 
@@ -633,7 +631,6 @@ fn stamped_row(sent: bool) -> String {
 
 /// EXEC-SEED-1 (survey D2): a delivery sent to another owner steps with its emitter's stamp, so both read one `@now`.
 #[test]
-#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
 fn a_delivery_sent_to_another_owner_steps_with_the_senders_stamp() {
     assert_eq!(stamped_row(true), "same", "the row's step read a stamp of its own, not its emitter's");
 }
@@ -675,7 +672,7 @@ fn asked_row(sent: bool) -> String {
     });
     {
         let _viewer = served.kernel.enter_session("s1");
-        let _detached = sent.then(DetachedScope::enter);
+        let _detached = sent.then(|| served.kernel.enter_detached());
         served.kernel.dispatch("View", None, "PUSH", payload(json!({ "key": "a" }))).unwrap();
     }
     let state = || served.kernel.get_state("Line", Some("a")).map(|s| s.current_state).unwrap_or_default();
@@ -686,7 +683,6 @@ fn asked_row(sent: bool) -> String {
 /// EXEC-FIELD-3 / EXEC-DIST-9 (survey D2): a viewer's delivery sent to a program-wide row's owner steps for that viewer:
 /// the row's step reads who asked.
 #[test]
-#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
 fn a_delivery_sent_to_another_owner_steps_for_the_senders_asker() {
     assert_eq!(asked_row(true), "alice", "the sent delivery's step did not read the viewer who asked");
 }
@@ -746,7 +742,6 @@ fn ping_state(kernel: &RuntimeKernel) -> String {
 /// EXEC-QUEUE-4 (survey D2, D9): a cycle A→B→A of deliveries sent between two owners is one dispatch's cascade, so the
 /// cap stops it; it never runs all [`RALLY`] hops.
 #[test]
-#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
 fn a_cycle_of_sent_deliveries_between_two_owners_is_bounded_by_the_dispatch_caps() {
     let Some((kernel, serve)) = rally_served() else {
         eprintln!("skipped: one row kernel cannot hold the two rows apart");
@@ -770,8 +765,8 @@ fn control_a_cycle_stepped_in_place_is_cut_at_the_cap() {
 }
 
 /// A detached run's `ONE` to the row `y` waits in the row's mailbox (its owner not yet picked); then a dispatch the host
-/// waits on sends `TWO`, which it steps on the row in place. `run_sent_first` lets the row's owner run its mailbox
-/// before `TWO`. `Line`'s state once both stepped.
+/// waits on sends `TWO`, which reaches the row as a call queued behind `ONE`. `run_sent_first` lets the row's owner run
+/// its mailbox before `TWO` is sent. `Line`'s state once both stepped.
 fn sent_then_stepped_in_place(run_sent_first: bool) -> String {
     let kernel = served_with(rows_program());
     let schedule = Schedule::new();
@@ -785,17 +780,25 @@ fn sent_then_stepped_in_place(run_sent_first: bool) -> String {
         schedule.let_pass(&owner);
         schedule.allow(&pick);
         until("the sent ONE stepped the row", || line_state(&kernel, "y") == "one");
+        schedule.run_free();
+        kernel.dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap();
+    } else {
+        let two = {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || kernel.dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap())
+        };
+        until("the dispatch's call to the row is parked behind the waiting send", || kernel.parked_call_count() >= 1);
+        schedule.run_free();
+        two.join().unwrap();
     }
-    kernel.dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap();
     schedule.run_free();
     until("both stepped the row", || line_state(&kernel, "y").starts_with("both") && !kernel.owner_work_in_flight());
     line_state(&kernel, "y")
 }
 
 /// EXEC-QUEUE-2 / EXEC-CONC-10 (survey D5): a message sent to a row and still in its mailbox is stepped before a later
-/// unit of the same program session that reaches the row in place.
+/// unit of the same program session that reaches the row by a call.
 #[test]
-#[ignore = "G-ORBITAL-CORE-283: red until P-058 removes the defect"]
 fn a_later_step_in_place_does_not_overtake_an_earlier_send_waiting_in_the_rows_mailbox() {
     assert_eq!(sent_then_stepped_in_place(false), "both12", "the later in-place step overtook the message waiting in the row's mailbox");
 }
@@ -804,4 +807,83 @@ fn a_later_step_in_place_does_not_overtake_an_earlier_send_waiting_in_the_rows_m
 #[test]
 fn control_a_send_the_rows_owner_ran_first_is_stepped_first() {
     assert_eq!(sent_then_stepped_in_place(true), "both12");
+}
+
+/// `Desk` sends `WORK` and `OPEN` to the row `key` of `Line`. `Line` handles `WORK` only once `OPEN` took it to `ready`.
+fn postponing_program() -> OrbitalSchema {
+    let key = json!([{ "name": "key", "type": "string" }]);
+    let listen = |event: &str| json!({ "event": event, "triggers": event, "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } });
+    from_json_value(&json!({ "name": "postponing", "typeContractVersion": 1, "orbitals": [{
+        "name": "Work",
+        "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": key }, { "event": "OPEN", "scope": "external", "payloadSchema": key }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "SEND_WORK", "effects": [["emit", "WORK", { "key": "@payload.key" }]] },
+                  { "from": "idle", "to": "idle", "event": "SEND_OPEN", "effects": [["emit", "OPEN", { "key": "@payload.key" }]] }] } },
+            { "name": "Line", "linkedEntity": "Job",
+              "listens": [listen("WORK"), listen("OPEN")],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "done" }], "transitions": [
+                  { "from": "idle", "to": "ready", "event": "OPEN" },
+                  { "from": "ready", "to": "done", "event": "WORK" }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+    .unwrap()
+}
+
+fn settled(kernel: &RuntimeKernel) {
+    until("no owner work in flight", || !kernel.owner_work_in_flight());
+}
+
+// EXEC-QUEUE-12: a delivery that reaches an instance with no transition for its event waits, and is stepped once the
+// instance changes state to one that handles it.
+#[test]
+fn a_delivery_arriving_before_its_receiver_handles_it_is_stepped_once_the_receiver_gets_there() {
+    let kernel = served_with(postponing_program());
+    detached(&kernel, "Desk", "SEND_WORK", json!({ "key": "y" }));
+    settled(&kernel);
+    assert_ne!(line_state(&kernel, "y"), "done", "the delivery stepped a state with no transition for it");
+    assert_eq!(table(&kernel, "messagesPostponed"), 1);
+    detached(&kernel, "Desk", "SEND_OPEN", json!({ "key": "y" }));
+    until("the postponed delivery stepped", || line_state(&kernel, "y") == "done");
+    settled(&kernel);
+    assert_eq!(table(&kernel, "messagesPostponed"), 1, "the delivery was postponed again");
+}
+
+// Control: a delivery the receiver handles on arrival steps at once and is never postponed.
+#[test]
+fn control_a_delivery_the_receiver_handles_steps_at_once() {
+    let kernel = served_with(postponing_program());
+    detached(&kernel, "Desk", "SEND_OPEN", json!({ "key": "y" }));
+    detached(&kernel, "Desk", "SEND_WORK", json!({ "key": "y" }));
+    until("the delivery stepped", || line_state(&kernel, "y") == "done");
+    settled(&kernel);
+    assert_eq!(table(&kernel, "messagesPostponed"), 0);
+}
+
+// A direct dispatch (a viewer's or host's own event) is a call: no transition answers "not processed" at once and nothing
+// waits for a later state.
+#[test]
+fn a_direct_dispatch_with_no_transition_is_answered_not_processed_and_never_postponed() {
+    let kernel = served_with(postponing_program());
+    let outcomes = kernel.dispatch("Line", Some("y"), "WORK", payload(json!({ "key": "y" }))).unwrap();
+    assert!(outcomes.iter().all(|(_, step)| !step.executed), "the direct dispatch was processed");
+    settled(&kernel);
+    assert_eq!(table(&kernel, "messagesPostponed"), 0);
+    detached(&kernel, "Desk", "SEND_OPEN", json!({ "key": "y" }));
+    until("the row opened", || line_state(&kernel, "y") == "ready");
+    settled(&kernel);
+    assert_eq!(line_state(&kernel, "y"), "ready", "the direct dispatch waited for the state that handles it");
+}
+
+// Past 64 postponed messages for one instance the oldest is dropped and counted.
+#[test]
+fn the_sixty_fifth_postponed_message_drops_the_oldest_and_counts_it() {
+    let kernel = served_with(postponing_program());
+    for _ in 0..65 {
+        detached(&kernel, "Desk", "SEND_WORK", json!({ "key": "y" }));
+    }
+    settled(&kernel);
+    assert_eq!(table(&kernel, "messagesPostponed"), 65);
+    assert_eq!(table(&kernel, "messagesPostponedDropped"), 1);
 }

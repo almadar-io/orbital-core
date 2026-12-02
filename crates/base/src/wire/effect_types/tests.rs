@@ -304,3 +304,11 @@ fn g_orbital_core_138_a_table_missing_an_os_operator_is_a_typed_error_at_parse_e
     assert_eq!(fault.code(), crate::language_data::CODE_INVALID);
     assert!(fault.to_string().contains("gpu/device-open"), "{fault}");
 }
+
+#[test]
+fn a_head_is_known_when_the_table_declares_it_as_an_operator_or_an_effect() {
+    assert!(is_known_head("access-check"), "an effect");
+    assert!(is_known_head("str/concat"), "a pure operator");
+    assert!(!is_known_head("credential-purge"), "control: declared nowhere");
+    assert!(!is_known_head("concat"), "control: bare concat is no operator");
+}

@@ -2,34 +2,25 @@
 //! schedule lets it pass, so a test decides the order in which several kernels' units interleave and asserts on that
 //! order, never on elapsed time. The kernels, their lanes and their tables are the real ones.
 
-use super::scheduler::{BlockKind, Blocking, Ready, TurnEnd};
+use super::scheduler::{BlockKind, Blocking};
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+use super::scheduler::{Ready, Runnable, Schedulers, TurnEnd};
 use super::RuntimeKernel;
-use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 const STUCK: Duration = Duration::from_secs(30);
-/// How long the picking thread of a schedule with nothing ready waits before it ends; the next offer starts another.
-const PICKER_IDLE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Points {
     parked: Vec<String>,
     allowed: Vec<String>,
-    /// Labels whose kernels never stop: every point `<label>:…` passes.
+    /// Labels whose kernels never stop: every point `<label>:…` passes; `program` also lets the host entries' messages to the program mailbox (`pick:program`) pass.
     passing: Vec<String>,
     free: bool,
     passed: Vec<String>,
-    /// Mailboxes of the kernels following this schedule run by its one picking thread, in the order picked.
+    /// The mailboxes of the kernels following this schedule run on its one-slot scheduler, each turn picked at `pick:<label>`.
     picking: bool,
-    ready: VecDeque<Ready>,
-    picker: bool,
-}
-
-impl Points {
-    fn passes(&self, point: &str) -> bool {
-        self.free || self.passing.iter().any(|label| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')))
-    }
 }
 
 /// The points kernels wait at and the ones a test has let pass.
@@ -37,6 +28,35 @@ impl Points {
 pub struct Schedule {
     points: Mutex<Points>,
     moved: Condvar,
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    one_slot: std::sync::OnceLock<Arc<Schedulers>>,
+}
+
+/// A mailbox as a picking schedule's picker sees it: each turn waits at `pick:<label>` until the schedule lets it pass.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+struct Picked {
+    schedule: Arc<Schedule>,
+    ready: Ready,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Runnable for Picked {
+    fn turn(&self) -> TurnEnd {
+        self.schedule.at(format!("pick:{}", self.ready.label()));
+        self.ready.turn()
+    }
+
+    fn label(&self) -> String {
+        self.ready.label()
+    }
+
+    fn abandoned(&self) {
+        self.ready.abandoned();
+    }
+
+    fn rank(&self) -> u8 {
+        self.ready.rank()
+    }
 }
 
 impl Schedule {
@@ -47,7 +67,8 @@ impl Schedule {
     /// Stop here until `point` is allowed or the schedule runs free.
     fn at(&self, point: String) {
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
-        if points.free || points.passing.iter().any(|label| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':'))) {
+        let passes = |label: &String| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')) || (label == "program" && point == "pick:program");
+        if points.free || points.passing.iter().any(passes) {
             points.passed.push(point);
             return;
         }
@@ -122,9 +143,10 @@ impl Schedule {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).passed.clone()
     }
 
-    /// From now on the mailboxes of the kernels following this schedule run on one thread, one turn at a time, in the
-    /// order the test picks: every ready mailbox waits at `pick:<label>` (`program`, `scheduler-<n>`, `frame:<key>`)
-    /// until one is allowed; a free schedule, or `let_pass("pick")`, picks the one ready longest.
+    /// From now on the mailboxes of the kernels following this schedule run on the schedule's one-slot scheduler, the
+    /// real scheduler with this schedule as its picker (EXEC-CONC-2, EXEC-CONC-9): every turn waits at `pick:<label>`
+    /// (`program`, `scheduler-<n>`, `frame:<key>`) until it is allowed; a free schedule, or `let_pass("pick")`, lets the
+    /// scheduler's own pick rule choose (a call before other mail, then the one ready longest).
     pub fn pick_runnables(&self) {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).picking = true;
     }
@@ -133,64 +155,16 @@ impl Schedule {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).picking
     }
 
-    /// A mailbox with mail, for the picking thread, which starts if none runs.
-    pub(crate) fn offer(self: &Arc<Self>, ready: Ready) {
-        let start = {
-            let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
-            points.ready.push_back(ready);
-            !std::mem::replace(&mut points.picker, true)
-        };
-        self.moved.notify_all();
-        if start {
-            let schedule = Arc::clone(self);
-            if let Err(error) = std::thread::Builder::new().name("orb-sched-pick".to_string()).spawn(move || schedule.run_picks()) {
-                self.points.lock().unwrap_or_else(PoisonError::into_inner).picker = false;
-                tracing::error!(%error, "a controlled schedule's picking thread could not start");
-            }
-        }
+    /// The one-slot scheduler a picking schedule's mailboxes run on, started with the first.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn scheduler(&self) -> &Arc<Schedulers> {
+        self.one_slot.get_or_init(|| Schedulers::start("orb-sched-pick", 1))
     }
 
-    fn run_picks(&self) {
-        while let Some(ready) = self.next_pick() {
-            if ready.turn() == TurnEnd::More {
-                self.points.lock().unwrap_or_else(PoisonError::into_inner).ready.push_back(ready);
-            }
-        }
-    }
-
-    /// The ready mailbox the test picks next; `None` once nothing has been ready for [`PICKER_IDLE`].
-    fn next_pick(&self) -> Option<Ready> {
-        let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if points.ready.is_empty() {
-                let (next, waited) = self.moved.wait_timeout(points, PICKER_IDLE).unwrap_or_else(PoisonError::into_inner);
-                points = next;
-                if waited.timed_out() && points.ready.is_empty() {
-                    points.picker = false;
-                    return None;
-                }
-                continue;
-            }
-            let offered: Vec<String> = points.ready.iter().map(|ready| format!("pick:{}", ready.label())).collect();
-            let chosen = if points.passes(&offered[0]) { Some(0) } else { offered.iter().position(|point| points.allowed.contains(point)) };
-            let parked: Vec<String> = points.parked.iter().filter(|point| point.starts_with("pick:")).cloned().collect();
-            if let Some(at) = chosen {
-                points.parked.retain(|point| !point.starts_with("pick:"));
-                if let Some(allowed) = points.allowed.iter().position(|point| *point == offered[at]) {
-                    points.allowed.remove(allowed);
-                }
-                points.passed.push(offered[at].clone());
-                self.moved.notify_all();
-                return points.ready.remove(at);
-            }
-            if parked != offered {
-                points.parked.retain(|point| !point.starts_with("pick:"));
-                points.parked.extend(offered);
-                self.moved.notify_all();
-            }
-            let (next, _) = self.moved.wait_timeout(points, STUCK).unwrap_or_else(PoisonError::into_inner);
-            points = next;
-        }
+    /// `ready` as this schedule's picker hands it to its scheduler: each of its turns stops at its pick point.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn picker(self: &Arc<Self>, ready: Ready) -> Ready {
+        Arc::new(Picked { schedule: Arc::clone(self), ready })
     }
 }
 
@@ -211,12 +185,6 @@ impl RuntimeKernel {
     /// Label this kernel for `schedule` without reaching its schedulers (it is one).
     pub(super) fn follow_as_scheduler(&self, schedule: Arc<Schedule>, index: usize) {
         *self.schedule.write() = Some((schedule, format!("scheduler-{index}")));
-    }
-
-    /// How many dispatches wait for this kernel's lane now: what a test waits on to know a second dispatch has reached
-    /// the lane while the first is held at a point.
-    pub fn dispatches_waiting(&self) -> usize {
-        self.lane.waiting()
     }
 
     pub(crate) fn schedule_point(&self, point: &str) {
@@ -276,6 +244,81 @@ mod tests {
         kernel
     }
 
+    /// A mailbox of one message with a rank of its own, for the pick rule.
+    struct Ranked {
+        name: &'static str,
+        rank: u8,
+        work: Box<dyn Fn(&str) + Send + Sync>,
+    }
+
+    impl super::super::scheduler::Runnable for Ranked {
+        fn turn(&self) -> TurnEnd {
+            (self.work)(self.name);
+            TurnEnd::Empty
+        }
+
+        fn label(&self) -> String {
+            self.name.to_string()
+        }
+
+        fn abandoned(&self) {}
+
+        fn rank(&self) -> u8 {
+            self.rank
+        }
+    }
+
+    /// A free picking schedule runs `held` first and holds its thread until `late` are all ready; answers the order they
+    /// ran in after it.
+    fn order_a_free_schedule_runs(late: [(&'static str, u8); 3]) -> Vec<String> {
+        let schedule = Schedule::new();
+        schedule.pick_runnables();
+        schedule.run_free();
+        let order: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first: Ready = {
+            let (order, started, held) = (order.clone(), started.clone(), Mutex::new(held));
+            Arc::new(Ranked {
+                name: "held",
+                rank: 1,
+                work: Box::new(move |name| {
+                    order.lock().unwrap().push(name.to_string());
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = held.lock().unwrap().recv();
+                }),
+            })
+        };
+        assert!(schedule.scheduler().enqueue(schedule.picker(first), 0).is_ok());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the held mailbox never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (name, rank) in late {
+            let order = order.clone();
+            let late: Ready = Arc::new(Ranked { name, rank, work: Box::new(move |name| order.lock().unwrap().push(name.to_string())) });
+            assert!(schedule.scheduler().enqueue(schedule.picker(late), 0).is_ok());
+        }
+        release.send(()).unwrap();
+        while order.lock().unwrap().len() < 4 {
+            assert!(std::time::Instant::now() < deadline, "the ready mailboxes never all ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ran = order.lock().unwrap().clone();
+        ran
+    }
+
+    #[test]
+    fn a_free_picking_schedule_runs_a_call_before_other_ready_mailboxes() {
+        assert_eq!(order_a_free_schedule_runs([("first", 1), ("second", 1), ("call", 0)]), ["held", "call", "first", "second"]);
+    }
+
+    #[test]
+    fn control_a_free_picking_schedule_runs_equal_ranks_in_arrival_order() {
+        assert_eq!(order_a_free_schedule_runs([("first", 1), ("second", 1), ("third", 1)]), ["held", "first", "second", "third"]);
+    }
+
     fn work(kernel: Arc<RuntimeKernel>, row: &'static str) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             kernel.dispatch("Line", Some(row), "WORK", from_json_value(&json!({})).unwrap()).unwrap();
@@ -285,15 +328,20 @@ mod tests {
     /// Two kernels, each stopped inside a unit of its own dispatch; answers what `a` reads as the dispatch whose unit
     /// it is running before and after `b` began its unit.
     fn origin_seen_by_a_around_bs_unit(a: Arc<RuntimeKernel>, b: Arc<RuntimeKernel>) -> (Option<u64>, Option<u64>) {
+        let held = |kernel: &RuntimeKernel| match kernel.held_dispatches().as_slice() {
+            [one] => Some(*one),
+            [] => None,
+            many => panic!("one unit runs on the kernel, yet it holds {} origins", many.len()),
+        };
         let schedule = Schedule::new();
         a.follow_schedule(schedule.clone(), "a");
         b.follow_schedule(schedule.clone(), "b");
         let ran_a = work(a.clone(), "row-a");
         schedule.await_at("a:unit-begin");
-        let before = a.held_dispatch();
+        let before = held(&a);
         let ran_b = work(b.clone(), "row-b");
         schedule.await_at("b:unit-begin");
-        let after = a.held_dispatch();
+        let after = held(&a);
         schedule.run_free();
         ran_a.join().unwrap();
         ran_b.join().unwrap();

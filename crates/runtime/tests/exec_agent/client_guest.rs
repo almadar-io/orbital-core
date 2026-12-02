@@ -37,7 +37,7 @@ fn opener() -> RuntimeKernel {
                     { "from": "idle", "to": "idle", "event": "OPEN", "effects": [
                         ["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                     ] },
-                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"], ["set", "@entity.got", "@payload.result"]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["set", "@entity.got", "@payload.value"]] },
                     { "from": "idle", "to": "idle", "event": "DISPATCH", "effects": [
                         ["program/dispatch", "@payload.address", "@payload.payload", { "guest": "@entity.guest", "emit": emit() }]
                     ] },
@@ -45,7 +45,7 @@ fn opener() -> RuntimeKernel {
                         ["program/dispatch", "", {}, { "guest": "@entity.guest", "mount": "@payload.mount", "emit": emit() }]
                     ] },
                     { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] },
-                    { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.result"], ["set", "@entity.refused", null]] },
+                    { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"], ["set", "@entity.refused", null]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }
                 ] }
             }]

@@ -22,7 +22,7 @@ impl PartialEq for GuestKernel {
 }
 
 /// The work of a `program/open { path }` (EXEC-CONC-7): read the program, then build, register and mount the guest,
-/// run once by the host off the asking lane. Like [`GuestKernel`] it is live state that rides beside the ask and is
+/// run once by the host off the asking dispatch. Like [`GuestKernel`] it is live state that rides beside the ask and is
 /// never serialized; two asks are equal whatever work they carry.
 pub type GuestOpenFn = Box<dyn FnOnce() -> Result<Value, crate::effects::executor::SubstrateFailure> + Send>;
 
@@ -168,7 +168,7 @@ pub enum IoRequest {
         reply: Option<GuestReply>,
     },
     /// A `program/open { path }`: the host runs `work` (read, build, register, mount) and answers the open's answer;
-    /// keyed with a declared route it runs off the lane and settles through the call site's routes.
+    /// keyed with a declared route it runs off the dispatch and settles through the call site's routes.
     GuestOpen {
         work: GuestOpenWork,
         key: Option<String>,
@@ -384,20 +384,70 @@ pub fn call_key_session(host_key: &str) -> Option<Option<&str>> {
     Some((!session.is_empty()).then_some(session))
 }
 
+/// Which ask a completion answers; the one place its payload is shaped is [`CompletionPayload::shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    Os,
+    CallService,
+    Substrate,
+    Fetch,
+}
+
+/// How an ask settled: an answer, a failure (a record carrying `error`, and `kind`, `errors` or `code` when the ask
+/// has them; a failure that is not a record is the `error` text), or a `cancel-call`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompletionOutcome {
+    Answered(Value),
+    Failed(Value),
+    Cancelled,
+}
+
+/// The one payload a host answer reaches its route as (EXEC-QUEUE-10, EXEC-QUEUE-13), whatever asked.
+pub struct CompletionPayload;
+
+impl CompletionPayload {
+    /// Every host answer (`os/`, `call-service`, substrate, `program/*`) is `{ value, key }` (no answer is `{ key }`); only
+    /// a `fetch`'s own `{ data, totalCount }` wrapper keeps its fields and gains `key`. A failure is its record
+    /// (`{ error, kind?, key }`). A cancel is `{ key }`, only for a keyed `call-service`. `key` is the program's key; a
+    /// keyless call adds none.
+    pub fn shape(kind: CompletionKind, outcome: CompletionOutcome, key: Option<&str>) -> Option<Value> {
+        let mut fields = match outcome {
+            CompletionOutcome::Failed(Value::Object(fields)) => fields,
+            CompletionOutcome::Answered(Value::Object(fields)) if kind == CompletionKind::Fetch => fields,
+            CompletionOutcome::Answered(Value::Null) => ValueMap::new().into(),
+            CompletionOutcome::Answered(value) => ValueMap::from_iter([("value".into(), value)]).into(),
+            CompletionOutcome::Failed(error) => ValueMap::from_iter([("error".into(), error)]).into(),
+            CompletionOutcome::Cancelled if kind == CompletionKind::CallService && key.is_some() => ValueMap::new().into(),
+            CompletionOutcome::Cancelled => return None,
+        };
+        if let Some(key) = key {
+            fields.insert("key".into(), Value::string(key.to_string()));
+        }
+        Some(Value::Object(fields))
+    }
+}
+
 /// The event and payload `outcome` fires on `site`'s routes.
 pub fn substrate_completion_event(site: &CallSite, key: &str, outcome: Result<Value, Value>) -> Option<(String, Value)> {
-    let (event, payload) = match outcome {
-        Ok(payload) => (site.emit.success.clone()?, payload),
-        Err(payload) => (site.emit.failure.clone()?, payload),
+    let (event, outcome) = match outcome {
+        Ok(payload) => (site.emit.success.clone()?, CompletionOutcome::Answered(payload)),
+        Err(payload) => (site.emit.failure.clone()?, CompletionOutcome::Failed(payload)),
     };
-    let payload = match payload {
-        Value::Object(mut fields) => {
-            fields.insert("key".into(), Value::string(program_call_key(key).to_string()));
-            Value::Object(fields)
-        }
-        other => other,
-    };
-    Some((event, payload))
+    Some((event, CompletionPayload::shape(CompletionKind::Substrate, outcome, Some(program_call_key(key)))?))
+}
+
+/// A substrate or `program/*` op's settled answer as its route reads it: the op's answer (`program_answer`) or the failure's `{ error, errors? }`, then shaped by [`substrate_completion_event`].
+pub fn substrate_answer_event(
+    site: &CallSite,
+    key: &str,
+    op: &str,
+    args: &[Value],
+    outcome: Result<Value, crate::effects::executor::SubstrateFailure>,
+) -> Option<(String, Value)> {
+    let outcome = outcome
+        .and_then(|value| crate::agent_ports::program_answer(op, args, value))
+        .map_err(|failure| crate::agent_ports::failure_payload(&failure));
+    substrate_completion_event(site, key, outcome)
 }
 
 pub fn completion_event(
@@ -405,28 +455,17 @@ pub fn completion_event(
     key: &str,
     outcome: Result<Value, OsError>,
 ) -> Option<(String, Value)> {
-    let key = Value::string(program_call_key(key).to_string());
-    match outcome {
-        Ok(result) => {
-            let mut fields = match result {
-                Value::Object(fields) => fields,
-                other => ValueMap::from_iter([("value".into(), other)]).into(),
-            };
-            fields.insert("key".into(), key);
-            Some((site.emit.success.clone()?, Value::Object(fields)))
-        }
-        Err(error) => Some((
+    let (event, outcome) = match outcome {
+        Ok(result) => (site.emit.success.clone()?, CompletionOutcome::Answered(result)),
+        Err(error) => (
             site.emit.failure.clone()?,
-            Value::object(ValueMap::from_iter([
+            CompletionOutcome::Failed(Value::object(ValueMap::from_iter([
                 ("error".into(), Value::String(error.message.into())),
-                (
-                    "kind".into(),
-                    Value::String(error.kind.as_str().to_string().into()),
-                ),
-                ("key".into(), key),
-            ])),
-        )),
-    }
+                ("kind".into(), Value::String(error.kind.as_str().to_string().into())),
+            ]))),
+        ),
+    };
+    Some((event, CompletionPayload::shape(CompletionKind::Os, outcome, Some(program_call_key(key)))?))
 }
 
 /// How a deferred keyed `call-service` settled on its host.
@@ -437,26 +476,19 @@ pub enum CallOutcome {
     Cancelled,
 }
 
-/// The event a deferred keyed `call-service` outcome fires on its call site (EXEC-QUEUE-10), its payload carrying the
-/// program's key: the answer (a record gains `key`; any other value is passed as it stands), `{ error, key }`, or
-/// `{ key }`. `None` when the site declares no route for the outcome.
+/// The event a deferred keyed `call-service` outcome fires on its call site (EXEC-QUEUE-10), its payload shaped by
+/// [`CompletionPayload::shape`]. `None` when the site declares no route for the outcome.
 pub fn call_completion_event(site: &CallSite, key: Option<&str>, outcome: CallOutcome) -> Option<(String, Value)> {
-    let key = key.map(|k| Value::string(program_call_key(k).to_string()));
-    let with_key = |payload: Value| match (payload, &key) {
-        (Value::Object(mut fields), Some(key)) => {
-            fields.insert("key".into(), key.clone());
-            Value::Object(fields)
-        }
-        (other, _) => other,
-    };
-    match outcome {
-        CallOutcome::Answered(value) => Some((site.emit.success.clone()?, with_key(value))),
-        CallOutcome::Failed(message) => Some((
+    let key = key.map(program_call_key);
+    let (event, outcome) = match outcome {
+        CallOutcome::Answered(value) => (site.emit.success.clone()?, CompletionOutcome::Answered(value)),
+        CallOutcome::Failed(message) => (
             site.emit.failure.clone()?,
-            with_key(Value::object(ValueMap::from_iter([("error".into(), Value::String(message.into()))]))),
-        )),
-        CallOutcome::Cancelled => Some((site.emit.cancelled.clone()?, with_key(Value::object(ValueMap::new())))).filter(|_| key.is_some()),
-    }
+            CompletionOutcome::Failed(Value::object(ValueMap::from_iter([("error".into(), Value::String(message.into()))]))),
+        ),
+        CallOutcome::Cancelled => (site.emit.cancelled.clone()?, CompletionOutcome::Cancelled),
+    };
+    Some((event, CompletionPayload::shape(CompletionKind::CallService, outcome, key)?))
 }
 
 /// How a host settled a `call-service` other than by a result or an error.
@@ -515,6 +547,9 @@ pub enum IoAnswer {
     CredentialModeRead(Result<Option<String>, String>),
     CredentialModeWrite(Result<String, String>),
     Deliver(Result<Accepted, DeliverRefusal>),
+    /// The host provides nothing for this ask. A reply carrying it is replaced, on acceptance, by the answer the kernel's
+    /// one table gives the request (`unprovided_answer`); the kernel never journals it.
+    Unprovided,
 }
 
 /// Why the on-device model or embedder gave no answer.
@@ -535,6 +570,15 @@ impl ModelFailureKind {
             Self::Unconfigured => "unconfigured",
             Self::Unavailable => "unavailable",
             Self::Failed => "failed",
+        }
+    }
+
+    /// The class this kind belongs to.
+    pub fn failure(self) -> orbital_core_base::failure::FailureKind {
+        use orbital_core_base::failure::FailureKind;
+        match self {
+            Self::Unconfigured | Self::Unavailable => FailureKind::Unavailable,
+            Self::Failed => FailureKind::Failed,
         }
     }
 }
@@ -673,7 +717,7 @@ mod call_completion_tests {
         let answer = Value::object(ValueMap::from_iter([("answer".into(), Value::from(42.0))]));
         let (event, payload) = call_completion_event(&at, Some(&host_key), CallOutcome::Answered(answer)).expect("success route");
         assert_eq!((event.as_str(), key_of(&payload)), ("DONE", Some("job")));
-        assert_eq!(payload.get("answer").and_then(|v| v.number().ok()), Some(42.0));
+        assert_eq!(payload.get("value").and_then(|v| v.get("answer")).and_then(|v| v.number().ok()), Some(42.0));
         let (event, payload) = call_completion_event(&at, Some(&host_key), CallOutcome::Failed("model down".into())).expect("failure route");
         assert_eq!((event.as_str(), key_of(&payload)), ("FAILED", Some("job")));
         assert_eq!(payload.get("error").and_then(Value::as_str), Some("model down"));
@@ -682,15 +726,52 @@ mod call_completion_tests {
     }
 
     #[test]
-    fn edge_an_answer_that_is_not_a_record_is_passed_as_it_stands_and_a_key_the_kernel_did_not_scope_is_kept() {
+    fn edge_an_answer_that_is_not_a_record_is_wrapped_as_value_and_a_key_the_kernel_did_not_scope_is_kept() {
         let at = site(Some("DONE"), None, None);
         let (_, payload) = call_completion_event(&at, Some("plain"), CallOutcome::Answered(Value::from(7.0))).expect("success route");
-        assert_eq!(payload.number().ok(), Some(7.0));
+        assert_eq!(payload.get("value").and_then(|v| v.number().ok()), Some(7.0));
+        assert_eq!(key_of(&payload), Some("plain"));
         let (_, payload) = call_completion_event(&at, Some("plain"), CallOutcome::Answered(Value::object(ValueMap::new()))).expect("success route");
         assert_eq!(key_of(&payload), Some("plain"));
         let (_, payload) = call_completion_event(&at, None, CallOutcome::Answered(Value::object(ValueMap::new()))).expect("success route");
         assert_eq!(key_of(&payload), None, "edge: a keyless call adds no key");
         assert!(call_completion_event(&site(None, None, Some("STOPPED")), None, CallOutcome::Cancelled).is_none(), "edge: only a keyed call is cancelled");
+    }
+
+    #[test]
+    fn one_answer_reaches_its_route_as_one_payload_whichever_ask_made_it() {
+        let at = site(Some("DONE"), Some("FAILED"), None);
+        let host_key = host_call_key(None, "Keyed", "r1", "job");
+        let os = completion_event(&at, &host_key, Ok(Value::from(3.0))).expect("os").1;
+        let call = call_completion_event(&at, Some(&host_key), CallOutcome::Answered(Value::from(3.0))).expect("call").1;
+        let substrate = substrate_completion_event(&at, &host_key, Ok(Value::from(3.0))).expect("substrate").1;
+        assert_eq!(os, call);
+        assert_eq!(os, substrate);
+        assert_eq!(os.get("value").and_then(|v| v.number().ok()), Some(3.0));
+        assert_eq!(key_of(&os), Some("job"));
+        let record = Value::object(ValueMap::from_iter([("answer".into(), Value::from(1.0))]));
+        let substrate = substrate_completion_event(&at, &host_key, Ok(record.clone())).expect("substrate").1;
+        assert_eq!((substrate.get("value").and_then(|v| v.get("answer")).and_then(|v| v.number().ok()), key_of(&substrate)), (Some(1.0), Some("job")));
+        for payload in [
+            completion_event(&at, &host_key, Ok(record.clone())).expect("os").1,
+            call_completion_event(&at, Some(&host_key), CallOutcome::Answered(record.clone())).expect("call").1,
+        ] {
+            assert_eq!(payload, substrate);
+            assert_eq!((payload.get("value").and_then(|v| v.get("answer")).and_then(|v| v.number().ok()), key_of(&payload), payload.get("answer").is_none()), (Some(1.0), Some("job"), true));
+        }
+    }
+
+    #[test]
+    fn one_failure_rule_error_kind_when_the_ask_has_one_and_key() {
+        let at = site(Some("DONE"), Some("FAILED"), None);
+        let host_key = host_call_key(None, "Keyed", "r1", "job");
+        let os = completion_event(&at, &host_key, Err(OsError::new(orbital_core_base::os::OsErrorKind::Denied, "no"))).expect("os").1;
+        assert_eq!((os.get("error").and_then(Value::as_str), os.get("kind").and_then(Value::as_str), key_of(&os)), (Some("no"), Some("denied"), Some("job")));
+        let call = call_completion_event(&at, Some(&host_key), CallOutcome::Failed("no".into())).expect("call").1;
+        assert_eq!((call.get("error").and_then(Value::as_str), call.get("kind").is_none(), key_of(&call)), (Some("no"), true, Some("job")));
+        let failure = Value::object(ValueMap::from_iter([("error".into(), Value::string("no".to_string())), ("kind".into(), Value::string("io".to_string()))]));
+        let substrate = substrate_completion_event(&at, &host_key, Err(failure)).expect("substrate").1;
+        assert_eq!((substrate.get("kind").and_then(Value::as_str), key_of(&substrate)), (Some("io"), Some("job")));
     }
 
     #[test]

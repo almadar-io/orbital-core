@@ -88,7 +88,7 @@ impl<'a> VisitFrame<'a> {
 /// frame, so a long loop over a large entity does not retain a copy of every frame it passed.
 /// A frame field's digest is kept per trait for the value the field holds, so a field a step left
 /// unchanged is not digested again and two traits with one field name do not evict each other.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DispatchVisits {
     steps: HashMap<String, HashSet<u128>>,
     fields: HashMap<String, HashMap<String, (Arc<EvalValue>, u128)>>,

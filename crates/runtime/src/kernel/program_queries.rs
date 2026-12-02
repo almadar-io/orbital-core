@@ -204,7 +204,7 @@ impl RuntimeKernel {
         {
             return false;
         }
-        if self.composed_callsite.read().contains_key(self.session_eid(trait_name).as_str()) {
+        if self.has_composed(trait_name) {
             return false;
         }
         let Some(def) = self
@@ -351,20 +351,12 @@ impl RuntimeKernel {
     /// What mounts when a client opens `route_path`: the traits of the route pages its most specific
     /// matching pattern names (EXEC-ENDPOINT-3), and nothing from protocol endpoints.
     pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
-        let mut patterns: Vec<String> = Vec::new();
-        self.each_inline_page(|page| {
-            if page.is_route() {
-                patterns.push(page.path.clone());
-            }
-        });
-        let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns.iter().map(String::as_str)) else {
-            return Vec::new();
-        };
-        self.mounts_of(|page| {
-            page.is_route()
-                && orbital_core_base::route::path_matches_pattern(route_path, &page.path)
-                && orbital_core_base::route::compare_path_specificity(&page.path, best) == core::cmp::Ordering::Equal
-        })
+        self.resolved_route_pattern(route_path).map_or_else(Vec::new, |best| self.mounts_of_pattern(&best))
+    }
+
+    /// What mounts for the route pages declared at exactly `pattern`.
+    pub(super) fn mounts_of_pattern(&self, pattern: &str) -> Vec<crate::effects::response::MountSeed> {
+        self.mounts_of(|page| page.is_route() && page.path == pattern)
     }
 
     /// The entity a registered trait is bound to.
@@ -400,6 +392,6 @@ impl RuntimeKernel {
         let Some(def) = def else {
             return Ok(None);
         };
-        Ok(Some(bind_user_forwards(self.trait_config_defaults(&def), &user)))
+        Ok(Some(self.step_config(&def, &user)))
     }
 }
