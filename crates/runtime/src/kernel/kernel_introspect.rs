@@ -25,7 +25,7 @@ pub(super) struct Position {
     now: f64,
     dispatch: u64,
     step: u64,
-    worklist: Arc<Vec<WorklistEntry>>,
+    worklist: Option<Arc<Vec<WorklistEntry>>>,
 }
 
 /// What a step's pure `kernel/*` reads see; one instance serves every step, and each run's [`Position`] is held by its own scratch.
@@ -102,10 +102,11 @@ impl KernelIntrospect for StepKernel {
     }
 
     fn worklist(&self) -> Value {
-        let worklist = self.position(|position| Arc::clone(&position.worklist));
+        let worklist = self.position(|position| position.worklist.clone());
         Value::Array(
             worklist
                 .iter()
+                .flat_map(|entries| entries.iter())
                 .map(|entry| {
                     record([
                         ("event", Value::string(entry.event.as_str())),
@@ -1210,7 +1211,7 @@ impl RuntimeKernel {
         };
         self.introspect.note(|position| {
             position.step = step as u64;
-            position.worklist = Arc::new(worklist);
+            position.worklist = Some(Arc::new(worklist));
         });
     }
 
@@ -1237,9 +1238,7 @@ impl RuntimeKernel {
         self.scratch().queue_directives.write().clear();
         if self.introspect.enabled() {
             self.introspect.note(|position| {
-                if !position.worklist.is_empty() {
-                    position.worklist = Arc::default();
-                }
+                position.worklist = None;
             });
         }
     }
@@ -1302,7 +1301,7 @@ mod tests {
     fn stand(kernel: &RuntimeKernel, event: &str) {
         kernel.introspect.note(|position| {
             position.event = event.to_string();
-            position.worklist = Arc::new(vec![WorklistEntry { event: event.to_string(), trait_name: "T".to_string(), orbital: "O".to_string() }]);
+            position.worklist = Some(Arc::new(vec![WorklistEntry { event: event.to_string(), trait_name: "T".to_string(), orbital: "O".to_string() }]));
         });
     }
 

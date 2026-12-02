@@ -595,9 +595,9 @@ fn allocated_by_loop(blob: &str, steps: usize) -> usize {
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
-    let before = alloc_meter::thread_counts().bytes;
+    let before = alloc_meter::totals().bytes;
     let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
-    let spent = alloc_meter::thread_counts().bytes - before;
+    let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     spent
 }
@@ -612,6 +612,7 @@ fn an_unchanged_large_field_allocation_per_step_is_pinned() {
     const STEPS: usize = 30;
     const BLOB: usize = 64 * 1024;
     allocated_by_loop("x", STEPS);
+    allocated_by_loop(&"x".repeat(BLOB), STEPS);
     let large = allocated_by_loop(&"x".repeat(BLOB), STEPS);
     let small = allocated_by_loop("x", STEPS);
     let extra = large.saturating_sub(small);

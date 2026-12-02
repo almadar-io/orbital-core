@@ -320,6 +320,18 @@ fn a_gap_applies_nothing_and_asks_for_the_snapshot_from_the_version_held() {
 }
 
 #[test]
+fn a_gap_is_handed_out_once_and_a_newly_held_delta_asks_again() {
+    let k = client();
+    k.apply_server_response(&answer(versioned(0, 1, vec![set("v", "one")])), &HashSet::new()).unwrap();
+    let gap = k.apply_server_response(&answer(versioned(3, 4, vec![set("v", "four")])), &HashSet::new()).unwrap();
+    assert_eq!(gap.resync.map(|r| r.since), Some(1), "the fold that held the delta asks");
+    assert!(k.frames_resync().is_none(), "the same gap is not asked for a second time");
+    let more = k.apply_server_response(&answer(versioned(4, 5, vec![set("v", "five")])), &HashSet::new()).unwrap();
+    assert_eq!(more.resync.map(|r| r.since), Some(1), "control: a delta held after it asks again, so a lost resync is retried");
+    assert!(k.frames_resync().is_none());
+}
+
+#[test]
 fn a_snapshot_forgets_a_frame_the_server_no_longer_holds() {
     let k = client();
     k.apply_server_response(

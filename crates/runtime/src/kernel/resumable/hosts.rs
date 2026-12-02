@@ -94,7 +94,7 @@ pub(super) fn unprovided(request: &IoRequest) -> Unprovided {
         IoRequest::Tab { .. } => (Unavailable, NO_TAB_HOST.to_string()),
         IoRequest::Prompt { .. } => (Unavailable, NO_PROMPT_HOST.to_string()),
         IoRequest::Embed { .. } => (Unavailable, NO_EMBED_HOST.to_string()),
-        IoRequest::Os { .. } => (Unsupported, NO_PORT_HOST.to_string()),
+        IoRequest::Os { op, .. } => (Unsupported, orbital_core_base::os::OsError::no_os_host(*op).message),
         _ => (Unavailable, NO_PORT_HOST.to_string()),
     };
     Unprovided { message, kind }

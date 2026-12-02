@@ -658,7 +658,7 @@ type Done = std::sync::Mutex<std::sync::mpsc::Sender<(String, Vec<String>)>>;
 
 struct Asking {
     kernel: Arc<RuntimeKernel>,
-    nested: Arc<Nested>,
+    _nested: Arc<Nested>,
     sink: Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>,
     completions: std::sync::mpsc::Receiver<(String, Vec<String>)>,
 }
@@ -734,7 +734,7 @@ fn asking_kernel(keyed: bool) -> Asking {
         }),
     ));
     handles.completions.set_sink(sink.clone());
-    Asking { kernel, nested, sink, completions }
+    Asking { kernel, _nested: nested, sink, completions }
 }
 
 /// `GO` run to its end by the host, the host answering for `GO`'s turn: the traits and events it ran itself.

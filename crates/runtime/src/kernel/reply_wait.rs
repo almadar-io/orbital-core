@@ -17,6 +17,7 @@ type Replied = (String, Value);
 /// A `program/dispatch { reply }` call's wait: what it matches, its slot, and the guest's end of it.
 pub(crate) struct GuestWaiter {
     wanted: GuestReply,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     slot: Arc<CallSlot<Replied>>,
     callee: Mutex<Option<Callee<Replied>>>,
 }
@@ -48,6 +49,7 @@ impl InboundWaiter {
 /// What the kernel's table of waiting calls holds: held in the guest kernel's table, so the guest ending (closed, its
 /// kernel dropped) ends its calls.
 pub(crate) enum ReplyWaiter {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Guest(Arc<GuestWaiter>),
     Inbound(Arc<InboundWaiter>),
 }
@@ -65,6 +67,7 @@ impl Drop for Enrolled {
 }
 
 /// One registered guest wait.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct ReplyWait {
     waiter: Arc<GuestWaiter>,
     _enrolled: Enrolled,
@@ -72,6 +75,7 @@ pub(crate) struct ReplyWait {
 
 impl ReplyWait {
     /// The reply `(event, payload)`, or why there is none: the wait ran out ([`Down::Timeout`]) or the guest ended.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn wait(&self, timeout: std::time::Duration) -> Result<Replied, Down> {
         self.waiter.slot.wait_for(timeout)
     }
@@ -84,6 +88,7 @@ impl RuntimeKernel {
         Enrolled { entry, waiters: Arc::clone(&self.reply_waiters) }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn await_reply(&self, wanted: &GuestReply) -> ReplyWait {
         let landing = self.call_landing(|| wanted.events.join("|"));
         let slot = Arc::new(CallSlot::new(String::new(), landing));

@@ -730,13 +730,13 @@ fn every_client_sendable_request_field_is_a_dispatch_key_or_declared_host_only()
         "event": "E", "eventId": "id", "payload": {}, "entityId": "e", "targetTrait": "T", "clientId": "c", "locale": "en", "tick": "t",
         "sourceTrait": "S", "runTick": { "trait": "T", "tick": "t" }, "traits": [{ "trait": "T", "from": "idle" }], "entityByTrait": {},
         "behavior": "b", "delivery": { "event": "E" }, "dispatchLog": { "prevEvents": [], "prevStates": [] }, "mount": [], "unmount": ["T"],
-        "route": "/r", "crumb": "c", "residence": "server", "framesSince": 1, "framesProtocol": 2, "heldPayload": 1,
+        "route": "/r", "crumb": "c", "residence": "server", "framesSince": 1, "framesProtocol": 2, "heldPayload": 1, "askedUnder": 7,
     });
     let request: super::EventRequest = from_json_value(&every_field).expect("every field parses");
     let super::EventRequest {
         event: _, event_id: _, payload: _, entity_id: _, target_trait: _, client_id: _, locale: _, tick: _, source_trait: _, run_tick: _,
         traits: _, entity_by_trait: _, behavior: _, delivery: _, dispatch_log: _, mount: _, unmount: _, route: _, crumb: _, residence: _,
-        frames_since: _, frames_protocol: _, held_payload: _,
+        frames_since: _, frames_protocol: _, held_payload: _, asked_under: _,
     } = super::EventRequest::default();
     let wire = serde_json::to_value(&request).unwrap();
     let sent: Vec<&String> = wire.as_object().unwrap().keys().collect();

@@ -91,9 +91,9 @@ pub(super) struct FrameLife {
 /// The deadline ticks a process armed: `(trait, tick)` to each armed `(state entity, entity id)` and its due instant.
 #[derive(Default)]
 pub(super) struct ArmedDeadlines {
-    pub(super) rows: HashMap<(String, String), std::collections::BTreeMap<(String, String), f64>>,
+    pub(super) rows: std::collections::BTreeMap<(String, String), std::collections::BTreeMap<(String, String), f64>>,
     /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
-    pub(super) fired: HashMap<(String, String, (String, String)), f64>,
+    pub(super) fired: std::collections::BTreeMap<(String, String, (String, String)), f64>,
 }
 
 /// What a process is linked to: its end closes each (EXEC-DIST-9).
@@ -134,8 +134,8 @@ pub(super) struct ProcessState {
     /// Who the session is now, once it took part in the identity effects (EXEC-IDENTITY-1).
     pub(super) identity: Option<super::identity_session::IdentityBinding>,
     /// The page the session opened by its last route mount (EXEC-DIST-15).
-    pub(super) page: Option<SessionPage>,
-    pub(super) live: Option<super::LiveFrames>,
+    pub(super) page: Option<Box<SessionPage>>,
+    pub(super) live: Option<Box<super::LiveFrames>>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
     pub(super) mem_spare: std::collections::VecDeque<i64>,
     /// A store frame's life; empty for every other process.
@@ -349,7 +349,7 @@ impl ProcessRecords {
     }
 
     pub(super) fn page(&self, session: &SessionKey) -> Option<SessionPage> {
-        self.read(session, |record| record.page.clone()).flatten()
+        self.read(session, |record| record.page.as_deref().cloned()).flatten()
     }
 
     pub(super) fn has_composed(&self, session: &SessionKey, trait_name: &str) -> bool {
@@ -1536,3 +1536,4 @@ mod record_lock_tests {
         records.write_key(&key, |record| assert!(record.removed_rows.is_empty()));
     }
 }
+

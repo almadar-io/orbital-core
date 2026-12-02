@@ -971,7 +971,7 @@ fn exec_tick_4_a_visible_tick_runs_whether_or_not_its_trait_has_rendered_output_
         core.drive_ticks_blocking(),
         "the trait's output is on screen"
     );
-    core.trait_content.remove("T");
+    core.trait_content.shift_remove("T");
     assert!(core.drive_ticks_blocking(), "no output again: still not off screen");
     let mut always =
         kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }]));

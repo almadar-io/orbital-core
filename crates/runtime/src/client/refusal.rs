@@ -19,16 +19,16 @@ pub enum HostRefusal {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusalWire {
-    pub session_ended: bool,
-    /// The host's own text for a session end.
-    pub reason: Option<String>,
+    /// The host's text for the session end; absent when the answer ends no session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
 }
 
 impl From<HostRefusal> for RefusalWire {
     fn from(refusal: HostRefusal) -> Self {
         match refusal {
-            HostRefusal::SessionEnded { reason } => Self { session_ended: true, reason: Some(reason) },
-            HostRefusal::Other => Self { session_ended: false, reason: None },
+            HostRefusal::SessionEnded { reason } => Self { ended: Some(reason) },
+            HostRefusal::Other => Self { ended: None },
         }
     }
 }
@@ -74,9 +74,9 @@ mod tests {
     }
 
     #[test]
-    fn the_json_reads_back_as_camel_case() {
+    fn the_json_names_the_end_only_when_the_answer_ends_the_session() {
         let json = refusal_of_answer_json(409, r#"{"code":"SESSION_ENDED","error":"gone"}"#).unwrap();
-        assert_eq!(json, r#"{"sessionEnded":true,"reason":"gone"}"#);
-        assert_eq!(refusal_of_answer_json(200, "{}").unwrap(), r#"{"sessionEnded":false,"reason":null}"#);
+        assert_eq!(json, r#"{"ended":"gone"}"#);
+        assert_eq!(refusal_of_answer_json(200, "{}").unwrap(), "{}");
     }
 }

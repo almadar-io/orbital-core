@@ -326,7 +326,8 @@ fn a_viewers_two_dispatches_run_in_order_and_the_first_yields_to_another_owner()
     };
     assert_eq!(steps_of(&chained), steps_of(&twin_outcomes), "the sent chain's outcomes differ from the in-place twin's");
     let ran = messages(&schedule);
-    let chain_owner = ran.first().map(|(owner, _)| owner.clone()).expect("a message ran");
+    // Which of two processes' first messages a picker takes first is not ordered; the chain's owner is the one its rest ran on.
+    let chain_owner = ran.iter().find(|(_, what)| what.starts_with("continue:viewer:tab-a")).map(|(owner, _)| owner.clone()).expect("the chain yielded");
     let own: Vec<&str> = ran.iter().filter(|(owner, _)| *owner == chain_owner).map(|(_, what)| what.as_str()).collect();
     assert_eq!(own.first().copied(), Some("dispatch"), "{ran:?}");
     assert_eq!(own.last().copied(), Some("dispatch"), "{ran:?}");

@@ -160,8 +160,11 @@ fn message_owners(schedule: &Schedule) -> Vec<String> {
     schedule.passed().iter().filter(|point| point.contains(":message:deliver:")).map(|point| label_of(point)).collect()
 }
 
-// EXEC-CONC-9 (owner 2026-11-30 night, R2): one message per turn. Two owners each holding three messages, run by the one
-// picking thread of a schedule that always picks the mailbox ready longest, take turns; neither drains first.
+// EXEC-CONC-9 (owner 2026-11-30 night, R2): one message per turn. Two owners each hold three messages. The schedule lets
+// one pick through at a time, the one waiting longest, and only once every owner with mail waits at its pick again, so
+// the picks run as the one picking thread runs them. Each message is a turn of its own: the owners take turns and
+// neither drains first. (Letting both waiting picks go at once would start two turns together, an order no one slot
+// makes.)
 #[test]
 fn two_owners_with_a_backlog_each_take_turns_one_message_at_a_time() {
     let kernel = served_with(rows_program());
@@ -178,10 +181,22 @@ fn two_owners_with_a_backlog_each_take_turns_one_message_at_a_time() {
     }
     let offered = schedule.await_parked(2);
     assert!(offered.iter().all(|point| point.starts_with("pick:")), "{offered:?}");
-    schedule.run_free();
-    until("both owners ran their messages", || message_owners(&schedule).len() == 6 && !kernel.owner_work_in_flight());
+    for point in &offered {
+        schedule.let_pass(point.strip_prefix("pick:").expect("a pick point"));
+    }
+    let mut picked: Vec<String> = Vec::new();
+    for turn in 0..6 {
+        let ran = message_owners(&schedule);
+        let with_mail = offered.iter().filter(|point| ran.iter().filter(|owner| point.strip_prefix("pick:") == Some(owner.as_str())).count() < 3).count();
+        let waiting = schedule.await_parked(with_mail);
+        assert!(waiting.iter().all(|point| point.starts_with("pick:")), "{waiting:?}");
+        schedule.allow(&waiting[0]);
+        picked.push(waiting[0].strip_prefix("pick:").expect("a pick point").to_string());
+        until("the picked message started", || message_owners(&schedule).len() == turn + 1);
+    }
+    until("both owners ran their messages", || !kernel.owner_work_in_flight());
     let owners = message_owners(&schedule);
-    assert_ne!(owners[0], owners[1], "{owners:?}");
+    assert_eq!(owners, picked, "a message ran that was not picked");
     assert!(owners.windows(2).all(|pair| pair[0] != pair[1]), "an owner ran two messages in a row while the other waited: {owners:?}");
 }
 

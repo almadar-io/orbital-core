@@ -163,7 +163,7 @@ impl ProbState {
 /// Binding context for S-expression evaluation
 ///
 /// Provides access to runtime values during expression evaluation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BindingContext {
     /// Entity data (`@entity`), held field by field as the kernel keeps it
     pub entity: SharedEntity,
@@ -225,6 +225,49 @@ pub struct BindingContext {
     step_role: StepRole,
     /// What the render slot being resolved kept from its last render's maps (EXEC-RENDER-9); `None` elsewhere.
     map_memo: Option<super::map_memo::SharedMapMemo>,
+}
+
+/// Every `@` binding unset: the value bindings share one `Null` instead of allocating one each, so a step's context costs
+/// only what it sets.
+impl Default for BindingContext {
+    fn default() -> Self {
+        let null = Value::shared_null;
+        Self {
+            entity: SharedEntity::default(),
+            payload: null(),
+            state: null(),
+            config: null(),
+            user: null(),
+            current_theme: null(),
+            pages: null(),
+            now: None,
+            locale: null(),
+            messages: {
+                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, String>>> = orbital_core_base::sync::OnceLock::new();
+                Arc::clone(EMPTY.get_or_init(Arc::default))
+            },
+            catalogs: {
+                static EMPTY: orbital_core_base::sync::OnceLock<Arc<HashMap<String, Arc<HashMap<String, String>>>>> = orbital_core_base::sync::OnceLock::new();
+                Arc::clone(EMPTY.get_or_init(Arc::default))
+            },
+            event: null(),
+            prev_events: Default::default(),
+            prev_states: Default::default(),
+            callsite_payload: null(),
+            from_state: None,
+            to_state: None,
+            locals: Arc::default(),
+            secrets: Arc::default(),
+            prob: Arc::default(),
+            prob_entropy: None,
+            sealed: None,
+            kernel_mem: None,
+            kernel_introspect: None,
+            linear: None,
+            step_role: StepRole::default(),
+            map_memo: None,
+        }
+    }
 }
 
 /// The run a step belongs to, as the write rule of a persist reads it (EXEC-FIELD-4).

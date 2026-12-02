@@ -231,6 +231,37 @@ fn exec_conc_2_control_an_abandoned_dispatch_frees_its_process_for_the_queue() {
     assert_eq!(started, ticket);
 }
 
+#[test]
+fn exec_conc_2_a_request_made_under_the_dispatch_that_holds_its_process_is_refused_as_a_wait_on_itself() {
+    use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+        panic!("the unkeyed call parks its dispatch");
+    };
+    let reentry = orbital_core_runtime::effects::response::EventRequest { asked_under: Some(flight), ..targeted("TOUCH", "Counter") };
+    let refused = server.start("Main", reentry).expect_err("the parked dispatch waits on this request's answer");
+    assert_eq!((refused.code, refused.status), ("DISPATCH_NO_REPLY", 500), "{refused}");
+    assert_eq!(refused.message, format!("a dispatch made while answering dispatch #{flight}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)"));
+    assert!(server.next().is_none(), "the refused request was not queued");
+    assert_eq!(server.get_state("Counter", None), "zero");
+    assert!(matches!(server.resume(flight, answered(requests)).unwrap(), ServerProgress::Done(_)), "the asking dispatch goes on");
+}
+
+#[test]
+fn exec_conc_2_control_the_same_request_with_no_asking_dispatch_queues_and_once_it_ended_starts() {
+    use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+        panic!("the unkeyed call parks its dispatch");
+    };
+    assert!(matches!(server.start("Main", targeted("TOUCH", "Counter")).unwrap(), ServerProgress::Queued { .. }), "an outside request waits");
+    assert!(matches!(server.resume(flight, answered(requests)).unwrap(), ServerProgress::Done(_)));
+    assert!(server.next().is_some());
+    let after = orbital_core_runtime::effects::response::EventRequest { asked_under: Some(flight), ..targeted("TOUCH", "Counter") };
+    assert!(matches!(server.start("Main", after).unwrap(), ServerProgress::Done(_)), "an ended dispatch holds nothing");
+    assert_eq!(server.get_state("Counter", None), "two");
+}
+
 mod client_fold_order {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     use orbital_core_base::schema::types::OrbitalSchema;

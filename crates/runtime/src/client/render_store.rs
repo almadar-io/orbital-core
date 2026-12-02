@@ -240,7 +240,12 @@ impl RenderStore {
         if renders.is_empty() {
             return;
         }
-        let flushed = Arc::new(flushed.clone());
+        // A kept render repaints in later steps: the ledger of the step that painted it has ended.
+        let flushed = {
+            let mut kept = flushed.clone();
+            kept.set_step_role(orbital_core_eval::evaluator::context::StepRole { ledger: None, ..flushed.step_role().clone() });
+            Arc::new(kept)
+        };
         let instance = (trait_name.to_string(), entity_id.to_string());
         for (slot, source, resolved, scope) in renders {
             let source = match self.previous(&instance, &slot) {

@@ -1219,7 +1219,7 @@ mod inbound_wait_over_a_keyed_dispatch {
             let started = kernel.start_inbound(&route, [], "", None).expect("delivered");
             orbital_core_runtime::resumable::drive_blocking(&kernel, started, &ask).expect("the delivering dispatch ran")
         };
-        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer");
+        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer: {outcomes:?}");
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(10))));
             gate.send(()).expect("the host thread waits on its gate");

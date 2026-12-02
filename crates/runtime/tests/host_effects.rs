@@ -3608,11 +3608,6 @@ mod kernel_effects {
         }
     }
 
-    fn read_back(session: &mut Session) -> Vec<u8> {
-        let read = session.ok("READ");
-        read.get("data").and_then(Value::as_bytes).expect("bytes").to_vec()
-    }
-
     #[test]
     fn a_failed_step_leaves_no_shared_freeze_behind_and_a_committed_one_is_visible() {
         let mut session = Session::shared_block();

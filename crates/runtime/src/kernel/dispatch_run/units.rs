@@ -102,7 +102,7 @@ impl RuntimeKernel {
         let viewerless_tick = in_flight.tick.is_some() && session.is_none();
         let asker = if in_flight.program { context.viewer() } else { None };
         let unit_asker = if program_scope || viewerless_tick { asker } else { context.asker().cloned() };
-        let scope = UnitScope { context: Arc::new(viewer_scope::RunContext::unit(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned())) };
+        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned())) };
         let _unit = self.enter_unit(Arc::clone(&scope.context));
         let worked_for = scope.asker().cloned();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -157,6 +157,13 @@ impl RuntimeKernel {
             }
             _ => None,
         }
+    }
+
+    /// The request's locale held on `owner` while it starts the run, so the run it builds keeps it (EXEC-SEED-1): the
+    /// slot is per kernel, and a dispatch handed to its session's owner would otherwise start with none.
+    pub(in crate::kernel) fn carry_locale(&self, owner: &RuntimeKernel) -> Option<LocaleGuard> {
+        let locale = self.scratch().dispatch_locale.read().clone();
+        owner.hold_locale(locale.as_deref())
     }
 
     /// Replace the front tick plan that runs over every row by one plan per row of its trait's entity.
@@ -412,6 +419,9 @@ impl RuntimeKernel {
                 if result.is_some() && !*isolated {
                     fanned.extend(self.release_mount_after(scope, eid, event_name));
                 }
+                if result.as_ref().is_some_and(|r| r.executed && r.previous_state != r.new_state) && !*isolated {
+                    fanned.extend(self.release_postponed(scope, eid));
+                }
                 let followups = self.step_followups(
                     scope,
                     event_name,
@@ -638,7 +648,7 @@ impl RuntimeKernel {
             self.scratch().asker_inbox.write().push_back(item);
             return Ok(true);
         }
-        // EXEC-CONC-10: a delivery to a process this one is not is a message to that process, sent in step order; one a
+        // EXEC-CONC-11: a delivery to a process this one is not is a message to that process, sent in step order; one a
         // viewer waits on is a call to it. Nothing steps another process's state in place.
         let mut call = None;
         let mut creates = false;
@@ -784,7 +794,7 @@ impl RuntimeKernel {
         }
     }
 
-    /// Step `unit` on its owner, row kernel `to` or the program's kernel (`None`), and wait for what it did (EXEC-CONC-10,
+    /// Step `unit` on its owner, row kernel `to` or the program's kernel (`None`), and wait for what it did (EXEC-CONC-13,
     /// steps 4c and 4d). The sender's visits go with it and come back with the reply; the callee steps in the session,
     /// asker, program step, stamp, locale and host scope this thread steps in now.
     fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> Result<UnitReply, UnitFailed> {
@@ -853,7 +863,7 @@ impl RuntimeKernel {
     pub(super) fn begin_sent(&self, sent: super::owners::SentUnit, run: &mut DispatchRun) -> SeedRun {
         let super::owners::SentUnit { item, at: _, visited, steps, memory, context } = sent;
         let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
-        run.context = Box::new(context.as_run(false, identity));
+        run.context = context.as_run(false, identity);
         run.locale = context.locale().cloned();
         SeedRun {
             now: context.now(),
@@ -886,7 +896,7 @@ impl RuntimeKernel {
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
         let mut run = self.run_of(Vec::new());
-        run.context = Box::new(context.as_run(true, identity));
+        run.context = context.as_run(true, identity);
         run.locale = context.locale().cloned();
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
         run.seed = Some(SeedRun {
@@ -1378,7 +1388,7 @@ struct UnitFailed {
     requeue: Option<Box<CascadeItem>>,
 }
 
-/// One unit of a viewer's dispatch sent to the owner of the row it steps (EXEC-CONC-10, step 4c): the popped delivery
+/// One unit of a viewer's dispatch sent to the owner of the row it steps (EXEC-CONC-11, step 4c): the popped delivery
 /// as the sender resolved it, the sender's visits, and who and when the sender steps for.
 pub(crate) struct CalledUnit {
     unit: UnitStep,

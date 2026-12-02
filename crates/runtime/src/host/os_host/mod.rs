@@ -246,7 +246,7 @@ pub fn answer_os(host: Option<&OsHost<'_>>, request: &IoRequest) -> IoAnswer {
         return IoAnswer::Service(Err("not an os request".to_string()));
     };
     let Some(host) = host else {
-        return IoAnswer::Os(Err(OsError::new(OsErrorKind::Unsupported, format!("{}: no os host configured", op.name()))));
+        return IoAnswer::Os(Err(OsError::no_os_host(*op)));
     };
     let _span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_OS, "os ask", op = ?op, keyed = key.is_some()).entered();
     let resolved = match resolve_anchored_args(*op, args, &host.handles.anchors) {

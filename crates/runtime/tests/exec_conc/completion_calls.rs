@@ -154,10 +154,10 @@ fn host(serves: bool) -> Host {
             ran.lock().unwrap().push((event.to_string(), steps));
         })
     };
-    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
-    if serves {
-        handles.completions.set_sink(sink.clone());
-    }
+    let sink = KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done);
+    // The twin is a one-kernel host: its owners run on the calling thread in the canonical order (EXEC-CONC-2).
+    let sink = Arc::new(if serves { sink } else { sink.on_calling_thread() });
+    handles.completions.set_sink(sink.clone());
     Host { kernel, sink, answer, asked, ran, routed, boomed, _handles: handles }
 }
 

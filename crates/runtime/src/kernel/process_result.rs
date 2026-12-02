@@ -16,8 +16,7 @@ pub const RUNTIME_SINGLETON: &str = "\u{0}singleton";
 
 /// The one shared `Null` payload a step without a payload carries, so a tick or a repaint allocates none.
 pub(crate) fn null_payload() -> std::sync::Arc<Value> {
-    static NULL: std::sync::OnceLock<std::sync::Arc<Value>> = std::sync::OnceLock::new();
-    std::sync::Arc::clone(NULL.get_or_init(|| std::sync::Arc::new(Value::Null)))
+    Value::shared_null()
 }
 
 /// The id a wire names the runtime singleton by: `singleton`.

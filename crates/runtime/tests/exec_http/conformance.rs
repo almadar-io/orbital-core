@@ -299,4 +299,14 @@ fn exec_inbound_1_the_kernel_serves_declared_hooks_and_decides_the_answer_and_th
 
     assert_eq!(kernel.inbound_only_trait("Main", Some("Echo"), "ECHO"), Some("Echo".to_string()), "a hook event is inbound-only");
     assert_eq!(kernel.inbound_only_trait("Main", Some("Echo"), "INIT"), None, "control: an ordinary event is not");
+
+    use orbital_core_runtime::effects::response::{EventRequest, TransitionRejectionCode};
+    use orbital_core_runtime::kernel::request::{Opened, RequestCaller};
+    let echo = EventRequest { event: "ECHO".into(), target_trait: Some("Echo".into()), ..Default::default() };
+    let refused_inbound_only = |caller: RequestCaller| match hooks_kernel().open_request("Main", &echo, caller) {
+        Ok(Opened::Answered(answer)) => answer.rejections.unwrap_or_default().iter().any(|r| r.code == TransitionRejectionCode::InboundOnlyEvent),
+        _ => false,
+    };
+    assert!(refused_inbound_only(RequestCaller { wire: true, input: false }), "a browser's request naming a hook event is refused");
+    assert!(!refused_inbound_only(RequestCaller::default()), "control: the program's own request (a host's hook intake) is not");
 }

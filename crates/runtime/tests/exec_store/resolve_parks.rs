@@ -129,7 +129,7 @@ fn a_resolve_whose_store_call_has_not_answered_parks_with_no_request_and_complet
         let (key, site) = deferred(&served, parks);
         assert!(!continuation.reply_ready(), "the driver has not answered, yet the resolve reports its reply ready");
         let (woken, wake) = channel();
-        continuation.when_reply_ready(Box::new(move || drop(woken.send(()))));
+        continuation.when_reply_ready(Box::new(move || { let _ = woken.send(()); }));
         assert_eq!(wake.try_recv(), Err(TryRecvError::Empty), "the wake fired before the reply landed");
 
         let sink = Arc::clone(&served.sink);
@@ -160,7 +160,7 @@ fn control_an_immediately_answered_resolve_parks_for_its_frames_reply_and_is_don
             ResolveProgress::Await { continuation, requests } => {
                 assert!(requests.is_empty(), "a parked resolve asks the host nothing: {requests:?}");
                 let (landed, wait) = channel();
-                continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
                 wait.recv_timeout(BOUND).expect("the reply never landed");
                 progress = served.kernel.resume_resolve_rows(continuation, Vec::new()).expect("the resolve resumed");
             }

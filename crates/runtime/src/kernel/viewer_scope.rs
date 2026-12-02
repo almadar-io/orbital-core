@@ -58,7 +58,7 @@ impl std::fmt::Debug for RunContext {
     }
 }
 
-/// The detachment (EXEC-CONC-10) a run steps in.
+/// The detachment (EXEC-CONC-11) a run steps in.
 #[derive(Debug, Clone, Default)]
 struct Carried {
     detached: bool,
@@ -111,6 +111,26 @@ impl RunContext {
         self.peak.as_ref().map(super::dispatch_run::DispatchPeak::key)
     }
 
+    /// A context holding `scratch` and nothing else: building one from [`Default`] would mint a scratch only to drop it.
+    pub(crate) fn with_scratch(scratch: Arc<super::run_scratch::RunScratch>) -> Self {
+        RunContext {
+            session: None,
+            asker: None,
+            carried: std::sync::OnceLock::new(),
+            peak: None,
+            host: None,
+            called: false,
+            identity: None,
+            asks: None,
+            program_step: false,
+            seam: false,
+            now: 0.0,
+            locale: None,
+            step: None,
+            scratch,
+        }
+    }
+
     /// The context one unit steps in: its session and asker, who the run steps as, and the role of the unit itself.
     pub(crate) fn unit(session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<super::identity_session::RunIdentity>>, program_step: bool, seam: bool) -> Self {
         RunContext { session, asker, identity, program_step, seam, ..RunContext::default() }
@@ -142,6 +162,7 @@ impl RunContext {
     }
 
     /// This context for the completion of an ask this thread's step makes, detachment included.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn for_ask(&self, identity: Arc<super::identity_session::RunIdentity>, detached: bool) -> Self {
         let carried = std::sync::OnceLock::new();
         let _ = carried.set(Carried { detached });
@@ -182,7 +203,8 @@ impl RunContext {
         }
     }
 
-    /// The context of work no viewer and no awaiting dispatch asked for: its cascade is nobody's answer (EXEC-CONC-10).
+    /// The context of work no viewer and no awaiting dispatch asked for: its cascade is nobody's answer (EXEC-CONC-11).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn detached() -> Self {
         let carried = std::sync::OnceLock::new();
         let _ = carried.set(Carried { detached: true });
@@ -214,13 +236,14 @@ impl RunContext {
         self.host.as_ref()
     }
 
-    /// Whether the work the context carries is detached (EXEC-CONC-10).
+    /// Whether the work the context carries is detached (EXEC-CONC-11).
     pub(crate) fn is_detached(&self) -> bool {
         self.carried.get().is_some_and(|carried| carried.detached)
     }
 
-    /// This context stepping in `session` for `asker`, detached when nobody awaits its cascade (EXEC-CONC-10): itself
+    /// This context stepping in `session` for `asker`, detached when nobody awaits its cascade (EXEC-CONC-11): itself
     /// when it already does, else a copy that does.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn stepping_as(self: &Arc<Self>, session: Option<Arc<str>>, asker: Option<Arc<str>>, detached: bool) -> Arc<Self> {
         if self.session == session && self.asker == asker && self.carried.get().is_some_and(|carried| carried.detached == detached) {
             return Arc::clone(self);
@@ -251,7 +274,7 @@ pub(in crate::kernel) struct UnitFrame {
     context: Arc<RunContext>,
     /// The unit is a tick's run, never a seed writer's event entry.
     tick: bool,
-    /// Nobody awaits the cascade the unit steps (EXEC-CONC-10).
+    /// Nobody awaits the cascade the unit steps (EXEC-CONC-11).
     detached: bool,
     nested: Option<std::sync::Weak<()>>,
     /// A step is running in it ([`RuntimeKernel::enter_unit`]), not only a role the thread steps in.
@@ -369,7 +392,20 @@ impl Drop for UnitGuard<'_> {
 }
 
 /// A context installed on this thread (a step's role, a store seam, an asker or a session inside a unit) until it drops.
-pub(crate) struct FrameGuard(#[allow(dead_code)] FrameSlot);
+pub(crate) struct FrameGuard {
+    slot: FrameSlot,
+    stack: Arc<UnitStack>,
+}
+
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        let held = {
+            let mut frames = self.stack.frames.write();
+            frames.iter().rposition(|frame| frame.nested.as_ref().is_some_and(|live| std::ptr::eq(live.as_ptr(), Arc::as_ptr(&self.slot)))).map(|at| frames.remove(at))
+        };
+        drop(held);
+    }
+}
 
 /// A step's role as the program's, held until it drops (see [`RuntimeKernel::enter_program_step`]).
 pub(crate) type ProgramStepGuard = FrameGuard;
@@ -382,7 +418,7 @@ pub struct SessionEntry {
 }
 
 enum EntryHeld {
-    Frame(#[allow(dead_code)] FrameSlot),
+    Frame(#[allow(dead_code)] FrameGuard),
     Host { stack: Arc<UnitStack>, thread: orbital_core_base::sync::ThreadKey, outer: Option<Arc<str>> },
 }
 
@@ -412,7 +448,7 @@ impl RuntimeKernel {
         let (session, asker) = (self.thread_session(), self.thread_asker());
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
         let scratch = if self.step.unit.innermost().is_some() { self.scratch() } else { Arc::default() };
-        let context = RunContext { session, asker, host: self.current_host_scope(), identity: Some(identity), seam: self.on_seam(), scratch, ..RunContext::default() };
+        let context = RunContext { session, asker, host: self.current_host_scope(), identity: Some(identity), seam: self.on_seam(), ..RunContext::with_scratch(scratch) };
         self.fix_starting_view(&context);
         context
     }
@@ -449,13 +485,14 @@ impl RuntimeKernel {
     }
 
     /// Install `context` on this thread, on the seam too when the thread already steps there, until the slot drops.
-    fn push_context(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> FrameSlot {
+    fn push_context(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> FrameGuard {
         let context = if !context.seam && self.step.unit.seam() { Arc::new(RunContext { seam: true, ..context.copied() }) } else { context };
         let slot: FrameSlot = Arc::default();
         let mut stack = self.step.unit.frames.write();
         stack.retain(|held| held.nested.as_ref().map_or(true, |live| live.strong_count() > 0));
         stack.push(UnitFrame { thread: orbital_core_base::sync::current_thread(), kernel: self.step.scratches.kernel(), context, tick, detached, nested: Some(Arc::downgrade(&slot)), unit: false });
-        slot
+        drop(stack);
+        FrameGuard { slot, stack: Arc::clone(&self.step.unit) }
     }
 
     /// Install what this thread steps in now, changed by `change`, until the guard drops.
@@ -466,10 +503,10 @@ impl RuntimeKernel {
     fn enter_changed_as(&self, tick: bool, detached: bool, change: impl FnOnce(&mut RunContext)) -> FrameGuard {
         let mut context = self.thread_context().copied();
         change(&mut context);
-        FrameGuard(self.push_context(Arc::new(context), tick, detached))
+        self.push_context(Arc::new(context), tick, detached)
     }
 
-    /// Whether the work this thread steps is detached: nobody awaits its cascade (EXEC-CONC-10).
+    /// Whether the work this thread steps is detached: nobody awaits its cascade (EXEC-CONC-11).
     pub(crate) fn thread_detached(&self) -> bool {
         self.step.unit.detached()
     }
@@ -483,13 +520,22 @@ impl RuntimeKernel {
     pub(crate) fn enter_context(&self, context: &RunContext) -> RunEntry {
         let detached = context.carried.get_or_init(|| Carried { detached: self.thread_detached() }).detached;
         let host = context.host.clone().map(|handle| self.open_host_scope(handle));
-        let frame = FrameGuard(self.push_context(Arc::new(context.copied()), false, detached));
+        let frame = self.push_context(Arc::new(context.copied()), false, detached);
         RunEntry { _frame: frame, _host: host }
     }
 
     /// Install a viewer's dispatch's context on this thread until the guard drops.
     pub(crate) fn enter_viewer_context(&self, context: &Arc<RunContext>) -> FrameGuard {
-        FrameGuard(self.push_context(Arc::clone(context), false, context.is_detached()))
+        self.push_context(Arc::clone(context), false, context.is_detached())
+    }
+
+    /// The context of a unit this thread is about to enter ([`RunContext::unit`]), holding the scratch of the run it steps in
+    /// already, so entering it builds no second context.
+    pub(crate) fn unit_context(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<super::identity_session::RunIdentity>>, program_step: bool, seam: bool) -> RunContext {
+        match self.step.unit.innermost() {
+            Some(outer) => RunContext { session, asker, identity, program_step, seam, ..RunContext::with_scratch(Arc::clone(&outer.scratch)) },
+            None => RunContext::unit(session, asker, identity, program_step, seam),
+        }
     }
 
     /// Run one unit in `context`, its session and asker: what `thread_session` and `thread_asker` answer until the guard
@@ -547,7 +593,7 @@ impl RuntimeKernel {
     pub fn enter_session(&self, session: &str) -> SessionEntry {
         if self.step.unit.innermost().is_some() {
             let session: Arc<str> = Arc::from(session);
-            return SessionEntry { held: EntryHeld::Frame(self.enter_changed(false, |context| context.session = Some(session)).0), scratch: None };
+            return SessionEntry { held: EntryHeld::Frame(self.enter_changed(false, |context| context.session = Some(session))), scratch: None };
         }
         let thread = orbital_core_base::sync::current_thread();
         let outer = self.step.unit.enter_host(thread, Some(Arc::from(session)));
@@ -576,7 +622,7 @@ impl RuntimeKernel {
     /// Step in the program session from this thread until the guard drops: the deliveries a viewer's dispatch made to
     /// the server's traits run on their one program-wide instance (EXEC-DIST-9).
     pub(crate) fn enter_program_session(&self) -> SessionEntry {
-        SessionEntry { held: EntryHeld::Frame(self.enter_changed(false, |context| context.session = None).0), scratch: None }
+        SessionEntry { held: EntryHeld::Frame(self.enter_changed(false, |context| context.session = None)), scratch: None }
     }
 
     /// The viewer the program-session step this thread runs works for, when one asked for it.
@@ -615,7 +661,7 @@ impl RuntimeKernel {
 
     /// Free `session`'s trait states and frames and mark it ended (EXEC-DIST-9): a request but a mount to it is refused
     /// until a mount revives it. Once a host serves owners the end is a message to the session's scheduler, run in that
-    /// owner's turn after the dispatch in hand (EXEC-CONC-10); the caller returns at once.
+    /// owner's turn after the dispatch in hand (EXEC-CONC-11); the caller returns at once.
     pub fn free_session(&self, session: &str) {
         self.bind_session_ends();
         self.request_session_end(session);

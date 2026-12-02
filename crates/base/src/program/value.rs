@@ -338,12 +338,25 @@ pub enum Value {
     Blob(Arc<crate::blobs::Blob>),
 }
 
+/// A `new` allocation something else also holds (a row field a render reads) stays that allocation, so the wire names it
+/// once by reference; `old` replaces it only when they are equal.
+fn keep_held(new: Value, old: &Value) -> (Value, bool) {
+    if new == *old {
+        (old.clone(), true)
+    } else {
+        (new, false)
+    }
+}
+
 /// `new` sharing `old`'s allocations where they are equal, and whether the result is `old` itself.
 fn share_unchanged(new: Value, old: &Value) -> (Value, bool) {
     match (new, old) {
         (Value::Object(fields), Value::Object(before)) => {
             if Shared::ptr_eq(&fields, before) {
                 return (old.clone(), true);
+            }
+            if Shared::is_shared(&fields) {
+                return keep_held(Value::Object(fields), old);
             }
             let mut fields = fields.into_inner();
             let mut whole = fields.len() == before.len();
@@ -372,6 +385,9 @@ fn share_unchanged(new: Value, old: &Value) -> (Value, bool) {
         (Value::Array(items), Value::Array(before)) => {
             if Shared::ptr_eq(&items, before) {
                 return (old.clone(), true);
+            }
+            if Shared::is_shared(&items) {
+                return keep_held(Value::Array(items), old);
             }
             let mut by_id: Option<crate::collections::IndexMap<&str, &Value>> = None;
             let mut items = items.into_inner();
@@ -698,6 +714,12 @@ pub fn split_path(path: &str) -> Vec<std::borrow::Cow<'_, str>> {
 }
 
 impl Value {
+    /// The one shared `Null` behind an `Arc`, so a binding or payload holding no value allocates none.
+    pub fn shared_null() -> Arc<Value> {
+        static NULL: crate::sync::OnceLock<Arc<Value>> = crate::sync::OnceLock::new();
+        Arc::clone(NULL.get_or_init(|| Arc::new(Value::Null)))
+    }
+
     pub fn array(items: impl Into<Shared<Vec<Value>>>) -> Value {
         Value::Array(items.into())
     }
@@ -1349,7 +1371,10 @@ mod tests {
         let new = parsed(
             r#"{"type": "canvas", "drawables": [{"id": "a", "x": 1}, {"id": "b", "x": 20}, {"id": "c", "x": 3}]}"#,
         );
-        let shared = new.clone().shared_with(&old);
+        let painted = parsed(
+            r#"{"type": "canvas", "drawables": [{"id": "a", "x": 1}, {"id": "b", "x": 20}, {"id": "c", "x": 3}]}"#,
+        );
+        let shared = painted.shared_with(&old);
         assert_eq!(shared, new, "sharing never changes the value");
         let (o, s) = (
             items(old.get("drawables").unwrap()),
@@ -1371,6 +1396,25 @@ mod tests {
             same(&old, &again.shared_with(&old)),
             "an equal value is the previous allocation whole"
         );
+    }
+
+    #[test]
+    fn a_changed_value_something_else_holds_stays_that_allocation() {
+        let old = parsed(r#"{"type": "guest-view", "program": {"name": "crm", "traits": []}}"#);
+        let row_field = parsed(r#"{"name": "hr", "traits": []}"#);
+        let mut render = parsed(r#"{"type": "guest-view"}"#);
+        if let Value::Object(fields) = &mut render {
+            fields.edit(|map| { map.insert("program".into(), row_field.clone()); });
+        }
+        let shared = render.shared_with(&old);
+        assert!(same(shared.get("program").unwrap(), &row_field), "the row's allocation, not a copy");
+        let equal = parsed(r#"{"name": "crm", "traits": []}"#);
+        let mut again = parsed(r#"{"type": "guest-view"}"#);
+        if let Value::Object(fields) = &mut again {
+            fields.edit(|map| { map.insert("program".into(), equal.clone()); });
+        }
+        let shared = again.shared_with(&old);
+        assert!(same(shared.get("program").unwrap(), old.get("program").unwrap()), "control: an equal held value is the previous allocation");
     }
 
     #[test]

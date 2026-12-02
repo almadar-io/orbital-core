@@ -38,7 +38,7 @@ libffi = { version = "5.2", optional = true }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "flac", "pcm", "ogg", "vorbis", "aac", "isomp4"], optional = true }
 orbital-core-base = { path = "../base", default-features = false }
 orbital-core-eval = { path = "../eval", default-features = false }
-ts-rs = { version = "12.0.1", optional = true }
+ts-rs = { version = "12.0.1", optional = true, features = ["no-serde-warnings"] }
 
 [features]
 default = ["std", "wire-drivers"]

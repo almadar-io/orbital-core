@@ -143,7 +143,7 @@ impl RuntimeKernel {
             if !declared {
                 return Ok(Opened::Answered(EventResponse::not_an_external_input(trait_name, &request.event)));
             }
-        } else if let Some(trait_name) = self.inbound_only_trait(orbital, request.target_trait.as_deref(), &request.event) {
+        } else if let Some(trait_name) = caller.wire.then(|| self.inbound_only_trait(orbital, request.target_trait.as_deref(), &request.event)).flatten() {
             return Ok(Opened::Answered(EventResponse::inbound_only(&trait_name, &request.event)));
         }
         let payload = self.request_payload(request, request.payload.clone().unwrap_or(Value::Null));

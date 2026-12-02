@@ -284,7 +284,7 @@ fn resolve_t1_in(program: OrbitalSchema, bound: bool) -> Result<orbital_core_run
             ResolveProgress::Await { continuation, requests } => {
                 if requests.is_empty() {
                     let (landed, wait) = std::sync::mpsc::channel();
-                    continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                    continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
                     wait.recv().map_err(|e| e.to_string())?;
                 }
                 let replies = requests
@@ -887,7 +887,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
             ResolveProgress::Done(page) => panic!("the resolve ended without asking the host's source: {page:?}"),
             ResolveProgress::Await { continuation, requests } if requests.is_empty() => {
                 let (landed, wait) = std::sync::mpsc::channel();
-                continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
                 wait.recv().unwrap();
                 progress = kernel.resume_resolve_rows(continuation, Vec::new()).unwrap();
             }
@@ -907,7 +907,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
             ResolveProgress::Await { continuation, requests } => {
                 if requests.is_empty() {
                     let (landed, wait) = std::sync::mpsc::channel();
-                    continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                    continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
                     wait.recv().unwrap();
                 }
                 let replies = requests.iter().map(|ask| IoReply { id: ask.id, answer: host(&ask.request) }).collect();

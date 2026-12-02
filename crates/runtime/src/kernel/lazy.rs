@@ -490,12 +490,12 @@ mod tests {
         }
     }
 
+    fn bare_kernel() -> RuntimeKernel {
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+    }
+
     fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> RuntimeKernel {
-        let kernel = RuntimeKernel::new(
-            RuntimeEnvironment::Server,
-            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
-        );
+        let kernel = bare_kernel();
         if let Some(source) = source {
             kernel.set_lazy_source(source);
         }
@@ -865,7 +865,7 @@ mod tests {
 
     #[test]
     fn a_lazy_file_named_like_the_host_program_is_refused_and_the_hosts_pages_stay() {
-        let kernel = kernel_with(None, false);
+        let kernel = bare_kernel();
         kernel.set_lazy_source(Arc::new(Named("App")));
         let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
         kernel.register_schema(program(vec![main], late_page(false))).unwrap();
@@ -879,16 +879,17 @@ mod tests {
     }
 
     #[test]
-    fn a_lazy_file_with_its_own_name_loads_and_the_host_registering_again_replaces_itself() {
-        let kernel = kernel_with(None, false);
+    fn a_lazy_file_with_its_own_name_loads_and_the_host_registering_again_is_refused() {
+        let kernel = bare_kernel();
         kernel.set_lazy_source(Arc::new(Named("Late")));
         let main = || orbital("Main", "Note", emitter(), serde_json::json!([]));
         kernel.register_schema(program(vec![main()], late_page(false))).unwrap();
         kernel.ensure_orbital_loaded("Late").unwrap();
         assert!(kernel.registered_schema("Late").is_some(), "control: its own name loads");
         assert!(kernel.registered_schema("App").is_some());
-        kernel.register_schema(program(vec![main(), listener_orbital("Extra", "Pre")], serde_json::json!([]))).unwrap();
-        assert_eq!(kernel.registered_schema("App").unwrap().orbitals.len(), 2, "control: the host program registered again replaces it");
+        let again = kernel.register_schema(program(vec![main(), listener_orbital("Extra", "Pre")], serde_json::json!([]))).unwrap_err();
+        assert!(matches!(&again, KernelError::DuplicateProgram { program } if program == "App"), "{again}");
+        assert_eq!(kernel.registered_schema("App").unwrap().orbitals.len(), 1, "the first program stays");
     }
 
     #[test]

@@ -756,13 +756,22 @@ impl InboundViews {
         self.views.lock().values().any(|view| view.epoch.is_some())
     }
 
-    /// A gap a held delta waits behind: the version to ask `framesSince` from.
+    /// A gap a held delta waits behind and no resync was handed out for yet: the version to ask `framesSince` from.
     fn gap(&self) -> Option<FramesResync> {
-        self.views
-            .lock()
-            .iter()
-            .find(|(_, view)| !view.held.is_empty())
-            .map(|(session, view)| FramesResync { session: session.clone(), since: view.version })
+        let mut views = self.views.lock();
+        let (session, view) = views.iter_mut().find(|(_, view)| !view.held.is_empty() && view.asked != Some(view.version))?;
+        view.asked = Some(view.version);
+        Some(FramesResync { session: session.clone(), since: view.version })
+    }
+
+    /// `resync` handed out once: `None` when one was already handed out for its session at that version.
+    fn claim(&self, resync: FramesResync) -> Option<FramesResync> {
+        let mut views = self.views.lock();
+        let Some(view) = views.get_mut(&resync.session) else { return Some(resync) };
+        (view.asked != Some(resync.since)).then(|| {
+            view.asked = Some(resync.since);
+            resync
+        })
     }
 
     pub(super) fn tracking(&self) -> bool {
@@ -1108,9 +1117,14 @@ impl RuntimeKernel {
         }
     }
 
-    /// The resync a held delta still waits on, if one does.
+    /// The resync a held delta still waits on, if one does and none was handed out for it yet.
     pub fn frames_gap(&self) -> Option<FramesResync> {
         self.inbound_views.gap()
+    }
+
+    /// A fold's own resync, handed out once (EXEC-DIST-7): `None` when this client already asks for it.
+    pub fn claim_resync(&self, resync: FramesResync) -> Option<FramesResync> {
+        self.inbound_views.claim(resync)
     }
 
     /// The writes of the dispatch about to run are its predictions (EXEC-DIST-7a): held until [`Self::end_prediction`].

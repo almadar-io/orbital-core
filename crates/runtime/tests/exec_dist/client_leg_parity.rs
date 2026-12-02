@@ -3,7 +3,7 @@
 //! `sendLegs`, `settleMount`, `foldHostDispatch`, transcribed step for step as `Web`) and the Rust client
 //! (`ClientKernel` through its bridge). Each case of `client_legs/cases.json` runs against a real embedded host on both
 //! topologies. What the web host posts is pinned in `client_legs/golden.json`; what its kernel answered it is in
-//! `client_legs/web-replay.json`, which the web shell's `client-leg-parity.test.ts` replays through `planDispatch`.
+//! `client_legs/web-replay.json` (and its copy in the web shell's `test/fixtures`, which `client-leg-parity.test.ts` replays through `planDispatch`).
 //! `ORB_UPDATE_CLIENT_LEGS_GOLDEN=1` rewrites both files in place (any other value names the directory to write them
 //! to); the twin and the cases' own expectations are never rewritten. Each client sets its session up as a real one
 //! does (EXEC-DIST-19, G-CROSS-706): its first refused request mounts, and the retry follows.
@@ -57,6 +57,10 @@ impl Topology {
 
 fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/exec_dist/client_legs")
+}
+
+fn web_replay_copy() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../orbital-shell-typescript/renderers/web/test/fixtures/web-replay.json")
 }
 
 fn read(name: &str) -> Json {
@@ -793,8 +797,11 @@ fn the_client_legs_golden_and_the_web_replay_are_current() {
         for (name, value) in &files {
             std::fs::write(target.join(name), serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
         }
+        std::fs::write(web_replay_copy(), serde_json::to_string_pretty(&files[1].1).unwrap() + "\n").unwrap();
         return;
     }
+    let web_copy: Json = serde_json::from_str(&std::fs::read_to_string(web_replay_copy()).unwrap()).unwrap();
+    assert!(web_copy == files[1].1, "the web shell's copy of web-replay.json differs from the kernel's ({UPDATE}=1 rewrites both)");
     for (file, value) in &files {
         let committed = read(file);
         for (name, current) in value.as_object().unwrap() {

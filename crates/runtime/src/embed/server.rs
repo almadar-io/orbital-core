@@ -128,10 +128,6 @@ struct RunQueue {
 }
 
 impl RunQueue {
-    fn is_empty(&self) -> bool {
-        self.ready.is_empty()
-    }
-
     fn push(&mut self, ticket: u64, work: Waiting) {
         self.ready.push((ticket, work));
     }
@@ -698,8 +694,13 @@ impl EmbeddedServer {
             request.payload = Some(payload.ok_or_else(|| ServerRefusal::of(Refusal::INVALID_REQUEST, format!("no completion payload is held as {ticket}")))?);
         }
         self.drop_ended_flights();
-        let mut queued = self.queued.lock();
         let process = request.client_id.clone();
+        if let Some(asker) = request.asked_under {
+            if self.flights.lock().get(&asker).is_some_and(|f| f.continuation.holds_process() && f.run.session() == process.as_deref()) {
+                return Err(ServerRefusal::of(Refusal::DISPATCH_NO_REPLY, format!("a dispatch made while answering dispatch #{asker}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)")));
+            }
+        }
+        let mut queued = self.queued.lock();
         if self.process_held(process.as_deref()) || queued.waits_for(process.as_deref()) {
             let held = self.kernel.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Self::refused)?;
             let ticket = self.next_id();
@@ -985,7 +986,7 @@ impl EmbeddedServer {
     pub fn next_json(&self) -> Result<String, ServerRefusal> {
         let next = self.next().map(|(ticket, started)| match started {
             Ok(progress) => NextWire::Started { ticket, progress: self.started_wire(&progress) },
-            Err(error) => NextWire::Failed { ticket, error: error.message, code: error.code.to_string(), status: error.status },
+            Err(error) => NextWire::Failed { ticket, code: error.code.to_string(), status: error.status, error: error.into() },
         });
         to_js_readable_json(&next).map_err(ServerRefusal::from)
     }

@@ -89,7 +89,6 @@ struct Served {
     sink: Arc<KernelCompletionSink>,
     answer: Arc<CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
-    ran: Arc<Mutex<Vec<String>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
 
@@ -118,16 +117,10 @@ fn served() -> Served {
             other => native.answer(other),
         })
     };
-    let ran: Arc<Mutex<Vec<String>>> = Arc::default();
-    let done: Arc<CompletionDone> = {
-        let ran = Arc::clone(&ran);
-        Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {
-            ran.lock().unwrap().push(event.to_string());
-        })
-    };
+    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, answer, asked, ran, _handles: handles }
+    Served { kernel, sink, answer, asked, _handles: handles }
 }
 
 fn looked(outcomes: &DispatchOutcomes) -> Option<String> {

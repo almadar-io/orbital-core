@@ -987,7 +987,7 @@ impl EmbeddedKernel {
         }
         // A gap is asked for only while no other flight's answer could still close it (EXEC-DIST-7).
         let resync = (self.fold_order.open_count() <= 1)
-            .then(|| frames.resync.clone().or_else(|| self.kernel.frames_gap()))
+            .then(|| frames.resync.clone().and_then(|resync| self.kernel.claim_resync(resync)).or_else(|| self.kernel.frames_gap()))
             .flatten();
         self.applied_wire(outcomes, merged, host_paints, resync, false, &frames.host_left)
     }

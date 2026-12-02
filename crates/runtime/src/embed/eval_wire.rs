@@ -48,6 +48,7 @@ pub struct EvalContextWire {
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject", optional))]
     pub locals: Option<serde_json::Map<String, serde_json::Value>>,
     /// No identity is bound for the step: `@user` is the anonymous viewer the kernel binds, whatever `user` says.
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<bool>"))]
     pub unbound: bool,
     /// The write rule of the entity a mutation check is asked for (EXEC-FIELD-4); absent, no anonymous-viewer rule.
     pub write_rule: Option<WriteRuleWire>,

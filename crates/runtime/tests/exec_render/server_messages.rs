@@ -152,3 +152,13 @@ fn control_a_client_role_on_a_program_without_messages_paints_null_not_the_key()
     assert_eq!(children[1]["content"], serde_json::Value::Null, "{children:?}");
     assert!(response.rejections.as_ref().is_none_or(|r| r.is_empty()), "{:?}", response.rejections);
 }
+
+#[test]
+fn a_later_request_renders_in_its_own_locale() {
+    let server = server();
+    let first = rendered(&init(&server, Some("en")).unwrap());
+    assert!(first.contains("\"Hello\""), "{first}");
+    let second = rendered(&init(&server, Some("ar")).unwrap());
+    assert!(second.contains("مرحبا"), "{second}");
+    assert!(second.contains("\"content\":\"ar\""), "{second}");
+}

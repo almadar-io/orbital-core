@@ -103,6 +103,9 @@ pub enum KernelError {
     /// under the contract this kernel checks values by.
     #[error("program '{program}' carries no type-contract stamp; resolve it again from source")]
     UnresolvedProgram { program: String },
+    /// A program registers under its name once; a second program of that name would replace the first.
+    #[error("a program named '{program}' is already registered")]
+    DuplicateProgram { program: String },
 
     /// A lazy orbital could not be loaded when a request or event reached it (EXEC-LOAD-2).
     #[error("lazy orbital `{orbital}` could not be loaded: {reason}")]
@@ -157,6 +160,7 @@ impl KernelError {
             KernelError::LanguageData(_) => Refusal::LANGUAGE_DATA_UNAVAILABLE,
             KernelError::NestedCrossing(_) => Refusal::NESTED_CROSSING,
             KernelError::LoadRefused(_) => Refusal::LOAD_REFUSED,
+            KernelError::DuplicateProgram { .. } => Refusal::LOAD_REFUSED,
             KernelError::InvalidResponse(_) => Refusal::INVALID_RESPONSE,
             KernelError::TickNotFound { .. } => Refusal::TICK_NOT_FOUND,
             KernelError::ProcessNotFound { .. } => Refusal::PROCESS_NOT_FOUND,
@@ -179,6 +183,7 @@ impl KernelError {
             | KernelError::LanguageData(_)
             | KernelError::NestedCrossing(_)
             | KernelError::LoadRefused(_)
+            | KernelError::DuplicateProgram { .. }
             | KernelError::SelfWait(_) => FailureKind::Failed,
         }
     }
@@ -195,6 +200,7 @@ mod guests;
 mod reply_wait;
 pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use guests::run_session as run_guest_session;
 mod guest_controls;
 pub mod dispatch_run;
@@ -1447,7 +1453,7 @@ pub use tls_sockets::TlsCompletion;
 #[cfg(feature = "wire-drivers")]
 pub(crate) use tls_sockets::SocketLeg;
 pub mod lazy;
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[cfg(feature = "std")]
 pub mod mount_barrier;
 mod dispatch;
 mod ticks;

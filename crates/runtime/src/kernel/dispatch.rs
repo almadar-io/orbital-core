@@ -291,7 +291,7 @@ impl RuntimeKernel {
         // `(when ["=", "@user.role", ...])` / `@config.*` guards see real values
         // on the Rust path).
         // Guards and the transition are evaluated with no state lock and only the chosen state is written: the owner's
-        // turn keeps every other step off this instance meanwhile (EXEC-CONC-10), and its effects run with no state
+        // turn keeps every other step off this instance meanwhile (EXEC-CONC-13), and its effects run with no state
         // lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
         let unit_steps = self.enter_unit_steps(trait_name, event_name, entity_id);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

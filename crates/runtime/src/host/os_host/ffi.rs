@@ -145,7 +145,7 @@ mod imp {
     }
 
     impl Cell {
-        fn arg(&self) -> Arg {
+        fn arg(&self) -> Arg<'_> {
             match self {
                 Cell::I8(v) => Arg::new(v),
                 Cell::I16(v) => Arg::new(v),

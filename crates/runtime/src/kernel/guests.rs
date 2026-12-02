@@ -82,8 +82,10 @@ pub(crate) struct ClientGuest {
 }
 
 /// How often a hosted split guest's host ticks it while no viewer streams it (G-CROSS-708, EXEC-CONC-7).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const UNWATCHED_TICK_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 /// How long after a viewer's last tick the host still leaves the ticking to the viewer.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const VIEWER_TICKS_FOR_MS: u64 = 250;
 
 /// Milliseconds on one monotonic clock, for comparing a viewer's last tick with now.
@@ -417,6 +419,7 @@ fn guest_refusal(
 
 /// Run `event` with `payload` to each of `targets` in the guest `session`, its asks answered by `answer`, and answer what
 /// it moved, painted and emitted: the host side of a guest dispatch.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn run_session(
     session: &GuestSession,
     targets: &[String],

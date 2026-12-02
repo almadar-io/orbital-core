@@ -21,6 +21,7 @@ const NATIVE_ROOTS: &[&str] = &[
     "EventResponse",
     "FrameDelta",
     "FrameWire",
+    "RefusalWire",
     "TraitSnapshot",
 ];
 

@@ -336,7 +336,10 @@ impl RuntimeKernel {
         if schema.resolved.is_none() && schema.type_contract_version.is_none() {
             return Err(KernelError::UnresolvedProgram { program: schema.name });
         }
-        if !file.is_empty() && self.registry.schemas.read().contains_key(&schema.name) {
+        if self.registry.schemas.read().contains_key(&schema.name) {
+            if file.is_empty() {
+                return Err(KernelError::DuplicateProgram { program: schema.name });
+            }
             let orbital = schema.orbitals.first().map(|o| o.name.clone()).unwrap_or_default();
             return Err(KernelError::LazyLoad {
                 reason: format!("{file} is named {name}, the name of a program already registered; a lazy file takes its orbital's name, so it would replace that program", name = schema.name),

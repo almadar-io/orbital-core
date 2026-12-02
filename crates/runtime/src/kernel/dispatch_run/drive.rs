@@ -487,7 +487,7 @@ impl RuntimeKernel {
                 continues_program_step: false,
                 isolated: true,
                 span: tracing::Span::none(),
-                context: Box::new(self.starting_context()),
+                context: self.starting_context(),
             };
             c.children.push_back(Self::continuation_of(held));
             return;

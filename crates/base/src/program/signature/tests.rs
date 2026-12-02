@@ -3807,3 +3807,13 @@ fn an_effects_trailing_options_record_is_never_an_operand() {
     let pure = bounded(1, 2, false);
     assert_eq!(Signature::of(&pure).arity_breach(&operands(json!(["a", "b", { "k": 1 }]))), Some(2), "control: a pure operator counts every operand");
 }
+
+#[test]
+fn a_declared_literal_union_fits_an_operator_union_when_each_literal_fits_a_member() {
+    let anchor = json!({ "kind": "union", "of": [{ "kind": "literal", "value": "cwd" }, { "kind": "literal", "value": "exe-dir" }, { "kind": "object", "fields": { "env": "string" } }] });
+    let sig_op = op(json!([p("anchor", anchor)]), json!("void"), None);
+    let sig = Signature::of(&sig_op);
+    let declared = |text: &str| ty(OirType::Enum { name: text.into() });
+    assert!(sig.bind(&mut CallBindings::new(), 0, &declared("\"cwd\" | \"exe-dir\""), Mode::Proof).is_ok());
+    assert!(sig.bind(&mut CallBindings::new(), 0, &declared("\"cwd\" | \"home\""), Mode::Proof).is_err(), "control: a literal no member takes is refused");
+}

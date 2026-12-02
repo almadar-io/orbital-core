@@ -725,6 +725,11 @@ impl IoPort {
         }
     }
 
+    /// Whether the host deferred the call in hand: its answer arrives later, as the call site's keyed completion.
+    pub(crate) fn call_deferred(&self) -> bool {
+        *self.scratch().verdict.lock() == Some(CallVerdict::Deferred)
+    }
+
     /// How the host settled the last `call-service`, when not by a result or an error.
     pub(crate) fn take_call_verdict(&self) -> Option<CallVerdict> {
         self.scratch().verdict.lock().take()

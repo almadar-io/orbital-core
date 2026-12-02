@@ -154,13 +154,13 @@ pub enum IoRequest {
     /// split guest's viewer kernel, the guest's host answers `payload` as a served events request instead (EXEC-CONC-7).
     Guest {
         guest: String,
-        kernel: GuestKernel,
+        kernel: Box<GuestKernel>,
         targets: Vec<String>,
         event: String,
         payload: Value,
         /// `options.entityId`: the keyed row each target's delivery steps (EXEC-STEP-1a); `None` steps its default row.
         row: Option<String>,
-        grants: OsGrants,
+        grants: Box<OsGrants>,
         leg: Option<Value>,
         key: Option<String>,
         site: Option<CallSite>,

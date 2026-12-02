@@ -56,7 +56,7 @@ fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
         Some(source) => {
             let handles = Arc::new(OsHandles::default());
             session.kernel.set_os_anchors(handles.anchors.clone());
-            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), grants.clone(), handles, Arc::new(|_: Option<&CallSite>, _: Value| {}));
+            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), (**grants).clone(), handles, Arc::new(|_: Option<&CallSite>, _: Value| {}));
             crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|request: &IoRequest| host.answer(request))
         }
         None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|_: &IoRequest| {
@@ -417,7 +417,7 @@ pub(crate) mod tests {
         });
         IoRequest::Guest {
             guest: "guest-1".to_string(),
-            kernel,
+            kernel: Box::new(kernel),
             targets: vec![target.to_string()],
             event: "GO".to_string(),
             payload: object(&[("n", Value::Int(1))]),

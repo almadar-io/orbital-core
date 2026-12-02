@@ -20,7 +20,9 @@ pub type DispatchStart = Box<dyn FnOnce() -> Result<Progress<DispatchOutcomes>, 
 
 /// A dispatch a host begins for a viewer, as a message carries it.
 pub struct ViewerDispatch {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) client_id: Option<String>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) lineage: Option<Arc<super::mount_barrier::MountLineage>>,
     pub(crate) host: Option<ThreadEntry>,
     pub(crate) start: DispatchStart,

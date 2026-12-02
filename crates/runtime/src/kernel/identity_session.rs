@@ -430,6 +430,7 @@ impl RuntimeKernel {
 
     /// The context the keyed ask `key` was made in (EXEC-FIELD-3): the step this thread runs, else the parked dispatch
     /// that made it. Its completion resumes in it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn ask_context(&self, key: &str) -> Arc<super::viewer_scope::RunContext> {
         let run = self.run_identity();
         if run.is_none() {

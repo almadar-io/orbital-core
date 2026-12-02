@@ -356,6 +356,15 @@ fn control_a_deferred_driver_completion_with_its_owner_idle_replies_promptly() {
 
 /// A program-session `LOOK` held by the schedule until it is parked on its driver's reply, then let run free: the
 /// asker's channel and the driver's deferred ask.
+/// What the asker heard once its call ended by `ending`: the reply, the host ending the driver's ask, or the program registered again.
+fn assert_call_ended(looked: &Looked, ending: &str) {
+    match ending {
+        "reply" => assert_eq!(looked, &Ok(Some("seen".to_string())), "the replied call did not answer the reply"),
+        "ended" => assert!(matches!(looked, Ok(Some(text)) if text.starts_with("unseen: ") && text.contains("store driver Rows")), "the ended call did not fail on its route naming its driver: {looked:?}"),
+        _ => assert_ne!(looked, &Ok(Some("seen".to_string())), "no completion came, yet the call was answered after {ending}"),
+    }
+}
+
 fn asker_parked_on_its_driver(served: &Served) -> (Receiver<Looked>, (String, CallSite)) {
     let schedule = Schedule::new();
     served.kernel.follow_schedule(schedule.clone(), "program");
@@ -434,7 +443,7 @@ fn the_store_call_tables_return_to_zero_once_the_driver_replies() {
     let (asker, asked) = asker_parked_on_its_driver(&served);
     assert_ne!(store_tables(&served)[..2], [0, 0], "the parked call and its booked work are counted");
     complete_on_a_thread(&served, asked).join().unwrap();
-    asker.recv_timeout(BOUND).expect("the asker ended");
+    assert_call_ended(&asker.recv_timeout(BOUND).expect("the asker ended"), "reply");
     tables_return_to_zero(&served, "the reply");
 }
 
@@ -444,7 +453,7 @@ fn the_store_call_tables_return_to_zero_once_the_host_ends_the_drivers_ask() {
     let (asker, (key, site)) = asker_parked_on_its_driver(&served);
     let sink = Arc::clone(&served.sink);
     std::thread::spawn(move || sink.ended(&site, &key)).join().unwrap();
-    asker.recv_timeout(BOUND).expect("the asker ended");
+    assert_call_ended(&asker.recv_timeout(BOUND).expect("the asker ended"), "ended");
     tables_return_to_zero(&served, "the host ended the driver's ask");
 }
 
@@ -453,7 +462,7 @@ fn the_store_call_tables_return_to_zero_once_the_driver_is_registered_again() {
     let served = served();
     let (asker, _) = asker_parked_on_its_driver(&served);
     served.kernel.register_schema(program()).expect("the program registers again");
-    asker.recv_timeout(BOUND).expect("the asker ended");
+    assert_call_ended(&asker.recv_timeout(BOUND).expect("the asker ended"), "registered");
     tables_return_to_zero(&served, "the driver registered again");
 }
 
@@ -465,7 +474,8 @@ fn the_store_call_tables_return_to_zero_once_the_asking_session_is_freed_while_i
     until("the call is parked on its driver's work", || store_tables(&served)[1] > 0);
     served.kernel.free_session("tab-a");
     complete_on_a_thread(&served, asked).join().unwrap();
-    asker.recv_timeout(BOUND).expect("the asker ended");
+    // Owner 2026-12-01: the asker runs in hand on its thread, so the free waits for it and it hears its reply.
+    assert_call_ended(&asker.recv_timeout(BOUND).expect("the asker ended"), "reply");
     tables_return_to_zero(&served, "the asking session freed");
 }
 
@@ -602,7 +612,7 @@ fn a_sessions_turn_held_for_a_call_is_given_back_when_the_call_ends_without_a_re
             }
             _ => served.kernel.register_schema(program()).map(|_| ()).expect("the program registers again"),
         }
-        asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked after its call {ending}"));
+        assert_call_ended(&asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked after its call {ending}")), ending);
         let second = second.recv_timeout(BOUND).expect("the second dispatch was answered once the first had ended");
         match ending {
             "ended" => assert_eq!(second, Ok(()), "the second dispatch ran once the first had ended"),
@@ -652,7 +662,7 @@ fn an_open_store_call_and_its_drivers_keyed_ask_report_their_age_until_the_call_
             }
             _ => served.kernel.register_schema(program()).map(|_| ()).expect("the program registers again"),
         }
-        asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked after its call {ending}"));
+        assert_call_ended(&asker.recv_timeout(BOUND).unwrap_or_else(|_| panic!("the asker is still blocked after its call {ending}")), ending);
         until(&format!("the store call's age returns to 0 after {ending}"), || oldest(&served)[0] == 0);
         if ending != "registered" {
             until(&format!("the keyed ask's age returns to 0 after {ending}"), || oldest(&served)[1] == 0 && table(&served, "keyedAsksOpen") == 0);

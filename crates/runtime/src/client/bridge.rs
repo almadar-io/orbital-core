@@ -160,7 +160,7 @@ pub struct MountedOrbital {
     pub orbital: String,
     pub seeds: Vec<MountSeed>,
     #[serde(default)]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload", optional))]
     pub payload: Option<Value>,
     #[serde(default)]
     pub route: Option<String>,

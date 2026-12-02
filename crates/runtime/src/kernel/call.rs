@@ -245,6 +245,7 @@ impl<T> CallSlot<T> {
     }
 
     /// As [`Self::wait`], ending the call with [`Down::Timeout`] once `timeout` has passed with no reply.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn wait_for(&self, timeout: std::time::Duration) -> Result<T, Down> {
         let deadline = std::time::Instant::now() + timeout;
         {

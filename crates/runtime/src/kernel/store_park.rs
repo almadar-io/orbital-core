@@ -117,6 +117,7 @@ impl StoreCall {
     }
 
     /// End this asker's call, and no other, for `down`; a reply that came first stands.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn end(&self, down: Down) {
         self.slot.fill(Err(down));
     }
@@ -192,6 +193,7 @@ impl StoreCalls {
     }
 
     /// Record every call's landing on the schedule `tap` follows, as `call-landed:<ask key>`; `None` stops.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn follow(&self, tap: Option<Tap>) {
         *self.2.lock() = tap;
     }
@@ -369,6 +371,7 @@ impl StoreCalls {
     }
 
     /// The driver's work for call `key` deferred the host ask `work`: the call waits for it too.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn book(&self, key: &str, work: &str) {
         if let Some(call) = self.0.lock().iter_mut().find(|call| call.key == key) {
             call.work.push(work.to_string());
@@ -376,10 +379,12 @@ impl StoreCalls {
     }
 
     /// The booking of `work` for call `key`, answered when the guard drops (its completion has run, whatever it did).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn booked(&self, key: &str, work: &str) -> BookedWork {
         BookedWork { calls: self.clone(), key: key.to_string(), work: work.to_string() }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn answered(&self, key: &str, work: &str) {
         let settled = {
             let mut open = self.0.lock();
@@ -399,6 +404,7 @@ impl StoreCalls {
 
 /// One booked ask of a store call's work: dropped once its completion has run (or the host ended it), it is answered,
 /// and the last one of a parked call ends that call with no reply.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct BookedWork {
     calls: StoreCalls,
     key: String,

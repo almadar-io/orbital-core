@@ -178,7 +178,7 @@ pub enum LegResidence {
 
 /// Client → server event dispatch request. Mirror of `OrbitalEventRequest` (`bus.ts`).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRequest {
     pub event: String,
@@ -252,6 +252,11 @@ pub struct EventRequest {
     /// kernel's memory (`answerGpu`). The server puts it in place of `payload` when the request starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_payload: Option<u64>,
+    /// The parked dispatch (its flight) whose host asks the host was answering when it made this request: a service that
+    /// dispatch called, dispatching back. The server refuses it when that dispatch holds the process it would run in,
+    /// since the dispatch waits on this request's answer (EXEC-CONC-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_under: Option<u64>,
 }
 
 fn frames_protocol_1(protocol: &u8) -> bool {
@@ -270,7 +275,7 @@ const DISPATCH_TRAITS_KEY: &str = "traits";
 /// The `EventRequest` fields no `program/dispatch` option names: the payload is its own argument, and the rest are
 /// set by the host or the kernel, never sent by a client.
 #[cfg(test)]
-const HOST_ONLY_REQUEST_KEYS: [&str; 7] = ["payload", "eventId", "sourceTrait", "runTick", "behavior", "residence", "heldPayload"];
+const HOST_ONLY_REQUEST_KEYS: [&str; 8] = ["payload", "eventId", "sourceTrait", "runTick", "behavior", "residence", "heldPayload", "askedUnder"];
 
 /// An empty text, record or list in an event request is absent, as the HTTP routes read it.
 fn dispatch_option_present(value: &serde_json::Value) -> bool {

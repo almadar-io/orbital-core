@@ -90,7 +90,7 @@ fn resolve(server: &EmbeddedServer, store: &InMemoryEntityCache, reference: &Row
                 assert!(log.len() < 8, "the flight does not settle: {log:?}");
                 if requests.is_empty() {
                     let (landed, wait) = std::sync::mpsc::channel();
-                    assert!(server.when_resolve_ready(flight, Box::new(move || drop(landed.send(())))));
+                    assert!(server.when_resolve_ready(flight, Box::new(move || { let _ = landed.send(()); })));
                     wait.recv().unwrap();
                 }
                 let replies = requests

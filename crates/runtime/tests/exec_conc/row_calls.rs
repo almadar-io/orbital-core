@@ -139,10 +139,10 @@ fn host(serves: bool) -> Host {
             ran.lock().unwrap().push((event.to_string(), result.map(|outcomes| outcomes.len()).map_err(|error| error.to_string())));
         })
     };
-    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
-    if serves {
-        handles.completions.set_sink(sink.clone());
-    }
+    let sink = KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done);
+    // The twin is a one-kernel host: its owners run on the calling thread in the canonical order (EXEC-CONC-2).
+    let sink = Arc::new(if serves { sink } else { sink.on_calling_thread() });
+    handles.completions.set_sink(sink.clone());
     Host { kernel, sink, answer, asked, ran, _handles: handles }
 }
 
@@ -278,21 +278,17 @@ fn a_rows_answer_calling_the_program_while_the_programs_tick_calls_that_row_both
     assert_eq!(field(&served.kernel, "Counter", None, "hits"), json!(1.0));
 }
 
-// Control: on one kernel with no owners the same tick and answer step the row and the singleton in place, to the same end.
+// Control: on one kernel run by the calling-thread scheduler (EXEC-CONC-2) the same tick and answer are messages run in the
+// canonical order, to the same end.
 #[test]
-fn control_on_one_kernel_the_tick_and_the_answer_step_in_place_to_the_same_end() {
+fn control_on_one_kernel_the_tick_and_the_answer_run_on_the_calling_thread_to_the_same_end() {
     let twin = host(false);
     let asked = ask(&twin, "GO_A2", json!({ "key": "a1" }));
-    assert_eq!(twin.kernel.send_due_tick("Counter", "push"), DueTickSent::Unserved);
-    {
-        let scope = twin.sink.begin_dispatch();
-        let inner = Arc::clone(&twin.answer);
-        let ask = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = twin.kernel.start_dispatch_tick("Counter", None, "push").expect("the tick started");
-        drive_blocking(&twin.kernel, started, &ask).expect("the tick ran");
-    }
+    assert_eq!(twin.kernel.send_due_tick("Counter", "push"), DueTickSent::Sent);
     answer(&twin, asked);
-    until("the answer ran", || twin.ran.lock().unwrap().len() == 1);
+    until("the tick and the answer ran and nothing is held", || twin.ran.lock().unwrap().len() == 2 && at_rest(&twin.kernel));
+    let ran = twin.ran.lock().unwrap().clone();
+    assert!(ran.iter().all(|(_, result)| result.is_ok()), "{ran:?}");
     assert_eq!(field(&twin.kernel, "A", Some("a1"), "pokes"), json!(1.0));
     assert_eq!(field(&twin.kernel, "Counter", None, "hits"), json!(1.0));
 }

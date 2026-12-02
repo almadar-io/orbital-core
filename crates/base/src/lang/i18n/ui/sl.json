@@ -1292,6 +1292,8 @@
   "agentActivity.toolFailed": "{{tool}} — ni uspelo",
   "aria.annotatedMedia": "Gradivo za pregled",
   "aria.annotatedTimeline": "Časovnica komentarjev",
+  "aria.selectComment": "Izberi komentar {{n}}",
+  "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "1 odgovor",
   "dataList.replyOther": "{{count}} odgovorov"
 }

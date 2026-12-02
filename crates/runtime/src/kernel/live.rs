@@ -77,7 +77,7 @@ impl RuntimeKernel {
     /// none. The window is part of the client's session record, so the session's end drops it (EXEC-DIST-9).
     pub fn live_resume(&self, client: &str, since: Option<&str>) -> Option<u64> {
         let key = dispatch_scope::table_key(Some(client))?;
-        Some(self.records.write(&key, |record| record.live.get_or_insert_with(|| LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY)).resume(client, since)))
+        Some(self.records.write(&key, |record| record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY))).resume(client, since)))
     }
 
     /// Number `item` as `client`'s next frame; false when the client has no window (it never opened a stream, or its
@@ -96,7 +96,7 @@ impl RuntimeKernel {
     /// How many frames `client`'s window keeps.
     pub fn live_kept(&self, client: &str) -> usize {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return 0 };
-        self.records.read(&key, |record| record.live.as_ref().map_or(0, LiveFrames::kept)).unwrap_or(0)
+        self.records.read(&key, |record| record.live.as_deref().map_or(0, LiveFrames::kept)).unwrap_or(0)
     }
 
     /// [`Self::live_admit`] across the JSON boundary.

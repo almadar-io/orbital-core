@@ -195,9 +195,8 @@ impl StepHandle {
     }
 }
 
-/// The requests one step leaves outstanding: inline for the common single ask, so a step allocates only once
-/// it has more than one.
-pub(crate) type Asks = smallvec::SmallVec<[IoRequest; 1]>;
+/// The requests one step leaves outstanding: a step that asks nothing carries no request inline.
+pub(crate) type Asks = Vec<IoRequest>;
 
 /// The entity a row ask addresses (a batch: its first op's).
 pub(super) fn request_entity(request: &IoRequest) -> Option<&str> {
@@ -242,3 +241,4 @@ pub(super) enum Asked {
     Answer(IoAnswer),
     Withheld,
 }
+

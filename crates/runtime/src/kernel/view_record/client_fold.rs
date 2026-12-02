@@ -20,6 +20,8 @@ pub struct Confirmed {
     pub epoch: Option<FrameEpoch>,
     pub known: BTreeSet<String>,
     pub held: Vec<FrameDelta>,
+    /// The version a resync was handed out from (EXEC-DIST-7); a newly held delta clears it, so a failed resync is asked again.
+    pub asked: Option<u64>,
     pub covered: BTreeMap<String, Option<ValueMap>>,
     /// The acknowledged state of each trait instance an open prediction moved, keyed `Trait` or `Trait#row` as the
     /// `state` op names it. Every other instance is acknowledged in the state it is in.
@@ -197,6 +199,7 @@ impl Folded {
                     self.confirmed.held.remove(0);
                 }
                 self.confirmed.held.push(delta.clone());
+                self.confirmed.asked = None;
             }
             Admit::Foreign => {
                 self.resync = Some(0);

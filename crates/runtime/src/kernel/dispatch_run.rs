@@ -92,7 +92,7 @@ enum Stage {
         directives: Vec<(String, bool)>,
     },
     Main(Cascade),
-    /// The one unit another owner called this kernel for (EXEC-CONC-10, step 4c).
+    /// The one unit another owner called this kernel for (EXEC-CONC-13).
     Called(Box<units::CalledStage>),
 }
 
@@ -228,7 +228,7 @@ pub(crate) struct DispatchRun {
     span: tracing::Span,
     /// Who the run steps for, fixed when it starts (the thread that drives it later decides nothing). Boxed: the layout
     /// pins hold the run's size.
-    context: Box<viewer_scope::RunContext>,
+    context: viewer_scope::RunContext,
 }
 
 impl DispatchRun {

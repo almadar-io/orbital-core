@@ -383,6 +383,11 @@ impl OsError {
             message: message.into(),
         }
     }
+
+    /// The refusal of `op` on a kernel with no os host: the one wording every answerer gives.
+    pub fn no_os_host(op: OsOp) -> Self {
+        Self::new(OsErrorKind::Unsupported, format!("{}: no os host configured", op.name()))
+    }
 }
 
 /// An `os/` call site's arguments split from its trailing `{ key?, emit? }` envelope. The last argument is the

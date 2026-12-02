@@ -1,4 +1,4 @@
-//! The identity of a process of the program (EXEC-CONC-10): the owner of one mailbox in the owner pool's one table.
+//! The identity of a process of the program (EXEC-CONC-15): the owner of one mailbox in the owner pool's one table.
 //! Where a scheduler places it is not its identity.
 
 use orbital_core_base::session_key::{SessionKey, ViewerId};
@@ -33,7 +33,7 @@ impl ProcessId {
 /// keyed row of a `[shared]` entity is one process for every trait bound to the entity, so its `Row` parts are the
 /// entity, then the row; any other keyed row's are its trait, then the row.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ProcessKey {
+pub(crate) enum ProcessKey {
     Program,
     Session(ViewerId),
     Row(Arc<str>, Arc<str>),

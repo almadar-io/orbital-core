@@ -92,7 +92,7 @@ impl RuntimeKernel {
             return;
         };
         let opened = super::dispatch_scope::SessionPage { page: Arc::from(page), route: Arc::from(route), params: self.route_mount_payload(route) };
-        self.records.write(&session, |record| record.page = Some(opened));
+        self.records.write(&session, |record| record.page = Some(Box::new(opened)));
     }
 
     /// This thread's session opened `route` by a route mount: record the page it resolves to. A browser kernel calls it

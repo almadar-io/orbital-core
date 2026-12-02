@@ -89,6 +89,18 @@ pub(super) fn bind_type(
                         return Ok(());
                     }
                 }
+                // A declared literal union fits when each of its literals fits a member.
+                if let Known::Type(OirType::Enum { name }) = known {
+                    if let Some(literals) = crate::type_compat::literal_union_members(name).filter(|l| !l.is_empty()) {
+                        let mut trial = b.clone();
+                        for literal in literals {
+                            let one = Actual { known: Some(Known::Type(OirType::String)), text: Some(literal), texts: None, lambda: None };
+                            bind_type(formal, &one, &mut trial, mode)?;
+                        }
+                        *b = trial;
+                        return Ok(());
+                    }
+                }
                 let mut undetermined = None;
                 let mut key_refused = None;
                 for member in of {

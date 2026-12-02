@@ -22,7 +22,7 @@ struct Queue {
 
 /// One program's run queue, drain token and wake.
 #[derive(Default)]
-pub(crate) struct HereQueue {
+pub struct HereQueue {
     queue: Mutex<Queue>,
     turn_ended: Condvar,
 }
@@ -74,6 +74,16 @@ impl HereQueue {
     pub(crate) fn offer(&self, run: Ready) {
         self.lock().ready.push(run);
         self.turn_ended.notify_all();
+    }
+
+    /// A host thread that mailed work and waits on no reply runs what is runnable until nothing is; a thread already
+    /// draining leaves it to its own drain.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn settle(&self) {
+        if self.lock().drainer == Some(std::thread::current().id()) {
+            return;
+        }
+        let _ = self.drain_until(|| false);
     }
 
     /// Run turns until `ready` holds, or nothing is runnable and no other thread drains.

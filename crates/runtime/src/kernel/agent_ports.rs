@@ -496,10 +496,10 @@ impl RuntimeKernel {
                 vec![Value::object(orbital_core_base::agent_ports::inbound_ask_of(name, body, headers))]
             }
         };
-        match self
-            .step_io()
+        let io = self.step_io();
+        match io
             .run("program/dispatch", &ask)
-            .and_then(|answer| crate::agent_ports::program_answer("program/dispatch", &ask, answer))
+            .and_then(|answer| if io.call_deferred() { Ok(answer) } else { crate::agent_ports::program_answer("program/dispatch", &ask, answer) })
         {
             Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
             Err(failure) => failure_result(

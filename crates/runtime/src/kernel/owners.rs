@@ -7,6 +7,7 @@
 use super::*;
 use super::scheduler::{Runnable, TurnEnd};
 use super::process::ProcessId;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use super::completion_route::{RouteEnd, RouteRun};
 use std::collections::BTreeMap;
 
@@ -128,6 +129,7 @@ pub(crate) enum OwnerMessage {
     Deliver(Box<SentUnit>),
     Tick { trait_name: String, tick: String, session: Option<Arc<str>>, rows: Vec<(String, String)> },
     /// A host's answer to a keyed ask one of this owner's rows made, run by the sink that booked the ask.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Completion(OwnerCompletion),
     /// One unit of a viewer's dispatch on state this owner runs: stepped here and replied to its caller, who waits.
     Call(Box<super::dispatch_run::CalledUnit>, OwnerCall),
@@ -222,8 +224,8 @@ pub struct YieldedTurn {
     /// The session's turn its dispatch keeps while it is parked on a store call (P5-4, owner 2026-11-30, Q1): given
     /// back when its rest runs.
     pub(crate) session_turn: Option<SessionCallTurn>,
-    /// Its dispatch was dropped while it was parked (its session ended): what is left only ends the frames of the store
-    /// calls it had open, once each has its reply, as the dispatch would have.
+    /// Its rest reached a mailbox after its session ended ([`RuntimeKernel::end_abandoned`]): what is left only ends the
+    /// frames of the store calls it had open, once each has its reply, as the dispatch would have.
     pub(crate) abandoned: bool,
     /// Set when the reply its dispatch was parked on landed: the turn is a resume.
     pub(crate) resume: Option<Resume>,
@@ -526,14 +528,17 @@ impl OwnerMessage {
 
     /// The session whose state this message steps (EXEC-DIST-9): a message of an ended session is dropped unrun, and
     /// whoever waits on it hears `Down::Ended`. A host's answer's route runs whole whatever became of its session, so
-    /// a completion and its rest name none; a viewer's dispatch was admitted when it was sent.
+    /// a completion and its rest name none. A viewer's dispatch still queued when its session's end is asked is dropped
+    /// with the rest of the session's queue (owner 2026-12-01); a mount revives the session when it is admitted, before it
+    /// is sent.
     fn session(&self) -> Option<&str> {
         match self {
             OwnerMessage::Tick { session, .. } => session.as_deref(),
             OwnerMessage::Call(unit, _) => unit.session(),
             OwnerMessage::Deliver(sent) => sent.context.session(),
             OwnerMessage::Continue(turn) if !turn.completion => turn.continuation.run.session(),
-            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Dispatch(_) | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } => None,
+            OwnerMessage::Dispatch(message) => message.thread.context.session(),
+            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } => None,
         }
     }
 }
@@ -775,12 +780,8 @@ pub trait OwnerRunner: Send + Sync {
     fn continue_turn(&self, _kernel: &RuntimeKernel, turn: YieldedTurn) {
         drop(turn);
     }
-    /// Run a viewer's dispatch sent to its session's owner (P5-3) as `thread`, its result to `reply`. A runner that drives
-    /// none drops it, which answers its caller with an error.
-    fn run_viewer_dispatch(&self, _kernel: &RuntimeKernel, dispatch: super::viewer_dispatch::ViewerDispatch, _thread: super::viewer_dispatch::ViewerThread, reply: super::viewer_dispatch::ViewerReplyTo) {
-        drop(dispatch);
-        drop(reply);
-    }
+    /// Run a viewer's dispatch sent to its session's owner (P5-3) as `thread`, its result to `reply`.
+    fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: super::viewer_dispatch::ViewerDispatch, thread: super::viewer_dispatch::ViewerThread, reply: super::viewer_dispatch::ViewerReplyTo);
 }
 
 thread_local! {
@@ -1069,6 +1070,7 @@ pub(crate) struct OwnerPool {
     /// Every owner call sent and not yet answered, so a program's end can answer them all.
     calls_open: super::call::OpenCalls<Called>,
     /// Which run queue this pool's mailboxes start on, so the pools of a process spread over the scheduler's queues.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     id: u64,
     /// Whether scheduler threads run this pool's mailboxes; else the calling thread does ([`super::scheduler::here`]).
     threads: bool,
@@ -1379,6 +1381,7 @@ impl OwnerPool {
 
     /// Park `turn`, a message of store ask `frame` run on kernel `to` that waits on a call (P-058 L5): the frame's mailbox
     /// runs nothing else until its rest, which goes to the front of the frame's mailbox once the call has its reply.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn park_frame(self: &Arc<Self>, frame: &str, turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, what = %turn.what, "owner:frame-parked");
         let who = ProcessId::Frame(frame.to_string());
@@ -1881,7 +1884,13 @@ impl OwnerPool {
         let in_turn = InMailboxTurn::enter(MailboxTurn { pool: self as *const Self as usize, to, kind, process: Some(id.clone()), row_dispatch });
         // A message that panics is dropped, a call's caller answered with the crash, and the mailbox goes on (R3).
         let ran = contained(|| {
-            if next.session().is_some_and(|session| kernel.session_ended(session)) {
+            // The rest of a dispatch that was running when its session's end was asked ends whole (owner 2026-12-01); one
+            // parked then was abandoned, and every message not yet begun is dropped.
+            let dropped = match &next {
+                OwnerMessage::Continue(turn) => turn.abandoned || next.session().is_some_and(|session| kernel.sessions.ended_sessions.read().contains_key(session)),
+                _ => next.session().is_some_and(|session| kernel.session_ended(session)),
+            };
+            if dropped {
                 tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, message = %point, "owner message: a message of an ended session dropped unrun");
                 match next {
                     OwnerMessage::Continue(turn) => kernel.end_abandoned(*turn),
@@ -2239,6 +2248,7 @@ impl RuntimeKernel {
     /// Hand `run`, a host's answer to a keyed ask, to `owner`'s mailbox, so it runs after the message that owner has in
     /// hand and in arrival order with its others; the answer to an ask a store driver's `frame` made goes to that frame's
     /// mailbox (EXEC-STORE-4), behind the pass that asked. Answers `run` back when no owners are served: it runs where it is.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn mail_completion(&self, owner: &RuntimeKernel, frame: Option<&str>, run: OwnerCompletion) -> Result<(), OwnerCompletion> {
         match self.owner_pool() {
             Some(pool) => {
@@ -2247,6 +2257,9 @@ impl RuntimeKernel {
                     Some(frame) => pool.mail(owner.owner_index, ProcessId::Frame(frame.to_string()), message),
                     None => pool.send(owner.owner_index, message),
                 };
+                if !pool.threads {
+                    let _ = pool.with_here_queue(|queue| queue.settle());
+                }
                 Ok(())
             }
             None => Err(run),
@@ -2263,6 +2276,7 @@ impl RuntimeKernel {
     }
 
     /// The rest of store ask `frame`'s pass, which its turn yielded, runs as the frame's next turn (P5-1b).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn continue_frame_turn(&self, frame: &str, turn: YieldedTurn) -> Result<(), YieldedTurn> {
         let Some(pool) = self.owners.get() else { return Err(turn) };
         pool.send_front(Some(pool.frame_scheduler(frame)), ProcessId::Frame(frame.to_string()), Box::new(turn));
@@ -2662,6 +2676,7 @@ impl RuntimeKernel {
     /// Park `turn`, a message of store ask `frame` that waits on a store call or on a call to another owner (P-058 L5),
     /// until that call's reply lands: its rest goes to the front of the frame's mailbox, which runs nothing else meanwhile.
     /// Answered back as [`Self::park_turn`] does when it waits on neither.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn park_frame_turn(&self, frame: &str, mut turn: YieldedTurn) -> Result<(), YieldedTurn> {
         let Some(pool) = self.owners.get() else { return self.park_turn(turn) };
         let children = RuntimeKernel::child_waits(&turn.continuation);
@@ -2974,7 +2989,7 @@ impl RuntimeKernel {
     }
 
 
-    /// Where a delivery to `trait_name` on `row` steps (EXEC-CONC-10): sent to another process when nobody waits on this
+    /// Where a delivery to `trait_name` on `row` steps (EXEC-CONC-11, EXEC-CONC-14): sent to another process when nobody waits on this
     /// cascade, called there from a unit a viewer waits on, refused from a dispatch nested in place or a caller that runs
     /// a step on the callee's kernel and does not park, else here, in the process that owns the state. A crossing between processes is
     /// a message, never a step of another process's state in place.
@@ -3076,7 +3091,7 @@ impl RuntimeKernel {
         self.parks_here()
     }
 
-    /// The keys of the foreign steps a kernel once took in place, kept so a report that reads them reads 0 (EXEC-CONC-10:
+    /// The keys of the foreign steps a kernel once took in place, kept so a report that reads them reads 0 (EXEC-CONC-11:
     /// a crossing is a message).
     pub(crate) fn lock_path_reason_tables(&self) -> Vec<(&'static str, usize)> {
         RETIRED_LOCK_PATH_KEYS.iter().map(|key| (*key, 0)).collect()
@@ -3635,7 +3650,7 @@ mod store_ask_frame_tests {
             assert!(matches!(frame_kernel.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)));
             assert!(matches!(frame_kernel.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
             let _detached = kernel.enter_detached();
-            assert!(matches!(frame_kernel.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Send(_, None)));
+            assert!(matches!(frame_kernel.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)), "a frame's pass parks on its reply even when nobody waits on the frame");
         }
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _unit = stepping(&owner);
@@ -3809,7 +3824,7 @@ mod store_ask_frame_tests {
         kernel.get_state("Desk", None).map(|state| state.current_state).unwrap_or_default()
     }
 
-    /// EXEC-QUEUE-9 / EXEC-CONC-10 (messages survey D3): a delivery a full row mailbox refuses reaches its emitter as
+    /// EXEC-QUEUE-9 / EXEC-CONC-11 (messages survey D3): a delivery a full row mailbox refuses reaches its emitter as
     /// `DELIVERY_REJECTED` `mailbox-full`, as a refused call reaches its caller.
     #[test]
     fn a_full_mailbox_refuses_a_sent_delivery_back_to_its_emitter() {

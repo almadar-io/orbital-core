@@ -154,6 +154,8 @@ struct Served {
     nested: Arc<Mutex<Vec<Looked>>>,
     /// Each owner message's cascade as its runner reported it: its first event and its outcomes or failure.
     reports: Arc<Mutex<Vec<(String, Result<DispatchOutcomes, String>)>>>,
+    /// Each completion's route payload, by its event.
+    payloads: Arc<Mutex<Vec<(String, Value)>>>,
     store: Arc<dyn EntitySource>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
@@ -212,15 +214,17 @@ fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Ser
         })
     };
     let reports: Arc<Mutex<Vec<(String, Result<DispatchOutcomes, String>)>>> = Arc::default();
+    let payloads: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
     let done: Arc<CompletionDone> = {
-        let reports = Arc::clone(&reports);
-        Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+        let (reports, payloads) = (Arc::clone(&reports), Arc::clone(&payloads));
+        Arc::new(move |_: &CallSite, event: &str, payload: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            payloads.lock().unwrap().push((event.to_string(), payload.clone()));
             reports.lock().unwrap().push((event.to_string(), result.map_err(|e| e.to_string())));
         })
     };
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, answer, asked, crash, crash_gate, nested, reports, store: rows, _handles: handles }
+    Served { kernel, sink, answer, asked, crash, crash_gate, nested, reports, payloads, store: rows, _handles: handles }
 }
 
 /// What a begun dispatch came to: whether it was sent to its owner, and its outcomes or failure.
@@ -772,8 +776,14 @@ fn a_call_queued_when_its_session_is_freed_steps_nothing_and_leaves_no_state() {
     assert!(result.is_err(), "a dispatch whose session ended while its call was queued answered {result:?}");
     served.hold.open();
     until("the owner drained its mailbox", || !served.kernel.owner_work_in_flight());
-    assert!(!served.kernel.frame_sessions().contains(&"queued-dead".to_string()), "the queued call stepped row {row} for the ended session");
+    assert!(!session_holds_state(&served.kernel, "queued-dead"), "the queued call to row {row} left state of the ended session");
     no_call_left(&served.kernel, "the queued call was dropped");
+}
+
+/// Whether `session` still holds its `View` state on the kernel.
+fn session_holds_state(kernel: &RuntimeKernel, session: &str) -> bool {
+    let _viewer = kernel.enter_session(session);
+    kernel.get_state("View", None).is_some()
 }
 
 // Control: the same queued call of a live session steps once its owner is free.
@@ -786,7 +796,7 @@ fn control_a_call_queued_behind_a_held_owner_steps_for_a_live_session() {
     let (sent, result) = call.recv_timeout(BOUND).expect("the queued call's caller ended");
     assert!(sent);
     result.expect("the queued call of a live session stepped");
-    assert!(served.kernel.frame_sessions().contains(&"queued-live".to_string()), "the live session's call left no frame");
+    assert!(session_holds_state(&served.kernel, "queued-live"), "the live session lost its state");
     no_call_left(&served.kernel, "the queued call ran");
 }
 
@@ -1611,7 +1621,7 @@ fn complete_driver_asks(served: &Served, what: &str, done: impl Fn() -> bool) {
             std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
             completed += 1;
         }
-        assert!(Instant::now() < deadline, "never reached: {what}");
+        assert!(Instant::now() < deadline, "never reached: {what}; tables still hold {:?}, reports {:?}", left_over(&served.kernel), served.reports.lock().unwrap().iter().map(|(event, result)| (event.clone(), result.as_ref().err().cloned())).collect::<Vec<_>>());
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -1744,7 +1754,8 @@ fn a_parked_answers_route_whose_instance_a_call_would_move_ends_on_its_route_and
 
 // P-058 L3, cycle 4 through a route: an answer's route parked on its store read holds its site instance, and the frame
 // of that very store call reaches the instance (the driver's `HOP` to a row of its frame tells `Keeper`). No park breaks
-// the wait, so the frame's step is refused naming the store edge, and the route ends with that refusal.
+// the wait, so the frame's step is refused naming the store edge; that named end of the route's call reaches its failure
+// route with the refusal (EXEC-STEP-7 amended 2026-12-01).
 #[test]
 fn a_store_frame_that_reaches_the_instance_its_parked_route_holds_is_refused_naming_the_store_edge() {
     let served = served_for(routes(true));
@@ -1762,10 +1773,12 @@ fn a_store_frame_that_reaches_the_instance_its_parked_route_holds_is_refused_nam
     let (key, site) = served.asked.lock().unwrap().first().cloned().expect("KICK deferred its ask");
     let sink = Arc::clone(&served.sink);
     std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
-    complete_driver_asks(&served, "the route ended and its frame's ask with it", || report_of(&served, "KW").is_some() && left_over(&served.kernel).is_empty());
-    let error = report_of(&served, "KW").unwrap().expect_err("the store frame reaching its waiting route's instance was not refused");
+    complete_driver_asks(&served, "the route ended and its frame's ask with it", || report_of(&served, "KF").is_some() && left_over(&served.kernel).is_empty());
+    assert!(report_of(&served, "KF").unwrap().is_ok(), "the failure route failed: {:?}", report_of(&served, "KF"));
+    let payloads = served.payloads.lock().unwrap().clone();
+    let error = payloads.iter().find(|(event, _)| event == "KF").and_then(|(_, payload)| payload["error"].as_str().map(str::to_string)).unwrap_or_else(|| panic!("the failure route carries no error: {payloads:?}"));
     assert!(error.contains("store ask") && error.contains("Keeper"), "the refusal does not name the store edge: {error}");
-    assert!(report_of(&served, "KF").is_none(), "the route went on to its failure route: {:?}", report_of(&served, "KF"));
+    assert_eq!(keeper(&served).0, "failed", "the refused route did not end on its failure route");
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
 }
 

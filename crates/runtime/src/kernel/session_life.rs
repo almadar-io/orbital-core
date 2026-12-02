@@ -272,7 +272,7 @@ impl SessionLives {
         }
     }
 
-    /// Ask for the end of every quiet session (EXEC-DIST-9, EXEC-CONC-10): chosen and marked ending under the lives lock,
+    /// Ask for the end of every quiet session (EXEC-DIST-9, EXEC-CONC-11): chosen and marked ending under the lives lock,
     /// so a request is admitted either before (it keeps the session) or after (it is refused), never between. Each end is
     /// a message to its session's scheduler; the thread that noticed the quiet waits on nothing.
     fn free_quiet(&self) {
@@ -557,6 +557,17 @@ mod tests {
         fn run_called(&self, _: &RuntimeKernel, _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, _: Option<&crate::kernel::owners::HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
             Ok(Default::default())
         }
+        fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo) {
+            run_viewer(kernel, dispatch, thread, reply, &InMemoryEntityCache::new());
+        }
+    }
+
+    /// Run a viewer's dispatch message to its end, answering its row asks from `store`.
+    fn run_viewer(kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo, store: &dyn EntitySource) {
+        let _viewer = kernel.enter_viewer_thread(&thread);
+        let crate::kernel::viewer_dispatch::ViewerDispatch { start, _ticket, .. } = dispatch;
+        let answer = |request: &crate::resumable::IoRequest| crate::resumable::BlockingHost { source: store, service: None, substrate: None }.answer(request);
+        reply.send(start().and_then(|progress| crate::resumable::drive_blocking(kernel, progress, &answer)));
     }
 
     fn ask_in(kernel: &RuntimeKernel, session: &str) {
@@ -576,7 +587,7 @@ mod tests {
         }
     }
 
-    /// EXEC-CONC-10: a session whose stream drops while its own message is parked is freed once that message is given back.
+    /// EXEC-CONC-13: a session whose stream drops while its own message is parked is freed once that message is given back.
     #[test]
     fn a_quiet_session_is_freed_in_its_schedulers_turn() {
         let kernel = program();
@@ -729,6 +740,9 @@ mod tests {
         }
         fn run_called(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, _: Option<&crate::kernel::owners::HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
             self.run_store_pass(kernel, progress)
+        }
+        fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo) {
+            run_viewer(kernel, dispatch, thread, reply, &*self.store);
         }
     }
 

@@ -1497,7 +1497,7 @@ impl OsCompletionSink for KernelCompletionSink {
 }
 
 impl KernelCompletionSink {
-    /// Run `run` as the owner of `site`'s row (EXEC-CONC-10): handed to that owner's mailbox, so a host's answer never
+    /// Run `run` as the owner of `site`'s row (EXEC-CONC-12): handed to that owner's mailbox, so a host's answer never
     /// steps a row while its owner has a message in hand, answers to one owner run in the order they arrived, and a
     /// completion waits there while the dispatch that asked is open. A store driver's work goes to its frame's mailbox
     /// (EXEC-STORE-4); a mount's work keeps its lineage ticket until it has run there (EXEC-SEED-7). One held for a
@@ -1511,7 +1511,7 @@ impl KernelCompletionSink {
         let ticket = self.handed_ticket(key);
         let Some(me) = self.me.get().cloned() else {
             drop(ticket);
-            return self.run_kind(site, key, kind);
+            return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: no host attached its sink, so no owner takes it")));
         };
         let Some(kernel) = self.kernel.upgrade() else {
             return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: its kernel ended")));

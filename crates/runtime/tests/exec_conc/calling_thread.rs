@@ -129,7 +129,7 @@ fn one_host_thread_on_a_calling_thread_kernel_reaches_its_rows_in_order() {
     let kernel = served_here_with(program());
     for at in 0..6 {
         {
-            let _viewer = kernel.enter_session("viewer");
+            let _viewer = kernel.enter_session(&format!("viewer-{at}"));
             kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": format!("k{at}") })).unwrap()).unwrap();
         }
         // The row is the program's: read outside the viewer's session, as the viewer's own reads would not find it.

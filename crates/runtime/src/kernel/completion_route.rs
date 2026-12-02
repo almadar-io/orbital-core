@@ -115,6 +115,7 @@ impl RuntimeKernel {
     }
 
     /// The route's run parked or yielded: the site instance as the run left it is kept, when it may be undone.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn route_parked(&self, site: &CallSite, route: &mut RouteRun) {
         if let RoutePhase::First { before: Some(_), left, .. } = &mut route.phase {
             *left = Some(self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str())));
@@ -122,6 +123,7 @@ impl RuntimeKernel {
     }
 
     /// The route's run goes on: a site instance another step moved since its park is no longer the run's to undo.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn route_resumed(&self, site: &CallSite, route: &mut RouteRun) {
         let RoutePhase::First { left, superseded, .. } = &mut route.phase else { return };
         let Some(left) = left.take() else { return };
@@ -219,7 +221,7 @@ impl RuntimeKernel {
 enum RoutePhase {
     /// The success route's run, which a failure route may undo: the site instance before it, the instance as the run left
     /// it at its latest park or yield, and whether another step moved the instance while the run was parked.
-    First { before: Option<TraitSnapshot>, left: Option<TraitSnapshot>, superseded: bool },
+    First { before: Option<TraitSnapshot>, #[cfg_attr(target_arch = "wasm32", allow(dead_code))] left: Option<TraitSnapshot>, superseded: bool },
     Failure,
 }
 
