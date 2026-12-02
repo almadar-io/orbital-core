@@ -145,6 +145,34 @@ fn renders<'e>(expr: &'e SExpression, out: &mut Vec<&'e SExpression>) {
     }
 }
 
+/// A `render-ui` whose tree is a binding (`@config.bodyContent`), directly or as an operand of an expression: its
+/// controls are not literal in the IR, so every event of its trait is reachable (EXEC-DIST-8).
+fn render_tree_is_bound(render: &SExpression) -> bool {
+    fn bound(tree: &SExpression) -> bool {
+        match tree {
+            SExpression::Array(items) => items.iter().skip(1).any(bound),
+            other => other.as_str().is_some_and(|text| text.starts_with('@')),
+        }
+    }
+    match render {
+        SExpression::Array(items) => items.get(2).is_some_and(bound),
+        _ => false,
+    }
+}
+
+/// The traits a render embeds as `@trait.<Name>` children.
+fn embedded_traits(expr: &SExpression, out: &mut HashSet<String>) {
+    match expr {
+        SExpression::Array(items) => items.iter().for_each(|item| embedded_traits(item, out)),
+        SExpression::Object(fields) => fields.values().for_each(|value| embedded_traits(value, out)),
+        other => {
+            if let Some(name) = other.as_str().and_then(|text| text.strip_prefix("@trait.")) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+}
+
 fn listen_source_matches(source: Option<&ListenSource>, emitter: &str) -> bool {
     match source {
         None | Some(ListenSource::Any) => true,
@@ -195,6 +223,8 @@ impl RuntimeKernel {
         let client_run = |def: &TraitDefinition| self.dispatch_mode_of(def) != DispatchMode::PersistedAwaited;
 
         let mut ui_events: HashSet<String> = HashSet::new();
+        let mut ui_of: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut embeds_of: HashMap<String, HashSet<String>> = HashMap::new();
         let mut every_event: HashSet<String> = HashSet::new();
         let mut render_reads: HashMap<String, Part> = HashMap::new();
         let mut steps: HashMap<String, Vec<(String, Part)>> = HashMap::new();
@@ -210,10 +240,15 @@ impl RuntimeKernel {
             def.ticks.iter().flatten().flat_map(|t| t.effects.iter()).for_each(|e| renders(e, &mut found));
             for render in found {
                 painted.walk(render, &residence);
+                if render_tree_is_bound(render) {
+                    dynamic_ui = true;
+                }
+                embedded_traits(render, embeds_of.entry(def.name.clone()).or_default());
                 if let Ok(json) = serde_json::to_value(render) {
-                    Self::pattern_event_props(&json, &mut ui_events, &mut dynamic_ui);
+                    Self::pattern_event_props(&json, ui_of.entry(def.name.clone()).or_default(), &mut dynamic_ui);
                 }
             }
+            ui_events.extend(ui_of.get(&def.name).into_iter().flatten().cloned());
             if dynamic_ui {
                 every_event.insert(def.name.clone());
             }
@@ -298,7 +333,10 @@ impl RuntimeKernel {
         // What a client may send (G-CROSS-959): a step it starts (a client-run trait's, a lifecycle or control event)
         // and a leg (EXEC-DIST-2): a server listener of a client-run emitter. A server-awaited step's emits ride the
         // host's cascade, so they are never followed here.
-        let client_traits: HashSet<String> = defs.iter().filter(|d| client_run(d)).map(|d| d.name.clone()).collect();
+        // A client-run trait is the browser's only where a route page places it or a route trait embeds it
+        // (EXEC-ENDPOINT-3a); on a boot or stdio page the host runs it, so no client starts its steps.
+        let routed = self.route_page_traits();
+        let client_traits: HashSet<String> = defs.iter().filter(|d| client_run(d) && routed.contains(&d.name)).map(|d| d.name.clone()).collect();
         let mut sendable: HashSet<(String, String)> = HashSet::new();
         let mut legs: Vec<(String, String)> = Vec::new();
         for def in &defs {
@@ -306,6 +344,36 @@ impl RuntimeKernel {
             for (event, _) in steps.get(&def.name).into_iter().flatten() {
                 if (all || LIFECYCLE.contains(&event.as_str()) || ui_events.contains(event)) && sendable.insert((def.name.clone(), event.clone())) && client_traits.contains(&def.name) {
                     legs.push((def.name.clone(), event.clone()));
+                }
+            }
+        }
+        // A control's event the trait has no arm for is published to its listeners, so the trait that renders the
+        // control (or, with a bound tree, any listen heard from it) takes it from a client.
+        // An embedded `@trait` child's controls post to the trait that embeds it, at any depth.
+        let mut publishers: HashSet<String> = every_event.clone();
+        for def in &defs {
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut stack = vec![def.name.clone()];
+            while let Some(name) = stack.pop() {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                for event in ui_of.get(&name).into_iter().flatten() {
+                    sendable.insert((def.name.clone(), event.clone()));
+                }
+                if every_event.contains(&name) {
+                    publishers.insert(def.name.clone());
+                    for (event, _) in steps.get(&def.name).into_iter().flatten() {
+                        sendable.insert((def.name.clone(), event.clone()));
+                    }
+                }
+                stack.extend(embeds_of.get(&name).into_iter().flatten().cloned());
+            }
+        }
+        for (source, heard, _, _) in &listens {
+            for emitter in &publishers {
+                if !matches!(source, None | Some(ListenSource::Any)) && listen_source_matches(source.as_ref(), emitter) {
+                    sendable.insert((emitter.clone(), heard.clone()));
                 }
             }
         }

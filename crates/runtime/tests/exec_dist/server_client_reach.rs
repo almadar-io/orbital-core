@@ -31,8 +31,60 @@ fn schema() -> OrbitalSchema {
                       "transitions": [
                           { "from": "idle", "to": "idle", "event": "INIT", "effects": [
                               ["render-ui", "main", { "type": "button", "label": "Refresh", "action": "REFRESH" }]] },
+                          { "from": "idle", "to": "idle", "event": "SHOW", "effects": [
+                              ["render-ui", "main", { "type": "button", "label": "Open", "action": "@config.openEvent" }]] },
+                          { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["set", "@entity.went", "opened"]] },
                           { "from": "idle", "to": "idle", "event": "REFRESH", "effects": [["set", "@entity.refreshed", "yes"]] },
                           { "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [["set", "@entity.uploaded", "yes"], ["emit", "SIGN_ASK", {}]] }] } },
+                { "name": "Board", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", "@config.bodyContent"]] },
+                          { "from": "idle", "to": "idle", "event": "VIEW_TASK", "effects": [["set", "@entity.went", "viewed"]] }] } },
+                { "name": "Cards", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                          ["render-ui", "main", { "type": "button", "label": "Open", "action": "VIEW_CARD" }]] }] } },
+                { "name": "Drawer", "linkedEntity": "Obj",
+                  "listens": [{ "event": "VIEW_CARD", "triggers": "VIEW", "source": { "kind": "trait", "trait": "Cards" } },
+                              { "event": "WIPE_ALL", "triggers": "WIPE", "source": { "kind": "trait", "trait": "Cards" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "VIEW", "effects": [["set", "@entity.went", "drawer"]] },
+                          { "from": "idle", "to": "idle", "event": "WIPE", "effects": [["set", "@entity.went", "wiped"]] }] } },
+                { "name": "Catalog", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                          ["render-ui", "main", { "type": "stack", "children": ["@trait.CatalogHeader"] }]] }] } },
+                { "name": "CatalogHeader", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                          ["render-ui", "main", { "type": "button", "label": "New", "action": "NEW_ITEM" }]] }] } },
+                { "name": "Creator", "linkedEntity": "Obj",
+                  "listens": [{ "event": "NEW_ITEM", "triggers": "CREATE", "source": { "kind": "trait", "trait": "Catalog" } },
+                              { "event": "DROP_ALL", "triggers": "DROP", "source": { "kind": "trait", "trait": "Catalog" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "CREATE", "effects": [["set", "@entity.went", "created"]] },
+                          { "from": "idle", "to": "idle", "event": "DROP", "effects": [["set", "@entity.went", "dropped"]] }] } },
+                { "name": "Ledger", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                              ["render-ui", "main", { "type": "stack", "children": ["@trait.LedgerHeader"] }]] },
+                          { "from": "idle", "to": "idle", "event": "SHOW_TEMPLATES", "effects": [["set", "@entity.went", "templates"]] }] } },
+                { "name": "LedgerHeader", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                          ["render-ui", "main", { "type": "page-header", "title": "Ledger",
+                              "actions": ["array/filter", [{ "event": "SHOW_TEMPLATES", "label": "From template" }], ["fn", "a", true]] }]] }] } },
+                { "name": "Calendar", "linkedEntity": "Obj",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                              ["render-ui", "main", { "type": "date-range-selector", "onSelect": "PICK_DAY", "selected": "week" }]] },
+                          { "from": "idle", "to": "idle", "event": "PICK_DAY", "effects": [["set", "@entity.went", "picked"]] },
+                          { "from": "idle", "to": "idle", "event": "PURGE", "effects": [["set", "@entity.went", "purged"]] }] } },
                 { "name": "Signer", "linkedEntity": "Obj",
                   "listens": [{ "event": "SIGN_ASK", "triggers": "SIGN", "source": { "kind": "trait", "trait": "Uploader" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
@@ -44,7 +96,18 @@ fn schema() -> OrbitalSchema {
                 { "name": "Hook", "linkedEntity": "Obj",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "events": [{ "key": "PUSH", "inbound": { "name": "pusher", "answers": "PUSH_ANSWERED" } }],
-                      "transitions": [{ "from": "idle", "to": "idle", "event": "PUSH", "effects": [["set", "@entity.pushed", "yes"]] }] } }
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "PUSH", "effects": [["set", "@entity.pushed", "yes"]] }] } },
+                { "name": "Shipper", "linkedEntity": "Obj", "dispatch": "client",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "TICKED", "effects": [["emit", "SHIP", {}]] }] } },
+                { "name": "Sender", "linkedEntity": "Obj",
+                  "listens": [{ "event": "SHIP", "triggers": "SEND", "source": { "kind": "trait", "trait": "Shipper" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.signed", "sent"]] }] } }
+            ],
+            "pages": [
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Form" }, { "ref": "Uploader" }] },
+                { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Shipper" }, { "ref": "Sender" }] }
             ]
         }]
     }))
@@ -114,11 +177,89 @@ fn attack_an_inbound_only_event_is_refused_on_the_events_channel() {
 }
 
 #[test]
+fn attack_a_client_trait_on_a_boot_page_starts_nothing_a_client_can_send() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    for (target, event) in [("Shipper", "TICKED"), ("Sender", "SEND")] {
+        let refused = finish(&server, request(Some(target), event));
+        assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{target}.{event}: the host runs a [client] trait no route places (EXEC-ENDPOINT-3a): {refused:?}");
+    }
+}
+
+#[test]
 fn control_an_event_a_rendered_control_names_is_admitted() {
     let server = EmbeddedServer::new(schema()).unwrap();
     let admitted = finish(&server, request(Some("Uploader"), "REFRESH"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Uploader", "refreshed"), json!("yes"));
+}
+
+#[test]
+fn control_an_event_a_control_names_through_a_binding_is_admitted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, request(Some("Uploader"), "OPEN"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Uploader", "went"), json!("opened"));
+}
+
+#[test]
+fn control_an_event_of_a_trait_that_renders_a_bound_tree_is_admitted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, request(Some("Board"), "VIEW_TASK"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Board", "went"), json!("viewed"));
+}
+
+#[test]
+fn control_a_control_event_its_trait_publishes_to_listeners_is_admitted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, request(Some("Cards"), "VIEW_CARD"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Drawer", "went"), json!("drawer"));
+}
+
+#[test]
+fn attack_an_event_no_control_of_the_trait_names_is_refused_though_a_listener_hears_it() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let refused = finish(&server, request(Some("Cards"), "WIPE_ALL"));
+    assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
+}
+
+#[test]
+fn control_a_control_event_of_an_embedded_trait_is_admitted_on_the_embedding_trait() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, request(Some("Catalog"), "NEW_ITEM"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Creator", "went"), json!("created"));
+}
+
+#[test]
+fn attack_an_event_no_embedded_control_names_is_refused_on_the_embedding_trait() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let refused = finish(&server, request(Some("Catalog"), "DROP_ALL"));
+    assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
+}
+
+#[test]
+fn control_an_embedded_action_list_built_by_an_expression_admits_the_embedders_step() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, request(Some("Ledger"), "SHOW_TEMPLATES"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Ledger", "went"), json!("templates"));
+}
+
+#[test]
+fn control_an_event_a_callback_prop_names_is_admitted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, request(Some("Calendar"), "PICK_DAY"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Calendar", "went"), json!("picked"));
+}
+
+#[test]
+fn attack_a_step_beside_a_callback_prop_that_no_prop_names_is_refused() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let refused = finish(&server, request(Some("Calendar"), "PURGE"));
+    assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }
 
 #[test]

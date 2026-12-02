@@ -323,6 +323,9 @@ impl RuntimeKernel {
                     let Some(named) = map.get(*prop) else { continue };
                     match (*kind, named) {
                         ("event" | "event-ref" | "event-listen", named) => name(Some(named), out),
+                        ("event-list", serde_json::Value::Array(items)) if items.first().is_some_and(serde_json::Value::is_string) => {
+                            name(Some(named), out)
+                        }
                         ("event-list", serde_json::Value::Array(items)) => {
                             items.iter().for_each(|item| name(item.get(*field), out))
                         }
