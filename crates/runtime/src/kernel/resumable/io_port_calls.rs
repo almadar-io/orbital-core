@@ -491,19 +491,30 @@ impl IoPort {
         matches!(self.substrate_site(), (Some(_), Some(_)))
     }
 
-    /// A `program/open { path }` the host runs, journaled: keyed with a declared route the host runs `work` off the dispatch
-    /// and the open's answer arrives as a keyed event of the call site's routes, `Ok(None)`; unkeyed the host answers it
-    /// in place, `Ok(Some(answer))`.
-    pub(crate) fn guest_open(&self, work: GuestOpenWork, call: Vec<Value>) -> Result<Option<Value>, SubstrateFailure> {
-        let (key, site) = match self.substrate_site() {
+    /// Guest work `op` the host runs, journaled: keyed with a declared route the host runs `work` off the dispatch and its
+    /// answer arrives as a keyed event of the call site's routes, `Ok(None)`; unkeyed the host answers it in place,
+    /// `Ok(Some(answer))`.
+    pub(crate) fn guest_work(&self, op: &'static str, work: GuestWorkOnce, call: Vec<Value>) -> Result<Option<Value>, SubstrateFailure> {
+        let (key, site) = self.substrate_site();
+        self.guest_work_at(op, work, call, key, site)
+    }
+
+    /// The routed call site of the `os/*` call in hand, when its declared route names a success or failure event.
+    pub(crate) fn routed_os_site(&self) -> Option<CallSite> {
+        self.scratch().site.lock().clone().filter(|site| site.emit.success.is_some() || site.emit.failure.is_some())
+    }
+
+    /// [`Self::guest_work`] keyed by `key` (an `os/*` call's own host key) at `site`; either missing, it is unkeyed.
+    pub(crate) fn guest_work_at(&self, op: &'static str, work: GuestWorkOnce, call: Vec<Value>, key: Option<String>, site: Option<CallSite>) -> Result<Option<Value>, SubstrateFailure> {
+        let (key, site) = match (key, site) {
             (Some(key), Some(site)) => (Some(key), Some(site)),
             _ => (None, None),
         };
         let keyed = key.is_some();
-        match self.ask(|| IoRequest::GuestOpen { work, key, site }) {
+        match self.ask(|| IoRequest::GuestWork { op, work, key, site }) {
             Asked::Answer(IoAnswer::ServiceDeferred) if keyed => {
                 *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
-                *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: "program/open".to_string(), args: call });
+                *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: op.to_string(), args: call });
                 Ok(None)
             }
             Asked::Answer(IoAnswer::Substrate(Ok(answer))) if !keyed => Ok(Some(answer)),

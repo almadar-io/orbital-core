@@ -145,6 +145,12 @@ pub trait GuestHost: Send + Sync {
     /// One tick pass of the guest on its host's clock: every due tick of a trait the guest's page holds, `[client]` ones
     /// included since a guest has no browser (EXEC-ENDPOINT-3a), and every due `[background]` tick; what they moved.
     fn tick_pass(&self) -> Result<DispatchOutcomes, String>;
+    /// One tick pass of the guest while no viewer watches it (P-058 L4): each due tick goes to the guest kernel's mailbox
+    /// as a message of its own, which parks on a call it must wait for, and what it moves goes where a served program's
+    /// ticks go. A host that serves its guest no owners runs [`Self::tick_pass`] and drops what it moved.
+    fn send_tick_pass(&self) -> Result<(), String> {
+        self.tick_pass().map(drop)
+    }
     /// The dispatches this guest's host ran on its own for a viewer since the last call (a completion that ran in a
     /// viewer's session), each `{ clientId, orbitalName, request, response }` as the host's live stream carries it: a
     /// split guest's viewer folds them as it folds a served app's host-run dispatches (EXEC-DIST-8).

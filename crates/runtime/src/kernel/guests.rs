@@ -2059,7 +2059,7 @@ impl RuntimeKernel {
                     orbital_core_base::os::OsErrorKind::Unsupported,
                     "program/open: `path` needs a host that offers guest hosting to read the program",
                 ))?;
-                let work = crate::resumable::GuestOpenWork::of(Box::new(move || {
+                let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
                     let (schema, lazy) = hosting.read_program(&path)?;
                     let carried = (!lazy.is_empty()).then_some(lazy);
                     finish(schema, carried, None).map_err(|refused| {
@@ -2070,7 +2070,7 @@ impl RuntimeKernel {
                     })
                 }));
                 self.step_io()
-                    .guest_open(work, args.to_vec())
+                    .guest_work("program/open", work, args.to_vec())
                     .map(|answer| answer.unwrap_or(Value::Null))
                     .map_err(|refused| AgentPortFailure {
                         error: refused.message,

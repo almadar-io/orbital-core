@@ -310,8 +310,8 @@ impl From<&IoRequest> for IoRequestWire {
                 key: key.clone(),
                 site: CallSiteWire::from(site),
             },
-            IoRequest::GuestOpen { key, site, .. } => Self::Substrate {
-                op: "program/open".to_string(),
+            IoRequest::GuestWork { op, key, site, .. } => Self::Substrate {
+                op: op.to_string(),
                 args: Vec::new(),
                 key: key.clone(),
                 site: site.as_ref().map(CallSiteWire::from),

@@ -158,6 +158,12 @@ impl StepKernel {
     }
 
     fn stepped(&self, guest: &Value, request: &Value, committing: bool) -> Result<Value, String> {
+        (self.prepared(guest, request, committing)?.run)()
+    }
+
+    /// A step read and checked in the asking step, where its grant and position are, ready to run where it is or, for a
+    /// guest's commit, wherever the host runs it.
+    fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
         let op = if committing { "kernel/commit" } else { "kernel/step" };
         let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
         if !(self.enabled() && self.position(|position| self.grants.read().allows(position.orbital.as_deref(), &need))) {
@@ -347,13 +353,25 @@ impl StepKernel {
             });
             sent.map_err(|error| error.to_string()).and_then(|answer| answer)
         };
-        match (in_leg_host, request.leg.as_deref(), held_run.as_deref()) {
-            (Some(host), Some(leg), Some(held)) => host.in_leg_run(leg, held, Box::new(run)),
-            (Some(host), Some(leg), None) => host.in_leg(leg, Box::new(run)),
-            _ => run(),
-        }
-        .map_err(|error| format!("{op}: {error}"))
+        let in_leg = request.leg.clone();
+        let run = move || {
+            match (in_leg_host, in_leg.as_deref(), held_run.as_deref()) {
+                (Some(host), Some(leg), Some(held)) => host.in_leg_run(leg, held, Box::new(run)),
+                (Some(host), Some(leg), None) => host.in_leg(leg, Box::new(run)),
+                _ => run(),
+            }
+            .map_err(|error| format!("{op}: {error}"))
+        };
+        Ok(PreparedStep { guest: committing && !stepping_self, run: Box::new(run) })
     }
+}
+
+/// A `kernel/step` or `kernel/commit` read and checked in the asking step.
+pub(super) struct PreparedStep {
+    /// A commit into an opened guest: its run may wait on the guest's own owners, so a keyed, routed call is handed to
+    /// the host to run off the asking dispatch (G-ORBITAL-CORE-290).
+    guest: bool,
+    run: Box<dyn FnOnce() -> Result<Value, String> + Send>,
 }
 
 /// The kernel a step runs on, as the host of its own `kernel/step "self"`: each step runs isolated on it, committed,
@@ -1243,8 +1261,8 @@ impl RuntimeKernel {
         }
     }
 
-    /// Answer a `kernel/*` op the kernel owns. `None` for an op outside the family.
-    pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Option<Result<Value, OsError>> {
+    /// Answer a `kernel/*` op the kernel owns. `None` for an op outside the family. `key` is the call's host key.
+    pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>, key: Option<&str>) -> Option<Result<Value, OsError>> {
         let front = match op {
             OsOp::QueueFront => true,
             OsOp::QueueBack => false,
@@ -1252,13 +1270,26 @@ impl RuntimeKernel {
                 let (Some(guest), Some(request)) = (args.first(), args.get(1)) else {
                     return Some(Err(OsError::new(OsErrorKind::Invalid, "kernel/commit: takes the guest handle and the request")));
                 };
+                let prepared = match self.introspect.prepared(guest, request, true) {
+                    Ok(prepared) => prepared,
+                    Err(failure) => return Some(Err(OsError::new(OsErrorKind::Invalid, failure))),
+                };
                 // The answer goes under `step`: its own `key` (a keyed delivery's row) is not the call's key.
-                return Some(
-                    self.introspect
-                        .commit(guest, request)
-                        .map(|step| record([("step", step)]))
-                        .map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)),
-                );
+                let run = prepared.run;
+                let answered = move || run().map(|step| record([("step", step)]));
+                // A keyed, routed commit into a guest is a message the asker never waits on in place: the host runs it
+                // off this dispatch and the answer arrives as the call site's keyed route (G-ORBITAL-CORE-290).
+                let routed = if prepared.guest { key.zip(self.step_io().routed_os_site()) } else { None };
+                let Some((key, site)) = routed else {
+                    return Some(answered().map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)));
+                };
+                let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
+                    answered().map_err(|failure| crate::agent_ports::guest_failure(OsErrorKind::Invalid, failure))
+                }));
+                return Some(match self.step_io().guest_work_at("kernel/commit", work, args.to_vec(), Some(key.to_string()), Some(site)) {
+                    Ok(answer) => Ok(answer.unwrap_or(Value::Null)),
+                    Err(failure) => Err(OsError::new(OsErrorKind::Invalid, failure.message)),
+                });
             }
             _ => return None,
         };

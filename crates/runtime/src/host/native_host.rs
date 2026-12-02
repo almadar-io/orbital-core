@@ -152,7 +152,7 @@ impl NativeHost {
     /// settles through the sink; without a sink there is nothing to answer later, and the blocking answer refuses it.
     /// Unkeyed, it runs here and answers in place.
     fn answer_guest(&self, request: &IoRequest) -> Option<IoAnswer> {
-        if let IoRequest::GuestOpen { work, key, site } = request {
+        if let IoRequest::GuestWork { work, key, site, .. } = request {
             let (Some(key), Some(site)) = (key, site) else {
                 return Some(IoAnswer::Substrate(work.run()));
             };

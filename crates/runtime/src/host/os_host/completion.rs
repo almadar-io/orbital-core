@@ -726,7 +726,7 @@ impl DispatchScope {
             // A keyed substrate ask routed `onMessage` is a stream (EXEC-QUEUE-13): every item runs in the asking session.
             IoRequest::Substrate { key: Some(key), site: Some(site), .. } => (key, site.emit.on_message.is_some()),
             IoRequest::Guest { key: Some(key), site: Some(_), .. } => (key, false),
-            IoRequest::GuestOpen { key: Some(key), site: Some(_), .. } => (key, false),
+            IoRequest::GuestWork { key: Some(key), site: Some(_), .. } => (key, false),
             _ => return answered_in_place(inner, request),
         };
         // A store driver's work is awaited by the call of the dispatch that asked it, never by this dispatch's end: its
@@ -803,7 +803,7 @@ impl DispatchScope {
     /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
     fn store_frame(&self, request: &IoRequest) -> Option<String> {
         let site = match request {
-            IoRequest::Os { site, .. } | IoRequest::Substrate { site, .. } | IoRequest::Guest { site, .. } | IoRequest::GuestOpen { site, .. } => site.as_ref()?,
+            IoRequest::Os { site, .. } | IoRequest::Substrate { site, .. } | IoRequest::Guest { site, .. } | IoRequest::GuestWork { site, .. } => site.as_ref()?,
             _ => return None,
         };
         let kernel = self.kernel.upgrade()?;

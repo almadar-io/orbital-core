@@ -313,7 +313,7 @@ impl RuntimeKernel {
         #[cfg(feature = "wire-drivers")]
         let outcome = self
             .mem_os(*op, args, orbital.as_deref())
-            .or_else(|| self.kernel_os(*op, args, orbital.as_deref()))
+            .or_else(|| self.kernel_os(*op, args, orbital.as_deref(), host_key))
             .or_else(|| self.ffi_os(*op, args, host_key, principal, orbital.as_deref()))
             .or_else(|| self.gpu_os(*op, args, host_key, principal, orbital.as_deref()))
             .or_else(|| self.tls_os(*op, args, host_key, principal, orbital.as_deref()))
@@ -321,7 +321,7 @@ impl RuntimeKernel {
         #[cfg(not(feature = "wire-drivers"))]
         let outcome = if let Some(outcome) = self.mem_os(*op, args, orbital.as_deref()) {
             outcome
-        } else if let Some(outcome) = self.kernel_os(*op, args, orbital.as_deref()) {
+        } else if let Some(outcome) = self.kernel_os(*op, args, orbital.as_deref(), host_key) {
             outcome
         } else if let Some(outcome) = self.ffi_os(*op, args, host_key, principal, orbital.as_deref()) {
             outcome

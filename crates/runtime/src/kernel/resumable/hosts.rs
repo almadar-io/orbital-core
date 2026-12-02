@@ -87,7 +87,7 @@ pub(super) fn unprovided(request: &IoRequest) -> Unprovided {
     let (kind, message) = match request {
         IoRequest::CallService { service, method, .. } => (Unavailable, format!("Integration not configured: {service}.{method}")),
         IoRequest::Substrate { op, .. } => return unprovided_ask(op),
-        IoRequest::Guest { .. } | IoRequest::GuestOpen { .. } => {
+        IoRequest::Guest { .. } | IoRequest::GuestWork { .. } => {
             (Unsupported, "program/dispatch: this host starts no guest kernels".to_string())
         }
         IoRequest::PageFacts { .. } => (Unavailable, NO_PAGE_FACTS_HOST.to_string()),
@@ -134,7 +134,7 @@ pub(super) fn unprovided_ask(op: &str) -> Unprovided {
 pub(super) fn unprovided_answer(request: &IoRequest) -> IoAnswer {
     match request {
         IoRequest::CallService { .. } => IoAnswer::Service(Err(unprovided(request).message)),
-        IoRequest::Substrate { .. } | IoRequest::Guest { .. } | IoRequest::GuestOpen { .. } => {
+        IoRequest::Substrate { .. } | IoRequest::Guest { .. } | IoRequest::GuestWork { .. } => {
             IoAnswer::Substrate(Err(unprovided(request).substrate_failure()))
         }
         other => answer_ports(None, other),
@@ -219,7 +219,7 @@ impl BlockingHost<'_> {
                 Some(handler) => handler.run(op, args),
                 None => Err(unprovided(request).substrate_failure()),
             }),
-            IoRequest::GuestOpen { work, .. } => IoAnswer::Substrate(work.run()),
+            IoRequest::GuestWork { work, .. } => IoAnswer::Substrate(work.run()),
             IoRequest::Guest { .. } => IoAnswer::Substrate(Err(unprovided(request).substrate_failure())),
             IoRequest::PageFacts { .. }
             | IoRequest::Prompt { .. }

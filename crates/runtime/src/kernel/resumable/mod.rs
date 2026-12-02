@@ -49,7 +49,7 @@ pub(crate) use answer::{drive_turn, drive_turn_asking, Asking, Turn};
 pub use answer::{answer_batch, answer_ports, drive_blocking, drive_concurrent};
 pub use asks::{
     call_completion_event, call_key_session, completion_event, host_call_key, CallOutcome, program_call_key, substrate_answer_event, substrate_completion_event, CallRoutes, CallSite,
-    CallVerdict, CompletionKind, CompletionOutcome, CompletionPayload, GuestKernel, GuestOpenFn, GuestOpenWork, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
+    CallVerdict, CompletionKind, CompletionOutcome, CompletionPayload, GuestKernel, GuestWorkFn, GuestWorkOnce, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
 };
 pub(crate) use asks::host_call_parts;
 #[cfg(feature = "wire-drivers")]

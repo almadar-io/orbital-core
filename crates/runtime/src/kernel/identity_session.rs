@@ -273,7 +273,7 @@ impl Drop for AskHold {
 fn ask_key(request: &crate::resumable::IoRequest) -> Option<&str> {
     use crate::resumable::IoRequest;
     match request {
-        IoRequest::Os { key, .. } | IoRequest::Substrate { key, .. } | IoRequest::Guest { key, .. } | IoRequest::GuestOpen { key, .. } | IoRequest::CallService { key, .. } => key.as_deref(),
+        IoRequest::Os { key, .. } | IoRequest::Substrate { key, .. } | IoRequest::Guest { key, .. } | IoRequest::GuestWork { key, .. } | IoRequest::CallService { key, .. } => key.as_deref(),
         _ => None,
     }
 }

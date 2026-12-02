@@ -80,7 +80,14 @@ impl SecretSource for StepCredentials {
 pub struct StepAnswers {
     scripted: Mutex<Vec<(usize, OsOp, Option<Result<Value, OsError>>)>>,
     host: Mutex<Vec<(usize, String, Option<RelayedAnswer>)>>,
-    deferred: Mutex<Vec<(CallSite, String, Result<Value, OsError>)>>,
+    deferred: Mutex<Vec<(CallSite, String, Deferred)>>,
+}
+
+/// A deferred ask's outcome waiting for the dispatch that asked to end: a scripted os/* answer the kernel completes, or a
+/// guest work's outcome settled as a live host's completion sink settles it.
+enum Deferred {
+    Complete(Result<Value, OsError>),
+    Settle(Result<Value, Value>),
 }
 
 #[derive(Default)]
@@ -121,7 +128,7 @@ impl StepAnswers {
         left.into_iter().map(|(n, op)| format!("answers[{n}] ({op})")).collect()
     }
 
-    fn take_deferred(&self) -> Vec<(CallSite, String, Result<Value, OsError>)> {
+    fn take_deferred(&self) -> Vec<(CallSite, String, Deferred)> {
         std::mem::take(&mut *self.deferred.lock())
     }
 }
@@ -568,8 +575,8 @@ pub fn with_step_config(
 /// answer waits for the dispatch to end and arrives as its completion); any other keyed os/* ask is left pending (its
 /// answer event is a later step's to play, G-ORB-459); a `cancel-call` succeeds, since a replay leaves every keyed call
 /// pending and withdrawing one leaves nothing to stop, as a live host answers a key with no call in flight; a credential
-/// ask is answered from the step's `credentials`; every
-/// other ask is answered as a kernel with no host answers it.
+/// ask is answered from the step's `credentials`; a keyed guest work runs here and its outcome arrives as its completion
+/// once the dispatch that asked has ended, as a live host settles it; every other ask is answered as a kernel with no host answers it.
 pub fn step_answer(
     kernel: &RuntimeKernel,
     credentials: &StepCredentials,
@@ -580,17 +587,21 @@ pub fn step_answer(
         if let Some(outcome) = answers.take(*op) {
             return match (key, site) {
                 (Some(key), Some(site)) if op.defers_completion() => {
-                    answers.deferred.lock().push((site.clone(), key.clone(), outcome));
+                    answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Complete(outcome)));
                     IoAnswer::ServiceDeferred
                 }
                 _ => IoAnswer::Os(outcome.map(Into::into)),
             };
         }
     }
+    if let IoRequest::GuestWork { work, key: Some(key), site: Some(site), .. } = request {
+        let outcome = work.run().map_err(|failure| crate::agent_ports::guest_failure_payload(&failure));
+        answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Settle(outcome)));
+        return IoAnswer::ServiceDeferred;
+    }
     match request {
         IoRequest::Os { key: Some(_), .. }
         | IoRequest::Guest { .. }
-        | IoRequest::GuestOpen { .. }
         | IoRequest::Substrate {
             key: Some(_),
             site: Some(_),
@@ -647,7 +658,14 @@ pub fn replay_dispatch(
             break;
         }
         for (site, key, outcome) in deferred {
-            let Some((event, payload, failed)) = kernel.completion_route(&site, &key, outcome) else { continue };
+            let routed = match outcome {
+                Deferred::Complete(outcome) => kernel.completion_route(&site, &key, outcome),
+                Deferred::Settle(outcome) => {
+                    let failed = outcome.is_err();
+                    crate::resumable::substrate_completion_event(&site, &key, outcome).map(|(event, payload)| (event, payload, failed))
+                }
+            };
+            let Some((event, payload, failed)) = routed else { continue };
             let delivered = kernel.dispatch_route(&site, &key, event, payload, failed, &answer);
             if let Ok(hops) = &delivered.result {
                 asks.extend(host_asks(hops));

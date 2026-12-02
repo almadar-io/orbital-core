@@ -909,7 +909,7 @@ impl DetachedScope {
 
 /// One tick pass of a hosted guest, whoever runs it: the host's pass, its answers to no viewer dropped.
 fn run_guest_tick_pass(handle: &str, host: &Arc<dyn super::guest_hosting::GuestHost>) {
-    if let Err(error) = host.tick_pass() {
+    if let Err(error) = host.send_tick_pass() {
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, guest = %handle, error = %error, "an unwatched guest's tick pass failed");
     }
     drop(host.take_host_dispatches());
