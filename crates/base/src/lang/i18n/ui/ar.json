@@ -238,6 +238,8 @@
   "filterGroup.allOf": "كل {{label}}",
   "filterGroup.activeCount": "{{count}} نشطة",
   "filterGroup.remove": "إزالة عامل التصفية {{label}}: {{value}}",
+  "filterGroup.moreFilters": "مزيد من عوامل التصفية",
+  "filterGroup.anyTime": "أي وقت",
   "debug.guardEvaluationsHint": "ستظهر تقييمات الحارس عند تنفيذ الانتقالات أو النبضات المزودة بحراس",
   "debug.expression": "التعبير",
   "debug.inputs": "المدخلات",
