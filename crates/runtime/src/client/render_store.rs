@@ -429,7 +429,7 @@ impl RenderStore {
             let mut faults = Vec::new();
             for slot in slots.iter_mut().filter(|s| {
                 user_now.is_some_and(|u| *s.flushed.user != *u)
-                    || (live_entity && locale_moved(&s.flushed, locale_now))
+                    || locale_moved(&s.flushed, locale_now)
                     || (live_entity && (s.rows_dirty || now.as_ref().is_some_and(|n| s.reads.changed(s.entity.as_value(), n))))
             }) {
                 let user_changed = user_now.filter(|u| *slot.flushed.user != **u);
@@ -437,7 +437,7 @@ impl RenderStore {
                     slot.flushed = Arc::new(rebind_user(trait_name, &slot.flushed, user));
                     slot.reads = entity_reads(&slot.source, &slot.flushed, 0);
                 }
-                let locale_changed = live_entity && locale_moved(&slot.flushed, locale_now);
+                let locale_changed = locale_moved(&slot.flushed, locale_now);
                 if let Some(locale) = locale_now.filter(|_| locale_changed) {
                     slot.flushed = Arc::new(rebind_locale(&slot.flushed, locale));
                 }
@@ -918,10 +918,16 @@ mod tests {
     }
 
     #[test]
-    fn control_a_locale_change_does_not_repaint_a_trait_the_client_does_not_own() {
+    fn a_locale_change_repaints_a_trait_the_client_does_not_own_with_the_entity_it_painted() {
         let (mut store, _) = painted_in(Some("en"));
+        let en = Value::string("en");
         let sl = Value::string("sl");
-        assert!(store.stale(|_| false, |_, _| None, None, Some(&sl), |_, c, _| c.clone(), relocale).is_empty());
+        let unread = |_: &str, _: &str| -> Option<Value> { panic!("a trait the client does not own never reads its entity") };
+        assert!(store.stale(|_| false, unread, None, Some(&en), |_, c, _| c.clone(), relocale).is_empty(), "control: the painted locale repaints nothing");
+        let out = store.stale(|_| false, unread, None, Some(&sl), |_, c, _| c.clone(), relocale);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].2[0].content, val(json!("1sl")), "repainted in the bound locale over the entity it was painted with");
+        assert!(store.stale(|_| false, unread, None, Some(&sl), |_, c, _| c.clone(), relocale).is_empty(), "and settles");
     }
 
     #[test]

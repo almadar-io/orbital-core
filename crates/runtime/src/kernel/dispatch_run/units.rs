@@ -182,6 +182,7 @@ impl RuntimeKernel {
                     ..tick
                 }),
                 entity_id: row.entity_id,
+                program: plan.program,
             });
         }
         Ok(())
@@ -227,6 +228,7 @@ impl RuntimeKernel {
             log,
             lifecycle_targets,
             tick,
+            program,
         } = plan;
         let eid = entity_id.unwrap_or_else(|| crate::process_result::RUNTIME_SINGLETON.to_string());
         // A server leg carries the client's mount (`_awaitingInit`, never a
@@ -298,7 +300,7 @@ impl RuntimeKernel {
             memory,
             stage,
             tick,
-            program: false,
+            program,
             for_asker: false,
             span,
         }

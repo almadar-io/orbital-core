@@ -89,7 +89,8 @@ impl RuntimeKernel {
     /// `@entity` and no `@payload` (the web's `RenderBindingMarker`); everything else stays at
     /// the value it was flushed with. Only a client-role kernel, or one running client traits for a browser, repaints, and only for an entity
     /// the client owns (`[runtime]`, `[shared]`, browser-stored or unbound; the web's
-    /// `clientResolvesRenderBindings`), since a persistent entity's bindings are server-resolved.
+    /// `clientResolvesRenderBindings`), since a persistent entity's bindings are server-resolved. A viewer change (the
+    /// `@user`, or the locale the session bound) repaints every trait over the entity it was painted with.
     /// A trait changed by several writes appears once; a second call with nothing new is empty.
     pub fn rerender_stale(&self) -> Vec<Rerender> {
         // A kernel that runs client traits for a browser (a hosted guest, EXEC-ENDPOINT-3a) repaints as the client would.

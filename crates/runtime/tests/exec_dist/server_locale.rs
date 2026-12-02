@@ -33,6 +33,12 @@ fn schema() -> OrbitalSchema {
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [
                                 ["render-ui", "main", { "type": "typography", "content": ["str/concat", ["i18n/t", "App:hello"], " ", ["time/format-locale", "2026-12-03", "date"]] }]] }
                         ] } },
+                { "name": "Header", "linkedEntity": "Row",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                                ["render-ui", "main", { "type": "typography", "content": ["i18n/t", "App:hello"] }]] }
+                        ] } },
                 { "name": "Sink", "linkedEntity": "Pick",
                     "listens": [
                         { "event": "SET_OK", "triggers": "GOT_OK", "source": { "kind": "trait", "trait": "Picker" } },
@@ -41,7 +47,12 @@ fn schema() -> OrbitalSchema {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "GOT_OK", "effects": [["set", "@entity.seen", "@payload.locale"]] },
                             { "from": "idle", "to": "idle", "event": "GOT_FAIL", "effects": [["set", "@entity.seen", "@payload.kind"]] }
-                        ] } }] }
+                        ] } }],
+              "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Shower" }, { "ref": "Header" }] }] },
+            { "name": "Rows",
+              "entity": { "name": "Row", "persistence": "persistent", "collection": "rows",
+                  "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [] }
         ]
     }))
     .unwrap()
@@ -173,4 +184,44 @@ fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_re
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "en" })), &HashSet::new()).unwrap();
     assert_eq!(client.kernel().session_locale().as_deref(), Some("en"), "the server's bound locale replaces the kept one");
     assert!(!client.seed_cached_locale("sl"), "control: once a server frame set the locale, a kept one is not taken");
+}
+
+#[test]
+fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame_does_not_undo_it() {
+    let rig = Rig::new();
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
+    let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
+    assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"), "the client's own step binds `sl`");
+    assert!(serde_json::to_string(&picked).unwrap().contains("Zdravo 3. 12. 2026"), "the step that binds `sl` on the client repaints the open trait in it");
+    client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
+    assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"), "the server's frame binding the same locale keeps it");
+}
+
+#[test]
+fn a_locale_the_client_binds_repaints_a_trait_the_client_painted_on_a_persistent_entity() {
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let painted = client.dispatch("Header", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
+    let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
+    assert!(serde_json::to_string(&picked).unwrap().contains("Zdravo"), "a header on a persistent entity that the client painted repaints in the bound locale");
+}
+
+fn seeded(entered: &orbital_core_runtime::embed::wire::Entered) -> Vec<String> {
+    let mut names: Vec<String> = entered.seeds.iter().map(|s| s.r#trait.clone()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
+    let rig = Rig::new();
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let page = || vec!["Shower".to_string(), "Header".to_string()];
+    assert_eq!(seeded(&client.enter(Some("/"), "home", page()).unwrap()), ["Header", "Shower"]);
+    assert!(client.enter(Some("/"), "home", page()).unwrap().seeds.is_empty(), "control: the same page entered again under the same locale is the same mount");
+    client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
+    assert_eq!(seeded(&client.enter(Some("/"), "home", page()).unwrap()), ["Header", "Shower"], "entered again under the newly bound locale, every trait runs from the top");
+    assert!(client.enter(Some("/"), "home", page()).unwrap().seeds.is_empty(), "and then it is the same mount again");
 }

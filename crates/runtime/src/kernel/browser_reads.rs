@@ -14,6 +14,10 @@ const LIFECYCLE: [&str; 4] = ["INIT", "LOAD", "$MOUNT", "$UNMOUNT"];
 pub(super) struct BrowserFacts {
     pub(super) reads: HashMap<String, BrowserFields>,
     pub(super) pattern_events: HashSet<String>,
+    /// Each (trait, event) step the browser can run: what a client may send a server trait (G-CROSS-959).
+    pub(super) steps: HashSet<(String, String)>,
+    /// Each declared external input as (trait, event): a request names its trait anywhere in the program.
+    pub(super) inputs: HashSet<(String, String)>,
 }
 
 /// The fields of a frame the browser reads.
@@ -154,9 +158,19 @@ impl RuntimeKernel {
         if let Some(facts) = self.registry.browser_reads.read().as_ref() {
             return Arc::clone(facts);
         }
-        let facts = Arc::new(BrowserFacts { reads: self.build_browser_reads(), pattern_events: self.build_pattern_events() });
+        let (reads, steps) = self.build_browser_reads();
+        let inputs = self.external_inputs().into_iter().map(|i| (i.trait_name, i.event)).collect();
+        let facts = Arc::new(BrowserFacts { reads, pattern_events: self.build_pattern_events(), steps, inputs });
         *self.registry.browser_reads.write() = Some(Arc::clone(&facts));
         facts
+    }
+
+    /// Whether a client may send `event` to `trait_name` of `orbital`: a step the browser can run (EXEC-DIST-8) or a
+    /// declared external input (G-CROSS-959).
+    pub(super) fn client_can_send(&self, trait_name: &str, event: &str) -> bool {
+        let facts = self.browser_facts();
+        let key = (trait_name.to_string(), event.to_string());
+        facts.steps.contains(&key) || facts.inputs.contains(&key)
     }
 
     /// The events named by a pattern prop anywhere in a transition's or tick's effects.
@@ -175,7 +189,7 @@ impl RuntimeKernel {
         out
     }
 
-    fn build_browser_reads(&self) -> HashMap<String, BrowserFields> {
+    fn build_browser_reads(&self) -> (HashMap<String, BrowserFields>, HashSet<(String, String)>) {
         let defs: Vec<Arc<TraitDefinition>> = self.registry.trait_definitions.read().values().cloned().collect();
         let residence = Residence::of_entities(self.registry.entity_definitions.read().values());
         let client_run = |def: &TraitDefinition| self.dispatch_mode_of(def) != DispatchMode::PersistedAwaited;
@@ -281,6 +295,39 @@ impl RuntimeKernel {
             }
         }
 
+        // What a client may send (G-CROSS-959): a step it starts (a client-run trait's, a lifecycle or control event)
+        // and a leg (EXEC-DIST-2): a server listener of a client-run emitter. A server-awaited step's emits ride the
+        // host's cascade, so they are never followed here.
+        let client_traits: HashSet<String> = defs.iter().filter(|d| client_run(d)).map(|d| d.name.clone()).collect();
+        let mut sendable: HashSet<(String, String)> = HashSet::new();
+        let mut legs: Vec<(String, String)> = Vec::new();
+        for def in &defs {
+            let all = client_traits.contains(&def.name) || every_event.contains(&def.name);
+            for (event, _) in steps.get(&def.name).into_iter().flatten() {
+                if (all || LIFECYCLE.contains(&event.as_str()) || ui_events.contains(event)) && sendable.insert((def.name.clone(), event.clone())) && client_traits.contains(&def.name) {
+                    legs.push((def.name.clone(), event.clone()));
+                }
+            }
+        }
+        let mut hear = |emitter: &str, part: &Part, legs: &mut Vec<(String, String)>| {
+            for (source, heard, listener, triggers) in &listens {
+                let heard_here = (part.any_emit || part.emits.contains(heard)) && listen_source_matches(source.as_ref(), emitter);
+                if heard_here && sendable.insert((listener.clone(), triggers.clone())) && client_traits.contains(listener) {
+                    legs.push((listener.clone(), triggers.clone()));
+                }
+            }
+        };
+        for (emitter, part) in &client_ticks {
+            hear(emitter, part, &mut legs);
+        }
+        while let Some((trait_name, event)) = legs.pop() {
+            for (step_event, part) in steps.get(&trait_name).into_iter().flatten() {
+                if *step_event == event {
+                    hear(&trait_name, part, &mut legs);
+                }
+            }
+        }
+
         let mut by_trait: HashMap<String, BrowserFields> = HashMap::new();
         for def in &defs {
             let mut fields = render_reads.get(&def.name).map_or(BrowserFields::Named(HashSet::new()), Part::fields);
@@ -323,7 +370,7 @@ impl RuntimeKernel {
             table.entry(self.trait_frame_key(&def.name)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
             table.entry(def.name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
         }
-        table
+        (table, sendable)
     }
 
     /// `delta` narrowed to what the browser reads (EXEC-DIST-8): only a session's delta, since an unversioned one

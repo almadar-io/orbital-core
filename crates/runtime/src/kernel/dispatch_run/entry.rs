@@ -317,6 +317,29 @@ impl RuntimeKernel {
         self.drive_entry(lane, Self::continuation_of(run))
     }
 
+    /// [`Self::start_dispatch`] for a keyed ask's completion: routed to a program-wide (`boot`) trait it is the program's own
+    /// step, as the delivery that asked for it was, while `@user` stays whoever asked (EXEC-FIELD-3).
+    pub(crate) fn start_completion_dispatch(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(owner) = self.session_owner() {
+            return owner.start_completion_dispatch(trait_name, entity_id, event_name, payload).map(|progress| Self::owned_by(progress, &owner));
+        }
+        let lane = self.lane.enter(None)?;
+        self.require_payload([(trait_name, event_name)], &payload)?;
+        let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, None, None);
+        if !self.effect_executor.environment().is_client() && self.program_wide(trait_name) {
+            for plan in run.plans.iter_mut() {
+                plan.program = true;
+            }
+        }
+        self.drive_entry(lane, Self::continuation_of(run))
+    }
+
     /// [`Self::dispatch_mount`] as a resumable dispatch.
     pub fn start_dispatch_mount(
         &self,
@@ -597,6 +620,7 @@ impl RuntimeKernel {
             log: log.cloned(),
             lifecycle_targets,
             tick: None,
+            program: false,
         }]);
         run.program |= program_acting;
         run
@@ -686,6 +710,7 @@ impl RuntimeKernel {
                     .to_string(),
                 all_rows: entity_id.is_none(),
             }),
+            program: false,
         }
     }
 
@@ -768,6 +793,7 @@ impl RuntimeKernel {
                 log: log.cloned(),
                 lifecycle_targets: lifecycle_targets.clone(),
                 tick: None,
+                program: false,
             })
             .collect();
         self.run_of(plans)
@@ -819,6 +845,7 @@ impl RuntimeKernel {
                 log: None,
                 lifecycle_targets: targets.clone(),
                 tick: None,
+                program: false,
             });
         }
         self.run_of(plans)

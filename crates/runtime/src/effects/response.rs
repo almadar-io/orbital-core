@@ -481,6 +481,21 @@ pub enum TransitionRejectionCode {
     RepaintFailed,
     /// The dispatch reached its step cap; the deliveries behind the named one never ran.
     CascadeCapped,
+    /// A client request named an event no client can produce (EXEC-DIST-8) and no declared external input: an internal
+    /// step only the program's own cascade delivers (G-CROSS-959).
+    NotClientSendable,
+}
+
+/// Who sent a request to a server-role kernel, which decides what [`crate::RuntimeKernel::refusal`] admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestChannel {
+    /// The program's own ask (an in-program `program/dispatch`, a tick, boot): its own step, trusted for what it names.
+    Program,
+    /// A client's request (a browser leg, an events route): only an event the client side can produce, or a declared
+    /// external input.
+    Client,
+    /// The outside-client input channel (`/inputs`, an agent's tool call): only a declared external input.
+    Input,
 }
 
 /// Mirrors `@almadar/core` `TransitionRejection`: why a trait (or the whole request)
@@ -754,6 +769,17 @@ impl EventResponse {
             trait_name,
             event,
             format!("{trait_name}.{event} is not a declared external input"),
+        )
+    }
+
+    /// A client request for an event no client can produce and no declared external input (G-CROSS-959); `trait_name`
+    /// is empty for a request that names no trait.
+    pub fn not_client_sendable(trait_name: &str, event: &str) -> Self {
+        Self::refused(
+            TransitionRejectionCode::NotClientSendable,
+            trait_name,
+            event,
+            format!("{trait_name}.{event} is not an event a client can send: only the program's own cascade delivers it"),
         )
     }
 

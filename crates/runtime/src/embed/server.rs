@@ -608,12 +608,22 @@ impl EmbeddedServer {
     ///
     /// While a parked dispatch holds the lane, or earlier requests still wait for it, the request is queued behind
     /// them and answered `Queued`; the host starts nothing itself (EXEC-CONC-2).
-    pub fn start(&self, orbital: &str, mut request: EventRequest) -> Result<ServerProgress, String> {
+    pub fn start(&self, orbital: &str, request: EventRequest) -> Result<ServerProgress, String> {
+        self.start_on(orbital, request, crate::effects::response::RequestChannel::Program)
+    }
+
+    /// [`Self::start`] for a client's request: the kernel admits only an event the client side can produce or a declared
+    /// external input (G-CROSS-959).
+    pub fn start_client(&self, orbital: &str, request: EventRequest) -> Result<ServerProgress, String> {
+        self.start_on(orbital, request, crate::effects::response::RequestChannel::Client)
+    }
+
+    fn start_on(&self, orbital: &str, mut request: EventRequest, channel: crate::effects::response::RequestChannel) -> Result<ServerProgress, String> {
         if let Some(ticket) = request.held_payload.take() {
             let payload = self.held.lock().payloads.remove(&ticket);
             request.payload = Some(payload.ok_or_else(|| format!("no completion payload is held as {ticket}"))?);
         }
-        if let Some(refused) = self.kernel.refusal(&request) {
+        if let Some(refused) = self.kernel.refusal(orbital, &request, channel) {
             return Ok(ServerProgress::Done(refused));
         }
         if let Some(released) = self.kernel.release_request(orbital, &request) {
@@ -1109,6 +1119,14 @@ impl EmbeddedServer {
         let request: EventRequest =
             orbital_core_base::json_value::parse_deep_json(request_json, "request_json")?;
         let progress = self.start(orbital, request)?;
+        to_js_readable_json(&self.started_wire(&progress))
+    }
+
+    /// [`Self::start_client`] over JSON: a client's request (an events route), a `ServerProgressWire` as JSON.
+    pub fn start_client_json(&self, orbital: &str, request_json: &str) -> Result<String, String> {
+        let request: EventRequest =
+            orbital_core_base::json_value::parse_deep_json(request_json, "request_json")?;
+        let progress = self.start_client(orbital, request)?;
         to_js_readable_json(&self.started_wire(&progress))
     }
 

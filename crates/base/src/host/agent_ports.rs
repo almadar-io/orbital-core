@@ -488,8 +488,8 @@ fn arguments_of(raw: Option<&Value>) -> Result<Arguments, String> {
 }
 
 /// The event-request options of a `program/dispatch` (owner, 2026-10-21): what the HTTP dispatch routes carry.
-pub const DISPATCH_REQUEST_OPTIONS: [&str; 16] = [
-    "wire", "stream", "framed", "input", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId",
+pub const DISPATCH_REQUEST_OPTIONS: [&str; 17] = [
+    "wire", "stream", "framed", "input", "client", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId",
     "locale", "delivery", "dispatchLog", "viewer",
 ];
 
@@ -528,7 +528,7 @@ fn list_of_records(value: &Value, required: &[&str], optional: &[&str]) -> bool 
 
 fn request_option_error(key: &str, value: &Value) -> Option<String> {
     let ok = match key {
-        "wire" | "stream" | "framed" | "input" => matches!(value, Value::Bool(_)),
+        "wire" | "stream" | "framed" | "input" | "client" => matches!(value, Value::Bool(_)),
         "orbital" | "event" => value.as_str().is_some_and(|s| !s.is_empty()),
         "targetTrait" | "entityId" | "clientId" | "locale" | "route" => value.as_str().is_some(),
         "traits" => value.is_null() || list_of_records(value, &["trait", "from"], &["event"]),
@@ -1063,6 +1063,7 @@ mod tests {
             ("stream", serde_json::json!(false)),
             ("framed", serde_json::json!(false)),
             ("input", serde_json::json!(false)),
+            ("client", serde_json::json!(true)),
             ("entityId", serde_json::json!("n1")),
             ("traits", serde_json::json!([{ "trait": "Chat", "from": "idle", "event": "ADD_NOTE" }])),
             ("mount", serde_json::json!([{ "trait": "Chat", "event": "INIT" }])),
@@ -1098,6 +1099,7 @@ mod tests {
             (request(serde_json::json!({ "wire": true, "framed": "yes" })), "option \"framed\" has the wrong shape"),
             (request(serde_json::json!({ "wire": "yes" })), "option \"wire\" has the wrong shape"),
             (request(serde_json::json!({ "input": 1 })), "option \"input\" has the wrong shape"),
+            (request(serde_json::json!({ "client": "yes" })), "option \"client\" has the wrong shape"),
             (request(serde_json::json!({ "entityId": 3 })), "option \"entityId\" has the wrong shape"),
             (request(serde_json::json!({ "traits": [{ "trait": "Chat" }] })), "option \"traits\" has the wrong shape"),
             (request(serde_json::json!({ "mount": [{ "trait": "Chat", "event": "INIT", "extra": "x" }] })), "option \"mount\" has the wrong shape"),

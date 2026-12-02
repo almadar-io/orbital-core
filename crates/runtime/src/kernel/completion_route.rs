@@ -45,14 +45,7 @@ impl RuntimeKernel {
         answer: &dyn Fn(&IoRequest) -> IoAnswer,
     ) -> DeliveredCompletion {
         let run = |event: &str, payload: &Value| {
-            self.start_dispatch(
-                &site.trait_name,
-                Some(site.entity_id.as_str()),
-                event,
-                payload.clone(),
-                None,
-                None,
-            )
+            self.start_completion_dispatch(&site.trait_name, Some(site.entity_id.as_str()), event, payload.clone())
             .and_then(|progress| drive_blocking(self, progress, answer))
         };
         let (mut event, mut payload, mut failed) = (event, payload, failed);

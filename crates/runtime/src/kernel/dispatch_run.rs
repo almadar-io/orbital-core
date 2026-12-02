@@ -100,6 +100,8 @@ struct SeedPlan {
     log: Option<DispatchLog>,
     lifecycle_targets: Vec<String>,
     tick: Option<TickSeed>,
+    /// Whether the seed steps as the program (EXEC-FIELD-3): a completion routed to one of its program-wide traits.
+    program: bool,
 }
 
 struct SeedRun {

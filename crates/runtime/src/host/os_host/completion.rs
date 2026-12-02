@@ -1387,6 +1387,78 @@ mod tests {
         assert_eq!(ran_as, Some(viewer("ada")), "the asking session's identity, not the program session's");
     }
 
+    /// `Bg` (on a boot page, or on a route page when `on_boot` is false) creates an `Invite` row, which only a program step may
+    /// create (`@create server`), when its key completes as `DONE`.
+    fn server_row_program(on_boot: bool) -> orbital_core_base::schema::types::OrbitalSchema {
+        let page = if on_boot { serde_json::json!({ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Bg" }] }) } else { serde_json::json!({ "name": "Home", "path": "/", "traits": [{ "ref": "Bg" }] }) };
+        from_json_value(&(serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Jobs",
+                "entity": { "name": "Invite", "persistence": "runtime",
+                    "access_waivers": { "create_server": "written only by the program's own steps" },
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
+                "traits": [{ "name": "Bg", "linkedEntity": "Invite",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "DONE", "effects": [["persist", "create", "Invite", { "id": "i1", "name": "Ada" }]] }] } }],
+                "pages": [page]
+            }]
+        })))
+        .expect("a program")
+    }
+
+    /// A key a signed-in viewer's dispatch deferred completes on `Bg`; answers the failures of the completion's run.
+    fn completion_failures(on_boot: bool) -> Vec<String> {
+        use crate::config::KernelConfig;
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        use crate::entity_source::{EntitySource, InMemoryEntityCache};
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default()));
+        kernel.register_schema(server_row_program(on_boot)).expect("registered");
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let native = Arc::new(crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles,
+            Arc::new(|_: Option<&CallSite>, _: Value| {}),
+        ));
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+        let (told, ran) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, _, _, _, result| {
+            let failures: Vec<String> = match result {
+                Ok(outcomes) => outcomes.iter().flat_map(|(_, r)| r.effect_results.iter().filter(|run| matches!(run.outcome, crate::effects::EffectOutcome::Failed)).map(|run| run.error.clone().unwrap_or_default())).collect(),
+                Err(error) => vec![error.to_string()],
+            };
+            let _ = told.lock().send(failures);
+        });
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+        {
+            let _session = kernel.enter_session("tab-1");
+            kernel.bind_test_identity(viewer("ada"));
+            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        }
+        let mut at = site(Some("DONE"), None);
+        at.trait_name = "Bg".to_string();
+        let completing = sink.clone();
+        std::thread::spawn(move || completing.complete(&at, "k1", Ok(exited(0.0)))).join().expect("k1");
+        ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched")
+    }
+
+    // EXEC-FIELD-3: a completion routed to a program-wide trait is the program's own step, like the delivery that asked for it.
+    #[test]
+    fn a_completion_routed_to_a_boot_trait_is_a_program_step_whoever_asked() {
+        assert_eq!(completion_failures(true), Vec::<String>::new());
+    }
+
+    #[test]
+    fn control_a_completion_routed_to_a_page_trait_stays_the_viewers_step() {
+        let failures = completion_failures(false);
+        assert!(failures.iter().any(|f| f.contains("denied") || f.contains("Denied")), "a viewer step may not create a server row: {failures:?}");
+    }
+
     /// A page trait `Panel` (routed, one instance per session) sends `GO` to the program-wide `Bg`, which parks on a keyed
     /// gate ask; when the key completes `Bg` emits `UPLOADED`, and `Panel` copies its own `kind` into `seen`, so the
     /// completion's outcome shows which session's `Panel` stepped.

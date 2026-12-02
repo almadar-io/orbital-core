@@ -208,12 +208,17 @@ impl RuntimeKernel {
         self.seed_writer.lock().as_deref() == Some(trait_name)
     }
 
-    /// Why a server-role host refuses `request` before it is admitted, the one admission every host calls: a `locale`
-    /// the program does not declare (EXEC-DIST-12), and, once [`Self::set_stateful`], circuit state on a request that
-    /// is not a delegated leg (EXEC-DIST-11). A host strips and checks nothing itself.
-    pub fn refusal(&self, request: &EventRequest) -> Option<EventResponse> {
+    /// Why a server-role host refuses `request` to `orbital` before it is admitted, the one admission every host calls:
+    /// a `locale` the program does not declare (EXEC-DIST-12); an inbound hook's event outside the hook intake
+    /// (EXEC-INBOUND-1); on the input channel, an event that is not a declared external input; on the client channel, an
+    /// event no client can produce and no declared input (G-CROSS-959); and, once [`Self::set_stateful`], circuit state
+    /// on a request that is not a delegated leg (EXEC-DIST-11). A host strips and checks nothing itself.
+    pub fn refusal(&self, orbital: &str, request: &EventRequest, channel: crate::effects::response::RequestChannel) -> Option<EventResponse> {
         if let Some(message) = self.locale_refusal(request.locale.as_deref()) {
             return Some(EventResponse::refused_request(TransitionRejectionCode::LocaleNotDeclared, &request.event, message));
+        }
+        if let Some(refused) = self.channel_refusal(orbital, request, channel) {
+            return Some(refused);
         }
         if !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
@@ -230,6 +235,48 @@ impl RuntimeKernel {
                 ),
             )
         })
+    }
+
+    /// What `channel` may not send. A mount, a frames read and a lifecycle event dispatch nothing a client chose; a
+    /// lazy orbital is loaded first, so its traits are in the table.
+    fn channel_refusal(&self, orbital: &str, request: &EventRequest, channel: crate::effects::response::RequestChannel) -> Option<EventResponse> {
+        let target = request.target_trait.as_deref();
+        if channel == crate::effects::response::RequestChannel::Input {
+            let trait_name = target?;
+            let _ = self.ensure_orbital_loaded(orbital);
+            let declared = self.external_inputs().iter().any(|i| i.orbital == orbital && i.trait_name == trait_name && i.event == request.event);
+            return (!declared).then(|| EventResponse::not_an_external_input(trait_name, &request.event));
+        }
+        if channel != crate::effects::response::RequestChannel::Client {
+            return None;
+        }
+        if let Some(handler) = self.inbound_only_trait(orbital, target, &request.event) {
+            return Some(EventResponse::inbound_only(&handler, &request.event));
+        }
+        let dispatches = request.mount.as_ref().is_none_or(|seeds| seeds.is_empty())
+            && request.frames_since.is_none()
+            && request.event != orbital_core_base::bus_event::UNMOUNT_EVENT
+            && crate::effects::response::LifecycleEvent::parse(&request.event).is_none();
+        if !dispatches {
+            return None;
+        }
+        let _ = self.ensure_orbital_loaded(orbital);
+        let sendable = match target {
+            Some(trait_name) => self.client_can_send(trait_name, &request.event),
+            None => self.traits_of_orbital(orbital).iter().any(|t| self.client_can_send(t, &request.event)),
+        };
+        (!sendable).then(|| EventResponse::not_client_sendable(target.unwrap_or_default(), &request.event))
+    }
+
+    /// The trait names `orbital` lists, in every registered program.
+    fn traits_of_orbital(&self, orbital: &str) -> Vec<String> {
+        self.registry
+            .schemas
+            .read()
+            .values()
+            .flat_map(|schema| schema.orbitals.iter().filter(|o| o.name == orbital))
+            .flat_map(|o| o.traits.iter().filter_map(|t| t.trait_name().map(str::to_string)))
+            .collect()
     }
 
     /// The locale `i18n/t` and `@locale` resolve to now: the session's bound locale (`locale/set`), else the dispatch's,
