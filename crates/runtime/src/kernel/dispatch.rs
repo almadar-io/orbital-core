@@ -97,6 +97,12 @@ impl RuntimeKernel {
 
         self.ensure_trait_loaded(trait_name)?;
         let _seed_writes = crate::effects::executor::SeedWriteScope::enter(self.is_seed_writer(trait_name));
+        // EXEC-FIELD-2: a step of a trait only the server's own request endpoints mount is the program acting; a `boot`
+        // trait keeps EXEC-FIELD-3.
+        let _endpoint_step = (!self.effect_executor.environment().is_client()
+            && !self.program_wide(trait_name)
+            && self.registry.server_endpoint_traits.read().contains(trait_name))
+        .then(crate::effects::executor::ProgramStepScope::enter);
         self.settle_deferred_asks(trait_name, entity_id, event_name, &payload);
         let trait_def = self
             .registry.trait_definitions

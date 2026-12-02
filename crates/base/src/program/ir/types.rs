@@ -46,6 +46,9 @@ pub struct OirModule {
     /// one; shells then use their baseline default.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub default_theme: Option<String>,
+    /// The program's `signUp:` header: the web sign-in page offers creating an account. `false` when undeclared.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub sign_up: bool,
     /// Collected service definitions from orbitals
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub services: Vec<ServiceRef>,
@@ -190,6 +193,7 @@ impl OirModule {
             pages: vec![],
             themes: vec![],
             default_theme: None,
+            sign_up: false,
             services: vec![],
             browser_services: vec![],
             egress: vec![],

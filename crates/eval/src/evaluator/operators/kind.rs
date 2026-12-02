@@ -221,6 +221,7 @@ operator_kind! {
     ObjectCloneOp => ObjectCloneOp,
     ObjectDeepCloneOp => ObjectDeepCloneOp,
     ObjectDeepMergeOp => ObjectDeepMergeOp,
+    ObjectDiffOp => ObjectDiffOp,
     ObjectEntriesOp => ObjectEntriesOp,
     ObjectEqualsOp => ObjectEqualsOp,
     ObjectFilterOp => ObjectFilterOp,

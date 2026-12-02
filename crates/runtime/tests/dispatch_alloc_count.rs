@@ -503,7 +503,8 @@ fn an_unchanged_large_field_allocation_per_step_is_pinned() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     const STEPS: usize = 30;
     const BLOB: usize = 64 * 1024;
-    allocated_by_loop("x", 1);
+    // Warmed at the same length: a first loop of a new length pays one-time growth whatever the field holds.
+    allocated_by_loop("x", STEPS);
     let large = allocated_by_loop(&"x".repeat(BLOB), STEPS);
     let small = allocated_by_loop("x", STEPS);
     let extra = large.saturating_sub(small);

@@ -134,8 +134,10 @@ fn measure(ticking: usize, frames: u64) -> (usize, f64) {
 // (G-ORBITAL-CORE-159). Not attributed: first seen 2026-11-10 at +1 per trait, +2 since 2026-11-15; 14576 / 145113.
 // 2026-11-21: one more allocation per ticking trait, re-pinned on the owner ruling (all-tests checkpoint), not attributed
 // (G-ORBITAL-CORE-225); 14676 / 146113.
-const PINNED_100: usize = 14676;
-const PINNED_1000: usize = 146113;
+// 2026-12-02: a context's roots are one shared copy-on-write allocation and a fresh context shares one immutable null
+// instead of allocating its own (P-060), -8 per ticking trait; 13882 / 138119.
+const PINNED_100: usize = 13882;
+const PINNED_1000: usize = 138119;
 
 #[test]
 fn frame_allocation_count_is_pinned() {

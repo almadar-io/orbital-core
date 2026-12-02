@@ -304,6 +304,45 @@ impl OwningOperator for ObjectPickOp {
     }
 }
 
+fn diff_side<'a>(v: &'a Value, empty: &'a ValueMap) -> Result<&'a ValueMap, OrbitalError> {
+    match v {
+        Value::Null => Ok(empty),
+        other => other.as_object().ok_or_else(|| other.kind_error("object").into()),
+    }
+}
+
+/// object/diff - One `{field, before, after}` entry per key whose values differ
+pub struct ObjectDiffOp;
+impl StrictOperator for ObjectDiffOp {
+    fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
+        require_arity!(args, "object/diff", >= 2);
+        let empty = ValueMap::default();
+        let (a, b) = (diff_side(args[0], &empty)?, diff_side(args[1], &empty)?);
+        let text = |v: Option<&Value>| match v {
+            Some(v) => Value::string(orbital_core_base::json_value::value_json_string(v, false)),
+            None => Value::string("null".to_string()),
+        };
+        let mut entries = Vec::new();
+        for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(k.as_str()))) {
+            let (before, after) = (a.get(key.as_str()), b.get(key.as_str()));
+            let same = match (before, after) {
+                (Some(x), Some(y)) => deep_equals(x, y),
+                (None, None) => true,
+                (Some(x), None) | (None, Some(x)) => matches!(x, Value::Null),
+            };
+            if same {
+                continue;
+            }
+            let mut entry = ValueMap::default();
+            entry.insert("field".to_string().into(), Value::string(key.to_string()));
+            entry.insert("before".to_string().into(), text(before));
+            entry.insert("after".to_string().into(), text(after));
+            entries.push(Value::object(entry));
+        }
+        Ok(Value::array(entries))
+    }
+}
+
 /// object/omit - Omit specific keys
 pub struct ObjectOmitOp;
 owning_operator!(ObjectOmitOp);

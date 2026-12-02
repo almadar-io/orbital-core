@@ -17,8 +17,8 @@ use std::prelude::v1::*;
 
 use orbital_core_base::error::{EvalError, OrbitalError};
 use orbital_core_base::shared_entity::SharedEntity;
-use orbital_core_base::value::{Shared, Value};
 use orbital_core_base::value::ValueMap;
+use orbital_core_base::value::{Shared, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -53,11 +53,20 @@ impl std::fmt::Debug for EntropySource {
 /// operands and a closure that runs it on 32 bytes of fresh entropy. The kernel runs the closure with entropy it draws
 /// itself and records only the answer; a replay answers from the record without running the closure.
 #[derive(Clone)]
-pub struct SealedOutputs(Arc<dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync>);
+pub struct SealedOutputs(
+    Arc<
+        dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String>
+            + Send
+            + Sync,
+    >,
+);
 
 impl SealedOutputs {
     pub fn new(
-        source: impl Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync + 'static,
+        source: impl Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         Self(Arc::new(source))
     }
@@ -160,13 +169,10 @@ impl ProbState {
     }
 }
 
-/// Binding context for S-expression evaluation
-///
-/// Provides access to runtime values during expression evaluation.
-#[derive(Debug, Clone, Default)]
-pub struct BindingContext {
-    /// Entity data (`@entity`), held field by field as the kernel keeps it
-    pub entity: SharedEntity,
+/// The roots and dispatch-wide parts of a [`BindingContext`]: one shared allocation every child scope holds, copied
+/// only when a scope writes one of them.
+#[derive(Debug, Clone)]
+pub struct BindingRoots {
     /// Event payload (`@payload`)
     pub payload: Arc<Value>,
     /// Current state (`@state`)
@@ -202,9 +208,6 @@ pub struct BindingContext {
     /// `@fromState` / `@toState`: the transition's ends.
     pub from_state: Option<Arc<str>>,
     pub to_state: Option<Arc<str>>,
-    /// Local bindings (`let`, callback params, `@item`/`@index`): a chain of shared frames, so a child scope
-    /// pushes one frame instead of copying every enclosing binding.
-    locals: Arc<LocalFrame>,
     /// Credential values the kernel resolved for this evaluation, by credential name. Only an operator that takes a
     /// credential slot (`hash/scrypt`'s salt) reads them; they are never reachable as a binding.
     secrets: Arc<SecretValues>,
@@ -218,11 +221,84 @@ pub struct BindingContext {
     kernel_mem: Option<Arc<dyn KernelMem>>,
     /// The kernel state `kernel/*` reads see; `None` outside a kernel step.
     kernel_introspect: Option<Arc<dyn KernelIntrospect>>,
+}
+
+/// Binding context for S-expression evaluation
+///
+/// Provides access to runtime values during expression evaluation.
+#[derive(Debug, Clone, Default)]
+pub struct BindingContext {
+    roots: Arc<BindingRoots>,
+    /// Entity data (`@entity`), held field by field as the kernel keeps it; beside the shared roots because a row or
+    /// effect scope rewrites it, and a write here copies no other root.
+    pub entity: SharedEntity,
+    /// Local bindings (`let`, callback params, `@item`/`@index`): a chain of shared frames, so a child scope
+    /// pushes one frame instead of copying every enclosing binding.
+    locals: Arc<LocalFrame>,
     /// A local the scope reads at most once (a reduce accumulator its body reads once): the read moves it out,
     /// so a write to it (`array/append @acc …`) is in place instead of a copy of the whole accumulator.
     linear: Option<Arc<LinearLocal>>,
     /// What the render slot being resolved kept from its last render's maps (EXEC-RENDER-9); `None` elsewhere.
     map_memo: Option<super::map_memo::SharedMapMemo>,
+}
+
+/// The immutable empty roots every fresh context shares instead of allocating its own nulls; a write replaces the
+/// field. The `prob/*` stream is mutable, so each context still gets its own.
+struct EmptyRoots {
+    null: Arc<Value>,
+    messages: Arc<HashMap<String, String>>,
+    catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
+    secrets: Arc<SecretValues>,
+}
+
+static EMPTY_ROOTS: std::sync::LazyLock<EmptyRoots> = std::sync::LazyLock::new(|| EmptyRoots {
+    null: Arc::default(),
+    messages: Arc::default(),
+    catalogs: Arc::default(),
+    secrets: Arc::default(),
+});
+
+impl Default for BindingRoots {
+    fn default() -> Self {
+        let empty = &*EMPTY_ROOTS;
+        Self {
+            payload: Arc::clone(&empty.null),
+            state: Arc::clone(&empty.null),
+            config: Arc::clone(&empty.null),
+            user: Arc::clone(&empty.null),
+            current_theme: Arc::clone(&empty.null),
+            pages: Arc::clone(&empty.null),
+            now: None,
+            locale: Arc::clone(&empty.null),
+            messages: Arc::clone(&empty.messages),
+            catalogs: Arc::clone(&empty.catalogs),
+            event: Arc::clone(&empty.null),
+            prev_events: Default::default(),
+            prev_states: Default::default(),
+            callsite_payload: Arc::clone(&empty.null),
+            from_state: None,
+            to_state: None,
+            secrets: Arc::clone(&empty.secrets),
+            prob: Arc::default(),
+            prob_entropy: None,
+            sealed: None,
+            kernel_mem: None,
+            kernel_introspect: None,
+        }
+    }
+}
+
+impl std::ops::Deref for BindingContext {
+    type Target = BindingRoots;
+    fn deref(&self) -> &BindingRoots {
+        &self.roots
+    }
+}
+
+impl std::ops::DerefMut for BindingContext {
+    fn deref_mut(&mut self) -> &mut BindingRoots {
+        Arc::make_mut(&mut self.roots)
+    }
 }
 
 /// The locale an `i18n/*` read answers under, and the catalogs it reads.
@@ -343,7 +419,11 @@ impl LocalFrame {
     }
 
     fn put(&mut self, name: LocalName, value: Option<Arc<Value>>) {
-        match self.vars.iter_mut().find(|(key, _)| key.as_str() == name.as_str()) {
+        match self
+            .vars
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == name.as_str())
+        {
             Some(slot) => slot.1 = value,
             None => self.vars.push((name, value)),
         }
@@ -360,7 +440,11 @@ pub struct SecretValues(HashMap<String, orbital_core_base::secret::Secret<String
 
 impl BindingContext {
     /// This context with the credential `name` holding `value` for the operators that take a credential slot.
-    pub fn with_secret(mut self, name: &str, value: impl Into<orbital_core_base::secret::Secret<String>>) -> Self {
+    pub fn with_secret(
+        mut self,
+        name: &str,
+        value: impl Into<orbital_core_base::secret::Secret<String>>,
+    ) -> Self {
         let mut held = (*self.secrets).clone();
         held.0.insert(name.to_string(), value.into());
         self.secrets = Arc::new(held);
@@ -369,17 +453,28 @@ impl BindingContext {
 
     /// The value of the credential `name` the kernel resolved for this evaluation.
     pub fn secret(&self, name: &str) -> Option<&str> {
-        self.secrets.0.get(name).map(|value| value.expose().as_str())
+        self.secrets
+            .0
+            .get(name)
+            .map(|value| value.expose().as_str())
     }
 
     /// Run `op` over `args` through the kernel's sealed boundary: `compute` is given 32 bytes of fresh entropy that
     /// never reach the journal, and the answer it returns is what the journal records and a replay returns. Without a
     /// boundary the operation fails with a message.
-    pub fn sealed(&self, op: &str, args: &[Value], mut compute: impl FnMut([u8; 32]) -> Value) -> Result<Value, OrbitalError> {
+    pub fn sealed(
+        &self,
+        op: &str,
+        args: &[Value],
+        mut compute: impl FnMut([u8; 32]) -> Value,
+    ) -> Result<Value, OrbitalError> {
         let source = self.sealed.as_ref().ok_or_else(|| {
-            OrbitalError::Eval(EvalError::InvalidArgument(format!("{op}: this evaluation has no sealed-output boundary")))
+            OrbitalError::Eval(EvalError::InvalidArgument(format!(
+                "{op}: this evaluation has no sealed-output boundary"
+            )))
         })?;
-        (source.0)(op, args, &mut compute).map_err(|message| OrbitalError::Eval(EvalError::InvalidArgument(message)))
+        (source.0)(op, args, &mut compute)
+            .map_err(|message| OrbitalError::Eval(EvalError::InvalidArgument(message)))
     }
 
     /// Give this evaluation the kernel's sealed boundary.
@@ -403,14 +498,18 @@ impl BindingContext {
     /// The kernel state, or the error a `kernel/*` read raises outside a kernel step.
     pub fn kernel_introspect(&self, op: &str) -> Result<&dyn KernelIntrospect, OrbitalError> {
         self.kernel_introspect.as_deref().ok_or_else(|| {
-            OrbitalError::Eval(EvalError::InvalidArgument(format!("{op}: this evaluation runs outside a kernel step")))
+            OrbitalError::Eval(EvalError::InvalidArgument(format!(
+                "{op}: this evaluation runs outside a kernel step"
+            )))
         })
     }
 
     /// The kernel memory, or the error a `mem/*` read raises outside a kernel step.
     pub fn kernel_mem(&self, op: &str) -> Result<&dyn KernelMem, OrbitalError> {
         self.kernel_mem.as_deref().ok_or_else(|| {
-            OrbitalError::Eval(EvalError::InvalidArgument(format!("{op}: this evaluation runs outside a kernel step and holds no memory")))
+            OrbitalError::Eval(EvalError::InvalidArgument(format!(
+                "{op}: this evaluation runs outside a kernel step and holds no memory"
+            )))
         })
     }
 
@@ -460,10 +559,9 @@ impl BindingContext {
 
     /// Create a context with entity data
     pub fn with_entity(entity: Value) -> Self {
-        Self {
-            entity: SharedEntity::whole(entity),
-            ..Default::default()
-        }
+        let mut ctx = Self::default();
+        ctx.entity = SharedEntity::whole(entity);
+        ctx
     }
 
     /// Set the entity value
@@ -564,7 +662,10 @@ impl BindingContext {
     fn own_frame(&mut self) -> &mut LocalFrame {
         if Arc::get_mut(&mut self.locals).is_none() {
             let parent = Arc::clone(&self.locals);
-            self.locals = Arc::new(LocalFrame { vars: Vec::new(), parent: Some(parent) });
+            self.locals = Arc::new(LocalFrame {
+                vars: Vec::new(),
+                parent: Some(parent),
+            });
         }
         Arc::make_mut(&mut self.locals)
     }
@@ -593,30 +694,9 @@ impl BindingContext {
     /// Useful for `let` expressions and lambda scopes.
     pub fn child(&self) -> Self {
         Self {
+            roots: Arc::clone(&self.roots),
             entity: self.entity.clone(),
-            payload: self.payload.clone(),
-            state: self.state.clone(),
-            config: self.config.clone(),
-            user: self.user.clone(),
-            current_theme: self.current_theme.clone(),
-            pages: self.pages.clone(),
-            now: self.now,
-            locale: self.locale.clone(),
-            messages: Arc::clone(&self.messages),
-            catalogs: Arc::clone(&self.catalogs),
-            event: self.event.clone(),
-            callsite_payload: self.callsite_payload.clone(),
-            prev_events: self.prev_events.clone(),
-            prev_states: self.prev_states.clone(),
-            from_state: self.from_state.clone(),
-            to_state: self.to_state.clone(),
             locals: Arc::clone(&self.locals),
-            secrets: Arc::clone(&self.secrets),
-            prob: Arc::clone(&self.prob),
-            prob_entropy: self.prob_entropy.clone(),
-            sealed: self.sealed.clone(),
-            kernel_mem: self.kernel_mem.clone(),
-            kernel_introspect: self.kernel_introspect.clone(),
             linear: self.linear.clone(),
             map_memo: self.map_memo.clone(),
         }
@@ -650,13 +730,22 @@ impl BindingContext {
         if self.locals.get(name).is_some() {
             self.own_frame().put(name.into(), None);
         }
-        self.linear = Some(Arc::new(LinearLocal { name: name.to_string(), slot: std::sync::Mutex::new(Some(value)), moves: None }));
+        self.linear = Some(Arc::new(LinearLocal {
+            name: name.to_string(),
+            slot: std::sync::Mutex::new(Some(value)),
+            moves: None,
+        }));
         self
     }
 
     /// Bind `name` to a record the scope reads field by field: the last read of each field in `moves` (with its count of
     /// reads) moves it out. The caller has checked that no read of `name` follows those, whole or nested.
-    pub fn set_moving_local(&mut self, name: &str, value: Value, moves: Vec<(String, usize)>) -> &mut Self {
+    pub fn set_moving_local(
+        &mut self,
+        name: &str,
+        value: Value,
+        moves: Vec<(String, usize)>,
+    ) -> &mut Self {
         if self.locals.get(name).is_some() {
             self.own_frame().put(name.into(), None);
         }
@@ -678,7 +767,6 @@ impl BindingContext {
     pub(super) fn read_linear(&self, name: &str, rest: Option<&str>) -> Option<Value> {
         self.linear.as_ref().filter(|l| l.name == name)?.read(rest)
     }
-
 }
 
 use super::operators;

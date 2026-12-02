@@ -38,7 +38,11 @@ impl BindingContext {
             "locale" => &self.locale,
             "event" => &self.event,
             "callsitePayload" => &self.callsite_payload,
-            "prevEvents" if rest.is_none() => return Some(Value::Array(self.prev_events.iter().map(|d| Value::clone(d)).collect())),
+            "prevEvents" if rest.is_none() => {
+                return Some(Value::Array(
+                    self.prev_events.iter().map(|d| Value::clone(d)).collect(),
+                ))
+            }
             "prevStates" if rest.is_none() => {
                 return Some(Value::Array(
                     self.prev_states
@@ -49,10 +53,18 @@ impl BindingContext {
                 ))
             }
             "fromState" if rest.is_none() => {
-                return Some(self.from_state.as_deref().map_or(Value::Null, |state| Value::string(state.to_owned())))
+                return Some(
+                    self.from_state
+                        .as_deref()
+                        .map_or(Value::Null, |state| Value::string(state.to_owned())),
+                )
             }
             "toState" if rest.is_none() => {
-                return Some(self.to_state.as_deref().map_or(Value::Null, |state| Value::string(state.to_owned())))
+                return Some(
+                    self.to_state
+                        .as_deref()
+                        .map_or(Value::Null, |state| Value::string(state.to_owned())),
+                )
             }
             // Check locals, then the scope's read-once local
             _ => match self.locals.get(root) {
@@ -122,10 +134,15 @@ impl BindingContext {
         source: &orbital_core_base::value::Shared<Vec<Value>>,
         value: &Value,
     ) -> Result<Arc<orbital_core_base::schema::sexpr::SExpression>, EvalError> {
-        if let Some(kept) = self.map_memo().and_then(|memo| memo.lock().expression(source)) {
+        if let Some(kept) = self
+            .map_memo()
+            .and_then(|memo| memo.lock().expression(source))
+        {
             return Ok(kept);
         }
-        let expression = Arc::new(orbital_core_base::schema::sexpr::SExpression::try_from(value.clone())?);
+        let expression = Arc::new(orbital_core_base::schema::sexpr::SExpression::try_from(
+            value.clone(),
+        )?);
         if let Some(memo) = self.map_memo() {
             memo.lock().keep_expression(source, Arc::clone(&expression));
         }
@@ -250,7 +267,13 @@ impl BindingContext {
     /// is null wherever it is written (EXEC-EVAL-9), never left out of its record and never kept as its own text. A
     /// `@trait.X` frame stays. A render pattern is not data: it goes through [`Self::resolve_value`].
     pub fn resolve_data<'v>(&self, value: &'v Value) -> std::borrow::Cow<'v, Value> {
-        self.resolve_value_guarded(value, &mut Walk { data: true, ..Walk::default() })
+        self.resolve_value_guarded(
+            value,
+            &mut Walk {
+                data: true,
+                ..Walk::default()
+            },
+        )
     }
 
     /// [`Self::resolve_data`] with [`Self::resolve_value_checked`]'s report of a failed embedded call.
@@ -258,7 +281,10 @@ impl BindingContext {
         &self,
         value: &'v Value,
     ) -> Result<std::borrow::Cow<'v, Value>, EvalError> {
-        let mut walk = Walk { data: true, ..Walk::default() };
+        let mut walk = Walk {
+            data: true,
+            ..Walk::default()
+        };
         let resolved = self.resolve_value_guarded(value, &mut walk);
         match walk.fault {
             Some(fault) => Err(fault),
@@ -274,7 +300,10 @@ impl BindingContext {
     /// walks it — so `@config.*` would reach the DOM as literal text with no
     /// layer to resolve it, unlike outside a lambda where it resolves through
     /// the ordinary `resolve_value` path.
-    pub(super) fn resolve_config_leaves_in_lambda_body(value: &Value, ctx: &BindingContext) -> Value {
+    pub(super) fn resolve_config_leaves_in_lambda_body(
+        value: &Value,
+        ctx: &BindingContext,
+    ) -> Value {
         match value {
             Value::String(s) => {
                 if s.starts_with("@config.") && Self::binding_token_end(s, 0) == Some(s.len()) {
@@ -441,7 +470,8 @@ impl BindingContext {
                     if super::operators::get_operator(op).is_some() {
                         // An operator-headed array is a call: its failure is a fault the checked
                         // resolution reports (G-ORBITAL-CORE-033); the unchecked one keeps the value.
-                        let call = self.call_expression(arr, value)
+                        let call = self
+                            .call_expression(arr, value)
                             .map_err(OrbitalError::Eval)
                             .and_then(|sexpr| super::operators::eval_expr(&sexpr, self));
                         match call {
@@ -450,7 +480,8 @@ impl BindingContext {
                                 walk.fault.get_or_insert(fault);
                             }
                             Err(other) => {
-                                walk.fault.get_or_insert(EvalError::InvalidArgument(other.to_string()));
+                                walk.fault
+                                    .get_or_insert(EvalError::InvalidArgument(other.to_string()));
                             }
                         }
                         // Evaluation failed (e.g. malformed args) — fall through to
@@ -460,7 +491,8 @@ impl BindingContext {
                 let mut resolved_arr: Option<Vec<Value>> = None;
                 for (i, val) in arr.iter().enumerate() {
                     if !walk.data && self.is_unset_config_binding(val) {
-                        resolved_arr.get_or_insert_with(|| arr.clone().into_inner())[i] = Value::Null;
+                        resolved_arr.get_or_insert_with(|| arr.clone().into_inner())[i] =
+                            Value::Null;
                         continue;
                     }
                     if let Cow::Owned(new_val) = self.resolve_value_guarded(val, walk) {

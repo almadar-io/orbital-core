@@ -69,7 +69,10 @@ impl BindingContextBuilder {
         self
     }
 
-    pub fn catalogs(mut self, catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>) -> Self {
+    pub fn catalogs(
+        mut self,
+        catalogs: Arc<HashMap<String, Arc<HashMap<String, String>>>>,
+    ) -> Self {
         self.context.catalogs = catalogs;
         self
     }
