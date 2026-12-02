@@ -2233,6 +2233,638 @@
           }
         }
       }
+    },
+    {
+      "name": "every-facets-two",
+      "why": "array/every over a list the row does not read is the conjunction of its body per item: each facet's equality",
+      "bindings": {
+        "payload": {
+          "selections": [
+            {
+              "field": "status",
+              "value": "done"
+            },
+            {
+              "field": "title",
+              "value": "A"
+            }
+          ]
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.selections",
+          [
+            "fn",
+            "s",
+            [
+              "=",
+              [
+                "object/get",
+                "@entity",
+                "@s.field"
+              ],
+              "@s.value"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "all",
+            "of": [
+              {
+                "kind": "compare",
+                "field": "status",
+                "op": "==",
+                "value": "done"
+              },
+              {
+                "kind": "compare",
+                "field": "title",
+                "op": "==",
+                "value": "A"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "every-facets-one",
+      "why": "one item is its body alone",
+      "bindings": {
+        "payload": {
+          "selections": [
+            {
+              "field": "status",
+              "value": "done"
+            }
+          ]
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.selections",
+          [
+            "fn",
+            "s",
+            [
+              "=",
+              [
+                "object/get",
+                "@entity",
+                "@s.field"
+              ],
+              "@s.value"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "compare",
+            "field": "status",
+            "op": "==",
+            "value": "done"
+          }
+        }
+      }
+    },
+    {
+      "name": "every-facets-empty",
+      "why": "array/every over an empty list is true, as the evaluator answers it",
+      "bindings": {
+        "payload": {
+          "selections": []
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.selections",
+          [
+            "fn",
+            "s",
+            [
+              "=",
+              [
+                "object/get",
+                "@entity",
+                "@s.field"
+              ],
+              "@s.value"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "const",
+            "value": true
+          }
+        }
+      }
+    },
+    {
+      "name": "every-facets-in-and-chain",
+      "why": "the fold is a conjunct of the enclosing and; a true constant beside it drops out",
+      "bindings": {
+        "payload": {
+          "selections": [
+            {
+              "field": "status",
+              "value": "done"
+            }
+          ],
+          "parent": null
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "and",
+          [
+            "or",
+            [
+              "not",
+              [
+                "validate/required",
+                "@payload.parent"
+              ]
+            ],
+            [
+              "=",
+              [
+                "object/get",
+                "@entity",
+                "title"
+              ],
+              "@payload.parent"
+            ]
+          ],
+          [
+            "array/every",
+            "@payload.selections",
+            [
+              "fn",
+              "s",
+              [
+                "=",
+                [
+                  "object/get",
+                  "@entity",
+                  "@s.field"
+                ],
+                "@s.value"
+              ]
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "compare",
+            "field": "status",
+            "op": "==",
+            "value": "done"
+          }
+        }
+      }
+    },
+    {
+      "name": "every-index-parameter",
+      "why": "a second parameter binds the item's index, as the evaluator binds it",
+      "bindings": {
+        "payload": {
+          "vals": [
+            "a",
+            "b"
+          ]
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.vals",
+          [
+            "fn",
+            [
+              "v",
+              "i"
+            ],
+            [
+              "or",
+              [
+                "=",
+                "@i",
+                1
+              ],
+              [
+                "=",
+                [
+                  "object/get",
+                  "@entity",
+                  "title"
+                ],
+                "@v"
+              ]
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "compare",
+            "field": "title",
+            "op": "==",
+            "value": "a"
+          }
+        }
+      }
+    },
+    {
+      "name": "control-every-list-reads-the-row",
+      "why": "a list that reads the row is not known before the read: interpreted",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "array/every",
+          [
+            "object/get",
+            "@entity",
+            "tags"
+          ],
+          [
+            "fn",
+            "t",
+            [
+              "=",
+              "@t",
+              "x"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "control-every-body-not-expressible",
+      "why": "each item's body must compile: a body with no predicate form stays interpreted",
+      "bindings": {
+        "payload": {
+          "selections": [
+            {
+              "field": "status",
+              "value": "d"
+            }
+          ]
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.selections",
+          [
+            "fn",
+            "s",
+            [
+              "str/startsWith",
+              [
+                "object/get",
+                "@entity",
+                "@s.field"
+              ],
+              "@s.value"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "control-every-body-null-semantics",
+      "why": "each item's body keeps the leaf rules: an ordering on an optional field stays interpreted",
+      "bindings": {
+        "payload": {
+          "mins": [
+            3
+          ]
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.mins",
+          [
+            "fn",
+            "m",
+            [
+              ">",
+              [
+                "object/get",
+                "@entity",
+                "score"
+              ],
+              "@m"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "interpreted": "null-semantics"
+      }
+    },
+    {
+      "name": "control-every-callback-not-a-literal-fn",
+      "why": "a callback held in a binding is not a literal lambda: interpreted",
+      "bindings": {
+        "payload": {
+          "selections": [
+            {
+              "field": "status",
+              "value": "d"
+            }
+          ]
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.selections",
+          "@payload.check"
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "control-every-unresolved-list",
+      "why": "a list binding that does not resolve is a filter binding failure",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "array/every",
+          "@payload.selections",
+          [
+            "fn",
+            "s",
+            [
+              "=",
+              [
+                "object/get",
+                "@entity",
+                "@s.field"
+              ],
+              "@s.value"
+            ]
+          ]
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "row-free-call-folds",
+      "why": "a call that reads no row is one value for the whole read: evaluated once to its constant",
+      "bindings": {
+        "payload": {
+          "parent": "p1"
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "validate/required",
+          "@payload.parent"
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "const",
+            "value": true
+          }
+        }
+      }
+    },
+    {
+      "name": "row-free-call-folds-false",
+      "why": "paired control: the same call over an empty value folds to false",
+      "bindings": {
+        "payload": {
+          "parent": ""
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "validate/required",
+          "@payload.parent"
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "const",
+            "value": false
+          }
+        }
+      }
+    },
+    {
+      "name": "control-row-free-call-not-boolean",
+      "why": "a row-free call that answers no boolean is no predicate",
+      "bindings": {
+        "payload": {
+          "x": "a"
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "str/upper",
+          "@payload.x"
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
+    },
+    {
+      "name": "row-free-operand-folds",
+      "why": "a comparison operand that reads no row is evaluated once to its constant",
+      "bindings": {
+        "payload": {}
+      },
+      "sexpr": {
+        "filter": [
+          "=",
+          [
+            "default",
+            "@payload.q",
+            ""
+          ],
+          ""
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "const",
+            "value": true
+          }
+        }
+      }
+    },
+    {
+      "name": "row-free-operand-folds-false",
+      "why": "paired control: a search text present makes the same comparison false",
+      "bindings": {
+        "payload": {
+          "q": "x"
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "=",
+          [
+            "default",
+            "@payload.q",
+            ""
+          ],
+          ""
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "const",
+            "value": false
+          }
+        }
+      }
+    },
+    {
+      "name": "row-free-search-guard-in-chain",
+      "why": "an empty search guard decides its or, leaving the field conjunct",
+      "bindings": {
+        "payload": {}
+      },
+      "sexpr": {
+        "filter": [
+          "and",
+          [
+            "or",
+            [
+              "=",
+              [
+                "default",
+                "@payload.q",
+                ""
+              ],
+              ""
+            ],
+            [
+              "str/includes",
+              [
+                "object/get",
+                "@entity",
+                "title"
+              ],
+              [
+                "default",
+                "@payload.q",
+                ""
+              ]
+            ]
+          ],
+          [
+            "=",
+            [
+              "object/get",
+              "@entity",
+              "status"
+            ],
+            "open"
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "compare",
+            "field": "status",
+            "op": "==",
+            "value": "open"
+          }
+        }
+      }
+    },
+    {
+      "name": "row-free-operand-against-a-field",
+      "why": "a folded operand compared with a row field is an equality on that field",
+      "bindings": {
+        "payload": {
+          "q": "done"
+        }
+      },
+      "sexpr": {
+        "filter": [
+          "=",
+          [
+            "object/get",
+            "@entity",
+            "status"
+          ],
+          [
+            "default",
+            "@payload.q",
+            ""
+          ]
+        ]
+      },
+      "expect": {
+        "compiled": {
+          "filter": {
+            "kind": "compare",
+            "field": "status",
+            "op": "==",
+            "value": "done"
+          }
+        }
+      }
+    },
+    {
+      "name": "control-row-reading-operand-stays-interpreted",
+      "why": "an operand call that reads the row is not one value for the read",
+      "bindings": {},
+      "sexpr": {
+        "filter": [
+          "=",
+          [
+            "str/lower",
+            [
+              "object/get",
+              "@entity",
+              "title"
+            ]
+          ],
+          "a"
+        ]
+      },
+      "expect": {
+        "interpreted": "not-expressible"
+      }
     }
   ]
 }

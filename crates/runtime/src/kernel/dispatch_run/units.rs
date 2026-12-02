@@ -77,7 +77,7 @@ impl RuntimeKernel {
         self.hold_origin(origin);
         let _deliver = in_flight.span.clone().entered();
         let viewerless_tick = in_flight.tick.is_some() && self.thread_session().is_none();
-        let asker = if in_flight.program { self.seed_asker() } else { None };
+        let asker = if in_flight.program { self.asking_session() } else { None };
         let _program = (in_flight.program || *program).then(|| self.enter_program_session());
         let _asker = (in_flight.program || *program || viewerless_tick).then(|| self.enter_asker(asker));
         let _seam = (*program || viewerless_tick).then(|| self.enter_store_seam());
@@ -611,7 +611,12 @@ impl RuntimeKernel {
             self.repaint_unit(eid, cascade, item, job, outcomes)?;
             return Ok(true);
         }
-        {
+        // A store driver's work is stepped by the store seam, not a mount (EXEC-STORE-4): none of it waits for an INIT.
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let store_seam = crate::kernel::mount_barrier::thread_lineage().is_some_and(|lineage| lineage.store_ask().is_some());
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let store_seam = false;
+        if !store_seam {
             let mut mount = self.mount.write();
             if mount.holds(&item) {
                 debug!(trait_name = %item.trait_name, event = %item.event, "fanout:held-until-init");

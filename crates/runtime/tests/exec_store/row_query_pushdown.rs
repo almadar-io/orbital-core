@@ -80,6 +80,9 @@ fn ctx_of(bindings: &Json) -> BindingContext {
     if let Some(user) = bindings.get("user") {
         ctx.set_user(v(user));
     }
+    if let Some(payload) = bindings.get("payload") {
+        ctx.set_payload(v(payload));
+    }
     ctx
 }
 
@@ -230,8 +233,21 @@ fn compiled_and_interpreted_select_the_same_rows_over_missing_and_null_fields() 
         json!(["<", f("s"), "b"]),
         json!(true),
         json!(false),
+        json!(["array/every", "@payload.two", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]),
+        json!(["array/every", "@payload.one", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]),
+        json!(["array/every", "@payload.none", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]),
+        json!(["not", ["array/every", "@payload.two", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]]),
+        json!(["or", ["=", f("n"), 5], ["array/every", "@payload.two", ["fn", "s", ["=", ["object/get", "@entity", "@s.field"], "@s.value"]]]]),
     ];
-    let ctx = ctx_of(&json!({ "user": { "id": "u1", "role": "member" } }));
+    let facet = |field: &str, value: Json| json!({ "field": field, "value": value });
+    let ctx = ctx_of(&json!({
+        "user": { "id": "u1", "role": "member" },
+        "payload": {
+            "two": [facet("o", json!("u1")), facet("b", json!(true))],
+            "one": [facet("s", json!("zeta"))],
+            "none": []
+        }
+    }));
     let mut compiled_count = 0;
     let mut refused_for_null = 0;
     for expr in &exprs {

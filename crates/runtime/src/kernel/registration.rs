@@ -579,11 +579,13 @@ impl RuntimeKernel {
                                 .and_then(|c| c.indexes)
                                 .is_some_and(|realization| realization.wants_paths());
                             let indexes = def.indexes.as_deref().filter(|_| wants).unwrap_or_default();
+                            let schema_flag = capabilities.as_ref().and_then(|c| c.schema);
                             let fields = if capabilities.is_some_and(|c| c.schema == Some(true)) {
                                 crate::store_driver::stored_columns(def)
                             } else {
                                 Vec::new()
                             };
+                            tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %def.name, driver, schema = ?schema_flag, indexes = indexes.len(), fields = fields.len(), "kernel: store ensure");
                             if !indexes.is_empty() || !fields.is_empty() {
                                 if let Some(ensure) = self.io.store_ensure(&def.name, indexes.to_vec(), fields) {
                                     self.store_seeds.lock().push_back(ensure);

@@ -37,9 +37,9 @@ impl RuntimeKernel {
         SessionGuard { slot: Arc::clone(&self.sessions.session_by_thread), thread, outer, scratch: None }
     }
 
-    /// The asker a program seed steps for: the session this thread is in, else the asker an enclosing scope of the same
-    /// seed already holds (a resumed run has left that session by the time its unit steps).
-    pub(super) fn seed_asker(&self) -> Option<Arc<str>> {
+    /// Who asked for the work this thread runs (EXEC-FIELD-3): the session it is in, else the viewer the program-session
+    /// step it runs works for. `None` for work no viewer asked for (a store driver's run, a tick, a sign-in step).
+    pub fn asking_session(&self) -> Option<Arc<str>> {
         self.thread_session().or_else(|| self.sessions.asker_by_thread.read().get(&orbital_core_base::sync::current_thread()).cloned())
     }
 

@@ -66,27 +66,29 @@ pub enum Callback<'a> {
 }
 
 impl<'a> Callback<'a> {
-    pub fn of(callable: &'a SExpression, ctx: &BindingContext) -> Result<Self, OrbitalError> {
-        if let SExpression::Array(items) = callable {
-            if items.len() >= 3 && items[0].as_str() == Some("fn") {
-                let params = match &items[1] {
-                    SExpression::String(name) => Some(vec![name]),
-                    SExpression::Array(names) => names
-                        .iter()
-                        .map(|name| match name {
-                            SExpression::String(name) => Some(name),
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>(),
+    /// A `(fn …)` literal as written, read without evaluating anything; `None` for any other form.
+    pub fn literal(callable: &'a SExpression) -> Option<Self> {
+        let SExpression::Array(items) = callable else { return None };
+        if items.len() < 3 || items[0].as_str() != Some("fn") {
+            return None;
+        }
+        let params = match &items[1] {
+            SExpression::String(name) => vec![name],
+            SExpression::Array(names) => names
+                .iter()
+                .map(|name| match name {
+                    SExpression::String(name) => Some(name),
                     _ => None,
-                };
-                if let Some(params) = params {
-                    return Ok(Callback::Literal {
-                        params,
-                        body: &items[2],
-                    });
-                }
-            }
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        Some(Callback::Literal { params, body: &items[2] })
+    }
+
+    pub fn of(callable: &'a SExpression, ctx: &BindingContext) -> Result<Self, OrbitalError> {
+        if let Some(literal) = Self::literal(callable) {
+            return Ok(literal);
         }
         match eval_expr(callable, ctx)? {
             Value::Lambda(l) => {
@@ -105,21 +107,30 @@ impl<'a> Callback<'a> {
         if let Callback::Site { site, index } = self {
             return site.invoke(*index, values);
         }
+        match self.bound(values, ctx) {
+            Some((body, child)) => eval_expr(body, &child),
+            None => unreachable!("a site callback is answered before the bindings"),
+        }
+    }
+
+    /// The body and the scope it runs in for one element: `values` bound to the declared parameters, in order.
+    /// `None` for a call-site callable, which binds its own.
+    pub fn bound(&self, values: Vec<Value>, ctx: &BindingContext) -> Option<(&SExpression, BindingContext)> {
         let mut child = ctx.child();
         match self {
             Callback::Literal { params, body } => {
                 for (param, value) in params.iter().zip(values) {
                     child.set_local(crate::evaluator::LocalName::Shared((*param).clone()), value);
                 }
-                eval_expr(body, &child)
+                Some((*body, child))
             }
             Callback::Lambda { params, body } => {
                 for (param, value) in params.iter().zip(values) {
                     child.set_local(param, value);
                 }
-                eval_expr(body, &child)
+                Some((&**body, child))
             }
-            Callback::Site { .. } => unreachable!("a site callback is answered before the bindings"),
+            Callback::Site { .. } => None,
         }
     }
 }

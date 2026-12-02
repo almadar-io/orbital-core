@@ -33,7 +33,7 @@ impl RuntimeKernel {
         loop {
             // A store ask the program seed made is answered in the program session too (EXEC-DIST-9).
             let seed_program = c.run.seed.as_ref().is_some_and(|seed| seed.program);
-            let asker = if seed_program { self.seed_asker() } else { None };
+            let asker = if seed_program { self.asking_session() } else { None };
             let _program = (c.run.program || seed_program).then(|| self.enter_program_session());
             let _asker = (c.run.program || seed_program).then(|| self.enter_asker(asker));
             let _seam = c.run.program.then(|| self.enter_store_seam());
@@ -47,7 +47,12 @@ impl RuntimeKernel {
                 .is_some_and(|seed| seed.for_asker)
                 .then(|| c.run.asker_deliveries.as_ref().map(|held| self.enter_session(&held.asker)))
                 .flatten();
-            let seeds = c.seeds.get_or_insert_with(|| self.pending_store_seeds());
+            // The store seam's own work (a driver's completions) writes no seeds: an ensure's I/O would send another ensure.
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            let store_seam = crate::kernel::mount_barrier::thread_lineage().is_some_and(|lineage| lineage.store_ask().is_some());
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+            let store_seam = false;
+            let seeds = c.seeds.get_or_insert_with(|| if store_seam { Default::default() } else { self.pending_store_seeds() });
             if c.store.is_none() {
                 if let Some((origin, ask)) = seeds.pop_front() {
                     c.store = self.seed_leg_for(origin, ask);

@@ -162,7 +162,7 @@ impl EntitySource for IoPort {
                     "kernel.fetch.pushdown-fallback",
                     entity_type,
                     reason.as_str(),
-                    "",
+                    &refused_query(query),
                 ),
                 None => match self.ask(|| IoRequest::QueryRows {
                     entity_type: entity_type.to_string(),
@@ -213,7 +213,7 @@ impl EntitySource for IoPort {
             };
             match reason {
                 Some(reason) => {
-                    self.notice("kernel.fetch.pushdown-fallback", entity_type, reason, "")
+                    self.notice("kernel.fetch.pushdown-fallback", entity_type, reason, &refused_query(query))
                 }
                 None => match self.ask(|| IoRequest::QueryRows {
                     entity_type: entity_type.to_string(),
@@ -371,4 +371,9 @@ impl IoPort {
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
     }
+}
+
+/// The query a capability check refused, as the notice's detail: which leaf or combinator the store lacks.
+fn refused_query(query: &RowQuery) -> String {
+    serde_json::to_string(query).unwrap_or_else(|e| format!("the query does not serialise: {e}"))
 }
