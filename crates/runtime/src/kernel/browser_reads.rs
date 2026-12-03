@@ -377,6 +377,22 @@ impl RuntimeKernel {
                 }
             }
         }
+        // G-CROSS-979: the browser fires every routed trait's tick that is not `[background]` (a server-awaited one
+        // included) and posts what it emits, so the trait's own arm for that emit is client-sendable (EXEC-TICK-2).
+        let mut browser_ticks: Vec<(String, Part)> = Vec::new();
+        for def in defs.iter().filter(|d| routed.contains(&d.name)) {
+            for tick in def.ticks.iter().flatten().filter(|tick| !tick.background) {
+                let mut part = Part::default();
+                tick.guard.iter().for_each(|g| part.walk(g, &residence));
+                tick.effects.iter().for_each(|e| part.walk(e, &residence));
+                for event in &part.emits {
+                    if steps.get(&def.name).is_some_and(|held| held.iter().any(|(step, _)| step == event)) {
+                        sendable.insert((def.name.clone(), event.clone()));
+                    }
+                }
+                browser_ticks.push((def.name.clone(), part));
+            }
+        }
         let mut hear = |emitter: &str, part: &Part, legs: &mut Vec<(String, String)>| {
             for (source, heard, listener, triggers) in &listens {
                 let heard_here = (part.any_emit || part.emits.contains(heard)) && listen_source_matches(source.as_ref(), emitter);
@@ -385,7 +401,7 @@ impl RuntimeKernel {
                 }
             }
         };
-        for (emitter, part) in &client_ticks {
+        for (emitter, part) in client_ticks.iter().chain(&browser_ticks) {
             hear(emitter, part, &mut legs);
         }
         while let Some((trait_name, event)) = legs.pop() {

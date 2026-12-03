@@ -854,6 +854,7 @@ impl RuntimeKernel {
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = share(parent, |p| &p.mount_ledger, Arc::default);
         let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = share(parent, |p| &p.guests, Arc::default);
         let introspect = Arc::new(kernel_introspect::StepKernel::new(Arc::clone(&io), Arc::clone(&os_grants), Arc::downgrade(&guests)));
+        let deadlines: Arc<deadlines::Deadlines> = share(parent, |p| &p.deadlines, Arc::default);
         let session_lives = parent.map(|p| Arc::clone(&p.session_lives)).unwrap_or_else(|| Arc::new(session_life::SessionLives::new(
             Arc::clone(&guests),
             Arc::clone(&mount_ledger),
@@ -866,6 +867,7 @@ impl RuntimeKernel {
             Arc::clone(&themes),
             Arc::clone(&locales),
             Arc::clone(&pages),
+            Arc::clone(&deadlines),
         )));
         let kernel = Self {
             config,
@@ -921,7 +923,7 @@ impl RuntimeKernel {
             inbound_views: share(parent, |p| &p.inbound_views, Arc::default),
             lane: Arc::default(),
             keyed_parks: share(parent, |p| &p.keyed_parks, Arc::default),
-            deadlines: share(parent, |p| &p.deadlines, Arc::default),
+            deadlines,
             owners: share(parent, |p| &p.owners, Arc::default),
             owner_index,
             step_costs: Default::default(),

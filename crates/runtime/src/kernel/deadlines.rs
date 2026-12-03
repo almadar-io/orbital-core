@@ -7,39 +7,57 @@ use super::resumable::DispatchOutcomes;
 use orbital_core_base::sync::Mutex;
 use std::collections::BTreeMap;
 
-/// The armed rows of every deadline tick: `(trait, tick)` to each row's `(state entity, entity id)` and its due instant.
+/// One armed row: the session its state lives in (`None` for the program session), its state entity and entity id.
+pub(crate) type ArmedRow = (Option<Arc<str>>, String, String);
+
+/// The armed rows of every deadline tick: `(trait, tick)` to each row and its due instant.
 #[derive(Default)]
 pub(crate) struct Deadlines {
-    rows: Mutex<HashMap<(String, String), BTreeMap<(String, String), f64>>>,
+    rows: Mutex<HashMap<(String, String), BTreeMap<ArmedRow, f64>>>,
     /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
-    fired: Mutex<HashMap<(String, String, String, String), f64>>,
+    fired: Mutex<HashMap<(String, String, ArmedRow), f64>>,
+}
+
+impl Deadlines {
+    /// Drop every row armed in `session`: a freed session's rows never fire (EXEC-DIST-9).
+    pub(crate) fn drop_session(&self, session: &str) {
+        let of = |row: &ArmedRow| row.0.as_deref() == Some(session);
+        self.rows.lock().values_mut().for_each(|armed| armed.retain(|row, _| !of(row)));
+        self.fired.lock().retain(|(_, _, row), _| !of(row));
+    }
 }
 
 impl RuntimeKernel {
     /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait.
-    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
+    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes, program: bool) {
         let defs = self.registry.trait_definitions.read();
-        let mut touched: Vec<(Arc<TraitDefinition>, String, String)> = Vec::new();
+        let session = if program { None } else { self.thread_session() };
+        let mut touched: Vec<(Arc<TraitDefinition>, ArmedRow)> = Vec::new();
         for (trait_name, result) in outcomes {
             let Some(def) = defs.get(trait_name) else { continue };
             if !def.ticks.iter().flatten().any(|tick| tick.is_deadline()) {
                 continue;
             }
-            let row = (result.state_entity_id.clone(), result.entity_id.clone());
-            if !touched.iter().any(|(d, s, e)| d.name == def.name && (s, e) == (&row.0, &row.1)) {
-                touched.push((Arc::clone(def), row.0, row.1));
+            // A boot trait's one instance lives in the program session whichever session stepped it (EXEC-DIST-9).
+            let held_in = if self.program_wide(trait_name) { None } else { session.clone() };
+            let row = (held_in, result.state_entity_id.clone(), result.entity_id.clone());
+            if !touched.iter().any(|(d, r)| d.name == def.name && *r == row) {
+                touched.push((Arc::clone(def), row));
             }
         }
         drop(defs);
         if touched.is_empty() {
             return;
         }
-        let _program = self.enter_program_session();
         let now = self.clock_now();
-        for (def, state_entity, entity_id) in touched {
+        for (def, row) in touched {
+            let _held_in = match &row.0 {
+                Some(session) => self.enter_session(session),
+                None => self.enter_program_session(),
+            };
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
-                let mut due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
-                let fired_key = (def.name.clone(), tick.name.clone(), state_entity.clone(), entity_id.clone());
+                let mut due = self.row_deadline(&def, tick, &row.1, &row.2, now);
+                let fired_key = (def.name.clone(), tick.name.clone(), row.clone());
                 {
                     let mut fired = self.deadlines.fired.lock();
                     match (due, fired.get(&fired_key).copied()) {
@@ -53,10 +71,10 @@ impl RuntimeKernel {
                 let armed = rows.entry((def.name.clone(), tick.name.clone())).or_default();
                 match due {
                     Some(due) => {
-                        armed.insert((state_entity.clone(), entity_id.clone()), due);
+                        armed.insert(row.clone(), due);
                     }
                     None => {
-                        armed.remove(&(state_entity.clone(), entity_id.clone()));
+                        armed.remove(&row);
                     }
                 }
             }
@@ -96,23 +114,26 @@ impl RuntimeKernel {
         }
     }
 
-    /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
-    /// instant, and a step re-arms it only for another instant.
-    /// Answers the rows taken, `(state entity, entity id)`, in row order.
-    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> Vec<(String, String)> {
+    /// Take the rows of `tick` whose instant has come, of one session (the earliest in row order), off the table as the
+    /// tick is dispatched: each fires once at its instant, and a step re-arms it only for another instant. A session's
+    /// rows left due fire on the host's next pass, which [`RuntimeKernel::next_deadline_ms`] calls for at once.
+    /// Answers the session and the rows taken, `(state entity, entity id)`, in row order.
+    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> (Option<Arc<str>>, Vec<(String, String)>) {
         let now = self.clock_now();
         let key = (trait_name.to_string(), tick_name.to_string());
         let mut rows = self.deadlines.rows.lock();
-        let Some(armed) = rows.get_mut(&key) else { return Vec::new() };
-        let due: Vec<((String, String), f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
+        let Some(armed) = rows.get_mut(&key) else { return (None, Vec::new()) };
+        let Some(session) = armed.iter().find(|(_, at)| **at <= now).map(|(row, _)| row.0.clone()) else { return (None, Vec::new()) };
+        let due: Vec<(ArmedRow, f64)> =
+            armed.iter().filter(|(row, at)| row.0 == session && **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
         let mut fired = self.deadlines.fired.lock();
         let mut taken = Vec::with_capacity(due.len());
-        for ((state_entity, entity_id), at) in due {
-            armed.remove(&(state_entity.clone(), entity_id.clone()));
-            fired.insert((key.0.clone(), key.1.clone(), state_entity.clone(), entity_id.clone()), at);
-            taken.push((state_entity, entity_id));
+        for (row, at) in due {
+            armed.remove(&row);
+            fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
+            taken.push((row.1, row.2));
         }
-        taken
+        (session, taken)
     }
 
     /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it
@@ -122,7 +143,7 @@ impl RuntimeKernel {
         let rows = self.deadlines.rows.lock();
         let mut due: Vec<(String, String)> = rows
             .iter()
-            .filter(|(_, armed): &(&(String, String), &BTreeMap<(String, String), f64>)| armed.values().any(|at| *at <= now))
+            .filter(|(_, armed): &(&(String, String), &BTreeMap<ArmedRow, f64>)| armed.values().any(|at| *at <= now))
             .map(|(key, _)| key.clone())
             .collect();
         due.sort();
@@ -132,6 +153,6 @@ impl RuntimeKernel {
     /// The earliest instant any armed row is due, epoch milliseconds: how long a host's tick driver may sleep.
     pub fn next_deadline_ms(&self) -> Option<f64> {
         let rows = self.deadlines.rows.lock();
-        rows.values().flat_map(|armed: &BTreeMap<(String, String), f64>| armed.values().copied()).reduce(f64::min)
+        rows.values().flat_map(|armed: &BTreeMap<ArmedRow, f64>| armed.values().copied()).reduce(f64::min)
     }
 }

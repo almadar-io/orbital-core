@@ -202,3 +202,65 @@ fn control_a_deadline_tick_with_no_row_due_steps_nothing() {
     kernel.dispatch("Timer", Some("a"), "ARM", from_json_value(&json!({ "ms": 500 })).unwrap()).unwrap();
     assert!(run_tick_outcomes(&kernel, "fire").is_empty());
 }
+
+fn arm_in(kernel: &RuntimeKernel, session: &str, ms: u64) {
+    let _viewer = kernel.enter_session(session);
+    arm(kernel, ms);
+}
+
+fn state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
+    let _viewer = kernel.enter_session(session);
+    kernel.get_state("Timer", None).map(|state| state.current_state)
+}
+
+// G-ORBITAL-CORE-249: a deadline belongs to the row that armed it, in the session that holds that row (the launchpad's
+// std-delay in a viewer's session never fired, so a Logs search never polled).
+#[test]
+fn a_deadline_armed_in_a_viewers_session_is_held_and_fires_in_that_session() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm_in(&kernel, "ana", 500);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "the row ana's session armed holds its deadline");
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(due(&kernel), vec![("Timer".to_string(), "fire".to_string())]);
+    // The tick applies only to `armed`, so a step that ran proves it ran on ana's armed instance.
+    assert_eq!(run_tick_outcomes(&kernel, "fire").iter().map(|(_, ran)| *ran).collect::<Vec<_>>(), vec![true]);
+    assert_eq!(kernel.next_deadline_ms(), None, "the tick cleared ana's instant, read again in ana's session");
+    assert_ne!(state_in(&kernel, "ben").as_deref(), Some("armed"), "ben never armed");
+}
+
+/// Control: the same deadline armed in the program session is held and fires there.
+#[test]
+fn control_a_deadline_armed_in_the_program_session_fires_there() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm(&kernel, 500);
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(run_tick_outcomes(&kernel, "fire").iter().map(|(_, ran)| *ran).collect::<Vec<_>>(), vec![true]);
+    assert_eq!(kernel.next_deadline_ms(), None);
+}
+
+#[test]
+fn two_sessions_arm_their_own_instants_and_only_the_due_one_fires() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm_in(&kernel, "ana", 500);
+    arm_in(&kernel, "ben", 2_000);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(run_tick_outcomes(&kernel, "fire").iter().map(|(_, ran)| *ran).collect::<Vec<_>>(), vec![true], "only ana's row is due");
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_002_000.0), "ben's row is still armed");
+    assert_eq!(state_in(&kernel, "ben").as_deref(), Some("armed"));
+}
+
+/// Edge: a freed session's armed row is dropped, never fired into a session that ended (EXEC-DIST-9).
+#[test]
+fn a_freed_sessions_deadline_is_dropped() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm_in(&kernel, "ana", 500);
+    kernel.free_session("ana");
+    assert_eq!(kernel.next_deadline_ms(), None);
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert!(due(&kernel).is_empty());
+}

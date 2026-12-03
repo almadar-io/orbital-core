@@ -100,13 +100,20 @@ fn schema() -> OrbitalSchema {
                 { "name": "Shipper", "linkedEntity": "Obj", "dispatch": "client",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "TICKED", "effects": [["emit", "SHIP", {}]] }] } },
+                { "name": "Meter", "linkedEntity": "Obj",
+                  "ticks": [{ "name": "due", "interval": 1000, "effects": [["emit", "SAMPLE", {}]] },
+                            { "name": "late", "interval": 1000, "runsInBackground": true, "effects": [["emit", "LATE", {}]] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [["set", "@entity.went", "sampled"]] },
+                          { "from": "idle", "to": "idle", "event": "LATE", "effects": [["set", "@entity.went", "late"]] }] } },
                 { "name": "Sender", "linkedEntity": "Obj",
                   "listens": [{ "event": "SHIP", "triggers": "SEND", "source": { "kind": "trait", "trait": "Shipper" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.signed", "sent"]] }] } }
             ],
             "pages": [
-                { "name": "Home", "path": "/", "traits": [{ "ref": "Form" }, { "ref": "Uploader" }] },
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Form" }, { "ref": "Uploader" }, { "ref": "Meter" }] },
                 { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Shipper" }, { "ref": "Sender" }] }
             ]
         }]
@@ -285,4 +292,22 @@ fn control_a_mount_is_admitted() {
     mount.mount = Some(vec![from_json_value::<MountSeed>(&json!({ "trait": "Uploader", "event": "INIT" })).unwrap()]);
     let admitted = finish(&server, mount);
     assert_eq!(code(&admitted), None, "{admitted:?}");
+}
+
+// G-CROSS-979: the browser fires a mounted trait's ticks that are not `[background]`, server-awaited ones included, and
+// posts what they emit; the trait's own arm for that emit is therefore client-sendable (EXEC-TICK-2). A `[background]`
+// tick runs on the host only, so its emit is not.
+#[test]
+fn control_a_server_awaited_traits_own_tick_emit_is_admitted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, request(Some("Meter"), "SAMPLE"));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+    assert_eq!(field(&admitted, "Meter", "went"), json!("sampled"));
+}
+
+#[test]
+fn attack_a_background_ticks_emit_is_refused() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let refused = finish(&server, request(Some("Meter"), "LATE"));
+    assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }

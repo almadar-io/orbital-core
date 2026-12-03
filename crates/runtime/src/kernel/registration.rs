@@ -553,6 +553,20 @@ impl RuntimeKernel {
     }
 
     pub(super) fn bind_program_rows(&self, schema: &OrbitalSchema) {
+        let client = self.effect_executor.environment() == RuntimeEnvironment::Client;
+        // Each store-kept entity of the program: its driver and declared collection, so a relation to it is a foreign key
+        // only when the same driver keeps both ends (EXEC-STORE-6).
+        let kept: HashMap<&str, (&str, Option<String>)> = schema
+            .orbitals
+            .iter()
+            .flat_map(|orbital| std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten()))
+            .filter_map(|entity_ref| match entity_ref {
+                EntityRef::Inline(def) if def.persistence != Some(Persistence::Runtime) && !def.browser && !client => {
+                    def.store.as_ref().or(schema.store.as_ref()).map(|driver| (def.name.as_str(), (driver.as_str(), def.collection.clone())))
+                }
+                _ => None,
+            })
+            .collect();
         for orbital in &schema.orbitals {
             for entity_ref in
                 std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten())
@@ -568,7 +582,6 @@ impl RuntimeKernel {
                         self.io.claim_runtime(&def.name);
                     }
                     // A client kernel never runs a store driver: its rows are the copy the server sent (EXEC-STORE-4).
-                    let client = self.effect_executor.environment() == RuntimeEnvironment::Client;
                     if def.persistence != Some(Persistence::Runtime) && !def.browser && !client {
                         if let Some(driver) = def.store.as_ref().or(schema.store.as_ref()) {
                             self.io.bind_store(&def.name, driver);
@@ -581,7 +594,8 @@ impl RuntimeKernel {
                             let indexes = def.indexes.as_deref().filter(|_| wants).unwrap_or_default();
                             let schema_flag = capabilities.as_ref().and_then(|c| c.schema);
                             let fields = if capabilities.is_some_and(|c| c.schema == Some(true)) {
-                                crate::store_driver::stored_columns(def)
+                                let same_store = |target: &str| kept.get(target).filter(|(other, _)| *other == driver.as_str()).map(|(_, collection)| collection.clone());
+                                crate::store_driver::stored_columns(def, &same_store)
                             } else {
                                 Vec::new()
                             };

@@ -92,6 +92,8 @@ pub struct DispatchContinuation {
     /// The owner kernel that runs this dispatch when it is not the kernel a host resumes it on (EXEC-CONC-10): a
     /// session's dispatch started on the program's kernel runs on that session's scheduler.
     pub(crate) owner: Option<Arc<crate::kernel::RuntimeKernel>>,
+    /// The session a deadline tick's rows live in (EXEC-TICK-9): no host request carries it, so a resume re-enters it.
+    pub(crate) session: Option<Arc<str>>,
 }
 
 impl DispatchContinuation {

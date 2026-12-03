@@ -40,6 +40,7 @@ pub(super) struct SessionLives {
     themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
     locales: Arc<RwLock<HashMap<String, Arc<str>>>>,
     pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
+    deadlines: Arc<super::deadlines::Deadlines>,
 }
 
 impl SessionLives {
@@ -55,8 +56,9 @@ impl SessionLives {
         themes: Arc<RwLock<HashMap<String, Arc<str>>>>,
         locales: Arc<RwLock<HashMap<String, Arc<str>>>>,
         pages: Arc<RwLock<HashMap<String, Arc<str>>>>,
+        deadlines: Arc<super::deadlines::Deadlines>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, frames, carried_rows, state_manager, ended, identities, themes, locales, pages }
+        Self { lives: Mutex::new(HashMap::new()), unconnected_expiry_ms: RwLock::new(None), pending: RwLock::new(None), guests, mounts, views, frames, carried_rows, state_manager, ended, identities, themes, locales, pages, deadlines }
     }
 
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it.
@@ -68,6 +70,7 @@ impl SessionLives {
         self.themes.write().remove(session);
         self.locales.write().remove(session);
         self.pages.write().remove(session);
+        self.deadlines.drop_session(session);
         self.mounts.write().release(session);
         self.ended.write().insert(session.to_string(), held.into_iter().map(String::into_boxed_str).collect());
     }

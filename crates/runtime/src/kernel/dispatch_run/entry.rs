@@ -478,6 +478,7 @@ impl RuntimeKernel {
         if let Some(owner) = continuation.owner.clone().filter(|owner| !std::ptr::eq(Arc::as_ptr(owner), self)) {
             return owner.resume(continuation, replies).map(|progress| Self::owned_by(progress, &owner));
         }
+        let _held_in = continuation.session.clone().map(|session| self.enter_session(&session));
         let lane = match continuation.lane.take() {
             Some(hold) => hold.resume(),
             None => self.lane.enter(None)?,
@@ -582,6 +583,7 @@ impl RuntimeKernel {
             children: Default::default(),
             child_waited: false,
             owner: None,
+            session: None,
         }
     }
 
@@ -647,15 +649,27 @@ impl RuntimeKernel {
             ))));
         };
         drop(defs);
-        let due = self.take_due_rows(trait_name, tick_name);
-        // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row;
-        // a row a scheduler owns fires there (EXEC-CONC-10).
-        let plans = match (deadline, entity_id) {
-            (true, None) => self.send_tick_rows(trait_name, tick_name, due).iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect(),
-            _ => vec![Self::tick_plan(trait_name, entity_id, tick_name)],
+        // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
+        // each in the session its state lives in; a row a scheduler owns fires there (EXEC-CONC-10).
+        if !(deadline && entity_id.is_none()) {
+            let run = self.run_of(vec![Self::tick_plan(trait_name, entity_id, tick_name)]);
+            return self.drive_entry(lane, Self::continuation_of(run));
+        }
+        let (session, due) = self.take_due_rows(trait_name, tick_name);
+        let Some(session) = session else {
+            let plans = self.send_tick_rows(trait_name, tick_name, due).iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
+            let run = self.run_of(plans);
+            return self.drive_entry(lane, Self::continuation_of(run));
         };
-        let run = self.run_of(plans);
-        self.drive_entry(lane, Self::continuation_of(run))
+        if self.session_ended(&session) {
+            return Ok(Progress::Done(DispatchOutcomes::default()));
+        }
+        if let Some(owner) = self.viewer_owner(&session) {
+            drop(lane);
+            return owner.start_tick_rows_in(trait_name, tick_name, &due, Some(session)).map(|progress| Self::owned_by(progress, &owner));
+        }
+        drop(lane);
+        self.start_tick_rows_in(trait_name, tick_name, &due, Some(session))
     }
 
     /// Run the deliveries another owner sent this one along crossing edges (EXEC-CONC-10), in the order it sent them,
@@ -669,11 +683,18 @@ impl RuntimeKernel {
 
     /// Fire `tick_name` on the rows of `trait_name` another kernel handed this one, each `(state entity, row)`.
     pub(crate) fn start_tick_rows(&self, trait_name: &str, tick_name: &str, rows: &[(String, String)]) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_tick_rows_in(trait_name, tick_name, rows, None)
+    }
+
+    /// Fire `tick_name` on `rows` inside `session` (the program session for none), and carry the session to a resume.
+    fn start_tick_rows_in(&self, trait_name: &str, tick_name: &str, rows: &[(String, String)], session: Option<Arc<str>>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let _held_in = session.as_deref().map(|session| self.enter_session(session));
         let lane = self.lane.enter(None)?;
         self.ensure_trait_loaded(trait_name)?;
         let plans = rows.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
-        let run = self.run_of(plans);
-        self.drive_entry(lane, Self::continuation_of(run))
+        let mut continuation = Self::continuation_of(self.run_of(plans));
+        continuation.session = session;
+        self.drive_entry(lane, continuation)
     }
 
     /// One step's firing of `tick_name` on `row` (the singleton for none): its state on the row for a keyed trait and
