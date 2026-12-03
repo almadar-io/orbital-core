@@ -825,7 +825,7 @@ fn stream_stdin<R: Read + Send + 'static>(
                         Ok(0) => Ok(object(vec![("eof", Value::Bool(true))])),
                         Ok(n) => {
                             let chunk = object(vec![("data", bytes_value(&buf[..n]))]);
-                            if completions.message(key, lease, site, chunk) {
+                            if completions.message(key, lease, site, chunk, super::completion::Taken::unawaited()) {
                                 continue;
                             }
                             return Exit::Done;

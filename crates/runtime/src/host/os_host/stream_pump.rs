@@ -1,10 +1,11 @@
 //! The one pump that runs every keyed substrate stream (EXEC-QUEUE-13): a stream is polled on a worker
 //! ([`super::workers::Workers`]) when its source may have an item, never on a thread of its own. A source that answers
 //! `Idle` is asked again after [`POLL_AGAIN`]; one that answers `Waiting` only when its producer calls [`wake_streams`]
-//! (or after [`WAIT_AT_MOST`]). A stream has at most one poll in flight, and each poll delivers what it read in order before
-//! the next one begins, so items keep their order and a slow delivery holds back only its own stream.
+//! (or after [`WAIT_AT_MOST`]). A stream has at most one poll in flight and at most one item its reader has not taken
+//! (Erlang's `{active, once}`, G-ORBITAL-CORE-312): a poll hands on one item and the stream is asked again only once its
+//! reader has run it, so items keep their order and a slow reader holds back only its own stream, never fills a mailbox.
 
-use super::completion::{Completions, StreamPoll};
+use super::completion::{Completions, StreamPoll, Taken};
 use super::supervise;
 use super::workers::Workers;
 use crate::resumable::CallSite;
@@ -27,6 +28,8 @@ struct Stream {
     due: Instant,
     woken_at: u64,
     busy: bool,
+    /// An item is with its reader, not yet taken.
+    awaiting: bool,
     done: bool,
 }
 
@@ -124,7 +127,7 @@ impl StreamPump {
             pump.streams.retain(|stream| !stream.done);
             let mut next = now + WAIT_AT_MOST;
             for stream in pump.streams.iter_mut() {
-                if stream.busy {
+                if stream.busy || stream.awaiting {
                     continue;
                 }
                 if stream.woken_at < epoch || stream.due <= now {
@@ -162,6 +165,24 @@ impl StreamPump {
         pump.signalled = true;
         self.signal.notify_one();
     }
+
+    /// Stream `id` is handing an item on: it is not asked again until the item's credit comes back.
+    fn hand_on(&self, id: u64) {
+        if let Some(stream) = self.lock().streams.iter_mut().find(|s| s.id == id) {
+            stream.awaiting = true;
+        }
+    }
+
+    /// The reader of stream `id` has run its item: the stream may make the next.
+    fn taken(&self, id: u64) {
+        let mut pump = self.lock();
+        if let Some(stream) = pump.streams.iter_mut().find(|s| s.id == id) {
+            stream.awaiting = false;
+            stream.due = Instant::now();
+        }
+        pump.signalled = true;
+        self.signal.notify_one();
+    }
 }
 
 struct PollJob {
@@ -175,8 +196,8 @@ struct PollJob {
 }
 
 impl PollJob {
-    /// Poll the source until it has nothing more, delivering each item in order; then tell the pump when to ask again
-    /// (`None`: the stream is over).
+    /// Poll the source once, handing on at most one item; then tell the pump when to ask again (`None`: the stream is
+    /// over). After an item the stream waits for its credit, whatever the answer says.
     fn run(self) {
         let again = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.poll())) {
             Ok(again) => again,
@@ -194,28 +215,27 @@ impl PollJob {
     fn poll(&self) -> Option<Duration> {
         let mut held = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = held.as_mut()?;
-        loop {
-            if !self.completions.is_current(&self.key, self.lease) {
-                return None;
+        if !self.completions.is_current(&self.key, self.lease) {
+            return None;
+        }
+        match source() {
+            StreamPoll::Item(item) => {
+                self.pump.hand_on(self.id);
+                let (pump, id) = (Arc::clone(&self.pump), self.id);
+                let taken = Taken::new(move || pump.taken(id));
+                self.completions.message(&self.key, self.lease, &self.site, item, taken).then_some(Duration::ZERO)
             }
-            match source() {
-                StreamPoll::Item(item) => {
-                    if !self.completions.message(&self.key, self.lease, &self.site, item) {
-                        return None;
-                    }
+            StreamPoll::Idle => Some(POLL_AGAIN),
+            StreamPoll::Waiting => Some(WAIT_AT_MOST),
+            StreamPoll::Ended => {
+                self.completions.end_stream(&self.key, self.lease, &self.site);
+                None
+            }
+            StreamPoll::Failed(message) => {
+                if self.completions.claim_current(&self.key, self.lease) {
+                    self.completions.deliver(&self.key, &self.site, Err(OsError::new(OsErrorKind::Invalid, message)));
                 }
-                StreamPoll::Idle => return Some(POLL_AGAIN),
-                StreamPoll::Waiting => return Some(WAIT_AT_MOST),
-                StreamPoll::Ended => {
-                    self.completions.end_stream(&self.key, self.lease, &self.site);
-                    return None;
-                }
-                StreamPoll::Failed(message) => {
-                    if self.completions.claim_current(&self.key, self.lease) {
-                        self.completions.deliver(&self.key, &self.site, Err(OsError::new(OsErrorKind::Invalid, message)));
-                    }
-                    return None;
-                }
+                None
             }
         }
     }
@@ -238,6 +258,7 @@ fn open_on(pump: &StreamPump, completions: &Arc<Completions>, key: &str, lease: 
         due: Instant::now(),
         woken_at: 0,
         busy: false,
+        awaiting: false,
         done: false,
     });
 }
@@ -287,6 +308,51 @@ mod tests {
     fn one_item(item: f64) -> StreamSource {
         let mut sent = false;
         Box::new(move || if std::mem::replace(&mut sent, true) { StreamPoll::Waiting } else { StreamPoll::Item(Value::Number(item)) })
+    }
+
+    /// A reader that keeps each item's credit until the test hands it back.
+    struct Holding {
+        items: Mutex<mpsc::Sender<Value>>,
+        credits: Mutex<Vec<Taken>>,
+    }
+    impl OsCompletionSink for Holding {
+        fn complete(&self, _: &CallSite, _: &str, _: Result<Value, OsError>) {}
+        fn message_taken(&self, _: &CallSite, _: &str, event: Value, taken: Taken) {
+            self.credits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(taken);
+            let _ = self.items.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(event);
+        }
+    }
+
+    fn always_more() -> StreamSource {
+        let mut next = 0.0;
+        Box::new(move || {
+            next += 1.0;
+            StreamPoll::Item(Value::Number(next))
+        })
+    }
+
+    // G-ORBITAL-CORE-312: a source that always has more must not flood a reader that has not taken what it was sent.
+    #[test]
+    fn a_stream_hands_its_reader_one_item_and_the_next_only_once_the_reader_has_taken_it() {
+        let pump = StreamPump::start("stream-pump-test-credit".to_string());
+        let completions = Arc::new(Completions::default());
+        let (tx, rx) = mpsc::channel();
+        let reader = Arc::new(Holding { items: Mutex::new(tx), credits: Mutex::new(Vec::new()) });
+        completions.set_sink(Arc::clone(&reader) as Arc<dyn OsCompletionSink>);
+        stream(&pump, &completions, "flood", always_more());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Value::Number(1.0)));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "a second item was made before the first was taken");
+        reader.credits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Value::Number(2.0)));
+    }
+
+    #[test]
+    fn control_a_reader_that_takes_each_item_at_once_gets_them_in_order() {
+        let pump = StreamPump::start("stream-pump-test-credit-control".to_string());
+        let (completions, rx) = collecting();
+        stream(&pump, &completions, "flowing", always_more());
+        let got: Vec<Value> = (0..5).map(|_| rx.recv_timeout(Duration::from_secs(5)).map(|(_, v)| v).expect("an item")).collect();
+        assert_eq!(got, (1..=5).map(|n| Value::Number(f64::from(n))).collect::<Vec<_>>());
     }
 
     #[test]

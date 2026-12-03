@@ -490,7 +490,7 @@ fn deliver_connection(
         ("sock", Value::Number(conn as f64)),
         ("peer", Value::string(peer.to_string())),
     ]);
-    if completions.message(key, lease, site, event) {
+    if completions.message(key, lease, site, event, super::completion::Taken::unawaited()) {
         return true;
     }
     socks.remove(conn);

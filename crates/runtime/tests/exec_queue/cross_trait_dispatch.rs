@@ -816,7 +816,24 @@ struct Live {
 }
 
 fn live_kernel() -> Live {
-    use orbital_core_runtime::os_host::completion::{KernelCompletionSink, StreamPoll};
+    use orbital_core_runtime::os_host::completion::StreamPoll;
+    live_kernel_over(
+        |receiver| {
+            Box::new(move || match receiver.try_recv() {
+                Ok(item) => StreamPoll::Item(item),
+                Err(std::sync::mpsc::TryRecvError::Empty) => StreamPoll::Idle,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => StreamPoll::Ended,
+            })
+        },
+        std::time::Duration::ZERO,
+    )
+}
+
+fn live_kernel_over(
+    source: impl FnOnce(std::sync::mpsc::Receiver<Value>) -> orbital_core_runtime::native_host::SubstrateSource + Send + 'static,
+    reading: std::time::Duration,
+) -> Live {
+    use orbital_core_runtime::os_host::completion::KernelCompletionSink;
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "live",
         "typeContractVersion": 1, "orbitals": [{
@@ -846,8 +863,8 @@ fn live_kernel() -> Live {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
     kernel.register_schema(schema).unwrap();
-    let (feed, source) = std::sync::mpsc::channel::<Value>();
-    let source = std::sync::Mutex::new(Some(source));
+    let (feed, receiver) = std::sync::mpsc::channel::<Value>();
+    let source = std::sync::Mutex::new(Some((source, receiver)));
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(
         orbital_core_runtime::native_host::NativeHost::new(
@@ -858,12 +875,8 @@ fn live_kernel() -> Live {
         )
         .with_substrate(Some(Arc::new(Streams) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
         .with_substrate_streams(Some(Arc::new(move |op: &str, _: &[Value]| {
-            let receiver = source.lock().unwrap().take().filter(|_| op == "program/live")?;
-            Some(Box::new(move || match receiver.try_recv() {
-                Ok(item) => StreamPoll::Item(item),
-                Err(std::sync::mpsc::TryRecvError::Empty) => StreamPoll::Idle,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => StreamPoll::Ended,
-            }) as orbital_core_runtime::native_host::SubstrateSource)
+            let (make, receiver) = source.lock().unwrap().take().filter(|_| op == "program/live")?;
+            Some(make(receiver))
         }) as Arc<orbital_core_runtime::native_host::SubstrateStreams>)),
     );
     let (tx, delivered) = std::sync::mpsc::channel();
@@ -873,7 +886,8 @@ fn live_kernel() -> Live {
         Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let payload = result.unwrap().first().map(|(_, r)| serde_json::to_value(&*r.payload).unwrap()).unwrap_or_default();
-            done.lock().unwrap().send((event.to_string(), payload)).unwrap();
+            std::thread::sleep(reading);
+            let _ = done.lock().unwrap().send((event.to_string(), payload));
         }),
     ));
     handles.completions.set_sink(sink.clone());
@@ -908,6 +922,33 @@ fn a_keyed_stream_delivers_each_item_to_its_message_route_in_order_until_cancell
     live.feed.send(live_item(3.0)).unwrap();
     assert!(live.delivered.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "cancel-call stopped the stream");
     assert_eq!(watch(&live.kernel)["count"].as_f64(), Some(2.0));
+}
+
+// G-ORBITAL-CORE-312: a source that always has an item is asked for the next only once its reader has run the last, so a
+// slow reader holds at most one item it has not taken and the owner's mailbox never fills.
+#[test]
+fn a_stream_whose_source_always_has_an_item_makes_the_next_only_once_its_reader_ran_the_last() {
+    use orbital_core_runtime::os_host::completion::StreamPoll;
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = made.clone();
+    let live = live_kernel_over(
+        move |_| {
+            Box::new(move || {
+                let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                StreamPoll::Item(live_item(n as f64))
+            })
+        },
+        std::time::Duration::from_millis(40),
+    );
+    send_live(&live, "OPEN");
+    let wait = std::time::Duration::from_secs(5);
+    for read in 1..=4usize {
+        let (event, payload) = live.delivered.recv_timeout(wait).expect("the next item arrived");
+        assert_eq!((event.as_str(), payload["value"]["n"].clone()), ("ITEM", serde_json::json!(read as f64)), "in order");
+        let ahead = made.load(std::sync::atomic::Ordering::SeqCst) - read;
+        assert!(ahead <= 1, "the source made {ahead} items past the {read} its reader ran");
+    }
+    send_live(&live, "STOP");
 }
 
 #[test]

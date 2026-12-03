@@ -19,8 +19,38 @@ use orbital_core_base::sync::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A stream item's credit (G-ORBITAL-CORE-312): dropped once its reader has run the item, or the item was dropped
+/// unrun, and only then does its stream make the next one.
+pub struct Taken(Option<Box<dyn FnOnce() + Send>>);
+
+impl Taken {
+    pub fn new(on_taken: impl FnOnce() + Send + 'static) -> Self {
+        Taken(Some(Box::new(on_taken)))
+    }
+
+    /// The credit of a producer that does not wait for its reader yet: socket reads and process output (P-058 W6).
+    pub fn unawaited() -> Self {
+        Taken(None)
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if let Some(on_taken) = self.0.take() {
+            on_taken();
+        }
+    }
+}
+
 /// Receives the outcome of a deferred keyed `os/` call, on the host's watcher thread.
 pub trait OsCompletionSink: Send + Sync {
+    /// One event of a keyed stream with its credit: a sink that runs a kernel holds `taken` until the reader has run
+    /// the event; any other sink has handed it on once [`Self::message`] returns.
+    fn message_taken(&self, site: &CallSite, key: &str, event: Value, taken: Taken) {
+        self.message(site, key, event);
+        drop(taken);
+    }
+
     fn complete(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>);
 
     /// A deferred substrate op's completion, its payload already shaped: `Ok` takes `emit.success`, `Err`
@@ -142,13 +172,13 @@ impl Completions {
         }
     }
 
-    pub(crate) fn message(&self, key: &str, lease: u64, site: &CallSite, event: Value) -> bool {
+    pub(crate) fn message(&self, key: &str, lease: u64, site: &CallSite, event: Value, taken: Taken) -> bool {
         {
             let live = self.live.lock();
             if live.get(key) != Some(&lease) { return false; }
             self.handing.lock().entry(key.to_string()).or_default().count += 1;
         }
-        if let Some(sink) = self.sink() { sink.message(site, key, event); }
+        if let Some(sink) = self.sink() { sink.message_taken(site, key, event, taken); }
         let cancelled = {
             let mut handing = self.handing.lock();
             let left = handing.get_mut(key).map(|entry| {
@@ -606,6 +636,8 @@ struct Landed {
     key: String,
     /// The asking lineage's ticket while the run is mailed (a stream's item holds none of its own, EXEC-INBOUND-1).
     _ticket: Option<LineageTicket>,
+    /// A stream item's credit, given back once the run is done.
+    _taken: Option<Taken>,
 }
 
 impl Drop for Landed {
@@ -1100,9 +1132,9 @@ impl KernelCompletionSink {
             .collect()
     }
 
-    fn mailing(&self, key: &str, me: &std::sync::Weak<KernelCompletionSink>, ticket: Option<LineageTicket>) -> Landed {
+    fn mailing(&self, key: &str, me: &std::sync::Weak<KernelCompletionSink>, ticket: Option<LineageTicket>, taken: Option<Taken>) -> Landed {
         self.in_flight.lock().entry(key.to_string()).or_default().mailed += 1;
-        Landed { sink: me.clone(), key: key.to_string(), _ticket: ticket }
+        Landed { sink: me.clone(), key: key.to_string(), _ticket: ticket, _taken: taken }
     }
 
     /// A ticket of the lineage `key`'s ask was made in, held while one run of its answer is handed over and run.
@@ -1252,15 +1284,20 @@ impl OsCompletionSink for KernelCompletionSink {
     }
 
     fn complete(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
-        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Complete(outcome));
+        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Complete(outcome), None);
+    }
+
+    fn message_taken(&self, site: &CallSite, key: &str, event: Value, taken: Taken) {
+        let routed = CallSite { emit: CallRoutes { success: site.emit.on_message.clone(), ..CallRoutes::default() }, ..site.clone() };
+        self.to_owner(&routed, key, crate::kernel::owners::CompletionKind::Complete(Ok(event)), Some(taken));
     }
 
     fn settle(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>) {
-        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Settle(outcome));
+        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Settle(outcome), None);
     }
 
     fn ended(&self, site: &CallSite, key: &str) {
-        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Ended);
+        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Ended, None);
     }
 
     fn dropped_asks(&self) -> Vec<String> {
@@ -1290,7 +1327,7 @@ impl KernelCompletionSink {
     /// (EXEC-STORE-4); a mount's work keeps its lineage ticket until it has run there (EXEC-SEED-7). One held for a
     /// `.lolo` kernel is parked for it, never run here. A completion no owner takes is dropped and its waiter hears the
     /// `Down` ([`Self::drop_completion`]).
-    fn to_owner(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind) {
+    fn to_owner(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind, taken: Option<Taken>) {
         enum To {
             Owner(Arc<RuntimeKernel>),
             Frame(String),
@@ -1319,6 +1356,7 @@ impl KernelCompletionSink {
                 let (site, key) = (site.clone(), key.to_string());
                 let run: Box<dyn FnOnce() + Send> = Box::new(move || {
                     let _ticket = ticket;
+                    let _taken = taken;
                     if let Some(sink) = me.upgrade() {
                         sink.run_kind(&site, &key, kind);
                     }
@@ -1338,7 +1376,7 @@ impl KernelCompletionSink {
             site: site.clone(),
             key: key.to_string(),
             kind,
-            receipt: Some(crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket))),
+            receipt: Some(crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket, taken))),
         };
         let sent = match to {
             To::Owner(owner) => kernel.mail_completion(&owner, None, completion),
@@ -3015,10 +3053,10 @@ mod tests {
         let current = completions.begin_lease("reused").expect("second call");
         assert_ne!(old, current);
         assert!(!completions.is_current("reused", old));
-        assert!(!completions.message("reused", old, &site, exited(1.0)));
+        assert!(!completions.message("reused", old, &site, exited(1.0), Taken::unawaited()));
         assert!(!completions.cancel_current("reused", old));
         assert!(!completions.claim_current("reused", old));
-        assert!(completions.message("reused", current, &site, exited(2.0)));
+        assert!(completions.message("reused", current, &site, exited(2.0), Taken::unawaited()));
         assert!(completions.claim_current("reused", current));
         completions.deliver("reused", &site, Ok(exited(3.0)));
         assert_eq!(*sink.0.lock(), vec![exited(2.0), exited(3.0)]);
