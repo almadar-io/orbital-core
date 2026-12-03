@@ -408,6 +408,12 @@ impl ClientKernel {
         &self,
         emitted: &orbital_core_base::bus_event::EmittedEvent,
     ) -> Result<EventResponse, BridgeError> {
+        let job = self.peer_emit_job(emitted)?;
+        self.run_alone(job).map(last)
+    }
+
+    /// A peer emit folded here, and the job that posts the legs its fold owes the host.
+    fn peer_emit_job(&self, emitted: &orbital_core_base::bus_event::EmittedEvent) -> Result<jobs::Job, BridgeError> {
         let _turn = self.embedded.kernel().host_turn(None);
         if !self.online() {
             return Err(BridgeError::InvalidRequest("a peer's emit needs the bridge it came through".into()));
@@ -417,7 +423,7 @@ impl ClientKernel {
         settled.append_fold(applied.response);
         let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
         let units = vec![Self::owed_unit(owed, "peer emit"), jobs::Unit::Rerender];
-        self.run_alone(jobs::Job::new(Some(settled), units)).map(last)
+        Ok(jobs::Job::new(Some(settled), units))
     }
 
     /// The unit that posts the legs a pushed answer's fold owes the host; their answers fold as they come.
@@ -441,10 +447,17 @@ impl ClientKernel {
         &self,
         pushed: &crate::client::http::PushedDispatch,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.embedded.kernel().host_turn(None);
+        let job = self.host_dispatch_job(pushed)?;
+        self.run_alone(job).map(last)
+    }
+
+    /// A host dispatch folded here, and the job that posts the legs its fold owes the host, fetches missing frames, and
+    /// reports the held states of the traits it names.
+    fn host_dispatch_job(&self, pushed: &crate::client::http::PushedDispatch) -> Result<jobs::Job, BridgeError> {
+        let _turn = self.embedded.kernel().host_turn(None);
         let response = &pushed.response;
         if !response.success {
-            return Ok(EventResponse { client_effects_by_trait: Some(Vec::new()), ..response.clone() });
+            return Ok(jobs::Job::new(Some(EventResponse { client_effects_by_trait: Some(Vec::new()), ..response.clone() }), Vec::new()));
         }
         let in_view = pushed.request.target_trait.as_deref().is_some_and(|t| self.declares_trait(t))
             || response.states.keys().any(|t| self.declares_trait(t))
@@ -470,14 +483,8 @@ impl ClientKernel {
             units.push(jobs::Unit::Resync { orbital: pushed.orbital_name.clone(), client_id: Some(resync.session), since: resync.since });
         }
         units.push(jobs::Unit::Rerender);
-        let mut settled = self.run_alone(jobs::Job::new(Some(settled), units)).map(last)?;
-        for trait_name in answer.states.keys().filter(|t| self.declares_trait(t)) {
-            let held = turn.snapshot_trait(trait_name, None);
-            if !held.state.is_empty() {
-                settled.states.insert(trait_name.clone(), held.state);
-            }
-        }
-        Ok(settled)
+        units.push(jobs::Unit::HeldStates(answer.states.keys().filter(|t| self.declares_trait(t)).cloned().collect()));
+        Ok(jobs::Job::new(Some(settled), units))
     }
 
     /// The page's locale `i18n/t` paints in when a dispatch names none (see `RuntimeKernel::set_viewer_locale`).

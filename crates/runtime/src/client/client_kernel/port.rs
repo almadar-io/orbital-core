@@ -8,7 +8,8 @@ use std::prelude::v1::*;
 
 use super::jobs::{Advance, Job};
 use super::{ClientKernel, Flight};
-use crate::client::http::BridgeError;
+use crate::client::feed::{self, Seen};
+use crate::client::http::{BridgeError, FeedItem};
 use crate::client::refusal::{answer_of_leg, topology_of_register};
 use crate::effects::response::{EventRequest, EventResponse, MountSeed};
 use crate::kernel::AwaitingTrait;
@@ -63,6 +64,22 @@ pub enum ClientIn {
     Answer { ask: u64, answer: LegAnswer },
     /// The instant the kernel named in [`ClientOut::NextWake`] came: its due ticks run.
     Wake,
+    /// The host wants this client's live stream: the port asks it to open one, and to open it again whenever it drops.
+    FeedStart,
+    /// The host no longer wants the live stream.
+    FeedStop,
+    /// The stream the port asked for is open.
+    FeedOpened,
+    /// The stream closed; `refused` when it could not be opened at all (its ticket was refused).
+    FeedClosed { refused: bool },
+    /// One frame the stream carried: its SSE `id`, when numbered, and its `data` as text.
+    FeedFrame {
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        id: Option<String>,
+        data: String,
+    },
+    /// Whether the page is away: a stream left away past the away delay is closed until the page is back.
+    Presence { away: bool },
 }
 
 /// What the port hands a host.
@@ -89,6 +106,51 @@ pub enum ClientOut {
         #[serde(rename = "inMs")]
         in_ms: Option<u64>,
     },
+    /// Open the live stream, resuming after `since` when the host numbered frames before; answer with
+    /// [`ClientIn::FeedOpened`] or [`ClientIn::FeedClosed`].
+    OpenFeed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        since: Option<String>,
+    },
+    /// Close the live stream.
+    CloseFeed,
+}
+
+/// How long after a stream drops the port asks for it again.
+const FEED_REOPEN_MS: u64 = 1_000;
+/// The longest wait between opens the host could not make; the wait doubles from [`FEED_REOPEN_MS`].
+const FEED_REOPEN_MAX_MS: u64 = 30_000;
+/// How long a page stays away before its stream is closed: an open stream keeps the host awake.
+const FEED_AWAY_CLOSE_MS: u64 = 60_000;
+
+#[derive(Default, PartialEq)]
+enum Stream {
+    #[default]
+    Closed,
+    Opening,
+    Open,
+}
+
+/// The client's one live stream, as the port drives it.
+struct FeedState {
+    wanted: bool,
+    stream: Stream,
+    seen: Seen,
+    /// The instant to ask for the stream again.
+    reopen_at: Option<u64>,
+    /// The wait after the next open the host could not make.
+    refused_delay: u64,
+    /// Since when the page has been away.
+    away_since: Option<u64>,
+    /// Closed for being away; opened again when the page is back.
+    paused: bool,
+}
+
+impl Default for FeedState {
+    fn default() -> Self {
+        Self { wanted: false, stream: Stream::Closed, seen: Seen::default(), reopen_at: None, refused_delay: FEED_REOPEN_MS, away_since: None, paused: false }
+    }
 }
 
 /// A job waiting for the answer to its post.
@@ -111,6 +173,7 @@ struct PortState {
     ordered: HashMap<u64, u64>,
     /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock.
     wake: Option<Option<u64>>,
+    feed: FeedState,
 }
 
 pub struct ClientPort {
@@ -151,6 +214,7 @@ impl ClientPort {
                 self.pump();
             }
             self.pump();
+            self.feed_due(now_ms);
             self.name_next_wake(now_ms);
             self.draining.store(false, Ordering::Release);
             if !self.has_runnable_input() {
@@ -242,6 +306,71 @@ impl ClientPort {
                 Ok(None) => self.out(ClientOut::Done { input, responses: Vec::new() }),
                 Err(e) => self.out(ClientOut::Failed { input, message: e.to_string() }),
             },
+            ClientIn::FeedStart => {
+                let mut state = self.state.lock();
+                state.feed.wanted = true;
+                Self::open_feed(&mut state);
+            }
+            ClientIn::FeedStop => {
+                let mut state = self.state.lock();
+                state.feed.wanted = false;
+                state.feed.reopen_at = None;
+                if state.feed.stream != Stream::Closed {
+                    state.feed.stream = Stream::Closed;
+                    state.outbox.push_back(ClientOut::CloseFeed);
+                }
+            }
+            ClientIn::FeedOpened => {
+                let mut state = self.state.lock();
+                state.feed.stream = Stream::Open;
+                state.feed.refused_delay = FEED_REOPEN_MS;
+            }
+            ClientIn::FeedClosed { refused } => {
+                let mut state = self.state.lock();
+                let feed = &mut state.feed;
+                feed.stream = Stream::Closed;
+                if feed.wanted && !feed.paused {
+                    let wait = if refused {
+                        let wait = feed.refused_delay;
+                        feed.refused_delay = wait.saturating_mul(2).min(FEED_REOPEN_MAX_MS);
+                        wait
+                    } else {
+                        FEED_REOPEN_MS
+                    };
+                    feed.reopen_at = Some(now_ms.saturating_add(wait));
+                }
+            }
+            ClientIn::Presence { away } => {
+                let mut state = self.state.lock();
+                if away {
+                    state.feed.away_since.get_or_insert(now_ms);
+                } else {
+                    state.feed.away_since = None;
+                    if state.feed.paused {
+                        state.feed.paused = false;
+                        Self::open_feed(&mut state);
+                    }
+                }
+            }
+            ClientIn::FeedFrame { id, data } => {
+                if !self.state.lock().feed.seen.fresh(id.as_deref()) {
+                    self.out(ClientOut::Done { input, responses: Vec::new() });
+                    return;
+                }
+                let job = match feed::item_of_frame(&data) {
+                    Ok(Some(FeedItem::Dispatch(pushed))) => self.kernel.host_dispatch_job(&pushed),
+                    Ok(Some(FeedItem::Peer(emitted))) => self.kernel.peer_emit_job(&emitted),
+                    Ok(None) => {
+                        self.out(ClientOut::Done { input, responses: Vec::new() });
+                        return;
+                    }
+                    Err(e) => Err(BridgeError::Parse(format!("a live frame was not understood: {e}"))),
+                };
+                match job {
+                    Ok(job) => self.enqueue(input, None, job),
+                    Err(e) => self.out(ClientOut::Failed { input, message: e.to_string() }),
+                }
+            }
             ClientIn::Answer { ask, answer } => {
                 let Some(parked) = self.state.lock().parked.remove(&ask) else {
                     self.out(ClientOut::Failed { input, message: format!("an answer came for ask {ask}, which nothing is waiting on") });
@@ -309,11 +438,43 @@ impl ClientPort {
         }
     }
 
-    /// Tell the host when to wake the kernel next, when that instant changed.
-    fn name_next_wake(&self, now_ms: u64) {
-        let in_ms = self.kernel.embedded.next_wake_in_ms(now_ms);
-        let at = in_ms.map(|wait| now_ms.saturating_add(wait));
+    /// Ask for the stream when the host wants one and none is open, opening or waiting to reopen.
+    fn open_feed(state: &mut PortState) {
+        let feed = &mut state.feed;
+        if !feed.wanted || feed.paused || feed.stream != Stream::Closed || feed.reopen_at.is_some() {
+            return;
+        }
+        feed.stream = Stream::Opening;
+        let since = feed.seen.since();
+        state.outbox.push_back(ClientOut::OpenFeed { since });
+    }
+
+    /// The stream's deadlines that came by `now_ms`: close it for a page away too long, ask for it again after a drop.
+    fn feed_due(&self, now_ms: u64) {
         let mut state = self.state.lock();
+        if state.feed.away_since.is_some_and(|since| now_ms >= since.saturating_add(FEED_AWAY_CLOSE_MS)) {
+            state.feed.away_since = None;
+            state.feed.paused = true;
+            state.feed.reopen_at = None;
+            if state.feed.stream != Stream::Closed {
+                state.feed.stream = Stream::Closed;
+                state.outbox.push_back(ClientOut::CloseFeed);
+            }
+        }
+        if state.feed.reopen_at.is_some_and(|at| now_ms >= at) {
+            state.feed.reopen_at = None;
+            Self::open_feed(&mut state);
+        }
+    }
+
+    /// Tell the host when to wake the kernel next, when that instant changed: the kernel's own ticks and deadlines, and
+    /// the stream's.
+    fn name_next_wake(&self, now_ms: u64) {
+        let ticks = self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait));
+        let mut state = self.state.lock();
+        let away = state.feed.away_since.map(|since| since.saturating_add(FEED_AWAY_CLOSE_MS));
+        let at = [ticks, state.feed.reopen_at, away].into_iter().flatten().min();
+        let in_ms = at.map(|at| at.saturating_sub(now_ms));
         if state.wake != Some(at) {
             state.wake = Some(at);
             state.outbox.push_back(ClientOut::NextWake { in_ms });

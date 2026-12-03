@@ -40,6 +40,8 @@ pub(crate) enum Unit {
     Record(Recorded),
     /// The units after this run only if the job has succeeded so far.
     StopUnlessSuccess,
+    /// Report the state each of these traits holds now in the settled response.
+    HeldStates(Vec<String>),
 }
 
 /// What a refused leg of a dispatch in `mode` does: an optimistic dispatch rolls its flight's predictions back.
@@ -123,6 +125,18 @@ impl Job {
                         self.units.clear();
                         return Advance::Done(Err(BridgeError::Server(e)));
                     }
+                    continue;
+                }
+                Unit::HeldStates(traits) => {
+                    let turn = client.embedded.kernel().host_turn(None);
+                    let mut settled = self.carry();
+                    for trait_name in traits {
+                        let held = turn.snapshot_trait(&trait_name, None);
+                        if !held.state.is_empty() {
+                            settled.states.insert(trait_name, held.state);
+                        }
+                    }
+                    self.settled = Some(settled);
                     continue;
                 }
                 Unit::StopUnlessSuccess => {

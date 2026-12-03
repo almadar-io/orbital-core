@@ -3,8 +3,6 @@
 //! The blocking HTTP transport a client renderer posts events through
 //! (`SyncServerBridge`, feature `client-http`). All server-side effects (fetch,
 //! persist, call-service) are delegated through it.
-#[cfg(feature = "client-http")]
-use orbital_core_base::json_value::from_json_str;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -75,38 +73,6 @@ pub enum FeedItem {
     Peer(orbital_core_base::bus_event::EmittedEvent),
 }
 
-#[cfg(feature = "client-http")]
-#[derive(serde::Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-enum FeedFrame {
-    #[serde(rename_all = "camelCase")]
-    Dispatch { orbital_name: String, request: EventRequest, response: EventResponse },
-    Bus {
-        event: String,
-        #[serde(default)]
-        payload: Option<Value>,
-        #[serde(default)]
-        source: Option<orbital_core_base::bus_event::BusEventSource>,
-    },
-    #[serde(other)]
-    Other,
-}
-
-/// A numbered frame's id, `<server boot>-<n>` (the web's `FrameNumber`): a reopened stream resumes after the last one
-/// applied, and a replay of one already applied is dropped.
-#[cfg(feature = "client-http")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FrameNumber {
-    boot: String,
-    n: u64,
-}
-
-#[cfg(feature = "client-http")]
-fn parse_frame_number(id: &str) -> Option<FrameNumber> {
-    let dash = id.rfind('-').filter(|dash| *dash > 0)?;
-    Some(FrameNumber { boot: id[..dash].to_string(), n: id[dash + 1..].parse().ok()? })
-}
-
 /// The delay before a dropped stream is opened again.
 #[cfg(feature = "client-http")]
 const FEED_REOPEN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -152,15 +118,15 @@ impl Drop for LiveFeed {
 #[cfg(feature = "client-http")]
 fn read_frames(
     stream: impl std::io::BufRead,
-    seen: &mut Option<FrameNumber>,
+    seen: &mut crate::client::feed::Seen,
     mut deliver: impl FnMut(FeedItem) -> bool,
 ) {
     let mut data = String::new();
-    let mut id: Option<FrameNumber> = None;
+    let mut id: Option<String> = None;
     for line in stream.lines() {
         let Ok(line) = line else { return };
         if let Some(raw) = line.strip_prefix("id:") {
-            id = parse_frame_number(raw.strip_prefix(' ').unwrap_or(raw));
+            id = Some(raw.strip_prefix(' ').unwrap_or(raw).to_string());
             continue;
         }
         if let Some(chunk) = line.strip_prefix("data:") {
@@ -178,24 +144,16 @@ fn read_frames(
         if text.is_empty() {
             continue;
         }
-        if let Some(number) = number {
-            if seen.as_ref().is_some_and(|last| last.boot == number.boot && number.n <= last.n) {
-                continue;
-            }
-            *seen = Some(number);
+        if !seen.fresh(number.as_deref()) {
+            continue;
         }
-        match from_json_str::<FeedFrame>(&text) {
-            Ok(FeedFrame::Dispatch { orbital_name, request, response }) => {
-                if !deliver(FeedItem::Dispatch(PushedDispatch { orbital_name, request, response })) {
+        match crate::client::feed::item_of_frame(&text) {
+            Ok(Some(item)) => {
+                if !deliver(item) {
                     return;
                 }
             }
-            Ok(FeedFrame::Bus { event, payload, source }) => {
-                if !deliver(FeedItem::Peer(orbital_core_base::bus_event::EmittedEvent { event, payload, source })) {
-                    return;
-                }
-            }
-            Ok(FeedFrame::Other) => {}
+            Ok(None) => {}
             Err(e) => warn!(error = %e, "live feed: a frame was not understood"),
         }
     }
@@ -309,7 +267,7 @@ impl SyncServerBridge {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (base, client_id, halted, bearer) = (self.base_url.clone(), client_id.to_string(), stop.clone(), self.bearer.clone());
         std::thread::spawn(move || {
-            let mut seen = None;
+            let mut seen = crate::client::feed::Seen::default();
             while !halted.load(std::sync::atomic::Ordering::SeqCst) {
                 match stream_once(&base, &client_id, &bearer, &mut seen, &halted, &tx) {
                     Ok(()) => {}
@@ -445,7 +403,7 @@ fn stream_once(
     base: &str,
     client_id: &str,
     bearer: &Bearer,
-    seen: &mut Option<FrameNumber>,
+    seen: &mut crate::client::feed::Seen,
     halted: &std::sync::atomic::AtomicBool,
     tx: &std::sync::mpsc::Sender<FeedItem>,
 ) -> Result<(), BridgeError> {
@@ -462,8 +420,8 @@ fn stream_once(
     let mut request = authorized(ureq::get(&format!("{base}/api/events")), bearer)
         .query("clientId", client_id)
         .query("ticket", &minted.ticket);
-    if let Some(last) = seen.as_ref() {
-        request = request.query("since", &format!("{}-{}", last.boot, last.n));
+    if let Some(since) = seen.since() {
+        request = request.query("since", &since);
     }
     let stream = request.call().map_err(|e| BridgeError::Network(e.to_string()))?;
     read_frames(std::io::BufReader::new(stream.into_reader()), seen, |frame| {
@@ -513,6 +471,11 @@ mod tests {
 
     /// A host that answers every request with `answer` as JSON.
     fn answering_host(answer: &'static str) -> String {
+        host_answering("200 OK", answer)
+    }
+
+    /// A host that reads each whole request and answers it with `status` and `answer`.
+    fn host_answering(status: &'static str, answer: &'static str) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -533,7 +496,7 @@ mod tests {
                 }
                 let mut body = vec![0u8; length];
                 let _ = reader.read_exact(&mut body);
-                let _ = write!(connection, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+                let _ = write!(connection, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
             }
         });
         url
@@ -572,18 +535,7 @@ mod tests {
     #[test]
     fn control_a_host_with_no_register_route_declares_nothing_and_keeps_carrying_the_state() {
         use crate::client::bridge::HostTopology;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for connection in listener.incoming() {
-                let Ok(mut connection) = connection else { return };
-                let mut buffer = [0u8; 65536];
-                let _ = connection.read(&mut buffer);
-                let _ = write!(connection, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-            }
-        });
-        let bridge = SyncServerBridge::new(url);
+        let bridge = SyncServerBridge::new(host_answering("404 Not Found", ""));
         assert_eq!(bridge.register(&program()).unwrap(), HostTopology::CarriesCircuitState);
         assert_eq!(bridge.topology(), HostTopology::CarriesCircuitState);
     }
@@ -779,7 +731,7 @@ mod tests {
         fn a_bus_frame_is_handed_on_as_a_peer_emit_with_its_payload_and_source() {
             let mut seen = Vec::new();
             let frame = "data: {\"type\":\"bus\",\"event\":\"SAVED\",\"payload\":{\"title\":\"t\"},\"source\":{\"orbital\":\"Main\",\"trait\":\"Writer\"},\"timestamp\":1}\n\n";
-            read_frames(std::io::Cursor::new(frame), &mut None, |item| {
+            read_frames(std::io::Cursor::new(frame), &mut crate::client::feed::Seen::default(), |item| {
                 seen.push(item);
                 true
             });
@@ -794,7 +746,7 @@ mod tests {
         #[test]
         fn control_a_frame_that_is_neither_a_dispatch_nor_a_bus_emit_is_skipped() {
             let mut seen = Vec::new();
-            read_frames(std::io::Cursor::new("data: {\"type\":\"trace\",\"event\":\"X\"}\n\n"), &mut None, |item| {
+            read_frames(std::io::Cursor::new("data: {\"type\":\"trace\",\"event\":\"X\"}\n\n"), &mut crate::client::feed::Seen::default(), |item| {
                 seen.push(item);
                 true
             });

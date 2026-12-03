@@ -2505,3 +2505,101 @@ fn a_port_message_reads_from_its_kind_tagged_json() {
     let wake = serde_json::to_value(ClientOut::NextWake { in_ms: Some(5) }).unwrap();
     assert_eq!(wake, serde_json::json!({ "kind": "nextWake", "inMs": 5 }));
 }
+
+fn registered_port() -> ClientPort {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn opens(outs: &[ClientOut]) -> Vec<Option<String>> {
+    outs.iter().filter_map(|out| if let ClientOut::OpenFeed { since } = out { Some(since.clone()) } else { None }).collect()
+}
+
+fn next_wake(outs: &[ClientOut]) -> Option<Option<u64>> {
+    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })
+}
+
+fn failed_dispatch_frame() -> String {
+    serde_json::json!({ "type": "dispatch", "orbitalName": "Books", "request": { "event": "SAVE" }, "response": { "success": false } }).to_string()
+}
+
+/// P-058 W12: the port owns the live stream's reopen: a dropped stream is asked for again after the reopen delay, named as
+/// the next wake, resuming after the last numbered frame.
+#[test]
+fn a_port_reopens_a_dropped_stream_after_the_delay_resuming_after_the_last_frame() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    port.run(0);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::FeedFrame { id: Some("boot-1".into()), data: serde_json::json!({ "type": "ping" }).to_string() });
+    port.post(ClientIn::FeedClosed { refused: false });
+    port.run(10);
+    let outs = taken(&port);
+    assert!(opens(&outs).is_empty(), "control: nothing reopens before the delay: {outs:?}");
+    assert_eq!(next_wake(&outs), Some(Some(1_000)), "{outs:?}");
+    port.run(1_009);
+    assert!(opens(&taken(&port)).is_empty(), "edge: one millisecond early");
+    port.run(1_010);
+    assert_eq!(opens(&taken(&port)), vec![Some("boot-1".to_string())]);
+}
+
+#[test]
+fn a_replayed_frame_is_dropped_and_a_new_one_folds() {
+    let port = registered_port();
+    for id in ["boot-2", "boot-2", "boot-1", "boot-3"] {
+        port.post(ClientIn::FeedFrame { id: Some(id.into()), data: failed_dispatch_frame() });
+    }
+    port.run(0);
+    let done: Vec<usize> =
+        taken(&port).iter().filter_map(|out| if let ClientOut::Done { responses, .. } = out { Some(responses.len()) } else { None }).collect();
+    assert_eq!(done, vec![1, 0, 0, 1], "a replay and an older frame fold nothing; a later one folds");
+}
+
+#[test]
+fn a_refused_open_backs_off_doubling_up_to_the_cap() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    let mut now = 0;
+    port.run(now);
+    taken(&port);
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        port.post(ClientIn::FeedClosed { refused: true });
+        port.run(now);
+        let wait = next_wake(&taken(&port)).flatten().unwrap();
+        waits.push(wait);
+        now += wait;
+        port.run(now);
+        assert_eq!(opens(&taken(&port)).len(), 1);
+    }
+    assert_eq!(waits, vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::FeedClosed { refused: true });
+    port.run(now);
+    assert_eq!(next_wake(&taken(&port)), Some(Some(1_000)), "control: an open stream resets the backoff");
+}
+
+#[test]
+fn a_page_away_past_the_delay_closes_the_stream_and_reopens_it_when_back() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::Presence { away: true });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Presence { away: false });
+    port.post(ClientIn::Presence { away: true });
+    port.run(30_000);
+    assert_eq!(next_wake(&taken(&port)), Some(Some(60_000)), "control: coming back restarts the away delay");
+    port.run(89_999);
+    assert!(!taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)), "edge: one millisecond early");
+    port.run(90_000);
+    assert!(taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)));
+    port.post(ClientIn::Presence { away: false });
+    port.run(95_000);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+}
