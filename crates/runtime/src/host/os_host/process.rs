@@ -4,6 +4,7 @@ use std::prelude::v1::*;
 
 use super::args::{arg_bytes, arg_i64, arg_opt, arg_str, bytes_value, denied};
 use super::fs::FdEntry;
+use super::supervise::Exit;
 use super::OsHost;
 use crate::resumable::CallSite;
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
@@ -425,18 +426,27 @@ pub(super) fn wait_later(
         return Err(invalid(op, format!("key {key} already has a completion pending")));
     };
     let (key, site) = (key.to_string(), site.clone());
+    let gave_up = {
+        let (completions, key, site) = (completions.clone(), key.clone(), site.clone());
+        move || {
+            if completions.claim_current(&key, lease) {
+                completions.deliver(&key, &site, Err(err(OsErrorKind::Crashed, op, format!("the exit watcher of pid {pid} crashed too often and was given up on"))));
+            }
+        }
+    };
     let watcher = {
         let (completions, key) = (completions.clone(), key.clone());
-        std::thread::Builder::new()
-            .name(format!("os-wait-{pid}"))
-            .spawn(move || {
+        super::supervise::spawn(
+            format!("os-wait-{pid}"),
+            move || {
                 let awaited = await_exit(pid).map_err(|e| io_error(op, &e));
-                if !completions.claim_current(&key, lease) {
-                    return;
+                if completions.claim_current(&key, lease) {
+                    completions.deliver(&key, &site, awaited.and_then(|()| reap(pid, &table)));
                 }
-                let outcome = awaited.and_then(|()| reap(pid, &table));
-                completions.deliver(&key, &site, outcome);
-            })
+                Exit::Done
+            },
+            gave_up,
+        )
     };
     watcher.map(drop).map_err(|e| {
         completions.cancel_current(&key, lease);
@@ -792,36 +802,46 @@ fn stream_stdin<R: Read + Send + 'static>(
         return Err(invalid(op, format!("key {key} already has a stream open")));
     };
     let (owned_key, owned_site) = (key.to_string(), site.clone());
-    let started = std::thread::Builder::new()
-        .name(format!("os-stdin-{key}"))
-        .spawn({
+    let gave_up = {
+        let (completions, key, site) = (completions.clone(), owned_key.clone(), owned_site.clone());
+        move || {
+            if completions.claim_current(&key, lease) {
+                completions.deliver(&key, &site, Err(err(OsErrorKind::Crashed, op, "the stdin reader crashed too often and was given up on")));
+            }
+        }
+    };
+    let started = super::supervise::spawn(
+        format!("os-stdin-{key}"),
+        {
             let completions = completions.clone();
+            let mut buf = vec![0u8; count.min(STDIN_CAP)];
             move || {
-                let (key, site) = (owned_key, owned_site);
-                let mut buf = vec![0u8; count.min(STDIN_CAP)];
+                let (key, site) = (&owned_key, &owned_site);
                 loop {
-                    if !completions.is_current(&key, lease) {
-                        return;
+                    if !completions.is_current(key, lease) {
+                        return Exit::Done;
                     }
                     let outcome = match reader.read(&mut buf) {
                         Ok(0) => Ok(object(vec![("eof", Value::Bool(true))])),
                         Ok(n) => {
                             let chunk = object(vec![("data", bytes_value(&buf[..n]))]);
-                            if completions.message(&key, lease, &site, chunk) {
+                            if completions.message(key, lease, site, chunk) {
                                 continue;
                             }
-                            return;
+                            return Exit::Done;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => Err(io_error(op, &e)),
                     };
-                    if completions.claim_current(&key, lease) {
-                        completions.deliver(&key, &site, outcome);
+                    if completions.claim_current(key, lease) {
+                        completions.deliver(key, site, outcome);
                     }
-                    return;
+                    return Exit::Done;
                 }
             }
-        });
+        },
+        gave_up,
+    );
     started.map(drop).map_err(|e| {
         completions.cancel_current(key, lease);
         io_error(op, &e)

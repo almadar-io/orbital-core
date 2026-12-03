@@ -46,7 +46,10 @@ impl Workers {
         state.threads += 1;
         drop(state);
         let workers = Arc::clone(self);
-        let started = std::thread::Builder::new().name("os-worker".to_string()).spawn(move || workers.work());
+        let started = super::supervise::spawn("os-worker".to_string(), move || {
+            Arc::clone(&workers).work();
+            super::supervise::Exit::Done
+        }, super::supervise::host_unhealthy);
         if let Err(error) = started {
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.threads -= 1;
@@ -181,6 +184,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(workers.threads(), 1, "a job every 20 ms keeps one worker, the burst's others end");
+    }
+
+    // P-058 step 11 W8: a worker is started through `supervise`, so it is in the supervision table while it runs.
+    #[test]
+    fn a_worker_runs_as_a_supervised_thread() {
+        let workers = Workers::new(Duration::from_secs(5));
+        let (tx, rx) = mpsc::channel();
+        workers.submit(move || tx.send(super::super::supervise::thread_named("os-worker").is_some()).unwrap()).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 
     #[test]

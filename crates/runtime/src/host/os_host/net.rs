@@ -530,16 +530,18 @@ pub(super) fn listen(
     let id = socks.insert(SockEntry::Listener(listener));
     let (owned_key, owned_site) = (key.to_string(), site.clone());
     let thread_name = format!("os-listen-{key}");
-    let started = std::thread::Builder::new().name(thread_name.clone()).spawn({
-        let (completions, socks) = (completions.clone(), socks.clone());
+    let gave_up = {
+        let (completions, key, site) = (completions.clone(), owned_key.clone(), owned_site.clone());
         move || {
-            super::supervise::supervise(&thread_name, || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease), || {
-                if completions.claim_current(&owned_key, lease) {
-                    completions.deliver(&owned_key, &owned_site, Err(err(op, OsErrorKind::Crashed, "the listener's accept loop crashed too often and was given up on")));
-                }
-            });
+            if completions.claim_current(&key, lease) {
+                completions.deliver(&key, &site, Err(err(op, OsErrorKind::Crashed, "the listener's accept loop crashed too often and was given up on")));
+            }
         }
-    });
+    };
+    let started = super::supervise::spawn(thread_name, {
+        let (completions, socks) = (completions.clone(), socks.clone());
+        move || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease)
+    }, gave_up);
     if let Err(e) = started {
         completions.cancel_current(key, lease);
         socks.remove(id);

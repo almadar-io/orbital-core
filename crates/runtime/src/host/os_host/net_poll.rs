@@ -48,13 +48,8 @@ impl NetPoll {
         });
         let running = Arc::clone(&shared);
         let mut events = Events::with_capacity(256);
-        std::thread::Builder::new()
-            .name(name.clone())
-            .spawn(move || {
-                let heard_by = Arc::clone(&running);
-                supervise::supervise(&name, || running.run(&mut poll, &mut events), || heard_by.give_up());
-            })
-            .ok()?;
+        let heard_by = Arc::clone(&running);
+        supervise::spawn(name, move || running.run(&mut poll, &mut events), move || heard_by.give_up()).ok()?;
         Some(shared)
     }
 
