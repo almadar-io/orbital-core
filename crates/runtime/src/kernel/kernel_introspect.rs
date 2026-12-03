@@ -152,11 +152,6 @@ impl KernelIntrospect for StepKernel {
 }
 
 impl StepKernel {
-    /// `kernel/commit`: `kernel/step`'s request, the step kept.
-    pub(super) fn commit(&self, guest: &Value, request: &Value) -> Result<Value, String> {
-        self.stepped(guest, request, true)
-    }
-
     fn stepped(&self, guest: &Value, request: &Value, committing: bool) -> Result<Value, String> {
         (self.prepared(guest, request, committing)?.run)()
     }

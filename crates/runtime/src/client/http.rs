@@ -3,7 +3,7 @@
 //! The blocking HTTP transport a client renderer posts events through
 //! (`SyncServerBridge`, feature `client-http`). All server-side effects (fetch,
 //! persist, call-service) are delegated through it.
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+#[cfg(feature = "client-http")]
 use orbital_core_base::json_value::from_json_str;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
