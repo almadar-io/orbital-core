@@ -231,7 +231,9 @@ pub fn relation_target_entities(defs: &EntityDefinitions, entity_type: &str) -> 
 /// Walk a `render-ui` pattern tree: every node whose pattern declares a `@fieldsContract` and lists
 /// relation-typed fields among its `fields` / `columns` gets `relationsData: { <field>: [{ value, label }] }`
 /// read from the relation's target entity (label: the relation's declared `display` field, the record id when
-/// it declares none or the row has no value there). Authored `relationsData` is kept.
+/// it declares none or the row has no value there). Authored `relationsData` is kept. A node's
+/// `relationScopes: { <field>: <target field> }` stamps each of that field's options with `scope`, the target
+/// row's value there (a row without one gets none), for the node's `relationOptions` to read.
 /// A target table the source cannot list gives that field no options (the select renders empty); a source
 /// still waiting on its host also lands here, and the caller discards the suspended step.
 pub fn inject_relation_options(
@@ -267,6 +269,7 @@ fn visit(source: &dyn EntitySource, targets: &HashMap<String, RelationTarget>, n
             Some(Value::Array(entries)) => entries.clone(),
             _ => Vec::new().into(),
         };
+        let scopes = map.get("relationScopes").cloned();
         let mut data: ValueMap = ValueMap::default();
         for entry in &entries {
             let Some(name) = field_name(entry) else {
@@ -292,10 +295,15 @@ fn visit(source: &dyn EntitySource, targets: &HashMap<String, RelationTarget>, n
                         .as_deref()
                         .and_then(text)
                         .unwrap_or_else(|| id.clone());
-                    Value::object(ValueMap::from_iter([
+                    let mut option = ValueMap::from_iter([
                         ("value".into(), Value::String(id.into())),
                         ("label".into(), Value::String(label.into())),
-                    ]))
+                    ]);
+                    let scope_field = scopes.as_ref().and_then(|s| s.get_path(&name)).and_then(Value::as_str).map(str::to_string);
+                    if let Some(scope) = scope_field.as_deref().and_then(text) {
+                        option.insert("scope".into(), Value::String(scope.into()));
+                    }
+                    Value::object(option)
                 })
                 .collect();
             data.insert(name.into(), Value::Array(options));

@@ -340,3 +340,57 @@ fn control_a_form_field_the_entity_does_not_declare_stays_as_written() {
     let render = serde_json::to_value(response.client_effects()[0].clone()).unwrap();
     assert_eq!(render[2]["fields"][1], "notAField", "{render}");
 }
+
+fn scoped_open(form: Json) -> Json {
+    let schema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [
+            { "name": "StaffOrbital",
+              "entity": { "name": "Staff", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }, { "name": "team", "type": "string" }] },
+              "traits": [] },
+            { "name": "TaskOrbital",
+              "entity": { "name": "Task", "persistence": "persistent", "fields": [
+                  { "name": "id", "type": "string" }, { "name": "team", "type": "string" },
+                  { "name": "assignee", "type": "relation", "relation": { "entity": "Staff", "cardinality": "one", "display": "name" } }
+              ] },
+              "traits": [{
+                  "name": "editor", "linkedEntity": "Task",
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN",
+                          "effects": [["render-ui", "modal", form]]}]
+                  }
+              }] }
+        ]
+    }))
+    .unwrap();
+    let server = EmbeddedServer::new(schema).unwrap();
+    let store = Store::from([(
+        "Staff".to_string(),
+        vec![
+            json!({ "id": "s1", "name": "Ada", "team": "red" }),
+            json!({ "id": "s2", "name": "Grace" }),
+        ],
+    )]);
+    let request = EventRequest { event: "OPEN".to_string(), target_trait: Some("editor".to_string()), ..Default::default() };
+    let response = drive(&server, "TaskOrbital", request, &store);
+    serde_json::to_value(response.client_effects()[0].clone()).unwrap()
+}
+
+#[test]
+fn a_form_naming_a_relation_scope_gets_each_option_stamped_with_that_field_of_its_row() {
+    let render = scoped_open(json!({ "type": "form-section", "mode": "create", "fields": ["team", "assignee"], "relationScopes": { "assignee": "team" } }));
+    assert_eq!(render[2]["relationsData"]["assignee"][0], json!({ "value": "s1", "label": "Ada", "scope": "red" }));
+}
+
+#[test]
+fn control_a_form_without_relation_scopes_gets_plain_value_and_label_options() {
+    let render = scoped_open(json!({ "type": "form-section", "mode": "create", "fields": ["team", "assignee"] }));
+    assert_eq!(render[2]["relationsData"]["assignee"][0], json!({ "value": "s1", "label": "Ada" }));
+}
+
+#[test]
+fn edge_a_row_without_the_scoped_field_gets_no_scope_never_an_empty_one() {
+    let render = scoped_open(json!({ "type": "form-section", "mode": "create", "fields": ["team", "assignee"], "relationScopes": { "assignee": "team" } }));
+    assert_eq!(render[2]["relationsData"]["assignee"][1], json!({ "value": "s2", "label": "Grace" }));
+}
