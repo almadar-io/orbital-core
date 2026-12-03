@@ -316,6 +316,7 @@ impl StepKernel {
         let kernel = step_kernel;
         let host = step_host;
         let in_leg_host = host.clone();
+        let held = held_run.clone();
         let run = move || {
             let sent = kernel.run_entry(move |process| {
                 let _session = session.as_deref().map(|name| process.enter_session(name));
@@ -335,6 +336,7 @@ impl StepKernel {
                     tick: tick.as_deref(),
                     emitter: emitter.as_deref(),
                     leg: leg.as_deref(),
+                    held: held.as_deref(),
                     commit,
                     trait_name: &trait_name,
                     entity_id: entity_id.as_deref(),
@@ -407,7 +409,7 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn tick_pass(&self) -> Result<crate::resumable::DispatchOutcomes, String> {
         Ok(Vec::new())
     }
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>) -> Result<crate::resumable::DispatchOutcomes, String> {
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<crate::resumable::DispatchOutcomes, String> {
         self.owner()?.step_self_run(trait_name, row, event, payload, tick)
     }
 }
@@ -440,6 +442,8 @@ pub(super) struct IsolatedStep<'a> {
     /// The open server leg this step commits into (`program/dispatch { lolo: "begin" }`): the step runs in the leg's
     /// session, its writes stay and its outcome joins the leg's.
     leg: Option<&'a str>,
+    /// The held completion of the leg this step runs as (`run`, which settle handed it).
+    held: Option<&'a str>,
     /// The step's writes and moves stay (`commit: true`, or a `leg`): nothing is restored after it.
     commit: bool,
     /// The trait whose emit this delivery carries: a refused `per` key is answered to it as `DELIVERY_REJECTED`, as a
@@ -702,7 +706,7 @@ impl crate::kernel::Turn<'_> {
             (Some(host), tick) => {
                 let _host_answers = self.answer_now(Arc::new(|_: &crate::resumable::IoRequest| None));
                 host
-                .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg)
+                .step(input.trait_name, if tick.is_some() { Some(row) } else { entity_id }, event, input.payload, tick, input.leg, input.held)
                 .and_then(|outcomes| {
                     outcomes
                         .into_iter()

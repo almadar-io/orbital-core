@@ -22,9 +22,9 @@ pub type StreamEvents = dyn Fn(Option<&CallSite>, Value) + Send + Sync;
 /// it; a host that serves the op as the asking viewer captures that viewer when it builds the work.
 pub type SubstrateWork = Box<dyn FnOnce() -> Result<Value, SubstrateFailure> + Send>;
 
-/// Builds the [`SubstrateWork`] of a deferred op from its name, its arguments, who asked for it, and the route mount
-/// lineage the ask was made in (EXEC-SEED-7): a dispatch the work runs is begun in that lineage, as that asker.
-pub type SubstrateLater = dyn Fn(&str, &[Value], &crate::resumable::Asker, Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> SubstrateWork + Send + Sync;
+/// Builds the [`SubstrateWork`] of a deferred op from its name, its arguments and who asked for it (its session, tab and
+/// route mount, EXEC-SEED-7): a dispatch the work runs is begun as that asker, in that lineage.
+pub type SubstrateLater = dyn Fn(&str, &[Value], &crate::resumable::Asker) -> SubstrateWork + Send + Sync;
 
 /// The source of one substrate stream, polled off the asking thread.
 pub type SubstrateSource = Box<dyn FnMut() -> crate::os_host::completion::StreamPoll + Send>;
@@ -138,7 +138,7 @@ impl NativeHost {
             }
         }
         let work = match (&self.substrate_later, &self.substrate) {
-            (Some(later), _) => later(op, args, asker, self.handles.completions.lineage_of(key)),
+            (Some(later), _) => later(op, args, asker),
             (None, Some(handler)) => {
                 let (handler, op, args, asker) = (handler.clone(), op.clone(), args.clone(), asker.clone());
                 Box::new(move || handler.run_as(&asker, &op, &args)) as SubstrateWork

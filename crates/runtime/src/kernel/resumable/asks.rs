@@ -314,21 +314,69 @@ impl IoRequest {
 /// The events a `call-service` call site routes its outcome and live messages to.
 /// Who an ask is made for, carried by the ask (P-058 step 11): the session the asking step runs in, or for a program-session
 /// step the viewer it works for (EXEC-FIELD-3). `None` is the program session.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// The kernel's sink adds the tab the asking dispatch serves and the route mount whose work it is (P-058 step 11 W9), so
+/// work a host begins for the ask runs for them without reading its own thread.
+#[derive(Clone, Default)]
 pub struct Asker {
     session: Option<Arc<str>>,
+    client: Option<Arc<str>>,
+    #[cfg(feature = "std")]
+    lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>,
 }
 
 impl Asker {
     pub(crate) fn new(session: Option<Arc<str>>) -> Self {
-        Asker { session }
+        Asker { session, ..Asker::default() }
     }
 
     /// The asking session; `None` is the program session.
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }
+
+    /// The tab the asking dispatch serves, when one does.
+    pub fn client(&self) -> Option<&str> {
+        self.client.as_deref()
+    }
+
+    /// The route mount whose work the asking dispatch is (EXEC-SEED-7).
+    #[cfg(feature = "std")]
+    pub fn lineage(&self) -> Option<&Arc<crate::kernel::mount_barrier::MountLineage>> {
+        self.lineage.as_ref()
+    }
+
+    /// This asker for the dispatch serving `client` in the route mount `lineage`.
+    #[cfg(feature = "std")]
+    pub(crate) fn serving(self, client: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> Self {
+        Asker { client: client.map(Arc::from), lineage, ..self }
+    }
 }
+
+impl std::fmt::Debug for Asker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut asker = f.debug_struct("Asker");
+        asker.field("session", &self.session).field("client", &self.client);
+        #[cfg(feature = "std")]
+        asker.field("mounting", &self.lineage.is_some());
+        asker.finish()
+    }
+}
+
+impl PartialEq for Asker {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(feature = "std")]
+        let same_mount = match (&self.lineage, &other.lineage) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        #[cfg(not(feature = "std"))]
+        let same_mount = true;
+        self.session == other.session && self.client == other.client && same_mount
+    }
+}
+
+impl Eq for Asker {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CallRoutes {

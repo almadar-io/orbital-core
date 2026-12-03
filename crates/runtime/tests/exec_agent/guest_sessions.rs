@@ -2942,7 +2942,7 @@ mod hosted_step {
         fn drive_by_lolo(&self) -> Result<(), String> {
             Ok(())
         }
-        fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>) -> Result<DispatchOutcomes, String> {
+        fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<DispatchOutcomes, String> {
             let mut progress = self.kernel.host_turn(None).start_isolated_step(trait_name, row, event, payload, tick).map_err(|e| format!("{e:?}"))?;
             loop {
                 match progress {

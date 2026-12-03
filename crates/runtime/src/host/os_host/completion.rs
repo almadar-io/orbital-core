@@ -48,11 +48,6 @@ pub trait OsCompletionSink: Send + Sync {
     /// owners' too (EXEC-CONC-12).
     fn attached(self: Arc<Self>) {}
 
-    /// The route mount lineage the deferred ask `key` was made in (EXEC-SEED-7): the work it runs is begun in it too.
-    fn lineage_of(&self, _key: &str) -> Option<Arc<crate::kernel::mount_barrier::MountLineage>> {
-        None
-    }
-
     fn message(&self, site: &CallSite, key: &str, event: Value) {
         let routed = CallSite {
             emit: CallRoutes {
@@ -109,11 +104,6 @@ impl Completions {
 
     pub fn sink(&self) -> Option<Arc<dyn OsCompletionSink>> {
         self.sink.lock().clone()
-    }
-
-    /// The route mount lineage the deferred ask `key` was made in, as the installed sink booked it.
-    pub fn lineage_of(&self, key: &str) -> Option<Arc<crate::kernel::mount_barrier::MountLineage>> {
-        self.sink().and_then(|sink| sink.lineage_of(key))
     }
 
     pub(super) fn begin_lease(&self, key: &str) -> Option<u64> {
@@ -716,6 +706,16 @@ struct CallerHandle {
     ended: Arc<Ended>,
 }
 
+/// A substrate ask as its host answers it: its asker serving `requester`'s tab in `requester`'s route mount (P-058 step 11
+/// W9), so work the host begins for it runs for them.
+fn serving(request: &IoRequest, requester: &Requester) -> Option<IoRequest> {
+    let IoRequest::Substrate { op, args, key, site, asker } = request else {
+        return None;
+    };
+    let asker = asker.clone().serving(requester.client_id.as_deref(), requester.lineage.clone());
+    Some(IoRequest::Substrate { op: op.clone(), args: args.clone(), key: key.clone(), site: site.clone(), asker })
+}
+
 impl DispatchScope {
     /// Answer `request` with `inner`. A keyed ask that may defer, or that opens a stream, is registered to this
     /// dispatch before it is answered (the watcher may deliver before the answer returns) and released again if the
@@ -727,7 +727,7 @@ impl DispatchScope {
             IoRequest::Substrate { key: Some(key), site: Some(site), .. } => (key, site.emit.on_message.is_some()),
             IoRequest::Guest { key: Some(key), site: Some(_), .. } => (key, false),
             IoRequest::GuestWork { key: Some(key), site: Some(_), .. } => (key, false),
-            _ => return answered_in_place(inner, request),
+            _ => return answered_in_place(inner, serving(request, &self.requester).as_ref().unwrap_or(request)),
         };
         // A store driver's work is awaited by the call of the dispatch that asked it, never by this dispatch's end: its
         // completions run in the frame's mailbox, behind the pass that asked (EXEC-STORE-4).
@@ -739,9 +739,10 @@ impl DispatchScope {
         // Booked before the host answers, so work the host starts for the ask is begun in the asker's lineage.
         let requester = self.requester_of_ask(key, frame.clone());
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
+        let served = serving(request, &requester);
         let previous = self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
         let rebooked = previous.is_some();
-        let answered = answered_in_place(inner, request);
+        let answered = answered_in_place(inner, served.as_ref().unwrap_or(request));
         let open = match &answered {
             IoAnswer::ServiceDeferred => true,
             IoAnswer::Os(Ok(_)) => stream,
@@ -1223,10 +1224,6 @@ impl OsCompletionSink for KernelCompletionSink {
         }
     }
 
-    fn lineage_of(&self, key: &str) -> Option<Arc<crate::kernel::mount_barrier::MountLineage>> {
-        self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.lineage.clone())
-    }
-
     fn complete(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
         self.to_owner(site, key, crate::kernel::owners::CompletionKind::Complete(outcome));
     }
@@ -1567,6 +1564,45 @@ mod tests {
 
     fn asked(sink: &KernelCompletionSink, key: &str) -> bool {
         sink.owners.lock().get(key).is_none_or(|owner| *owner.over.lock())
+    }
+
+    fn program_dispatch_ask(key: Option<&str>) -> IoRequest {
+        let site = key.map(|_| CallSite { emit: CallRoutes { success: Some("DONE".to_string()), ..CallRoutes::default() }, ..rows_site() });
+        IoRequest::Substrate { op: "program/dispatch".to_string(), args: Vec::new(), key: key.map(str::to_string), site, asker: crate::resumable::Asker::default() }
+    }
+
+    fn asker_the_host_saw(scope: &DispatchScope, request: &IoRequest) -> crate::resumable::Asker {
+        let seen = std::sync::Mutex::new(None);
+        scope.answer(&|request| {
+            if let IoRequest::Substrate { asker, .. } = request {
+                *seen.lock().unwrap() = Some(asker.clone());
+            }
+            IoAnswer::ServiceDeferred
+        }, request);
+        seen.into_inner().unwrap().expect("the host was asked")
+    }
+
+    // P-058 step 11 W9: the host answering a substrate ask is told, on the ask, the tab and route mount of the dispatch
+    // that asked, so work it begins for the ask runs for them without reading its own thread.
+    #[test]
+    fn a_substrate_ask_carries_the_asking_dispatchs_tab_and_mount_to_its_host() {
+        let (sink, _kernel) = served_sink();
+        let lineage = Arc::new(crate::kernel::mount_barrier::MountLineage::default());
+        let scope = sink.begin_dispatch_in(Some("tab-a"), Some(lineage.clone()));
+        for request in [program_dispatch_ask(None), program_dispatch_ask(Some("k-1"))] {
+            let asker = asker_the_host_saw(&scope, &request);
+            assert_eq!(asker.client(), Some("tab-a"), "{request:?}");
+            assert!(asker.lineage().is_some_and(|seen| Arc::ptr_eq(seen, &lineage)), "{request:?}");
+        }
+    }
+
+    // Control: an ask from a dispatch serving no tab outside any route mount carries neither.
+    #[test]
+    fn control_a_substrate_ask_from_a_dispatch_with_no_tab_carries_none() {
+        let (sink, _kernel) = served_sink();
+        let scope = sink.begin_dispatch_in(None, None);
+        let asker = asker_the_host_saw(&scope, &program_dispatch_ask(None));
+        assert_eq!((asker.client(), asker.lineage().is_some()), (None, false));
     }
 
     // EXEC-STORE-4: a store frame's ask books no gate on the dispatch that asked it: its completion waits in the frame's

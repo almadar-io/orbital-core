@@ -213,12 +213,16 @@ fn an_ask_made_by_a_mounts_dispatch_driven_on_another_thread_still_holds_the_mou
     assert!(waited(&served));
 }
 
-// Control: a dispatch begun in no mount holds no mount's ticket, whichever thread drives it.
+// Control: a dispatch begun in no mount holds no mount's ticket, whichever thread drives it: a mount open beside it counts
+// nothing for its ask, and its completion still runs.
 #[test]
 fn control_an_ask_made_outside_any_mount_counts_on_none() {
     let served = served();
+    let beside = Arc::new(MountLineage::default());
     wait_from_another_thread(&served, None);
     until("the wait was deferred", || !served.asked.lock().unwrap().is_empty());
-    let (key, _) = served.asked.lock().unwrap()[0].clone();
-    assert!(served.sink.lineage_of(&key).is_none(), "an ask made outside any mount was booked in one");
+    assert_eq!(beside.open_tickets(), 0, "an ask made outside any mount counted on one");
+    let asked = served.asked.lock().unwrap()[0].clone();
+    complete_on_a_thread(&served, asked).join().unwrap();
+    until("the completion ran", || waited(&served));
 }

@@ -171,7 +171,7 @@ fn go_following(
         )
         .with_substrate_later(Some({
             let gate = gate.clone();
-            Arc::new(move |_: &str, _: &[Value], _: &orbital_core_runtime::resumable::Asker, _: Option<std::sync::Arc<orbital_core_runtime::kernel::mount_barrier::MountLineage>>| {
+            Arc::new(move |_: &str, _: &[Value], _: &orbital_core_runtime::resumable::Asker| {
                 *gate.asked.lock() += 1;
                 let gate = gate.clone();
                 Box::new(move || {
