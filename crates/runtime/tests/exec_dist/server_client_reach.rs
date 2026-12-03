@@ -355,7 +355,7 @@ fn control_an_empty_mount_naming_no_route_is_not_a_route_only_leg() {
 // tick runs on the host only, so its emit is not.
 #[test]
 fn control_a_server_awaited_traits_own_tick_emit_is_admitted() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let admitted = finish(&server, request(Some("Meter"), "SAMPLE"));
     assert_eq!(code(&admitted), None, "{admitted:?}");
     assert_eq!(field(&admitted, "Meter", "went"), json!("sampled"));
@@ -363,7 +363,7 @@ fn control_a_server_awaited_traits_own_tick_emit_is_admitted() {
 
 #[test]
 fn attack_a_background_ticks_emit_is_refused() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = served();
     let refused = finish(&server, request(Some("Meter"), "LATE"));
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
 }

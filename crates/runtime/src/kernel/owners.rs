@@ -540,7 +540,7 @@ impl OwnerMessage {
         self.recorded(id).point()
     }
 
-    /// This message as the process `id` records it (G-CROSS-981): the one source of its schedule point.
+    /// This message as the process `id` records it (G-CROSS-993): the one source of its schedule point.
     fn recorded(&self, id: &ProcessId) -> super::process::RecordedEntry {
         let named = |message: &'static str, trait_name: &str, event: Option<&str>, tick: Option<&str>| super::process::RecordedEntry {
             trait_name: Some(trait_name.to_string()),

@@ -192,6 +192,12 @@ impl RuntimeKernel {
         trait_def.dispatch_mode(None, &orbital_core_base::runs_on::Residence::none())
     }
 
+    /// Whether the registered trait `trait_name`'s tick `tick` is `[background]`: the host's only, never a browser's.
+    pub fn tick_is_background(&self, trait_name: &str, tick: &str) -> bool {
+        let defs = self.registry.trait_definitions.read();
+        defs.get(trait_name).is_some_and(|def| def.ticks.iter().flatten().any(|t| t.name == tick && t.background))
+    }
+
     /// The dispatch mode of the registered trait `trait_name`; `None` when no such trait is registered.
     pub fn trait_dispatch_mode(&self, trait_name: &str) -> Option<DispatchMode> {
         let def = self

@@ -2523,7 +2523,7 @@ fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
     assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
 }
 
-/// P-058 W12, G-CROSS-987: a ported client revives a session the host ended and posts the leg again, the same posts the
+/// P-058 W12, G-CROSS-994: a ported client revives a session the host ended and posts the leg again, the same posts the
 /// blocking client makes (`g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg`).
 #[test]
 fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {

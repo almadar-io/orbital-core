@@ -380,7 +380,7 @@ fn dispatch_of(process: &str) -> RecordedEntry {
     }
 }
 
-// G-CROSS-981: two sessions' dispatches under a one-slot picker that runs free are recorded as their processes' messages,
+// G-CROSS-993: two sessions' dispatches under a one-slot picker that runs free are recorded as their processes' messages,
 // in the order they ran, each with its trait and event, the units it ran and that it did not park: the entries the .lolo
 // kernel replays.
 #[test]
@@ -462,7 +462,7 @@ fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
     schedule.recorded().into_iter().map(|entry| (entry.process, entry.message, entry.event, entry.route)).collect()
 }
 
-// G-CROSS-981 (Track D's ask): a mount's dispatch records the route it opens, so the .lolo kernel replays it as a mount.
+// G-CROSS-993 (Track D's ask): a mount's dispatch records the route it opens, so the .lolo kernel replays it as a mount.
 #[test]
 fn a_route_mounts_dispatch_records_its_route() {
     assert_eq!(recorded_mount(Some("/home"), false), [("session:a".to_string(), "dispatch", None, Some("/home".to_string()))]);
@@ -474,7 +474,7 @@ fn control_a_mount_with_no_route_records_none() {
     assert_eq!(recorded_mount(None, false), [("session:a".to_string(), "dispatch", None, None)]);
 }
 
-// G-CROSS-981 (Track D's ask): a route a trait listens on records its announce as `$MOUNT`, then its seeds.
+// G-CROSS-993 (Track D's ask): a route a trait listens on records its announce as `$MOUNT`, then its seeds.
 #[test]
 fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
     let home = Some("/home".to_string());

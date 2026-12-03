@@ -1203,7 +1203,8 @@ impl crate::kernel::Turn<'_> {
     /// Whether a dispatch to `trait_name` from this thread is the program acting, and whether it continues a
     /// program-session step an asker asked for.
     pub(in crate::kernel) fn program_session_step(&self, trait_name: &str) -> (bool, bool) {
-        // EXEC-FIELD-1: the signed-out program session's own dispatch to one of its `boot` traits is the program acting.
+        // EXEC-FIELD-1: the signed-out program session's own dispatch or mount of one of its `boot` traits is the program
+        // acting.
         // A viewer session's dispatch, or a signed-in program session's own, stays a viewer step.
         let in_program_session = !self.effect_executor.environment().is_client() && self.thread_session().is_none() && self.program_wide(trait_name);
         let program_acting = in_program_session && self.thread_asker().is_none() && self.session_identity().is_none();
@@ -1461,21 +1462,11 @@ impl crate::kernel::Turn<'_> {
                 log: None,
                 lifecycle_targets: targets.clone(),
                 tick: None,
-                program: self.program_acting(&seed.r#trait),
+                // EXEC-FIELD-1: a mount of a `boot` trait in the signed-out program session (a host start) is the program acting.
+                program: self.program_session_step(&seed.r#trait).0,
             });
         }
         self.run_of(plans)
-    }
-
-    /// EXEC-FIELD-1: the signed-out program session's own dispatch or mount of one of its `boot` traits (a host start,
-    /// EXEC-ENDPOINT-3) is the program acting; a viewer session's, a signed-in program session's, or a program-session
-    /// step a viewer asked for (a completion, EXEC-DIST-9) stays a viewer step (EXEC-FIELD-3).
-    fn program_acting(&self, trait_name: &str) -> bool {
-        !self.effect_executor.environment().is_client()
-            && self.thread_session().is_none()
-            && self.thread_asker().is_none()
-            && self.session_identity().is_none()
-            && self.program_wide(trait_name)
     }
 
     pub(super) fn run_of(&self, plans: Vec<SeedPlan>) -> DispatchRun {

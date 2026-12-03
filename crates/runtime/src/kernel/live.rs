@@ -131,16 +131,21 @@ impl LiveStream {
 impl RuntimeKernel {
     /// Open a live stream of `client`, resumed after the frame `since` names (the last the client applied). The client's
     /// window is made on its first stream and kept with its session record, so frames published while it has no stream
-    /// open are sent on the next one; the session's end drops it. `None` for a reserved session id.
+    /// open are sent on the next one; the session's end drops it, and a stream does not overtake an end already asked
+    /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id.
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
         let key = dispatch_scope::table_key(Some(client))?;
+        if self.session_lives.end_asked(client) {
+            self.turn_here().end_session_by_message(client);
+        }
         let session = self.open_session_stream(client);
         let cursor = self.records.write(&key, |record| record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY))).resume(client, since));
         Some(LiveStream { client: client.to_string(), cursor, _session: session })
     }
 
     /// Number `item` as the next frame of every client holding a window that it reaches: addressed to the client, and
-    /// its entity's `@read` admits the identity bound to the client's session. Answers those clients.
+    /// its entity's `@read` admits the identity bound to the client's session. A session whose end is asked holds none,
+    /// though its record is dropped only when the end runs (EXEC-DIST-9). Answers those clients.
     pub fn live_publish(&self, item: &LiveBroadcastItem) -> Vec<String> {
         let mut holders = Vec::new();
         self.records.each(|key, record| {
@@ -148,7 +153,7 @@ impl RuntimeKernel {
                 holders.push(viewer.as_str().to_string());
             }
         });
-        holders.retain(|client| self.live_reaches(item, client) && self.live_admit(client, item.clone()));
+        holders.retain(|client| !self.session_lives.end_asked(client) &&self.live_reaches(item, client) && self.live_admit(client, item.clone()));
         holders
     }
 

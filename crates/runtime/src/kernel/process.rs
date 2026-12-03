@@ -40,7 +40,7 @@ impl ProcessId {
     }
 }
 
-/// One message a process started, as the `.lolo` kernel replays it (G-CROSS-981): the recorded-schedule format of the
+/// One message a process started, as the `.lolo` kernel replays it (G-CROSS-993): the recorded-schedule format of the
 /// host twins (`twin.schema.json`, `recordedEntry`). The message's schedule point is spelled from it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

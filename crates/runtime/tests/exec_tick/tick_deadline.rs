@@ -335,6 +335,18 @@ fn a_sessions_row_fires_once_at_its_instant() {
     assert!(run_tick_outcomes(&kernel, "askingStateTimeout").is_empty());
 }
 
+/// Edge: a freed session's armed row is dropped, never fired into a session that ended (EXEC-DIST-9).
+#[test]
+fn a_freed_sessions_deadline_is_dropped() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = kernel(Arc::clone(&clock));
+    arm_in(&kernel, "ana", 500);
+    kernel.free_session("ana");
+    assert_eq!(kernel.next_deadline_ms(), None);
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert!(due(&kernel).is_empty());
+}
+
 fn failed_instants(kernel: &RuntimeKernel) -> u64 {
     let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
     tables.as_array().unwrap().iter().find(|t| t["table"] == "deadlineInstantsFailed").unwrap()["entries"].as_f64().unwrap() as u64

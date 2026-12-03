@@ -199,11 +199,13 @@ impl Completions {
         delivering || self.handing.lock().contains_key(key)
     }
 
-    /// The keys of every open call, sorted: completions still wanted (streams, pending deferred answers) and claimed
-    /// completions whose delivery has not finished.
+    /// The keys of every open call, sorted: completions still wanted (streams, pending deferred answers), claimed
+    /// completions whose delivery has not finished, and stream items still being handed, open until their dispatch has
+    /// run even when it closed the stream (G-ORBITAL-CORE-157).
     pub fn live_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self.live.lock().keys().cloned().collect();
         keys.extend(self.delivering.lock().keys().cloned());
+        keys.extend(self.handing.lock().keys().cloned());
         keys.sort();
         keys.dedup();
         keys
@@ -293,11 +295,11 @@ impl Completions {
         }
         live.remove(key);
         let mut delivering = self.delivering.lock();
-        let leases = delivering.entry(key.to_string()).or_default();
-        if !leases.is_empty() {
-            tracing::debug!(key, delivering = leases.len(), "completion:key-already-delivering");
+        let count = delivering.entry(key.to_string()).or_default();
+        if *count > 0 {
+            tracing::debug!(key, delivering = *count, "completion:key-already-delivering");
         }
-        leases.push(lease);
+        *count += 1;
         true
     }
 
@@ -3436,5 +3438,32 @@ mod tests {
             kernel.dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
         }, |_| {});
         assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
+    }
+
+    #[test]
+    fn a_stream_message_being_delivered_keeps_its_key_open_after_its_dispatch_closes_the_stream() {
+        // G-ORBITAL-CORE-157: an HTTP client closes its connection inside the read's dispatch, then answers.
+        struct Closer {
+            completions: std::sync::Weak<Completions>,
+            seen_after_close: Mutex<Vec<Vec<String>>>,
+        }
+        impl OsCompletionSink for Closer {
+            fn complete(&self, _: &CallSite, key: &str, _: Result<Value, OsError>) {
+                let completions = self.completions.upgrade().expect("completions");
+                completions.cancel(key);
+                self.seen_after_close.lock().push(completions.live_keys());
+            }
+        }
+        let completions = Arc::new(Completions::default());
+        let closer = Arc::new(Closer { completions: Arc::downgrade(&completions), seen_after_close: Mutex::new(Vec::new()) });
+        completions.set_sink(closer.clone());
+        let lease = completions.begin_lease("read").expect("read opens");
+        assert!(completions.message("read", lease, &site(Some("OK"), None), Value::Null, Taken::unawaited()));
+        assert_eq!(*closer.seen_after_close.lock(), vec![vec!["read".to_string()]], "the message's dispatch is still an open call");
+        assert!(completions.live_keys().is_empty(), "once its dispatch has run, the closed stream is no open call");
+        assert!(
+            !completions.message("read", lease, &site(Some("OK"), None), Value::Null, Taken::unawaited()),
+            "a closed stream takes no message"
+        );
     }
 }

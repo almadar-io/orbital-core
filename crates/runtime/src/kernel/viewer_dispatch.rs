@@ -28,9 +28,9 @@ pub struct ViewerDispatch {
     pub(crate) start: DispatchStart,
     /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
     pub(crate) target: Option<(String, String)>,
-    /// The `(trait, event)` the dispatch starts with, when it starts with one: recorded with its message (G-CROSS-981).
+    /// The `(trait, event)` the dispatch starts with, when it starts with one: recorded with its message (G-CROSS-993).
     pub(crate) named: Option<(String, String)>,
-    /// The route a mount's dispatch opens, when it is one: recorded with its message (G-CROSS-981).
+    /// The route a mount's dispatch opens, when it is one: recorded with its message (G-CROSS-993).
     pub(crate) route: Option<String>,
     /// Whether it is that mount's announce of the route's `$MOUNT`, recorded as that event; else its seeds.
     pub(crate) announces: bool,

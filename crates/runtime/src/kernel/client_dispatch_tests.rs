@@ -2791,7 +2791,7 @@ fn control_a_viewer_sessions_mount_of_a_boot_trait_is_not_a_program_step() {
 fn control_a_signed_in_program_sessions_boot_mount_keeps_its_viewer() {
     let (kernel, cache) = boot_init_kernel();
     let seeds = kernel.boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
-    kernel.bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
+    kernel.host_turn(None).bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
     kernel.dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
     assert!(cache.find("Invite", "i-boot").unwrap().is_none(), "a signed-in program session acts as its viewer");
 }
