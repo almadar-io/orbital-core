@@ -177,10 +177,6 @@ impl RuntimeKernel {
         }
     }
 
-    pub(crate) fn finish_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, driven: Result<DispatchOutcomes, DispatchError>) {
-        self.turn_here().finish_driver_pass(call, driven)
-    }
-
 
     pub(crate) fn seed_landed(&self, ask: &StoreAsk, answer: &IoAnswer, origin: &str) {
         if let Some(ensure) = &ask.ensure {
@@ -737,11 +733,11 @@ impl crate::kernel::Turn<'_> {
     /// The first pass of a store ask's driver, run as its frame's message on the row kernel the frame's key chose, under
     /// that kernel: driven to its end with the host's answers, then the call lands with the driver's reply, parks
     /// on the work it booked, or fails.
-    pub(crate) fn run_driver_pass(&self, pass: crate::kernel::store_park::DriverPass, runner: &dyn crate::kernel::owners::OwnerRunner) {
+    pub(crate) fn run_driver_pass(&self, pass: crate::kernel::store_park::DriverPass, runner: &std::sync::Arc<dyn crate::kernel::owners::OwnerRunner>) {
         let crate::kernel::store_park::DriverPass { driver, call } = pass;
         match self.admit_entry().map_err(DispatchError::from).and_then(|()| self.drive_entry(driver)) {
             Err(error) => self.finish_driver_pass(&call, Err(error)),
-            Ok(progress) => runner.drive_store_pass(self.kernel(), progress, crate::kernel::owners::PassCall(call)),
+            Ok(progress) => self.kernel().drive_store_pass(runner, progress, call),
         }
     }
 

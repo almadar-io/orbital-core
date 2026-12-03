@@ -833,106 +833,24 @@ impl DispatchScope {
     }
 }
 
-/// What a cascade's yielded turn keeps for the rest of it (P5-1b): the dispatch's scope, so the completions of its keyed
-/// asks stay postponed until the whole cascade ends, and what its end reports. Dropped unrun, it reports the dispatch
-/// ended with an error to whoever waits.
-struct HeldTurn {
+/// A dispatch's scope as the kernel holds it across its turns (P5-1b): the keyed asks it books stay postponed until the
+/// whole cascade ends, and its asks are answered with the sink's answerer.
+struct SinkScope {
     scope: DispatchScope,
-    end: Option<TurnReport>,
-    kernel: std::sync::Weak<RuntimeKernel>,
-    done: Arc<CompletionDone>,
+    answer: Arc<CompletionAnswerer>,
 }
 
-/// Who hears how a cascade a scheduler turn drove ended.
-enum TurnReport {
-    /// An owner's message: reported as a completion's dispatch is.
-    Owned { site: CallSite, event: String },
-    /// A store driver's pass: its call lands, parks or fails.
-    StorePass(crate::kernel::owners::PassCall),
-    /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits for the result.
-    Viewer(Box<ViewerTurn>),
-    /// A unit another owner called this kernel for, driven through bounded turns (P-058 L2).
-    Called(Box<CalledEnd>),
-    /// A host's answer's route, driven through bounded turns (P-058 L3).
-    Completion(Box<CompletionEnd>),
-}
-
-/// What a called unit's turns keep for its end: its caller, answered with what the unit did.
-struct CalledEnd {
-    answer: crate::kernel::owners::CalledAnswer,
-}
-
-/// What a completion's turns keep for its end: its route and who asked, and what is held until it has run (the asking
-/// lineage's ticket, a store frame's booked work).
-struct CompletionEnd {
-    site: CallSite,
-    key: String,
-    route: crate::kernel::owners::RouteRun,
-    requester: Arc<Requester>,
-    _ticket: Option<LineageTicket>,
-    _work: Option<crate::kernel::store_park::BookedWork>,
-}
-
-/// What a viewer's dispatch keeps across its turns: where its result goes, and the thread state each turn runs in.
-struct ViewerTurn {
-    reply: crate::kernel::viewer_dispatch::ViewerReplyTo,
-    thread: crate::kernel::viewer_dispatch::ViewerThread,
-    /// The route lineage's ticket until the dispatch has ended, however many turns it yields.
-    _ticket: Option<LineageTicket>,
-}
-
-impl HeldTurn {
-    fn what(&self) -> String {
-        self.end.as_ref().map(TurnReport::what).unwrap_or_default()
+impl crate::kernel::process_drive::AskScope for SinkScope {
+    fn answer(&self, _kernel: &RuntimeKernel, request: &IoRequest) -> IoAnswer {
+        self.scope.answer(&*self.answer, request)
     }
 
-    fn frame(&self) -> Option<String> {
-        match &self.end {
-            Some(TurnReport::StorePass(call)) => Some(call.0.key().to_string()),
-            // A store driver's answer runs as its frame's message: its rest goes back to that frame (P-058 L5).
-            Some(TurnReport::Completion(end)) => end.requester.store_frame.clone(),
-            _ => None,
-        }
+    fn enter_thread(&mut self) {
+        self.scope.enter_thread();
     }
 
-    fn viewer_thread(&self) -> Option<crate::kernel::viewer_dispatch::ViewerThread> {
-        match &self.end {
-            Some(TurnReport::Viewer(turn)) => Some(turn.thread.clone()),
-            _ => None,
-        }
-    }
-
-    /// A viewer's dispatch's scope ends before its caller hears the result, as it does when the caller drives it.
-    fn finish(mut self, kernel: &RuntimeKernel, result: Result<DispatchOutcomes, DispatchError>) {
-        match self.end.take() {
-            Some(TurnReport::Viewer(turn)) => {
-                drop(self);
-                turn.reply.send(result);
-            }
-            Some(end) => self.report(Some(kernel), end, result),
-            None => {}
-        }
-    }
-
-    fn report(&self, kernel: Option<&RuntimeKernel>, end: TurnReport, result: Result<DispatchOutcomes, DispatchError>) {
-        match end {
-            TurnReport::Owned { site, event } => (self.done)(&site, &event, &Value::Null, None, result),
-            TurnReport::StorePass(call) => match (kernel, self.kernel.upgrade()) {
-                (Some(kernel), _) => kernel.finish_driver_pass(&call.0, result),
-                (None, Some(program)) => program.finish_driver_pass(&call.0, result),
-                (None, None) => {
-                    if let Err(error) = result {
-                        call.0.end(crate::kernel::call::Down::Crashed(error.to_string()));
-                    }
-                }
-            },
-            TurnReport::Viewer(turn) => turn.reply.send(result),
-            TurnReport::Called(end) => {
-                let CalledEnd { answer } = *end;
-                answer.finish(result);
-            }
-            TurnReport::Completion(end) => (self.done)(&end.site, &end.route.event, &end.route.payload, end.requester.client_id.as_deref(), result),
-        }
+    fn leave_thread(&mut self) {
+        self.scope.leave_thread();
     }
 }
 
@@ -942,32 +860,6 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         .map(|s| s.to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "a panic".to_string())
-}
-
-impl Drop for HeldTurn {
-    fn drop(&mut self) {
-        let Some(end) = self.end.take() else { return };
-        let (why, down) = if std::thread::panicking() {
-            ("a turn of the cascade panicked; the rest of it was dropped", crate::kernel::call::Down::Crashed("a turn of the cascade panicked; the rest of it was dropped".to_string()))
-        } else {
-            let why = "the rest of the cascade was dropped before it ran: its owner's mailbox, its session or its kernel ended";
-            (why, crate::kernel::call::Down::Ended(why.to_string()))
-        };
-        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %end.what(), why, "a yielded cascade ended unrun");
-        self.report(None, end, Err(DispatchError::Down(down)));
-    }
-}
-
-impl TurnReport {
-    fn what(&self) -> String {
-        match self {
-            TurnReport::Owned { site, event } => format!("{}:{event}", site.trait_name),
-            TurnReport::StorePass(call) => format!("store-pass:{}", call.0.key()),
-            TurnReport::Viewer(turn) => format!("viewer:{}", turn.thread.context.session().or(turn.thread.context.asker().map(|asker| &**asker)).unwrap_or("program")),
-            TurnReport::Called(end) => format!("called:{}", end.answer.what()),
-            TurnReport::Completion(end) => format!("completion:{}:{}", end.site.trait_name, end.route.event),
-        }
-    }
 }
 
 impl Drop for DispatchScope {
@@ -1261,101 +1153,30 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
         self.calling_thread.then_some(&self.here)
     }
 
-    /// A message an owner was sent runs as the program session's own work: its keyed asks are booked as a completion's
-    /// are, and what it did is reported as a completion's is.
-    fn run_owned(&self, kernel: &RuntimeKernel, first: (&str, &str, &str), progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {
-        let (trait_name, row, event) = first;
-        let site = CallSite {
-            orbital: None,
-            trait_name: trait_name.to_string(),
-            follow_on: true,
-            entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
-            emit: crate::resumable::CallRoutes::default(),
+    /// A message's cascade or a store driver's pass is the program's own work: its keyed asks are booked as a completion's
+    /// are. A called unit's asks are the caller's when its host opened a scope for the caller's dispatch; with none (a bare
+    /// kernel dispatch), they are the program's own work too. A viewer's dispatch is scoped to its tab and route mount.
+    fn scope(&self, of: crate::kernel::process_drive::AskScopeOf<'_>) -> Box<dyn crate::kernel::process_drive::AskScope> {
+        use crate::kernel::process_drive::AskScopeOf;
+        let scope = match of {
+            AskScopeOf::Program => self.scope(Arc::new(Requester::default())),
+            AskScopeOf::Caller(caller) => match caller.and_then(|handle| handle.downcast_ref::<CallerHandle>()) {
+                Some(caller) => self.borrowed(caller),
+                None => self.scope(Arc::new(Requester::default())),
+            },
+            AskScopeOf::Viewer { client_id, lineage } => self.begin_dispatch_in(client_id, lineage),
         };
-        self.turn(kernel, progress, self.held_turn(TurnReport::Owned { site, event: event.to_string() }));
+        Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) })
     }
 
-    /// A store driver's pass is driven for one turn of its frame and ends there, or goes on as the frame's next turn.
-    fn drive_store_pass(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, call: crate::kernel::owners::PassCall) {
-        self.turn(kernel, progress, self.held_turn(TurnReport::StorePass(call)));
-    }
-
-    /// The next turn of a cascade one of this sink's turns yielded: resumed where it yielded, in its own scope.
-    fn continue_turn(&self, kernel: &RuntimeKernel, turn: crate::kernel::owners::YieldedTurn) {
-        let crate::kernel::owners::YieldedTurn { continuation, held, .. } = turn;
-        let Ok(held) = held.downcast::<HeldTurn>() else {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a yielded cascade this sink did not drive was dropped");
-            return;
-        };
-        let mut held = *held;
-        let _viewer = held.viewer_thread().zip(self.kernel.upgrade()).map(|(thread, program)| program.enter_viewer_thread(&thread));
-        let _requester = match &held.end {
-            Some(TurnReport::Completion(end)) => Some(kernel.enter_context(&end.requester.context)),
-            _ => None,
-        };
-        held.scope.enter_thread();
-        if let Some(TurnReport::Completion(end)) = held.end.as_mut() {
-            kernel.route_resumed(&end.site, &mut end.route);
-        }
-        let resumed = kernel.resume(continuation, Vec::new());
-        match resumed {
-            Err(error) => self.end_turn(kernel, held, Err(error)),
-            Ok(progress) => self.turn(kernel, progress, held),
-        }
-    }
-
-    /// A viewer's dispatch sent to its session's owner (P5-3), started and driven as the host's request thread drove it:
-    /// in the viewer's thread state, in a scope for the viewer's tab and route mount, its asks answered with this sink's
-    /// answerer, one bounded turn at a time.
-    fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo) {
-        let program = self.kernel.upgrade();
-        let entered = match &program {
-            Some(program) => program.viewer_turn(&thread),
-            None => kernel.turn_here(),
-        };
-        let crate::kernel::viewer_dispatch::ViewerDispatch { client_id, lineage, start, .. } = dispatch;
-        let ticket = lineage.as_ref().map(|lineage| lineage.ticket());
-        let scope = self.begin_dispatch_in(client_id.as_deref(), lineage);
-        let held = HeldTurn { scope, end: Some(TurnReport::Viewer(Box::new(ViewerTurn { reply, thread, _ticket: ticket }))), kernel: self.kernel.clone(), done: Arc::clone(&self.done) };
-        match start(&entered) {
-            Err(error) => held.finish(kernel, Err(error)),
-            Ok(progress) => self.turn(kernel, progress, held),
-        }
+    fn report(&self, site: &CallSite, event: &str, payload: &Value, client_id: Option<&str>, result: Result<DispatchOutcomes, DispatchError>) {
+        (self.done)(site, event, payload, client_id, result);
     }
 
     fn run_completion(&self, _kernel: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _postponed: bool) {
         let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt } = completion;
         let _receipt = receipt;
         self.run_kind(&site, &key, kind);
-    }
-
-    /// The dispatch that deferred `key` has not ended, or a dispatch parked on it is still parked.
-    fn run_store_pass(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>) -> Result<DispatchOutcomes, DispatchError> {
-        let scope = self.scope(Arc::new(Requester::default()));
-        let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-        crate::resumable::drive_concurrent(kernel, progress, &answer)
-    }
-
-    /// A called unit's asks are the caller's when its host opened a scope for the caller's dispatch; with none (a bare
-    /// kernel dispatch), they are the program's own work, as a message's are.
-    fn run_called(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, caller: Option<&crate::kernel::owners::HostHandle>) -> Result<DispatchOutcomes, DispatchError> {
-        let scope = match caller.and_then(|handle| handle.downcast_ref::<CallerHandle>()) {
-            Some(caller) => self.borrowed(caller),
-            None => self.scope(Arc::new(Requester::default())),
-        };
-        let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-        crate::resumable::drive_concurrent(kernel, progress, &answer)
-    }
-
-    /// A called unit driven one bounded turn at a time in the same scope as [`Self::run_called`]: one that waits on a store
-    /// call parks there, and its caller is answered when its run ends (P-058 L2).
-    fn drive_called(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, caller: Option<&crate::kernel::owners::HostHandle>, called: crate::kernel::owners::CalledAnswer) {
-        let scope = match caller.and_then(|handle| handle.downcast_ref::<CallerHandle>()) {
-            Some(caller) => self.borrowed(caller),
-            None => self.scope(Arc::new(Requester::default())),
-        };
-        let held = HeldTurn { scope, end: Some(TurnReport::Called(Box::new(CalledEnd { answer: called }))), kernel: self.kernel.clone(), done: Arc::clone(&self.done) };
-        self.turn(kernel, progress, held);
     }
 
     /// The dispatch that deferred `key` has not ended, a dispatch parked on it is still parked, or a
@@ -1374,68 +1195,6 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
 }
 
 impl KernelCompletionSink {
-    /// A turn's hold on a cascade it drives as the program's own work: a scope of its own and what its end reports.
-    fn held_turn(&self, end: TurnReport) -> HeldTurn {
-        HeldTurn { scope: self.scope(Arc::new(Requester::default())), end: Some(end), kernel: self.kernel.clone(), done: Arc::clone(&self.done) }
-    }
-
-    /// Drive `progress` for the rest of this scheduler turn (P5-1b): ended, it reports; yielded at a unit boundary, the
-    /// rest goes to the front of its owner's or its frame's mailbox, its scope kept open with it.
-    fn turn(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, held: HeldTurn) {
-        let turned = {
-            let scope = &held.scope;
-            let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-            crate::resumable::drive_turn(kernel, progress, &answer)
-        };
-        let (continuation, parked) = match turned {
-            crate::resumable::Turn::Ended(result) => return self.end_turn(kernel, held, result),
-            crate::resumable::Turn::Yielded(continuation) => (continuation, false),
-            crate::resumable::Turn::Parked(continuation) => (continuation, true),
-        };
-        let mut held = held;
-        if let Some(TurnReport::Completion(end)) = held.end.as_mut() {
-            kernel.route_parked(&end.site, &mut end.route);
-        }
-        held.scope.leave_thread();
-        let (what, frame, viewer) = (held.what(), held.frame(), matches!(held.end, Some(TurnReport::Viewer(_))));
-        let completion = matches!(held.end, Some(TurnReport::Completion(_)));
-        let turn = crate::kernel::owners::YieldedTurn { continuation, held: Box::new(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0 };
-        let sent = match (parked, frame) {
-            (true, Some(frame)) => kernel.park_frame_turn(&frame, turn),
-            (true, None) => kernel.park_turn(turn),
-            (false, Some(frame)) => kernel.continue_frame_turn(&frame, turn),
-            (false, None) => kernel.continue_owner_turn(turn),
-        };
-        if let Err(turn) = sent {
-            let _whole = crate::kernel::scheduler::TurnBudget::off();
-            crate::kernel::owners::OwnerRunner::continue_turn(self, kernel, turn);
-        }
-    }
-
-    /// The cascade `held` drives ended with `result`. A completion's run decides its route's next step (P-058 L3): its
-    /// failure route starts and is driven on, or the route has ended and is reported; any other cascade ends here.
-    fn end_turn(&self, kernel: &RuntimeKernel, mut held: HeldTurn, result: Result<DispatchOutcomes, DispatchError>) {
-        if !matches!(held.end, Some(TurnReport::Completion(_))) {
-            return held.finish(kernel, result);
-        }
-        let Some(TurnReport::Completion(mut end)) = held.end.take() else { return };
-        match kernel.finish_route(&end.site, &end.key, &mut end.route, result) {
-            crate::kernel::owners::RouteEnd::Done(result) => {
-                (held.done)(&end.site, &end.route.event, &end.route.payload, end.requester.client_id.as_deref(), result);
-                drop(held);
-                drop(end);
-            }
-            crate::kernel::owners::RouteEnd::Again => {
-                let started = kernel.start_route(&end.site, &end.route);
-                held.end = Some(TurnReport::Completion(end));
-                match started {
-                    Err(error) => self.end_turn(kernel, held, Err(error)),
-                    Ok(progress) => self.turn(kernel, progress, held),
-                }
-            }
-        }
-    }
-
     /// The kernel that owns `site`'s row (EXEC-CONC-10): a scheduler for a program-wide row, else the program's.
     /// A store driver's work belongs to the driver's frame, a program-session row: the row kernel the frame's key chose,
     /// never chosen through the session that asked the store.
@@ -1732,14 +1491,21 @@ impl KernelCompletionSink {
                 (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));
                 return;
             }
+            let Some(runner) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
+            let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = runner;
             let route = kernel.begin_route(site, event, payload, failed);
-            let started = kernel.start_route(site, &route);
-            let end = CompletionEnd { site: site.clone(), key: key.to_string(), route, requester, _ticket, _work };
-            let held = HeldTurn { scope, end: Some(TurnReport::Completion(Box::new(end))), kernel: self.kernel.clone(), done: Arc::clone(&self.done) };
-            return match started {
-                Err(error) => self.end_turn(&kernel, held, Err(error)),
-                Ok(progress) => self.turn(&kernel, progress, held),
+            let end = crate::kernel::process_drive::RouteReply {
+                site: site.clone(),
+                key: key.to_string(),
+                route,
+                context: Arc::clone(&requester.context),
+                client_id: requester.client_id.clone(),
+                frame: requester.store_frame.clone(),
+                _ticket,
+                _work,
             };
+            let scope = Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) });
+            return kernel.drive_route(&runner, scope, end);
         }
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
         let delivered = kernel.dispatch_route(site, key, event, payload, failed, &answer);

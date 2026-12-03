@@ -7,8 +7,6 @@
 use super::*;
 use super::scheduler::{Runnable, TurnEnd};
 use super::process::ProcessId;
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use super::completion_route::{RouteEnd, RouteRun};
 use std::collections::BTreeMap;
 
 /// The class of owner a trait's state belongs to.
@@ -213,7 +211,7 @@ pub struct YieldedTurn {
     pub(crate) continuation: crate::resumable::DispatchContinuation,
     /// What the runner keeps for the rest of the dispatch: its scope (so its keyed asks' completions stay postponed) and
     /// what its end reports.
-    pub(crate) held: Box<dyn std::any::Any + Send>,
+    pub(crate) held: Option<super::process_drive::Held>,
     /// `<trait>:<event>` of the message that began the cascade, or `store-pass:<key>`: its schedule point's tail.
     pub(crate) what: String,
     /// The cascade is a viewer's dispatch sent to its session's owner (P5-3): its turns run as its first did.
@@ -298,8 +296,6 @@ impl YieldedTurn {
     }
 }
 
-/// The store call a driver's pass answers, carried through the runner that drives the pass.
-pub struct PassCall(pub(crate) super::store_park::StoreCall);
 
 /// A called unit's caller, answered once the unit's run ends with what the unit did (P-058 L2); dropped unanswered, the
 /// call answers that its owner ended.
@@ -741,8 +737,9 @@ struct CallCounts {
     waiting: usize,
 }
 
-/// Runs a message's dispatch to its end with the host's answers: the host's completion sink, which already keeps the
-/// book of keyed asks a dispatch defers and reports what a dispatch it ran did.
+/// What a host does for the messages its pool's mailboxes run: it gives the scope each dispatch's asks are answered in,
+/// hears what a cascade nobody waits on did, and keeps the book of the keyed asks it deferred. The kernel drives every
+/// cascade itself (P-058 step 11, W3).
 pub trait OwnerRunner: Send + Sync {
     /// Whether scheduler threads run the mailboxes this runner's pool holds. A runner that answers `false` has them run on the
     /// calling thread, in the canonical order (EXEC-CONC-2).
@@ -753,35 +750,21 @@ pub trait OwnerRunner: Send + Sync {
     fn here_queue(&self) -> Option<&super::scheduler::here::HereQueue> {
         None
     }
-    fn run_owned(&self, kernel: &RuntimeKernel, first: (&str, &str, &str), progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>);
+    /// Whether the kernel answers its steps' asks at the ask point itself: a kernel no host drives.
+    fn kernel_answers(&self) -> bool {
+        false
+    }
+    /// The scope the asks of the dispatch `of` names are answered in, for as long as that dispatch lives.
+    fn scope(&self, of: super::process_drive::AskScopeOf<'_>) -> Box<dyn super::process_drive::AskScope>;
+    /// A delivery's, a tick's or a host answer's route ended with `result`: `event` and `payload` are the route's,
+    /// `client_id` the tab that asked.
+    fn report(&self, site: &crate::resumable::CallSite, event: &str, payload: &Value, client_id: Option<&str>, result: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>);
     /// Run a host's answer taken from a mailbox. `postponed` says the mailbox held it until [`Self::completion_waits`]
     /// answered false; a store frame's completion is run with `false`.
     fn run_completion(&self, kernel: &RuntimeKernel, completion: OwnerCompletion, postponed: bool);
     /// Whether the dispatch that asked `key` is still open: its completion is postponed in the owner's mailbox until it
     /// ends (EXEC-CONC-1).
     fn completion_waits(&self, key: &str, session_waits: &dyn Fn(&str) -> bool) -> bool;
-    /// Drive a store driver's pass to its end on its frame's worker, answering its asks as the driver's own work.
-    fn run_store_pass(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>;
-    /// Drive the one unit another owner called this kernel for to its end, its asks answered in the scope `caller` the
-    /// caller's host opened for the caller's dispatch, or as the program's own work when the caller has none.
-    fn run_called(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, caller: Option<&HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>;
-    /// Drive the unit another owner called this kernel for on this kernel's turns and answer `called` when it ends (P-058
-    /// L2): a runner that bounds turns may park it on a store call. By default it runs to its end.
-    fn drive_called(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, caller: Option<&HostHandle>, called: CalledAnswer) {
-        called.finish(self.run_called(kernel, progress, caller));
-    }
-    /// Drive a store driver's pass on its frame's turn and end it (P5-1b): a runner that bounds turns may yield it to the
-    /// frame's next turn instead. By default it runs to its end.
-    fn drive_store_pass(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, call: PassCall) {
-        kernel.host_turn(None).finish_driver_pass(&call.0, self.run_store_pass(kernel, progress));
-    }
-    /// Run the next turn of a cascade a turn of this runner yielded. A runner that never yields gets none; one it gets
-    /// anyway is dropped, which ends its dispatch.
-    fn continue_turn(&self, _kernel: &RuntimeKernel, turn: YieldedTurn) {
-        drop(turn);
-    }
-    /// Run a viewer's dispatch sent to its session's owner (P5-3) as `thread`, its result to `reply`.
-    fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: super::viewer_dispatch::ViewerDispatch, thread: super::viewer_dispatch::ViewerThread, reply: super::viewer_dispatch::ViewerReplyTo);
 }
 
 thread_local! {
@@ -1213,6 +1196,11 @@ fn scheduler_count() -> usize {
 }
 
 impl OwnerPool {
+    /// The program kernel this pool serves.
+    pub(crate) fn program(&self) -> std::sync::Weak<RuntimeKernel> {
+        self.program.clone()
+    }
+
     fn session_scheduler(&self, session: &str) -> usize {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1443,7 +1431,7 @@ impl OwnerPool {
     /// `session` ended while dispatches of its were parked on calls: each is dropped now, its waiter answered with the
     /// error and the session's turn given back; what is left waits for its call only to end the call's frame.
     fn abandon_parked_of(&self, session: &str) {
-        let dropped: Vec<(Box<dyn std::any::Any + Send>, Option<SessionCallTurn>)> = {
+        let dropped: Vec<(Option<super::process_drive::Held>, Option<SessionCallTurn>)> = {
             let mut parked = self.parked.lock();
             // A store frame's parked message is the program's work, whoever asked the store (P-058 L5): it stays.
             parked
@@ -1452,8 +1440,7 @@ impl OwnerPool {
                 .filter(|held| !held.who.is_frame() && !held.turn.abandoned && !held.turn.completion && held.turn.continuation.run.session() == Some(session))
                 .map(|held| {
                     held.turn.abandoned = true;
-                    let kept: Box<dyn std::any::Any + Send> = Box::new(());
-                    (std::mem::replace(&mut held.turn.held, kept), held.turn.session_turn.take())
+                    (held.turn.held.take(), held.turn.session_turn.take())
                 })
                 .collect()
         };
@@ -1898,7 +1885,7 @@ impl OwnerPool {
                 }
                 return;
             }
-            Self::run_message(&kernel, &*runner, next, self, id);
+            Self::run_message(&kernel, &runner, next, self, id);
         });
         if let Err(cause) = ran {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, cause = %cause, "crashed: an owner's message panicked; it is dropped and the mailbox goes on");
@@ -1974,7 +1961,7 @@ impl OwnerPool {
     }
 
     /// Run one message `kernel`'s mailbox handed it.
-    fn run_message(kernel: &Arc<RuntimeKernel>, runner: &dyn OwnerRunner, next: OwnerMessage, pool: &OwnerPool, id: &ProcessId) {
+    fn run_message(kernel: &Arc<RuntimeKernel>, runner: &Arc<dyn OwnerRunner>, next: OwnerMessage, pool: &OwnerPool, id: &ProcessId) {
         let frame = id.is_frame();
         let next = match next {
             // A store driver's first pass runs on its row kernel, in bounded turns that park on the calls it waits for,
@@ -2001,7 +1988,7 @@ impl OwnerPool {
                 let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
                 match kernel.host_turn(None).start_dispatch_tick(&trait_name, None, &tick) {
-                    Ok(progress) => runner.run_owned(kernel, (&trait_name, "", &event), progress),
+                    Ok(progress) => kernel.drive_owned(runner, (&trait_name, "", &event), progress),
                     Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start"),
                 }
                 return;
@@ -2016,7 +2003,7 @@ impl OwnerPool {
                 pool.viewer_dispatches.times.queue.since(message.reply.sent_ns);
                 let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 let super::viewer_dispatch::ViewerMessage { dispatch, thread, reply, .. } = *message;
-                runner.run_viewer_dispatch(kernel, dispatch, thread, reply);
+                kernel.run_viewer_message(runner, dispatch, thread, reply);
                 pool.viewer_dispatches.times.run.since(began);
                 return;
             }
@@ -2040,7 +2027,7 @@ impl OwnerPool {
                 }
                 drop(turn.session_turn.take());
                 let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
-                runner.continue_turn(kernel, *turn);
+                kernel.continue_held(runner, *turn);
                 pool.viewer_dispatches.times.run.since(began);
                 return;
             }
@@ -2073,7 +2060,7 @@ impl OwnerPool {
                     if !frame {
                         drop(turn.session_turn.take());
                     }
-                    runner.continue_turn(kernel, *turn);
+                    kernel.continue_held(runner, *turn);
                     return;
                 }
                 OwnerMessage::Completion(completion) => {
@@ -2105,7 +2092,7 @@ impl OwnerPool {
                 }
             };
             match started {
-                ((trait_name, row, event), Ok(progress)) => runner.run_owned(kernel, (&trait_name, &row, &event), progress),
+                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(runner, (&trait_name, &row, &event), progress),
                 ((trait_name, _, event), Err(error)) => tracing::error!(trait_name, event, error = %error, "an owner could not start a message it was sent"),
             }
         }
@@ -3038,8 +3025,7 @@ impl crate::kernel::Turn<'_> {
     /// frame of each store call it had open ends once that call has its reply, as the dispatch would have ended it; a
     /// call whose driver ran nested in the dispatch ends with it.
     pub(crate) fn end_abandoned(&self, mut turn: YieldedTurn) {
-        let held: Box<dyn std::any::Any + Send> = Box::new(());
-        drop(std::mem::replace(&mut turn.held, held));
+        drop(turn.held.take());
         drop(turn.session_turn.take());
         turn.abandoned = true;
         let mut waiting = None;
@@ -3690,7 +3676,7 @@ mod store_ask_frame_tests {
         let hold = kernel.hold_parked_owner(None);
         assert!(hold.as_ref().is_some_and(|hold| hold.process == ProcessId::Program));
         assert_eq!(kernel.owner_hold_count(), 1);
-        let turn = YieldedTurn { continuation: kernel.host_turn(None).idle_continuation(), held: Box::new(()), what: "held".into(), viewer: false, completion: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0 };
+        let turn = YieldedTurn { continuation: kernel.host_turn(None).idle_continuation(), held: None, what: "held".into(), viewer: false, completion: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0 };
         pool.park(None, ProcessId::Program, turn, &call);
         let runner = pool.runner.upgrade();
         let runnable = |pool: &OwnerPool| {
@@ -3966,7 +3952,7 @@ mod store_ask_frame_tests {
         let runs = [pool.proc_run(None, earlier.clone()), pool.proc_run(None, later.clone())];
         let ranks = || runs.iter().map(|run| run.rank()).collect::<Vec<u8>>();
         assert_eq!(ranks(), [1, 1]);
-        let resume = YieldedTurn { continuation: kernel.host_turn(None).idle_continuation(), held: Box::new(()), what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0 };
+        let resume = YieldedTurn { continuation: kernel.host_turn(None).idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0 };
         pool.procs.lock().map.get_mut(&later).expect("the later mailbox").put(OwnerMessage::Continue(Box::new(resume)), false);
         assert_eq!(ranks(), [1, 0]);
         assert_eq!(super::super::scheduler::pick::pick(ranks()), Some(1), "the mailbox the resume reached runs before the earlier one");

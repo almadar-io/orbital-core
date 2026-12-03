@@ -102,7 +102,7 @@ impl RuntimeKernel {
     /// Step the one unit `unit` another owner called this kernel for (a row kernel's row, or the program's own state),
     /// on this kernel, its asks answered by `runner` in the caller's host scope, and answer `call` with what
     /// it did.
-    pub(crate) fn run_called_unit(self: &Arc<Self>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &dyn super::owners::OwnerRunner) {
+    pub(crate) fn run_called_unit(self: &Arc<Self>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
         let CalledUnit { unit, creates, visited, context, token } = unit;
         let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
         let (now, program, seam, host) = (context.now(), context.program_step(), context.seam(), context.host().cloned());
@@ -149,7 +149,7 @@ impl RuntimeKernel {
             Err(error) => called.finish(Err(error)),
             Ok(progress) => {
                 let progress = if token.is_some() { Self::owned_by(progress, self) } else { progress };
-                super::here_runner::calling(token, || runner.drive_called(self, progress, host.as_ref(), called))
+                self.drive_called(runner, progress, host.as_ref(), called, token)
             }
         }
     }

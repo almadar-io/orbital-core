@@ -220,6 +220,7 @@ fn seeded(entered: &orbital_core_runtime::embed::wire::Entered) -> Vec<String> {
     names
 }
 
+/// EXEC-SEED-9: a page entered under another bound locale is a new mount.
 #[test]
 fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
     let rig = Rig::new();

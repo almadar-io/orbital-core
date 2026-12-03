@@ -4,43 +4,15 @@
 //! [`RuntimeKernel::shared`] is served when it is made shared, so every entry is a message to its Program mailbox and
 //! the caller drains until the reply lands.
 
-use super::owners::{CalledAnswer, HostHandle, OwnerCompletion, OwnerRunner, YieldedTurn};
-use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
+use super::owners::{OwnerCompletion, OwnerRunner};
+use super::process_drive::{AskScope, AskScopeOf, Held};
 use super::scheduler::here::HereQueue;
 use super::RuntimeKernel;
-use crate::resumable::{Asking, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, PendingRequest, Progress, Turn};
+use crate::resumable::{CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, PendingRequest};
 use orbital_core_base::sync::Mutex;
+use orbital_core_base::value::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-
-/// What a turn of a cascade reports when its run ends.
-enum End {
-    /// A delivery's, a tick's or a due tick's cascade: nobody waits on it.
-    Owned,
-    /// A viewer's dispatch: its caller waits on the reply.
-    Viewer { reply: ViewerReplyTo, thread: ViewerThread, _ticket: Option<super::mount_barrier::LineageTicket> },
-    /// A unit another owner called: its caller waits on the answer.
-    Called(CalledAnswer),
-}
-
-/// What a yielded or parked cascade keeps for its next turn.
-struct Held {
-    end: Option<End>,
-    /// The call a unit another owner called is, when its host answers its asks itself.
-    token: Option<u64>,
-}
-
-thread_local! {
-    static CALLING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Run `body`, which hands a called unit to its runner, with that call's `token` for the runner to read.
-pub(super) fn calling<R>(token: Option<u64>, body: impl FnOnce() -> R) -> R {
-    CALLING.with(|slot| slot.set(token));
-    let out = body();
-    CALLING.with(|slot| slot.set(None));
-    out
-}
 
 /// A called unit parked on the host's answers to its asks: its caller is waiting on its reply, and the host answers
 /// through the caller's flight.
@@ -52,39 +24,12 @@ struct AskedCallee {
     kernel: Arc<RuntimeKernel>,
 }
 
-impl Held {
-    fn what(&self) -> String {
-        match &self.end {
-            Some(End::Called(called)) => called.what().to_string(),
-            _ => String::new(),
-        }
-    }
+/// The asks of a dispatch on a kernel no host drives: answered by the kernel's own port.
+struct KernelAnswers;
 
-    fn finish(mut self, result: Result<DispatchOutcomes, DispatchError>) {
-        match self.end.take() {
-            Some(End::Viewer { reply, .. }) => reply.send(result),
-            Some(End::Called(called)) => called.finish(result),
-            Some(End::Owned) | None => {
-                if let Err(error) = result {
-                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, error = %error, "a message of a kernel no host drives ended in error");
-                }
-            }
-        }
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let down = if std::thread::panicking() {
-            crate::kernel::call::Down::Crashed("a turn of the cascade panicked; the rest of it was dropped".to_string())
-        } else {
-            crate::kernel::call::Down::Ended("the rest of the cascade was dropped before it ran: its owner's mailbox, its session or its kernel ended".to_string())
-        };
-        match self.end.take() {
-            Some(End::Viewer { reply, .. }) => reply.send(Err(DispatchError::Down(down))),
-            Some(End::Called(called)) => called.finish(Err(DispatchError::Down(down))),
-            Some(End::Owned) | None => {}
-        }
+impl AskScope for KernelAnswers {
+    fn answer(&self, kernel: &RuntimeKernel, request: &IoRequest) -> IoAnswer {
+        kernel.io.answer_here(request)
     }
 }
 
@@ -136,6 +81,16 @@ impl HereRunner {
         self.asked.lock().iter().find(|asked| asked.token == token).map(|asked| asked.requests.clone()).unwrap_or_default()
     }
 
+    /// A called unit's host asks: it parks holding them, its caller's flight hands them to the host and the host's answers
+    /// come back through [`Self::answer_asked`].
+    pub(crate) fn park_asked(&self, token: u64, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
+        let Some(kernel) = continuation.owner.clone() else {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a called unit asked the host with no owner kernel to resume on; its call ends");
+            return drop(held);
+        };
+        self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel });
+    }
+
     /// Give the host's answers to the called unit parked on `token`: it resumes and runs on; false when none is parked on it.
     pub(crate) fn answer_asked(&self, token: u64, replies: Vec<IoReply>) -> bool {
         let taken = {
@@ -143,9 +98,10 @@ impl HereRunner {
             asked.iter().position(|asked| asked.token == token).map(|at| asked.remove(at))
         };
         let Some(AskedCallee { continuation, held, kernel, .. }) = taken else { return false };
+        let Some(runner) = held.runner() else { return true };
         match kernel.resume(continuation, replies) {
-            Err(error) => held.finish(Err(error)),
-            Ok(progress) => self.turn(&kernel, progress, held),
+            Err(error) => kernel.end_held(&runner, held, Err(error)),
+            Ok(progress) => kernel.drive_held(&runner, progress, held),
         }
         true
     }
@@ -208,48 +164,6 @@ impl RuntimeKernel {
     }
 }
 
-fn answer(kernel: &RuntimeKernel) -> impl Fn(&IoRequest) -> IoAnswer + Sync + '_ {
-    move |request| kernel.io.answer_here(request)
-}
-
-impl HereRunner {
-    /// Drive `progress` for the rest of this turn: ended, `held` reports; yielded or parked at a unit boundary or a call,
-    /// the rest goes to the front of its mailbox.
-    fn turn(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, held: Held) {
-        let _now = kernel.answer_kernel_now();
-        let driven = if held.token.is_some() && self.by_host() {
-            crate::resumable::drive_turn_asking(kernel, progress)
-        } else {
-            Asking::Turn(crate::resumable::drive_turn(kernel, progress, &answer(kernel)))
-        };
-        let (continuation, parked) = match driven {
-            Asking::Turn(Turn::Ended(result)) => return held.finish(result),
-            Asking::Turn(Turn::Yielded(continuation)) => (continuation, false),
-            Asking::Turn(Turn::Parked(continuation)) => (continuation, true),
-            Asking::Asked(continuation, requests) => return self.park_asked(held, continuation, requests),
-        };
-        let what = held.what();
-        let viewer = matches!(held.end, Some(End::Viewer { .. }));
-        let turn = YieldedTurn { continuation, held: Box::new(held), what, viewer, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0 };
-        let sent = if parked { kernel.park_turn(turn) } else { kernel.continue_owner_turn(turn) };
-        if let Err(turn) = sent {
-            let _whole = super::scheduler::TurnBudget::off();
-            self.continue_turn(kernel, turn);
-        }
-    }
-}
-
-impl HereRunner {
-    /// A called unit's host asks: it parks holding them, its caller's flight hands them to the host and the host's answers
-    /// come back through [`Self::answer_asked`].
-    fn park_asked(&self, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
-        let (Some(token), Some(kernel)) = (held.token, continuation.owner.clone()) else {
-            return held.finish(Err(DispatchError::Kernel(super::KernelError::Internal("a called unit asked the host with no owner kernel to resume on".to_string()))));
-        };
-        self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel });
-    }
-}
-
 impl OwnerRunner for HereRunner {
     fn threads(&self) -> bool {
         false
@@ -259,8 +173,18 @@ impl OwnerRunner for HereRunner {
         Some(&self.queue)
     }
 
-    fn run_owned(&self, kernel: &RuntimeKernel, _first: (&str, &str, &str), progress: Progress<DispatchOutcomes>) {
-        self.turn(kernel, progress, Held { end: Some(End::Owned), token: None });
+    fn kernel_answers(&self) -> bool {
+        true
+    }
+
+    fn scope(&self, _of: AskScopeOf<'_>) -> Box<dyn AskScope> {
+        Box::new(KernelAnswers)
+    }
+
+    fn report(&self, site: &CallSite, event: &str, _payload: &Value, _client_id: Option<&str>, result: Result<DispatchOutcomes, DispatchError>) {
+        if let Err(error) = result {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, event, error = %error, "a message of a kernel no host drives ended in error");
+        }
     }
 
     fn run_completion(&self, _kernel: &RuntimeKernel, completion: OwnerCompletion, _postponed: bool) {
@@ -269,51 +193,5 @@ impl OwnerRunner for HereRunner {
 
     fn completion_waits(&self, _key: &str, _session_waits: &dyn Fn(&str) -> bool) -> bool {
         false
-    }
-
-    fn run_store_pass(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>) -> Result<DispatchOutcomes, DispatchError> {
-        let _now = kernel.answer_kernel_now();
-        crate::resumable::drive_blocking(kernel, progress, &|request| kernel.io.answer_here(request))
-    }
-
-    fn run_called(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, _caller: Option<&HostHandle>) -> Result<DispatchOutcomes, DispatchError> {
-        let _now = kernel.answer_kernel_now();
-        crate::resumable::drive_blocking(kernel, progress, &|request| kernel.io.answer_here(request))
-    }
-
-    fn drive_called(&self, kernel: &RuntimeKernel, progress: Progress<DispatchOutcomes>, _caller: Option<&HostHandle>, called: CalledAnswer) {
-        let token = CALLING.with(|slot| slot.take());
-        self.turn(kernel, progress, Held { end: Some(End::Called(called)), token });
-    }
-
-    fn continue_turn(&self, kernel: &RuntimeKernel, turn: YieldedTurn) {
-        let YieldedTurn { continuation, held, .. } = turn;
-        let Ok(held) = held.downcast::<Held>() else {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a yielded cascade the runner of a kernel no host drives did not drive was dropped");
-            return;
-        };
-        let held = *held;
-        let turn = match &held.end {
-            Some(End::Viewer { thread, .. }) => kernel.viewer_turn(thread),
-            _ => kernel.turn_here(),
-        };
-        match turn.resume(continuation, Vec::new()) {
-            Err(error) => held.finish(Err(error)),
-            Ok(progress) => self.turn(kernel, progress, held),
-        }
-    }
-
-    fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: ViewerDispatch, thread: ViewerThread, reply: ViewerReplyTo) {
-        let entered = kernel.viewer_turn(&thread);
-        let ViewerDispatch { start, _ticket, .. } = dispatch;
-        let held = Held { end: Some(End::Viewer { reply, thread, _ticket }), token: None };
-        let started = {
-            let _now = kernel.answer_kernel_now();
-            start(&entered)
-        };
-        match started {
-            Err(error) => held.finish(Err(error)),
-            Ok(progress) => self.turn(kernel, progress, held),
-        }
     }
 }

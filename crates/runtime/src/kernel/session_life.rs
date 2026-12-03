@@ -552,28 +552,23 @@ mod tests {
     struct Idle;
 
     impl crate::kernel::owners::OwnerRunner for Idle {
-        fn run_owned(&self, _: &RuntimeKernel, _: (&str, &str, &str), _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {}
+        fn scope(&self, _: crate::kernel::process_drive::AskScopeOf<'_>) -> Box<dyn crate::kernel::process_drive::AskScope> {
+            Box::new(StoreAnswers(Arc::new(InMemoryEntityCache::new())))
+        }
+        fn report(&self, _: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>) {}
         fn run_completion(&self, _: &RuntimeKernel, _: crate::kernel::owners::OwnerCompletion, _: bool) {}
         fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
             false
         }
-        fn run_store_pass(&self, _: &RuntimeKernel, _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-            Ok(Default::default())
-        }
-        fn run_called(&self, _: &RuntimeKernel, _: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, _: Option<&crate::kernel::owners::HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-            Ok(Default::default())
-        }
-        fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo) {
-            run_viewer(kernel, dispatch, thread, reply, &InMemoryEntityCache::new());
-        }
     }
 
-    /// Run a viewer's dispatch message to its end, answering its row asks from `store`.
-    fn run_viewer(kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo, store: &dyn EntitySource) {
-        let entered = kernel.viewer_turn(&thread);
-        let crate::kernel::viewer_dispatch::ViewerDispatch { start, _ticket, .. } = dispatch;
-        let answer = |request: &crate::resumable::IoRequest| crate::resumable::BlockingHost { source: store, service: None, substrate: None }.answer(request);
-        reply.send(start(&entered).and_then(|progress| crate::resumable::drive_blocking(kernel, progress, &answer)));
+    /// Answers a dispatch's row asks from `store`.
+    struct StoreAnswers(Arc<InMemoryEntityCache>);
+
+    impl crate::kernel::process_drive::AskScope for StoreAnswers {
+        fn answer(&self, _: &RuntimeKernel, request: &crate::resumable::IoRequest) -> crate::resumable::IoAnswer {
+            crate::resumable::BlockingHost { source: &*self.0 as &dyn EntitySource, service: None, substrate: None }.answer(request)
+        }
     }
 
     fn ask_in(kernel: &RuntimeKernel, session: &str) {
@@ -728,9 +723,11 @@ mod tests {
     }
 
     impl crate::kernel::owners::OwnerRunner for Drives {
-        fn run_owned(&self, kernel: &RuntimeKernel, _: (&str, &str, &str), progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {
-            let answer = |request: &crate::resumable::IoRequest| crate::resumable::BlockingHost { source: &*self.store, service: None, substrate: None }.answer(request);
-            if let Err(error) = crate::resumable::drive_blocking(kernel, progress, &answer) {
+        fn scope(&self, _: crate::kernel::process_drive::AskScopeOf<'_>) -> Box<dyn crate::kernel::process_drive::AskScope> {
+            Box::new(StoreAnswers(self.store.clone()))
+        }
+        fn report(&self, _: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>) {
+            if let Err(error) = result {
                 self.failures.lock().push(error.to_string());
             }
         }
@@ -739,16 +736,6 @@ mod tests {
         }
         fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
             false
-        }
-        fn run_store_pass(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-            let answer = |request: &crate::resumable::IoRequest| crate::resumable::BlockingHost { source: &*self.store, service: None, substrate: None }.answer(request);
-            crate::resumable::drive_blocking(kernel, progress, &answer)
-        }
-        fn run_called(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, _: Option<&crate::kernel::owners::HostHandle>) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-            self.run_store_pass(kernel, progress)
-        }
-        fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo) {
-            run_viewer(kernel, dispatch, thread, reply, &*self.store);
         }
     }
 
