@@ -148,7 +148,7 @@ fn host_ask_kernel(env_client: bool, effect: serde_json::Value) -> orbital_core_
 }
 
 fn host_asks(kernel: &orbital_core_runtime::kernel::RuntimeKernel, payload: Value) -> (Vec<orbital_core_base::client_effect::ClientEffect>, Vec<orbital_core_runtime::EffectRunStatus>) {
-    let outcomes = kernel.dispatch("Chrome", None, "SIGN_OUT", payload).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Chrome", None, "SIGN_OUT", payload).unwrap();
     let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Chrome", "SIGN_OUT");
     let statuses = outcomes.iter().flat_map(|(_, r)| r.effect_runs.iter().map(|run| run.status.clone())).collect();
     (response.client_effects().into_iter().cloned().collect(), statuses)
@@ -347,7 +347,7 @@ fn control_a_streamed_client_ask_without_a_key_or_with_a_cancelled_route_is_refu
     ] {
         let listen = serde_json::json!(["os/audio-in", {}, emit]);
         let kernel = mic_kernel(serde_json::json!([listen]));
-        let outcomes = kernel.dispatch("Chrome", None, "SIGN_OUT", Value::Null).unwrap();
+        let outcomes = kernel.host_turn(None).dispatch("Chrome", None, "SIGN_OUT", Value::Null).unwrap();
         let errors: Vec<String> = outcomes.iter().flat_map(|(_, r)| r.effect_runs.iter().filter_map(|run| run.error.clone())).collect();
         assert!(errors.iter().any(|e| e.contains("os/audio-in")), "{errors:?}");
     }
@@ -432,7 +432,7 @@ fn trace_kernel(env_client: bool, watched: serde_json::Value) -> orbital_core_ru
 }
 
 fn watch(kernel: &orbital_core_runtime::kernel::RuntimeKernel) -> (Vec<orbital_core_base::client_effect::ClientEffect>, Vec<Option<String>>) {
-    let outcomes = kernel.dispatch("Watcher", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Watcher", None, "GO", Value::Null).unwrap();
     let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Watcher", "GO");
     let errors = outcomes.iter().flat_map(|(_, r)| r.effect_runs.iter().map(|run| run.error.clone())).collect();
     (response.client_effects().into_iter().cloned().collect(), errors)

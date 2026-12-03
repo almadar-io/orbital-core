@@ -897,15 +897,20 @@ pub fn locale_direction(locale: &str) -> &'static str {
     }
 }
 
-/// The locale a page path renders under: the declared locale its first
-/// segment names, else the first declared one (`None` with no locales).
-pub fn locale_of_path<'a>(locales: &'a [String], path: &str) -> Option<&'a str> {
-    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
-    locales
-        .iter()
-        .find(|l| l.as_str() == first)
+/// The locale a page path renders under: the declared locale its first segment names, else the viewer's when it is a
+/// declared one, else the first declared (`None` with no locales).
+pub fn viewer_locale_of_path<'a>(locales: &'a [String], path: &str, viewer: Option<&str>) -> Option<&'a str> {
+    let first = path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/').split('/').next().unwrap_or("");
+    let declared = |name: &str| locales.iter().find(|l| l.as_str() == name);
+    declared(first)
+        .or_else(|| viewer.and_then(declared))
         .or_else(|| locales.first())
         .map(String::as_str)
+}
+
+/// The locale a page path belongs to with no viewer: the one its first segment names, else the first declared.
+pub fn locale_of_path<'a>(locales: &'a [String], path: &str) -> Option<&'a str> {
+    viewer_locale_of_path(locales, path, None)
 }
 
 /// Every explicit translation group (`translationOf`) in which one locale holds

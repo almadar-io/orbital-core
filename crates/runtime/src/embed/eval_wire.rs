@@ -6,7 +6,9 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::entity_access::{apply_read_access, changed_fields, check_field_updates, check_mutation_access};
+use crate::entity_access::{
+    apply_read_access, plan_write, read_gate, EntityAccessPolicies, Existing, ReadScope, ReadSite, WriteActor, WriteMode,
+};
 use crate::kernel::envelope::mapped_listen_payload;
 use orbital_core_base::effect_types::PersistOperation;
 use orbital_core_base::schema::sexpr::{SExpression, SObject};
@@ -45,6 +47,33 @@ pub struct EvalContextWire {
     /// Local bindings (`@name`), as a `let` would bind them.
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject", optional))]
     pub locals: Option<serde_json::Map<String, serde_json::Value>>,
+    /// No identity is bound for the step: `@user` is the anonymous viewer the kernel binds, whatever `user` says.
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<bool>"))]
+    pub unbound: bool,
+    /// The write rule of the entity a mutation check is asked for (EXEC-FIELD-4); absent, no anonymous-viewer rule.
+    pub write_rule: Option<WriteRuleWire>,
+    /// The read rule of the entity a row scoping is asked for (EXEC-FIELD-3); absent, the entity's `@read` is the policy given.
+    pub read_rule: Option<ReadRuleWire>,
+}
+
+/// What a row scoping needs to apply the read gate: the entity's `@read server` reason, and where the read runs.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReadRuleWire {
+    pub server: Option<String>,
+    pub program_step: bool,
+    pub client_step: bool,
+}
+
+/// What a mutation check needs to apply EXEC-FIELD-4: whether `@<op> anyone` opens the operation, and the kernel's
+/// `@user.roster` fact (the program keeps an `[identity]` roster).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WriteRuleWire {
+    pub open_to_anyone: bool,
+    pub roster: bool,
 }
 
 impl EvalContextWire {
@@ -59,7 +88,9 @@ impl EvalContextWire {
         if let Some(config) = self.config {
             builder = builder.config(config);
         }
-        if let Some(user) = self.user {
+        if self.unbound {
+            builder = builder.user(orbital_core_base::viewer::anonymous_user());
+        } else if let Some(user) = self.user {
             builder = builder.user(user);
         }
         if let Some(theme) = self.current_theme {
@@ -343,17 +374,25 @@ pub fn scope_rows_json(
     filter_json: Option<&str>,
     entity_type: &str,
 ) -> Result<String, String> {
-    let ctx = context_of(bindings_json)?;
+    let wire = parse::<EvalContextWire>(bindings_json, "context")?;
+    let rule = wire.read_rule.clone().unwrap_or_default();
+    let ctx = wire.into_context()?;
     let mut rows: Vec<Value> = parse(rows_json, "rows")?;
-    let policy = optional_value(policy_json, "policy")?;
+    let policies = EntityAccessPolicies {
+        read: optional_value(policy_json, "policy")?,
+        read_server: rule.server,
+        ..EntityAccessPolicies::default()
+    };
     let filter = optional_value(filter_json, "filter")?;
-    apply_read_access(
-        &mut rows,
-        policy.as_ref(),
-        filter.as_ref(),
-        &ctx,
+    let scope = read_gate(
+        Some(&policies),
         entity_type,
+        ReadSite { program_step: rule.program_step, client_step: rule.client_step },
     );
+    if let ReadScope::Refused(message) = &scope {
+        return Err(message.clone());
+    }
+    apply_read_access(&mut rows, scope.policy(), filter.as_ref(), &ctx, entity_type);
     to_json(&rows)
 }
 
@@ -374,11 +413,33 @@ pub fn check_mutation_json(
         MutationOpWire::Update => PersistOperation::Update,
         MutationOpWire::Delete => PersistOperation::Delete,
     };
-    let ctx = context_of(bindings_json)?;
+    let wire = parse::<EvalContextWire>(bindings_json, "context")?;
+    let rule = wire.write_rule.unwrap_or_default();
+    let unbound = wire.unbound;
+    let ctx = wire.into_context()?;
     let row: Value = parse(row_json, "row")?;
     let policy = optional_value(policy_json, "policy")?;
-    let verdict = match check_mutation_access(operation, &row, policy.as_ref(), &ctx, entity_type) {
-        Ok(()) => MutationVerdictWire {
+    let mut policies = EntityAccessPolicies::default();
+    let (data, existing) = match operation {
+        PersistOperation::Create => {
+            policies.create = policy;
+            policies.create_anyone = rule.open_to_anyone;
+            (row.clone(), Existing::Absent)
+        }
+        PersistOperation::Update => {
+            policies.update = policy;
+            policies.update_anyone = rule.open_to_anyone;
+            (Value::object(ValueMap::default()), Existing::Check(&row))
+        }
+        _ => {
+            policies.delete = policy;
+            policies.delete_anyone = rule.open_to_anyone;
+            (Value::Null, Existing::Check(&row))
+        }
+    };
+    let actor = WriteActor { unbound, roster: rule.roster, ..WriteActor::default() };
+    let verdict = match plan_write(Some(&policies), entity_type, operation, &data, existing, actor, WriteMode::Ask, &ctx) {
+        Ok(_) => MutationVerdictWire {
             allowed: true,
             message: None,
         },
@@ -412,10 +473,22 @@ pub fn check_field_updates_json(
     let row: Value = parse(row_json, "row")?;
     let patch: Value = parse(patch_json, "patch")?;
     let rules: Vec<FieldUpdateRuleWire> = parse(rules_json, "rules")?;
-    let rules: Vec<_> = rules.into_iter().map(|r| (r.field, r.update)).collect();
-    let changed = changed_fields(&row, &patch);
-    let verdict = match check_field_updates(&row, &changed, &rules, program_step, &ctx, entity_type) {
-        Ok(()) => MutationVerdictWire { allowed: true, message: None },
+    let policies = EntityAccessPolicies {
+        field_updates: rules.into_iter().map(|r| (r.field, r.update)).collect(),
+        ..EntityAccessPolicies::default()
+    };
+    let actor = WriteActor { program_step, ..WriteActor::default() };
+    let verdict = match plan_write(
+        Some(&policies),
+        entity_type,
+        PersistOperation::Update,
+        &patch,
+        Existing::Check(&row),
+        actor,
+        WriteMode::Apply,
+        &ctx,
+    ) {
+        Ok(_) => MutationVerdictWire { allowed: true, message: None },
         Err(denied) => MutationVerdictWire { allowed: false, message: Some(denied.into_message()) },
     };
     to_json(&verdict)
@@ -949,5 +1022,31 @@ mod field_update_wire_tests {
         assert!(refused["message"].as_str().unwrap().contains("Member.teamId"));
         assert_eq!(verdict(json!({ "teamId": "t9" }), true)["allowed"], json!(true));
         assert_eq!(verdict(json!({ "teamId": "", "name": "A" }), false)["allowed"], json!(true), "control: an unchanged server field is not asked");
+    }
+}
+
+#[cfg(test)]
+mod anonymous_write_wire_tests {
+    use super::check_mutation_json;
+    use serde_json::{json, Value as Json};
+
+    fn allowed(unbound: bool, open_to_anyone: bool) -> bool {
+        let bindings = json!({ "user": { "id": "anonymous" }, "unbound": unbound,
+            "writeRule": { "openToAnyone": open_to_anyone, "roster": true } });
+        let row = json!({ "id": "m1", "sender": "anonymous" });
+        let policy = json!(["=", "@entity.sender", "@user.id"]);
+        let verdict: Json = orbital_core_base::json_value::from_json_str(
+            &check_mutation_json("create", &bindings.to_string(), &row.to_string(), Some(&policy.to_string()), "Message").unwrap(),
+        )
+        .unwrap();
+        verdict["allowed"].as_bool().unwrap()
+    }
+
+    /// EXEC-FIELD-4 through the host wire: the same rule a kernel persist applies.
+    #[test]
+    fn the_wire_refuses_the_unbound_viewer_a_write_no_anyone_opens() {
+        assert!(!allowed(true, false), "the anonymous viewer satisfies the owner predicate, and is still refused");
+        assert!(allowed(true, true), "`@create anyone` opens it");
+        assert!(allowed(false, false), "control: a bound subject whose id is \"anonymous\" is not the anonymous viewer");
     }
 }

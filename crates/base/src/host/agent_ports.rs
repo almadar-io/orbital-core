@@ -13,7 +13,7 @@ use std::prelude::v1::*;
 
 use crate::external_inputs::ExternalInput;
 pub use crate::payload_check::{find_input_by_address, PayloadIssue, PayloadIssueReason};
-use crate::schema::types::{EntityRef, OrbitalSchema, PayloadField, Persistence};
+use crate::schema::types::{OrbitalSchema, PayloadField};
 use crate::value::{Value, ValueMap};
 
 pub const AGENT_PORT_OPERATORS: [&str; 8] = [
@@ -534,7 +534,9 @@ fn request_option_error(key: &str, value: &Value) -> Option<String> {
         "traits" => value.is_null() || list_of_records(value, &["trait", "from"], &["event"]),
         "mount" => list_of_records(value, &["trait", "event"], &[]),
         "delivery" | "dispatchLog" | "viewer" | "entityByTrait" => matches!(value, Value::Object(_) | Value::Null),
-        "framesSince" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
+        "framesSince" | "framesProtocol" => value.is_null() || value.as_int().is_some_and(|n| n >= 0),
+        "tick" | "crumb" => value.is_null() || value.as_str().is_some(),
+        "unmount" => value.is_null() || value.as_array().is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
         _ => return Some(format!("program/dispatch: unsupported option \"{key}\"")),
     };
     (!ok).then(|| format!("program/dispatch: option \"{key}\" has the wrong shape"))
@@ -1074,6 +1076,10 @@ mod tests {
             ("dispatchLog", serde_json::json!({ "prevEvents": [], "prevStates": [] })),
             ("viewer", serde_json::json!({ "id": "u1" })),
             ("framesSince", serde_json::json!(3)),
+            ("framesProtocol", serde_json::json!(2)),
+            ("tick", serde_json::json!("t1")),
+            ("crumb", serde_json::json!("c1")),
+            ("unmount", serde_json::json!(["Chat"])),
             ("entityByTrait", serde_json::json!({ "Chat": { "id": "n1" } })),
         ] {
             let mut extra = serde_json::Map::new();

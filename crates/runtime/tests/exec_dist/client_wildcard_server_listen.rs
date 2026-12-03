@@ -53,7 +53,7 @@ fn any() -> serde_json::Value {
 
 #[test]
 fn a_client_front_seeded_directly_leaves_its_forward_as_a_leg() {
-    let d = kernel(any())
+    let d = kernel(any()).host_turn(None)
         .dispatch_with_server_leg("PathFront", "Front", None, "POKE", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
@@ -62,7 +62,7 @@ fn a_client_front_seeded_directly_leaves_its_forward_as_a_leg() {
 
 #[test]
 fn a_client_front_reached_by_another_client_traits_emit_leaves_its_forward_as_a_leg() {
-    let d = kernel(any())
+    let d = kernel(any()).host_turn(None)
         .dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
@@ -72,7 +72,7 @@ fn a_client_front_reached_by_another_client_traits_emit_leaves_its_forward_as_a_
 
 #[test]
 fn control_a_forward_no_server_orbital_hears_posts_nothing() {
-    let d = kernel(json!({ "kind": "trait", "trait": "Elsewhere" }))
+    let d = kernel(json!({ "kind": "trait", "trait": "Elsewhere" })).host_turn(None)
         .dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1"))
         .unwrap();
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
@@ -122,18 +122,18 @@ fn held_schema(server_source: serde_json::Value) -> OrbitalSchema {
 
 fn held_kernel(server_source: serde_json::Value) -> RuntimeKernel {
     let kernel = crate::support::TestKernel::client().register(held_schema(server_source));
-    kernel.mount_traits(["Board", "Desk"]);
+    kernel.host_turn(None).mount_traits(["Board", "Desk"]);
     kernel
 }
 
 #[test]
 fn a_held_ask_a_client_front_forwards_off_client_leaves_as_its_own_leg() {
     let kernel = held_kernel(any());
-    let board = kernel
+    let board = kernel.host_turn(None)
         .dispatch_with_server_leg("Dash", "Board", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
     assert!(board.server_legs.is_empty(), "{:?}", board.server_legs);
-    let desk = kernel
+    let desk = kernel.host_turn(None)
         .dispatch_with_server_leg("DeskFront", "Desk", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
     let legs: Vec<(String, Option<String>, Option<String>)> = desk
@@ -160,10 +160,10 @@ fn a_held_ask_a_client_front_forwards_off_client_leaves_as_its_own_leg() {
 #[test]
 fn control_a_held_ask_whose_forward_no_server_orbital_hears_posts_only_the_init_replay() {
     let kernel = held_kernel(json!({ "kind": "trait", "trait": "Elsewhere" }));
-    kernel
+    kernel.host_turn(None)
         .dispatch_with_server_leg("Dash", "Board", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
-    let desk = kernel
+    let desk = kernel.host_turn(None)
         .dispatch_with_server_leg("DeskFront", "Desk", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
     assert!(
@@ -420,6 +420,11 @@ fn control_a_step_that_reads_no_viewer_and_does_only_browser_work_posts_nothing(
 /// EXEC-DIST-2b on a listener: a `[client]` dock emits an ask that a host trait hears and decides on `@user` (a chat
 /// keeper refusing an anonymous send). The browser has no viewer, so that listener's step is the host's to decide.
 fn viewer_guard_listener_legs(guarded: bool) -> Vec<(String, Option<String>)> {
+    viewer_guard_listener_legs_with(guarded, None)
+}
+
+/// `keeper` is the keeper's declared dispatch mode.
+fn viewer_guard_listener_legs_with(guarded: bool, keeper: Option<&str>) -> Vec<(String, Option<String>)> {
     let send = if guarded {
         json!([{ "from": "ready", "to": "ready", "event": "SEND", "guard": ["=", "@user.role", "anonymous"], "effects": [["emit", "SEND_REFUSED", {}]] },
                { "from": "ready", "to": "ready", "event": "SEND", "guard": ["!=", "@user.role", "anonymous"], "effects": [["emit", "SEND_TAKEN", {}]] }])
@@ -434,7 +439,7 @@ fn viewer_guard_listener_legs(guarded: bool) -> Vec<(String, Option<String>)> {
                 "stateMachine": { "states": [{ "name": "open", "isInitial": true }],
                     "transitions": [{ "from": "open", "to": "open", "event": "TYPE", "effects": [["emit", "ASK_SEND", {}]] }] },
                 "emits": [{ "event": "ASK_SEND", "scope": "external" }] },
-              { "name": "Keeper", "linkedEntity": "Talk",
+              { "name": "Keeper", "linkedEntity": "Talk", "dispatch": keeper,
                 "listens": [{ "event": "ASK_SEND", "triggers": "SEND", "source": { "kind": "any" } }],
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": send },
                 "emits": [{ "event": "SEND_REFUSED", "scope": "internal" }, { "event": "SEND_TAKEN", "scope": "internal" }] }],
@@ -452,9 +457,14 @@ fn a_browser_posts_a_listener_step_whose_guard_reads_the_viewer() {
     assert!(legs.contains(&("SEND".to_string(), Some("Keeper".to_string()))), "{legs:?}");
 }
 
+/// G-CROSS-862: an unguarded server-run keeper is still the host's to decide, since the host owns its state; a `[client]`
+/// keeper that reads no viewer stays in the browser and posts nothing.
 #[test]
-fn control_a_listener_step_that_reads_no_viewer_and_only_emits_posts_nothing() {
-    assert!(viewer_guard_listener_legs(false).is_empty(), "{:?}", viewer_guard_listener_legs(false));
+fn control_a_listener_step_that_reads_no_viewer_and_only_emits_is_the_hosts_when_server_run() {
+    let legs = viewer_guard_listener_legs(false);
+    assert_eq!(legs, vec![("SEND".to_string(), Some("Keeper".to_string()))]);
+    let client_keeper = viewer_guard_listener_legs_with(false, Some("client"));
+    assert!(client_keeper.is_empty(), "{client_keeper:?}");
 }
 
 /// The kflow delete shape (G-CROSS-894): a confirmation (`[optimistic]`) answers its own button, and a `[client]` grid
@@ -494,9 +504,9 @@ fn confirmed_schema(server_source: serde_json::Value) -> OrbitalSchema {
 
 fn confirmed_legs(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
     let kernel = crate::support::TestKernel::client().register(confirmed_schema(server_source));
-    kernel.mount_traits(["Confirm", "Grid"]);
+    kernel.host_turn(None).mount_traits(["Confirm", "Grid"]);
     let payload: Value = from_json_value(&json!({ "id": "p1" })).unwrap();
-    kernel
+    kernel.host_turn(None)
         .dispatch_with_server_leg("Dash", "Confirm", None, "CONFIRM", payload, Some("c1"))
         .unwrap()
         .server_legs
@@ -523,9 +533,9 @@ fn confirmed_writing_legs(server_source: serde_json::Value) -> Vec<(String, Opti
     schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] =
         json!([["persist", "create", "Note", { "id": "@payload.id" }], ["render-ui", "modal", null]]);
     let kernel = crate::support::TestKernel::client().register(from_json_value(&schema).unwrap());
-    kernel.mount_traits(["Confirm", "Grid"]);
+    kernel.host_turn(None).mount_traits(["Confirm", "Grid"]);
     let payload: Value = from_json_value(&json!({ "id": "p1" })).unwrap();
-    kernel
+    kernel.host_turn(None)
         .dispatch_with_server_leg("Dash", "Confirm", None, "CONFIRM", payload, Some("c1"))
         .unwrap()
         .server_legs

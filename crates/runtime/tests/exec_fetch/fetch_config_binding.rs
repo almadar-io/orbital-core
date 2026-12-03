@@ -62,8 +62,8 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    k.dispatch("Composer", None, "PICK", Value::Null).unwrap();
-    let outcomes = k.dispatch("Thread", None, "INIT", Value::Null).unwrap();
+    k.host_turn(None).dispatch("Composer", None, "PICK", Value::Null).unwrap();
+    let outcomes = k.host_turn(None).dispatch("Thread", None, "INIT", Value::Null).unwrap();
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -139,7 +139,7 @@ fn scoped_loads_with(config: serde_json::Value) -> Vec<String> {
     }
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let outcomes = k.dispatch("Thread", None, "INIT", Value::Null).unwrap();
+    let outcomes = k.host_turn(None).dispatch("Thread", None, "INIT", Value::Null).unwrap();
     let mut ids: Vec<String> = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

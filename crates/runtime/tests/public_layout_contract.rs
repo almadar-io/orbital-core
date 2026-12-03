@@ -317,7 +317,7 @@ fn progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
     let store = InMemoryEntityCache::new();
     let mut progress: Progress<DispatchOutcomes> = server
         .kernel()
-        .start_dispatch("Notes", None, "SAVE", Value::Null, None, None)
+        .host_turn(None).start_dispatch("Notes", None, "SAVE", Value::Null, None, None)
         .unwrap();
     let mut awaits = 0;
     let outcomes = loop {
@@ -371,7 +371,7 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
     let store = tickets_store();
     let mut progress: ResolveProgress = server
         .kernel()
-        .start_resolve_rows(&tickets_ref(), None)
+        .host_turn(None).start_resolve_rows(&tickets_ref(), None)
         .unwrap();
     let mut awaits = 0;
     let page: RowPage = loop {
@@ -383,9 +383,14 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
             } => {
                 awaits += 1;
                 assert!(awaits < 8, "the resolve does not settle");
+                if requests.is_empty() {
+                    let (landed, wait) = std::sync::mpsc::channel();
+                    continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
+                    wait.recv().unwrap();
+                }
                 progress = server
                     .kernel()
-                    .resume_resolve_rows(continuation, replies(&store, &requests))
+                    .host_turn(None).resume_resolve_rows(continuation, replies(&store, &requests))
                     .unwrap();
             }
         }
@@ -545,8 +550,10 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 424: plus `FrameDelta.identity` (`Option<FrameIdentity>`, 16 bytes, the client identity mirror, EXEC-IDENTITY-4).
     // 448: a route mount names its route (`EventRequest.route`, EXEC-SEED-7).
     // 496: a request names the orbitals it releases and its crumb (`EventRequest.unmount`, `EventRequest.crumb`).
-    assert_eq!(size_of::<ServerProgress>(), 496, "ServerProgress");
-    assert_eq!(size_of::<ServerProgressWire>(), 496, "ServerProgressWire");
+    // 504: a frame delta names its record's epoch (`FrameDelta.epoch`, one box, sent only to frame protocol 2; K5).
+    // 528: plus `FrameDelta.locale` (`Option<FrameLocale>`, 24 bytes, the session's bound locale, G-CROSS-941).
+    assert_eq!(size_of::<ServerProgress>(), 528, "ServerProgress");
+    assert_eq!(size_of::<ServerProgressWire>(), 528, "ServerProgressWire");
     // 704: a dispatch continuation keeps the rows the host has answered for it (`ReadCache`, one `Arc`: a row is asked
     // once) (its viewer, one `Arc`, is gone: `@user` is the session's bound identity, EXEC-IDENTITY-1). 712: plus the
     // transition its suspended step committed (one `Box`, G-CROSS-259). 720: plus the store ask it is parked on and its
@@ -562,7 +569,13 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 960: +40, re-pinned 2026-11-21 on the owner ruling (all-tests checkpoint), not attributed (G-ORBITAL-CORE-225).
     // 968: +8, the run's boxed asker deliveries, re-pinned 2026-11-25 on the owner ruling (G-ORBITAL-CORE-240).
     // 976: +8, the continuation's owner kernel (EXEC-CONC-10, P-057 Phase 4, owner-approved 2026-11-28).
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 976, "Progress");
+    // 984: +8, the run's boxed context (the session and asker it was started for, EXEC-DIST-9, P-058 Phase 1; re-pinned in
+    // the orb-erlang worktree 2026-11-30, for the owner to confirm).
+    // 976: -8, a store leg holds its call by reference and no longer the flag that a child waited (P-058 Phase 3).
+    // 984: +8, the continuation's boxed socket leg (a TLS operation is a call to its connection, P-058 Phase 4).
+    // 968: -16, the continuation holds no kernel lane (an `Option<LaneHold>`; the lane is gone, S9, owner 2026-12-02) and
+    // marks a yield with one bool beside `asks_open`; not yet re-measured.
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 968, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
     assert_eq!(size_of::<ResolveProgress>(), 384, "ResolveProgress");

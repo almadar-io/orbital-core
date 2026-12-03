@@ -79,8 +79,8 @@ fn opener() -> RuntimeKernel {
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [
                         ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                     ] },
-                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.result.guest"]] },
-                    { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.result"]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     ask("ASK_BARE", "ASK", json!({})),
                     ask("ASK_ROW", "ASK", json!({ "entityId": "bind-3" })),
@@ -94,14 +94,14 @@ fn opener() -> RuntimeKernel {
     let schema: OrbitalSchema = from_json_value(&program).unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
     kernel.register_schema(schema).unwrap();
-    kernel.dispatch("Opener", None, "GO", from_json_value(&json!({ "program": guest() })).unwrap()).unwrap();
+    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": guest() })).unwrap()).unwrap();
     kernel
 }
 
 fn run(event: &str) -> serde_json::Value {
     let kernel = opener();
-    kernel.dispatch("Opener", None, event, Value::Null).unwrap();
-    serde_json::to_value(&kernel.snapshot_trait("Opener", None).entity).unwrap()
+    kernel.host_turn(None).dispatch("Opener", None, event, Value::Null).unwrap();
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Opener", None).entity).unwrap()
 }
 
 fn emitted(after: &serde_json::Value) -> Vec<(String, Option<f64>)> {

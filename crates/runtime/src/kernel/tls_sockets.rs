@@ -1,24 +1,23 @@
 //! EXEC-HTTP-7: TLS on `os/*` sockets belongs to the kernel. `os/tls-upgrade` (and the TLS argument of
-//! `os/tcp-connect`) runs the client handshake through [`TlsStream`] as a journaled sequence of raw `os/send` and
-//! `os/recv` asks; from then on the program's `os/send`, `os/recv` and `os/close` on that socket carry plaintext and
-//! each becomes its own raw sequence. The host keeps only the raw socket.
+//! `os/tcp-connect`) runs the client handshake; from then on the program's `os/send`, `os/recv` and `os/close` on that
+//! socket carry plaintext. The host keeps only the raw socket.
 //!
-//! A socket's session is its recorded transcript (seed, clock, every inbound ciphertext, write and close). Each
-//! operation rebuilds the client from the transcript as it stands, drives the operation, and appends only the events
-//! the operation itself recorded, when it ends: appends are ordered by completion, so one receive and one send may be
-//! outstanding on a socket together (full duplex) and a replayed dispatch rebuilds the same session. A keyed, routed
-//! `os/send` or `os/recv` that the host defers (EXEC-QUEUE-10) parks here; the host's raw answer reaches
-//! [`RuntimeKernel::tls_complete`], which rebuilds the session, decrypts or encrypts the answer and either asks for the
-//! next raw operation or ends with the program's outcome.
+//! Each socket's session lives in its connection actor ([`super::conn_actor::Conn`]). A program's operation on it is a
+//! socket call: the step journals the call as the program made it, the dispatch hands it to the actor in a socket leg
+//! whose raw asks are the dispatch's own, and the actor's answer is journaled under the call, so a replayed step reads
+//! it and never reaches the socket again. A keyed, routed send or receive whose first raw ask the host defers
+//! (EXEC-QUEUE-10) parks under its key; the host's raw outcome reaches [`RuntimeKernel::tls_complete`], which hands it
+//! to the actor until the operation ends.
 //!
-//! A dispatch step is replayed from its journal each time the host answers an ask, so what a step's TLS operations
-//! change is held in an overlay that lives for one pass: a pass that ends the step commits it, a pass that parks on
-//! the host drops it, and the replay builds it again identically.
+//! A plain socket's operation is a socket call too, its one raw ask the program's own: the kernel only holds the socket
+//! for the asking owner while the operation is in flight ([`super::conn_actor::PlainHolds`]). An owner that ends with
+//! an operation in flight on a socket has that socket closed by the kernel ([`TlsSockets::end_holders`]).
 
 use super::*;
-use super::resumable::AWAITING_HOST;
-use crate::driver::{drive, DriveContext, DriveEnd, Driver, DriverAnswer, DriverAsk, DriverStep};
-use crate::tls::session::{roots_from_pem, web_roots, Recorded};
+use super::conn_actor::{Conn, ConnStep, Ended, PlainHolds, Side, Traffic};
+use super::resumable::{Exchange, IoAnswer, IoRequest, OwnerLabel, SocketCall, AWAITING_HOST};
+use crate::driver::{Driver, DriverAnswer, DriverAsk, DriverStep};
+use crate::tls::session::{roots_from_pem, web_roots};
 use crate::tls::{TlsEvent, TlsStream};
 use orbital_core_base::os::OsOp;
 use orbital_core_base::secret::Secret;
@@ -27,310 +26,294 @@ use orbital_core_base::sync::Mutex;
 use rustls::RootCertStore;
 use std::collections::HashSet;
 
+/// How many tombstones of sockets the host confirmed closed are kept; past it the oldest goes, and an operation on its
+/// id meets the host's own `closed`.
+const CLOSED_TOMBSTONES: usize = 1024;
+
+/// The kernel's sockets: each TLS socket's connection actor, each plain socket's operations in flight, the operations
+/// parked on a deferred raw ask by host key, the sockets whose TLS session ended other than by the program's close, and
+/// the host that closes a raw socket for the kernel.
 #[derive(Default)]
 pub(crate) struct TlsSockets {
-    open: Mutex<HashMap<i64, TlsSocket>>,
-    parks: Mutex<HashMap<i64, Parks>>,
-    pending: Mutex<HashMap<String, PendingTls>>,
-    overlays: Mutex<HashMap<std::thread::ThreadId, Overlay>>,
-    live: Mutex<HashMap<i64, Live>>,
-    rebuilds: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    keep_none: std::sync::atomic::AtomicBool,
+    conns: Mutex<HashMap<i64, Arc<Conn>>>,
+    parks: Mutex<HashMap<String, Park>>,
+    /// An op on one answers `closed` and never reaches the host as plaintext; the program's `os/close` of the id ends
+    /// it (host ids are never reused).
+    tombstones: Mutex<Tombstones>,
+    plain: Mutex<PlainHolds>,
+    host: RwLock<Option<Arc<dyn SessionPending>>>,
 }
 
-/// A socket's session kept from the operation that last advanced it, valid while the transcript is still the
-/// `len` events and `consumed` bytes it reflects; any other state rebuilds the session from the transcript.
-struct Live {
-    stream: TlsStream,
-    len: usize,
-    consumed: usize,
-}
-
-#[derive(Clone)]
-struct TlsSocket {
-    host: String,
-    roots: RootCertStore,
-    alpn: Vec<Vec<u8>>,
-    seed: [u8; 32],
-    now: u64,
-    transcript: Vec<Recorded>,
-    consumed: usize,
-}
-
-/// The keys of the send and the receive parked on a socket.
+/// Tombstoned socket ids: `open` ones the host has not confirmed closed are kept until the program closes the id;
+/// `closed` ones (the host confirmed the raw close) are bounded by [`CLOSED_TOMBSTONES`], oldest first out.
 #[derive(Default)]
-struct Parks {
-    send: Option<String>,
-    recv: Option<String>,
-}
-
-#[derive(Default)]
-struct Delta {
-    events: Vec<Recorded>,
-    consumed: usize,
-}
-
-/// What one pass of one dispatch step changed, kept per thread: owner kernels run passes on several threads at once.
-#[derive(Default)]
-struct Overlay {
-    opened: HashMap<i64, TlsSocket>,
-    deltas: HashMap<i64, Delta>,
+struct Tombstones {
+    open: HashSet<i64>,
     closed: HashSet<i64>,
-    live: HashMap<i64, Live>,
+    order: VecDeque<i64>,
 }
 
-impl TlsSockets {
-    pub(crate) fn begin_pass(&self) {
-        let replaced = self
-            .overlays
-            .lock()
-            .insert(std::thread::current().id(), Overlay::default());
-        tracing::debug!(thread = ?std::thread::current().id(), replaced_open = ?replaced.map(|o| o.opened.keys().copied().collect::<Vec<_>>()), "tls pass begun");
+impl Tombstones {
+    fn insert(&mut self, sock: i64) -> bool {
+        self.closed.remove(&sock);
+        self.open.insert(sock)
     }
 
-    /// End the pass; a pass that ended its step commits what it changed.
-    pub(crate) fn end_pass(&self, complete: bool) {
-        let Some(overlay) = self.overlays.lock().remove(&std::thread::current().id()) else {
-            return;
-        };
-        tracing::debug!(
-            thread = ?std::thread::current().id(),
-            complete,
-            opened = ?overlay.opened.keys().collect::<Vec<_>>(),
-            changed = ?overlay.deltas.keys().collect::<Vec<_>>(),
-            closed = ?overlay.closed,
-            "tls pass ended"
-        );
-        if !complete {
-            return;
-        }
-        let mut open = self.open.lock();
-        for (sock, socket) in overlay.opened {
-            open.insert(sock, socket);
-        }
-        for (sock, delta) in overlay.deltas {
-            if let Some(socket) = open.get_mut(&sock) {
-                socket.transcript.extend(delta.events);
-                socket.consumed += delta.consumed;
-            }
-        }
-        let mut parks = self.parks.lock();
-        let mut live = self.live.lock();
-        for sock in overlay.closed {
-            open.remove(&sock);
-            parks.remove(&sock);
-            live.remove(&sock);
-        }
-        live.extend(overlay.live);
-    }
-
-    /// The transcript length and delivered byte count of `sock`'s session as this pass sees it.
-    fn state(&self, sock: i64) -> Option<(usize, usize)> {
-        let overlays = self.overlays.lock();
-        let mine = overlays.get(&std::thread::current().id());
-        if mine.is_some_and(|o| o.closed.contains(&sock)) {
+    /// Answers the id the bound dropped, if any.
+    fn insert_closed(&mut self, sock: i64) -> Option<i64> {
+        if self.open.contains(&sock) || !self.closed.insert(sock) {
             return None;
         }
-        let (mut len, mut consumed) = match mine.and_then(|o| o.opened.get(&sock)) {
-            Some(socket) => (socket.transcript.len(), socket.consumed),
-            None => {
-                let open = self.open.lock();
-                let Some(socket) = open.get(&sock) else {
-                    let elsewhere: Vec<_> = overlays
-                        .iter()
-                        .filter(|(_, o)| o.opened.contains_key(&sock))
-                        .map(|(thread, _)| format!("{thread:?}"))
-                        .collect();
-                    tracing::debug!(sock, thread = ?std::thread::current().id(), in_pass = mine.is_some(), ?elsewhere, "tls socket not open here");
-                    return None;
-                };
-                (socket.transcript.len(), socket.consumed)
-            }
-        };
-        if let Some(delta) = mine.and_then(|o| o.deltas.get(&sock)) {
-            len += delta.events.len();
-            consumed += delta.consumed;
-        }
-        Some((len, consumed))
-    }
-
-    /// The kept session of `sock` when it reflects exactly `len` events and `consumed` bytes.
-    fn take_live(&self, sock: i64, len: usize, consumed: usize) -> Option<TlsStream> {
-        let mut overlays = self.overlays.lock();
-        let in_pass = overlays.contains_key(&std::thread::current().id());
-        let kept = match overlays.get_mut(&std::thread::current().id()) {
-            Some(mine) => mine
-                .live
-                .remove(&sock)
-                .or_else(|| self.live.lock().remove(&sock)),
-            None => self.live.lock().remove(&sock),
-        };
-        match kept {
-            Some(live) if live.len == len && live.consumed == consumed => Some(live.stream),
-            other => {
-                tracing::debug!(
-                    sock,
-                    len,
-                    consumed,
-                    in_pass,
-                    kept = ?other.as_ref().map(|live| (live.len, live.consumed)),
-                    "tls session rebuilt from the transcript"
-                );
-                None
+        self.order.push_back(sock);
+        while self.order.len() > CLOSED_TOMBSTONES {
+            let oldest = self.order.pop_front()?;
+            if self.closed.remove(&oldest) {
+                return Some(oldest);
             }
         }
-    }
-
-    /// Keep `stream` as `sock`'s session when it is idle and its transcript is the socket's whole transcript.
-    fn keep(&self, sock: i64, stream: TlsStream) {
-        #[cfg(test)]
-        if self.keep_none.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        if stream.is_waiting() {
-            tracing::debug!(sock, "tls session not kept: an ask is outstanding");
-            return;
-        }
-        let Some((len, consumed)) = self.state(sock) else {
-            tracing::debug!(sock, "tls session not kept: the socket is closed");
-            return;
-        };
-        let own = stream.transcript().map(<[Recorded]>::len);
-        if own != Some(len) {
-            tracing::debug!(sock, len, ?own, "tls session not kept: the transcript moved");
-            return;
-        }
-        tracing::debug!(sock, len, consumed, "tls session kept");
-        let live = Live { stream, len, consumed };
-        let mut overlays = self.overlays.lock();
-        match overlays.get_mut(&std::thread::current().id()) {
-            Some(mine) => {
-                mine.live.insert(sock, live);
-            }
-            None => {
-                self.live.lock().insert(sock, live);
-            }
-        }
-    }
-
-    /// Keep a receive's session that a pass abandoned at its raw ask, when the receive changed nothing yet and the
-    /// committed transcript is the one it began from: the replayed pass takes it up again.
-    fn keep_withdrawn(&self, sock: i64, mut stream: TlsStream, start_len: usize) {
-        #[cfg(test)]
-        if self.keep_none.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        if stream.transcript().map(<[Recorded]>::len) != Some(start_len) || !stream.withdraw_recv() {
-            return;
-        }
-        let consumed = match self.open.lock().get(&sock) {
-            Some(socket) if socket.transcript.len() == start_len => socket.consumed,
-            _ => return,
-        };
-        self.live.lock().insert(
-            sock,
-            Live {
-                stream,
-                len: start_len,
-                consumed,
-            },
-        );
-    }
-
-    fn snapshot(&self, sock: i64) -> Option<TlsSocket> {
-        let overlays = self.overlays.lock();
-        let mine = overlays.get(&std::thread::current().id());
-        if mine.is_some_and(|o| o.closed.contains(&sock)) {
-            return None;
-        }
-        let mut socket = match mine.and_then(|o| o.opened.get(&sock)) {
-            Some(socket) => socket.clone(),
-            None => self.open.lock().get(&sock)?.clone(),
-        };
-        if let Some(delta) = mine.and_then(|o| o.deltas.get(&sock)) {
-            socket.transcript.extend(delta.events.iter().cloned());
-            socket.consumed += delta.consumed;
-        }
-        Some(socket)
+        None
     }
 
     fn contains(&self, sock: i64) -> bool {
-        self.state(sock).is_some()
+        self.open.contains(&sock) || self.closed.contains(&sock)
     }
 
-    fn register(&self, sock: i64, socket: TlsSocket) {
-        let mut overlays = self.overlays.lock();
-        match overlays.get_mut(&std::thread::current().id()) {
-            Some(mine) => {
-                tracing::debug!(sock, thread = ?std::thread::current().id(), "tls socket opened in the pass");
-                mine.closed.remove(&sock);
-                mine.opened.insert(sock, socket);
+    fn remove(&mut self, sock: i64) -> bool {
+        let closed = self.closed.remove(&sock);
+        if closed {
+            self.order.retain(|held| *held != sock);
+        }
+        self.open.remove(&sock) || closed
+    }
+
+    fn len(&self) -> usize {
+        self.open.len() + self.closed.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Park {
+    sock: i64,
+    side: Side,
+    /// The plain socket's hold the parked operation is, `None` for a TLS operation.
+    plain: Option<u64>,
+}
+
+/// Whose operations in flight end when an owner ends (EXEC-HTTP-7).
+pub(crate) enum HolderEnd<'a> {
+    /// A client session ended: every owner in it.
+    Session(&'a str),
+    /// A keyed row was dropped: the trait's row in the session that dropped it.
+    Row { session: Option<&'a str>, trait_name: &'a str, row: &'a str },
+    /// The kernel itself ended: every operation.
+    All,
+}
+
+impl HolderEnd<'_> {
+    fn ends(&self, owner: Option<&OwnerLabel>) -> bool {
+        match (self, owner) {
+            (HolderEnd::All, _) => true,
+            (_, None) => false,
+            (HolderEnd::Session(session), Some(owner)) => owner.session.as_deref() == Some(*session),
+            (HolderEnd::Row { session, trait_name, row }, Some(owner)) => {
+                let row = if *row == crate::process_result::RUNTIME_SINGLETON { "" } else { *row };
+                owner.session.as_deref() == *session && owner.trait_name == *trait_name && owner.row == row
             }
-            None => {
-                tracing::debug!(sock, thread = ?std::thread::current().id(), "tls socket opened outside a pass");
-                self.open.lock().insert(sock, socket);
+        }
+    }
+}
+
+impl TlsSockets {
+    pub(crate) fn open_count(&self) -> usize {
+        self.conns.lock().len()
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.parks.lock().len()
+    }
+
+    /// The operations in flight on every TLS socket, parked or driven by a dispatch.
+    pub(crate) fn parks_count(&self) -> usize {
+        let conns: Vec<Arc<Conn>> = self.conns.lock().values().cloned().collect();
+        conns.iter().map(|conn| conn.in_flight()).sum()
+    }
+
+    /// The operations in flight on plain sockets.
+    pub(crate) fn plain_hold_count(&self) -> usize {
+        self.plain.lock().count()
+    }
+
+    pub(crate) fn tombstone_count(&self) -> usize {
+        self.tombstones.lock().len()
+    }
+
+    /// The host the kernel asks to close a raw socket when no step carries the ask.
+    pub(crate) fn set_host(&self, host: Arc<dyn SessionPending>) {
+        *self.host.write() = Some(host);
+    }
+
+    fn conn(&self, sock: i64) -> Option<Arc<Conn>> {
+        self.conns.lock().get(&sock).cloned()
+    }
+
+    fn contains(&self, sock: i64) -> bool {
+        self.conns.lock().contains_key(&sock)
+    }
+
+    /// `sock`'s new session: a connection the host opened under this id replaces any earlier one.
+    fn open(&self, conn: Conn) {
+        let sock = conn.sock();
+        self.tombstones.lock().remove(sock);
+        self.conns.lock().insert(sock, Arc::new(conn));
+    }
+
+    /// Drop `conn` from the table once its session ended; a failed one leaves a tombstone.
+    fn settle(&self, conn: &Arc<Conn>) {
+        let Some(ended) = conn.ended() else { return };
+        self.unlist(conn);
+        if ended == Ended::Failed {
+            self.tombstone(conn.sock(), conn.raw_closed());
+        }
+    }
+
+    fn unlist(&self, conn: &Arc<Conn>) {
+        let sock = conn.sock();
+        let mut conns = self.conns.lock();
+        if conns.get(&sock).is_some_and(|held| Arc::ptr_eq(held, conn)) {
+            conns.remove(&sock);
+        }
+    }
+
+    fn tombstone(&self, sock: i64, confirmed: bool) {
+        let dropped = {
+            let mut tombstones = self.tombstones.lock();
+            if confirmed {
+                tombstones.insert_closed(sock)
+            } else {
+                tombstones.insert(sock);
+                None
+            }
+        };
+        if let Some(dropped) = dropped {
+            self.drop_parks_of(dropped);
+        }
+    }
+
+    /// A session the kernel ends outside its program's close (its dispatch dropped, its key cancelled, its holder
+    /// ended): the host is asked to close the raw socket, and the id is tombstoned.
+    fn end_conn(&self, conn: &Arc<Conn>) {
+        self.unlist(conn);
+        let confirmed = self.close_raw(conn.sock());
+        conn.note_raw_closed(confirmed);
+        self.tombstone(conn.sock(), confirmed);
+    }
+
+    /// Ask the host to close `sock`'s raw socket outside any step: `true` once it confirms the socket closed.
+    fn close_raw(&self, sock: i64) -> bool {
+        let host = self.host.read().clone();
+        match host.and_then(|host| host.close_socket(sock)) {
+            Some(Ok(())) => true,
+            Some(Err(error)) if error.kind == OsErrorKind::Closed => true,
+            Some(Err(error)) => {
+                tracing::warn!(sock, error = %error.message, "the host could not close a socket the kernel ended; its id stays tombstoned");
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// End every operation in flight an owner `end` names holds, and close its socket: a TLS session ends and its id is
+    /// tombstoned; a plain socket's raw socket is closed (tombstoned only when the host could not confirm the close).
+    /// `unpark`: the host drops the ended owner's keyed asks itself (a session's), so their parks go now; otherwise each
+    /// parked operation's completion, which the close brings, answers `closed`.
+    pub(crate) fn end_holders(&self, end: &HolderEnd<'_>, unpark: bool) {
+        let ends = |owner: Option<&OwnerLabel>| end.ends(owner);
+        let conns: Vec<Arc<Conn>> = self.conns.lock().values().cloned().collect();
+        for conn in conns {
+            let Some(keys) = conn.end_holder(&ends) else { continue };
+            tracing::warn!(sock = conn.sock(), "an owner ended with an operation in flight on a TLS socket: the kernel closes it");
+            self.end_conn(&conn);
+            if unpark {
+                keys.iter().for_each(|key| self.unpark(key));
+            }
+        }
+        let ended = self.plain.lock().end_holders(&ends);
+        for (sock, keys) in ended {
+            tracing::warn!(sock, "an owner ended with an operation in flight on a socket: the kernel closes it");
+            if !self.close_raw(sock) {
+                self.tombstones.lock().insert(sock);
+            }
+            if unpark {
+                keys.iter().for_each(|key| self.unpark(key));
             }
         }
     }
 
-    fn record(&self, sock: i64, events: &[Recorded], consumed: usize) {
-        let mut overlays = self.overlays.lock();
-        match overlays.get_mut(&std::thread::current().id()) {
-            Some(mine) => {
-                let delta = mine.deltas.entry(sock).or_default();
-                delta.events.extend_from_slice(events);
-                delta.consumed += consumed;
+    /// A client session ended: the host drops its keyed asks, so the parks of its ended operations go too.
+    pub(crate) fn end_session(&self, session: &str) {
+        self.end_holders(&HolderEnd::Session(session), true);
+    }
+
+    /// The program cancelled the keyed ask parked under `key`: a plain socket's hold ends; a TLS session whose raw ask
+    /// the host dropped no longer matches the wire, so it ends as a dropped dispatch's does.
+    fn cancelled(&self, key: &str) {
+        let Some(Park { sock, side, plain }) = self.parked(key) else { return };
+        match plain {
+            Some(hold) => {
+                self.unpark(key);
+                self.plain.lock().end(sock, hold);
             }
             None => {
-                if let Some(socket) = self.open.lock().get_mut(&sock) {
-                    socket.transcript.extend_from_slice(events);
-                    socket.consumed += consumed;
+                if let Some(conn) = self.conn(sock) {
+                    if conn.abandon(side) {
+                        self.end_conn(&conn);
+                    }
                 }
             }
         }
     }
 
-    fn forget(&self, sock: i64) {
-        let mut overlays = self.overlays.lock();
-        match overlays.get_mut(&std::thread::current().id()) {
-            Some(mine) => {
-                mine.opened.remove(&sock);
-                mine.deltas.remove(&sock);
-                mine.live.remove(&sock);
-                mine.closed.insert(sock);
+    fn park(&self, key: &str, sock: i64, side: Side) {
+        self.parks.lock().insert(key.to_string(), Park { sock, side, plain: None });
+    }
+
+    fn park_plain(&self, key: &str, sock: i64, hold: u64) {
+        self.plain.lock().park(sock, hold);
+        self.parks.lock().insert(key.to_string(), Park { sock, side: Side::Recv, plain: Some(hold) });
+    }
+
+    fn parked(&self, key: &str) -> Option<Park> {
+        self.parks.lock().get(key).copied()
+    }
+
+    fn unpark(&self, key: &str) {
+        self.parks.lock().remove(key);
+    }
+
+    fn drop_parks_of(&self, sock: i64) {
+        self.parks.lock().retain(|_, park| park.sock != sock);
+    }
+
+    /// Whether an op on `sock` meets a tombstone; an `os/close` ends the tombstone, and the parks left on the id, and
+    /// goes on to the host.
+    fn tombstoned(&self, sock: i64, op: OsOp) -> bool {
+        let mut tombstones = self.tombstones.lock();
+        if op == OsOp::Close {
+            if tombstones.remove(sock) {
+                drop(tombstones);
+                self.drop_parks_of(sock);
             }
-            None => {
-                self.open.lock().remove(&sock);
-                self.parks.lock().remove(&sock);
-            }
+            return false;
         }
-        self.live.lock().remove(&sock);
-        let parked = self.parks.lock().remove(&sock);
-        if let Some(parked) = parked {
-            let mut pending = self.pending.lock();
-            for key in parked.send.iter().chain(parked.recv.iter()) {
-                pending.remove(key);
-            }
-        }
+        tombstones.contains(sock)
     }
 }
 
-struct PendingTls {
-    sock: i64,
-    op: TrafficOp,
-    plain: Vec<u8>,
-    resumed: Option<(TlsStream, usize)>,
-    /// For a session parked at its first raw ask: the delivered byte count it began from, so the host's answer resumes
-    /// it only while the transcript is still the one it began from.
-    parked_from: Option<usize>,
-}
-
-#[derive(Clone, Copy)]
-enum TrafficOp {
-    Send { plain: usize },
-    Recv { count: usize },
-    Close,
+impl Drop for TlsSockets {
+    /// The kernel ended: every owner with an operation in flight ended with it.
+    fn drop(&mut self) {
+        self.end_holders(&HolderEnd::All, true);
+    }
 }
 
 /// What the host is asked next to finish a parked TLS operation, or how the operation ended.
@@ -440,7 +423,6 @@ fn parse_spec(op: OsOp, value: &Value, grants: &OsGrants) -> Result<TlsSpec, OsE
 struct Handshaken {
     sock: Value,
     stream: TlsStream,
-    spec: TlsSpec,
 }
 
 /// The handshake as a [`Driver`]: an optional raw connect, then the TLS stream's own asks.
@@ -484,7 +466,7 @@ impl HandshakeRun {
             spec.alpn.clone(),
         );
         self.spec = Some(spec);
-        self.stream = Some(stream.recorded());
+        self.stream = Some(stream);
         self.event(event)
     }
 
@@ -492,7 +474,7 @@ impl HandshakeRun {
         match event {
             TlsEvent::Ask(ask) => DriverStep::Ask(ask),
             TlsEvent::Connected => {
-                let (Some(stream), Some(spec)) = (self.stream.take(), self.spec.take()) else {
+                let Some(stream) = self.stream.take() else {
                     return self.end(Err(fail(
                         self.op,
                         OsErrorKind::Tls,
@@ -500,7 +482,7 @@ impl HandshakeRun {
                     )));
                 };
                 let sock = stream.sock().clone();
-                self.end(Ok(Handshaken { sock, stream, spec }))
+                self.end(Ok(Handshaken { sock, stream }))
             }
             TlsEvent::Failed(message) => {
                 let error = self
@@ -561,121 +543,7 @@ impl Driver for HandshakeRun {
     }
 }
 
-/// A traffic operation as a [`Driver`] over a stream.
-struct TrafficRun {
-    sockets: Arc<TlsSockets>,
-    sock: i64,
-    stream: TlsStream,
-    op: TrafficOp,
-    start_len: usize,
-    done: Option<Result<Value, OsError>>,
-}
-
-impl TrafficRun {
-    fn step(&mut self, event: TlsEvent) -> DriverStep {
-        match advance(
-            &self.sockets,
-            self.sock,
-            &mut self.stream,
-            self.op,
-            self.start_len,
-            event,
-        ) {
-            TlsCompletion::Ask { op, args } => DriverStep::Ask(DriverAsk::Os {
-                op,
-                args,
-                key: None,
-            }),
-            TlsCompletion::Done(outcome) => {
-                self.done = Some(outcome);
-                DriverStep::Done(Ok(Value::Null))
-            }
-        }
-    }
-}
-
-impl Driver for TrafficRun {
-    fn resume(&mut self, answer: DriverAnswer) -> DriverStep {
-        let event = self.stream.resume(answer);
-        self.step(event)
-    }
-}
-
-fn op_of(op: TrafficOp) -> OsOp {
-    match op {
-        TrafficOp::Send { .. } => OsOp::Send,
-        TrafficOp::Recv { .. } => OsOp::Recv,
-        TrafficOp::Close => OsOp::Close,
-    }
-}
-
-/// One stream event of a traffic operation: the next raw ask, or the end, appending the operation's own events to the
-/// socket's transcript (or dropping the session on a failure).
-fn advance(
-    sockets: &TlsSockets,
-    sock: i64,
-    stream: &mut TlsStream,
-    op: TrafficOp,
-    start_len: usize,
-    event: TlsEvent,
-) -> TlsCompletion {
-    let program_op = op_of(op);
-    let commit = |delivered: usize| {
-        let events = stream
-            .transcript()
-            .and_then(|t| t.get(start_len..))
-            .unwrap_or_default();
-        sockets.record(sock, events, delivered);
-    };
-    match (event, op) {
-        (TlsEvent::Ask(DriverAsk::Os { op, args, .. }), _) => TlsCompletion::Ask { op, args },
-        (TlsEvent::Sent, TrafficOp::Send { plain }) => {
-            commit(0);
-            TlsCompletion::Done(Ok(record([("bytes", Value::Number(plain as f64))])))
-        }
-        (TlsEvent::Data(bytes), TrafficOp::Recv { count }) => {
-            let taken = bytes.len().min(count);
-            commit(taken);
-            stream.unread(&bytes[taken..]);
-            TlsCompletion::Done(Ok(record([
-                ("data", Value::bytes(bytes[..taken].to_vec())),
-                ("eof", Value::Bool(false)),
-            ])))
-        }
-        (TlsEvent::Eof, TrafficOp::Recv { .. }) => {
-            commit(0);
-            TlsCompletion::Done(Ok(record([
-                ("data", Value::string("")),
-                ("eof", Value::Bool(true)),
-            ])))
-        }
-        (TlsEvent::Closed, TrafficOp::Close) => {
-            sockets.forget(sock);
-            TlsCompletion::Done(Ok(record([])))
-        }
-        (TlsEvent::TimedOut(error), _) => TlsCompletion::Done(Err(error)),
-        (TlsEvent::Failed(message), _) => {
-            sockets.forget(sock);
-            let error = stream.host_error().cloned().unwrap_or_else(|| {
-                OsError::new(
-                    OsErrorKind::Tls,
-                    format!("{}: {message}", program_op.name()),
-                )
-            });
-            TlsCompletion::Done(Err(error))
-        }
-        (other, _) => {
-            sockets.forget(sock);
-            TlsCompletion::Done(Err(fail(
-                program_op,
-                OsErrorKind::Tls,
-                format!("unexpected {other:?}"),
-            )))
-        }
-    }
-}
-
-fn traffic_of(op: OsOp, args: &[Value]) -> Result<(TrafficOp, Vec<u8>), OsError> {
+fn traffic_of(op: OsOp, args: &[Value]) -> Result<(Traffic, Vec<u8>), OsError> {
     Ok(match op {
         OsOp::Send => match args.get(1) {
             Some(data @ (Value::String(_) | Value::Bytes(_))) => {
@@ -683,7 +551,7 @@ fn traffic_of(op: OsOp, args: &[Value]) -> Result<(TrafficOp, Vec<u8>), OsError>
                     .bytes_view()
                     .map_err(|e| fail(op, OsErrorKind::Invalid, format!("argument 2 is not bytes: {e}")))?
                     .into_owned();
-                (TrafficOp::Send { plain: plain.len() }, plain)
+                (Traffic::Send { plain: plain.len() }, plain)
             }
             _ => {
                 return Err(fail(
@@ -694,7 +562,7 @@ fn traffic_of(op: OsOp, args: &[Value]) -> Result<(TrafficOp, Vec<u8>), OsError>
             }
         },
         OsOp::Recv => match args.get(1).and_then(Value::as_int).and_then(|n| usize::try_from(n).ok()) {
-            Some(count) => (TrafficOp::Recv { count }, Vec::new()),
+            Some(count) => (Traffic::Recv { count }, Vec::new()),
             _ => {
                 return Err(fail(
                     op,
@@ -703,11 +571,413 @@ fn traffic_of(op: OsOp, args: &[Value]) -> Result<(TrafficOp, Vec<u8>), OsError>
                 ))
             }
         },
-        _ => (TrafficOp::Close, Vec::new()),
+        _ => (Traffic::Close, Vec::new()),
     })
 }
 
+/// A socket call on its way through the socket's connection actor: the call as the program made it, the owner whose
+/// step made it, and where the call stands. Its raw asks are the asking dispatch's.
+pub(crate) struct SocketLeg {
+    sockets: Arc<TlsSockets>,
+    request: IoRequest,
+    owner: Option<OwnerLabel>,
+    stage: Stage,
+    answer: Option<IoAnswer>,
+}
+
+type Held = Vec<((String, Option<String>), Result<Option<String>, String>)>;
+
+enum Stage {
+    Start,
+    /// The credential the send's segments name, asked of the host; the ones already answered.
+    Credentials { asked: (String, Option<String>), held: Held },
+    Handshake(Box<HandshakeRun>),
+    /// The raw ask the actor made for this call's operation on `side`; `keyed` while it is the first one, which
+    /// carries the call's key so the host may defer it.
+    Traffic { conn: Arc<Conn>, side: Side, raw: OsOp, keyed: bool },
+    /// A plain socket's operation, asked of the host as the program made it, under the owner's hold.
+    Plain { sock: i64, hold: u64, keyed: bool },
+    Ended,
+}
+
+/// How a socket leg goes on: a raw ask the dispatch makes of the host, or the call's answer to journal.
+pub(crate) enum LegStep {
+    Ask(SocketLeg, IoRequest),
+    Done(Exchange),
+}
+
+enum Next {
+    Ask(Stage, IoRequest),
+    Done(IoAnswer),
+}
+
+impl SocketLeg {
+    /// The host's answer to the leg's raw ask.
+    pub(crate) fn take_answer(&mut self, answer: Option<IoAnswer>) {
+        self.answer = answer;
+    }
+
+    fn parts(&self) -> (OsOp, &[Value], Option<&str>, Option<&CallSite>, Option<&str>, Option<&str>) {
+        match &self.request {
+            IoRequest::Os { op, args, key, site, principal, orbital } => {
+                (*op, args.as_slice(), key.as_deref(), site.as_ref(), principal.as_deref(), orbital.as_deref())
+            }
+            _ => (OsOp::Close, &[], None, None, None, None),
+        }
+    }
+}
+
+impl Drop for SocketLeg {
+    /// A leg dropped with its raw ask out (its dispatch was abandoned) leaves a session that no longer matches the wire;
+    /// a plain socket's hold just ends.
+    fn drop(&mut self) {
+        match &self.stage {
+            Stage::Traffic { conn, side, .. } => {
+                if conn.abandon(*side) {
+                    self.sockets.end_conn(conn);
+                }
+            }
+            Stage::Plain { sock, hold, .. } => self.sockets.plain.lock().end(*sock, *hold),
+            _ => {}
+        }
+    }
+}
+
+fn os_answer(outcome: Result<Value, OsError>) -> IoAnswer {
+    IoAnswer::Os(outcome.map(Secret::new))
+}
+
+fn driver_answer(answer: Option<IoAnswer>) -> DriverAnswer {
+    match answer {
+        Some(IoAnswer::Os(out)) => DriverAnswer::Os(out.map(Secret::into_inner)),
+        Some(IoAnswer::Random(out)) => DriverAnswer::Random(out),
+        Some(IoAnswer::Clock(out)) => DriverAnswer::Clock(out),
+        other => DriverAnswer::Os(Err(OsError::new(OsErrorKind::Io, format!("unexpected host answer {other:?}")))),
+    }
+}
+
 impl RuntimeKernel {
+
+    fn handshake_of(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<HandshakeRun, OsError> {
+        let (connect, spec) = match op {
+            OsOp::TlsUpgrade => {
+                if sock_id(args.first()).is_none() {
+                    return Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"));
+                }
+                let spec = args
+                    .get(1)
+                    .ok_or_else(|| fail(op, OsErrorKind::Invalid, "the TLS argument is missing"))?;
+                (None, spec)
+            }
+            _ => (Some(args[..2].to_vec()), &args[2]),
+        };
+        let (grants, _) = self.grants.os_grants.read().for_orbital(orbital).resolve_anchors(&self.grants.os_anchors.read());
+        let spec = parse_spec(op, spec, &grants)?;
+        Ok(HandshakeRun { op, connect, spec: Some(spec), stream: None, outcome: None })
+    }
+
+    /// The socket leg for the step's one pending request, when it is a socket call.
+    pub(crate) fn socket_leg(&self, pending: &mut crate::resumable::Asks, call: Option<SocketCall>) -> Option<SocketLeg> {
+        let call = call?;
+        if pending.len() != 1 {
+            return None;
+        }
+        let request = pending.pop()?;
+        Some(SocketLeg { sockets: self.tls.clone(), request, owner: call.owner, stage: Stage::Start, answer: None })
+    }
+
+    /// Drive `leg` until it needs the host or has the call's answer.
+    pub(crate) fn drive_socket_leg(&self, mut leg: SocketLeg) -> LegStep {
+        let stage = std::mem::replace(&mut leg.stage, Stage::Ended);
+        let answer = leg.answer.take();
+        let next = match stage {
+            Stage::Start => self.leg_start(&leg),
+            Stage::Credentials { asked, mut held } => {
+                let value = match answer {
+                    Some(IoAnswer::Secret(out)) => out.map(|value| value.map(Secret::into_inner)),
+                    other => Err(format!("unexpected answer to a credential ask: {other:?}")),
+                };
+                held.push((asked, value));
+                self.leg_traffic(&leg, held)
+            }
+            Stage::Handshake(mut run) => {
+                let step = run.resume(driver_answer(answer));
+                self.leg_handshake(&leg, run, step)
+            }
+            Stage::Traffic { conn, side, raw, keyed } => match answer {
+                Some(IoAnswer::ServiceDeferred) if keyed => {
+                    if let Some(key) = leg.parts().2 {
+                        self.tls.park(key, conn.sock(), side);
+                        conn.mark_parked(side);
+                    }
+                    Next::Done(IoAnswer::ServiceDeferred)
+                }
+                Some(IoAnswer::Os(out)) => {
+                    let outcome = out
+                        .map(Secret::into_inner)
+                        .and_then(|answer| orbital_core_base::os::answer_with_declared_bytes(raw, answer));
+                    let step = conn.answer(side, outcome);
+                    self.leg_conn_step(&leg, conn, side, step, false)
+                }
+                other => {
+                    let step = conn.answer(side, Err(fail(raw, OsErrorKind::Io, format!("the host answered {other:?}"))));
+                    self.leg_conn_step(&leg, conn, side, step, false)
+                }
+            },
+            Stage::Plain { sock, hold, keyed } => match answer {
+                Some(IoAnswer::ServiceDeferred) if keyed => {
+                    match leg.parts().2 {
+                        Some(key) => self.tls.park_plain(key, sock, hold),
+                        None => self.tls.plain.lock().end(sock, hold),
+                    }
+                    Next::Done(IoAnswer::ServiceDeferred)
+                }
+                Some(answer) => {
+                    let closed = leg.parts().0 == OsOp::Close && matches!(&answer, IoAnswer::Os(Ok(_)));
+                    let left = {
+                        let mut plain = self.tls.plain.lock();
+                        plain.end(sock, hold);
+                        if closed { plain.end_socket(sock) } else { Vec::new() }
+                    };
+                    left.iter().for_each(|key| self.tls.unpark(key));
+                    Next::Done(answer)
+                }
+                None => {
+                    self.tls.plain.lock().end(sock, hold);
+                    Next::Done(os_answer(Err(fail(leg.parts().0, OsErrorKind::Io, "the host answered nothing"))))
+                }
+            },
+            Stage::Ended => Next::Done(os_answer(Err(OsError::new(OsErrorKind::Io, "the socket call already ended")))),
+        };
+        match next {
+            Next::Ask(stage, request) => {
+                leg.stage = stage;
+                LegStep::Ask(leg, request)
+            }
+            Next::Done(answer) => {
+                let request = leg.request.clone();
+                LegStep::Done(Exchange::new(request, answer))
+            }
+        }
+    }
+
+    fn leg_start(&self, leg: &SocketLeg) -> Next {
+        let (op, args, _, _, _, orbital) = leg.parts();
+        match op {
+            OsOp::TlsUpgrade | OsOp::TcpConnect => {
+                let mut run = match self.handshake_of(op, args, orbital) {
+                    Ok(run) => Box::new(run),
+                    Err(error) => return Next::Done(os_answer(Err(error))),
+                };
+                let sock = match op {
+                    OsOp::TlsUpgrade => {
+                        let Some(id) = sock_id(args.first()) else {
+                            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"))));
+                        };
+                        if self.tls.contains(id) {
+                            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket is already TLS"))));
+                        }
+                        let checked = self.tls.plain.lock().begin(id, op, leg.owner.as_ref(), None);
+                        match checked {
+                            Err(refused) => return Next::Done(os_answer(Err(refused))),
+                            Ok(hold) => self.tls.plain.lock().end(id, hold),
+                        }
+                        Some(Value::Number(id as f64))
+                    }
+                    _ => None,
+                };
+                let step = run.first(sock);
+                self.leg_handshake(leg, run, step)
+            }
+            _ => match sock_id(args.first()) {
+                Some(sock) if self.tls.contains(sock) => self.leg_traffic(leg, Vec::new()),
+                Some(sock) if self.tls.tombstoned(sock, op) => Next::Done(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket")))),
+                sock => self.leg_plain(leg, sock),
+            },
+        }
+    }
+
+    /// A plain socket's operation: held for the asking owner (another owner's operation in flight refuses it), then
+    /// asked of the host exactly as the program made it, so its bytes, deferral and completion are the host's own.
+    fn leg_plain(&self, leg: &SocketLeg, sock: Option<i64>) -> Next {
+        let (op, _, key, site, _, _) = leg.parts();
+        let Some(sock) = sock else {
+            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"))));
+        };
+        match self.tls.plain.lock().begin(sock, op, leg.owner.as_ref(), key) {
+            Err(refused) => Next::Done(os_answer(Err(refused))),
+            Ok(hold) => Next::Ask(Stage::Plain { sock, hold, keyed: key.is_some() && site.is_some() }, leg.request.clone()),
+        }
+    }
+
+    fn leg_handshake(&self, leg: &SocketLeg, mut run: Box<HandshakeRun>, mut step: DriverStep) -> Next {
+        let orbital = leg.parts().5;
+        loop {
+            let ask = match step {
+                DriverStep::Done(_) => return self.leg_handshaken(leg, *run),
+                DriverStep::Ask(ask) => ask,
+            };
+            let request = match ask {
+                DriverAsk::Os { op, args, key } => IoRequest::Os {
+                    op,
+                    args,
+                    key,
+                    site: None,
+                    principal: None,
+                    orbital: orbital.map(str::to_string),
+                },
+                DriverAsk::Random { bytes } => IoRequest::Random { bytes },
+                DriverAsk::Clock => match self.io.configured_now() {
+                    Some(now) => {
+                        step = run.resume(DriverAnswer::Clock(Ok(now)));
+                        continue;
+                    }
+                    None => IoRequest::Clock,
+                },
+                other => {
+                    step = run.resume(DriverAnswer::Os(Err(OsError::new(OsErrorKind::Io, format!("a handshake does not ask {other:?}")))));
+                    continue;
+                }
+            };
+            return Next::Ask(Stage::Handshake(run), request);
+        }
+    }
+
+    fn leg_handshaken(&self, leg: &SocketLeg, run: HandshakeRun) -> Next {
+        let op = leg.parts().0;
+        let outcome = run
+            .outcome
+            .unwrap_or_else(|| Err(fail(op, OsErrorKind::Tls, "the handshake ended with no outcome")));
+        let Handshaken { sock, stream } = match outcome {
+            Ok(done) => done,
+            Err(error) => return Next::Done(os_answer(Err(error))),
+        };
+        let Some(id) = sock_id(Some(&sock)) else {
+            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Io, "the host answered a socket that is not a handle"))));
+        };
+        let negotiated = stream
+            .alpn_protocol()
+            .map(|name| String::from_utf8_lossy(&name).into_owned());
+        let Some((client, inbox, eof_seen)) = stream.into_session() else {
+            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Tls, "the handshake ended with no session"))));
+        };
+        self.tls.open(Conn::new(id, client, inbox, eof_seen));
+        let mut answer = vec![("sock", sock)];
+        if let Some(name) = negotiated {
+            answer.push(("alpn", Value::string(name)));
+        }
+        Next::Done(os_answer(Ok(record(answer))))
+    }
+
+    /// The send's credential segments are filled in here, each credential asked of the host by name as one of the
+    /// leg's raw asks, so the journal holds only the call as the program made it and the host sees only ciphertext.
+    fn leg_traffic(&self, leg: &SocketLeg, held: Held) -> Next {
+        let (op, args, key, _, principal, _) = leg.parts();
+        let missing = std::cell::RefCell::new(None);
+        let source = |name: &str, who: Option<&str>| -> Result<Option<String>, String> {
+            if let Some((_, value)) = held.iter().find(|((n, w), _)| n == name && w.as_deref() == who) {
+                return value.clone();
+            }
+            *missing.borrow_mut() = Some((name.to_string(), who.map(str::to_string)));
+            Err(AWAITING_HOST.to_string())
+        };
+        let resolved = orbital_core_base::os::resolve_credential_segments(op, args, principal, Some(&source));
+        if let Some((name, who)) = missing.into_inner() {
+            let request = IoRequest::Secret { name: name.clone(), principal: who.clone() };
+            return Next::Ask(Stage::Credentials { asked: (name, who), held }, request);
+        }
+        let resolved = match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => return Next::Done(os_answer(Err(error))),
+        };
+        let (traffic, plain) = match traffic_of(op, &resolved) {
+            Ok(traffic) => traffic,
+            Err(error) => return Next::Done(os_answer(Err(error))),
+        };
+        let Some(conn) = sock_id(args.first()).and_then(|sock| self.tls.conn(sock)) else {
+            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket"))));
+        };
+        let step = conn.begin(traffic, &plain, leg.owner.as_ref(), key);
+        self.leg_conn_step(leg, conn, traffic.side(), step, true)
+    }
+
+    fn leg_conn_step(&self, leg: &SocketLeg, conn: Arc<Conn>, side: Side, step: ConnStep, first: bool) -> Next {
+        match step {
+            ConnStep::Done(outcome) => {
+                self.tls.settle(&conn);
+                Next::Done(os_answer(outcome))
+            }
+            ConnStep::Ask { op, args } => {
+                let (_, _, key, site, _, _) = leg.parts();
+                let keyed = first && matches!(op, OsOp::Send | OsOp::Recv) && key.is_some() && site.is_some();
+                let request = IoRequest::Os {
+                    op,
+                    args,
+                    key: if keyed { key.map(str::to_string) } else { None },
+                    site: if keyed { site.cloned() } else { None },
+                    principal: None,
+                    orbital: None,
+                };
+                Next::Ask(Stage::Traffic { conn, side, raw: op, keyed }, request)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tls_open_op_error(&self, sock: i64, send: bool) -> Option<OsErrorKind> {
+        let traffic = if send { Traffic::Send { plain: 0 } } else { Traffic::Recv { count: 1 } };
+        match self.tls.conn(sock) {
+            Some(conn) => conn.refusal(traffic, None).map(|error| error.kind),
+            None => Some(OsErrorKind::Closed),
+        }
+    }
+
+    /// The program cancelled `keys` (program keys of this step's owner): a socket operation parked under one ends.
+    pub(super) fn cancel_socket_ops(&self, keys: &[&str]) {
+        for key in keys {
+            self.tls.cancelled(&self.io.host_key(key));
+        }
+    }
+
+    /// Whether `key` names a keyed TLS operation parked on a deferred raw ask.
+    pub fn tls_pending(&self, key: &str) -> bool {
+        self.tls.parked(key).is_some()
+    }
+
+    /// Park `key` as a socket leg does once the host deferred its raw read, on a socket that is not open.
+    #[cfg(test)]
+    pub(crate) fn tls_park_for_test(&self, key: &str) {
+        self.tls.park(key, -1, Side::Recv);
+    }
+
+    /// Feed the host's raw outcome of the ask that parked `key` into its TLS operation. `None` when `key` parks no
+    /// TLS operation (the outcome is the program's as it stands); otherwise the next raw ask the host must answer
+    /// (pass its outcome to this method again) or the program's outcome. The socket's connection actor holds the
+    /// session, so operations that completed meanwhile are part of it.
+    pub fn tls_complete(&self, key: &str, raw: Result<Value, OsError>) -> Option<TlsCompletion> {
+        let Park { sock, side, plain } = self.tls.parked(key)?;
+        if let Some(hold) = plain {
+            self.tls.unpark(key);
+            self.tls.plain.lock().end(sock, hold);
+            return Some(TlsCompletion::Done(raw));
+        }
+        let Some(conn) = self.tls.conn(sock) else {
+            self.tls.unpark(key);
+            let op = if side == Side::Recv { OsOp::Recv } else { OsOp::Send };
+            return Some(TlsCompletion::Done(Err(fail(op, OsErrorKind::Closed, "not an open socket"))));
+        };
+        match conn.answer(side, raw) {
+            ConnStep::Ask { op, args } => Some(TlsCompletion::Ask { op, args }),
+            ConnStep::Done(outcome) => {
+                self.tls.unpark(key);
+                self.tls.settle(&conn);
+                Some(TlsCompletion::Done(outcome))
+            }
+        }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The kernel's answer to an `os/` ask it owns or that rides a TLS socket; `None` when the host answers it.
     pub(super) fn tls_os(
         &self,
@@ -719,425 +989,54 @@ impl RuntimeKernel {
     ) -> Option<Result<Value, OsError>> {
         match op {
             OsOp::Fetch => self.fetch_refusal(op, args, orbital).map(Err),
-            OsOp::TlsUpgrade => Some(self.tls_handshake(op, args, orbital)),
-            OsOp::TcpConnect if args.len() > 2 => Some(self.tls_handshake(op, args, orbital)),
+            OsOp::TlsUpgrade => Some(self.tls_handshake(op, args, key, principal, orbital)),
+            OsOp::TcpConnect if args.len() > 2 => Some(self.tls_handshake(op, args, key, principal, orbital)),
             OsOp::Send | OsOp::Recv | OsOp::Close => {
                 let sock = sock_id(args.first())?;
-                if !self.tls.contains(sock) {
-                    return None;
+                if self.step_io().in_step() || self.tls.contains(sock) {
+                    return Some(self.socket_call(op, args, key, principal, orbital));
                 }
-                Some(self.tls_traffic(op, sock, args, key, principal))
+                if self.tls.tombstoned(sock, op) {
+                    return Some(Err(fail(op, OsErrorKind::Closed, "not an open socket")));
+                }
+                None
             }
             _ => None,
         }
     }
 
-    fn tls_handshake(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
-        let (connect, sock, spec) = match op {
-            OsOp::TlsUpgrade => {
-                let Some(sock) = sock_id(args.first()) else {
-                    return Err(fail(
-                        op,
-                        OsErrorKind::Invalid,
-                        "the socket must be an open handle",
-                    ));
-                };
-                if self.tls.contains(sock) {
-                    return Err(fail(op, OsErrorKind::Invalid, "the socket is already TLS"));
-                }
-                let spec = args
-                    .get(1)
-                    .ok_or_else(|| fail(op, OsErrorKind::Invalid, "the TLS argument is missing"))?;
-                (None, Some(Value::Number(sock as f64)), spec)
-            }
-            _ => (Some(args[..2].to_vec()), None, &args[2]),
-        };
-        let spec = parse_spec(op, spec, self.grants.os_grants.read().for_orbital(orbital))?;
-        let mut run = HandshakeRun {
-            op,
-            connect,
-            spec: Some(spec),
-            stream: None,
-            outcome: None,
-        };
-        let first = run.first(sock);
-        match drive(&self.io, &mut run, first, DriveContext { orbital, ..DriveContext::default() }) {
-            DriveEnd::Done(_) => {}
-            DriveEnd::AwaitingHost => return Err(OsError::new(OsErrorKind::Io, AWAITING_HOST)),
-        }
-        let Handshaken { sock, stream, spec } = run
-            .outcome
-            .ok_or_else(|| fail(op, OsErrorKind::Tls, "the handshake ended with no outcome"))??;
-        let Some(id) = sock_id(Some(&sock)) else {
-            return Err(fail(
-                op,
-                OsErrorKind::Io,
-                "the host answered a socket that is not a handle",
-            ));
-        };
-        let negotiated = stream
-            .alpn_protocol()
-            .map(|name| String::from_utf8_lossy(&name).into_owned());
-        let transcript = stream
-            .transcript()
-            .map(<[Recorded]>::to_vec)
-            .unwrap_or_default();
-        self.tls.register(
-            id,
-            TlsSocket {
-                host: spec.server_name,
-                roots: spec.roots,
-                alpn: spec.alpn,
-                seed: stream.seed(),
-                now: stream.now_secs(),
-                transcript,
-                consumed: 0,
-            },
-        );
-        self.tls.keep(id, stream.surviving_timeouts());
-        let mut answer = vec![("sock", sock)];
-        if let Some(name) = negotiated {
-            answer.push(("alpn", Value::string(name)));
-        }
-        Ok(record(answer))
-    }
-
-    fn tls_traffic(
+    /// The handshake's arguments are checked here, before any raw ask; the handshake itself is a socket call.
+    fn tls_handshake(
         &self,
         op: OsOp,
-        sock: i64,
         args: &[Value],
         key: Option<&str>,
         principal: Option<&str>,
+        orbital: Option<&str>,
     ) -> Result<Value, OsError> {
-        let resolved = self.resolve_segments(op, args, principal)?;
-        let (traffic, plain) = traffic_of(op, &resolved)?;
-        self.tls_claim(op, sock, traffic, key)?;
-        let (mut stream, start_len) = self.tls_stream(op, sock)?;
-        let first = match traffic {
-            TrafficOp::Send { .. } => stream.send(&plain),
-            TrafficOp::Recv { .. } => stream.recv(),
-            TrafficOp::Close => stream.close(),
-        };
-        let sockets = self.tls.clone();
-        let first_step = match advance(&sockets, sock, &mut stream, traffic, start_len, first) {
-            TlsCompletion::Ask { op, args } => DriverStep::Ask(DriverAsk::Os {
-                op,
-                args,
-                key: None,
-            }),
-            TlsCompletion::Done(outcome) => {
-                if outcome.is_ok() {
-                    self.tls.keep(sock, stream);
-                }
-                return outcome;
-            }
-        };
-        if let (
-            Some(key),
-            DriverStep::Ask(DriverAsk::Os {
-                op: raw_op,
-                args: raw_args,
-                ..
-            }),
-        ) = (key, &first_step)
-        {
-            if matches!(raw_op, OsOp::Send | OsOp::Recv) && self.io.os_site(op, Some(key)).is_some()
-            {
-                let answer = self.io.os(*raw_op, raw_args, Some(key), None, None);
-                if self.io.peek_call_verdict() == Some(CallVerdict::Deferred) {
-                    self.tls_park(sock, traffic, key);
-                    let parked_from = self.tls.state(sock).map(|(_, consumed)| consumed);
-                    self.tls.pending.lock().insert(
-                        key.to_string(),
-                        PendingTls {
-                            sock,
-                            op: traffic,
-                            plain,
-                            resumed: Some((stream, start_len)),
-                            parked_from,
-                        },
-                    );
-                    return Ok(Value::Null);
-                }
-                if self.io.suspended() {
-                    if matches!(traffic, TrafficOp::Recv { .. }) {
-                        self.tls.keep_withdrawn(sock, stream, start_len);
-                    }
-                    return Err(OsError::new(OsErrorKind::Io, AWAITING_HOST));
-                }
-                let mut run = TrafficRun {
-                    sockets,
-                    sock,
-                    stream,
-                    op: traffic,
-                    start_len,
-                    done: None,
-                };
-                let step = run.resume(DriverAnswer::Os(answer));
-                return self.finish_traffic(run, step);
-            }
-        }
-        let run = TrafficRun {
-            sockets,
-            sock,
-            stream,
-            op: traffic,
-            start_len,
-            done: None,
-        };
-        self.finish_traffic(run, first_step)
+        self.handshake_of(op, args, orbital)?;
+        self.socket_call(op, args, key, principal, orbital)
     }
 
-    /// The credential segments of a TLS `os/send` are filled in here, before the plaintext is framed into records: the
-    /// kernel asks each credential by name, so the journal holds the names and a replay asks again, and the host sees
-    /// only ciphertext.
-    fn resolve_segments(&self, op: OsOp, args: &[Value], principal: Option<&str>) -> Result<Vec<Value>, OsError> {
-        let awaiting = std::cell::Cell::new(false);
-        let held = |name: &str, owner: Option<&str>| {
-            self.io.secret(name, owner).map(|held| held.map(Secret::into_inner)).inspect_err(|message| awaiting.set(message == AWAITING_HOST))
-        };
-        let resolved = orbital_core_base::os::resolve_credential_segments(op, args, principal, Some(&held));
-        if awaiting.get() {
-            return Err(OsError::new(OsErrorKind::Io, AWAITING_HOST));
-        }
-        resolved
-    }
-
-    fn finish_traffic(&self, mut run: TrafficRun, step: DriverStep) -> Result<Value, OsError> {
-        match drive(&self.io, &mut run, step, DriveContext::default()) {
-            DriveEnd::Done(_) => {
-                let outcome = run.done.take().unwrap_or_else(|| {
-                    Err(OsError::new(
-                        OsErrorKind::Tls,
-                        "the TLS operation ended with no outcome",
-                    ))
-                });
-                if outcome.is_ok() {
-                    self.tls.keep(run.sock, run.stream);
-                }
-                outcome
-            }
-            DriveEnd::AwaitingHost => {
-                if matches!(run.op, TrafficOp::Recv { .. }) {
-                    self.tls.keep_withdrawn(run.sock, run.stream, run.start_len);
-                }
-                Err(OsError::new(OsErrorKind::Io, AWAITING_HOST))
-            }
-        }
-    }
-
-    /// One send and one receive may be outstanding on a socket; a second of the same direction is refused. The
-    /// operation that holds the park (a replay of it) is not a second.
-    fn tls_claim(
+    fn socket_call(
         &self,
         op: OsOp,
-        sock: i64,
-        traffic: TrafficOp,
+        args: &[Value],
         key: Option<&str>,
-    ) -> Result<(), OsError> {
-        if !self.tls.contains(sock) {
-            return Err(fail(op, OsErrorKind::Closed, "not an open socket"));
+        principal: Option<&str>,
+        orbital: Option<&str>,
+    ) -> Result<Value, OsError> {
+        let io = self.step_io();
+        if !io.in_step() {
+            return Err(fail(op, OsErrorKind::Unsupported, "a TLS socket is the kernel's, reached only from a resumable dispatch"));
         }
-        let parks = self.tls.parks.lock();
-        let held = parks.get(&sock).and_then(|p| match traffic {
-            TrafficOp::Send { .. } => p.send.as_deref(),
-            TrafficOp::Recv { .. } => p.recv.as_deref(),
-            TrafficOp::Close => None,
-        });
-        match held {
-            Some(held) if Some(held) != key => Err(fail(
-                op,
-                OsErrorKind::Invalid,
-                "a TLS operation of this direction is pending on the socket",
-            )),
-            _ => Ok(()),
-        }
+        io.socket_os(op, args, key, principal, orbital, io.step_owner())
     }
 
-    fn tls_park(&self, sock: i64, traffic: TrafficOp, key: &str) {
-        let mut parks = self.tls.parks.lock();
-        let parked = parks.entry(sock).or_default();
-        match traffic {
-            TrafficOp::Send { .. } => parked.send = Some(key.to_string()),
-            TrafficOp::Recv { .. } => parked.recv = Some(key.to_string()),
-            TrafficOp::Close => {}
-        }
-    }
-
-    fn tls_unpark(&self, sock: i64, traffic: TrafficOp) {
-        if let Some(parked) = self.tls.parks.lock().get_mut(&sock) {
-            match traffic {
-                TrafficOp::Send { .. } => parked.send = None,
-                TrafficOp::Recv { .. } => parked.recv = None,
-                TrafficOp::Close => {}
-            }
-        }
-    }
-
-    /// The stream of `sock`'s session rebuilt from its transcript as it stands, and the transcript length it began at.
-    fn tls_stream(&self, op: OsOp, sock: i64) -> Result<(TlsStream, usize), OsError> {
-        let (len, consumed) = self
-            .tls
-            .state(sock)
-            .ok_or_else(|| fail(op, OsErrorKind::Closed, "not an open socket"))?;
-        if let Some(stream) = self.tls.take_live(sock, len, consumed) {
-            return Ok((stream, len));
-        }
-        self.tls
-            .rebuilds
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let socket = self
-            .tls
-            .snapshot(sock)
-            .ok_or_else(|| fail(op, OsErrorKind::Closed, "not an open socket"))?;
-        let replayed = crate::tls::TlsClient::replay_with_alpn(
-            &socket.host,
-            socket.seed,
-            socket.now,
-            socket.roots.clone(),
-            &socket.alpn,
-            &socket.transcript,
-        )
-        .map_err(|e| fail(op, OsErrorKind::Tls, e))?;
-        let undelivered = replayed.plaintext.len().saturating_sub(socket.consumed);
-        let eof_seen = socket
-            .transcript
-            .iter()
-            .any(|event| matches!(event, Recorded::Eof));
-        let stream = TlsStream::established(
-            &socket.host,
-            Value::Number(sock as f64),
-            socket.seed,
-            socket.now,
-            replayed,
-            undelivered,
-            eof_seen,
-        );
-        Ok((stream, socket.transcript.len()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tls_open_op_error(&self, sock: i64, send: bool) -> Option<OsErrorKind> {
-        let traffic = if send {
-            TrafficOp::Send { plain: 0 }
-        } else {
-            TrafficOp::Recv { count: 1 }
-        };
-        self.tls_claim(OsOp::Recv, sock, traffic, None)
-            .err()
-            .map(|e| e.kind)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tls_forget_live_for_test(&self) {
-        self.tls
-            .keep_none
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tls_rebuilds(&self) -> usize {
-        self.tls.rebuilds.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(super) fn tls_begin_pass(&self) {
-        self.tls.begin_pass();
-    }
-
-    pub(super) fn tls_end_pass(&self, complete: bool) {
-        self.tls.end_pass(complete);
-    }
-
-    /// Whether `key` names a keyed TLS operation parked on a deferred raw ask.
-    pub fn tls_pending(&self, key: &str) -> bool {
-        self.tls.pending.lock().contains_key(key)
-    }
-
-    /// Park `key` as `tls_traffic` does once the host deferred its raw read, on a socket that is not open.
-    #[cfg(test)]
-    pub(crate) fn tls_park_for_test(&self, key: &str) {
-        self.tls.pending.lock().insert(
-            key.to_string(),
-            PendingTls {
-                sock: -1,
-                op: TrafficOp::Recv { count: 16 },
-                plain: Vec::new(),
-                resumed: None,
-                parked_from: None,
-            },
-        );
-    }
-
-    /// Feed the host's raw outcome of the ask that parked `key` into its TLS operation. `None` when `key` parks no
-    /// TLS operation (the outcome is the program's as it stands); otherwise the next raw ask the host must answer
-    /// (pass its outcome to this method again) or the program's outcome. The session is rebuilt from the transcript as
-    /// it stands now, so operations that completed meanwhile are part of it.
-    pub fn tls_complete(&self, key: &str, raw: Result<Value, OsError>) -> Option<TlsCompletion> {
-        let PendingTls {
-            sock,
-            op,
-            plain,
-            resumed,
-            parked_from,
-        } = self.tls.pending.lock().remove(key)?;
-        let program_op = op_of(op);
-        let resumed = match (resumed, parked_from) {
-            (Some((stream, start_len)), Some(consumed))
-                if self.tls.state(sock) != Some((start_len, consumed)) =>
-            {
-                drop(stream);
-                None
-            }
-            (resumed, _) => resumed,
-        };
-        let (mut stream, start_len) = match resumed {
-            Some(resumed) => resumed,
-            None => match self.tls_stream(program_op, sock) {
-                Ok((mut stream, start_len)) => {
-                    let first = match op {
-                        TrafficOp::Send { .. } => stream.send(&plain),
-                        _ => stream.recv(),
-                    };
-                    if !matches!(first, TlsEvent::Ask(DriverAsk::Os { .. })) {
-                        self.tls_unpark(sock, op);
-                        return Some(TlsCompletion::Done(Err(fail(
-                            program_op,
-                            OsErrorKind::Tls,
-                            "the session moved while the operation was parked",
-                        ))));
-                    }
-                    (stream, start_len)
-                }
-                Err(error) => {
-                    self.tls_unpark(sock, op);
-                    return Some(TlsCompletion::Done(Err(error)));
-                }
-            },
-        };
-        let event = stream.resume(DriverAnswer::Os(raw));
-        let completion = advance(&self.tls, sock, &mut stream, op, start_len, event);
-        match &completion {
-            TlsCompletion::Ask { .. } => {
-                self.tls.pending.lock().insert(
-                    key.to_string(),
-                    PendingTls {
-                        sock,
-                        op,
-                        plain,
-                        resumed: Some((stream, start_len)),
-                        parked_from: None,
-                    },
-                );
-            }
-            TlsCompletion::Done(outcome) => {
-                self.tls_unpark(sock, op);
-                if outcome.is_ok() {
-                    self.tls.keep(sock, stream);
-                }
-            }
-        }
-        Some(completion)
+    /// A keyed row dropped (EXEC-HTTP-7): an operation in flight its row holds on a socket closes that socket.
+    pub(super) fn end_socket_holder_row(&self, trait_name: &str, row: &str) {
+        let session = self.thread_session();
+        self.tls.end_holders(&HolderEnd::Row { session: session.as_deref(), trait_name, row }, false);
     }
 }
 
@@ -1151,67 +1050,18 @@ mod tests {
     use crate::tls::stream::tests::{FakeServer, CERT, NOW};
     use serde_json::{json, Value as Json};
 
-    fn bare_socket() -> TlsSocket {
-        TlsSocket {
-            host: "example.test".into(),
-            roots: RootCertStore::empty(),
-            alpn: Vec::new(),
-            seed: [0; 32],
-            now: 0,
-            transcript: Vec::new(),
-            consumed: 0,
-        }
-    }
-
-    fn committed_consumed(sockets: &TlsSockets, sock: i64) -> usize {
-        sockets.open.lock().get(&sock).map(|s| s.consumed).unwrap_or(usize::MAX)
-    }
-
     #[test]
-    fn a_pass_on_another_thread_does_not_drop_this_pass_s_session_changes() {
+    fn a_tombstone_answers_closed_until_the_program_closes_the_socket() {
         let sockets = TlsSockets::default();
-        sockets.register(7, bare_socket());
-        let start = std::sync::Barrier::new(2);
-        let other_begun = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                sockets.begin_pass();
-                sockets.record(7, &[], 5);
-                start.wait();
-                other_begun.wait();
-                sockets.end_pass(true);
-            });
-            start.wait();
-            sockets.begin_pass();
-            other_begun.wait();
-        });
-        assert_eq!(committed_consumed(&sockets, 7), 5);
-        sockets.end_pass(true);
-        assert_eq!(committed_consumed(&sockets, 7), 5);
-    }
-
-    #[test]
-    fn control_an_abandoned_pass_commits_nothing_while_another_thread_s_pass_runs() {
-        let sockets = TlsSockets::default();
-        sockets.register(7, bare_socket());
-        let start = std::sync::Barrier::new(2);
-        let other_begun = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                sockets.begin_pass();
-                sockets.record(7, &[], 5);
-                start.wait();
-                other_begun.wait();
-                sockets.end_pass(false);
-            });
-            start.wait();
-            sockets.begin_pass();
-            sockets.record(7, &[], 3);
-            other_begun.wait();
-        });
-        assert_eq!(committed_consumed(&sockets, 7), 0);
-        sockets.end_pass(true);
-        assert_eq!(committed_consumed(&sockets, 7), 3);
+        sockets.tombstones.lock().insert(7);
+        assert!(!sockets.contains(7));
+        assert!(sockets.tombstoned(7, OsOp::Send), "a send meets the tombstone");
+        assert!(sockets.tombstoned(7, OsOp::Recv), "a receive meets the tombstone");
+        assert_eq!(sockets.tombstone_count(), 1);
+        assert!(!sockets.tombstoned(7, OsOp::Close), "the program's close goes on to the host");
+        assert_eq!(sockets.tombstone_count(), 0, "and ends the tombstone");
+        assert!(!sockets.tombstoned(7, OsOp::Send));
+        assert!(!sockets.tombstoned(8, OsOp::Send), "control: a socket that never had a session has none");
     }
 
     fn pem() -> String {
@@ -1302,6 +1152,10 @@ mod tests {
         asked: Vec<String>,
         asked_for: Vec<Option<String>>,
         viewer: Option<Json>,
+        /// The raw sockets closed, by the program or by the kernel through [`FakeHost`]: an op on one answers `closed`.
+        closed: Arc<Mutex<HashSet<i64>>>,
+        /// The socket is plain: its bytes never reach the fake TLS server, and a receive answers `pong`.
+        plain: bool,
     }
 
     impl Wire {
@@ -1317,6 +1171,8 @@ mod tests {
                 asked: Vec::new(),
                 asked_for: Vec::new(),
                 viewer: None,
+                closed: Arc::default(),
+                plain: false,
             }
         }
 
@@ -1367,21 +1223,34 @@ mod tests {
 
         fn os(&mut self, op: OsOp, args: &[Value]) -> Result<Value, OsError> {
             match op {
-                OsOp::TcpConnect => Ok(record([("sock", Value::Number(5.0))])),
+                OsOp::TcpConnect => {
+                    self.closed.lock().remove(&5);
+                    Ok(record([("sock", Value::Number(5.0))]))
+                }
+                OsOp::Send | OsOp::Recv if sock_id(args.first()).is_some_and(|sock| self.closed.lock().contains(&sock)) => {
+                    Err(fail(op, OsErrorKind::Closed, "not an open socket"))
+                }
                 OsOp::Send => {
                     let bytes = args.get(1).expect("send data").bytes_view().expect("bytes").into_owned();
-                    self.server.receive(&bytes);
+                    if !self.plain {
+                        self.server.receive(&bytes);
+                    }
                     self.sent.push(bytes.clone());
                     Ok(record([("bytes", Value::Number(bytes.len() as f64))]))
                 }
                 OsOp::Recv => {
-                    let bytes = self.server.take(16384);
+                    let bytes = if self.plain { b"pong".to_vec() } else { self.server.take(16384) };
                     Ok(record([
                         ("data", Value::bytes(bytes.clone())),
                         ("eof", Value::Bool(bytes.is_empty())),
                     ]))
                 }
-                OsOp::Close => Ok(record([])),
+                OsOp::Close => {
+                    if let Some(sock) = sock_id(args.first()) {
+                        self.closed.lock().insert(sock);
+                    }
+                    Ok(record([]))
+                }
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -1392,12 +1261,31 @@ mod tests {
     }
 
     fn run_event(server: &EmbeddedServer, wire: &mut Wire, event: &str) -> EventResponse {
+        run_on(server, wire, "Host", event)
+    }
+
+    fn run_on(server: &EmbeddedServer, wire: &mut Wire, trait_name: &str, event: &str) -> EventResponse {
+        run_intercepting(server, wire, trait_name, event, &mut |_| None)
+    }
+
+    /// Run `event` on `trait_name`, answering a request `intercept` answers its way and every other as the wire does.
+    fn run_intercepting(
+        server: &EmbeddedServer,
+        wire: &mut Wire,
+        trait_name: &str,
+        event: &str,
+        intercept: &mut dyn FnMut(&IoRequest) -> Option<IoAnswer>,
+    ) -> EventResponse {
         let request = EventRequest {
             event: event.to_string(),
-            target_trait: Some("Host".to_string()),
+            target_trait: Some(trait_name.to_string()),
             client_id: wire.viewer.as_ref().and_then(|user| user["id"].as_str().map(str::to_string)),
             ..Default::default()
         };
+        if let Some(client) = request.client_id.clone() {
+            let mount = EventRequest { client_id: Some(client), mount: Some(Vec::new()), ..Default::default() };
+            server.start("Main", mount).expect("an empty mount sets the viewer's session up");
+        }
         let mut progress = server.start("Main", request).expect("start");
         loop {
             match progress {
@@ -1411,7 +1299,7 @@ mod tests {
                                 IoRequest::ReadRow { .. } => {
                                     IoAnswer::Row(Err("no row".to_string()))
                                 }
-                                other => wire.answer(other),
+                                other => intercept(other).unwrap_or_else(|| wire.answer(other)),
                             },
                         })
                         .collect();
@@ -1428,6 +1316,10 @@ mod tests {
             .iter()
             .find(|e| e.event == event)
             .map(|e| serde_json::to_value(e.payload.as_ref()).expect("payload"))
+    }
+
+    fn answer_value(response: &EventResponse, event: &str) -> Option<Json> {
+        payload(response, event).and_then(|p| p.get("value").cloned())
     }
 
     fn connect_tls(ca: bool, server_name: &str) -> Json {
@@ -1450,11 +1342,11 @@ mod tests {
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         assert_eq!(
-            payload(&response, "SENT"),
+            answer_value(&response, "SENT"),
             Some(json!({ "bytes": 4.0 })),
             "the program sees its plaintext length"
         );
-        let got = payload(&response, "GOT").expect("received");
+        let got = answer_value(&response, "GOT").expect("received");
         assert_eq!(got["data"], json!(codec::base64_encode(b"pong")));
         assert!(payload(&response, "CLOSED").is_some());
         assert!(payload(&response, "BAD").is_none());
@@ -1491,7 +1383,7 @@ mod tests {
         let mut wire = Wire::new(7);
         wire.secrets.push(("REDIS_PASSWORD".to_string(), "hunter2-pass".to_string()));
         let response = run(&server, &mut wire);
-        assert_eq!(payload(&response, "SENT"), Some(json!({ "bytes": 19.0 })), "the program sees the plaintext length, credential included");
+        assert_eq!(answer_value(&response, "SENT"), Some(json!({ "bytes": 19.0 })), "the program sees the plaintext length, credential included");
         assert_eq!(wire.server.app_received(), b"AUTH hunter2-pass\r\n", "the peer decrypted the credential");
         assert_eq!(wire.asked, vec!["REDIS_PASSWORD".to_string()], "the kernel asked the credential by name");
         assert!(wire.sent.iter().all(|raw| !contains(raw, b"hunter2-pass")), "the host sees only ciphertext");
@@ -1511,8 +1403,8 @@ mod tests {
             wire.secrets.push((format!("TOKEN@{viewer}"), format!("tok-{viewer}")));
             wire.viewer = Some(json!({ "id": viewer }));
             {
-                let _session = server.kernel().enter_session(viewer);
-                server.kernel().bind_test_identity(from_json_value(&json!({ "id": viewer })).expect("viewer"));
+                let turn = server.kernel().host_turn(Some(viewer));
+                turn.bind_test_identity(from_json_value(&json!({ "id": viewer })).expect("viewer"));
             }
             let response = run(&server, &mut wire);
             assert!(payload(&response, "BAD").is_none(), "{viewer}");
@@ -1536,7 +1428,7 @@ mod tests {
         let response = run(&server, &mut wire);
         let bad = payload(&response, "BAD").expect("the send failed");
         assert_eq!(bad["kind"], json!("denied"), "{bad}");
-        assert!(payload(&response, "SENT").is_none());
+        assert!(answer_value(&response, "SENT").is_none());
         assert!(wire.server.app_received().is_empty(), "no application byte reached the peer");
         assert_eq!(wire.asked, vec!["MISSING".to_string()]);
     }
@@ -1595,6 +1487,66 @@ mod tests {
         assert!(wire.ops.is_empty(), "nothing connected");
     }
 
+    fn env_grants() -> Json {
+        json!({ "anchored": { "net": [{ "host": { "anchor": { "env": "TLS_PEER_HOST" } }, "port": { "literal": "443" }, "kinds": ["tcp"] }] } })
+    }
+
+    fn connect_need(host: &str) -> String {
+        json!({ "need": "net", "host": host, "port": 443, "kinds": ["tcp"] }).to_string()
+    }
+
+    fn anchor_peer(server: &EmbeddedServer, host: &str) {
+        let problems = server.set_os_anchors_json(&json!({ "env": { "TLS_PEER_HOST": host } }).to_string()).expect("anchors");
+        assert_eq!(problems, "[]");
+    }
+
+    #[test]
+    fn a_server_name_an_env_anchored_grant_names_connects_exactly_when_the_plain_connect_is_allowed() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants())).expect("server");
+        anchor_peer(&server, "localhost");
+        assert!(server.os_allows_json(&connect_need("localhost"), Some("Main")).unwrap(), "the plain connect is allowed");
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        assert!(payload(&response, "BAD").is_none(), "{:?}", payload(&response, "BAD"));
+        assert_eq!(answer_value(&response, "GOT").expect("received")["data"], json!(codec::base64_encode(b"pong")));
+        assert!(payload(&response, "CLOSED").is_some());
+    }
+
+    #[test]
+    fn a_server_name_the_resolved_grants_do_not_name_is_refused_as_the_plain_connect_is() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], env_grants())).expect("server");
+        anchor_peer(&server, "localhost");
+        assert!(!server.os_allows_json(&connect_need("elsewhere.example"), Some("Main")).unwrap(), "the plain connect is refused");
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        let bad = payload(&response, "BAD").expect("failure");
+        assert_eq!(bad["kind"], json!("denied"), "{bad}");
+        let message = bad["error"].as_str().expect("error");
+        assert!(message.starts_with("os/tcp-connect: ") && message.contains("elsewhere.example"), "{message}");
+        assert!(wire.ops.is_empty(), "nothing connected");
+    }
+
+    #[test]
+    fn edge_an_env_anchored_grant_the_host_never_placed_names_no_server() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], env_grants())).expect("server");
+        assert!(!server.os_allows_json(&connect_need("localhost"), Some("Main")).unwrap(), "the plain connect is refused");
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        assert_eq!(payload(&response, "BAD").expect("failure")["kind"], json!("denied"));
+        assert!(wire.ops.is_empty(), "nothing connected");
+    }
+
+    #[test]
+    fn control_anchors_never_widen_a_literal_grant() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "elsewhere.example")], grants())).expect("server");
+        anchor_peer(&server, "elsewhere.example");
+        assert!(!server.os_allows_json(&connect_need("elsewhere.example"), Some("Main")).unwrap());
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        assert_eq!(payload(&response, "BAD").expect("failure")["kind"], json!("denied"));
+        assert!(wire.ops.is_empty(), "nothing connected");
+    }
+
     #[test]
     fn a_certificate_the_roots_do_not_vouch_for_answers_kind_tls_and_closes_the_socket() {
         let server = EmbeddedServer::new(schema(vec![connect_tls(false, "localhost")], grants()))
@@ -1605,7 +1557,7 @@ mod tests {
             payload(&response, "BAD").expect("failure")["kind"],
             json!("tls")
         );
-        assert!(payload(&response, "CONNECTED").is_none());
+        assert!(answer_value(&response, "CONNECTED").is_none());
         assert_eq!(
             wire.ops.last(),
             Some(&OsOp::Close),
@@ -1623,7 +1575,7 @@ mod tests {
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
         assert_eq!(
-            payload(&response, "GOT").expect("received")["data"],
+            answer_value(&response, "GOT").expect("received")["data"],
             json!(codec::base64_encode(b"pong"))
         );
         assert!(wire.sent.iter().all(|raw| !contains(raw, b"ping")));
@@ -1631,11 +1583,11 @@ mod tests {
 
     #[test]
     fn a_bad_tls_argument_is_refused_as_invalid() {
-        for tls in [
-            json!(null),
-            json!({}),
-            json!({ "serverName": "localhost", "extra": 1 }),
-            json!({ "serverName": "localhost", "alpn": [""] }),
+        for (tls, refused_at_load) in [
+            (json!(null), false),
+            (json!({}), true),
+            (json!({ "serverName": "localhost", "extra": 1 }), true),
+            (json!({ "serverName": "localhost", "alpn": [""] }), false),
         ] {
             let go = vec![json!([
                 "os/tcp-connect",
@@ -1644,7 +1596,10 @@ mod tests {
                 tls,
                 routes("CONNECTED")
             ])];
-            let server = EmbeddedServer::new(schema(go, grants())).expect("server");
+            let by_default = EmbeddedServer::new(schema(go.clone(), grants())).err().map(|error| format!("{error:?}"));
+            assert_eq!(by_default.as_ref().is_some_and(|error| error.contains("ORB_LOAD_OPTION_SHAPE")), refused_at_load, "{tls}: {by_default:?}");
+            // Report: the subject is the run-time refusal of a bad TLS argument, literal or computed.
+            let server = EmbeddedServer::with_load_check(schema(go, grants()), crate::config::LoadCheck::Report).expect("server");
             let mut wire = Wire::new(7);
             let response = run(&server, &mut wire);
             assert_eq!(
@@ -1706,7 +1661,7 @@ mod tests {
             deferred_ask.expect("the host was asked to defer the raw recv under the program's key");
         assert_eq!(key, host_key("r1"));
         assert!(
-            payload(&response, "GOT").is_none(),
+            answer_value(&response, "GOT").is_none(),
             "a deferring ask fires no route in its own dispatch"
         );
         assert!(server.kernel().tls_pending(&host_key("r1")));
@@ -1864,7 +1819,7 @@ mod tests {
         wire.defer_recv = true;
         let response = run(&server, &mut wire);
         assert_eq!(
-            payload(&response, "SENT"),
+            answer_value(&response, "SENT"),
             Some(json!({ "bytes": 4.0 })),
             "the send completed while the recv was parked"
         );
@@ -1930,7 +1885,7 @@ mod tests {
         let before = wire.sent.len();
         for _ in 0..3 {
             let response = run_event(&server, &mut wire, "MORE");
-            assert_eq!(payload(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
+            assert_eq!(answer_value(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
             let parked = wire.deferred.first().expect("the long recv was deferred");
             assert_eq!(crate::resumable::program_call_key(parked), "sse");
             assert!(
@@ -1985,7 +1940,7 @@ mod tests {
                     .expect("server");
             let mut wire = Wire::new(7);
             let response = run(&server, &mut wire);
-            payload(&response, "CONNECTED")
+            answer_value(&response, "CONNECTED")
                 .or_else(|| payload(&response, "BAD"))
                 .expect("answered")
         };
@@ -2013,7 +1968,7 @@ mod tests {
                 .expect("server");
         let response = run(&server, &mut Wire::new(7));
         assert_eq!(
-            payload(&response, "CONNECTED"),
+            answer_value(&response, "CONNECTED"),
             Some(json!({ "sock": 5.0, "alpn": "http/1.1" }))
         );
     }
@@ -2040,7 +1995,7 @@ mod tests {
         .expect("server");
         let mut wire = Wire::new(7);
         let response = run(&server, &mut wire);
-        assert_eq!(payload(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
+        assert_eq!(answer_value(&response, "SENT"), Some(json!({ "bytes": 4.0 })));
         assert!(
             payload(&response, "BAD").is_none(),
             "a replay of the step does not write twice: {:?}",
@@ -2077,7 +2032,7 @@ mod tests {
     fn received(response: &EventResponse, recvs: usize) -> Vec<u8> {
         (0..recvs)
             .flat_map(|i| {
-                let got = payload(response, &format!("R{i}")).expect("each receive answered");
+                let got = answer_value(response, &format!("R{i}")).expect("each receive answered");
                 codec::base64_decode(got["data"].as_str().expect("data")).expect("base64")
             })
             .collect()
@@ -2094,11 +2049,7 @@ mod tests {
         assert!(payload(&response, "BAD").is_none(), "{:?}", payload(&response, "BAD"));
         assert_eq!(received(&response, recvs), body, "every byte, in order, exactly once");
         assert!(payload(&response, "CLOSED").is_some());
-        assert!(
-            server.kernel().tls_rebuilds() <= body.len() / 16384,
-            "a host that suspends rebuilds only where a record spans a replayed raw read, never per receive: {}",
-            server.kernel().tls_rebuilds()
-        );
+        assert_eq!(server.kernel().tls.open_count(), 0, "the closed socket's session is gone");
     }
 
     #[test]
@@ -2117,7 +2068,7 @@ mod tests {
         let response = run(&server, &mut wire);
         assert!(payload(&response, "BAD").is_none());
         assert!(server.kernel().tls_pending(&host_key("r1")));
-        let rebuilt_before = server.kernel().tls_rebuilds();
+        assert_eq!(server.kernel().tls.open_count(), 1, "one session, held by the socket's actor");
         let mut got = Vec::new();
         let mut asks = 0;
         loop {
@@ -2136,36 +2087,9 @@ mod tests {
         }
         assert!(asks >= 1, "control: the first record spans more than one raw read");
         assert!(!got.is_empty() && body.starts_with(&got), "the decrypted head of the body");
-        assert_eq!(rebuilt_before, 1, "only the send's replayed pass rebuilds; the recv's takes up the withdrawn session");
-        assert_eq!(
-            server.kernel().tls_rebuilds(),
-            rebuilt_before,
-            "the parked session resumes; nothing is rebuilt from the transcript"
-        );
-    }
-
-    #[test]
-    fn control_a_rebuilt_session_delivers_the_same_bytes_as_the_kept_one() {
-        let body: Vec<u8> = (0..65536u32).map(|i| (i % 241) as u8).collect();
-        let recvs = 16;
-        let kept = {
-            let server = EmbeddedServer::new(streaming_schema(recvs)).expect("server");
-            let mut wire = Wire::new(7);
-            wire.server = FakeServer::new(9).answering(body.clone());
-            let response = run(&server, &mut wire);
-            (received(&response, recvs), wire.sent)
-        };
-        let rebuilt = {
-            let server = EmbeddedServer::new(streaming_schema(recvs)).expect("server");
-            server.kernel().tls_forget_live_for_test();
-            let mut wire = Wire::new(7);
-            wire.server = FakeServer::new(9).answering(body.clone());
-            let response = run(&server, &mut wire);
-            assert!(server.kernel().tls_rebuilds() > 0, "control: this run rebuilds every operation");
-            (received(&response, recvs), wire.sent)
-        };
-        assert_eq!(kept.0, body);
-        assert_eq!(kept, rebuilt, "the same plaintext and the same wire bytes either way");
+        assert!(!server.kernel().tls_pending(&host_key("r1")), "the answered operation is no longer parked");
+        assert_eq!(server.kernel().tls.pending_count(), 0);
+        assert_eq!(server.kernel().tls.parks_count(), 0, "nothing is in flight on the socket");
     }
 
     #[test]
@@ -2175,5 +2099,408 @@ mod tests {
             !OsOp::Send.is_kernel_owned(),
             "control: the raw ops are the host's"
         );
+    }
+
+    fn two_owner_schema() -> orbital_core_base::schema::types::OrbitalSchema {
+        owners_schema(connect_tls(true, "localhost"))
+    }
+
+    fn plain_owner_schema() -> orbital_core_base::schema::types::OrbitalSchema {
+        owners_schema(json!(["os/tcp-connect", "localhost", 443, routes("CONNECTED")]))
+    }
+
+    /// `Host` connects with `connect`, sends, then parks a keyed receive `r1`; `Other` sends on the same socket.
+    fn owners_schema(connect: Json) -> orbital_core_base::schema::types::OrbitalSchema {
+        let step = |event: &str, effects: Vec<Json>| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+        let host = vec![
+            step("GO", vec![connect]),
+            step("CONNECTED", vec![json!(["os/send", 5, "cGluZw==", routes("SENT")])]),
+            step("SENT", vec![json!(["os/recv", 5, 4096, { "key": "r1", "emit": { "success": "GOT", "failure": "BAD" } }])]),
+            step("GOT", vec![]),
+            step("CLOSED", vec![]),
+            step("BAD", vec![]),
+        ];
+        let other = vec![
+            step("POKE", vec![json!(["os/send", 5, "cGluZw==", { "emit": { "success": "PEER_SENT", "failure": "PEER_BAD" } }])]),
+            step("PEER_SENT", vec![]),
+            step("PEER_BAD", vec![]),
+        ];
+        let machine = |transitions: Vec<Json>| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions });
+        from_json_value(&json!({
+            "name": "App",
+            "typeContractVersion": 1,
+            "osGrants": grants(),
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Host", "linkedEntity": "Job", "stateMachine": machine(host) },
+                    { "name": "Other", "linkedEntity": "Job", "stateMachine": machine(other) }
+                ]
+            }]
+        }))
+        .expect("schema")
+    }
+
+    #[test]
+    fn two_owners_on_one_tls_socket_at_once_are_refused_naming_both() {
+        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let mut wire = Wire::new(7);
+        wire.defer_recv = true;
+        let _ = run(&server, &mut wire);
+        assert!(server.kernel().tls_pending(&host_key("r1")), "Host's receive is parked on the socket");
+        let refused = run_on(&server, &mut wire, "Other", "POKE");
+        assert!(answer_value(&refused, "PEER_SENT").is_none(), "another owner's send does not run beside Host's receive");
+        let bad = payload(&refused, "PEER_BAD").expect("the send was refused");
+        assert_eq!(bad["kind"], json!("invalid"), "{bad}");
+        assert_eq!(
+            bad["error"],
+            json!("os/send: socket 5 is in use by Host row singleton in the program session (os/recv key r1, parked); asked by Other row singleton in the program session"),
+            "{bad}"
+        );
+        assert_eq!(wire.server.app_received(), b"ping", "no second request reached the peer");
+
+        let raw = wire.os(OsOp::Recv, &[Value::Number(5.0), Value::Number(16384.0)]);
+        let done = server.kernel().tls_complete(&host_key("r1"), raw).expect("parked");
+        assert!(matches!(done, TlsCompletion::Done(Ok(_))), "{done:?}");
+        let reused = run_on(&server, &mut wire, "Other", "POKE");
+        assert_eq!(
+            answer_value(&reused, "PEER_SENT"),
+            Some(json!({ "bytes": 4.0 })),
+            "control: once Host's operation ended, the next owner uses the socket, as a pooled socket is handed on"
+        );
+        assert!(payload(&reused, "PEER_BAD").is_none());
+        assert_eq!(wire.server.app_received(), b"pingping");
+    }
+
+    #[test]
+    fn a_send_after_the_tls_session_failed_answers_closed_and_never_reaches_the_host_as_plaintext() {
+        let chain = vec![
+            ("CONNECTED", vec![]),
+            ("READ", vec![json!(["os/recv", 5, 4096, routes("GOT")])]),
+            ("GOT", vec![]),
+            ("WRITE", vec![json!(["os/send", 5, "cGluZw==", routes("SENT")])]),
+            ("SENT", vec![]),
+            ("CLOSE", vec![json!(["os/close", 5, routes("CLOSED")])]),
+        ];
+        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("server");
+        let mut wire = Wire::new(7);
+        let _ = run(&server, &mut wire);
+        let mut corrupted = false;
+        let read = run_intercepting(&server, &mut wire, "Host", "READ", &mut |request| match request {
+            IoRequest::Os { op: OsOp::Recv, .. } if !corrupted => {
+                corrupted = true;
+                Some(IoAnswer::Os(piece(&[0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5]).map(Into::into)))
+            }
+            _ => None,
+        });
+        assert!(answer_value(&read, "GOT").is_none());
+        assert!(payload(&read, "BAD").is_some(), "the session failed on a record it cannot decrypt");
+        assert_eq!(server.kernel().tls.tombstone_count(), 1);
+        let sent_before = wire.sent.len();
+        let write = run_event(&server, &mut wire, "WRITE");
+        assert!(answer_value(&write, "SENT").is_none(), "the send did not reach the host");
+        let bad = payload(&write, "BAD").expect("the send failed");
+        assert_eq!(bad["kind"], json!("closed"), "{bad}");
+        assert_eq!(bad["error"], json!("os/send: not an open socket"), "{bad}");
+        assert_eq!(wire.sent.len(), sent_before, "no byte, and no plaintext, went to the host");
+        let close = run_event(&server, &mut wire, "CLOSE");
+        assert!(payload(&close, "CLOSED").is_some(), "control: the program's close reaches the host");
+        assert_eq!(server.kernel().tls.tombstone_count(), 0, "and ends the tombstone");
+    }
+
+    #[test]
+    fn a_dispatch_dropped_after_its_tls_read_leaves_the_next_read_intact() {
+        let segments = json!([{ "bytes": codec::base64_encode(b"AUTH "), "credential": "K" }]);
+        let chain = vec![
+            ("CONNECTED", vec![json!(["os/send", 5, "cGluZw==", routes("SENT")])]),
+            ("SENT", vec![]),
+            (
+                "READ",
+                vec![json!(["os/recv", 5, 2, routes("GOT")]), json!(["os/send", 5, segments, routes("SENT")])],
+            ),
+            ("GOT", vec![]),
+            ("READ2", vec![json!(["os/recv", 5, 4096, routes("GOT2")])]),
+            ("GOT2", vec![]),
+        ];
+        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("server");
+        let mut wire = Wire::new(7);
+        let _ = run(&server, &mut wire);
+        let request = EventRequest { event: "READ".to_string(), target_trait: Some("Host".to_string()), ..Default::default() };
+        let mut progress = server.start("Main", request).expect("start");
+        loop {
+            match progress {
+                ServerProgress::Await { flight, requests } => {
+                    if requests.iter().any(|pending| matches!(pending.request, IoRequest::Secret { .. })) {
+                        assert!(server.abandon(flight), "the read's dispatch is dropped after its read took the reply off the wire");
+                        break;
+                    }
+                    let replies = requests
+                        .into_iter()
+                        .map(|pending| IoReply {
+                            id: pending.id,
+                            answer: match &pending.request {
+                                IoRequest::ReadRow { .. } => IoAnswer::Row(Err("no row".to_string())),
+                                other => wire.answer(other),
+                            },
+                        })
+                        .collect();
+                    progress = server.resume(flight, replies).expect("resume");
+                }
+                ServerProgress::Done(_) => panic!("the read's dispatch ended before its send asked for its credential"),
+                ServerProgress::Queued { ticket } => panic!("queued {ticket}"),
+            }
+        }
+        let next = run_event(&server, &mut wire, "READ2");
+        let got = answer_value(&next, "GOT2").expect("the next read answered");
+        assert_eq!(
+            got["data"],
+            json!(codec::base64_encode(b"ng")),
+            "the session still holds the reply bytes the dropped read took off the wire past the two it delivered"
+        );
+    }
+
+    #[test]
+    fn a_dispatch_dropped_while_its_raw_send_is_out_ends_the_session() {
+        let chain = vec![
+            ("CONNECTED", vec![]),
+            ("WRITE", vec![json!(["os/send", 5, "cGluZw==", routes("SENT")])]),
+            ("SENT", vec![]),
+            ("READ", vec![json!(["os/recv", 5, 4096, routes("GOT")])]),
+            ("GOT", vec![]),
+        ];
+        let server = EmbeddedServer::new(schema_chain(vec![connect_tls(true, "localhost")], grants(), chain)).expect("server");
+        let mut wire = Wire::new(7);
+        let _ = run(&server, &mut wire);
+        assert_eq!(server.kernel().tls.open_count(), 1);
+        let request = EventRequest { event: "WRITE".to_string(), target_trait: Some("Host".to_string()), ..Default::default() };
+        let mut progress = server.start("Main", request).expect("start");
+        loop {
+            match progress {
+                ServerProgress::Await { flight, requests } => {
+                    if requests.iter().any(|pending| matches!(pending.request, IoRequest::Os { op: OsOp::Send, .. })) {
+                        assert!(server.abandon(flight), "the write's dispatch is dropped with its raw send out");
+                        break;
+                    }
+                    let replies = requests
+                        .into_iter()
+                        .map(|pending| IoReply {
+                            id: pending.id,
+                            answer: match &pending.request {
+                                IoRequest::ReadRow { .. } => IoAnswer::Row(Err("no row".to_string())),
+                                other => wire.answer(other),
+                            },
+                        })
+                        .collect();
+                    progress = server.resume(flight, replies).expect("resume");
+                }
+                ServerProgress::Done(_) => panic!("the write's dispatch ended before its raw send"),
+                ServerProgress::Queued { ticket } => panic!("queued {ticket}"),
+            }
+        }
+        assert_eq!(server.kernel().tls.open_count(), 0, "a session whose record never reached the wire no longer matches it");
+        assert_eq!(server.kernel().tls.parks_count(), 0);
+        assert_eq!(server.kernel().tls.tombstone_count(), 1, "the raw socket may still be open");
+        let read = run_event(&server, &mut wire, "READ");
+        let bad = payload(&read, "BAD").expect("the read is refused");
+        assert_eq!(bad["kind"], json!("closed"), "{bad}");
+        assert!(answer_value(&read, "GOT").is_none());
+    }
+
+    #[test]
+    fn every_tls_table_returns_to_zero_once_the_socket_is_closed() {
+        let server = EmbeddedServer::new(schema(vec![connect_tls(true, "localhost")], grants())).expect("server");
+        let mut wire = Wire::new(7);
+        let response = run(&server, &mut wire);
+        assert!(payload(&response, "CLOSED").is_some());
+        let tls = &server.kernel().tls;
+        assert_eq!(
+            (tls.open_count(), tls.plain_hold_count(), tls.pending_count(), tls.parks_count(), tls.tombstone_count()),
+            (0, 0, 0, 0, 0)
+        );
+    }
+
+    /// A host that closes a raw socket for the kernel as the wire's own close does, and records each close.
+    struct FakeHost {
+        closes: Mutex<Vec<i64>>,
+        closed: Arc<Mutex<HashSet<i64>>>,
+    }
+
+    impl crate::kernel::SessionPending for FakeHost {
+        fn pending(&self, _session: &str) -> bool {
+            false
+        }
+
+        fn close_socket(&self, sock: i64) -> Option<Result<(), OsError>> {
+            self.closes.lock().push(sock);
+            self.closed.lock().insert(sock);
+            Some(Ok(()))
+        }
+    }
+
+    fn hosted(server: &EmbeddedServer, wire: &Wire) -> Arc<FakeHost> {
+        let host = Arc::new(FakeHost { closes: Mutex::new(Vec::new()), closed: Arc::clone(&wire.closed) });
+        server.kernel().set_session_pending(host.clone());
+        host
+    }
+
+    fn in_session(wire: &mut Wire, session: Option<&str>) {
+        wire.viewer = session.map(|id| json!({ "id": id }));
+    }
+
+    fn session_key(session: &str, key: &str) -> String {
+        crate::resumable::host_call_key(Some(session), "Host", "", key)
+    }
+
+    /// (TLS sessions, plain holds, parked keys, TLS operations in flight, tombstones).
+    fn tables(server: &EmbeddedServer) -> (usize, usize, usize, usize, usize) {
+        let tls = &server.kernel().tls;
+        (tls.open_count(), tls.plain_hold_count(), tls.pending_count(), tls.parks_count(), tls.tombstone_count())
+    }
+
+    #[test]
+    fn a_session_freed_while_its_tls_recv_is_in_flight_closes_the_socket_and_a_later_operation_answers_closed() {
+        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let mut wire = Wire::new(7);
+        let host = hosted(&server, &wire);
+        wire.defer_recv = true;
+        in_session(&mut wire, Some("ana"));
+        let _ = run(&server, &mut wire);
+        let parked = session_key("ana", "r1");
+        assert!(server.kernel().tls_pending(&parked), "ana's receive is parked on the socket");
+        server.kernel().free_session("ana");
+        assert_eq!(*host.closes.lock(), vec![5], "the kernel closed the raw socket of the owner that ended");
+        assert!(!server.kernel().tls_pending(&parked), "the ended session's park went with it");
+        assert_eq!(tables(&server), (0, 0, 0, 0, 1), "only the closed id's tombstone is left");
+        in_session(&mut wire, None);
+        let later = run_on(&server, &mut wire, "Other", "POKE");
+        let bad = payload(&later, "PEER_BAD").expect("the send is refused");
+        assert_eq!(bad["kind"], json!("closed"), "{bad}");
+        assert!(answer_value(&later, "PEER_SENT").is_none());
+    }
+
+    #[test]
+    fn a_keyed_row_dropped_while_its_tls_recv_is_in_flight_closes_the_socket_and_its_parked_recv_answers_closed() {
+        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let mut wire = Wire::new(7);
+        let host = hosted(&server, &wire);
+        wire.defer_recv = true;
+        let _ = run(&server, &mut wire);
+        assert!(server.kernel().tls_pending(&host_key("r1")));
+        let _ = server.kernel().host_turn(None).drop_keyed_row("Host", crate::process_result::RUNTIME_SINGLETON);
+        assert_eq!(*host.closes.lock(), vec![5], "the kernel closed the raw socket of the row that was dropped");
+        assert_eq!(server.kernel().tls.open_count(), 0);
+        assert!(server.kernel().tls_pending(&host_key("r1")), "the parked receive waits for the completion the close brings");
+        let raw = wire.os(OsOp::Recv, &[Value::Number(5.0), Value::Number(16384.0)]);
+        assert!(raw.is_err(), "the host's raw socket is closed: {raw:?}");
+        let done = server.kernel().tls_complete(&host_key("r1"), raw).expect("parked");
+        let TlsCompletion::Done(Err(error)) = done else { panic!("a refusal, not a hang: {done:?}") };
+        assert_eq!(error.kind, OsErrorKind::Closed, "{error:?}");
+        assert_eq!(tables(&server), (0, 0, 0, 0, 1));
+        let later = run_on(&server, &mut wire, "Other", "POKE");
+        assert_eq!(payload(&later, "PEER_BAD").expect("the send is refused")["kind"], json!("closed"));
+    }
+
+    #[test]
+    fn control_an_idle_tls_socket_survives_its_last_users_session_and_serves_the_next_owner() {
+        let server = EmbeddedServer::new(two_owner_schema()).expect("server");
+        let mut wire = Wire::new(7);
+        let host = hosted(&server, &wire);
+        in_session(&mut wire, Some("ana"));
+        let _ = run(&server, &mut wire);
+        assert_eq!(tables(&server), (1, 0, 0, 0, 0), "ana's receive answered: nothing is in flight");
+        server.kernel().free_session("ana");
+        assert!(host.closes.lock().is_empty(), "an idle socket has no holder to end");
+        assert_eq!(tables(&server), (1, 0, 0, 0, 0));
+        in_session(&mut wire, None);
+        let next = run_on(&server, &mut wire, "Other", "POKE");
+        assert_eq!(answer_value(&next, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "{:?}", payload(&next, "PEER_BAD"));
+    }
+
+    #[test]
+    fn two_owners_on_one_plain_socket_at_once_are_refused_naming_both() {
+        let server = EmbeddedServer::new(plain_owner_schema()).expect("server");
+        let mut wire = Wire::new(7);
+        wire.plain = true;
+        wire.defer_recv = true;
+        let _ = run(&server, &mut wire);
+        assert!(server.kernel().tls_pending(&host_key("r1")), "Host's receive is parked on the plain socket");
+        assert_eq!(tables(&server), (0, 1, 1, 0, 0));
+        let refused = run_on(&server, &mut wire, "Other", "POKE");
+        assert!(answer_value(&refused, "PEER_SENT").is_none(), "another owner's send does not run beside Host's receive");
+        let bad = payload(&refused, "PEER_BAD").expect("the send was refused");
+        assert_eq!(bad["kind"], json!("invalid"), "{bad}");
+        assert_eq!(
+            bad["error"],
+            json!("os/send: socket 5 is in use by Host row singleton in the program session (os/recv key r1, parked); asked by Other row singleton in the program session"),
+            "{bad}"
+        );
+        assert_eq!(wire.sent, vec![b"ping".to_vec()], "no second request reached the host");
+        let done = server.kernel().tls_complete(&host_key("r1"), piece(b"pong")).expect("parked");
+        let TlsCompletion::Done(Ok(answer)) = done else { panic!("{done:?}") };
+        assert_eq!(answer.get_path("data"), Some(&Value::bytes(b"pong".to_vec())), "the host's outcome is the program's as it stands");
+        assert_eq!(tables(&server), (0, 0, 0, 0, 0));
+        let reused = run_on(&server, &mut wire, "Other", "POKE");
+        assert_eq!(answer_value(&reused, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "control: once Host's receive ended, the next owner uses the socket");
+        assert_eq!(tables(&server), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_plain_socket_whose_holder_ends_mid_operation_is_closed() {
+        let server = EmbeddedServer::new(plain_owner_schema()).expect("server");
+        let mut wire = Wire::new(7);
+        wire.plain = true;
+        let host = hosted(&server, &wire);
+        wire.defer_recv = true;
+        in_session(&mut wire, Some("ana"));
+        let _ = run(&server, &mut wire);
+        assert!(server.kernel().tls_pending(&session_key("ana", "r1")));
+        server.kernel().free_session("ana");
+        assert_eq!(*host.closes.lock(), vec![5], "the kernel closed the raw socket of the owner that ended");
+        assert_eq!(tables(&server), (0, 0, 0, 0, 0), "the host confirmed the close, so nothing is left");
+        in_session(&mut wire, None);
+        let later = run_on(&server, &mut wire, "Other", "POKE");
+        assert_eq!(payload(&later, "PEER_BAD").expect("the send is refused")["kind"], json!("closed"));
+        assert_eq!(tables(&server), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn control_a_plain_socket_used_by_one_owner_after_another_is_never_refused() {
+        let server = EmbeddedServer::new(plain_owner_schema()).expect("server");
+        let mut wire = Wire::new(7);
+        wire.plain = true;
+        let _ = run(&server, &mut wire);
+        assert_eq!(tables(&server), (0, 0, 0, 0, 0), "nothing is in flight once Host's receive answered");
+        for _ in 0..2 {
+            let next = run_on(&server, &mut wire, "Other", "POKE");
+            assert_eq!(answer_value(&next, "PEER_SENT"), Some(json!({ "bytes": 4.0 })), "{:?}", payload(&next, "PEER_BAD"));
+        }
+        assert_eq!(wire.sent.len(), 3);
+        assert_eq!(tables(&server), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_cancelled_parked_plain_recv_releases_the_socket_for_the_next_owner() {
+        let sockets = TlsSockets::default();
+        let owner = |name: &str| OwnerLabel { session: None, trait_name: name.to_string(), row: String::new() };
+        let hold = sockets.plain.lock().begin(5, OsOp::Recv, Some(&owner("Host")), Some("k")).expect("held");
+        sockets.park_plain("k", 5, hold);
+        assert!(sockets.plain.lock().begin(5, OsOp::Send, Some(&owner("Other")), None).is_err(), "held by Host");
+        sockets.cancelled("k");
+        assert_eq!((sockets.plain_hold_count(), sockets.pending_count()), (0, 0));
+        assert!(sockets.plain.lock().begin(5, OsOp::Send, Some(&owner("Other")), None).is_ok(), "control: the socket is free again");
+    }
+
+    #[test]
+    fn tombstones_the_host_confirmed_closed_are_bounded_and_open_ones_stay() {
+        let sockets = TlsSockets::default();
+        sockets.tombstone(1, false);
+        for sock in 2..(CLOSED_TOMBSTONES as i64 + 12) {
+            sockets.tombstone(sock, true);
+        }
+        assert_eq!(sockets.tombstone_count(), CLOSED_TOMBSTONES + 1, "the closed ones are bounded");
+        assert!(sockets.tombstoned(1, OsOp::Send), "an id the host never confirmed closed stays");
+        assert!(!sockets.tombstoned(2, OsOp::Send), "the oldest closed one went: the host answers it `closed` itself");
+        assert!(sockets.tombstoned(CLOSED_TOMBSTONES as i64 + 11, OsOp::Send));
     }
 }

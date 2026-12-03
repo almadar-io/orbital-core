@@ -73,7 +73,7 @@ fn control_a_name_no_lazy_page_declares_is_not_found_and_reads_nothing() {
     let files = Arc::new(Files(AtomicUsize::new(0)));
     let server = EmbeddedServer::with_lazy_source(importer(), Some(files.clone())).unwrap();
     let error = server.start("Nowhere", hear()).err().expect("not found");
-    assert!(error.contains("Orbital not found: Nowhere"), "{error}");
+    assert!(error.message.contains("Orbital not found: Nowhere"), "{error}");
     assert_eq!(files.0.load(Ordering::SeqCst), 0);
 }
 
@@ -81,5 +81,5 @@ fn control_a_name_no_lazy_page_declares_is_not_found_and_reads_nothing() {
 fn control_a_server_with_no_lazy_source_does_not_know_the_orbital() {
     let server = EmbeddedServer::new(importer()).unwrap();
     let error = server.start("Late", hear()).err().expect("not found");
-    assert!(error.contains("Orbital not found: Late"), "{error}");
+    assert!(error.message.contains("Orbital not found: Late"), "{error}");
 }

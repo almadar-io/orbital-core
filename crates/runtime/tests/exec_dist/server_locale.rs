@@ -90,7 +90,13 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
-        Rig { server: EmbeddedServer::new(schema()).unwrap() }
+        let server = EmbeddedServer::new(schema()).unwrap();
+        // A session is set up by a mount before any other request (G-CROSS-706).
+        for client in ["tab-a", "tab-b"] {
+            let mount = EventRequest { event: "$MOUNT".to_string(), client_id: Some(client.to_string()), mount: Some(Vec::new()), ..Default::default() };
+            let _ = server.start("Main", mount).unwrap();
+        }
+        Rig { server }
     }
     fn respond(&self, event: &str, client: &str, payload: serde_json::Value) -> EventResponse {
         finish(&self.server, request(event, client, payload, Some("en")))
@@ -129,14 +135,14 @@ fn two_sessions_hold_their_own_locale() {
 fn the_frame_delta_carries_a_changed_locale_and_the_client_mirrors_it() {
     let rig = Rig::new();
     let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
-    assert_eq!(client.kernel().session_locale(), None);
+    assert_eq!(client.kernel().host_turn(None).session_locale(), None);
     let set = rig.respond("SET", "tab-a", json!({ "code": "sl" }));
     let carried = set.frames.as_ref().and_then(|d| d.locale.clone()).expect("the delta that bound the locale carries it");
     assert_eq!(carried.code.as_deref(), Some("sl"));
     let read = rig.respond("READ", "tab-a", json!({}));
     assert!(read.frames.as_ref().is_some_and(|d| d.locale.is_none()), "an unchanged locale is not resent");
     client.apply_server_response(&set, &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"));
+    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("sl"));
     assert_eq!(client.kernel().effective_locale().as_deref(), Some("sl"), "the client renders in the bound locale");
 }
 
@@ -182,7 +188,7 @@ fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_re
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Zdravo 3. 12. 2026"), "the first paint is in the kept locale");
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "en" })), &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().session_locale().as_deref(), Some("en"), "the server's bound locale replaces the kept one");
+    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("en"), "the server's bound locale replaces the kept one");
     assert!(!client.seed_cached_locale("sl"), "control: once a server frame set the locale, a kept one is not taken");
 }
 
@@ -193,10 +199,10 @@ fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
     let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
-    assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"), "the client's own step binds `sl`");
+    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("sl"), "the client's own step binds `sl`");
     assert!(serde_json::to_string(&picked).unwrap().contains("Zdravo 3. 12. 2026"), "the step that binds `sl` on the client repaints the open trait in it");
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().session_locale().as_deref(), Some("sl"), "the server's frame binding the same locale keeps it");
+    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("sl"), "the server's frame binding the same locale keeps it");
 }
 
 #[test]
@@ -214,6 +220,7 @@ fn seeded(entered: &orbital_core_runtime::embed::wire::Entered) -> Vec<String> {
     names
 }
 
+/// EXEC-SEED-9: a page entered under another bound locale is a new mount.
 #[test]
 fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
     let rig = Rig::new();
@@ -224,4 +231,23 @@ fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
     assert_eq!(seeded(&client.enter(Some("/"), "home", page()).unwrap()), ["Header", "Shower"], "entered again under the newly bound locale, every trait runs from the top");
     assert!(client.enter(Some("/"), "home", page()).unwrap().seeds.is_empty(), "and then it is the same mount again");
+}
+
+/// P-058 W12: the client port tells its host to keep the session's locale when it first names one and whenever it
+/// changes; an unchanged locale asks nothing (the web's `localeKeeper`, now the kernel's).
+#[test]
+fn a_ported_client_asks_its_host_to_keep_the_locale_only_when_it_changes() {
+    use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+    let port = ClientPort::new(schema(), "tab-a").unwrap();
+    let kept = |port: &ClientPort| -> Vec<Option<String>> {
+        port.run(0);
+        std::iter::from_fn(|| port.take())
+            .filter_map(|out| if let ClientOut::KeepLocale { locale } = out { Some(locale) } else { None })
+            .collect()
+    };
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    assert!(kept(&port).is_empty(), "a session naming no locale keeps nothing");
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()) });
+    assert_eq!(kept(&port), vec![Some("sl".to_string())]);
+    assert!(kept(&port).is_empty(), "control: an unchanged locale asks nothing");
 }

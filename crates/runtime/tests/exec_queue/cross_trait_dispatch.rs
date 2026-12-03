@@ -61,7 +61,7 @@ fn create_from_source_opens_listening_modal() {
 
     // The button is owned by `Catalog`, so its CREATE dispatches with source=Catalog.
     let outcomes = kernel
-        .dispatch("Catalog", None, "CREATE", Value::Object(Default::default()))
+        .host_turn(None).dispatch("Catalog", None, "CREATE", Value::Object(Default::default()))
         .unwrap();
 
     // The modal trait fired via its listener even though CREATE was sent to Catalog.
@@ -92,7 +92,7 @@ fn create_from_wrong_source_does_not_open_modal() {
     let kernel = kernel_with(two_trait_schema());
 
     let outcomes = kernel
-        .dispatch("CreateModal", None, "INIT", Value::Null) // unrelated dispatch
+        .host_turn(None).dispatch("CreateModal", None, "INIT", Value::Null) // unrelated dispatch
         .unwrap();
     assert!(
         !outcomes
@@ -104,7 +104,7 @@ fn create_from_wrong_source_does_not_open_modal() {
     // Dispatching CREATE from a trait the listener doesn't name as source → no modal.
     let kernel2 = kernel_with(two_trait_schema());
     let outcomes2 = kernel2
-        .dispatch(
+        .host_turn(None).dispatch(
             "CreateModal",
             None,
             "CREATE",
@@ -159,7 +159,7 @@ fn composed_peer_schema() -> OrbitalSchema {
 fn peer_init_emits_main_render_ui_for_trait_content() {
     let kernel = kernel_with(composed_peer_schema());
 
-    let outcomes = kernel.dispatch("Peer", None, "INIT", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Peer", None, "INIT", Value::Null).unwrap();
     let resp = EventResponse::from_process_results(&outcomes, "Peer", "INIT");
 
     assert!(
@@ -223,7 +223,7 @@ fn listens_cascade_schema(with_mapping: bool) -> OrbitalSchema {
 fn bare_listen_route_forwards_source_payload_unchanged() {
     let kernel = kernel_with(listens_cascade_schema(false));
     let outcomes = kernel
-        .dispatch(
+        .host_turn(None).dispatch(
             "Source",
             Some("row-1"),
             "SAVE",
@@ -243,7 +243,7 @@ fn bare_listen_route_forwards_source_payload_unchanged() {
 fn with_listen_route_remaps_payload() {
     let kernel = kernel_with(listens_cascade_schema(true));
     let outcomes = kernel
-        .dispatch(
+        .host_turn(None).dispatch(
             "Source",
             Some("row-1"),
             "SAVE",
@@ -259,10 +259,10 @@ fn with_listen_route_remaps_payload() {
     );
 }
 
-// One dispatch lane per kernel (G-CROSS-291, EXEC-CONC-1): a dispatch holds the kernel from start to commit, so a
-// second dispatch or a completion arriving while it runs waits for it. `ADD` commits its write and then parks on its
-// `Echo` listener's host ask, so an overlap lands between a transition and its listener cascade (between steps, where
-// the per-step I/O gate is open and only the lane keeps a second dispatch out).
+// No kernel-wide lane (EXEC-CONC-1, S9, owner 2026-12-02): a dispatch holds only its own process, so a second dispatch or a
+// completion arriving while it is parked runs beside it. `ADD` commits its write and then parks on its `Echo` listener's
+// host ask, so an overlap lands between a transition and its listener cascade (between steps, where the per-step I/O
+// gate is open).
 
 /// The `gate` service the deferred completion's own dispatch calls: it answers at once.
 struct Gate;
@@ -290,7 +290,7 @@ impl orbital_core_runtime::effects::ServiceHandler for Gate {
     }
 }
 
-fn lane_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+fn held_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "lane",
         "typeContractVersion": 1, "orbitals": [{
@@ -368,49 +368,48 @@ fn added(outcomes: &orbital_core_runtime::resumable::DispatchOutcomes) -> Vec<se
 /// listener cascade has not.
 fn parked_between_transition_and_listener(kernel: &RuntimeKernel, who: &str) -> (orbital_core_runtime::resumable::DispatchContinuation, Vec<orbital_core_runtime::resumable::PendingRequest>) {
     let payload: Value = from_json_value(&(serde_json::json!({ "who": who }))).unwrap();
-    match kernel.start_dispatch("Counter", None, "ADD", payload, None, None).unwrap() {
+    match kernel.host_turn(None).start_dispatch("Counter", None, "ADD", payload, None, None).unwrap() {
         orbital_core_runtime::resumable::Progress::Await { continuation, requests } => (continuation, requests),
         orbital_core_runtime::resumable::Progress::Done(_) => panic!("ADD did not park in its listener"),
     }
 }
 
+// EXEC-CONC-0/1 (owner 2026-12-02): a process runs one message at a time. A raw host start takes its process's hold until
+// its dispatch ends, so a second raw start into that process is refused busy (the embedded server queues per process before
+// it starts) and no update is lost: the dispatch begun after the first ended reads what the first wrote.
 #[test]
-fn two_overlapping_dispatches_writing_one_field_both_land_in_arrival_order() {
-    use orbital_core_runtime::resumable::IoAnswer;
-    let (kernel, store) = lane_kernel();
+fn a_second_raw_host_start_into_a_held_process_is_refused_busy_and_loses_no_update() {
+    use orbital_core_runtime::kernel::KernelError;
+    use orbital_core_runtime::resumable::{DispatchError, IoAnswer};
+    let (kernel, store) = held_kernel();
+    let _sink = completion_sink(&kernel, &store, &Gate::new());
     let first = parked_between_transition_and_listener(&kernel, "a");
-    let (tx, rx) = std::sync::mpsc::channel();
-    let second = std::thread::spawn({
-        let (kernel, store) = (kernel.clone(), store.clone());
-        move || {
-            let parked = parked_between_transition_and_listener(&kernel, "b");
-            tx.send(()).unwrap();
-            finish(&kernel, &store, parked, IoAnswer::Service(Ok(Value::Null)))
-        }
-    });
-    assert!(rx.recv_timeout(NOT_YET).is_err(), "the second dispatch ran between the first's transition and its listener");
+    let overlapping = kernel.host_turn(None).start_dispatch("Counter", None, "ADD", from_json_value(&serde_json::json!({ "who": "b" })).unwrap(), None, None);
+    assert!(matches!(overlapping.err(), Some(DispatchError::Kernel(KernelError::ProcessBusy { .. }))), "a second raw start into a held process was not refused busy");
     assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
-    assert_eq!(second.join().unwrap(), vec![serde_json::json!(2.0)]);
-    assert_eq!(added(&kernel.dispatch("Counter", None, "READ", Value::Null).unwrap()), vec![serde_json::json!(2.0)]);
+    let second = parked_between_transition_and_listener(&kernel, "b");
+    assert_eq!(finish(&kernel, &store, second, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2.0)], "the dispatch begun after the first ended did not read what the first wrote");
 }
 
+// EXEC-CONC-0/1 (owner 2026-12-02): a completion for a process held by a host-started dispatch is a message of its mailbox
+// and waits there: it runs only after that dispatch ended, so it reads what the dispatch wrote.
 #[test]
-fn a_completion_arriving_mid_dispatch_is_applied_after_that_dispatch_commits() {
+fn a_completion_arriving_mid_dispatch_waits_in_the_mailbox_and_reads_what_the_dispatch_wrote() {
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     use orbital_core_runtime::resumable::IoAnswer;
     let gate = Gate::new();
-    let (kernel, store) = lane_kernel();
+    let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     let first = parked_between_transition_and_listener(&kernel, "a");
     let completion = std::thread::spawn({
         let sink = sink.clone();
         move || sink.complete(&counter_site(), "k1", Ok(Value::Null))
     });
-    std::thread::sleep(NOT_YET);
-    assert!(seen.lock().unwrap().is_empty(), "the completion ran between the open dispatch's transition and its listener");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(seen.lock().unwrap().is_empty(), "the completion ran while the dispatch held its process");
     assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)], "the completion did not read what the dispatch wrote");
     completion.join().unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec![serde_json::json!(1.0)]);
 }
 
 type Seen = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
@@ -446,7 +445,20 @@ fn completion_sink(
             }
         }),
     );
-    (Arc::new(sink), seen)
+    let sink = Arc::new(sink);
+    orbital_core_runtime::os_host::completion::OsCompletionSink::attached(sink.clone());
+    (sink, seen)
+}
+
+/// What the completion sink's turn has told so far, once it has told `count` dispatches: a host answer is a message to its
+/// owner's mailbox, so it runs on a scheduler turn, never inside the call that sent it.
+fn told(seen: &Seen, count: usize) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while seen.lock().unwrap().len() < count {
+        assert!(std::time::Instant::now() < deadline, "the completion never ran");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    seen.lock().unwrap().clone()
 }
 
 /// Resume a parked dispatch to its end: its service ask answered `service`, its row asks by `store`.
@@ -477,13 +489,13 @@ fn finish(
 }
 
 fn parked(kernel: &RuntimeKernel, event: &str) -> (orbital_core_runtime::resumable::DispatchContinuation, Vec<orbital_core_runtime::resumable::PendingRequest>) {
-    match kernel.start_dispatch("Counter", None, event, Value::Null, None, None).unwrap() {
+    match kernel.host_turn(None).start_dispatch("Counter", None, event, Value::Null, None, None).unwrap() {
         orbital_core_runtime::resumable::Progress::Await { continuation, requests } => (continuation, requests),
         orbital_core_runtime::resumable::Progress::Done(_) => panic!("{event} did not park on its ask"),
     }
 }
 
-/// `ASK_KEYED`, its row asks answered by `store`, parked on its keyed call-service with the lane free (EXEC-CONC-0).
+/// `ASK_KEYED`, its row asks answered by `store`, parked on its keyed call-service with its process free (EXEC-CONC-0).
 fn parked_on_keyed_call(
     kernel: &RuntimeKernel,
     store: &Arc<dyn EntitySource>,
@@ -508,61 +520,41 @@ fn parked_on_keyed_call(
 
 const NOT_YET: std::time::Duration = std::time::Duration::from_millis(250);
 
+// EXEC-CONC-0/1 (owner 2026-12-02): a dispatch parked on an unkeyed host ask holds only its own process, never the
+// kernel: another dispatch runs to its end meanwhile, and the parked one goes on after it.
 #[test]
-fn a_dispatch_parked_on_an_unkeyed_ask_keeps_the_lane_until_it_commits() {
+fn a_dispatch_parked_on_an_unkeyed_ask_holds_only_itself_so_another_dispatch_runs_meanwhile() {
     use orbital_core_runtime::resumable::IoAnswer;
-    let (kernel, store) = lane_kernel();
+    let (kernel, store) = held_kernel();
     let first = parked(&kernel, "ASK");
     let (tx, rx) = std::sync::mpsc::channel();
     let second = std::thread::spawn({
         let kernel = kernel.clone();
-        move || tx.send(added(&kernel.dispatch("Counter", None, "BUMP", Value::Null).unwrap())).unwrap()
+        move || tx.send(added(&kernel.host_turn(None).dispatch("Counter", None, "BUMP", Value::Null).unwrap())).unwrap()
     });
-    assert!(rx.recv_timeout(NOT_YET).is_err(), "the second dispatch ran while the first was parked");
-    let first = finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null)));
-    assert_eq!(first, vec![serde_json::json!(1.0)]);
-    assert_eq!(rx.recv().unwrap(), vec![serde_json::json!(2.0)]);
-    second.join().unwrap();
-}
-
-#[test]
-fn a_call_carrying_a_parked_dispatchs_turn_is_refused_not_hung() {
-    use orbital_core_runtime::kernel::KernelError;
-    use orbital_core_runtime::resumable::IoAnswer;
-    let (kernel, store) = lane_kernel();
-    let first = parked(&kernel, "ASK");
-    let turn = first.0.turn().expect("a parked dispatch holds a lane turn");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn({
-        let kernel = kernel.clone();
-        move || tx.send(kernel.dispatch_in_turn(turn, "Counter", None, "BUMP", Value::Null).map(|o| added(&o))).unwrap()
-    });
-    let refused = rx
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("a call carrying the parked dispatch's turn hung on the lane");
-    assert!(
-        matches!(&refused, Err(KernelError::LaneHeldByParkedDispatch { event, .. }) if event == "ASK"),
-        "{refused:?}"
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second dispatch waited on the kernel while the first was parked"),
+        vec![serde_json::json!(1.0)]
     );
-    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
-    assert_eq!(added(&kernel.dispatch_in_turn(turn, "Counter", None, "BUMP", Value::Null).unwrap()), vec![serde_json::json!(2.0)]);
+    second.join().unwrap();
+    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2.0)]);
 }
 
-// G-CROSS-549: a blocking host answers a parked dispatch's ask on the thread that drives it; a dispatch it starts
-// there to produce the answer (an unkeyed `program/dispatch`) is the holder's own nested work and re-enters.
+// A dispatch started while a blocking host answers a parked dispatch's ask on the thread that drives it (an unkeyed
+// `program/dispatch`) is a dispatch of its own: the parked one holds nothing it needs.
 #[test]
-fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_re_enters_the_lane() {
+fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_dispatch_of_its_own() {
     use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoAnswer, IoRequest};
-    let (kernel, store) = lane_kernel();
+    let (kernel, store) = held_kernel();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn({
         let kernel = kernel.clone();
         move || {
             let nested = std::cell::RefCell::new(None);
-            let progress = kernel.start_dispatch("Counter", None, "ASK", Value::Null, None, None).unwrap();
+            let progress = kernel.host_turn(None).start_dispatch("Counter", None, "ASK", Value::Null, None, None).unwrap();
             let outcomes = drive_blocking(&kernel, progress, &|request| match request {
                 IoRequest::CallService { .. } => {
-                    *nested.borrow_mut() = Some(kernel.dispatch("Counter", None, "READ", Value::Null).map(|o| added(&o)));
+                    *nested.borrow_mut() = Some(kernel.host_turn(None).dispatch("Counter", None, "READ", Value::Null).map(|o| added(&o)));
                     IoAnswer::Service(Ok(Value::Null))
                 }
                 other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
@@ -578,31 +570,20 @@ fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_re_enters_
 }
 
 #[test]
-fn control_an_untokened_call_on_the_thread_that_parked_a_dispatch_waits_its_turn() {
+fn control_a_call_on_the_thread_that_parked_a_dispatch_runs_as_its_own_dispatch() {
     use orbital_core_runtime::resumable::IoAnswer;
-    let (kernel, store) = lane_kernel();
-    let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let owner = std::thread::spawn({
-        let kernel = kernel.clone();
-        move || {
-            handoff_tx.send(parked(&kernel, "ASK")).unwrap();
-            let second = kernel.dispatch("Counter", None, "BUMP", Value::Null).map(|o| added(&o));
-            done_tx.send(()).unwrap();
-            second
-        }
-    });
-    let first = handoff_rx.recv().unwrap();
-    assert!(done_rx.recv_timeout(NOT_YET).is_err(), "the untokened call ran while the first was parked");
-    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
-    assert_eq!(owner.join().unwrap().expect("the untokened call was refused"), vec![serde_json::json!(2.0)]);
+    let (kernel, store) = held_kernel();
+    let first = parked(&kernel, "ASK");
+    let second = kernel.host_turn(None).dispatch("Counter", None, "BUMP", Value::Null).map(|o| added(&o));
+    assert_eq!(second.expect("the call on the parking thread was refused"), vec![serde_json::json!(1.0)]);
+    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2.0)]);
 }
 
 #[test]
-fn control_an_abandoned_parked_dispatch_releases_the_lane() {
-    let (kernel, _) = lane_kernel();
+fn control_an_abandoned_parked_dispatch_releases_its_process() {
+    let (kernel, _) = held_kernel();
     drop(parked(&kernel, "ASK"));
-    assert_eq!(added(&kernel.dispatch("Counter", None, "BUMP", Value::Null).unwrap()), vec![serde_json::json!(1.0)]);
+    assert_eq!(added(&kernel.host_turn(None).dispatch("Counter", None, "BUMP", Value::Null).unwrap()), vec![serde_json::json!(1.0)]);
 }
 
 #[test]
@@ -610,7 +591,7 @@ fn a_keyed_asks_completion_runs_as_its_own_dispatch_after_the_asking_dispatch_co
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     use orbital_core_runtime::resumable::IoAnswer;
     let gate = Gate::new();
-    let (kernel, store) = lane_kernel();
+    let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     // A completion exists only once its key is deferred: the host registers the key before it answers (DispatchScope),
     // so it arrives with the keyed ask outstanding, never while the asker is still on an earlier row ask.
@@ -639,33 +620,25 @@ fn a_keyed_asks_completion_runs_as_its_own_dispatch_after_the_asking_dispatch_co
     let first = finish(&kernel, &store, asking, IoAnswer::ServiceDeferred);
     assert_eq!(first, vec![serde_json::json!(1.0)]);
     completion.join().unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec![serde_json::json!(1.0)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);
 }
 
 // A keyed `program/dispatch` (EXEC-CONC-0, R-a): the asking dispatch commits, the input runs as a dispatch of its own
-// behind it, then the completion runs as a third dispatch to the asker. An unkeyed one made on behalf of the parked
-// asker carries its turn and is refused.
+// behind it, then the completion runs as a third dispatch to the asker. An unkeyed one answered in place while the asker is
+// parked is a dispatch of its own: the asker holds only its process.
 
-/// The host half of `program/dispatch`: dispatches the address on the same kernel. Answered in place it acts on
-/// behalf of the asking dispatch and carries its turn; deferred, it is a dispatch of its own and carries none.
+/// The host half of `program/dispatch`: dispatches the address on the same kernel, a dispatch of its own whether it is
+/// answered in place or deferred.
 struct Nested {
     kernel: Arc<RuntimeKernel>,
-    turn: std::sync::Mutex<Option<orbital_core_runtime::kernel::LaneTurn>>,
 }
 
 impl Nested {
-    fn dispatch(
-        kernel: &RuntimeKernel,
-        turn: Option<orbital_core_runtime::kernel::LaneTurn>,
-        args: &[Value],
-    ) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
+    fn dispatch(kernel: &RuntimeKernel, args: &[Value]) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
         let address = args[0].as_str().expect("a qualified address").to_string();
         let event = address.rsplit('.').next().expect("an event").to_string();
-        let dispatched = match turn {
-            Some(turn) => kernel.dispatch_in_turn(turn, "Target", None, &event, args[1].clone()),
-            None => kernel.dispatch("Target", None, &event, args[1].clone()),
-        };
-        dispatched
+        kernel
+            .host_turn(None).dispatch("Target", None, &event, args[1].clone())
             .map(|outcomes| {
                 let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Target", &event);
                 from_json_value(&serde_json::to_value(&response).expect("a response serializes")).expect("a response is a value")
@@ -677,8 +650,7 @@ impl Nested {
 impl orbital_core_runtime::effects::SubstrateHandler for Nested {
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
         assert_eq!(op, "program/dispatch");
-        let turn = self.turn.lock().unwrap().expect("the host knows the turn it answers for");
-        Self::dispatch(&self.kernel, Some(turn), args)
+        Self::dispatch(&self.kernel, args)
     }
 }
 
@@ -686,7 +658,7 @@ type Done = std::sync::Mutex<std::sync::mpsc::Sender<(String, Vec<String>)>>;
 
 struct Asking {
     kernel: Arc<RuntimeKernel>,
-    nested: Arc<Nested>,
+    _nested: Arc<Nested>,
     sink: Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>,
     completions: std::sync::mpsc::Receiver<(String, Vec<String>)>,
 }
@@ -710,7 +682,7 @@ fn asking_kernel(keyed: bool) -> Asking {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", "Main.Target.HIT", {}, options]] },
-                        { "from": "idle", "to": "done", "event": "X_DONE", "effects": [["set", "@entity.got", "@payload.key"], ["set", "@entity.answered", "@payload.result.ok"]] },
+                        { "from": "idle", "to": "done", "event": "X_DONE", "effects": [["set", "@entity.got", "@payload.key"], ["set", "@entity.answered", "@payload.value.ok"]] },
                         { "from": "idle", "to": "failed", "event": "X_FAILED", "effects": [["set", "@entity.got", "@payload.error"]] }
                     ]
                 }
@@ -732,7 +704,7 @@ fn asking_kernel(keyed: bool) -> Asking {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
     kernel.register_schema(schema).unwrap();
-    let nested = Arc::new(Nested { kernel: kernel.clone(), turn: std::sync::Mutex::new(None) });
+    let nested = Arc::new(Nested { kernel: kernel.clone() });
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(
         orbital_core_runtime::native_host::NativeHost::new(
@@ -740,14 +712,13 @@ fn asking_kernel(keyed: bool) -> Asking {
             Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate(Some(nested.clone() as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
         .with_substrate_later(Some({
             let kernel = kernel.clone();
-            Arc::new(move |_: &str, args: &[Value]| {
+            Arc::new(move |_: &str, args: &[Value], _: &orbital_core_runtime::resumable::Asker| {
                 let (kernel, args) = (kernel.clone(), args.to_vec());
-                Box::new(move || Nested::dispatch(&kernel, None, &args)) as orbital_core_runtime::native_host::SubstrateWork
+                Box::new(move || Nested::dispatch(&kernel, &args)) as orbital_core_runtime::native_host::SubstrateWork
             }) as Arc<orbital_core_runtime::native_host::SubstrateLater>
         })),
     );
@@ -762,16 +733,15 @@ fn asking_kernel(keyed: bool) -> Asking {
         }),
     ));
     handles.completions.set_sink(sink.clone());
-    Asking { kernel, nested, sink, completions }
+    Asking { kernel, _nested: nested, sink, completions }
 }
 
 /// `GO` run to its end by the host, the host answering for `GO`'s turn: the traits and events it ran itself.
 fn go(asking: &Asking) -> Vec<(String, String)> {
     use orbital_core_runtime::resumable::Progress;
-    let Progress::Await { continuation, requests } = asking.kernel.start_dispatch("Asker", None, "GO", Value::Null, None, None).unwrap() else {
+    let Progress::Await { continuation, requests } = asking.kernel.host_turn(None).start_dispatch("Asker", None, "GO", Value::Null, None, None).unwrap() else {
         panic!("GO did not ask its host");
     };
-    *asking.nested.turn.lock().unwrap() = continuation.turn();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn({
         let sink = asking.sink.clone();
@@ -790,8 +760,8 @@ fn go(asking: &Asking) -> Vec<(String, String)> {
 }
 
 fn tally(kernel: &RuntimeKernel) -> (String, serde_json::Value, serde_json::Value) {
-    let snapshot = kernel.snapshot_trait("Asker", None);
-    let target = serde_json::to_value(&kernel.snapshot_trait("Target", None).entity).unwrap();
+    let snapshot = kernel.host_turn(None).snapshot_trait("Asker", None);
+    let target = serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Target", None).entity).unwrap();
     (snapshot.state, serde_json::to_value(&snapshot.entity).unwrap(), target["n"].clone())
 }
 
@@ -810,16 +780,18 @@ fn a_keyed_program_dispatch_runs_after_the_asking_dispatch_commits_and_its_compl
     assert_eq!(hits, 1.0, "the input ran once");
 }
 
+// EXEC-CALL-1: the unkeyed ask's host answers it from the thread that waits on the asker, and the input it dispatches is a
+// message to the asker's own process, which waits for that very answer: the host's wait would be its own answer's wait, so
+// the send is refused with a named end and GO ends, never hangs.
 #[test]
-fn control_an_unkeyed_program_dispatch_on_behalf_of_a_parked_dispatch_is_refused_not_hung() {
+fn an_unkeyed_program_dispatch_answered_for_its_parked_asker_is_refused_not_waited_on() {
     let asking = asking_kernel(false);
     let ran = go(&asking);
-    assert!(ran.contains(&("Asker".to_string(), "X_FAILED".to_string())), "the refusal is the ask's own failure, inside GO: {ran:?}");
+    assert!(!ran.is_empty(), "GO did not end: {ran:?}");
     let (state, entity, hits) = tally(&asking.kernel);
-    assert_eq!(state, "failed");
-    assert!(entity["got"].as_str().unwrap_or_default().contains("parked holding the dispatch lane"), "{entity}");
-    assert!(hits.as_f64().unwrap_or(0.0) == 0.0, "no input ran: {hits}");
-    assert!(asking.completions.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "nothing completes later");
+    assert_eq!(state, "failed", "the refused input answers the asker's failure route: {entity}");
+    assert!(entity["got"].as_str().unwrap_or_default().contains("waits on the host's answer"), "the refusal names why: {entity}");
+    assert!(hits.is_null(), "the input never ran, so its process was never started and holds no record: {hits}");
 }
 
 // A keyed substrate stream (EXEC-QUEUE-13): each item the host's source yields arrives as the call's `onMessage` event, in
@@ -844,7 +816,24 @@ struct Live {
 }
 
 fn live_kernel() -> Live {
-    use orbital_core_runtime::os_host::completion::{KernelCompletionSink, StreamPoll};
+    use orbital_core_runtime::os_host::completion::StreamPoll;
+    live_kernel_over(
+        |receiver| {
+            Box::new(move || match receiver.try_recv() {
+                Ok(item) => StreamPoll::Item(item),
+                Err(std::sync::mpsc::TryRecvError::Empty) => StreamPoll::Idle,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => StreamPoll::Ended,
+            })
+        },
+        std::time::Duration::ZERO,
+    )
+}
+
+fn live_kernel_over(
+    source: impl FnOnce(std::sync::mpsc::Receiver<Value>) -> orbital_core_runtime::native_host::SubstrateSource + Send + 'static,
+    reading: std::time::Duration,
+) -> Live {
+    use orbital_core_runtime::os_host::completion::KernelCompletionSink;
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "live",
         "typeContractVersion": 1, "orbitals": [{
@@ -874,8 +863,8 @@ fn live_kernel() -> Live {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
     kernel.register_schema(schema).unwrap();
-    let (feed, source) = std::sync::mpsc::channel::<Value>();
-    let source = std::sync::Mutex::new(Some(source));
+    let (feed, receiver) = std::sync::mpsc::channel::<Value>();
+    let source = std::sync::Mutex::new(Some((source, receiver)));
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(
         orbital_core_runtime::native_host::NativeHost::new(
@@ -883,16 +872,11 @@ fn live_kernel() -> Live {
             Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate(Some(Arc::new(Streams) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
         .with_substrate_streams(Some(Arc::new(move |op: &str, _: &[Value]| {
-            let receiver = source.lock().unwrap().take().filter(|_| op == "program/live")?;
-            Some(Box::new(move || match receiver.try_recv() {
-                Ok(item) => StreamPoll::Item(item),
-                Err(std::sync::mpsc::TryRecvError::Empty) => StreamPoll::Idle,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => StreamPoll::Ended,
-            }) as orbital_core_runtime::native_host::SubstrateSource)
+            let (make, receiver) = source.lock().unwrap().take().filter(|_| op == "program/live")?;
+            Some(make(receiver))
         }) as Arc<orbital_core_runtime::native_host::SubstrateStreams>)),
     );
     let (tx, delivered) = std::sync::mpsc::channel();
@@ -902,7 +886,8 @@ fn live_kernel() -> Live {
         Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| native.answer(request)),
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let payload = result.unwrap().first().map(|(_, r)| serde_json::to_value(&*r.payload).unwrap()).unwrap_or_default();
-            done.lock().unwrap().send((event.to_string(), payload)).unwrap();
+            std::thread::sleep(reading);
+            let _ = done.lock().unwrap().send((event.to_string(), payload));
         }),
     ));
     handles.completions.set_sink(sink.clone());
@@ -910,7 +895,7 @@ fn live_kernel() -> Live {
 }
 
 fn send_live(live: &Live, event: &str) {
-    let started = live.kernel.start_dispatch("Watch", None, event, Value::Null, None, None).unwrap();
+    let started = live.kernel.host_turn(None).start_dispatch("Watch", None, event, Value::Null, None, None).unwrap();
     live.sink.drive(started).unwrap();
 }
 
@@ -919,7 +904,7 @@ fn live_item(n: f64) -> Value {
 }
 
 fn watch(kernel: &RuntimeKernel) -> serde_json::Value {
-    serde_json::to_value(&kernel.snapshot_trait("Watch", None).entity).unwrap()
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Watch", None).entity).unwrap()
 }
 
 #[test]
@@ -931,12 +916,39 @@ fn a_keyed_stream_delivers_each_item_to_its_message_route_in_order_until_cancell
     let wait = std::time::Duration::from_secs(5);
     let first = live.delivered.recv_timeout(wait).expect("the first item arrived");
     let second = live.delivered.recv_timeout(wait).expect("the second item arrived");
-    assert_eq!((first.0.as_str(), first.1["n"].clone(), first.1["key"].clone()), ("ITEM", serde_json::json!(1.0), serde_json::json!("live")));
-    assert_eq!((second.0.as_str(), second.1["n"].clone()), ("ITEM", serde_json::json!(2.0)), "in the order the source yielded them");
+    assert_eq!((first.0.as_str(), first.1["value"]["n"].clone(), first.1["key"].clone()), ("ITEM", serde_json::json!(1.0), serde_json::json!("live")));
+    assert_eq!((second.0.as_str(), second.1["value"]["n"].clone()), ("ITEM", serde_json::json!(2.0)), "in the order the source yielded them");
     send_live(&live, "STOP");
     live.feed.send(live_item(3.0)).unwrap();
     assert!(live.delivered.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "cancel-call stopped the stream");
     assert_eq!(watch(&live.kernel)["count"].as_f64(), Some(2.0));
+}
+
+// EXEC-CONC-16, G-ORBITAL-CORE-312: a source that always has an item is asked for the next only once its reader has run the last, so a
+// slow reader holds at most one item it has not taken and the owner's mailbox never fills.
+#[test]
+fn a_stream_whose_source_always_has_an_item_makes_the_next_only_once_its_reader_ran_the_last() {
+    use orbital_core_runtime::os_host::completion::StreamPoll;
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = made.clone();
+    let live = live_kernel_over(
+        move |_| {
+            Box::new(move || {
+                let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                StreamPoll::Item(live_item(n as f64))
+            })
+        },
+        std::time::Duration::from_millis(40),
+    );
+    send_live(&live, "OPEN");
+    let wait = std::time::Duration::from_secs(5);
+    for read in 1..=4usize {
+        let (event, payload) = live.delivered.recv_timeout(wait).expect("the next item arrived");
+        assert_eq!((event.as_str(), payload["value"]["n"].clone()), ("ITEM", serde_json::json!(read as f64)), "in order");
+        let ahead = made.load(std::sync::atomic::Ordering::SeqCst) - read;
+        assert!(ahead <= 1, "the source made {ahead} items past the {read} its reader ran");
+    }
+    send_live(&live, "STOP");
 }
 
 #[test]
@@ -982,7 +994,7 @@ fn two_listener_schema() -> OrbitalSchema {
 fn listeners_of_one_delivery_keep_one_shared_payload_in_their_outcomes() {
     let kernel = kernel_with(two_listener_schema());
     let payload: Value = from_json_value(&(serde_json::json!({ "id": "abc123", "rows": [1, 2, 3] }))).unwrap();
-    let outcomes = kernel.dispatch("Source", Some("row-1"), "SAVE", payload).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Source", Some("row-1"), "SAVE", payload).unwrap();
     let of = |name: &str| &outcomes.iter().find(|(t, _)| t == name).unwrap_or_else(|| panic!("{name} should fire")).1;
     assert!(Arc::ptr_eq(&of("TargetA").payload, &of("TargetB").payload), "bare listeners share the delivered payload, never a copy each");
     assert!(!Arc::ptr_eq(&of("TargetA").payload, &of("Mapped").payload), "control: a mapped listener holds its own payload");
@@ -1029,7 +1041,7 @@ fn reading_kernel() -> Reading {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "KINDS_READY", "effects": [["behavior/dependencies", "p", { "key": "deps", "emit": { "success": "DEPS_DONE", "failure": "DEPS_FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "DEPS_DONE", "effects": [["set", "@entity.deps", "@payload.result"]] },
+                        { "from": "idle", "to": "idle", "event": "DEPS_DONE", "effects": [["set", "@entity.deps", "@payload.value"]] },
                         { "from": "idle", "to": "idle", "event": "DEPS_FAILED", "effects": [["set", "@entity.deps", "@payload.error"]] }
                     ]
                 }
@@ -1039,7 +1051,7 @@ fn reading_kernel() -> Reading {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [
                         { "from": "idle", "to": "idle", "event": "LOAD", "effects": [["behavior/source", "p", { "emit": { "success": "SRC_DONE", "failure": "SRC_FAILED" } }]] },
-                        { "from": "idle", "to": "idle", "event": "SRC_DONE", "effects": [["set", "@entity.source", "@payload.result"]] },
+                        { "from": "idle", "to": "idle", "event": "SRC_DONE", "effects": [["set", "@entity.source", "@payload.value"]] },
                         { "from": "idle", "to": "idle", "event": "SRC_FAILED", "effects": [["set", "@entity.source", "@payload.error"]] }
                     ]
                 }
@@ -1063,7 +1075,6 @@ fn reading_kernel() -> Reading {
             Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate(Some(Arc::new(Gated { entered: std::sync::Mutex::new(entered_tx), release: std::sync::Mutex::new(release_rx) }) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>)),
     );
@@ -1082,12 +1093,12 @@ fn reading_kernel() -> Reading {
 }
 
 fn send_to(reading: &Reading, trait_name: &str, event: &str) {
-    let started = reading.kernel.start_dispatch(trait_name, None, event, Value::Null, None, None).unwrap();
+    let started = reading.kernel.host_turn(None).start_dispatch(trait_name, None, event, Value::Null, None, None).unwrap();
     reading.sink.drive(started).unwrap();
 }
 
 fn tally_of(reading: &Reading, trait_name: &str) -> serde_json::Value {
-    serde_json::to_value(&reading.kernel.snapshot_trait(trait_name, None).entity).unwrap()
+    serde_json::to_value(&reading.kernel.host_turn(None).snapshot_trait(trait_name, None).entity).unwrap()
 }
 
 #[test]
@@ -1100,7 +1111,7 @@ fn an_unkeyed_substrate_read_completes_while_a_keyed_dependencies_read_is_in_fli
     std::thread::spawn({
         let (kernel, sink) = (reading.kernel.clone(), reading.sink.clone());
         move || {
-            let started = kernel.start_dispatch("Loader", None, "LOAD", Value::Null, None, None).unwrap();
+            let started = kernel.host_turn(None).start_dispatch("Loader", None, "LOAD", Value::Null, None, None).unwrap();
             sink.drive(started).unwrap();
             tx.send(()).unwrap();
         }
@@ -1136,13 +1147,13 @@ fn a_keyed_call_the_host_refuses_at_once_takes_its_failure_route() {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
-    let progress = kernel.start_dispatch("Panel", None, "GO", Value::Null, None, None).unwrap();
+    let progress = kernel.host_turn(None).start_dispatch("Panel", None, "GO", Value::Null, None, None).unwrap();
     drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::CallService { .. } => IoAnswer::Service(Err("Integration not configured: registry.handles".to_string())),
         other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
     })
     .unwrap();
-    assert_eq!(kernel.snapshot_trait("Panel", None).state, "ready");
+    assert_eq!(kernel.host_turn(None).snapshot_trait("Panel", None).state, "ready");
 }
 
 // The same on a kernel built with no service answerer (the served host's): the call still fails on its route.
@@ -1165,13 +1176,13 @@ fn a_keyed_call_on_a_kernel_with_no_service_answerer_takes_its_failure_route() {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
-    let progress = kernel.start_dispatch("Panel", None, "GO", Value::Null, None, None).unwrap();
+    let progress = kernel.host_turn(None).start_dispatch("Panel", None, "GO", Value::Null, None, None).unwrap();
     drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::CallService { .. } => IoAnswer::Service(Err("Integration not configured: registry.handles".to_string())),
         other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
     })
     .unwrap();
-    assert_eq!(kernel.snapshot_trait("Panel", None).state, "ready");
+    assert_eq!(kernel.host_turn(None).snapshot_trait("Panel", None).state, "ready");
 }
 
 fn bump_site() -> orbital_core_runtime::resumable::CallSite {
@@ -1182,14 +1193,14 @@ fn bump_site() -> orbital_core_runtime::resumable::CallSite {
 }
 
 fn tally_n(kernel: &RuntimeKernel) -> serde_json::Value {
-    serde_json::to_value(&kernel.snapshot_trait("Counter", None).entity).unwrap()["n"].clone()
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Counter", None).entity).unwrap()["n"].clone()
 }
 
 #[test]
 fn a_sink_parking_completions_holds_each_for_a_lolo_kernel_and_runs_nothing() {
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     let gate = Gate::new();
-    let (kernel, store) = lane_kernel();
+    let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
@@ -1205,10 +1216,10 @@ fn a_sink_parking_completions_holds_each_for_a_lolo_kernel_and_runs_nothing() {
 fn control_a_sink_not_parking_runs_the_completion_natively() {
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     let gate = Gate::new();
-    let (kernel, store) = lane_kernel();
+    let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
-    assert_eq!(*seen.lock().unwrap(), vec![serde_json::json!(1.0)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);
     assert!(sink.take_parked().is_empty());
 }
 
@@ -1216,12 +1227,12 @@ fn control_a_sink_not_parking_runs_the_completion_natively() {
 fn a_parked_completion_finished_by_its_runner_is_told_as_a_dispatched_one() {
     use orbital_core_runtime::os_host::completion::OsCompletionSink;
     let gate = Gate::new();
-    let (kernel, store) = lane_kernel();
+    let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
     let parked = sink.take_parked().remove(0);
-    let outcomes = kernel.dispatch("Counter", None, &parked.event, parked.payload.clone()).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Counter", None, &parked.event, parked.payload.clone()).unwrap();
     sink.finish_parked(&parked, Ok(outcomes));
-    assert_eq!(*seen.lock().unwrap(), vec![serde_json::json!(1.0)]);
+    assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);
 }

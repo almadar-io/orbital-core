@@ -5,26 +5,16 @@
 use std::prelude::v1::*;
 
 use super::core::StateMachineCore;
-use super::types::{EventPayload, TraitInstanceId, TraitState, TransitionResult};
-use crate::evaluator::context::{BindingContext, BindingContextBuilder};
-use crate::evaluator::Evaluator;
+use super::types::{TraitInstanceId, TraitState};
 use orbital_core_base::error::OrbitalError;
 use orbital_core_base::schema::types::TraitDefinition;
 use orbital_core_base::value::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
 
-/// Manages state machine instances for multiple traits and entities
+/// The state of each trait instance one process holds, by `(trait, row)`. It holds no definitions: the caller passes the
+/// definition an instance is created or reset from.
 #[derive(Debug)]
 pub struct StateMachineManager {
-    /// The core state machine processor
-    core: StateMachineCore,
-
-    /// Registered trait definitions by name
-    /// Program data, shared copy-on-write with a fork's manager ([`Self::share_definitions_from`]).
-    trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
-
-    /// Current state for each trait instance
     states: HashMap<TraitInstanceId, TraitState>,
 }
 
@@ -37,70 +27,22 @@ impl Default for StateMachineManager {
 impl StateMachineManager {
     /// Create a new state machine manager
     pub fn new() -> Self {
-        Self {
-            core: StateMachineCore::new(),
-            trait_definitions: Arc::default(),
-            states: HashMap::new(),
-        }
-    }
-
-    /// Create a new manager with a custom evaluator
-    pub fn with_evaluator(evaluator: Evaluator) -> Self {
-        Self {
-            core: StateMachineCore::with_evaluator(evaluator),
-            trait_definitions: Arc::default(),
-            states: HashMap::new(),
-        }
-    }
-
-    /// Register a trait definition
-    pub fn register_trait(&mut self, trait_def: TraitDefinition) {
-        Arc::make_mut(&mut self.trait_definitions).insert(trait_def.name.clone(), Arc::new(trait_def));
-    }
-
-    /// Register a definition another manager already holds, sharing it rather than copying it (a kernel fork).
-    pub fn register_shared_trait(&mut self, trait_def: Arc<TraitDefinition>) {
-        Arc::make_mut(&mut self.trait_definitions).insert(trait_def.name.clone(), trait_def);
-    }
-
-    /// Hold `other`'s registered definitions as this manager's own, sharing them until either registers another: a
-    /// kernel fork serves its parent's program without registering each trait again.
-    pub fn share_definitions_from(&mut self, other: &StateMachineManager) {
-        self.trait_definitions = Arc::clone(&other.trait_definitions);
-    }
-
-    /// The registered definition itself, to share with another manager.
-    pub fn shared_trait(&self, name: &str) -> Option<Arc<TraitDefinition>> {
-        self.trait_definitions.get(name).cloned()
-    }
-
-    /// Register multiple trait definitions
-    pub fn register_traits(&mut self, traits: Vec<TraitDefinition>) {
-        for trait_def in traits {
-            self.register_trait(trait_def);
-        }
-    }
-
-    /// Get a registered trait definition
-    pub fn get_trait(&self, name: &str) -> Option<&TraitDefinition> {
-        self.trait_definitions.get(name).map(|t| &**t)
+        Self { states: HashMap::new() }
     }
 
     /// Get or create a trait state
     ///
-    /// If the trait instance doesn't exist, creates it at the initial state.
+    /// If the trait instance doesn't exist, creates it at `trait_def`'s initial state, entered at `now_ms`.
     pub fn get_or_create_state(
         &mut self,
-        trait_name: &str,
+        trait_def: &TraitDefinition,
         entity_id: Option<&str>,
+        now_ms: i64,
     ) -> Result<&TraitState, OrbitalError> {
+        let trait_name = trait_def.name.as_str();
         let instance_id = TraitInstanceId::new(trait_name, entity_id);
 
         if !self.states.contains_key(&instance_id) {
-            let trait_def = self.trait_definitions.get(trait_name).ok_or_else(|| {
-                OrbitalError::StateMachine(format!("Trait not found: {}", trait_name))
-            })?;
-
             let initial_state =
                 StateMachineCore::get_trait_initial_state(trait_def).ok_or_else(|| {
                     OrbitalError::StateMachine(format!(
@@ -110,9 +52,9 @@ impl StateMachineManager {
                 })?;
 
             let state = if let Some(eid) = entity_id {
-                TraitState::with_entity(trait_name, initial_state, eid, Value::Null)
+                TraitState::with_entity(trait_name, initial_state, eid, Value::Null, now_ms)
             } else {
-                TraitState::new(trait_name, initial_state)
+                TraitState::new(trait_name, initial_state, now_ms)
             };
 
             self.states.insert(instance_id.clone(), state);
@@ -137,235 +79,29 @@ impl StateMachineManager {
         self.states.get_mut(&instance_id)
     }
 
-    /// Process an event for a trait instance against a CALLER-BUILT binding
-    /// context (§157 `identity`: guard/transition evaluation must see the exact
-    /// same `payload`/`state`/`entity`/`user`/`config`/`currentTheme` the kernel
-    /// already assembled for this dispatch — never a second, poorer context
-    /// built from scratch). Guards like
-    /// `(when ["=", "@user.role", "clinician"])` and `@config.*` reads only see
-    /// real values through this path; `process_event`/`process_event_with_entity`
-    /// below (which build a state+entity-only context) remain for callers with
-    /// no richer context to contribute.
-    pub fn process_event_with_ctx(
-        &mut self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        payload: &EventPayload,
-        base_ctx: &BindingContext,
-    ) -> Result<TransitionResult, OrbitalError> {
-        if !self.trait_definitions.contains_key(trait_name) {
-            return Err(OrbitalError::StateMachine(format!(
-                "Trait not found: {}",
-                trait_name
-            )));
-        }
-        self.get_or_create_state(trait_name, entity_id)?;
-
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
-
-        let Self {
-            core,
-            trait_definitions,
-            states,
-        } = self;
-
-        let trait_def = trait_definitions.get(trait_name).unwrap();
-        let state = states.get(&instance_id).unwrap();
-        let current_state = state.current_state.clone();
-
-        let ctx = base_ctx.child();
-
-        let result = core.process_event_shared(trait_def, &current_state, payload, &ctx)?;
-
-        if result.executed {
-            if let Some(new_state) = &result.new_state {
-                let state = states.get_mut(&instance_id).unwrap();
-                state.transition_to_at(new_state, ctx.now_millis() as i64);
-            }
-        }
-
-        Ok(result)
-    }
-
-    /// What evaluating `trait_name`'s guards and transitions needs, held apart from this manager: its caller evaluates
-    /// with no lock on the states, so owners stepping other instances evaluate at once, and
-    /// [`Self::commit_transition`] writes the state chosen (P-057).
-    pub fn evaluator_for(&self, trait_name: &str) -> Result<(StateMachineCore, Arc<TraitDefinition>), OrbitalError> {
-        let trait_def = self
-            .trait_definitions
-            .get(trait_name)
-            .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
-        Ok((self.core.clone(), Arc::clone(trait_def)))
-    }
-
-    /// Move an instance to the state [`Self::evaluate_event_with_ctx`] chose.
+    /// Move an instance of `trait_def` to the state its caller's evaluation chose (P-057).
     pub fn commit_transition(
         &mut self,
-        trait_name: &str,
+        trait_def: &TraitDefinition,
         entity_id: Option<&str>,
         new_state: &str,
         at_millis: i64,
     ) -> Result<(), OrbitalError> {
-        self.get_or_create_state(trait_name, entity_id)?;
-        if let Some(state) = self.states.get_mut(&TraitInstanceId::new(trait_name, entity_id)) {
-            state.transition_to_at(new_state, at_millis);
+        self.get_or_create_state(trait_def, entity_id, at_millis)?;
+        if let Some(state) = self.states.get_mut(&TraitInstanceId::new(&trait_def.name, entity_id)) {
+            state.transition_to(new_state, at_millis);
         }
         Ok(())
     }
 
-    /// Process an event for a trait instance
-    ///
-    /// Returns the transition result with effects to execute.
-    pub fn process_event(
-        &mut self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        payload: &EventPayload,
-    ) -> Result<TransitionResult, OrbitalError> {
-        // Ensure trait exists and state is created.
-        if !self.trait_definitions.contains_key(trait_name) {
-            return Err(OrbitalError::StateMachine(format!(
-                "Trait not found: {}",
-                trait_name
-            )));
-        }
-        self.get_or_create_state(trait_name, entity_id)?;
-
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
-
-        // Split-borrow disjoint fields so the trait definition can be referenced
-        // (not cloned) while `states` is later mutated.
-        let Self {
-            core,
-            trait_definitions,
-            states,
-        } = self;
-
-        let trait_def = trait_definitions.get(trait_name).unwrap();
-        let state = states.get(&instance_id).unwrap();
-        let current_state = state.current_state.clone();
-
-        let ctx = Self::build_context_with(state);
-
-        // Process through core
-        let result = core.process_event_shared(trait_def, &current_state, payload, &ctx)?;
-
-        // Update state if transition executed
-        if result.executed {
-            if let Some(new_state) = &result.new_state {
-                let state = states.get_mut(&instance_id).unwrap();
-                state.transition_to(new_state);
-            }
-        }
-
-        Ok(result)
-    }
-
-    /// Process an event with custom entity data
-    pub fn process_event_with_entity(
-        &mut self,
-        trait_name: &str,
-        entity_id: &str,
-        entity_data: Value,
-        payload: &EventPayload,
-    ) -> Result<TransitionResult, OrbitalError> {
-        // Ensure trait exists and state is created.
-        if !self.trait_definitions.contains_key(trait_name) {
-            return Err(OrbitalError::StateMachine(format!(
-                "Trait not found: {}",
-                trait_name
-            )));
-        }
-        self.get_or_create_state(trait_name, Some(entity_id))?;
-
-        let instance_id = TraitInstanceId::for_entity(trait_name, entity_id);
-
-        let Self {
-            core,
-            trait_definitions,
-            states,
-        } = self;
-
-        // Update entity data
-        {
-            let state = states.get_mut(&instance_id).unwrap();
-            state.set_entity_data(entity_data.clone());
-        }
-
-        let trait_def = trait_definitions.get(trait_name).unwrap();
-        let state = states.get(&instance_id).unwrap();
-        let current_state = state.current_state.clone();
-
-        // Build evaluation context with entity data
-        let mut ctx = Self::build_context_with(state);
-        ctx.set_entity(entity_data);
-
-        // Process through core
-        let result = core.process_event_shared(trait_def, &current_state, payload, &ctx)?;
-
-        // Update state if transition executed
-        if result.executed {
-            if let Some(new_state) = &result.new_state {
-                let state = states.get_mut(&instance_id).unwrap();
-                state.transition_to(new_state);
-            }
-        }
-
-        Ok(result)
-    }
-
-    /// Build evaluation context from a trait state.
-    fn build_context_with(state: &TraitState) -> BindingContext {
-        let mut builder =
-            BindingContextBuilder::new().state(Value::string(state.current_state.clone()));
-
-        if let Some(entity_data) = &state.entity_data {
-            builder = builder.entity(entity_data.clone());
-        }
-
-        builder.build()
-    }
-
-    /// Initialize a trait at a specific state (for testing or recovery)
-    pub fn initialize_trait(
-        &mut self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        state_name: &str,
-    ) -> Result<(), OrbitalError> {
-        let trait_def = self.trait_definitions.get(trait_name).ok_or_else(|| {
-            OrbitalError::StateMachine(format!("Trait not found: {}", trait_name))
-        })?;
-
-        // Validate state exists
-        if !StateMachineCore::is_valid_state(&trait_def.state_machine, state_name) {
-            return Err(OrbitalError::StateMachine(format!(
-                "Invalid state '{}' for trait '{}'",
-                state_name, trait_name
-            )));
-        }
-
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
-        let state = if let Some(eid) = entity_id {
-            TraitState::with_entity(trait_name, state_name, eid, Value::Null)
-        } else {
-            TraitState::new(trait_name, state_name)
-        };
-
-        self.states.insert(instance_id, state);
-        Ok(())
-    }
-
-    /// Reset a trait to its initial state
+    /// Reset a trait instance to `trait_def`'s initial state
     pub fn reset_trait(
         &mut self,
-        trait_name: &str,
+        trait_def: &TraitDefinition,
         entity_id: Option<&str>,
+        now_ms: i64,
     ) -> Result<(), OrbitalError> {
-        let trait_def = self.trait_definitions.get(trait_name).ok_or_else(|| {
-            OrbitalError::StateMachine(format!("Trait not found: {}", trait_name))
-        })?;
-
+        let trait_name = trait_def.name.as_str();
         let initial_state =
             StateMachineCore::get_trait_initial_state(trait_def).ok_or_else(|| {
                 OrbitalError::StateMachine(format!("No initial state for trait: {}", trait_name))
@@ -373,7 +109,7 @@ impl StateMachineManager {
 
         let instance_id = TraitInstanceId::new(trait_name, entity_id);
         if let Some(state) = self.states.get_mut(&instance_id) {
-            state.transition_to(initial_state);
+            state.transition_to(initial_state, now_ms);
         }
 
         Ok(())
@@ -385,52 +121,33 @@ impl StateMachineManager {
         self.states.remove(&instance_id);
     }
 
-    /// Keep only the instances `keep` accepts.
-    pub fn retain_instances(&mut self, mut keep: impl FnMut(&TraitState) -> bool) {
-        self.states.retain(|_, state| keep(state));
-    }
-
-    /// Get all trait instances for a trait name
-    pub fn get_instances_for_trait(&self, trait_name: &str) -> Vec<&TraitState> {
-        self.states
-            .iter()
-            .filter(|(id, _)| id.trait_name == trait_name)
-            .map(|(_, state)| state)
-            .collect()
-    }
-
-    /// Get all trait instances for an entity
-    pub fn get_instances_for_entity(&self, entity_id: &str) -> Vec<&TraitState> {
-        self.states
-            .iter()
-            .filter(|(id, _)| id.entity_id.as_deref() == Some(entity_id))
-            .map(|(_, state)| state)
-            .collect()
+    /// Every instance held, in table order.
+    pub fn instances(&self) -> impl Iterator<Item = &TraitState> {
+        self.states.values()
     }
 
     /// Get statistics about the manager
     pub fn stats(&self) -> ManagerStats {
-        ManagerStats {
-            registered_traits: self.trait_definitions.len(),
-            active_instances: self.states.len(),
-        }
+        ManagerStats { active_instances: self.states.len() }
     }
 }
 
 /// Statistics about the state machine manager
 #[derive(Debug, Clone)]
 pub struct ManagerStats {
-    pub registered_traits: usize,
     pub active_instances: usize,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evaluator::context::BindingContextBuilder;
+    use crate::state_machine::types::EventPayload;
     use orbital_core_base::schema::types::{
         StateDefinition, StateMachine, StringOrArray, TransitionDefinition,
     };
     use orbital_core_base::value::ValueMap;
+    use std::sync::Arc;
 
     fn create_user_management_trait() -> TraitDefinition {
         TraitDefinition { dropped_listens: None,
@@ -593,341 +310,62 @@ mod tests {
     }
 
     #[test]
-    fn test_register_trait() {
+    fn get_or_create_state_with_the_definition_passed_in_creates_the_initial_state() {
         let mut manager = StateMachineManager::new();
         let trait_def = create_user_management_trait();
 
-        manager.register_trait(trait_def);
-
-        assert!(manager.get_trait("UserManagement").is_some());
-        assert!(manager.get_trait("NonExistent").is_none());
-    }
-
-    #[test]
-    fn test_get_or_create_state() {
-        let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
-
-        // First call creates state
-        let state = manager.get_or_create_state("UserManagement", None).unwrap();
+        let state = manager.get_or_create_state(&trait_def, None, 0).unwrap();
         assert_eq!(state.current_state, "browsing");
         assert_eq!(state.trait_name, "UserManagement");
-
-        // Second call returns existing state
-        let state2 = manager.get_or_create_state("UserManagement", None).unwrap();
-        assert_eq!(state2.current_state, "browsing");
     }
 
     #[test]
-    fn test_process_simple_event() {
+    fn control_a_second_get_or_create_state_returns_the_same_instance() {
         let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
+        let trait_def = create_user_management_trait();
+        manager.get_or_create_state(&trait_def, None, 0).unwrap();
+        manager.commit_transition(&trait_def, None, "viewing", 5).unwrap();
 
-        let payload = EventPayload::new("REGISTER", Value::object(ValueMap::default()));
-        let result = manager
-            .process_event("UserManagement", None, &payload)
-            .unwrap();
-
-        assert!(result.executed);
-        assert_eq!(result.new_state, Some("registering".to_string()));
-
-        // State should be updated
-        let state = manager.get_state("UserManagement", None).unwrap();
-        assert_eq!(state.current_state, "registering");
+        let again = manager.get_or_create_state(&trait_def, None, 9).unwrap();
+        assert_eq!(again.current_state, "viewing", "the instance already held is returned, not made again");
+        assert_eq!(manager.stats().active_instances, 1);
     }
 
     #[test]
-    fn test_process_event_with_guard() {
+    fn reset_trait_returns_an_instance_to_the_definitions_initial_state() {
         let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
+        let trait_def = create_user_management_trait();
+        manager.get_or_create_state(&trait_def, None, 0).unwrap();
+        manager.commit_transition(&trait_def, None, "viewing", 1).unwrap();
 
-        // First go to registering state
-        let payload = EventPayload::new("REGISTER", Value::object(ValueMap::default()));
-        manager
-            .process_event("UserManagement", None, &payload)
-            .unwrap();
+        manager.reset_trait(&trait_def, None, 2).unwrap();
 
-        // Try to save with valid data (guard checks @payload.data.email/name)
-        let mut inner_data = ValueMap::default();
-        inner_data.insert(
-            "email".into(),
-            Value::string("test@example.com"),
-        );
-        inner_data.insert("name".into(), Value::string("Test User"));
-        inner_data.insert("id".into(), Value::string("user-123"));
-
-        let mut data = ValueMap::default();
-        data.insert("data".into(), Value::object(inner_data));
-
-        let save_payload = EventPayload::new("SAVE", Value::object(data));
-        let result = manager
-            .process_event("UserManagement", None, &save_payload)
-            .unwrap();
-
-        assert!(result.executed);
-        assert_eq!(result.new_state, Some("browsing".to_string()));
-        assert_eq!(result.effects().len(), 2); // persist + emit
+        assert_eq!(manager.get_state("UserManagement", None).unwrap().current_state, "browsing");
     }
 
     #[test]
-    fn test_process_event_guard_blocks() {
+    fn instances_lists_every_instance_held() {
         let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
+        let trait_def = create_user_management_trait();
 
-        // Go to registering state
-        let payload = EventPayload::new("REGISTER", Value::object(ValueMap::default()));
-        manager
-            .process_event("UserManagement", None, &payload)
-            .unwrap();
+        manager.get_or_create_state(&trait_def, Some("user-1"), 0).unwrap();
+        manager.get_or_create_state(&trait_def, Some("user-2"), 0).unwrap();
+        manager.get_or_create_state(&trait_def, None, 0).unwrap();
 
-        // Try to save with empty email (should fail guard @payload.data.email != "")
-        let mut inner_data = ValueMap::default();
-        inner_data.insert("email".into(), Value::string(""));
-        inner_data.insert("name".into(), Value::string("Test User"));
-
-        let mut data = ValueMap::default();
-        data.insert("data".into(), Value::object(inner_data));
-
-        let save_payload = EventPayload::new("SAVE", Value::object(data));
-        let result = manager
-            .process_event("UserManagement", None, &save_payload)
-            .unwrap();
-
-        assert!(!result.executed);
-
-        // State should remain registering
-        let state = manager.get_state("UserManagement", None).unwrap();
-        assert_eq!(state.current_state, "registering");
-    }
-
-    #[test]
-    fn test_multiple_trait_instances() {
-        let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
-
-        // Create instances for different entities
-        manager
-            .get_or_create_state("UserManagement", Some("user-1"))
-            .unwrap();
-        manager
-            .get_or_create_state("UserManagement", Some("user-2"))
-            .unwrap();
-        manager
-            .get_or_create_state("UserManagement", Some("user-3"))
-            .unwrap();
-
-        // Move user-1 to viewing
-        let view_payload = EventPayload::new("VIEW", Value::object(ValueMap::default()));
-        manager
-            .process_event("UserManagement", Some("user-1"), &view_payload)
-            .unwrap();
-
-        // Move user-2 to registering
-        let register_payload = EventPayload::new("REGISTER", Value::object(ValueMap::default()));
-        manager
-            .process_event("UserManagement", Some("user-2"), &register_payload)
-            .unwrap();
-
-        // Verify states
-        let state1 = manager.get_state("UserManagement", Some("user-1")).unwrap();
-        let state2 = manager.get_state("UserManagement", Some("user-2")).unwrap();
-        let state3 = manager.get_state("UserManagement", Some("user-3")).unwrap();
-
-        assert_eq!(state1.current_state, "viewing");
-        assert_eq!(state2.current_state, "registering");
-        assert_eq!(state3.current_state, "browsing");
-    }
-
-    #[test]
-    fn test_initialize_trait_at_state() {
-        let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
-
-        // Initialize at editing state
-        manager
-            .initialize_trait("UserManagement", Some("user-1"), "editing")
-            .unwrap();
-
-        let state = manager.get_state("UserManagement", Some("user-1")).unwrap();
-        assert_eq!(state.current_state, "editing");
-    }
-
-    #[test]
-    fn test_reset_trait() {
-        let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
-
-        // Move to a different state
-        let view_payload = EventPayload::new("VIEW", Value::object(ValueMap::default()));
-        manager
-            .process_event("UserManagement", None, &view_payload)
-            .unwrap();
-
-        let state = manager.get_state("UserManagement", None).unwrap();
-        assert_eq!(state.current_state, "viewing");
-
-        // Reset to initial
-        manager.reset_trait("UserManagement", None).unwrap();
-
-        let state = manager.get_state("UserManagement", None).unwrap();
-        assert_eq!(state.current_state, "browsing");
-    }
-
-    #[test]
-    fn test_get_instances_for_trait() {
-        let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
-
-        manager
-            .get_or_create_state("UserManagement", Some("user-1"))
-            .unwrap();
-        manager
-            .get_or_create_state("UserManagement", Some("user-2"))
-            .unwrap();
-        manager.get_or_create_state("UserManagement", None).unwrap();
-
-        let instances = manager.get_instances_for_trait("UserManagement");
-        assert_eq!(instances.len(), 3);
-    }
-
-    #[test]
-    fn test_full_user_flow() {
-        let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
-
-        // 1. Start at browsing
-        manager.get_or_create_state("UserManagement", None).unwrap();
-
-        // 2. Click register -> registering
-        let result = manager
-            .process_event(
-                "UserManagement",
-                None,
-                &EventPayload::new("REGISTER", Value::object(ValueMap::default())),
-            )
-            .unwrap();
-        assert!(result.executed);
-        assert_eq!(
-            manager
-                .get_state("UserManagement", None)
-                .unwrap()
-                .current_state,
-            "registering"
-        );
-
-        // 3. Submit form with valid data -> browsing (guard checks @payload.data.email/name)
-        let mut inner_data = ValueMap::default();
-        inner_data.insert(
-            "email".into(),
-            Value::string("new@example.com"),
-        );
-        inner_data.insert("name".into(), Value::string("New User"));
-        inner_data.insert("id".into(), Value::string("user-new"));
-
-        let mut data = ValueMap::default();
-        data.insert("data".into(), Value::object(inner_data));
-
-        let result = manager
-            .process_event(
-                "UserManagement",
-                None,
-                &EventPayload::new("SAVE", Value::object(data)),
-            )
-            .unwrap();
-        assert!(result.executed);
-        assert_eq!(result.effects().len(), 2); // persist + emit
-        assert_eq!(
-            manager
-                .get_state("UserManagement", None)
-                .unwrap()
-                .current_state,
-            "browsing"
-        );
-
-        // 4. View a user -> viewing
-        let result = manager
-            .process_event(
-                "UserManagement",
-                None,
-                &EventPayload::new("VIEW", Value::object(ValueMap::default())),
-            )
-            .unwrap();
-        assert!(result.executed);
-        assert_eq!(
-            manager
-                .get_state("UserManagement", None)
-                .unwrap()
-                .current_state,
-            "viewing"
-        );
-
-        // 5. Edit user -> editing
-        let result = manager
-            .process_event(
-                "UserManagement",
-                None,
-                &EventPayload::new("EDIT", Value::object(ValueMap::default())),
-            )
-            .unwrap();
-        assert!(result.executed);
-        assert_eq!(
-            manager
-                .get_state("UserManagement", None)
-                .unwrap()
-                .current_state,
-            "editing"
-        );
-
-        // 6. Cancel edit -> viewing
-        let result = manager
-            .process_event(
-                "UserManagement",
-                None,
-                &EventPayload::new("CANCEL", Value::object(ValueMap::default())),
-            )
-            .unwrap();
-        assert!(result.executed);
-        assert_eq!(
-            manager
-                .get_state("UserManagement", None)
-                .unwrap()
-                .current_state,
-            "viewing"
-        );
-
-        // 7. Go back -> browsing
-        let result = manager
-            .process_event(
-                "UserManagement",
-                None,
-                &EventPayload::new("BACK", Value::object(ValueMap::default())),
-            )
-            .unwrap();
-        assert!(result.executed);
-        assert_eq!(
-            manager
-                .get_state("UserManagement", None)
-                .unwrap()
-                .current_state,
-            "browsing"
-        );
+        assert_eq!(manager.instances().count(), 3);
+        manager.remove_trait_instance("UserManagement", Some("user-1"));
+        assert_eq!(manager.instances().count(), 2, "control: a removed instance is no longer listed");
     }
 
     #[test]
     fn test_stats() {
         let mut manager = StateMachineManager::new();
-        manager.register_trait(create_user_management_trait());
+        let trait_def = create_user_management_trait();
 
-        manager
-            .get_or_create_state("UserManagement", Some("user-1"))
-            .unwrap();
-        manager
-            .get_or_create_state("UserManagement", Some("user-2"))
-            .unwrap();
+        manager.get_or_create_state(&trait_def, Some("user-1"), 0).unwrap();
+        manager.get_or_create_state(&trait_def, Some("user-2"), 0).unwrap();
 
-        let stats = manager.stats();
-        assert_eq!(stats.registered_traits, 1);
-        assert_eq!(stats.active_instances, 2);
+        assert_eq!(manager.stats().active_instances, 2);
     }
 
     fn create_gated_trait() -> TraitDefinition {
@@ -998,8 +436,8 @@ mod tests {
     /// `Null` because the manager rebuilt a state+entity-only context.
     #[test]
     fn guards_see_user_and_config() {
-        let mut manager = StateMachineManager::new();
-        manager.register_trait(create_gated_trait());
+        let machine = StateMachineCore::new();
+        let definition = Arc::new(create_gated_trait());
 
         let mut user = ValueMap::default();
         user.insert("id".into(), Value::string("u1"));
@@ -1013,9 +451,7 @@ mod tests {
             .build();
 
         let payload = EventPayload::new("CLOSE", Value::Null);
-        let result = manager
-            .process_event_with_ctx("TicketOwner", None, &payload, &ctx)
-            .unwrap();
+        let result = machine.process_event_shared(&definition, "open", &payload, &ctx).unwrap();
 
         assert!(
             result.executed,
@@ -1031,11 +467,7 @@ mod tests {
             .user(Value::object(other_user))
             .build();
 
-        let mut manager2 = StateMachineManager::new();
-        manager2.register_trait(create_gated_trait());
-        let result2 = manager2
-            .process_event_with_ctx("TicketOwner", None, &payload, &other_ctx)
-            .unwrap();
+        let result2 = machine.process_event_shared(&definition, "open", &payload, &other_ctx).unwrap();
         assert!(
             !result2.executed,
             "a non-clinician role must fail the @user.role guard"

@@ -77,7 +77,7 @@ declared_by_hand!(
 declared_by_hand!(
     crate::effects::frame_delta::FrameOp,
     "FrameOp",
-    "[\"put\", string, EntityRow] | [\"set\", { [key in string]: EntityRow }] | [\"del\", string] | [\"clear\"]"
+    "[\"put\", string, EntityRow] | [\"set\", { [key in string]: EntityRow }] | [\"del\", string] | [\"clear\"] | [\"state\", string, string]"
 );
 declared_by_hand!(CanvasTheme, "CanvasTheme", "JsonObject");
 declared_by_hand!(ResolvedMotion, "ResolvedMotion", "JsonObject");
@@ -162,7 +162,34 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<orbital_core_base::os_grants::OsGrantsReport>();
     collect.visit::<crate::step_replay::StepReport>();
     collect.visit::<crate::step_replay::StepRefusal>();
+    collect.visit::<crate::effects::LiveBroadcastItem>();
+    collect.visit::<crate::client::refusal::RefusalWire>();
+    collect.visit::<crate::client::bridge::PlannedDispatch>();
+    collect.visit::<crate::client::bridge::SessionHeld>();
+    collect.visit::<crate::client::bridge::ReseedPlan>();
+    collect.visit::<crate::client::ClientIn>();
+    collect.visit::<crate::client::ClientOut>();
+    collect.visit::<orbital_core_base::failure::FailureKind>();
+    collect.visit::<orbital_core_base::failure::Refusal>();
+    collect.visit::<orbital_core_base::os::OsErrorKind>();
     collect
+}
+
+/// The kernel's failure tables a host reads instead of copying: each `os/` error kind's class, and the refusals a TS
+/// host answers with.
+fn failure_tables_ts() -> String {
+    use orbital_core_base::failure::{FailureKind, Refusal};
+    use orbital_core_base::os::OsErrorKind;
+    let mut out = String::from("export const OS_ERROR_FAILURE: Record<OsErrorKind, FailureKind> = {\n");
+    for kind in OsErrorKind::ALL {
+        let class: FailureKind = kind.failure();
+        out.push_str(&format!("  {:?}: {:?},\n", kind.as_str(), class.as_str()));
+    }
+    out.push_str("};\n\n");
+    for (name, refusal) in [("EVENT_PROCESSING_ERROR", Refusal::EVENT_PROCESSING_ERROR), ("SESSION_ENDED", Refusal::SESSION_ENDED)] {
+        out.push_str(&format!("export const {name}: Refusal = {{ code: {:?}, status: {} }};\n\n", refusal.code, refusal.status));
+    }
+    out
 }
 
 fn kernel_wire_ts() -> String {
@@ -180,6 +207,7 @@ fn kernel_wire_ts() -> String {
         out.push_str(decl);
         out.push_str("\n\n");
     }
+    out.push_str(&failure_tables_ts());
     out.push_str(&wire_checks(&collect.decls, &collect.rust, GUARDED));
     out.truncate(out.trim_end().len());
     out.push('\n');
@@ -1063,6 +1091,8 @@ const GUARDED: &[&str] = &[
     "StepReport",
     "StepRefusal",
     "PlayedStep",
+    "LiveBroadcastItem",
+    "RefusalWire",
 ];
 
 
@@ -1124,6 +1154,43 @@ fn committed_path() -> PathBuf {
 }
 
 #[test]
+fn the_hand_declared_frame_op_names_every_op_the_kernel_serializes_at_its_length() {
+    use crate::effects::frame_delta::FrameOp;
+    let decl = <FrameOp as TS>::decl(&Config::default());
+    let alternatives: Vec<(String, usize)> = decl
+        .split_once(" = ")
+        .expect("a type declaration")
+        .1
+        .split(" | ")
+        .map(|tuple| {
+            let (mut depth, mut items) = (0i32, 1usize);
+            for c in tuple.trim().trim_start_matches('[').trim_end_matches(']').chars() {
+                match c {
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => depth -= 1,
+                    ',' if depth == 0 => items += 1,
+                    _ => {}
+                }
+            }
+            (tuple.split('"').nth(1).expect("a named op").to_string(), items)
+        })
+        .collect();
+    let ops = [
+        FrameOp::Put { frame: "f".into(), fields: Default::default() },
+        FrameOp::Set { frames: Vec::new() },
+        FrameOp::Del { frame: "f".into() },
+        FrameOp::Clear,
+        FrameOp::State { frame: "f".into(), state: "s".into() },
+    ];
+    for op in ops {
+        let wire = serde_json::to_value(&op).unwrap();
+        let wire = wire.as_array().expect("an op is an array");
+        let head = wire[0].as_str().expect("an op is headed by its name");
+        assert!(alternatives.contains(&(head.to_string(), wire.len())), "{head}/{} missing from {decl}", wire.len());
+    }
+}
+
+#[test]
 fn kernel_wire_ts_is_current() {
     let generated = kernel_wire_ts();
     let path = committed_path();
@@ -1176,6 +1243,17 @@ fn every_wire_type_is_declared() {
         "InstanceRef",
         "DeliverRefusal",
         "DeliverRefusalKind",
+        "LiveBroadcastItem",
+        "HostDispatch",
+        "LiveTarget",
+        "RefusalWire",
+        "PlannedDispatch",
+        "SessionHeld",
+        "ReseedPlan",
+        "ReseedLeg",
+        "FailureKind",
+        "Refusal",
+        "OsErrorKind",
         "CallRoutesWire",
         "SubstrateFailureWire",
         "EventRequest",

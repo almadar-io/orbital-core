@@ -62,6 +62,26 @@ fn run(
     run_on(EmbeddedServer::new(schema(effect)).unwrap(), request, host)
 }
 
+/// [`run`] on a server whose check at load only reports: for a fixture whose run-time refusal is the subject.
+fn run_reported(
+    effect: Json,
+    request: EventRequest,
+    host: impl FnMut(&IoRequest) -> IoAnswer,
+) -> (EventResponse, Vec<IoRequest>) {
+    let report = orbital_core_runtime::config::LoadCheck::Report;
+    run_on(EmbeddedServer::with_load_check(schema(effect), report).unwrap(), request, host)
+}
+
+/// The `ORB_LOAD_*` codes a default (Enforce) server refuses `program` with at load.
+fn load_refusal(program: OrbitalSchema) -> Vec<String> {
+    use orbital_core_runtime::kernel::{EntryError, KernelError};
+    match EmbeddedServer::new(program) {
+        Err(EntryError::Register(KernelError::LoadRefused(refusal))) => refusal.findings.into_iter().map(|finding| finding.code).collect(),
+        Err(other) => panic!("expected a load refusal, got {other}"),
+        Ok(_) => panic!("expected a load refusal, the program registered"),
+    }
+}
+
 fn run_on(
     server: EmbeddedServer,
     request: EventRequest,
@@ -504,7 +524,9 @@ fn credential_connect_for_the_viewer_needs_a_signed_in_viewer_and_a_closed_reque
     assert_eq!(seen.len(), 1);
     let mut extra = connect_request();
     extra["principal"] = json!("other");
-    let (response, seen) = run(json!(["credential-connect", extra, routes()]), go(signed_in()), |request| {
+    assert_eq!(load_refusal(schema(json!(["credential-connect", extra.clone(), routes()]))), ["ORB_LOAD_OPTION_SHAPE"]);
+    // Report: the subject is the run-time refusal of a key the closed request does not declare.
+    let (response, seen) = run_reported(json!(["credential-connect", extra, routes()]), go(signed_in()), |request| {
         panic!("an unknown key must not ask the host, asked {request:?}")
     });
     assert!(seen.is_empty());
@@ -647,8 +669,7 @@ mod credential_admin_effects {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
         );
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
-        answer_ports(Some(&PortHost { secrets: &creds, on_event: &on_event, os: None }), request)
+        answer_ports(Some(&PortHost { secrets: &creds, os: None }), request)
     }
 
     #[test]
@@ -736,7 +757,9 @@ mod credential_admin_effects {
     fn the_operators_apply_no_role_gate_and_a_request_outside_the_shape_is_a_host_failure() {
         let (anonymous, _) = answer(json!(["credential-list", {}, routes()]), None);
         assert_eq!(anonymous["enabled"], true, "the role gate is std-credential-admin's, not the operator's");
-        let (response, seen) = run(json!(["credential-set", {"service": "apikeys"}, routes()]), go(signed_in()), store);
+        assert_eq!(load_refusal(schema(json!(["credential-set", {"service": "apikeys"}, routes()]))), ["ORB_LOAD_OPTION_SHAPE"]);
+        // Report: the subject is the run-time failure of a request outside the shape.
+        let (response, seen) = run_reported(json!(["credential-set", {"service": "apikeys"}, routes()]), go(signed_in()), store);
         assert_eq!(payload_of(&response, "BAD"), json!({ "error": "credential-set needs envVar" }));
         assert!(seen.is_empty(), "a request without its fields asks the store nothing: {seen:?}");
         let (response, _) = run(
@@ -890,7 +913,7 @@ mod os_effects {
         assert_eq!(*op, OsOp::ReadFile);
         assert_eq!(serde_json::to_value(args).unwrap(), json!(["/data/a.txt"]));
         assert!(key.is_none() && site.is_none());
-        assert_eq!(payload_of(&response, "OK"), json!({ "data": "aGVsbG8=" }));
+        assert_eq!(payload_of(&response, "OK"), json!({ "value": { "data": "aGVsbG8=" } }));
     }
 
     #[test]
@@ -940,7 +963,7 @@ mod os_effects {
             serde_json::to_value(args).unwrap(),
             json!(["GET", "https://api.example.test/items", { "headers": [{ "name": "accept", "value": "application/json" }] }])
         );
-        assert_eq!(payload_of(&response, "OK"), json!({ "status": 404, "headers": [{ "name": "content-type", "value": "text/plain" }], "body": "bm9wZQ==" }), "a non-2xx status is a success answer");
+        assert_eq!(payload_of(&response, "OK"), json!({ "value": { "status": 404, "headers": [{ "name": "content-type", "value": "text/plain" }], "body": "bm9wZQ==" } }), "a non-2xx status is a success answer");
     }
 
     #[test]
@@ -986,16 +1009,19 @@ mod os_effects {
         let answer = json!({ "status": 200, "headers": [], "body": "" });
         let (response, seen) = drive(&server, go(None), |_| IoAnswer::Os(Ok(from_json_value(&answer).unwrap())));
         assert!(matches!(&seen[..], [IoRequest::Os { op: OsOp::Fetch, .. }]), "the first program reaches its own origin, saw {seen:?}");
-        assert_eq!(payload_of(&response, "OK")["status"], json!(200));
+        assert_eq!(payload_of(&response, "OK")["value"]["status"], json!(200));
         let request = EventRequest { target_trait: Some("SideHost".to_string()), ..go(None) };
         let (response, asked) = drive_on(&server, "Side", request, |_| IoAnswer::Os(Ok(from_json_value(&answer).unwrap())));
         assert!(matches!(&asked[..], [IoRequest::Os { op: OsOp::Fetch, .. }]), "the second program reaches the origin it declares, saw {asked:?}");
-        assert_eq!(payload_of(&response, "OK")["status"], json!(200));
+        assert_eq!(payload_of(&response, "OK")["value"]["status"], json!(200));
     }
 
     #[test]
     fn an_effect_with_no_executor_fails_and_routes_its_declared_failure_naming_the_operator() {
-        let (response, seen) = run(
+        let retired = json!(["http", "GET", "https://example.com", "/", {}, routes()]);
+        assert_eq!(load_refusal(schema(retired)), ["ORB_LOAD_HEAD_UNKNOWN"], "the default refuses the retired operator at load");
+        // Report: the subject is the run-time failure a program that reached the kernel unchecked still meets.
+        let (response, seen) = run_reported(
             json!(["http", "GET", "https://example.com", "/", {}, routes()]),
             go(None),
             |request| panic!("a retired operator must not reach the host, asked {request:?}"),
@@ -1008,7 +1034,9 @@ mod os_effects {
 
     #[test]
     fn an_effect_with_no_executor_and_no_route_still_fails_visibly_in_its_results() {
-        let (response, _) = run(json!(["http", "GET", "https://example.com", "/", {}]), go(None), |_| data("x"));
+        assert_eq!(load_refusal(schema(json!(["http", "GET", "https://example.com", "/", {}]))), ["ORB_LOAD_HEAD_UNKNOWN"]);
+        // Report: the subject is the run-time failure a program that reached the kernel unchecked still meets.
+        let (response, _) = run_reported(json!(["http", "GET", "https://example.com", "/", {}]), go(None), |_| data("x"));
         let rejection = response.rejections.iter().flatten().next().expect("an effect-failed rejection");
         assert_eq!(rejection.code, orbital_core_runtime::effects::response::TransitionRejectionCode::EffectFailed);
         let error = rejection.error.as_deref().unwrap_or_default();
@@ -1017,7 +1045,7 @@ mod os_effects {
 
     #[test]
     fn control_a_declared_no_op_log_still_passes_and_routes_nothing() {
-        let (response, _) = run(json!(["log", "info", "hello"]), go(None), |_| data("x"));
+        let (response, _) = run(json!(["log", "hello", "info"]), go(None), |_| data("x"));
         assert!(emitted(&response).is_empty());
         assert!(response.rejections.iter().flatten().next().is_none());
     }
@@ -1035,7 +1063,7 @@ mod os_effects {
         let [IoRequest::Os { op, args, .. }] = &seen[..] else { panic!("one os ask, saw {seen:?}") };
         assert_eq!(*op, OsOp::Fetch);
         assert_eq!(serde_json::to_value(args).unwrap(), json!(["GET", "https://api.example.test/events", { "stream": true }]));
-        assert_eq!(payload_of(&response, "OK"), json!({ "status": 200, "headers": [{ "name": "content-type", "value": "text/event-stream" }], "body": "", "handle": 3 }));
+        assert_eq!(payload_of(&response, "OK"), json!({ "value": { "status": 200, "headers": [{ "name": "content-type", "value": "text/event-stream" }], "body": "", "handle": 3 } }));
     }
 
     #[test]
@@ -1055,7 +1083,7 @@ mod os_effects {
         let [IoRequest::Os { op, args, .. }] = &seen[..] else { panic!("one os ask, saw {seen:?}") };
         assert_eq!(*op, OsOp::Recv);
         assert_eq!(serde_json::to_value(args).unwrap(), json!([3.0, 4096.0]));
-        assert_eq!(payload_of(&response, "OK"), json!({ "data": "YWJj", "eof": false }));
+        assert_eq!(payload_of(&response, "OK"), json!({ "value": { "data": "YWJj", "eof": false } }));
     }
 
     #[cfg(target_os = "macos")]
@@ -1101,7 +1129,7 @@ mod os_effects {
         let [IoRequest::Os { op, args, .. }] = &seen[..] else { panic!("one os ask, saw {seen:?}") };
         assert_eq!(*op, OsOp::FfiCall);
         assert_eq!(serde_json::to_value(args).unwrap(), json!([MATH, "cos", "(f64) -> f64", [0.0]]));
-        assert_eq!(payload_of(&response, "OK"), json!({ "value": 1.0, "buffers": [] }));
+        assert_eq!(payload_of(&response, "OK"), json!({ "value": { "value": 1.0, "buffers": [] } }));
     }
 
     #[cfg(feature = "ffi")]
@@ -1111,11 +1139,10 @@ mod os_effects {
         let server = ffi_server();
         let grants = server.kernel().os_grants();
         let handles = OsHandles::default();
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
         let (response, _) = run_on(server, ffi_go(json!([0.0])), |request| {
-            answer_os(Some(&OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None }), request)
+            answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
         });
-        assert_eq!(payload_of(&response, "OK")["value"], json!(1.0));
+        assert_eq!(payload_of(&response, "OK")["value"]["value"], json!(1.0));
     }
 
     #[test]
@@ -1156,7 +1183,7 @@ mod os_effects {
             assert_eq!(*op, OsOp::StdinRead);
             assert_eq!(args, &vec![orbital_core_base::value::Value::Number(2.0)]);
             assert!(key.is_none() && site.is_none(), "plain stdin is one bounded read");
-            assert_eq!(payload_of(&response, "OK"), payload);
+            assert_eq!(payload_of(&response, "OK"), json!({ "value": payload }));
             assert!(emitted(&response).iter().all(|(event, _)| *event != "BAD"));
         }
     }
@@ -1174,7 +1201,7 @@ mod os_effects {
         let site = site.as_ref().expect("a stream carries its call site");
         assert_eq!(site.trait_name, "Host");
         assert_eq!(site.emit.on_message.as_deref(), Some("BAD"));
-        assert_eq!(payload_of(&response, "OK"), json!({ "eof": true, "key": "in" }));
+        assert_eq!(payload_of(&response, "OK"), json!({ "value": { "eof": true }, "key": "in" }));
     }
 
     #[test]
@@ -1362,11 +1389,11 @@ mod lowering {
         }
         assert!(matches!(
             success_payload("os/read-file", CallVariant::Plain),
-            ProducedPayload::Shape(shape) if shape.iter().map(|f| f.name).collect::<Vec<_>>() == ["data", "key"]
+            ProducedPayload::Shape(shape) if shape.iter().map(|f| f.name).collect::<Vec<_>>() == ["value", "key"]
         ));
         assert!(matches!(
             message_payload("os/stdin-read"),
-            ProducedPayload::Shape(shape) if shape.iter().map(|f| f.name).collect::<Vec<_>>() == ["data", "key"]
+            ProducedPayload::Shape(shape) if shape.iter().map(|f| f.name).collect::<Vec<_>>() == ["value", "key"]
         ));
         assert_eq!(message_payload("os/read-file"), ProducedPayload::Opaque);
         assert_eq!(success_payload("os/cpu-usage", CallVariant::Plain), ProducedPayload::Opaque);
@@ -1429,7 +1456,7 @@ mod os_deferred {
         let (response, _) = run(keyed_wait(), go(None), |_| {
             IoAnswer::Os(Ok(from_json_value(&json!({ "code": 0 })).unwrap()))
         });
-        assert_eq!(payload_of(&response, "OK"), json!({ "code": 0, "key": "k" }));
+        assert_eq!(payload_of(&response, "OK"), json!({ "value": { "code": 0 }, "key": "k" }));
     }
 
     #[test]
@@ -1499,11 +1526,11 @@ mod os_completion {
                                     { "emit": { "success": "SPAWNED", "failure": "SPAWN_BAD" } }]
                             ] },
                             { "from": "spawning", "to": "waiting", "event": "SPAWNED", "effects": [
-                                ["os/wait", "@payload.pid", { "key": "child",
+                                ["os/wait", "@payload.value.pid", { "key": "child",
                                     "emit": { "success": "CHILD_EXITED", "failure": "CHILD_WAIT_FAILED" } }]
                             ] },
                             { "from": "waiting", "to": "recorded", "event": "CHILD_EXITED", "effects": [
-                                ["set", "@entity.code", "@payload.code"],
+                                ["set", "@entity.code", "@payload.value.code"],
                                 ["set", "@entity.key", "@payload.key"]
                             ] },
                             { "from": "waiting", "to": "failed", "event": "CHILD_WAIT_FAILED" }
@@ -1595,8 +1622,7 @@ mod os_completion {
             let (handles, grants) = (handles.clone(), grants.clone());
             Arc::new(move |request: &IoRequest| match request {
                 IoRequest::Os { .. } => {
-                    let on_event = |_: Option<&CallSite>, _: Value| {};
-                    answer_os(Some(&OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None }), request)
+                    answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
                 }
                 other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
             })
@@ -1642,23 +1668,22 @@ mod os_completion {
         let grants = Arc::new(OsGrants { env: vec!["HOME".to_string()], ..OsGrants::default() });
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
             IoRequest::Os { .. } => {
-                let on_event = |_: Option<&CallSite>, _: Value| {};
-                answer_os(Some(&OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None }), request)
+                answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
             }
             other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
         });
         let on_done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
         let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, on_done));
-        let progress = kernel.start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
+        let progress = kernel.host_turn(None).start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
         sink.drive(progress).unwrap();
-        let held = kernel.snapshot_trait("Sup", None);
+        let held = kernel.host_turn(None).snapshot_trait("Sup", None);
         (held.state, serde_json::to_value(&held.entity).unwrap()["got"].clone())
     }
 
     #[test]
     fn an_os_answer_given_in_place_carries_its_key_on_success_and_failure() {
         let home = std::env::var("HOME").unwrap();
-        assert_eq!(getenv_reply("HOME", Some("k1")), ("ok".to_string(), json!({ "value": home, "key": "k1" })));
+        assert_eq!(getenv_reply("HOME", Some("k1")), ("ok".to_string(), json!({ "value": { "value": home }, "key": "k1" })));
         let (state, got) = getenv_reply("PATH", Some("k2"));
         assert_eq!((state.as_str(), &got["key"], &got["kind"]), ("bad", &json!("k2"), &json!("denied")));
     }
@@ -1666,13 +1691,13 @@ mod os_completion {
     #[test]
     fn control_an_unkeyed_os_answer_carries_no_key() {
         let home = std::env::var("HOME").unwrap();
-        assert_eq!(getenv_reply("HOME", None), ("ok".to_string(), json!({ "value": home })));
+        assert_eq!(getenv_reply("HOME", None), ("ok".to_string(), json!({ "value": { "value": home } })));
         let (_, got) = getenv_reply("PATH", None);
         assert_eq!(got.get("key"), None);
     }
 
     fn go_sup(wired: &Wired) {
-        let progress = wired.kernel.start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
         wired.sink.drive(progress).unwrap();
     }
 
@@ -1697,14 +1722,14 @@ mod os_completion {
                                     { "emit": { "success": "SPAWNED", "failure": "SPAWN_BAD" } }]
                             ] },
                             { "from": "spawning", "to": "reading", "event": "SPAWNED", "effects": [
-                                ["os/read", "@payload.stdout", 4096, { "key": "out", "emit": routes("OUT_DONE") }],
-                                ["os/read", "@payload.stderr", 4096, { "key": "err", "emit": routes("ERR_DONE") }]
+                                ["os/read", "@payload.value.stdout", 4096, { "key": "out", "emit": routes("OUT_DONE") }],
+                                ["os/read", "@payload.value.stderr", 4096, { "key": "err", "emit": routes("ERR_DONE") }]
                             ] },
                             { "from": "reading", "to": "reading", "event": "OUT_DONE", "effects": [
-                                ["set", "@entity.out", "@payload.data"]
+                                ["set", "@entity.out", "@payload.value.data"]
                             ] },
                             { "from": "reading", "to": "reading", "event": "ERR_DONE", "effects": [
-                                ["set", "@entity.err", "@payload.data"]
+                                ["set", "@entity.err", "@payload.value.data"]
                             ] }
                         ]
                     } }]
@@ -1719,12 +1744,12 @@ mod os_completion {
         let started = std::time::Instant::now();
         go_sup(&wired);
         assert!(started.elapsed() < Duration::from_millis(700), "the dispatch blocked on a pipe read: {:?}", started.elapsed());
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "reading");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "reading");
         let (first, _) = wired.done.recv_timeout(Duration::from_secs(10)).expect("the stderr read completes while stdout is still empty");
         assert_eq!(first, "ERR_DONE");
         let (second, _) = wired.done.recv_timeout(Duration::from_secs(10)).expect("the stdout read completes later");
         assert_eq!(second, "OUT_DONE");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert!(held.entity.get_path("err").is_some_and(|v| !v.is_null()), "{:?}", held.entity);
         assert!(held.entity.get_path("out").is_some_and(|v| !v.is_null()), "{:?}", held.entity);
     }
@@ -1733,8 +1758,7 @@ mod os_completion {
     fn control_an_unkeyed_read_still_answers_in_place() {
         let handles = OsHandles::default();
         let grants = OsGrants { exec: vec!["/bin/sh".to_string()], ..OsGrants::default() };
-        let on_event = |_: Option<&CallSite>, _: Value| {};
-        let host = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &grants, handles: &handles, secrets: None };
         let spawn = IoRequest::Os {
             op: OsOp::Spawn,
             args: vec![
@@ -1775,11 +1799,11 @@ mod os_completion {
                                 ["os/open", path, "r", { "emit": routes("OPENED") }]
                             ] },
                             { "from": "opening", "to": "reading", "event": "OPENED", "effects": [
-                                ["os/read", "@payload.fd", 64, keyed("f1", "READ_DONE")]
+                                ["os/read", "@payload.value.fd", 64, keyed("f1", "READ_DONE")]
                             ] },
                             { "from": "reading", "to": "read", "event": "READ_DONE", "effects": [
-                                ["set", "@entity.data", "@payload.data"],
-                                ["set", "@entity.eof", "@payload.eof"],
+                                ["set", "@entity.data", "@payload.value.data"],
+                                ["set", "@entity.eof", "@payload.value.eof"],
                                 ["set", "@entity.key", "@payload.key"]
                             ] },
                             { "from": "idle", "to": "slurping", "event": "SLURP", "effects": [
@@ -1789,7 +1813,7 @@ mod os_completion {
                                 ["os/read-file", path, { "emit": routes("SLURPED") }]
                             ] },
                             { "from": "slurping", "to": "slurped", "event": "SLURPED", "effects": [
-                                ["set", "@entity.data", "@payload.data"],
+                                ["set", "@entity.data", "@payload.value.data"],
                                 ["set", "@entity.key", "@payload.key"]
                             ] },
                             { "from": "opening", "to": "bad", "event": "BAD" },
@@ -1822,11 +1846,11 @@ mod os_completion {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
         go_sup(&wired);
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "reading", "the GO dispatch does not take the read in place");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "reading", "the GO dispatch does not take the read in place");
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "READ_DONE");
         assert!(summary.is_ok(), "{summary:?}");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "read");
         assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
         assert_eq!(held.entity.get_path("eof"), Some(&Value::Bool(false)));
@@ -1838,9 +1862,9 @@ mod os_completion {
     fn control_an_unkeyed_read_file_is_answered_inline() {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
-        let progress = wired.kernel.start_dispatch("Sup", None, "SLURP_NOW", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "SLURP_NOW", Value::Null, None, None).unwrap();
         wired.sink.drive(progress).unwrap();
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "slurped", "answered within the SLURP_NOW dispatch");
         assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
         assert!(wired.done.recv_timeout(Duration::from_millis(300)).is_err(), "no completion dispatch without a key");
@@ -1850,13 +1874,13 @@ mod os_completion {
     fn a_keyed_routed_read_file_is_delivered_as_its_own_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
-        let progress = wired.kernel.start_dispatch("Sup", None, "SLURP", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "SLURP", Value::Null, None, None).unwrap();
         wired.sink.drive(progress).unwrap();
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "slurping", "the SLURP dispatch does not take the read in place");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "slurping", "the SLURP dispatch does not take the read in place");
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "SLURPED");
         assert!(summary.is_ok(), "{summary:?}");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "slurped");
         assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
         assert_eq!(held.entity.get_path("key"), Some(&Value::string("f2")));
@@ -1870,7 +1894,7 @@ mod os_completion {
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "CHILD_EXITED");
         assert!(summary.is_ok(), "{summary:?}");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "recorded");
         assert_eq!(held.entity.get_path("code"), Some(&Value::Number(3.0)));
         assert_eq!(held.entity.get_path("key"), Some(&Value::string("child")));
@@ -1881,7 +1905,7 @@ mod os_completion {
     fn cancelling_the_key_before_the_child_ends_dispatches_no_completion_and_the_trait_keeps_waiting() {
         let wired = wired("sleep 30");
         go_sup(&wired);
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "waiting");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "waiting");
         assert!(wired
             .handles
             .cancel_completion(&orbital_core_runtime::resumable::host_call_key(
@@ -1889,7 +1913,7 @@ mod os_completion {
             )));
         wired.handles.close_all();
         assert!(wired.done.recv_timeout(Duration::from_millis(500)).is_err(), "a cancelled key completed");
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "waiting");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "waiting");
     }
 
     const CHAIN_LIMIT: usize = 2100;
@@ -1941,7 +1965,7 @@ mod os_completion {
     }
 
     fn number_of(wired: &Wired, field: &str) -> f64 {
-        match wired.kernel.snapshot_trait("Sup", None).entity.get_path(field) {
+        match wired.kernel.host_turn(None).snapshot_trait("Sup", None).entity.get_path(field) {
             Some(read) if read.is_numeric() => read.as_number().expect("an exact number"),
             other => panic!("{field}: {other:?}"),
         }
@@ -1953,7 +1977,7 @@ mod os_completion {
         let wired = chain_wired(dir.path(), Some("k"), CHAIN_LIMIT);
         go_sup(&wired);
         let mut completions = 0usize;
-        while wired.kernel.snapshot_trait("Sup", None).state != "done" {
+        while wired.kernel.host_turn(None).snapshot_trait("Sup", None).state != "done" {
             let (event, summary) = wired.done.recv_timeout(Duration::from_secs(20)).expect("the chain stalled");
             assert!(summary.is_ok(), "{event}: {summary:?}");
             completions += 1;
@@ -1967,10 +1991,10 @@ mod os_completion {
     fn control_the_same_chain_answered_inline_is_still_cut_at_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let wired = chain_wired(dir.path(), None, CHAIN_LIMIT);
-        let progress = wired.kernel.start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
         let outcomes = wired.sink.drive(progress).unwrap();
         assert!(outcomes.iter().any(|(_, result)| result.cascade_cut.is_some()), "an inline chain must hit CROSS_TRAIT_CASCADE_CAP");
-        assert_ne!(wired.kernel.snapshot_trait("Sup", None).state, "done");
+        assert_ne!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "done");
         assert!(number_of(&wired, "n") < CHAIN_LIMIT as f64);
     }
 
@@ -1985,7 +2009,7 @@ mod os_completion {
                 let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("deferred refusal");
                 assert_eq!((event.as_str(), summary.is_ok()), ("BAD", true));
             }
-            let held = wired.kernel.snapshot_trait("Sup", None);
+            let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
             assert_eq!(held.state, "bad");
             let mut got = serde_json::to_value(&held.entity).unwrap()["got"].clone();
             got.as_object_mut().unwrap().remove("key");
@@ -2038,7 +2062,7 @@ mod os_completion {
             assert_eq!(event, expected);
             assert!(summary.is_ok(), "{event}: {summary:?}");
         }
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "done");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "done");
         assert_eq!(std::fs::read(&out).unwrap(), b"data");
         assert!(!tmp.exists());
     }
@@ -2160,7 +2184,7 @@ mod os_twin {
         assert!(!names.iter().any(|n| n == "os/cwd"), "control: os/cwd answers inline");
         let site = json!({ "trait": "Sup", "followOn": false, "emit": { "success": "DONE", "failure": "FAILED" } }).to_string();
         let ok = os_completion_event_json(&site, "k", &json!({ "ok": { "code": 3 } }).to_string()).unwrap();
-        assert_eq!(from_json_str::<Json>(&ok).unwrap(), json!({ "event": "DONE", "payload": { "code": 3, "key": "k" } }));
+        assert_eq!(from_json_str::<Json>(&ok).unwrap(), json!({ "event": "DONE", "payload": { "value": { "code": 3 }, "key": "k" } }));
         let failed = os_completion_event_json(&site, "k", &json!({ "error": { "kind": "closed", "message": "gone" } }).to_string()).unwrap();
         assert_eq!(from_json_str::<Json>(&failed).unwrap(), json!({ "event": "FAILED", "payload": { "error": "gone", "kind": "closed", "key": "k" } }));
         let unrouted = json!({ "trait": "Sup", "followOn": false, "emit": {} }).to_string();
@@ -2191,7 +2215,6 @@ mod os_twin {
             Shared::new(NoSecrets),
             OsGrants::default(),
             Shared::new(OsHandles::default()),
-            Shared::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
     }
 
@@ -2261,14 +2284,12 @@ mod os_twin {
         let (told, rx) = channel();
         handles.completions.set_sink(Shared::new(Collect(StdMutex::new(told))));
         let mut arrived: HashMap<String, Json> = HashMap::new();
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
-        let host = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &grants, handles: &handles, secrets: None };
         let native = orbital_core_runtime::native_host::NativeHost::new(
             Shared::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
             Shared::new(NoSecrets),
             grants.clone(),
             handles.clone(),
-            Shared::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         );
 
         let steps = fixture["steps"].as_array().unwrap();
@@ -2373,7 +2394,7 @@ fn a_seeded_prob_draw_makes_no_ask() {
 mod kv_asks {
     use orbital_core_runtime::kv_host::{json_text, KvStores};
     use orbital_core_runtime::os_host::{answer_os, KvMode, OsGrants, OsHandles, OsHost};
-    use orbital_core_runtime::resumable::{CallSite, IoAnswer, IoRequest};
+    use orbital_core_runtime::resumable::{IoAnswer, IoRequest};
     use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
     use orbital_core_base::value::Value;
     use serde_json::{json, Value as Json};
@@ -2384,8 +2405,7 @@ mod kv_asks {
     }
 
     fn ask(handles: &OsHandles, grants: &OsGrants, op: &str, args: Vec<Value>) -> Result<Value, OsError> {
-        let on_event = |_: Option<&CallSite>, _: Value| {};
-        let host = OsHost { grants, handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants, handles, secrets: None };
         let op = OsOp::from_name(op).unwrap_or_else(|| panic!("{op} is not an op"));
         match answer_os(Some(&host), &IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None }) {
             IoAnswer::Os(answer) => answer.map(orbital_core_base::secret::Secret::into_inner),
@@ -2535,6 +2555,10 @@ mod access_check_effects {
     }
 
     fn policed(effect: Json) -> EmbeddedServer {
+        EmbeddedServer::new(policed_program(effect)).unwrap()
+    }
+
+    fn policed_program(effect: Json) -> OrbitalSchema {
         let mut program = serde_json::to_value(schema(effect)).unwrap();
         program["orbitals"][0]["entity"] = json!({
             "name": "Note", "persistence": "runtime", "read_policy": owned(), "create_policy": owned(),
@@ -2544,7 +2568,7 @@ mod access_check_effects {
         program["orbitals"][0]["auxiliaryEntities"] = json!([{
             "name": "Open", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }]
         }]);
-        EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap()
+        from_json_value(&program).unwrap()
     }
 
     fn check(entity: &str, action: &str, owner: &str, viewer: Json) -> Json {
@@ -2594,6 +2618,16 @@ mod access_check_effects {
 
     #[test]
     fn an_unknown_action_or_a_missing_key_is_refused() {
+        // Report: the subject is the run-time refusal of a request the load check refuses by default.
+        let verdict = |effect: Json, user: Option<Json>| {
+            if effect[1]["action"] == json!("upsert") {
+                assert!(EmbeddedServer::new(policed_program(effect.clone())).is_ok(), "an action's value is judged at run time only");
+            } else {
+                assert_eq!(load_refusal(policed_program(effect.clone())), ["ORB_LOAD_OPTION_SHAPE"], "{effect}");
+            }
+            let server = EmbeddedServer::with_load_check(policed_program(effect), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+            run_on(server, go(user), |request| panic!("an access check asks the host nothing, asked {request:?}"))
+        };
         let (bad_action, _) = verdict(check("Note", "upsert", "u1", json!({ "id": "u1" })), None);
         assert_eq!(
             payload_of(&bad_action, "BAD")["error"],
@@ -2611,6 +2645,55 @@ mod access_check_effects {
             json!("access-check: the request field `viewer` is refused: name the subject row as `identity`"),
             "no alias: the old name is refused"
         );
+    }
+
+    /// EXEC-FIELD-4 through `access-check`: in a program with an `[identity]` entity, a null identity (the signed-out
+    /// viewer) may write only what `@<op> anyone` opens, as a persist would find.
+    #[test]
+    fn a_null_identity_may_write_only_what_anyone_opens_in_a_program_with_an_identity_entity() {
+        let mut program = serde_json::to_value(schema(check("Open", "create", "u9", Json::Null))).unwrap();
+        program["orbitals"][0]["auxiliaryEntities"] = json!([
+            { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            { "name": "Open", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
+            { "name": "Form", "persistence": "runtime", "access_waivers": { "create_anyone": true },
+                "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] }
+        ]);
+        let run_check = |effect: Json| {
+            let mut program = program.clone();
+            program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] = json!([effect]);
+            run_on(EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap(), go(None), |request| panic!("asked {request:?}")).0
+        };
+        assert_eq!(payload_of(&run_check(check("Open", "create", "u9", Json::Null)), "OK"), json!({ "allowed": false }));
+        assert_eq!(payload_of(&run_check(check("Form", "create", "u9", Json::Null)), "OK"), json!({ "allowed": true }));
+        assert_eq!(
+            payload_of(&run_check(check("Open", "create", "u9", json!({ "id": "anonymous" }))), "OK"),
+            json!({ "allowed": true }),
+            "control: a named identity row is a signed-in subject, whatever its id"
+        );
+    }
+
+    /// EXEC-FIELD-2 through `access-check`: an `@create server` entity is created only by a program-session step, so the
+    /// check answers what the persist that follows would find, for a viewer's step and for the program's.
+    #[test]
+    fn a_create_of_a_server_only_entity_is_refused_to_a_viewers_step_and_allowed_to_a_program_step() {
+        let program = |boot: bool| {
+            let mut program = serde_json::to_value(schema(check("Locked", "create", "u1", json!({ "id": "u1" })))).unwrap();
+            program["orbitals"][0]["auxiliaryEntities"] = json!([{
+                "name": "Locked", "persistence": "runtime", "access_waivers": { "create_server": "the membership flow creates it" },
+                "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }]
+            }]);
+            if boot {
+                program["orbitals"][0]["pages"] = json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Host" }] }]);
+            }
+            from_json_value::<OrbitalSchema>(&program).unwrap()
+        };
+        let ask = |boot: bool, user: Option<Json>| {
+            run_on(EmbeddedServer::new(program(boot)).unwrap(), go(user), |request| panic!("asked {request:?}")).0
+        };
+        let viewer = ask(false, signed_in());
+        assert_eq!(payload_of(&viewer, "OK"), json!({ "allowed": false }), "a viewer's step is refused an @create server entity");
+        let acting = ask(true, None);
+        assert_eq!(payload_of(&acting, "OK"), json!({ "allowed": true }), "control: a program-session step creates it");
     }
 
     #[test]
@@ -2674,15 +2757,14 @@ mod os_grants_per_orbital {
             Arc::new(Credentials::from_env(Default::default())),
             kernel.os_grant_table(),
             Arc::new(OsHandles::default()),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         );
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| host.answer(request));
         let on_done: Arc<CompletionDone> =
             Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
         let sink = KernelCompletionSink::new(kernel.clone(), answer, on_done);
-        let progress = kernel.start_dispatch(trait_name, None, "GO", Value::Null, None, None).unwrap();
+        let progress = kernel.host_turn(None).start_dispatch(trait_name, None, "GO", Value::Null, None, None).unwrap();
         sink.drive(progress).unwrap();
-        kernel.snapshot_trait(trait_name, None).state
+        kernel.host_turn(None).snapshot_trait(trait_name, None).state
     }
 
     fn home() -> Json {
@@ -2807,7 +2889,11 @@ mod mem_effects {
             let (response, _) = drive(&self.server, self.request(event), |request| panic!("a mem op asked the host: {request:?}"));
             let answer = Self::answer(&response);
             if let Answer::Ok(Value::Object(fields)) = &answer {
-                for (key, value) in fields.iter() {
+                let inner = match fields.get("value") {
+                    Some(Value::Object(inner)) => inner.clone(),
+                    _ => ValueMap::default().into(),
+                };
+                for (key, value) in inner.iter() {
                     let name = match (key.as_str() == "borrow", keep_borrow_as) {
                         (true, Some(name)) => name,
                         _ => key.as_str(),
@@ -2950,10 +3036,10 @@ mod mem_effects {
         assert_eq!(seen.len(), 1);
         let oks: Vec<_> = response.emitted_events.iter().filter(|e| e.event == "OK").collect();
         assert_eq!(oks.len(), 1);
-        let arena = oks[0].payload.as_ref().and_then(|p| p.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
+        let arena = oks[0].payload.as_ref().and_then(|p| p.get("value")).and_then(|p| p.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
         assert_eq!(arena, Some(1));
         let Answer::Ok(next) = session.call("NEW_BUMP", None) else { panic!("a second arena") };
-        let id = next.get("arena").and_then(|a| a.get("id")).and_then(Value::as_int);
+        let id = next.get("value").and_then(|v| v.get("arena")).and_then(|a| a.get("id")).and_then(Value::as_int);
         assert_eq!(id, Some(2));
     }
 }
@@ -3029,7 +3115,7 @@ mod kernel_effects {
             ["mem/atomic-add", "@payload.block", 0, 1, routes()]
         ] }));
         transitions.push(json!({ "from": "idle", "to": "idle", "event": "READ", "effects": [
-            ["emit", "OK", { "data": ["mem/read", "@payload.xborrow", 0, 4] }]
+            ["emit", "OK", { "value": { "data": ["mem/read", "@payload.xborrow", 0, 4] } }]
         ] }));
         for event in ["WROTE", "BADEMIT", "OWNED"] {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": event }));
@@ -3132,7 +3218,11 @@ mod kernel_effects {
             let (response, _) = drive(&self.server, request(event, &self.held), |request| panic!("asked the host: {request:?}"));
             let answer = Self::answer(&response);
             if let Answer::Ok(Value::Object(fields)) = &answer {
-                for (key, value) in fields.iter() {
+                let inner = match fields.get("value") {
+                    Some(Value::Object(inner)) => inner.clone(),
+                    _ => ValueMap::default().into(),
+                };
+                for (key, value) in inner.iter() {
                     if key.as_str() == "borrow" {
                         self.held.insert("xborrow".into(), value.clone());
                     } else {
@@ -3145,7 +3235,7 @@ mod kernel_effects {
 
         fn ok(&mut self, event: &str) -> Value {
             match self.call(event) {
-                Answer::Ok(value) => value,
+                Answer::Ok(answer) => answer.get("value").cloned().unwrap_or_else(|| Value::object(ValueMap::default())),
                 other => panic!("{event} should succeed: {other:?}"),
             }
         }
@@ -3269,7 +3359,6 @@ mod kernel_effects {
                 Arc::new(NoSecrets),
                 OsGrantTable::default(),
                 handles,
-                Arc::new(|_: Option<&CallSite>, _: Value| {}),
             );
             (host, rx)
         }
@@ -3319,7 +3408,7 @@ mod kernel_effects {
             session.held.insert("grants".into(), value(grants));
             session.held.insert("arenas".into(), Value::array(vec![arena]));
             let opened = session.ok("OPEN");
-            let handle = opened.get("result").and_then(|result| result.get("guest")).cloned().expect("program/open answers the guest handle");
+            let handle = opened.get("guest").cloned().expect("program/open answers the guest handle");
             session.held.insert("guest".into(), handle);
         }
 
@@ -3380,7 +3469,7 @@ mod kernel_effects {
             let (event, payload) = substrate_completion_event(&site, &key, outcome).expect("the call site routes the outcome");
             assert_eq!(event, "DONE");
             assert_eq!(payload.get("key"), Some(&Value::string("k1")));
-            assert!(payload.get("result").and_then(|result| result.get("outcomes")).is_some(), "{payload:?}");
+            assert!(payload.get("value").and_then(|value| value.get("outcomes")).is_some(), "{payload:?}");
             let mut completion = ValueMap::default();
             completion.insert("key".into(), Value::string("k1"));
             let (done, _) = drive(&session.server, request("DONE", &completion), |request| panic!("asked the host: {request:?}"));
@@ -3399,7 +3488,7 @@ mod kernel_effects {
             });
             assert!(matches!(seen.as_slice(), [IoRequest::Guest { key: None, .. }]), "{seen:?}");
             let done = emitted_payload(&response, "DONE");
-            assert!(done.get("result").and_then(|result| result.get("outcomes")).is_some(), "answered in place: {done:?}");
+            assert!(done.get("value").and_then(|value| value.get("outcomes")).is_some(), "answered in place: {done:?}");
             assert!(settled.try_recv().is_err(), "control: nothing settles later");
             assert_eq!(value_of(&session.ok("LOAD")), 5, "the add happened before the dispatch answered");
         }
@@ -3413,7 +3502,7 @@ mod kernel_effects {
             });
             let (_, _, outcome, _) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles");
             let payload = outcome.expect("the guest dispatch ran");
-            match payload.get("result").and_then(|result| result.get("emitted")) {
+            match payload.get("emitted") {
                 Some(Value::Array(emitted)) => emitted.iter().cloned().collect(),
                 other => panic!("the guest reports what it emitted: {other:?}"),
             }
@@ -3452,7 +3541,7 @@ mod kernel_effects {
             let mut bare = Session::new(grants);
             bare.held.insert("program".into(), value(guest_program()));
             let opened = bare.ok("OPEN_BARE");
-            bare.held.insert("guest".into(), opened.get("result").and_then(|r| r.get("guest")).cloned().expect("a handle"));
+            bare.held.insert("guest".into(), opened.get("guest").cloned().expect("a handle"));
             let (response, _) = drive(&bare.server, spawn_at(&bare, "SPAWN", "G.Work.OK", ValueMap::default()), |request| panic!("a refusal asks no host: {request:?}"));
             assert_eq!(emitted_payload(&response, "FAILED").get("kind"), Some(&Value::string("denied")), "a keyed dispatch gives the guest its own lane");
             let (in_place, _) = drive(&bare.server, spawn_at(&bare, "SPAWN_UNKEYED", "G.Work.OK", ValueMap::default()), |request| panic!("a guest without grants runs in this kernel: {request:?}"));
@@ -3508,7 +3597,7 @@ mod kernel_effects {
         });
         assert_eq!(seen.len(), 1);
         let Answer::Ok(added) = Session::answer(&response) else { panic!("the add answered") };
-        assert_eq!(value_of(&added), 1);
+        assert_eq!(value_of(added.get("value").expect("an answer is `{ value, key }`")), 1);
         assert_eq!(value_of(&session.ok("LOAD")), 1);
     }
 
@@ -3562,11 +3651,6 @@ mod kernel_effects {
             Ok(_) => panic!("{event} should not park"),
             Err(_) => {}
         }
-    }
-
-    fn read_back(session: &mut Session) -> Vec<u8> {
-        let read = session.ok("READ");
-        read.get("data").and_then(Value::as_bytes).expect("bytes").to_vec()
     }
 
     #[test]
@@ -3750,12 +3834,13 @@ mod gpu_effects {
             let find = |name: &str| response.emitted_events.iter().find(|e| e.event == name);
             if let Some(ok) = find("OK") {
                 let payload = ok.payload.clone().expect("an answer carries a payload");
-                if let Value::Object(fields) = &payload {
+                let answered = payload.get("value").cloned().unwrap_or_else(|| Value::object(ValueMap::default()));
+                if let Value::Object(fields) = &answered {
                     for (key, value) in fields.iter() {
                         self.held.insert(key.clone(), value.clone());
                     }
                 }
-                return Answer::Ok(payload);
+                return Answer::Ok(answered);
             }
             let bad = find("BAD").unwrap_or_else(|| panic!("neither OK nor BAD: {:?}", response.emitted_events));
             match bad.payload.as_ref().and_then(|p| p.get("kind")) {
@@ -3864,7 +3949,7 @@ mod gpu_effects {
                 .iter()
                 .map(|name| {
                     let event = response.emitted_events.iter().find(|e| e.event == *name).unwrap_or_else(|| panic!("{name}: {:?}", response.emitted_events));
-                    event.payload.as_ref().and_then(|p| p.get("buffer")).cloned().expect("a minted buffer")
+                    event.payload.as_ref().and_then(|p| p.get("value")).and_then(|p| p.get("buffer")).cloned().expect("a minted buffer")
                 })
                 .collect();
             let creates = session.fake.asked.iter().filter(|(op, _)| *op == OsOp::GpuBufferCreate).count();
@@ -3914,7 +3999,6 @@ mod gpu_effects {
             }
             fn close_all(&self) {}
         }
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
         let attempt = |handles: &OsHandles| {
             let server = server_with(grants(64, &["open"]), false);
             let os_grants = server.kernel().os_grants();
@@ -3927,7 +4011,7 @@ mod gpu_effects {
                 ..Default::default()
             };
             let (response, _) = drive(&session.server, request, |request| {
-                answer_os(Some(&OsHost { grants: &os_grants, handles, on_event: &on_event, secrets: None }), request)
+                answer_os(Some(&OsHost { grants: &os_grants, handles, secrets: None }), request)
             });
             response
         };
@@ -4302,7 +4386,7 @@ mod gpu_effects {
         let replies = json!([{ "id": pending["id"], "answer": { "kind": "gpuHeld", "ticket": held } }]).to_string();
         let done = wire_of(server.resume_json(started["flight"].as_u64().unwrap(), &replies).unwrap());
         let ok = done["response"]["emittedEvents"].as_array().unwrap().iter().find(|e| e["event"] == "OK").cloned();
-        assert!(ok.is_some_and(|ok| ok["payload"]["device"]["id"] == 1), "the held answer reached the kernel, which minted the device: {done}");
+        assert!(ok.is_some_and(|ok| ok["payload"]["value"]["device"]["id"] == 1), "the held answer reached the kernel, which minted the device: {done}");
     }
 
     #[test]
@@ -4311,7 +4395,7 @@ mod gpu_effects {
             json!({ "from": "idle", "to": "idle", "event": "OPEN_HELD", "effects": [
                 ["gpu/device-open", "@payload.desc", { "key": "h", "emit": { "success": "GOT", "failure": "BAD" } }]
             ] }),
-            json!({ "from": "idle", "to": "idle", "event": "GOT", "effects": [["emit", "ECHO", { "device": "@payload.device" }]] }),
+            json!({ "from": "idle", "to": "idle", "event": "GOT", "effects": [["emit", "ECHO", { "device": "@payload.value.device" }]] }),
         ]);
         server.hold_gpu();
         let request = json!({ "event": "OPEN_HELD", "targetTrait": "Host", "payload": { "desc": {} } }).to_string();
@@ -4327,7 +4411,7 @@ mod gpu_effects {
         let done = wire_of(server.start_json("Main", &held).unwrap());
         let echo = done["response"]["emittedEvents"].as_array().unwrap().iter().find(|e| e["event"] == "ECHO").cloned().expect("ECHO");
         assert_eq!(echo["payload"]["device"]["maxBytes"], 1 << 20, "the kernel minted the device from the held payload: {done}");
-        assert!(server.start_json("Main", &held).unwrap_err().contains("no completion payload is held"), "a held payload is taken once");
+        assert!(server.start_json("Main", &held).unwrap_err().message.contains("no completion payload is held"), "a held payload is taken once");
     }
 
     #[test]
@@ -4348,7 +4432,11 @@ mod gpu_effects {
     }
 
     fn client_with(grants: Json) -> orbital_core_runtime::embed::EmbeddedKernel {
-        let schema: OrbitalSchema = from_json_value(&json!({
+        orbital_core_runtime::embed::EmbeddedKernel::new(client_schema(grants), "c1").unwrap()
+    }
+
+    fn client_schema(grants: Json) -> OrbitalSchema {
+        from_json_value(&json!({
             "name": "App",
             "osGrants": grants,
             "typeContractVersion": 1, "orbitals": [{
@@ -4360,16 +4448,50 @@ mod gpu_effects {
                             ["gpu/device-open", "@payload.desc", { "key": "h", "emit": { "success": "GOT", "failure": "BAD" } }]
                         ] },
                         { "from": "idle", "to": "idle", "event": "GOT", "effects": [
-                            ["gpu/buffer-create", "@payload.device", { "size": 16, "usage": ["storage"] }, { "key": "b", "emit": { "success": "MADE", "failure": "BAD" } }]
+                            ["gpu/buffer-create", "@payload.value.device", { "size": 16, "usage": ["storage"] }, { "key": "b", "emit": { "success": "MADE", "failure": "BAD" } }]
                         ] },
-                        { "from": "idle", "to": "idle", "event": "MADE", "effects": [["emit", "ECHO", { "buffer": "@payload.buffer" }]] },
+                        { "from": "idle", "to": "idle", "event": "MADE", "effects": [["emit", "ECHO", { "buffer": "@payload.value.buffer" }]] },
                         { "from": "idle", "to": "idle", "event": "BARE", "effects": [["gpu/device-open", "@payload.desc"]] },
                         { "from": "idle", "to": "idle", "event": "BAD" }
                     ] } }]
             }]
         }))
-        .unwrap();
-        orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap()
+        .unwrap()
+    }
+
+    /// P-058 W12: on the client port a GPU completion is an input like any other: its route event runs with the payload
+    /// the kernel holds, and the payload is taken once.
+    #[test]
+    fn a_ported_client_dispatches_a_held_completion_as_an_input() {
+        use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+        let port = ClientPort::new(client_schema(grants(1 << 20, &["open"])), "c1").unwrap();
+        let embedded = port.kernel().embedded();
+        embedded.hold_gpu();
+        port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+        port.post(ClientIn::Dispatch { trait_name: "Host".into(), entity_id: None, event: "OPEN".into(), payload: Some(j(json!({ "desc": {} }))) });
+        port.run(0);
+        std::iter::from_fn(|| port.take()).for_each(drop);
+        let ask = embedded.take_gpu_ask().expect("held");
+        let opened = embedded.gpu_completion(&ask, Ok(device_answer())).expect("the success route");
+        let held = || ClientIn::DispatchHeld {
+            trait_name: opened.trait_name.clone(),
+            entity_id: opened.entity_id.clone(),
+            event: opened.event.clone(),
+            held: opened.held_payload,
+        };
+        let input = port.post(held());
+        port.run(0);
+        let outs: Vec<ClientOut> = std::iter::from_fn(|| port.take()).collect();
+        assert!(!outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+        let create = embedded.take_gpu_ask().expect("the held payload's device reached GOT, which asks for a buffer");
+        assert_eq!(create.args[0], Value::Int(1), "the device the kernel minted from the held payload");
+        let again = port.post(held());
+        port.run(0);
+        let outs: Vec<ClientOut> = std::iter::from_fn(|| port.take()).collect();
+        assert!(
+            outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, message, .. } if *i == again && message.contains("no completion payload is held"))),
+            "control: a held payload is taken once: {outs:?}"
+        );
     }
 
     fn wire_emit(wire: &impl serde::Serialize, event: &str) -> Option<Json> {

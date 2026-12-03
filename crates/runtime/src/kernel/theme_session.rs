@@ -9,8 +9,6 @@ use crate::effects::frame_delta::FrameTheme;
 use orbital_core_base::theme::{declared_theme_keys, resolve_declared_key};
 use orbital_core_base::viewer::{is_theme_effect, THEME_SET};
 
-/// The session key of the program session (ticks, boot, hooks).
-const PROGRAM_SESSION: &str = "";
 
 struct Refused {
     kind: &'static str,
@@ -22,31 +20,13 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refused {
 }
 
 impl RuntimeKernel {
-    fn theme_session_key(&self) -> Arc<str> {
-        self.thread_session().unwrap_or_else(|| Arc::from(PROGRAM_SESSION))
-    }
-
-    /// The theme key this thread's session is bound to; `None` when none is bound and the declared themes apply.
     pub fn session_theme(&self) -> Option<Arc<str>> {
-        self.sessions.themes.read().get(&*self.theme_session_key()).cloned()
+        self.turn_here().session_theme()
     }
 
-    /// The theme a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
-    pub(super) fn mirrored_theme(&self) -> Option<FrameTheme> {
-        if self.effect_executor.environment().is_client() {
-            return None;
-        }
-        Some(FrameTheme { key: self.session_theme().map(|key| key.to_string()) })
-    }
-
-    /// A client kernel takes the server's bound theme as its own.
-    pub(super) fn mirror_theme(&self, theme: &FrameTheme) {
-        let session = self.theme_session_key().to_string();
-        let mut themes = self.sessions.themes.write();
-        match &theme.key {
-            Some(key) => themes.insert(session, Arc::from(key.as_str())),
-            None => themes.remove(&session),
-        };
+    /// `session`'s bound theme key as the table holds it now; `None` is the program session.
+    pub(super) fn live_theme(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
+        self.records.theme(&table_key(session.map(|session| &**session))?)
     }
 
     /// The theme keys the registered programs declare: each app's `theme` and `themes`, and each orbital's own
@@ -66,16 +46,59 @@ impl RuntimeKernel {
         }
     }
 
+    pub(super) fn session_theme_key(&self) -> Option<String> {
+        self.turn_here().session_theme_key()
+    }
+
+    pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
+        self.turn_here().session_resolved_theme()
+    }
+
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The theme key this thread's session is bound to; `None` when none is bound and the declared themes apply.
+    pub fn session_theme(&self) -> Option<Arc<str>> {
+        self.records.theme(&self.session_key()?)
+    }
+
+    /// The theme key the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when
+    /// no run is driven here.
+    fn run_theme(&self) -> Option<Arc<str>> {
+        let Some(run) = self.run_identity() else { return self.session_theme() };
+        let session = self.thread_session();
+        run.fixed_theme(session.as_ref(), || self.live_theme(session.as_ref()))
+    }
+
+    /// The theme a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
+    pub(super) fn mirrored_theme(&self) -> Option<FrameTheme> {
+        if self.effect_executor.environment().is_client() {
+            return None;
+        }
+        Some(FrameTheme { key: self.session_theme().map(|key| key.to_string()) })
+    }
+
+    /// A client kernel takes the server's bound theme as its own.
+    pub(super) fn mirror_theme(&self, theme: &FrameTheme) {
+        let Some(session) = self.session_key() else {
+            return;
+        };
+        if let Some(run) = self.run_identity() {
+            run.commit_theme(&session, theme.key.as_deref().map(Arc::from));
+        }
+        self.records.set_theme(&session, theme.key.as_deref().map(Arc::from));
+    }
+
     /// The key of [`Self::session_resolved_theme`], without building the theme.
     pub(super) fn session_theme_key(&self) -> Option<String> {
-        let key = self.session_theme()?;
+        let key = self.run_theme()?;
         let schemas = self.registry.schemas.read();
         Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.presentation.theme_presets.read(), &key))
     }
 
     /// `@currentTheme` from the session's bound key, when one is bound: it overrides every declared theme.
     pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
-        let key = self.session_theme()?;
+        let key = self.run_theme()?;
         let schemas = self.registry.schemas.read();
         Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.presentation.theme_presets.read(), &key))
     }
@@ -113,18 +136,22 @@ impl RuntimeKernel {
 
     /// End the step: its theme change takes hold when `committed`, and is dropped otherwise.
     pub(super) fn settle_theme(&self, committed: bool) {
-        let change = self.step.theme_change.write().take();
+        let change = self.scratch().theme_change.write().take();
         if let (true, Some((session, key))) = (committed, change) {
-            let mut themes = self.sessions.themes.write();
-            match key {
-                Some(key) => themes.insert(session, key),
-                None => themes.remove(&session),
+            let Ok(session) = SessionKey::from_record(&session) else {
+                return;
             };
+            if let Some(run) = self.run_identity() {
+                run.commit_theme(&session, key.clone());
+            }
+            self.records.set_theme(&session, key);
         }
     }
 
-    fn stage_theme(&self, key: Option<Arc<str>>) {
-        *self.step.theme_change.write() = Some((self.theme_session_key().to_string(), key));
+    fn stage_theme(&self, key: Option<Arc<str>>) -> Result<(), Refused> {
+        let session = self.session_key().ok_or_else(|| refused("reserved-session", "the session this step runs in has a reserved id"))?;
+        *self.scratch().theme_change.write() = Some((session.record().to_string(), key));
+        Ok(())
     }
 
     fn theme_set(&self, args: &[Value]) -> Result<String, Refused> {
@@ -138,7 +165,7 @@ impl RuntimeKernel {
                 format!("theme/set: `{key}` is not the app's `theme`, an orbital's `theme` or in the app's `themes`"),
             ));
         }
-        self.stage_theme(Some(Arc::from(key.as_str())));
+        self.stage_theme(Some(Arc::from(key.as_str())))?;
         Ok(key)
     }
 
@@ -146,7 +173,7 @@ impl RuntimeKernel {
         if !args.is_empty() {
             return Err(refused("invalid", "theme/clear takes no argument"));
         }
-        self.stage_theme(None);
+        self.stage_theme(None)?;
         Ok(self.declared_app_theme())
     }
 }

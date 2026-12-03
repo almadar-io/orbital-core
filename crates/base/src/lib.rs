@@ -39,7 +39,9 @@ pub mod schema;
 pub mod slots;
 #[path = "program/stamp.rs"]
 pub mod stamp;
+pub mod failure;
 pub mod read_set;
+pub mod session_key;
 #[path = "program/signature/mod.rs"]
 pub mod signature;
 
@@ -143,6 +145,9 @@ pub mod credential_admin;
 pub mod sandbox_manifest;
 #[path = "contract/events/mod.rs"]
 pub mod events;
+#[rustfmt::skip]
+#[path = "generated/operator_options.rs"]
+pub mod operator_options;
 
 // host — the ask surface a host must be able to answer
 #[path = "host/os.rs"]

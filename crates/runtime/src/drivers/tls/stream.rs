@@ -163,6 +163,13 @@ impl TlsStream {
         &self.sock
     }
 
+    /// The established session, the plaintext it decrypted and has not handed on, and whether the peer's end of
+    /// stream was seen: what a socket's connection actor takes over once the handshake is done.
+    pub fn into_session(self) -> Option<(TlsClient, Vec<u8>, bool)> {
+        let client = self.client?;
+        Some((client, self.inbox, self.eof_seen))
+    }
+
     pub fn seed(&self) -> [u8; 32] {
         self.seed
     }
@@ -814,8 +821,8 @@ pub(crate) mod tests {
     fn step_of(journal: Vec<Exchange>) -> (DriveEnd, crate::resumable::StepEnd) {
         let port = IoPort::new(Arc::new(HostAnswered), None, None);
         let (mut driver, step) = PingPong::start();
-        port.run_step(journal, || {
-            drive(&port, &mut driver, step, DriveContext::default())
+        port.run_step(journal, |stepping| {
+            drive(stepping, &mut driver, step, DriveContext::default())
         })
     }
 

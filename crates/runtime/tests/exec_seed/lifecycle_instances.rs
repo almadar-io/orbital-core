@@ -1,0 +1,83 @@
+//! EXEC-SEED-8 and EXEC-SEED-2: an instance is entered and held per instance (trait + row), never per trait.
+
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::config::KernelConfig;
+use orbital_core_runtime::kernel::RuntimeKernel;
+use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use crate::support::TestKernel;
+
+fn keyed_kernel() -> RuntimeKernel {
+    TestKernel::server().build(json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [
+            { "name": "SrcOrbital",
+              "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Source", "linkedEntity": "Call",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["emit", "SEED", { "key": "@payload.key" }]] }] } }] },
+            { "name": "RowOrbital",
+              "entity": { "name": "Slot", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Row", "linkedEntity": "Slot",
+                  "listens": [{ "event": "SEED", "triggers": "SET", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "SrcOrbital", "trait": "Source" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "seeded" }],
+                      "transitions": [
+                          { "from": "idle", "to": "ready", "event": "INIT" },
+                          { "from": "ready", "to": "seeded", "event": "SET" }
+                      ] } }] }
+        ]
+    }))
+}
+
+fn row_state(kernel: &RuntimeKernel, row: &str) -> String {
+    kernel.host_turn(None).get_state("Row", Some(row)).map_or_else(|| "none".to_string(), |s| s.current_state)
+}
+
+/// EXEC-SEED-2: what is held for a trait's mount step leaves with that step, not with a keyed row's own `INIT`.
+#[test]
+fn exec_seed_2_a_keyed_rows_init_does_not_release_the_deliveries_held_for_the_traits_mount_step() {
+    let kernel = keyed_kernel();
+    kernel.host_turn(None).mount_traits(["Source", "Row"]);
+    kernel.host_turn(None).dispatch("Source", None, "PING", from_json_value(&json!({ "key": "a" })).unwrap()).unwrap();
+    kernel.host_turn(None).dispatch("Row", Some("a"), "INIT", Value::Null).unwrap();
+    assert_eq!(row_state(&kernel, "a"), "ready", "row a's own INIT does not release the SEED held for Row's mount step");
+    kernel.host_turn(None).dispatch("Row", None, "INIT", Value::Null).unwrap();
+    assert_eq!(row_state(&kernel, "a"), "seeded", "control: the trait's own INIT releases the held SEED to row a");
+}
+
+fn timer_kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
+    let schema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
+            "traits": [{
+                "name": "Timer", "linkedEntity": "Item",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                    "transitions": [{ "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]]] }]
+                },
+                "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [] }]
+            }]
+        }]
+    }))
+    .unwrap();
+    TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || clock.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(schema)
+}
+
+/// EXEC-SEED-8 and EXEC-TICK-9: a trait entering a mount starts from its initial state, and the deadlines its old state armed go with it.
+#[test]
+fn exec_seed_8_remounting_a_trait_forgets_the_deadlines_its_old_state_armed() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let kernel = timer_kernel(Arc::clone(&clock));
+    kernel.host_turn(None).dispatch("Timer", None, "ARM", Value::Null).unwrap();
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: the armed row is due 500 ms on");
+    kernel.host_turn(None).remount_traits(["Timer"]);
+    clock.store(1_800_000_009_000, Ordering::SeqCst);
+    assert!(kernel.due_deadline_ticks().is_empty(), "the reset row has no deadline to fire");
+    assert_eq!(kernel.next_deadline_ms(), None);
+}

@@ -64,6 +64,7 @@ fn held(frames: &BTreeMap<String, orbital_core_base::value::ValueMap>) -> serde_
 #[test]
 fn a_session_numbers_its_deltas_and_ops_are_absolute() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let first = send(&server, request("SET_V", "tab", "v", "one"));
     let first = delta(&first);
     assert_eq!(
@@ -86,6 +87,7 @@ fn a_session_numbers_its_deltas_and_ops_are_absolute() {
 #[test]
 fn an_empty_diff_is_no_delta_and_no_version_bump() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     let repeat = send(&server, request("SET_V", "tab", "v", "one"));
     assert!(repeat.frames.is_none(), "{:?}", repeat.frames);
@@ -100,6 +102,7 @@ fn an_empty_diff_is_no_delta_and_no_version_bump() {
 #[test]
 fn frames_since_the_current_version_is_empty_and_any_other_is_a_snapshot() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     send(&server, request("SET_W", "tab", "w", "two"));
     let ask = |since| {
@@ -137,6 +140,7 @@ fn a_fork_keeps_no_record_and_its_delta_has_no_cursor() {
         .unwrap()
         .fork_session()
         .unwrap();
+    crate::support::mount_session(&fork, "Main", "tab");
     let anonymous = send(&fork, request("SET_V", "tab", "v", "x"));
     assert_eq!(
         delta(&anonymous).session,
@@ -165,6 +169,7 @@ fn a_fork_keeps_no_record_and_its_delta_has_no_cursor() {
 #[test]
 fn an_ended_sessions_record_is_freed_with_it() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let stream = server.open_session_stream("tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     assert_eq!(server.kernel().view_records_held(), 1);
@@ -189,12 +194,13 @@ fn answer(frames: FrameDelta) -> EventResponse {
 }
 
 fn frame_of(k: &EmbeddedKernel) -> serde_json::Value {
-    serde_json::to_value(k.kernel().snapshot_trait("Writer", None).entity).unwrap()
+    serde_json::to_value(k.kernel().host_turn(None).snapshot_trait("Writer", None).entity).unwrap()
 }
 
 fn versioned(from: u64, to: u64, ops: Vec<FrameOp>) -> FrameDelta {
     FrameDelta {
         session: Some("tab".into()),
+        epoch: None,
         from,
         to,
         ops,
@@ -314,6 +320,18 @@ fn a_gap_applies_nothing_and_asks_for_the_snapshot_from_the_version_held() {
 }
 
 #[test]
+fn a_gap_is_handed_out_once_and_a_newly_held_delta_asks_again() {
+    let k = client();
+    k.apply_server_response(&answer(versioned(0, 1, vec![set("v", "one")])), &HashSet::new()).unwrap();
+    let gap = k.apply_server_response(&answer(versioned(3, 4, vec![set("v", "four")])), &HashSet::new()).unwrap();
+    assert_eq!(gap.resync.map(|r| r.since), Some(1), "the fold that held the delta asks");
+    assert!(k.frames_resync().is_none(), "the same gap is not asked for a second time");
+    let more = k.apply_server_response(&answer(versioned(4, 5, vec![set("v", "five")])), &HashSet::new()).unwrap();
+    assert_eq!(more.resync.map(|r| r.since), Some(1), "control: a delta held after it asks again, so a lost resync is retried");
+    assert!(k.frames_resync().is_none());
+}
+
+#[test]
 fn a_snapshot_forgets_a_frame_the_server_no_longer_holds() {
     let k = client();
     k.apply_server_response(
@@ -357,6 +375,7 @@ fn what_a_client_paints_is_its_own_sealed_delta_of_what_the_server_wrote() {
 #[test]
 fn one_set_op_carries_every_frame_and_field_a_dispatch_changed() {
     let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(&server, request("SET_V", "tab", "v", "one"));
     let first = send(&server, request("SET_V", "tab", "v", "two"));
     assert_eq!(delta(&first).ops.len(), 1, "{:?}", delta(&first).ops);
@@ -384,21 +403,22 @@ fn a_server_tick_writes_the_program_sessions_frame_and_no_clients_view() {
     }))
     .unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     send(
         &server,
         EventRequest { event: "TOUCH".into(), target_trait: Some("Ticker".into()), client_id: Some("tab".into()), ..Default::default() },
     );
-    server.kernel().process_tick("Ticker", None, "beat").unwrap();
+    server.kernel().host_turn(None).process_tick("Ticker", None, "beat").unwrap();
     let tab = send(&server, EventRequest { client_id: Some("tab".into()), frames_since: Some(0), ..Default::default() });
     let mut frames = BTreeMap::new();
     tab.frames.expect("snapshot").fold_into(&mut frames);
     assert_eq!(held(&frames)["Ticker"]["n"], json!(1.0), "the tab keeps its own frame; the tick did not reach it");
-    let program = server.kernel().frames_since(0);
+    let program = server.kernel().host_turn(None).frames_since(0);
     assert!(program.is_some(), "the program session has its own record");
 }
 
 fn viewer_of(k: &EmbeddedKernel) -> serde_json::Value {
-    serde_json::to_value(k.kernel().session_viewer().unwrap()).unwrap()
+    serde_json::to_value(k.kernel().host_turn(None).session_viewer().unwrap()).unwrap()
 }
 
 fn identity_client() -> EmbeddedKernel {
@@ -425,11 +445,11 @@ fn the_viewer_says_whether_the_program_keeps_an_identity_roster() {
 fn a_client_reads_the_servers_bound_identity_from_the_frame_that_carries_it() {
     let server = identity_server();
     let k = identity_client();
-    assert!(k.kernel().identity_pending(), "before any frame the client has not been told its identity");
+    assert!(k.kernel().host_turn(None).identity_pending(), "before any frame the client has not been told its identity");
     assert_eq!(viewer_of(&k)["id"], json!("anonymous"));
     let signed_in = identity::sign_in_server(&server, "tab", "u1", json!({ "role": "admin" }));
     k.apply_server_response(&signed_in, &HashSet::new()).unwrap();
-    assert!(!k.kernel().identity_pending());
+    assert!(!k.kernel().host_turn(None).identity_pending());
     let user = viewer_of(&k);
     assert_eq!((user["id"].clone(), user["role"].clone()), (json!("u1"), json!("admin")));
 }
@@ -443,7 +463,7 @@ fn a_sign_out_frame_returns_the_client_to_the_anonymous_viewer() {
     assert_eq!(out.frames.as_ref().and_then(|d| d.identity.clone()), Some(Default::default()), "{:?}", out.frames);
     k.apply_server_response(&out, &HashSet::new()).unwrap();
     assert_eq!(viewer_of(&k)["id"], json!("anonymous"));
-    assert!(!k.kernel().identity_pending(), "anonymous is a told identity, not a pending one");
+    assert!(!k.kernel().host_turn(None).identity_pending(), "anonymous is a told identity, not a pending one");
 }
 
 #[test]
@@ -453,9 +473,9 @@ fn an_unchanged_identity_is_not_resent_and_a_snapshot_carries_it() {
     assert!(signed_in.frames.as_ref().is_some_and(|d| d.identity.is_some()));
     let write = send(&server, request("SET_V", "tab", "v", "one"));
     assert!(delta(&write).identity.is_none(), "{:?}", write.frames);
-    let in_session = server.kernel().enter_session("tab");
-    let snap = server.kernel().frames_since(0).expect("a record");
-    drop(in_session);
+    let turn = server.kernel().host_turn(Some("tab"));
+    let snap = turn.frames_since(0).expect("a record");
+    drop(turn);
     assert!(snap.is_snapshot() && snap.identity.clone().is_some_and(|i| i.user.is_some()), "{snap:?}");
 }
 
@@ -463,6 +483,7 @@ fn an_unchanged_identity_is_not_resent_and_a_snapshot_carries_it() {
 fn another_sessions_identity_never_reaches_this_client() {
     let server = identity_server();
     identity::sign_in_server(&server, "tab-a", "u1", json!({ "role": "admin" }));
+    crate::support::mount_session(&server, "Main", "tab-b");
     let other = send(&server, request("SET_V", "tab-b", "v", "x"));
     let mirrored = delta(&other).identity.clone().expect("the first delta tells the identity");
     assert!(mirrored.user.is_none(), "tab-b never signed in: {mirrored:?}");
@@ -506,14 +527,15 @@ fn hosted_send(server: &EmbeddedServer, orbital: &str, target: &str, event: &str
 #[test]
 fn a_host_endpoint_orbitals_write_never_enters_the_clients_view_record() {
     let server = EmbeddedServer::new(hosted_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
     let first = hosted_send(&server, "Main", "Writer", "SET_V", "one");
     let first_to = delta(&first).to;
     hosted_send(&server, "Host", "Binder", "BIND", "u1");
     let next = hosted_send(&server, "Main", "Writer", "SET_V", "two");
     assert_eq!(delta(&next).from, first_to, "the host's write left no gap in the client's versions: {:?}", next.frames);
-    let in_session = server.kernel().enter_session("tab");
-    let snapshot = server.kernel().frames_since(0).expect("a record");
-    drop(in_session);
+    let turn = server.kernel().host_turn(Some("tab"));
+    let snapshot = turn.frames_since(0).expect("a record");
+    drop(turn);
     let mut frames = BTreeMap::new();
     snapshot.fold_into(&mut frames);
     assert!(!frames.contains_key("Binder"), "the host's frame is not the client's: {frames:?}");
@@ -574,4 +596,29 @@ fn control_a_frame_without_an_id_is_the_frame_the_traits_own_step_reads() {
     )
     .unwrap();
     assert_eq!(frame_of(&k)["v"], json!("one"));
+}
+
+/// EXEC-DIST-9: the program session's spellings (`$program` on the wire, the empty id in a host key) name no viewer, so
+/// a client under one is refused at admission and never reads or writes the program session's records.
+#[test]
+fn a_client_named_for_the_program_session_is_refused_and_leaves_its_records_alone() {
+    for reserved in ["$program", ""] {
+        let server = EmbeddedServer::new(schema()).unwrap();
+        let program_before = server.kernel().host_turn(None).frames_since(0);
+        let mount = EventRequest { client_id: Some(reserved.to_string()), mount: Some(Vec::new()), ..Default::default() };
+        let refused = server.start("Main", mount).err().unwrap_or_else(|| panic!("a client named {reserved:?} was admitted"));
+        assert!(refused.message.contains("reserved"), "{reserved:?}: {refused}");
+        let write = server.start("Main", request("SET_V", reserved, "v", "stolen")).err();
+        assert!(write.is_some(), "{reserved:?}: a write under the reserved id was admitted");
+        assert_eq!(server.kernel().host_turn(None).frames_since(0), program_before, "{reserved:?}: the program session's frames moved");
+    }
+}
+
+#[test]
+fn control_an_ordinary_client_id_is_admitted_and_its_frames_are_its_own() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
+    let wrote = send(&server, request("SET_V", "tab", "v", "mine"));
+    assert_eq!(delta(&wrote).session.as_deref(), Some("tab"));
+    assert!(server.kernel().host_turn(None).frames_since(0).is_none_or(|program| program.ops.iter().all(|op| !format!("{op:?}").contains("mine"))), "the tab's write reached the program session");
 }

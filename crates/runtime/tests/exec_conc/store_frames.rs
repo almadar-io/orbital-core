@@ -1,0 +1,398 @@
+//! EXEC-STORE-4 / EXEC-CONC-10 (P-058, the program-lane bottleneck): a store ask frame is an owner of its own. Its
+//! mailbox steps on the row kernel its key hashes to, so independent store asks run in parallel and none waits on the
+//! program's kernel; two asks whose frames hash to one row kernel are two processes there and run at the same time too
+//! (S9, owner 2026-12-02: a kernel is no unit of exclusion). Order is decided by a controlled schedule; a bounded wait only says that something which must end did end.
+
+use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
+use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
+use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use serde_json::json;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BOUND: Duration = Duration::from_secs(30);
+
+type Looked = Result<Option<String>, String>;
+
+fn payload(value: serde_json::Value) -> Value {
+    from_json_value(&value).unwrap()
+}
+
+/// `Desk`'s `LOOK` fetches the `Rows`-stored `Ticket` t1, whose driver answers only once its keyed `os/wait` completes;
+/// `QUICK` fetches the `Quick`-stored `Note` q1, whose driver answers in its own pass.
+fn program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "store-frames", "typeContractVersion": 1, "orbitals": [
+        { "name": "Tickets",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Cards",
+          "entity": { "name": "Card", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Notes",
+          "entity": { "name": "Note", "persistence": "persistent", "store": "Quick",
+              "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Work",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [
+            { "name": "Desk", "linkedEntity": "Job",
+              "emits": [{ "event": "LOOKED", "scope": "external", "payloadSchema": [{ "name": "outcome", "type": "string" }] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "PEEK", "effects": [["fetch", "Card", { "id": "t1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["emit", "LOOKED", { "outcome": "seen" }]] },
+                  { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["emit", "LOOKED", { "outcome": ["str/concat", "unseen: ", "@payload.error"] }]] },
+                  { "from": "idle", "to": "idle", "event": "QUICK", "effects": [["fetch", "Note", { "id": "q1", "emit": { "success": "QSEEN", "failure": "QUNSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "QSEEN" },
+                  { "from": "idle", "to": "idle", "event": "QUNSEEN" }] } },
+            { "name": "Beat", "linkedEntity": "Job",
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] },
+              "ticks": [{ "name": "beat", "interval": 1000, "effects": [] }] }],
+          "pages": [] },
+        { "name": "Rows",
+          "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "title": "from the driver" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAIT_FAILED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "@payload.error" }]] }] } }],
+          "pages": [{ "name": "Rows", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] },
+        { "name": "Quick",
+          "entity": { "name": "QuickMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "QuickDriver", "linkedEntity": "QuickMirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "q1" } }]] }] } }],
+          "pages": [{ "name": "Quick", "path": "", "protocol": "boot", "traits": [{ "ref": "QuickDriver" }] }] }
+    ] }))
+    .unwrap()
+}
+
+struct Served {
+    kernel: Arc<RuntimeKernel>,
+    sink: Arc<KernelCompletionSink>,
+    answer: Arc<CompletionAnswerer>,
+    asked: Arc<Mutex<Vec<(String, CallSite)>>>,
+    _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+}
+
+/// The program on a kernel whose host runs its owners: every keyed, routed `os/*` ask defers and is recorded with its
+/// call site, and every completion's dispatch is reported by its event.
+fn served() -> Served {
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    kernel.register_schema(program()).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        handles.clone(),
+    ));
+    let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
+    let answer: Arc<CompletionAnswerer> = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(key), site: Some(site), .. } => {
+                asked.lock().unwrap().push((key.clone(), site.clone()));
+                IoAnswer::ServiceDeferred
+            }
+            other => native.answer(other),
+        })
+    };
+    let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
+    handles.completions.set_sink(sink.clone());
+    Served { kernel, sink, answer, asked, _handles: handles }
+}
+
+fn looked(outcomes: &DispatchOutcomes) -> Option<String> {
+    outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).find_map(|er| match &er.effect {
+        Effect::Emit { event, payload } if event == "LOOKED" => {
+            let value = serde_json::to_value(payload).ok()?;
+            value.get("outcome")?.as_str().map(str::to_string)
+        }
+        _ => None,
+    })
+}
+
+fn within_bound(ready: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + BOUND;
+    while !ready() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+fn until(what: &str, ready: impl Fn() -> bool) {
+    assert!(within_bound(ready), "never reached: {what}");
+}
+
+fn passes(schedule: &Schedule, point: &str) -> usize {
+    schedule.passed().iter().filter(|p| p.as_str() == point).count()
+}
+
+fn label(point: &str) -> &str {
+    point.split(':').next().unwrap_or_default()
+}
+
+/// The labels of the kernels whose mailboxes started a pass of one of `frames`.
+fn frame_labels(schedule: &Schedule, frames: &[String]) -> Vec<String> {
+    let passed = schedule.passed();
+    let mut labels: Vec<String> = passed
+        .iter()
+        .filter(|p| frames.iter().any(|frame| p.ends_with(&format!(":frame:{frame}:pass"))))
+        .map(|p| label(p).to_string())
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+/// The points stopped now on a kernel that started a pass of one of `frames`.
+fn held_on_frames(schedule: &Schedule, frames: &[String]) -> Vec<String> {
+    let labels = frame_labels(schedule, frames);
+    schedule.await_parked(0).into_iter().filter(|p| labels.iter().any(|l| l == label(p))).collect()
+}
+
+/// Let every stopped point not on a kernel running one of `frames` pass, one at a time, until `done`.
+fn step_others_until(schedule: &Schedule, frames: &[String], done: impl Fn() -> bool) {
+    let deadline = Instant::now() + BOUND;
+    while !done() {
+        assert!(Instant::now() < deadline, "never reached; stopped at {:?}, frames on {:?}", schedule.await_parked(0), frame_labels(schedule, frames));
+        let labels = frame_labels(schedule, frames);
+        match schedule.await_parked(0).into_iter().find(|p| !labels.iter().any(|l| l == label(p))) {
+            Some(next) => {
+                let before = passes(schedule, &next);
+                schedule.allow(&next);
+                until(&format!("{next} passed"), || passes(schedule, &next) > before);
+            }
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+/// `Desk`'s `event` driven to its end on this thread in `session` (`None`: the program session).
+fn dispatch_desk(served: &Served, session: Option<&str>, event: &str) -> Result<DispatchOutcomes, String> {
+    let turn = served.kernel.host_turn(session);
+    let scope = served.sink.begin_dispatch();
+    let answer = Arc::clone(&served.answer);
+    let ask = |request: &IoRequest| scope.answer(&*answer, request);
+    turn
+        .start_dispatch("Desk", None, event, Value::Null, None, None)
+        .and_then(|progress| drive_blocking(&served.kernel, progress, &ask))
+        .map_err(|e| e.to_string())
+}
+
+/// `Desk`'s `LOOK` in `session`, driven on a thread of its own as a host drives a request.
+fn look_on_a_thread(served: &Served, session: &'static str) -> Receiver<Looked> {
+    desk_on_a_thread(served, session, "LOOK")
+}
+
+/// `Desk`'s `event` (`LOOK`, or `PEEK`: the same read of another entity, which never follows a parked `LOOK`'s call,
+/// EXEC-STORE-7) in `session`, driven on a thread of its own.
+fn desk_on_a_thread(served: &Served, session: &'static str, event: &'static str) -> Receiver<Looked> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
+    std::thread::spawn(move || {
+        let turn = kernel.host_turn(Some(session));
+        let scope = sink.begin_dispatch();
+        let ask = |request: &IoRequest| scope.answer(&*answer, request);
+        let result = turn
+            .start_dispatch("Desk", None, event, Value::Null, None, None)
+            .and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        drop(scope);
+        let _ = tx.send(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
+    });
+    rx
+}
+
+/// The store key the `n`th store ask of a fresh program is answered under.
+fn frame(n: usize) -> String {
+    format!("store-{n}")
+}
+
+/// Advance the program's store keys by `n` asks its `Quick` driver answers in its own pass.
+fn burn(served: &Served, n: usize) {
+    for _ in 0..n {
+        dispatch_desk(served, None, "QUICK").expect("QUICK ran to its end");
+    }
+}
+
+/// The first `n` with frames `n` and `n + 1` on the same row kernel (`same`), or on two (`!same`).
+fn pair(served: &Served, same: bool) -> Option<usize> {
+    let owner = |n: usize| served.kernel.owner_of_frame(&frame(n));
+    (0..4096).find(|n| Arc::ptr_eq(&owner(*n), &owner(n + 1)) == same)
+}
+
+fn deferred_for(served: &Served, frame: &str) -> (String, CallSite) {
+    until(&format!("the driver of {frame} deferred its keyed ask"), || served.asked.lock().unwrap().iter().any(|(_, site)| site.entity_id == frame));
+    served.asked.lock().unwrap().iter().find(|(_, site)| site.entity_id == frame).cloned().expect("the deferred ask")
+}
+
+fn complete_on_a_thread(served: &Served, (key, site): (String, CallSite)) -> std::thread::JoinHandle<()> {
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 })))))
+}
+
+fn table(served: &Served, name: &str) -> u64 {
+    let tables = value_to_json(&served.kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"]
+        .as_f64()
+        .unwrap() as u64
+}
+
+// The program-lane bottleneck (box, 2026-11-30): two store asks from two sessions whose frames hash to two row kernels
+// are both inside a unit of their drivers at once; neither waits on the program's kernel or on the other.
+#[test]
+fn two_store_asks_whose_frames_hash_to_two_row_kernels_are_inside_their_drivers_units_at_once() {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 3 {
+        return;
+    }
+    let served = served();
+    let first = pair(&served, false).expect("two consecutive frames on two row kernels");
+    burn(&served, first);
+    let frames = [frame(first), frame(first + 1)];
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let a = look_on_a_thread(&served, "tab-a");
+    let b = look_on_a_thread(&served, "tab-b");
+    step_others_until(&schedule, &frames, || {
+        let held = held_on_frames(&schedule, &frames);
+        held.len() == 2 && label(&held[0]) != label(&held[1])
+    });
+    let held = held_on_frames(&schedule, &frames);
+    assert!(held.iter().all(|p| p.starts_with("scheduler-")), "a driver's pass stepped on the program's kernel: {held:?}");
+    schedule.run_free();
+    for frame in &frames {
+        complete_on_a_thread(&served, deferred_for(&served, frame)).join().unwrap();
+    }
+    for asker in [a, b] {
+        assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    }
+}
+
+// S9 (owner 2026-12-02): two asks whose frames hash to one row kernel are two processes on it: both passes are inside
+// their drivers' units of that kernel at once.
+#[test]
+fn two_store_asks_whose_frames_share_a_row_kernel_are_inside_their_drivers_units_at_once() {
+    let served = served();
+    let first = pair(&served, true).expect("two consecutive frames on one row kernel");
+    burn(&served, first);
+    let frames = [frame(first), frame(first + 1)];
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let a = look_on_a_thread(&served, "tab-a");
+    let b = look_on_a_thread(&served, "tab-b");
+    step_others_until(&schedule, &frames, || {
+        let held = held_on_frames(&schedule, &frames);
+        held.len() == 2 && label(&held[0]) == label(&held[1])
+    });
+    let held = held_on_frames(&schedule, &frames);
+    assert_eq!(held.len(), 2, "the two passes did not both stand inside units of the row kernel: {held:?}");
+    schedule.run_free();
+    for frame in &frames {
+        complete_on_a_thread(&served, deferred_for(&served, frame)).join().unwrap();
+    }
+    for asker in [a, b] {
+        assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    }
+}
+
+// EXEC-CONC-13 (Erlang: one message at a time per process), replacing `store_calls::a_deferred_driver_completion_waits_in_
+// its_owners_mailbox_while_that_owner_is_inside_another_unit`, which pinned the program's kernel as the frame's owner: a
+// store driver's deferred completion is a message to its frame, run on the frame's row kernel; the host's call hands
+// it over and returns, and it starts at once, beside the unit that kernel has in hand for another frame's pass (S9,
+// owner 2026-12-02: the other frame is another process).
+#[test]
+fn a_deferred_driver_completion_starts_while_its_frames_kernel_is_inside_another_frames_unit() {
+    let served = served();
+    let first = pair(&served, true).expect("two consecutive frames on one row kernel");
+    burn(&served, first);
+    let frames = [frame(first), frame(first + 1)];
+    let schedule = Schedule::new();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let a = look_on_a_thread(&served, "tab-a");
+    step_others_until(&schedule, &[], || served.asked.lock().unwrap().iter().any(|(_, site)| site.entity_id == frames[0]) && table(&served, "storeFrameMailboxes") == 0);
+    let asked = deferred_for(&served, &frames[0]);
+    let b = desk_on_a_thread(&served, "tab-b", "PEEK");
+    step_others_until(&schedule, &frames[1..], || !held_on_frames(&schedule, &frames[1..]).is_empty());
+    let held_from = schedule.passed().len();
+    let completer = complete_on_a_thread(&served, asked);
+    let completion_point = format!(":frame:{}:completion:complete:", frames[0]);
+    until("the completion started on its frame's kernel beside the held unit", || schedule.passed()[held_from..].iter().any(|p| p.contains(&completion_point)));
+    let still_held = !held_on_frames(&schedule, &frames[1..]).is_empty();
+    schedule.run_free();
+    assert!(still_held, "the other frame's unit had ended when the completion started");
+    completer.join().unwrap();
+    complete_on_a_thread(&served, deferred_for(&served, &frames[1])).join().unwrap();
+    for asker in [a, b] {
+        assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    }
+    let completion = schedule.passed()[held_from..].iter().position(|p| p.contains(&format!(":frame:{}:completion:complete:", frames[0])));
+    assert!(completion.is_some(), "the completion never started on its frame's kernel: {:?}", &schedule.passed()[held_from..]);
+}
+
+// Frame exit (EXEC-STORE-4, one process): the frame of a store ask is a process with its own record, which holds the
+// driver's instance while the driver waits and is dropped, with the instance, by the exit, from whatever session's
+// thread the answer is read on: the table of instances is not searched and no session is switched.
+#[test]
+fn control_a_store_asks_frame_is_open_and_holds_its_drivers_instance_while_the_driver_waits() {
+    let served = served();
+    let asker = look_on_a_thread(&served, "tab-a");
+    let asked = deferred_for(&served, &frame(0));
+    assert_eq!(table(&served, "storeAskFrames"), 1);
+    assert!(served.kernel.host_turn(None).get_state("RowsDriver", Some(&frame(0))).is_some(), "the driver's instance is not held under the frame");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+}
+
+#[test]
+fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
+    let served = served();
+    let asker = look_on_a_thread(&served, "tab-a");
+    let asked = deferred_for(&served, &frame(0));
+    assert_eq!(served.kernel.pending_asks().len(), 1, "control: the driver's keyed ask is open");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    until("the frame's record and its asks are gone", || {
+        table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0 && served.kernel.pending_asks().is_empty()
+    });
+    assert!(served.kernel.host_turn(None).get_state("RowsDriver", Some(&frame(0))).is_none(), "the driver's instance outlived the frame");
+}
+
+// One process owns its state: an instance a tick creates under an open frame's key is held by the frame's record and
+// dropped by the exit; one created under another key is not the frame's.
+#[test]
+fn a_frame_exit_drops_an_instance_a_tick_created_under_its_key() {
+    let served = served();
+    let asker = look_on_a_thread(&served, "tab-a");
+    let asked = deferred_for(&served, &frame(0));
+    served.kernel.host_turn(None).process_tick("Beat", Some(&frame(0)), "beat").expect("the tick ran");
+    served.kernel.host_turn(None).process_tick("Beat", Some("other"), "beat").expect("the control tick ran");
+    assert!(served.kernel.host_turn(None).get_state("Beat", Some(&frame(0))).is_some(), "control: the tick created its instance under the frame key");
+    complete_on_a_thread(&served, asked).join().unwrap();
+    assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
+    until("the frame's record is gone", || table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0);
+    assert!(served.kernel.host_turn(None).get_state("Beat", Some(&frame(0))).is_none(), "the tick's instance outlived the frame");
+    assert!(served.kernel.host_turn(None).get_state("Beat", Some("other")).is_some(), "an instance under another key went with the frame");
+}

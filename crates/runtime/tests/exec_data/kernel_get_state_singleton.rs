@@ -20,7 +20,7 @@ fn an_unaddressed_read_sees_the_state_an_unaddressed_dispatch_left() {
     let k = kernel("rollback");
     k.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     let singleton = k
-        .kernel()
+        .kernel().host_turn(None)
         .get_state("Driver", None)
         .map(|s| s.current_state)
         .unwrap();
@@ -48,7 +48,7 @@ fn edge_an_addressed_read_is_unchanged() {
     k.dispatch("Driver", Some("row-1"), "INIT", Value::Null).unwrap();
     assert_eq!(
         k.get_state("Driver", Some("row-1")),
-        k.kernel()
+        k.kernel().host_turn(None)
             .get_state("Driver", Some("row-1"))
             .map(|s| s.current_state)
             .unwrap_or_default()

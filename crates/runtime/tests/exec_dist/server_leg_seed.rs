@@ -497,7 +497,7 @@ fn holder_schema() -> OrbitalSchema {
             "entity": { "name": "Ledger", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "count", "type": "number", "default": 0 },
-                { "name": "items", "type": "array", "default": items }
+                { "name": "items", "type": "array", "items": { "type": "object", "properties": { "k": { "type": "string" } } }, "default": items }
             ] },
             "traits": [{ "name": "Holder", "linkedEntity": "Ledger",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
@@ -637,6 +637,7 @@ fn held_drive(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
 }
 
 fn shown_after_a_leg(server: &EmbeddedServer, carried_row: Json) -> Json {
+    crate::support::mount_session(server, "Held", "tab-1");
     let fill = EventRequest { event: "FILL".to_string(), client_id: Some("tab-1".to_string()), ..Default::default() };
     assert!(held_drive(server, fill).success);
     let show = EventRequest {

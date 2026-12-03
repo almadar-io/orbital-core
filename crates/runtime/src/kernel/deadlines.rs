@@ -4,81 +4,246 @@
 
 use super::*;
 use super::resumable::DispatchOutcomes;
-use orbital_core_base::sync::Mutex;
-use std::collections::BTreeMap;
 
-/// One armed row: the session its state lives in (`None` for the program session), its state entity and entity id.
-pub(crate) type ArmedRow = (Option<Arc<str>>, String, String);
+/// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
+pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 
-/// The armed rows of every deadline tick: `(trait, tick)` to each row and its due instant.
-#[derive(Default)]
+/// The program's one clock (P-058 step 11 W7b): the declared interval and cron ticks' phases, beside the armed deadline
+/// rows each process's record holds, and how many times a deadline tick's `at` failed to evaluate.
 pub(crate) struct Deadlines {
-    rows: Mutex<HashMap<(String, String), BTreeMap<ArmedRow, f64>>>,
-    /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
-    fired: Mutex<HashMap<(String, String, ArmedRow), f64>>,
+    instants_failed: std::sync::atomic::AtomicUsize,
+    clock: orbital_core_base::sync::Mutex<crate::tick_clock::TickClock>,
+    #[cfg(feature = "std")]
+    wake: Arc<HostWake>,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Deadlines {
+            instants_failed: Default::default(),
+            clock: orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[])),
+            #[cfg(feature = "std")]
+            wake: Arc::default(),
+        }
+    }
 }
 
 impl Deadlines {
-    /// Drop every row armed in `session`: a freed session's rows never fire (EXEC-DIST-9).
-    pub(crate) fn drop_session(&self, session: &str) {
-        let of = |row: &ArmedRow| row.0.as_deref() == Some(session);
-        self.rows.lock().values_mut().for_each(|armed| armed.retain(|row, _| !of(row)));
-        self.fired.lock().retain(|(_, _, row), _| !of(row));
+    pub(super) fn note_instant_failed(&self) {
+        self.instants_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What a host's own thread sleeps on between passes of the program's clock (P-058 step 11 W7b): rung whenever the next
+/// wake may have moved earlier (a program registered, the clock resumed, a deadline armed) or the host's idle test may
+/// have changed (an owner's turn ended, a keyed call's key closed). A host sleeps until it rings or the next wake comes.
+#[cfg(feature = "std")]
+#[derive(Default)]
+pub struct HostWake {
+    generation: std::sync::Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "std")]
+impl HostWake {
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn ring(&self) {
+        *self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Block this host thread until a ring after `seen` or until `within` has passed (`None`: until a ring). A scheduler
+    /// thread never sleeps here.
+    pub fn sleep(&self, seen: u64, within: Option<std::time::Duration>) {
+        let until = within.map(|within| std::time::Instant::now() + within);
+        let mut generation = self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *generation == seen {
+            generation = match until {
+                None => self.changed.wait(generation).unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(until) => {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    self.changed.wait_timeout(generation, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0
+                }
+            };
+        }
     }
 }
 
 impl RuntimeKernel {
-    /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait.
-    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes, program: bool) {
+    /// The bell this program's host sleeps on ([`HostWake`]).
+    #[cfg(feature = "std")]
+    pub fn host_wake(&self) -> Arc<HostWake> {
+        Arc::clone(&self.deadlines.wake)
+    }
+
+    pub(crate) fn ring_host(&self) {
+        #[cfg(feature = "std")]
+        self.deadlines.wake.ring();
+    }
+
+    /// The declared ticks of every registered program, their phases started again: run when a program is registered.
+    pub(super) fn reload_tick_clock(&self) {
+        *self.deadlines.clock.lock() = crate::tick_clock::TickClock::from_programs(&self.registered_programs());
+        self.ring_host();
+    }
+
+    /// One pass of the program's clock at monotonic `now_ms`, after freeing the sessions gone quiet: the declared ticks
+    /// due and, unless the clock is paused, the deadline ticks with a row whose instant has come, each that this kernel
+    /// runs (`tick_runs`), in that order. `calendar` is read only when a cron tick reaches its check.
+    pub fn due_ticks_at(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> Vec<(String, String)> {
+        self.free_quiet_sessions();
+        let mut due = {
+            let mut clock = self.deadlines.clock.lock();
+            let mut due = clock.due(now_ms, calendar);
+            if !clock.is_paused() {
+                due.extend(self.due_deadline_ticks());
+            }
+            due
+        };
+        due.retain(|(trait_name, tick)| self.tick_runs(trait_name, tick));
+        due
+    }
+
+    /// The declared interval and cron ticks due at monotonic `now_ms`, deadlines aside: for a pass that fires the deadline
+    /// rows each in the session that armed them.
+    pub(super) fn declared_ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> Vec<(String, String)> {
+        self.deadlines.clock.lock().due(now_ms, calendar)
+    }
+
+    /// The one fact a host's clock needs: how many milliseconds after monotonic `now_ms` the next [`Self::due_ticks_at`]
+    /// can answer anything, the declared ticks and the armed deadlines alike; `None` while nothing is ever due (no tick
+    /// declared, or the clock paused with no deadline armed). A host sleeps until then.
+    pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        let clock = self.deadlines.clock.lock();
+        let ticks = clock.next_due_in_ms(now_ms);
+        let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
+        ticks.into_iter().chain(deadline).min()
+    }
+
+    /// How many milliseconds until the next armed deadline tick is due; `None` with none armed. A client's embedded
+    /// clock runs its interval ticks itself and adds only this.
+    pub fn next_deadline_in_ms(&self) -> Option<u64> {
+        self.next_deadline_ms().map(|due| (due - self.clock_now()).max(0.0).ceil() as u64)
+    }
+
+    /// The orbital a due `(trait, tick)` is started on: the one that declares the tick, else the one that owns the trait.
+    pub fn tick_orbital(&self, trait_name: &str, tick: &str) -> Option<String> {
+        self.deadlines.clock.lock().orbital_of(trait_name, tick).map(str::to_string).or_else(|| self.orbital_of_trait(trait_name))
+    }
+
+    /// Whether any registered program declares a tick: a host runs its timer only then.
+    pub fn declares_ticks(&self) -> bool {
+        !self.deadlines.clock.lock().is_empty()
+    }
+
+    /// Stop the clock; declared ticks and their phase are kept.
+    pub fn tick_pause(&self) {
+        self.deadlines.clock.lock().pause();
+    }
+
+    /// Restart the clock; the paused span is never counted.
+    pub fn tick_resume(&self) {
+        self.deadlines.clock.lock().resume();
+        self.ring_host();
+    }
+
+    pub fn tick_paused(&self) -> bool {
+        self.deadlines.clock.lock().is_paused()
+    }
+}
+
+impl RuntimeKernel {
+
+    pub(super) fn fired_rows(&self) -> usize {
+        self.records.fired_rows()
+    }
+
+    pub(super) fn failed_instants(&self) -> usize {
+        self.deadlines.instants_failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn armed_rows(&self) -> usize {
+        self.records.armed_rows()
+    }
+
+    /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
+    /// instant, and a step re-arms it only for another instant.
+    /// Answers the rows taken, each with the session that owns it, in row order.
+    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> Vec<ArmedRow> {
+        let mut taken: Vec<ArmedRow> = self
+            .records
+            .take_due_deadlines(trait_name, tick_name, self.clock_now())
+            .into_iter()
+            .map(|(session, (state_entity, entity_id))| (session.viewer_arc().cloned(), state_entity, entity_id))
+            .collect();
+        taken.sort();
+        taken
+    }
+
+    /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it
+    /// runs an interval tick that is due, and the tick steps only its due rows.
+    pub fn due_deadline_ticks(&self) -> Vec<(String, String)> {
+        self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
+    }
+
+    /// The earliest instant an armed row of a tick this kernel runs is due, epoch milliseconds: how long a host's clock
+    /// may sleep. A row of a tick it does not run (a mount-scoped tick no client holds) names no wake, or a host would
+    /// wake at once forever.
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        self.records
+            .next_deadlines()
+            .into_iter()
+            .filter(|((trait_name, tick), _)| self.tick_runs(trait_name, tick))
+            .map(|(_, at)| at)
+            .reduce(f64::min)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait, each in the session
+    /// that owns the row: the session this dispatch stepped in, or the program session for a program-wide trait.
+    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
         let defs = self.registry.trait_definitions.read();
-        let session = if program { None } else { self.thread_session() };
-        let mut touched: Vec<(Arc<TraitDefinition>, ArmedRow)> = Vec::new();
+        let mut touched: Vec<(Arc<TraitDefinition>, String, String)> = Vec::new();
         for (trait_name, result) in outcomes {
             let Some(def) = defs.get(trait_name) else { continue };
             if !def.ticks.iter().flatten().any(|tick| tick.is_deadline()) {
                 continue;
             }
-            // A boot trait's one instance lives in the program session whichever session stepped it (EXEC-DIST-9).
-            let held_in = if self.program_wide(trait_name) { None } else { session.clone() };
-            let row = (held_in, result.state_entity_id.clone(), result.entity_id.clone());
-            if !touched.iter().any(|(d, r)| d.name == def.name && *r == row) {
-                touched.push((Arc::clone(def), row));
+            let row = (result.state_entity_id.clone(), result.entity_id.clone());
+            if !touched.iter().any(|(d, s, e)| d.name == def.name && (s, e) == (&row.0, &row.1)) {
+                touched.push((Arc::clone(def), row.0, row.1));
             }
         }
         drop(defs);
         if touched.is_empty() {
             return;
         }
+        let stepped_in = self.thread_session();
         let now = self.clock_now();
-        for (def, row) in touched {
-            let _held_in = match &row.0 {
+        for (def, state_entity, entity_id) in touched {
+            let session = match self.owner_class(&def.name) {
+                super::owners::OwnerClass::Shared => None,
+                _ if self.program_wide(&def.name) => None,
+                _ => stepped_in.clone(),
+            };
+            let _owner = match &session {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };
+            let Some(key) = table_key(session.as_deref()) else { continue };
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
-                let mut due = self.row_deadline(&def, tick, &row.1, &row.2, now);
-                let fired_key = (def.name.clone(), tick.name.clone(), row.clone());
-                {
-                    let mut fired = self.deadlines.fired.lock();
-                    match (due, fired.get(&fired_key).copied()) {
-                        (Some(at), Some(last)) if at == last => due = None,
-                        _ => {
-                            fired.remove(&fired_key);
-                        }
-                    }
-                }
-                let mut rows = self.deadlines.rows.lock();
-                let armed = rows.entry((def.name.clone(), tick.name.clone())).or_default();
-                match due {
-                    Some(due) => {
-                        armed.insert(row.clone(), due);
-                    }
-                    None => {
-                        armed.remove(&row);
-                    }
-                }
+                let due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
+                self.records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
             }
         }
+        self.ring_host();
     }
 
     /// The instant `tick` is due on a row, or `None` when the row is not armed: its trait is outside the tick's states,
@@ -91,12 +256,7 @@ impl RuntimeKernel {
         entity_id: &str,
         now: f64,
     ) -> Option<f64> {
-        let (current_state, entered_at) = {
-            let states = self.state_manager.read();
-            let key = self.state_key(Some(state_entity));
-            let state = states.get_state(&def.name, key.as_deref())?;
-            (state.current_state.clone(), state.entered_at)
-        };
+        let (current_state, entered_at) = self.with_held_state(&def.name, state_entity, |state| (state.current_state.clone(), state.entered_at))?;
         if tick.applies_to.as_ref().is_some_and(|states| !states.is_empty() && !states.contains(&current_state)) {
             return None;
         }
@@ -104,7 +264,7 @@ impl RuntimeKernel {
         let at = match &tick.at {
             Some(at) => {
                 let (ctx, _) = self.tick_context(def, &current_state, entity_id, now).ok()?;
-                Some(Self::instant_of(at, &ctx)?)
+                Some(self.instant_of(&def.name, &tick.name, at, &ctx)?)
             }
             None => None,
         };
@@ -113,46 +273,81 @@ impl RuntimeKernel {
             (one, other) => one.or(other),
         }
     }
+}
 
-    /// Take the rows of `tick` whose instant has come, of one session (the earliest in row order), off the table as the
-    /// tick is dispatched: each fires once at its instant, and a step re-arms it only for another instant. A session's
-    /// rows left due fire on the host's next pass, which [`RuntimeKernel::next_deadline_ms`] calls for at once.
-    /// Answers the session and the rows taken, `(state entity, entity id)`, in row order.
-    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> (Option<Arc<str>>, Vec<(String, String)>) {
-        let now = self.clock_now();
-        let key = (trait_name.to_string(), tick_name.to_string());
-        let mut rows = self.deadlines.rows.lock();
-        let Some(armed) = rows.get_mut(&key) else { return (None, Vec::new()) };
-        let Some(session) = armed.iter().find(|(_, at)| **at <= now).map(|(row, _)| row.0.clone()) else { return (None, Vec::new()) };
-        let due: Vec<(ArmedRow, f64)> =
-            armed.iter().filter(|(row, at)| row.0 == session && **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
-        let mut fired = self.deadlines.fired.lock();
-        let mut taken = Vec::with_capacity(due.len());
-        for (row, at) in due {
-            armed.remove(&row);
-            fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
-            taken.push((row.1, row.2));
-        }
-        (session, taken)
+#[cfg(all(test, feature = "std"))]
+mod clock_tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn registered(ticks: serde_json::Value) -> RuntimeKernel {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let program = serde_json::json!({ "name": "clock", "typeContractVersion": 1, "orbitals": [{
+            "name": "Clock",
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Pulse", "linkedEntity": "Beat",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                "ticks": ticks }] }] });
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+        kernel
     }
 
-    /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it
-    /// runs an interval tick that is due, and the tick steps only its due rows.
-    pub fn due_deadline_ticks(&self) -> Vec<(String, String)> {
-        let now = self.clock_now();
-        let rows = self.deadlines.rows.lock();
-        let mut due: Vec<(String, String)> = rows
-            .iter()
-            .filter(|(_, armed): &(&(String, String), &BTreeMap<ArmedRow, f64>)| armed.values().any(|at| *at <= now))
-            .map(|(key, _)| key.clone())
-            .collect();
-        due.sort();
-        due
+    fn noon() -> crate::tick_clock::Calendar {
+        crate::tick_clock::Calendar::at(43_200_000)
     }
 
-    /// The earliest instant any armed row is due, epoch milliseconds: how long a host's tick driver may sleep.
-    pub fn next_deadline_ms(&self) -> Option<f64> {
-        let rows = self.deadlines.rows.lock();
-        rows.values().flat_map(|armed: &BTreeMap<ArmedRow, f64>| armed.values().copied()).reduce(f64::min)
+    // P-058 step 11 W7b: a registered program's declared ticks are on its kernel's one clock, which names the next wake
+    // and answers what is due, so no host keeps a clock of its own.
+    #[test]
+    fn a_registered_programs_ticks_are_on_its_kernels_clock_which_names_the_next_wake() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }]));
+        assert!(kernel.declares_ticks());
+        assert_eq!(kernel.next_wake_in_ms(0), Some(0), "a tick no pass has captured is due on the next pass");
+        assert!(kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
+        assert_eq!(kernel.next_wake_in_ms(400), Some(600));
+        assert_eq!(kernel.due_ticks_at(1000, noon), [("Pulse".to_string(), "beat".to_string())]);
+        assert_eq!(kernel.tick_orbital("Pulse", "beat").as_deref(), Some("Clock"));
+    }
+
+    // Control: a program that declares no tick has no wake and nothing due.
+    #[test]
+    fn control_a_program_declaring_no_tick_names_no_wake() {
+        let kernel = registered(serde_json::json!([]));
+        assert!(!kernel.declares_ticks());
+        assert_eq!(kernel.next_wake_in_ms(0), None);
+        assert!(kernel.due_ticks_at(5000, noon).is_empty());
+    }
+
+    // P-058 step 11 W7b: a host sleeping on its kernel's bell with no wake named wakes when the clock is resumed, with
+    // no timer of its own.
+    #[test]
+    fn a_host_sleeping_on_the_bell_wakes_when_the_kernel_rings_it() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }]));
+        let bell = kernel.host_wake();
+        kernel.tick_pause();
+        let seen = bell.generation();
+        let (woke, wakes) = std::sync::mpsc::channel();
+        let sleeper = std::thread::spawn({
+            let bell = Arc::clone(&bell);
+            move || {
+                bell.sleep(seen, None);
+                woke.send(()).unwrap();
+            }
+        });
+        assert!(wakes.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "nothing rang yet");
+        kernel.tick_resume();
+        wakes.recv_timeout(std::time::Duration::from_secs(5)).expect("resuming the clock rings the bell");
+        sleeper.join().unwrap();
+    }
+
+    // Control: a sleep that names its next wake returns once it comes, with nothing rung.
+    #[test]
+    fn control_a_sleep_with_a_named_wake_returns_when_it_comes() {
+        let kernel = registered(serde_json::json!([]));
+        let bell = kernel.host_wake();
+        let started = std::time::Instant::now();
+        bell.sleep(bell.generation(), Some(std::time::Duration::from_millis(30)));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(30));
     }
 }

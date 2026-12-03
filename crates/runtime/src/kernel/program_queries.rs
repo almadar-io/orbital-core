@@ -147,6 +147,74 @@ impl RuntimeKernel {
         server
     }
 
+    pub fn boot_mounts(
+        &self,
+        side: orbital_core_base::protocols::ProtocolSide,
+    ) -> Vec<crate::effects::response::MountSeed> {
+        self.turn_here().boot_mounts(side)
+    }
+
+    pub(super) fn route_mount_deliveries(&self, route: &str, crumb: Option<&str>) -> Result<VecDeque<CascadeItem>, KernelError> {
+        self.turn_here().route_mount_deliveries(route, crumb)
+    }
+
+    fn route_mount_targets(&self, route: &str, crumb: Option<&str>) -> Result<(Option<String>, VecDeque<CascadeItem>), KernelError> {
+        self.turn_here().route_mount_targets(route, crumb)
+    }
+
+    /// The first trait a host runs that listens for `route`'s `$MOUNT` (EXEC-SEED-7): a listener a browser does not run, so
+    /// the route's announcement is the server's. `None` when the route resolves to no page or no such listener exists.
+    pub fn route_server_mount_listener(&self, route: &str) -> Result<Option<String>, KernelError> {
+        let browser_run = self.browser_run_traits();
+        Ok(self
+            .route_mount_targets(route, None)?
+            .1
+            .into_iter()
+            .map(|delivery| delivery.trait_name)
+            .find(|name| !browser_run.contains(name)))
+    }
+
+    pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
+        self.turn_here().route_mounts(route_path)
+    }
+
+    /// The entity a registered trait is bound to.
+    pub fn linked_entity_of(&self, trait_name: &str) -> Option<String> {
+        self.registry
+            .trait_definitions
+            .read()
+            .get(trait_name)
+            .and_then(|d| d.linked_entity.clone())
+    }
+
+    /// A registered trait's declared dispatch mode (`dispatch_mode::compute`).
+    pub fn dispatch_mode_of(&self, trait_def: &TraitDefinition) -> DispatchMode {
+        trait_def.dispatch_mode(None, &orbital_core_base::runs_on::Residence::none())
+    }
+
+    /// Whether the registered trait `trait_name`'s tick `tick` is `[background]`: the host's only, never a browser's.
+    pub fn tick_is_background(&self, trait_name: &str, tick: &str) -> bool {
+        let defs = self.registry.trait_definitions.read();
+        defs.get(trait_name).is_some_and(|def| def.ticks.iter().flatten().any(|t| t.name == tick && t.background))
+    }
+
+    /// The dispatch mode of the registered trait `trait_name`; `None` when no such trait is registered.
+    pub fn trait_dispatch_mode(&self, trait_name: &str) -> Option<DispatchMode> {
+        let def = self
+            .registry
+            .trait_definitions
+            .read()
+            .get(trait_name)
+            .cloned()?;
+        Some(self.dispatch_mode_of(&def))
+    }
+
+    pub fn trait_config(&self, trait_name: &str) -> Result<Option<Value>, KernelError> {
+        self.turn_here().trait_config(trait_name)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     pub(super) fn mounts_of(
         &self,
         keep: impl Fn(&orbital_core_base::schema::types::PageDefinition) -> bool,
@@ -204,7 +272,7 @@ impl RuntimeKernel {
         {
             return false;
         }
-        if self.composed_callsite.read().contains_key(trait_name) {
+        if self.has_composed(trait_name) {
             return false;
         }
         let Some(def) = self
@@ -277,7 +345,7 @@ impl RuntimeKernel {
     pub(super) fn route_mount_deliveries(&self, route: &str, crumb: Option<&str>) -> Result<VecDeque<CascadeItem>, KernelError> {
         let (page, deliveries) = self.route_mount_targets(route, crumb)?;
         if let Some(page) = page {
-            self.record_session_page(&page);
+            self.record_session_page(&page, route);
         }
         Ok(deliveries)
     }
@@ -336,66 +404,15 @@ impl RuntimeKernel {
         Ok(Some((page, Value::object(payload))))
     }
 
-    /// The first trait a host runs that listens for `route`'s `$MOUNT` (EXEC-SEED-7): a listener a browser does not run, so
-    /// the route's announcement is the server's. `None` when the route resolves to no page or no such listener exists.
-    pub fn route_server_mount_listener(&self, route: &str) -> Result<Option<String>, KernelError> {
-        let browser_run = self.browser_run_traits();
-        Ok(self
-            .route_mount_targets(route, None)?
-            .1
-            .into_iter()
-            .map(|delivery| delivery.trait_name)
-            .find(|name| !browser_run.contains(name)))
-    }
-
     /// What mounts when a client opens `route_path`: the traits of the route pages its most specific
     /// matching pattern names (EXEC-ENDPOINT-3), and nothing from protocol endpoints.
     pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
-        let mut patterns: Vec<String> = Vec::new();
-        self.each_inline_page(|page| {
-            if page.is_route() {
-                patterns.push(page.path.clone());
-            }
-        });
-        let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns.iter().map(String::as_str)) else {
-            return Vec::new();
-        };
-        self.mounts_of(|page| {
-            page.is_route()
-                && orbital_core_base::route::path_matches_pattern(route_path, &page.path)
-                && orbital_core_base::route::compare_path_specificity(&page.path, best) == core::cmp::Ordering::Equal
-        })
+        self.resolved_route_pattern(route_path).map_or_else(Vec::new, |best| self.mounts_of_pattern(&best))
     }
 
-    /// The entity a registered trait is bound to.
-    pub fn linked_entity_of(&self, trait_name: &str) -> Option<String> {
-        self.registry
-            .trait_definitions
-            .read()
-            .get(trait_name)
-            .and_then(|d| d.linked_entity.clone())
-    }
-
-    /// A registered trait's declared dispatch mode (`dispatch_mode::compute`).
-    pub fn dispatch_mode_of(&self, trait_def: &TraitDefinition) -> DispatchMode {
-        trait_def.dispatch_mode(None, &orbital_core_base::runs_on::Residence::none())
-    }
-
-    /// Whether the registered trait `trait_name`'s tick `tick` is `[background]`: the host's only, never a browser's.
-    pub fn tick_is_background(&self, trait_name: &str, tick: &str) -> bool {
-        let defs = self.registry.trait_definitions.read();
-        defs.get(trait_name).is_some_and(|def| def.ticks.iter().flatten().any(|t| t.name == tick && t.background))
-    }
-
-    /// The dispatch mode of the registered trait `trait_name`; `None` when no such trait is registered.
-    pub fn trait_dispatch_mode(&self, trait_name: &str) -> Option<DispatchMode> {
-        let def = self
-            .registry
-            .trait_definitions
-            .read()
-            .get(trait_name)
-            .cloned()?;
-        Some(self.dispatch_mode_of(&def))
+    /// What mounts for the route pages declared at exactly `pattern`.
+    pub(super) fn mounts_of_pattern(&self, pattern: &str) -> Vec<crate::effects::response::MountSeed> {
+        self.mounts_of(|page| page.is_route() && page.path == pattern)
     }
 
     /// The config a registered trait's steps bind as `@config` (declared defaults, call-site values, `@user`
@@ -406,6 +423,6 @@ impl RuntimeKernel {
         let Some(def) = def else {
             return Ok(None);
         };
-        Ok(Some(bind_user_forwards(self.trait_config_defaults(&def), &user)))
+        Ok(Some(self.step_config(&def, &user)))
     }
 }

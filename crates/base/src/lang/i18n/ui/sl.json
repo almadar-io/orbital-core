@@ -238,6 +238,8 @@
   "filterGroup.allOf": "Vse {{label}}",
   "filterGroup.activeCount": "{{count}} aktivnih",
   "filterGroup.remove": "Odstrani filter {{label}}: {{value}}",
+  "filterGroup.moreFilters": "Več filtrov",
+  "filterGroup.anyTime": "Kadarkoli",
   "debug.guardEvaluationsHint": "Vrednotenja varovala se prikažejo, ko se izvedejo prehodi ali utripi z varovali",
   "debug.expression": "Izraz",
   "debug.inputs": "Vhodi",
@@ -1292,6 +1294,8 @@
   "agentActivity.toolFailed": "{{tool}} — ni uspelo",
   "aria.annotatedMedia": "Gradivo za pregled",
   "aria.annotatedTimeline": "Časovnica komentarjev",
+  "aria.selectComment": "Izberi komentar {{n}}",
+  "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "1 odgovor",
   "dataList.replyOther": "{{count}} odgovorov"
 }

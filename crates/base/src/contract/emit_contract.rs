@@ -273,7 +273,7 @@ pub const PERSIST_BATCH_FIELDS: &[&str] = &["operations", "completedCount", "tot
 pub const OS_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), field("kind", "string")];
 
 /// What one `os/` or `kv/` operation emits, read from the operator table's `effect` (`produces`, `events`,
-/// `unrouted`): its final answer on `emit.success`, each event of a stream on `emit.onMessage` and, for a stream op,
+/// `unrouted`) and wrapped as `{ value, key }` by [`answered`]: its final answer on `emit.success`, each event of a stream on `emit.onMessage` and, for a stream op,
 /// its answer when called with no `onMessage` route. A payload the table does not declare is opaque.
 struct OsContract {
     success: ProducedPayload,
@@ -346,6 +346,19 @@ fn credential_success(operator: &str) -> Option<ProducedPayload> {
     CREDENTIAL_OPS.iter().position(|op| *op == operator).map(|at| payloads[at].clone())
 }
 
+/// A host answer as its route reads it (EXEC-QUEUE-10): the op's record under `value`, beside the call's `key`. An op
+/// whose table record is only the key answers nothing, so its payload is `{ key }`.
+fn answered(declared: ProducedPayload) -> ProducedPayload {
+    let ProducedPayload::Shape(fields) = declared else { return declared };
+    let record: Vec<ShapeField> = fields.iter().filter(|f| f.name != "key").copied().collect();
+    let mut shape = Vec::with_capacity(2);
+    if !record.is_empty() {
+        shape.push(ShapeField { name: "value", field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: false });
+    }
+    shape.push(field("key", "string"));
+    ProducedPayload::Shape(Box::leak(shape.into_boxed_slice()))
+}
+
 fn os_contract(op: OsOp) -> &'static OsContract {
     static CONTRACTS: OnceLock<Vec<OsContract>> = OnceLock::new();
     let contracts = CONTRACTS.get_or_init(|| {
@@ -354,12 +367,12 @@ fn os_contract(op: OsOp) -> &'static OsContract {
             .map(|op| {
                 let effect = get_operator(op.name()).and_then(|operator| operator.effect.as_ref());
                 OsContract {
-                    success: table_payload(op.name(), effect.and_then(|e| e.produces.as_ref())),
-                    event: table_payload(op.name(), effect.and_then(|e| e.events.as_ref())),
-                    unrouted: match effect.and_then(|e| e.unrouted.as_ref()) {
+                    success: answered(table_payload(op.name(), effect.and_then(|e| e.produces.as_ref()))),
+                    event: answered(table_payload(op.name(), effect.and_then(|e| e.events.as_ref()))),
+                    unrouted: answered(match effect.and_then(|e| e.unrouted.as_ref()) {
                         Some(unrouted) => table_payload(op.name(), Some(unrouted)),
                         None => table_payload(op.name(), effect.and_then(|e| e.produces.as_ref())),
-                    },
+                    }),
                 }
             })
             .collect()
@@ -510,19 +523,22 @@ mod tests {
             let ProducedPayload::Shape(shape) = success_payload(operator, CallVariant::Plain) else {
                 panic!("{operator} must declare its payload");
             };
-            assert_eq!(shape.iter().find(|f| f.name == "data").unwrap().field_type, "bytes", "{operator}");
+            let record = shape.iter().find(|f| f.name == "value").unwrap();
+            assert_eq!(record.fields.iter().find(|f| f.name == "data").unwrap().field_type, "bytes", "{operator}");
         }
         let ProducedPayload::Shape(shape) = message_payload("os/stdin-read") else {
             panic!("stdin chunks must declare their payload");
         };
-        assert_eq!(pairs(ProducedPayload::Shape(shape)), Pairs(&[("data", "bytes"), ("key", "string")]));
-        assert_eq!(pairs(success_payload("os/getenv", CallVariant::Plain)), Pairs(&[("key", "string"), ("value", "string")]));
+        assert_eq!(pairs(ProducedPayload::Shape(shape)), Pairs(&[("value", "object"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/getenv", CallVariant::Plain)), Pairs(&[("value", "object"), ("key", "string")]));
+        let ProducedPayload::Shape(shape) = success_payload("os/read-file", CallVariant::Plain) else { panic!("a shape") };
+        assert_eq!(undeclared_reads(&["data"], &ProducedPayload::Shape(shape), &[]), vec!["data"], "a read of a record field at the payload root is refused");
     }
 
     #[test]
     fn device_calls_declare_an_int_register_value_and_an_irq_line() {
-        assert_eq!(pairs(success_payload("os/mmio-read", CallVariant::Plain)), Pairs(&[("key", "string"), ("value", "int")]));
-        assert_eq!(pairs(success_payload("os/irq-wait", CallVariant::Plain)), Pairs(&[("irq", "int"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/mmio-read", CallVariant::Plain)), Pairs(&[("value", "object"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/irq-wait", CallVariant::Plain)), Pairs(&[("value", "object"), ("key", "string")]));
         for operator in ["os/mmio-write", "os/irq-ack"] {
             assert_eq!(pairs(success_payload(operator, CallVariant::Plain)), Pairs(&[("key", "string")]), "{operator}");
         }
@@ -532,8 +548,8 @@ mod tests {
     #[test]
     fn stdin_success_is_narrowed_between_single_read_and_stream_end() {
         assert_eq!(pairs(success_payload("os/stdin-read", CallVariant::Plain)), pairs(success_payload("os/read", CallVariant::Plain)));
-        assert_eq!(pairs(success_payload("os/stdin-read", CallVariant::StdinStream)), Pairs(&[("eof", "boolean"), ("key", "string")]));
-        assert_eq!(pairs(message_payload("os/stdin-read")), Pairs(&[("data", "bytes"), ("key", "string")]));
+        assert_eq!(pairs(success_payload("os/stdin-read", CallVariant::StdinStream)), Pairs(&[("value", "object"), ("key", "string")]));
+        assert_eq!(pairs(message_payload("os/stdin-read")), Pairs(&[("value", "object"), ("key", "string")]));
     }
 
     #[test]
@@ -566,7 +582,8 @@ mod tests {
     #[test]
     fn a_file_event_carries_its_instant_as_text() {
         let ProducedPayload::Shape(shape) = message_payload("os/watch-files") else { panic!("file events declare a payload") };
-        assert_eq!(shape.iter().find(|f| f.name == "timestamp").map(|f| f.field_type), Some("string"));
+        let record = shape.iter().find(|f| f.name == "value").expect("the event record");
+        assert_eq!(record.fields.iter().find(|f| f.name == "timestamp").map(|f| f.field_type), Some("string"));
     }
 
     #[test]
@@ -584,8 +601,8 @@ mod tests {
     #[test]
     fn current_exe_answers_a_path_like_cwd() {
         assert_eq!(pairs(success_payload("os/current-exe", CallVariant::Plain)), pairs(success_payload("os/cwd", CallVariant::Plain)));
-        assert_eq!(undeclared_reads(&["path"], &success_payload("os/current-exe", CallVariant::Plain), &[]), Vec::<&str>::new());
-        assert_eq!(undeclared_reads(&["exe"], &success_payload("os/current-exe", CallVariant::Plain), &[]), vec!["exe"]);
+        assert_eq!(undeclared_reads(&["value"], &success_payload("os/current-exe", CallVariant::Plain), &[]), Vec::<&str>::new());
+        assert_eq!(undeclared_reads(&["path"], &success_payload("os/current-exe", CallVariant::Plain), &[]), vec!["path"]);
     }
 
     #[test]

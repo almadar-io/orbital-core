@@ -34,7 +34,7 @@ fn kernel() -> RuntimeKernel {
 
 fn response(event: &str) -> EventResponse {
     let k = kernel();
-    let outcomes = k.dispatch("Form", None, event, Value::Null).unwrap();
+    let outcomes = k.host_turn(None).dispatch("Form", None, event, Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "Form", event)
 }
 

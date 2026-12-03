@@ -1,6 +1,7 @@
 //! Answering asks and driving a dispatch on blocking and concurrent hosts.
 
 use super::*;
+use super::hosts::unprovided;
 
 /// `bytes` of operating-system CSPRNG output; wasm hosts answer `Random` themselves.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -52,6 +53,11 @@ pub(super) fn answer_os_host(_host: Option<&PortHost<'_>>, _request: &IoRequest)
 
 /// Answer a `Secret` / `SecretSet` / `Random` / `Os` / `CredentialStatus` / `CredentialForget` ask with `host`.
 pub fn answer_ports(host: Option<&PortHost<'_>>, request: &IoRequest) -> IoAnswer {
+    answer_ports_at(host, None, request)
+}
+
+/// [`answer_ports`] with `Clock` read from the kernel's configured `clock` when it has one, the wall clock otherwise.
+pub(super) fn answer_ports_at(host: Option<&PortHost<'_>>, clock: Option<&crate::config::DispatchClock>, request: &IoRequest) -> IoAnswer {
     match (request, host) {
         (IoRequest::PageFacts { .. }, _) => IoAnswer::PageFacts(Ok(PageFacts {
             available: false,
@@ -60,13 +66,13 @@ pub fn answer_ports(host: Option<&PortHost<'_>>, request: &IoRequest) -> IoAnswe
             screen_width: None,
             href: String::new(),
         })),
-        (IoRequest::Prompt { .. }, _) => IoAnswer::Prompt(Err(ModelFailure::new(ModelFailureKind::Unconfigured, NO_PROMPT_HOST))),
-        (IoRequest::Embed { .. }, _) => IoAnswer::Embed(Err(ModelFailure::new(ModelFailureKind::Unconfigured, NO_EMBED_HOST))),
-        (IoRequest::Tab { .. }, _) => IoAnswer::Tab(Err(TabFailure::new(TabFailureKind::Unavailable, NO_TAB_HOST))),
+        (IoRequest::Prompt { .. }, _) => IoAnswer::Prompt(Err(ModelFailure::new(ModelFailureKind::Unconfigured, unprovided(request).message))),
+        (IoRequest::Embed { .. }, _) => IoAnswer::Embed(Err(ModelFailure::new(ModelFailureKind::Unconfigured, unprovided(request).message))),
+        (IoRequest::Tab { .. }, _) => IoAnswer::Tab(Err(TabFailure::new(TabFailureKind::Unavailable, unprovided(request).message))),
         (IoRequest::Secret { name, principal }, Some(host)) => {
             IoAnswer::Secret(host.secrets.secret_of(name, principal.as_deref()).map(|value| value.map(Secret::new)))
         }
-        (IoRequest::Secret { .. }, None) => IoAnswer::Secret(Err(NO_PORT_HOST.to_string())),
+        (IoRequest::Secret { .. }, None) => IoAnswer::Secret(Err(unprovided(request).message)),
         (
             IoRequest::SecretSet {
                 name,
@@ -76,16 +82,19 @@ pub fn answer_ports(host: Option<&PortHost<'_>>, request: &IoRequest) -> IoAnswe
             },
             Some(host),
         ) => IoAnswer::SecretSet(host.secrets.store_secret_of(name, value.expose(), *ttl_ms, principal.as_deref())),
-        (IoRequest::SecretSet { .. }, None) => IoAnswer::SecretSet(Err(NO_PORT_HOST.to_string())),
+        (IoRequest::SecretSet { .. }, None) => IoAnswer::SecretSet(Err(unprovided(request).message)),
         (IoRequest::SecretRotate { name, value, principal }, Some(host)) => {
             IoAnswer::SecretRotate(host.secrets.rotate_secret_of(name, value.expose(), principal.as_deref()))
         }
-        (IoRequest::SecretRotate { .. }, None) => IoAnswer::SecretRotate(Err(NO_PORT_HOST.to_string())),
+        (IoRequest::SecretRotate { .. }, None) => IoAnswer::SecretRotate(Err(unprovided(request).message)),
         (IoRequest::Random { bytes }, _) => IoAnswer::Random(os_random(*bytes).map(Secret::new)),
         (IoRequest::Sealed { op, .. }, _) => {
             IoAnswer::Sealed(Err(format!("{op}: a sealed operator is answered by the kernel, never by a host")))
         }
-        (IoRequest::Clock, _) => IoAnswer::Clock(Ok(orbital_core_base::time_util::now_millis())),
+        (IoRequest::Clock, _) => IoAnswer::Clock(Ok(match clock {
+            Some(clock) => clock() as i64,
+            None => orbital_core_base::time_util::now_millis(),
+        })),
         (IoRequest::Os { .. }, _) => answer_os_host(host, request),
         (IoRequest::CredentialStatus { name, principal }, Some(host)) => {
             IoAnswer::CredentialStatus(host.secrets.secret_of(name, principal.as_deref()).and_then(|value| {
@@ -111,8 +120,8 @@ pub fn answer_ports(host: Option<&PortHost<'_>>, request: &IoRequest) -> IoAnswe
             kind: DeliverRefusalKind::Down,
             id: envelope.id.clone(),
         })),
-        (IoRequest::CredentialStatus { .. }, None) => IoAnswer::CredentialStatus(Err(NO_PORT_HOST.to_string())),
-        (IoRequest::CredentialForget { .. }, None) => IoAnswer::CredentialForget(Err(NO_PORT_HOST.to_string())),
+        (IoRequest::CredentialStatus { .. }, None) => IoAnswer::CredentialStatus(Err(unprovided(request).message)),
+        (IoRequest::CredentialForget { .. }, None) => IoAnswer::CredentialForget(Err(unprovided(request).message)),
         (IoRequest::CredentialEnvTails { names }, Some(host)) => IoAnswer::CredentialEnvTails(host.secrets.credential_env_tails(names)),
         (IoRequest::CredentialEnvTails { .. }, None) => IoAnswer::CredentialEnvTails(Ok(crate::credential_admin::EnvTails::Unsupported)),
         (IoRequest::CredentialStoreList, Some(host)) => IoAnswer::CredentialStoreList(host.secrets.credential_store_list()),
@@ -130,16 +139,17 @@ pub fn answer_ports(host: Option<&PortHost<'_>>, request: &IoRequest) -> IoAnswe
         (IoRequest::CredentialModeWrite { mode }, Some(host)) => {
             IoAnswer::CredentialModeWrite(host.secrets.set_credential_mode(mode))
         }
-        (IoRequest::CredentialStoreList, None) => IoAnswer::CredentialStoreList(Err(NO_PORT_HOST.to_string())),
-        (IoRequest::CredentialStoreRead { .. }, None) => IoAnswer::CredentialStoreRead(Err(NO_PORT_HOST.to_string())),
-        (IoRequest::CredentialStoreWrite { .. }, None) => IoAnswer::CredentialStoreWrite(Err(NO_PORT_HOST.to_string())),
-        (IoRequest::CredentialStoreRemove { .. }, None) => IoAnswer::CredentialStoreRemove(Err(NO_PORT_HOST.to_string())),
-        (IoRequest::CredentialStoreRotate, None) => IoAnswer::CredentialStoreRotate(Err(NO_PORT_HOST.to_string())),
-        (IoRequest::CredentialModeRead, None) => IoAnswer::CredentialModeRead(Err(NO_PORT_HOST.to_string())),
-        (IoRequest::CredentialModeWrite { .. }, None) => IoAnswer::CredentialModeWrite(Err(NO_PORT_HOST.to_string())),
+        (IoRequest::CredentialStoreList, None) => IoAnswer::CredentialStoreList(Err(unprovided(request).message)),
+        (IoRequest::CredentialStoreRead { .. }, None) => IoAnswer::CredentialStoreRead(Err(unprovided(request).message)),
+        (IoRequest::CredentialStoreWrite { .. }, None) => IoAnswer::CredentialStoreWrite(Err(unprovided(request).message)),
+        (IoRequest::CredentialStoreRemove { .. }, None) => IoAnswer::CredentialStoreRemove(Err(unprovided(request).message)),
+        (IoRequest::CredentialStoreRotate, None) => IoAnswer::CredentialStoreRotate(Err(unprovided(request).message)),
+        (IoRequest::CredentialModeRead, None) => IoAnswer::CredentialModeRead(Err(unprovided(request).message)),
+        (IoRequest::CredentialModeWrite { .. }, None) => IoAnswer::CredentialModeWrite(Err(unprovided(request).message)),
         _ => IoAnswer::Service(Err("not an HTTP request".to_string())),
     }
 }
+
 
 /// Answer each [`Progress::Await`] on the spot with `answer` until the dispatch is done: the adapter
 /// that lets a blocking host run the resumable code path.
@@ -192,9 +202,10 @@ pub fn answer_batch(
             .map(|(p, handle)| IoReply {
                 id: p.id,
                 answer: match handle {
-                    Some(handle) => handle
-                        .join()
-                        .unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string()))),
+                    Some(handle) => {
+                        let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::HostAsk);
+                        handle.join().unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string())))
+                    }
                     None => {
                         let started = std::time::Instant::now();
                         let answered = answer(&p.request);
@@ -216,14 +227,101 @@ pub(super) fn drive_with(
         match progress {
             Progress::Done(outcomes) => return Ok(outcomes),
             Progress::Await { continuation, requests } => {
-                let context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
-                let leg = continuation.answering_leg().map(|wait| wait.enter());
-                let answering = continuation.answering_lane();
-                let replies = serve(&requests);
-                drop(answering);
-                drop(leg);
-                drop(context);
+                let replies = served(kernel, &continuation, &requests, &mut serve);
                 progress = kernel.resume(continuation, replies)?;
+            }
+        }
+    }
+}
+
+/// The host's replies to one parked step's `requests`, answered with no turn budget armed: what a host's answer runs
+/// is not the yielded cascade's work.
+fn served(
+    kernel: &crate::kernel::RuntimeKernel,
+    continuation: &DispatchContinuation,
+    requests: &[PendingRequest],
+    serve: &mut impl FnMut(&[PendingRequest]) -> Vec<IoReply>,
+) -> Vec<IoReply> {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    kernel.schedule_point("asks-out");
+    let _answering = kernel.answering_host().or_else(|| continuation.host_hold.as_ref().map(|hold| kernel.answering_held(hold)));
+    let _off = crate::kernel::scheduler::TurnBudget::off();
+    let context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
+    let replies = serve(requests);
+    drop(context);
+    replies
+}
+
+/// What one scheduler turn of a cascade came to (P5-1b).
+pub(crate) enum Turn {
+    Ended(Result<DispatchOutcomes, DispatchError>),
+    /// The turn spent its budget at a unit boundary: the dispatch goes on as its owner's next turn.
+    Yielded(DispatchContinuation),
+    /// The dispatch waits on a store call's reply and its turn, armed to park, ended there (P5-4): it goes on as its
+    /// owner's next turn once the reply has landed.
+    Parked(DispatchContinuation),
+}
+
+/// What [`drive_turn_asking`] came to: one scheduler turn's end, or the host's requests a turn that may not answer them
+/// stopped on.
+pub(crate) enum Asking {
+    Turn(Turn),
+    /// The dispatch waits on the host's answers to these requests; it resumes with them.
+    Asked(DispatchContinuation, Vec<PendingRequest>),
+}
+
+/// [`drive_concurrent`] for one scheduler turn: driven until the dispatch ends or the turn's budget is spent at a unit
+/// boundary ([`crate::kernel::scheduler::TurnBudget`]). A target with no threads answers a step's requests in order.
+pub(crate) fn drive_turn(
+    kernel: &crate::kernel::RuntimeKernel,
+    progress: Progress<DispatchOutcomes>,
+    answer: &(dyn Fn(&IoRequest) -> IoAnswer + Sync),
+) -> Turn {
+    match turn_loop(kernel, progress, Some(answer)) {
+        Asking::Turn(turn) => turn,
+        Asking::Asked(..) => Turn::Ended(Err(DispatchError::Kernel(crate::kernel::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))),
+    }
+}
+
+/// [`drive_turn`] for a turn whose host answers its asks itself: a step's requests are not answered here but handed back
+/// as [`Asking::Asked`], the dispatch parked on them.
+pub(crate) fn drive_turn_asking(kernel: &crate::kernel::RuntimeKernel, progress: Progress<DispatchOutcomes>) -> Asking {
+    turn_loop(kernel, progress, None)
+}
+
+fn turn_loop(
+    kernel: &crate::kernel::RuntimeKernel,
+    mut progress: Progress<DispatchOutcomes>,
+    answer: Option<&(dyn Fn(&IoRequest) -> IoAnswer + Sync)>,
+) -> Asking {
+    loop {
+        match progress {
+            Progress::Done(outcomes) => return Asking::Turn(Turn::Ended(Ok(outcomes))),
+            Progress::Await { continuation, requests } => {
+                if requests.is_empty()
+                    && (continuation.parked_on_call().is_some() || continuation.parked_on_owner_call().is_some() || crate::kernel::RuntimeKernel::parked_on_children(&continuation))
+                    && crate::kernel::scheduler::turn_parks()
+                {
+                    return Asking::Turn(Turn::Parked(continuation));
+                }
+                if requests.is_empty() && crate::kernel::scheduler::turn_yielded() {
+                    return Asking::Turn(Turn::Yielded(continuation));
+                }
+                let replies = match answer {
+                    Some(answer) => {
+                        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                        let mut serve = |requests: &[PendingRequest]| answer_batch(requests, answer);
+                        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+                        let mut serve = |requests: &[PendingRequest]| -> Vec<IoReply> { requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect() };
+                        served(kernel, &continuation, &requests, &mut serve)
+                    }
+                    None if requests.is_empty() => Vec::new(),
+                    None => return Asking::Asked(continuation, requests),
+                };
+                progress = match kernel.resume(continuation, replies) {
+                    Ok(progress) => progress,
+                    Err(error) => return Asking::Turn(Turn::Ended(Err(error))),
+                };
             }
         }
     }
@@ -243,11 +341,15 @@ pub(crate) fn accept_replies(
         if answers[at].is_some() {
             return Err(ResumeError::Duplicate(reply.id));
         }
-        if !reply.answer.answers(&pending[at].request) {
-            tracing::warn!(request = ?pending[at].request, answer = ?reply.answer, thread = ?std::thread::current().id(), "an answer is not the kind its request calls for");
+        let given = match reply.answer {
+            IoAnswer::Unprovided => super::hosts::unprovided_answer(&pending[at].request),
+            other => other,
+        };
+        if !given.answers(&pending[at].request) {
+            tracing::warn!(request = ?pending[at].request, answer = ?given, thread = ?std::thread::current().id(), "an answer is not the kind its request calls for");
             return Err(ResumeError::WrongKind(reply.id));
         }
-        answers[at] = Some(check(&pending[at].request, reply.answer));
+        answers[at] = Some(check(&pending[at].request, given));
     }
     pending
         .iter()
@@ -285,5 +387,232 @@ pub(super) fn commit_on(source: &dyn EntitySource, rows: &[RowCommit]) -> Result
         Some(Ok(outcomes)) => Err(format!("the commit did not apply: {outcomes:?}")),
         Some(Err(error)) => Err(error),
         None => Err("this source cannot commit rows atomically".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod answer_now_tests {
+    use super::*;
+    use orbital_core_base::json_value::from_json_value;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn port() -> IoPort {
+        IoPort::new(Arc::new(HostAnswered), None, None)
+    }
+
+    fn row(id: &str) -> Value {
+        from_json_value(&(serde_json::json!({ "id": id }))).unwrap()
+    }
+
+    fn read(id: &str) -> IoRequest {
+        IoRequest::ReadRow { entity_type: "T".to_string(), id: id.to_string() }
+    }
+
+    fn answered_row(request: &IoRequest) -> IoAnswer {
+        match request {
+            IoRequest::ReadRow { id, .. } => IoAnswer::Row(Ok(row(id))),
+            other => panic!("unexpected ask {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_ask_the_driver_answers_at_once_evaluates_the_step_once() {
+        let port = port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let evaluated = Cell::new(0);
+        let counter = Arc::clone(&asked);
+        let answer: Arc<NowFn> = Arc::new(move |request: &IoRequest| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some(answered_row(request))
+        });
+        let (found, end) = {
+            let _now = port.answer_now(answer);
+            port.run_step(Vec::new(), |port| {
+                evaluated.set(evaluated.get() + 1);
+                (port.find("T", "1"), port.find("T", "2"))
+            })
+        };
+        assert!(matches!(&found, (Ok(Some(_)), Ok(Some(_)))), "{found:?}");
+        assert_eq!((evaluated.get(), asked.load(Ordering::SeqCst)), (1, 2));
+        assert!(end.pending.is_empty() && end.diverged.is_none());
+        assert_eq!(end.journal.len(), 2, "each answered ask is journaled for a replay");
+    }
+
+    #[test]
+    fn control_an_ask_answered_later_parks_the_step_and_replays_it_once_per_answer() {
+        let port = port();
+        let evaluated = Cell::new(0);
+        let mut journal = Vec::new();
+        let found = loop {
+            evaluated.set(evaluated.get() + 1);
+            let (found, end) = port.run_step(journal, |port| (port.find("T", "1"), port.find("T", "2")));
+            if end.pending.is_empty() {
+                break found;
+            }
+            assert_eq!(end.pending.len(), 1, "an unkeyed ask is the step's one pending request");
+            journal = end.journal;
+            journal.push(Exchange::new(end.pending[0].clone(), answered_row(&end.pending[0])));
+        };
+        assert!(matches!(&found, (Ok(Some(_)), Ok(Some(_)))), "{found:?}");
+        assert_eq!(evaluated.get(), 3);
+    }
+
+    #[test]
+    fn an_ask_the_driver_cannot_answer_at_once_parks_the_step_after_the_ones_it_answered() {
+        let port = port();
+        let answer: Arc<NowFn> = Arc::new(|request: &IoRequest| (*request == read("1")).then(|| answered_row(request)));
+        let (_, end) = {
+            let _now = port.answer_now(answer);
+            port.run_step(Vec::new(), |port| (port.find("T", "1"), port.find("T", "2")))
+        };
+        assert_eq!(end.pending.as_slice(), &[read("2")]);
+        assert_eq!(end.journal.len(), 1);
+        let (found, replayed) = port.run_step(end.journal, |port| (port.find("T", "1"), port.find("T", "2")));
+        assert_eq!(replayed.pending.as_slice(), &[read("2")], "the answered ask replays from the journal, not the answerer");
+        assert!(found.1.is_err());
+    }
+
+    #[test]
+    fn an_answer_of_the_wrong_kind_is_not_taken_and_the_ask_parks() {
+        let port = port();
+        let answer: Arc<NowFn> = Arc::new(|_: &IoRequest| Some(IoAnswer::Clock(Ok(0))));
+        let (_, end) = {
+            let _now = port.answer_now(answer);
+            port.run_step(Vec::new(), |port| port.find("T", "1"))
+        };
+        assert_eq!(end.pending.as_slice(), &[read("1")]);
+        assert!(end.journal.is_empty());
+    }
+
+    #[test]
+    fn an_answerer_is_gone_when_its_guard_drops() {
+        let port = port();
+        let answer: Arc<NowFn> = Arc::new(|request: &IoRequest| Some(answered_row(request)));
+        drop(port.answer_now(answer));
+        let (_, end) = port.run_step(Vec::new(), |port| port.find("T", "1"));
+        assert_eq!(end.pending.as_slice(), &[read("1")]);
+    }
+
+    #[test]
+    fn an_ask_that_can_start_a_dispatch_is_never_given_to_the_answerer_and_parks_without_deadlock() {
+        let port = Arc::new(port());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        let answer: Arc<NowFn> = Arc::new(move |_: &IoRequest| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Some(IoAnswer::CredentialModeRead(Err("never asked".to_string())))
+        });
+        let (done, wait) = std::sync::mpsc::channel();
+        let stepping = Arc::clone(&port);
+        std::thread::spawn(move || {
+            let _now = stepping.answer_now(answer);
+            let (_, end) = stepping.run_step(Vec::new(), |step| step.ask(|| IoRequest::CredentialModeRead));
+            let _ = done.send(end.pending.len());
+        });
+        assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(10)).expect("the step finished"), 1);
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    fn configured_clock() -> crate::config::DispatchClock {
+        Arc::new(|| 1_234_567.0)
+    }
+
+    #[test]
+    fn a_clock_ask_is_answered_from_the_kernels_clock_by_both_answerers() {
+        let clock = configured_clock();
+        let kernel_side = port().with_clock(Some(clock.clone())).answer_here(&IoRequest::Clock);
+        let host_side = BlockingHost { source: &HostAnswered, service: None, substrate: None }.answer_at(Some(&clock), &IoRequest::Clock);
+        assert!(matches!(kernel_side, IoAnswer::Clock(Ok(1_234_567))), "{kernel_side:?}");
+        assert!(matches!(host_side, IoAnswer::Clock(Ok(1_234_567))), "{host_side:?}");
+    }
+
+    #[test]
+    fn a_random_ask_is_answered_by_the_kernel_as_a_blocking_host_answers_it() {
+        let ask = IoRequest::Random { bytes: 16 };
+        let kernel_side = port().answer_here(&ask);
+        let host_side = BlockingHost { source: &HostAnswered, service: None, substrate: None }.answer(&ask);
+        assert!(matches!(&kernel_side, IoAnswer::Random(Ok(bytes)) if bytes.expose().len() == 16), "{kernel_side:?}");
+        assert!(matches!(&host_side, IoAnswer::Random(Ok(bytes)) if bytes.expose().len() == 16), "{host_side:?}");
+    }
+
+    #[test]
+    fn a_missing_service_handler_is_refused_with_one_message_by_both_answerers() {
+        let call = IoRequest::CallService {
+            service: "registry".to_string(),
+            method: "publish".to_string(),
+            args: Value::Null,
+            key: None,
+            caller: None,
+            site: None,
+        };
+        let kernel_side = port().answer_here(&call);
+        let host_side = BlockingHost { source: &HostAnswered, service: None, substrate: None }.answer(&call);
+        let expected = "Integration not configured: registry.publish".to_string();
+        assert!(matches!(&kernel_side, IoAnswer::Service(Err(message)) if *message == expected), "{kernel_side:?}");
+        assert!(matches!(&host_side, IoAnswer::Service(Err(message)) if *message == expected), "{host_side:?}");
+    }
+
+    #[test]
+    fn cancelling_a_call_with_no_service_handler_is_a_no_op_on_both_answerers() {
+        let cancel = IoRequest::CancelCall { key: "k".to_string() };
+        let kernel_side = port().answer_here(&cancel);
+        let host_side = BlockingHost { source: &HostAnswered, service: None, substrate: None }.answer(&cancel);
+        assert!(matches!(kernel_side, IoAnswer::Cancelled(Ok(()))), "{kernel_side:?}");
+        assert!(matches!(host_side, IoAnswer::Cancelled(Ok(()))), "{host_side:?}");
+    }
+
+    #[test]
+    fn a_substrate_ask_with_no_host_is_refused_with_one_failure_by_both_answerers() {
+        let ask = IoRequest::Substrate { op: "program/read".to_string(), args: Vec::new(), key: None, site: None, asker: Default::default() };
+        let kernel_side = port().answer_here(&ask);
+        let host_side = BlockingHost { source: &HostAnswered, service: None, substrate: None }.answer(&ask);
+        let expected = super::super::hosts::unprovided(&ask).substrate_failure();
+        assert!(matches!(&kernel_side, IoAnswer::Substrate(Err(failure)) if failure.message == expected.message && failure.errors == expected.errors), "{kernel_side:?}");
+        assert!(matches!(&host_side, IoAnswer::Substrate(Err(failure)) if failure.message == expected.message && failure.errors == expected.errors), "{host_side:?}");
+    }
+
+    fn typed_kernel() -> crate::kernel::RuntimeKernel {
+        let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
+            "name": "Shapes",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "T", "persistence": "persistent", "collection": "ts",
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "traits": []
+            }]
+        })))
+        .unwrap();
+        let kernel = crate::kernel::RuntimeKernel::new(
+            orbital_core_base::effect_types::RuntimeEnvironment::Server,
+            Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            Default::default(),
+        );
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn found_through_answer_now(kernel: &crate::kernel::RuntimeKernel, row: Value) -> Result<Option<Arc<Value>>, String> {
+        let answer: Arc<NowFn> = Arc::new(move |_: &IoRequest| Some(IoAnswer::Row(Ok(row.clone()))));
+        let _now = kernel.answer_now(answer);
+        kernel.step_find("T", "1")
+    }
+
+    #[test]
+    fn an_answer_given_at_the_ask_point_is_refused_when_its_row_misfits_exactly_as_a_resumed_reply_is() {
+        let kernel = typed_kernel();
+        let misfit = from_json_value::<Value>(&(serde_json::json!({ "id": "1", "n": "not a number" }))).unwrap();
+        let resumed = match kernel.checked_answer(&read("1"), IoAnswer::Row(Ok(misfit.clone()))) {
+            IoAnswer::Row(Err(message)) => message,
+            other => panic!("a misfit row was not refused: {other:?}"),
+        };
+        assert_eq!(found_through_answer_now(&kernel, misfit), Err(resumed));
+    }
+
+    #[test]
+    fn control_a_fitting_row_given_at_the_ask_point_passes() {
+        let kernel = typed_kernel();
+        let fitting = from_json_value::<Value>(&(serde_json::json!({ "id": "1", "n": 3 }))).unwrap();
+        assert!(matches!(found_through_answer_now(&kernel, fitting), Ok(Some(_))));
     }
 }

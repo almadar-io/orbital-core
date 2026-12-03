@@ -1,44 +1,342 @@
-//! Driving a run straight through or resumably, and the seeds a store driver answers.
+//! Driving a run, and the seeds a store driver answers.
 
 use super::*;
+use crate::kernel::owners::ChildWait;
 
 impl RuntimeKernel {
-    /// Run every unit with the host's handlers answering at the I/O point: no suspension, no replay.
-    pub(super) fn run_straight_through(&self, mut run: DispatchRun) -> Result<DispatchOutcomes, KernelError> {
-        let _cost = self.observed_cost_scope();
-        loop {
-            match self.unit(&mut run) {
-                Ok(Flow::More) => {}
-                Ok(Flow::Done) => {
-                    self.observe_dispatch(&run, None);
-                    self.rearm_deadlines(&run.outcomes, run.program);
-                    return Ok(std::mem::take(&mut run.outcomes));
+    /// The kernel a host's entry is sent to: this one when it is behind the `Arc` of [`RuntimeKernel::shared`] and no host
+    /// drives it.
+    pub(crate) fn entry_program(&self) -> Option<Arc<RuntimeKernel>> {
+        self.here_program()
+    }
+
+    pub(in crate::kernel) fn run_entry<R: Send + 'static>(
+        &self,
+        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
+    ) -> Result<R, KernelError> {
+        self.turn_here().run_entry(body)
+    }
+
+    /// Run the dispatch `start` begins to its end on this thread, in place: only a dispatch nested in a run of its own
+    /// owner comes here. The kernel answers its asks itself, at the ask point where it can (a row, `os`, a plain service
+    /// call: answered and journaled, so the step is evaluated once) and between steps for the rest. It never parks on a
+    /// call or yields its turn.
+    pub(in crate::kernel) fn run_nested(
+        &self,
+        run: crate::kernel::owners::NestedRun,
+        start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let _nested = self.nest(&run);
+        let _now = self.answer_kernel_now();
+        let _in_place = crate::kernel::scheduler::TurnBudget::off();
+        let started = start().map_err(Self::kernel_error)?;
+        crate::resumable::drive_blocking(self, started, &|request| self.io.answer_here(request)).map_err(Self::kernel_error)
+    }
+
+    fn kernel_error(error: DispatchError) -> KernelError {
+        error.into_kernel()
+    }
+
+
+
+    fn runs_children(c: &DispatchContinuation) -> bool {
+        c.store.is_none() && !c.children.is_empty()
+    }
+
+
+    /// A child kept, finished, until its earlier siblings have given their outcomes: no child run is isolated else.
+    fn finished_child(c: &DispatchContinuation) -> bool {
+        c.run.isolated && c.store.is_none() && c.children.is_empty()
+    }
+
+    /// Whether driving `c` now goes on: the store call or the call to another owner it is parked on has its reply; a run
+    /// of children (EXEC-CONC-1a) goes on once any child does; a finished child never does.
+    pub(crate) fn parked_reply_ready(c: &DispatchContinuation) -> bool {
+        if Self::finished_child(c) {
+            return false;
+        }
+        if Self::runs_children(c) {
+            return c.children.iter().any(Self::parked_reply_ready);
+        }
+        c.reply_ready() && c.parked_on_owner_call().is_none_or(|slot| slot.ready())
+    }
+
+    /// Whether `c` is a run of children every one of which is parked, on its store call, its call to another owner or
+    /// its own children, whether or not the reply has landed (P-058 L7); a child that yielded is not parked.
+    pub(crate) fn parked_on_children(c: &DispatchContinuation) -> bool {
+        Self::runs_children(c) && c.children.iter().all(Self::child_parked)
+    }
+
+    fn child_parked(c: &DispatchContinuation) -> bool {
+        if Self::finished_child(c) {
+            return true;
+        }
+        if Self::runs_children(c) {
+            return Self::parked_on_children(c);
+        }
+        c.parked_on_call().is_some() || c.parked_on_owner_call().is_some()
+    }
+
+    /// The replies the children of `c` are parked on, landed or not, when every one is ([`Self::parked_on_children`]);
+    /// none otherwise.
+    pub(crate) fn child_waits(c: &DispatchContinuation) -> Vec<ChildWait> {
+        let mut waits = Vec::new();
+        if Self::parked_on_children(c) {
+            Self::collect_child_waits(c, &mut waits);
+        }
+        waits
+    }
+
+    fn collect_child_waits(c: &DispatchContinuation, waits: &mut Vec<ChildWait>) {
+        if Self::runs_children(c) {
+            for child in &c.children {
+                Self::collect_child_waits(child, waits);
+            }
+            return;
+        }
+        if let Some(call) = c.parked_on_call() {
+            waits.push(ChildWait::Store(call.clone()));
+        }
+        if let Some(slot) = c.parked_on_owner_call() {
+            waits.push(ChildWait::Owner(Arc::clone(slot)));
+        }
+    }
+
+    /// Run `wake` once, when the first of `waits` has its reply: registered once on each.
+    pub(crate) fn when_a_child_ready(waits: &[ChildWait], wake: crate::kernel::store_park::Wake) {
+        let shared = Arc::new(orbital_core_base::sync::Mutex::new(Some(wake)));
+        for wait in waits {
+            let once = Arc::clone(&shared);
+            let wake: crate::kernel::store_park::Wake = Box::new(move || {
+                let wake = once.lock().take();
+                if let Some(wake) = wake {
+                    wake();
                 }
-                Err(fault) => {
-                    let error = fault.into_kernel();
-                    self.observe_dispatch(&run, Some(error.to_string()));
-                    return Err(error);
-                }
+            });
+            match wait {
+                ChildWait::Store(call) => call.when_ready(wake),
+                ChildWait::Owner(slot) => slot.when_ready(wake),
             }
         }
+    }
+
+    /// Wait until the first of `waits` has its reply, for a drive no turn can park (EXEC-CONC-2): the calling-thread
+    /// scheduler runs what is runnable meanwhile, a host's thread blocks, and a scheduler thread's drive is refused.
+    pub(crate) fn wait_for_a_child(&self, waits: &[ChildWait]) -> Result<(), KernelError> {
+        let ready = || {
+            waits.iter().any(|wait| match wait {
+                ChildWait::Store(call) => call.ready(),
+                ChildWait::Owner(slot) => slot.ready(),
+            })
+        };
+        let block = || {
+            let woken = Arc::new((orbital_core_base::sync::Mutex::new(false), orbital_core_base::sync::Condvar::new()));
+            let signal = Arc::clone(&woken);
+            Self::when_a_child_ready(
+                waits,
+                Box::new(move || {
+                    *signal.0.lock() = true;
+                    signal.1.notify_all();
+                }),
+            );
+            let mut ready = woken.0.lock();
+            while !*ready {
+                woken.1.wait(&mut ready);
+            }
+        };
+        crate::kernel::owners::OwnerPool::wait_in_place(self.owners.get().map(|pool| &**pool), "a run's wait on its children", ready, block)
+    }
+
+    /// Every registered seed not yet landed, each under a fresh ask key: a run writes them before its first step,
+    /// even while another run's leg for one awaits the host (seeds are creates; `duplicate-id` is their no-op).
+    /// A failed ensure is not registered any more: its entity's writes answer the recorded failure until the program registers again.
+    pub(crate) fn pending_store_seeds(&self) -> std::collections::VecDeque<(String, StoreAsk)> {
+        self.store_seeds
+            .lock()
+            .iter()
+            .map(|ask| {
+                (
+                    ask.key.clone(),
+                    StoreAsk {
+                        key: self.io.next_store_key(),
+                        ..ask.clone()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The leg of `ask`, whose driver's first pass is handed to the ask's frame mailbox, or kept to run here
+    /// ([`RuntimeKernel::send_driver_pass`]).
+    pub(crate) fn store_leg(&self, ask: StoreAsk, driver: DispatchContinuation, seed: Option<String>, call: crate::kernel::store_park::StoreCall) -> StoreLeg {
+        // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
+        driver.run.context.carry_detached();
+        match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone() }) {
+            Ok(()) => StoreLeg { ask, driver: None, seed, call, frame: None },
+            Err((pass, frame)) => StoreLeg { ask, driver: Some(pass.driver), seed, call, frame },
+        }
+    }
+
+
+    pub(crate) fn seed_landed(&self, ask: &StoreAsk, answer: &IoAnswer, origin: &str) {
+        if let Some(ensure) = &ask.ensure {
+            match answer {
+                IoAnswer::Wrote(Err(message)) => {
+                    tracing::warn!(driver = %ask.driver, entity = %ensure.entity_type, %message, "kernel: store indexes not ensured");
+                    self.io.set_index_failure(
+                        &ensure.entity_type,
+                        Some(format!(
+                            "store driver {} could not ensure the indexes of {}: {message}",
+                            ask.driver, ensure.entity_type
+                        )),
+                    );
+                }
+                _ => self.io.set_index_failure(&ensure.entity_type, None),
+            }
+        } else {
+            Self::report_seed(ask, answer);
+        }
+        self.store_seeds
+            .lock()
+            .retain(|registered| registered.key != origin);
+    }
+
+
+    /// A seed row the driver did not create is logged; a row already present (`duplicate-id`) is the seed's no-op.
+    pub(super) fn report_seed(ask: &StoreAsk, answer: &IoAnswer) {
+        match answer {
+            IoAnswer::Wrote(Ok(outcomes)) => {
+                for outcome in outcomes {
+                    if !matches!(
+                        outcome,
+                        RowWriteOutcome::Created { .. } | RowWriteOutcome::DuplicateId
+                    ) {
+                        tracing::warn!(driver = %ask.driver, key = %ask.key, ?outcome, "kernel: store seed row not created");
+                    }
+                }
+            }
+            other => {
+                tracing::warn!(driver = %ask.driver, key = %ask.key, answer = ?other, "kernel: store seed failed")
+            }
+        }
+    }
+
+    pub(crate) fn store_failed(ask: &StoreAsk, message: String) -> IoAnswer {
+        crate::store_driver::failed_answer(&ask.request, message).unwrap_or_else(|| {
+            IoAnswer::Wrote(Err(format!("store driver {}: not a row ask", ask.driver)))
+        })
+    }
+
+
+    /// `Wrote(Ok)` when the driver confirmed the ensure, else `Wrote(Err)` with its message.
+    pub(super) fn ensure_reply(ask: &StoreAsk, outcomes: &DispatchOutcomes) -> IoAnswer {
+        use crate::store_driver::*;
+        let reply = outcomes
+            .iter()
+            .flat_map(|(_, r)| r.effect_results.iter())
+            .find_map(|er| match &er.effect {
+                Effect::Emit { event, payload }
+                    if [ROWS_INDEXES_ENSURED, STORE_FAILED].contains(&event.as_str())
+                        && reply_key(payload) == Some(ask.key.as_str()) =>
+                {
+                    Some((event.as_str(), payload))
+                }
+                _ => None,
+            });
+        match reply {
+            Some((ROWS_INDEXES_ENSURED, _)) => IoAnswer::Wrote(Ok(Vec::new())),
+            Some((_, payload)) => IoAnswer::Wrote(Err(payload
+                .as_object()
+                .and_then(|o| o.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("the driver failed without a message")
+                .to_string())),
+            None => IoAnswer::Wrote(Err(format!("the driver sent no reply for ask {}", ask.key))),
+        }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Run the dispatch `start` begins to its end for a host's thread: a message to the program's mailbox, run in turns
+    /// bounded at [`crate::kernel::owners::UNITS_PER_TURN`] units by the calling-thread scheduler while this thread drains
+    /// until the reply lands; the kernel answers its asks itself. Only an entry that runs where it is (nested in a run, on
+    /// the seam, running a step on this kernel) is [`Self::run_nested`]. A kernel a host's own threads serve takes the same send and
+    /// waits on the reply.
+    pub(in crate::kernel) fn run_here(
+        &self,
+        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let (program, here) = match self.entry_program() {
+            Some(program) => (program, true),
+            None => match self.host_served_program() {
+                Some(program) => (program, false),
+                None => return self.run_nested(self.nested_run()?, || start(self)),
+            },
+        };
+        let sent: crate::kernel::viewer_dispatch::DispatchStart = {
+            let program = Arc::clone(&program);
+            let asked_at = *self.scratch().dispatch_now.read();
+            Box::new(move |entered| {
+                let entered = entered.on(&program);
+                let _stamp = asked_at.map(|now| entered.hold_stamp(now));
+                start(&entered)
+            })
+        };
+        match self.on(&program).send_guest_dispatch(crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, None, sent), false) {
+            Ok(reply) if here => program.await_entry(reply).map_err(RuntimeKernel::kernel_error),
+            Ok(reply) => program.await_served_entry(reply).map_err(RuntimeKernel::kernel_error),
+            Err(dispatch) => {
+                let start = dispatch.into_start();
+                self.run_nested(self.nested_run()?, || start(self))
+            }
+        }
+    }
+
+    /// Run `body`, one step of the program that ends with its value, as a message of the program's mailbox like
+    /// [`Self::run_here`] and give that value back: a process event, a tick, the first or last part of a client leg.
+    pub(in crate::kernel) fn run_entry<R: Send + 'static>(
+        &self,
+        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
+    ) -> Result<R, KernelError> {
+        let slot: Arc<std::sync::Mutex<Option<R>>> = Arc::default();
+        let put = Arc::clone(&slot);
+        self.run_here(move |kernel| {
+            let value = body(kernel)?;
+            *put.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+            Ok(Progress::Done(Vec::new()))
+        })?;
+        let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
     }
 
     /// Run units until the dispatch is done or one needs an answer the journal lacks.
     pub(crate) fn drive_resumable(
         &self,
+        c: DispatchContinuation,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.drive_resumable_in(c, false)
+    }
+
+    /// [`Self::drive_resumable`] for a run that is a `child` of EXEC-CONC-1a (P-058 L7): a unit of it that calls another
+    /// owner sends the call and parks the child on it, whatever its drive may do, so its siblings go on meanwhile.
+    fn drive_resumable_in(
+        &self,
         mut c: DispatchContinuation,
+        child: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let _dispatch = c.run.span.clone().entered();
+        let _context = self.enter_context(&c.run.context);
         let _cost = self.observed_cost_scope();
+        let parks = self.calls_park_here();
         loop {
             // A store ask the program seed made is answered in the program session too (EXEC-DIST-9).
             let seed_program = c.run.seed.as_ref().is_some_and(|seed| seed.program);
-            let asker = if seed_program { self.asking_session() } else { None };
+            let asker = if seed_program { c.run.context.viewer() } else { None };
             let _program = (c.run.program || seed_program).then(|| self.enter_program_session());
             let _asker = (c.run.program || seed_program).then(|| self.enter_asker(asker));
             let _seam = c.run.program.then(|| self.enter_store_seam());
             let _program_step = (c.run.program || c.run.seed.as_ref().is_some_and(|seed| seed.program))
-                .then(crate::effects::executor::ProgramStepScope::enter);
+                .then(|| self.enter_program_step(true));
             // A store ask the asker's seed made is answered in that viewer's session (EXEC-DIST-9).
             let _for_asker = c
                 .run
@@ -47,12 +345,23 @@ impl RuntimeKernel {
                 .is_some_and(|seed| seed.for_asker)
                 .then(|| c.run.asker_deliveries.as_ref().map(|held| self.enter_session(&held.asker)))
                 .flatten();
-            // The store seam's own work (a driver's completions) writes no seeds: an ensure's I/O would send another ensure.
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-            let store_seam = crate::kernel::mount_barrier::thread_lineage().is_some_and(|lineage| lineage.store_ask().is_some());
-            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-            let store_seam = false;
-            let seeds = c.seeds.get_or_insert_with(|| if store_seam { Default::default() } else { self.pending_store_seeds() });
+            #[cfg(feature = "wire-drivers")]
+            if let Some(leg) = c.socket.take() {
+                match self.drive_socket_leg(*leg) {
+                    crate::kernel::tls_sockets::LegStep::Ask(leg, request) => {
+                        let mut asks = crate::resumable::Asks::new();
+                        asks.push(request);
+                        c.pending = number_requests(&mut c.next_id, asks);
+                        c.socket = Some(Box::new(leg));
+                        let requests = c.pending.clone();
+                        return Ok(Progress::Await { continuation: c, requests });
+                    }
+                    crate::kernel::tls_sockets::LegStep::Done(exchange) => c.journal.push(exchange),
+                }
+            }
+            // A store driver's own work writes no seeds: an ensure's I/O would send another ensure (EXEC-STORE-4).
+            let driver_work = c.seeds.is_none() && c.run.first_trait().and_then(|t| self.orbital_of_trait(t)).is_some_and(|orbital| self.io.is_store_driver(&orbital));
+            let seeds = c.seeds.get_or_insert_with(|| if driver_work { Default::default() } else { self.pending_store_seeds() });
             if c.store.is_none() {
                 if let Some((origin, ask)) = seeds.pop_front() {
                     c.store = self.seed_leg_for(origin, ask);
@@ -65,24 +374,21 @@ impl RuntimeKernel {
                     }
                 }
                 if !c.children.is_empty() {
-                    let ready = match c.children.iter().position(DispatchContinuation::reply_ready) {
-                        Some(ready) => ready,
-                        None if !c.child_waited => {
-                            c.child_waited = true;
-                            return Ok(Progress::Await { continuation: c, requests: Vec::new() });
-                        }
-                        None => 0,
+                    let Some(ready) = c.children.iter().position(RuntimeKernel::parked_reply_ready) else {
+                        return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                     };
-                    c.child_waited = false;
-                    let child = c.children.remove(ready).expect("a child at the ready index");
-                    match self.drive_resumable(child) {
+                    let next = c.children.remove(ready).expect("a child at the ready index");
+                    let id = next.dispatch_id();
+                    let driven = self.drive_resumable_in(next, true);
+                    match driven {
                         Err(error) => {
                             self.observe_dispatch(&c.run, Some(error.to_string()));
                             return Err(error);
                         }
-                        Ok(Progress::Done(outcomes)) => c.run.outcomes.extend(outcomes),
-                        Ok(Progress::Await { continuation, requests }) if requests.is_empty() && continuation.parked_on_reply().is_some() => {
-                            c.children.push_back(continuation)
+                        Ok(Progress::Done(outcomes)) => self.finish_child(&mut c, id, outcomes),
+                        Ok(Progress::Await { continuation, requests }) if requests.is_empty() && RuntimeKernel::child_parked(&continuation) => {
+                            let at = c.children.iter().position(RuntimeKernel::finished_child).unwrap_or(c.children.len());
+                            c.children.insert(at, continuation);
                         }
                         Ok(Progress::Await { continuation, requests }) => {
                             c.pending = requests.clone();
@@ -94,110 +400,91 @@ impl RuntimeKernel {
                 }
             }
             if let Some(leg) = c.store.take() {
-                let StoreLeg { ask, driver, seed, wait } = *leg;
-                if let Some(key) = wait.shared_key() {
-                    tracing::debug!(ask = %ask.key, shared = %key, ready = wait.ready(), "store-leg: follower driven");
-                    if !wait.ready() {
-                        if wait.park_follower() {
-                            c.store = Some(Box::new(StoreLeg { ask, driver, seed, wait }));
-                            return Ok(Progress::Await { continuation: c, requests: Vec::new() });
-                        }
-                        c.store = self.own_store_leg(ask, &mut c.journal);
-                        continue;
-                    }
-                    let shared = StoreAsk { key: key.to_string(), ..ask.clone() };
-                    let answer = self.store_reply(&shared, &wait.take_reply().unwrap_or_default());
-                    c.journal.push(Exchange::new(ask.request, answer));
-                    continue;
-                }
-                let outcomes = match driver {
-                    None => {
-                        let reply = wait.take_reply();
-                        tracing::debug!(ask = %ask.key, has_reply = reply.is_some(), open_work = wait.has_open_work(), "store-leg: resumed after its driver's work");
-                        reply.unwrap_or_default()
-                    }
-                    Some(driver) => {
-                        let driven = {
-                            let _leg = wait.enter();
-                            self.drive_resumable(driver)
-                        };
-                        match driven {
-                            Err(error) => {
+                let StoreLeg { ask, driver, seed, call, frame } = *leg;
+                let reply = match driver {
+                    None => match call.reply() {
+                        Some(reply) => {
+                            if let Some(error) = crate::kernel::store_park::driver_failure(&reply) {
+                                self.end_store_frame(call.key());
                                 self.observe_dispatch(&c.run, Some(error.to_string()));
                                 return Err(error);
                             }
-                            Ok(Progress::Await { continuation, requests }) => {
-                                c.pending = requests.clone();
-                                c.store = Some(Box::new(StoreLeg { ask, driver: Some(continuation), seed, wait }));
-                                return Ok(Progress::Await { continuation: c, requests });
-                            }
-                            Ok(Progress::Done(outcomes)) => {
-                                tracing::debug!(ask = %ask.key, open_work = wait.has_open_work(), replied = super::store_park::carries_reply(&ask.key, &outcomes), "store-leg: driver run done");
-                                if wait.has_open_work() && !super::store_park::carries_reply(&ask.key, &outcomes) {
-                                    c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, wait }));
-                                    return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                            reply
+                        }
+                        None => {
+                            c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame: None }));
+                            return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                        }
+                    },
+                    Some(driver) => match self.drive_resumable(driver) {
+                        Err(error) => {
+                            self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                            self.end_store_frame(call.key());
+                            self.observe_dispatch(&c.run, Some(error.to_string()));
+                            return Err(error);
+                        }
+                        Ok(Progress::Await { continuation, requests }) => {
+                            c.pending = requests.clone();
+                            c.store = Some(Box::new(StoreLeg { ask, driver: Some(continuation), seed, call, frame }));
+                            return Ok(Progress::Await { continuation: c, requests });
+                        }
+                        Ok(Progress::Done(outcomes)) => {
+                            let replied = super::store_park::carries_reply(call.key(), &outcomes);
+                            tracing::debug!(ask = %ask.key, replied, "store-call: driver run done");
+                            if replied {
+                                self.store_calls.land(call.key(), &outcomes);
+                                Ok(outcomes)
+                            } else {
+                                self.store_calls.park(&call);
+                                drop(frame);
+                                match call.reply() {
+                                    Some(reply) => reply,
+                                    None => {
+                                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame: None }));
+                                        return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                                    }
                                 }
-                                outcomes
                             }
                         }
-                    }
+                    },
                 };
-                wait.landed(&outcomes);
-                let answer = self.store_reply(&ask, &outcomes);
+                let answered = StoreAsk { key: call.key().to_string(), ..ask.clone() };
+                let answer = match reply {
+                    Ok(outcomes) => self.store_reply(&answered, &outcomes),
+                    Err(ended) => self.store_ended(&answered, ended.to_string()),
+                };
                 if let Some(origin) = seed {
                     self.seed_landed(&ask, &answer, &origin);
                     continue;
                 }
                 c.journal.push(Exchange::new(ask.request, answer));
             }
-            *self.suspended_commit.write() = None;
-            // The step committed its transition when it suspended: it replays from the state it left, and a state
-            // another dispatch moved the trait to meanwhile stands once the replay is done.
-            let replay = c.run.provisional.take().map(|p| {
-                let moved = self.rewind_provisional(&p);
-                (p, moved)
-            });
+            // The step committed its transition when it suspended: the replay takes the state it left from this slot
+            // while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256).
+            let outer_commit = std::mem::replace(&mut *self.scratch().suspended_commit.write(), c.run.provisional.take().and_then(|p| p.reach()));
             let journal = std::mem::take(&mut c.journal);
-            #[cfg(feature = "wire-drivers")]
-            self.tls_begin_pass();
-            let (result, end) =
+            let asker = crate::resumable::Asker::new(self.asking_session());
+            let (result, mut end) =
                 self.io
-                    .run_step_reading(journal, std::mem::take(&mut c.reads), || {
-                        self.unit(&mut c.run)
+                    .run_step_as(journal, std::mem::take(&mut c.reads), asker, |io| {
+                        let _unit = crate::kernel::scheduler::TurnBudget::off();
+                        self.unit(&mut c.run, parks, child, io)
                     });
-            let pass_committed = end.pending.is_empty() && end.store_asks.is_empty() && end.diverged.is_none();
-            #[cfg(feature = "wire-drivers")]
-            self.tls_end_pass(pass_committed);
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-            if pass_committed {
-                crate::kernel::mount_barrier::release_held();
-            }
-            let committed = self.suspended_commit.write().take();
+            let committed = std::mem::replace(&mut *self.scratch().suspended_commit.write(), outer_commit);
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
-            match replay {
-                Some((p, Some(moved))) => {
-                    self.set_held_state(&p.trait_name, &p.entity_id, moved);
-                    if suspended {
-                        c.run.provisional = Some(committed.map(Box::new).unwrap_or(p));
-                    }
-                }
-                Some((p, None)) if suspended => match committed {
-                    Some(again) => c.run.provisional = Some(Box::new(again)),
-                    None => {
-                        // Suspended before reaching its transition again: hold the state it had entered.
-                        let mut entered = p.from.clone();
-                        entered.transition_to(&p.to);
-                        self.set_held_state(&p.trait_name, &p.entity_id, entered);
-                        c.run.provisional = Some(p);
-                    }
-                },
-                _ if suspended => c.run.provisional = committed.map(Box::new),
-                _ => {}
+            match committed {
+                Some(commit) if suspended => c.run.provisional = Some(Box::new(self.park_commit(commit))),
+                Some(unreached) => self.return_unmoved(&unreached),
+                None => {}
             }
             c.reads = end.reads;
             if let Some(diverged) = end.diverged {
                 self.observe_dispatch(&c.run, Some(diverged.to_string()));
                 return Err(DispatchError::Resume(diverged));
+            }
+            if !suspended {
+                c.journal = std::mem::take(&mut end.journal);
+                c.journal.clear();
             }
             if suspended {
                 if result.is_ok() {
@@ -209,28 +496,29 @@ impl RuntimeKernel {
                 }
                 c.journal = end.journal;
                 if let Some(ask) = end.store_asks.into_iter().next() {
-                    let wait = self.shared_reads.wait_for(&ask);
-                    if wait.shared_key().is_some() {
-                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed: None, wait }));
+                    let call = self.store_calls.call_for(&ask);
+                    if call.follows() {
+                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed: None, call, frame: None }));
                         continue;
                     }
                     match self.store_driver_run(&ask) {
-                        Ok(driver) => {
-                            c.store = Some(Box::new(StoreLeg {
-                                ask,
-                                driver: Some(driver),
-                                seed: None,
-                                wait,
-                            }))
-                        }
+                        Ok(driver) => c.store = Some(Box::new(self.store_leg(ask, driver, None, call))),
                         Err(message) => {
-                            let answer = Self::store_failed(&ask, message);
+                            self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                            let answer = RuntimeKernel::store_failed(&ask, message);
                             c.journal.push(Exchange::new(ask.request, answer));
                         }
                     }
                     continue;
                 }
-                c.pending = number_requests(&mut c.next_id, end.pending);
+                #[allow(unused_mut)]
+                let mut pending = end.pending;
+                #[cfg(feature = "wire-drivers")]
+                if let Some(leg) = self.socket_leg(&mut pending, end.socket_call) {
+                    c.socket = Some(Box::new(leg));
+                    continue;
+                }
+                c.pending = number_requests(&mut c.next_id, pending);
                 tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, asks = c.pending.len(), "parked on host asks");
                 let requests = c.pending.clone();
                 return Ok(Progress::Await {
@@ -239,17 +527,29 @@ impl RuntimeKernel {
                 });
             }
             match result {
+                // A scheduler turn that spent its budget ends at this unit boundary; the dispatch goes on as its owner's
+                // next turn, its worklist, visits and memory in the continuation (P5-1b).
+                Ok(Flow::More) if crate::kernel::scheduler::spend_unit() => {
+                    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                    self.schedule_note("turn-yield");
+                    return Ok(Progress::Await { continuation: c, requests: Vec::new() });
+                }
                 Ok(Flow::More) => {}
+                // The unit sent its delivery to another owner and parks until the reply, which its next unit applies (P5-4).
+                Err(Fault::Suspended) if c.run.parked_owner_call().is_some() => {
+                    let requests = c.run.parked_owner_call().map(|slot| self.callee_requests(slot)).unwrap_or_default();
+                    return Ok(Progress::Await { continuation: c, requests });
+                }
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
-                    self.rearm_deadlines(&c.run.outcomes, c.run.program);
-                    self.shared_reads.offer_reply(&c.run.outcomes);
+                    self.rearm_deadlines(&c.run.outcomes);
+                    self.store_calls.offer(&c.run.outcomes);
                     return Ok(Progress::Done(std::mem::take(&mut c.run.outcomes)));
                 }
                 Err(fault) => {
-                    let error = fault.into_kernel();
+                    let error = fault.into_dispatch();
                     self.observe_dispatch(&c.run, Some(error.to_string()));
-                    return Err(DispatchError::Kernel(error));
+                    return Err(error);
                 }
             }
         }
@@ -283,7 +583,7 @@ impl RuntimeKernel {
             let mut child_run = self.run_of(Vec::new());
             child_run.locale = locale.clone();
             child_run.preamble = Some(Box::new(Preamble { row: row.clone(), deliveries }));
-            c.children.push_back(Self::continuation_of(child_run));
+            c.children.push_back(RuntimeKernel::continuation_of(child_run));
         }
     }
 
@@ -315,7 +615,7 @@ impl RuntimeKernel {
         for (_, plans) in groups {
             let mut child_run = self.run_of(plans);
             child_run.locale = locale.clone();
-            c.children.push_back(Self::continuation_of(child_run));
+            c.children.push_back(RuntimeKernel::continuation_of(child_run));
         }
     }
 
@@ -356,7 +656,7 @@ impl RuntimeKernel {
                     } else {
                         Value::Null
                     };
-                    match self.resolve_listen_key(key, &item.source_payload, user) {
+                    match self.resolve_listen_key(key, &item.trait_name, &item.source_payload, user) {
                         Ok(row) => Some(row),
                         Err(reason) => {
                             tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %item.trait_name, %reason, "keyed children: a row key did not resolve, one run");
@@ -391,35 +691,93 @@ impl RuntimeKernel {
             let mut child_run = self.run_of(Vec::new());
             child_run.locale = locale.clone();
             child_run.program_deliveries = items;
-            c.children.push_back(Self::continuation_of(child_run));
+            c.children.push_back(RuntimeKernel::continuation_of(child_run));
         }
         Ok(())
     }
 
-    /// Every registered seed not yet landed, each under a fresh ask key: a run writes them before its first step,
-    /// even while another run's leg for one awaits the host (seeds are creates; `duplicate-id` is their no-op).
-    /// A failed ensure is not registered any more: its entity's writes answer the recorded failure until the program registers again.
-    pub(crate) fn pending_store_seeds(&self) -> std::collections::VecDeque<(String, StoreAsk)> {
-        self.store_seeds
-            .lock()
-            .iter()
-            .map(|ask| {
-                (
-                    ask.key.clone(),
-                    StoreAsk {
-                        key: self.io.next_store_key(),
-                        ..ask.clone()
-                    },
-                )
-            })
-            .collect()
+    /// A child that ended gives its run its outcomes in the children's declared order, never in the order their replies
+    /// landed: a child's dispatch id is taken as it is made, so the order of the ids is the order the children were
+    /// declared in. One that ends before an earlier sibling is kept, finished, behind the live ones until that sibling
+    /// has given its own (P-058 L7).
+    fn finish_child(&self, c: &mut DispatchContinuation, id: u64, outcomes: DispatchOutcomes) {
+        if c.children.iter().any(|sibling| sibling.dispatch_id() < id) {
+            let held = DispatchRun {
+                trace_seeds: Vec::new(),
+                plans: VecDeque::new(),
+                preamble: None,
+                seed: None,
+                outcomes,
+                locale: None,
+                origin: Origin { seq: id, ..Origin::default() },
+                provisional: None,
+                program_deliveries: VecDeque::new(),
+                asker_deliveries: None,
+                program: false,
+                continues_program_step: false,
+                isolated: true,
+                span: tracing::Span::none(),
+                context: self.starting_context(),
+            };
+            c.children.push_back(RuntimeKernel::continuation_of(held));
+            return;
+        }
+        c.run.outcomes.extend(outcomes);
+        while let Some(at) = c.children.iter().enumerate().min_by_key(|(_, child)| child.dispatch_id()).map(|(at, _)| at).filter(|at| RuntimeKernel::finished_child(&c.children[*at])) {
+            if let Some(mut held) = c.children.remove(at) {
+                c.run.outcomes.extend(std::mem::take(&mut held.run.outcomes));
+            }
+        }
+    }
+
+    /// The first pass of a store ask's driver, run as its frame's message on the row kernel the frame's key chose, under
+    /// that kernel: driven to its end with the host's answers, then the call lands with the driver's reply, parks
+    /// on the work it booked, or fails.
+    pub(crate) fn run_driver_pass(&self, pass: crate::kernel::store_park::DriverPass, runner: &std::sync::Arc<dyn crate::kernel::owners::OwnerRunner>) {
+        let crate::kernel::store_park::DriverPass { driver, call } = pass;
+        match self.admit_entry().map_err(DispatchError::from).and_then(|()| self.drive_entry(driver)) {
+            Err(error) => self.finish_driver_pass(&call, Err(error)),
+            Ok(progress) => self.kernel().drive_store_pass(runner, progress, call),
+        }
+    }
+
+    /// A store ask's driver pass ended: the call lands with the driver's reply, parks on the work it booked, or fails.
+    pub(crate) fn finish_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, driven: Result<DispatchOutcomes, DispatchError>) {
+        match driven {
+            Err(error) => {
+                tracing::debug!(ask = %call.key(), error = %error, "store-call: driver run failed");
+                self.fail_driver_pass(call, crate::kernel::call::Down::Crashed(error.to_string()));
+            }
+            Ok(outcomes) => {
+                let replied = super::store_park::carries_reply(call.key(), &outcomes);
+                tracing::debug!(ask = %call.key(), replied, "store-call: driver run done");
+                if replied {
+                    self.store_calls.land(call.key(), &outcomes);
+                } else {
+                    self.store_calls.park(call);
+                }
+            }
+        }
+    }
+
+    /// A store ask's driver pass ended for `down` (it failed, crashed or was refused): the asker's dispatch fails with
+    /// it, its call ends and its frame ends.
+    pub(crate) fn fail_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, down: crate::kernel::call::Down) {
+        self.store_calls.fail_call(call.key(), &down);
+        self.end_store_frame(call.key());
+    }
+
+    /// A run with nothing to step, for a test that needs a driver pass it never drives.
+    #[cfg(test)]
+    pub(crate) fn idle_continuation(&self) -> DispatchContinuation {
+        RuntimeKernel::continuation_of(self.run_of(Vec::new()))
     }
 
     pub(crate) fn seed_leg_for(&self, origin: String, ask: StoreAsk) -> Option<Box<StoreLeg>> {
         match self.store_driver_run(&ask) {
             Ok(driver) => {
-                let wait = self.shared_reads.own(&ask.key);
-                Some(Box::new(StoreLeg { ask, driver: Some(driver), seed: Some(origin), wait }))
+                let call = self.store_calls.own(&ask);
+                Some(Box::new(self.store_leg(ask, driver, Some(origin), call)))
             }
             Err(message) => {
                 tracing::warn!(driver = %ask.driver, %message, "kernel: store seed not sent");
@@ -430,44 +788,6 @@ impl RuntimeKernel {
                     );
                     self.store_seeds.lock().retain(|registered| registered.key != origin);
                 }
-                None
-            }
-        }
-    }
-
-    pub(crate) fn seed_landed(&self, ask: &StoreAsk, answer: &IoAnswer, origin: &str) {
-        if let Some(ensure) = &ask.ensure {
-            match answer {
-                IoAnswer::Wrote(Err(message)) => {
-                    tracing::warn!(driver = %ask.driver, entity = %ensure.entity_type, %message, "kernel: store indexes not ensured");
-                    self.io.set_index_failure(
-                        &ensure.entity_type,
-                        Some(format!(
-                            "store driver {} could not ensure the indexes of {}: {message}",
-                            ask.driver, ensure.entity_type
-                        )),
-                    );
-                }
-                _ => self.io.set_index_failure(&ensure.entity_type, None),
-            }
-        } else {
-            Self::report_seed(ask, answer);
-        }
-        self.store_seeds
-            .lock()
-            .retain(|registered| registered.key != origin);
-    }
-
-    /// A follower whose shared read has not replied runs its own driver (an in-place dispatch cannot wait for it).
-    fn own_store_leg(&self, ask: StoreAsk, journal: &mut Vec<Exchange>) -> Option<Box<StoreLeg>> {
-        match self.store_driver_run(&ask) {
-            Ok(driver) => {
-                let wait = self.shared_reads.own(&ask.key);
-                Some(Box::new(StoreLeg { ask, driver: Some(driver), seed: None, wait }))
-            }
-            Err(message) => {
-                let answer = Self::store_failed(&ask, message);
-                journal.push(Exchange::new(ask.request, answer));
                 None
             }
         }
@@ -511,7 +831,7 @@ impl RuntimeKernel {
                 ask.driver, verb.event, handlers
             ));
         };
-        let mut driver = Self::continuation_of(self.run_of_dispatch(
+        let mut driver = RuntimeKernel::continuation_of(self.run_of_dispatch(
             target,
             Some(&ask.key),
             verb.event,
@@ -521,42 +841,17 @@ impl RuntimeKernel {
         ));
         driver.seeds = Some(Default::default());
         driver.run.program = true;
-        self.store_ask_frames.write().insert(ask.key.clone());
+        driver.run.context.with_own_scratch();
+        self.open_store_ask_frame(&ask.key, target);
         Ok(driver)
-    }
-
-    /// A seed row the driver did not create is logged; a row already present (`duplicate-id`) is the seed's no-op.
-    pub(super) fn report_seed(ask: &StoreAsk, answer: &IoAnswer) {
-        match answer {
-            IoAnswer::Wrote(Ok(outcomes)) => {
-                for outcome in outcomes {
-                    if !matches!(
-                        outcome,
-                        RowWriteOutcome::Created { .. } | RowWriteOutcome::DuplicateId
-                    ) {
-                        tracing::warn!(driver = %ask.driver, key = %ask.key, ?outcome, "kernel: store seed row not created");
-                    }
-                }
-            }
-            other => {
-                tracing::warn!(driver = %ask.driver, key = %ask.key, answer = ?other, "kernel: store seed failed")
-            }
-        }
-    }
-
-    pub(crate) fn store_failed(ask: &StoreAsk, message: String) -> IoAnswer {
-        crate::store_driver::failed_answer(&ask.request, message).unwrap_or_else(|| {
-            IoAnswer::Wrote(Err(format!("store driver {}: not a row ask", ask.driver)))
-        })
     }
 
     /// The answer the driver's keyed reply gives `ask`: a driver that sent none, or a malformed one, failed it.
     pub(crate) fn store_reply(&self, ask: &StoreAsk, outcomes: &DispatchOutcomes) -> IoAnswer {
         use crate::store_driver::*;
-        self.store_ask_frames.write().remove(&ask.key);
-        self.retire_store_ask(&ask.key);
+        self.end_store_frame(&ask.key);
         if ask.ensure.is_some() {
-            return Self::ensure_reply(ask, outcomes);
+            return RuntimeKernel::ensure_reply(ask, outcomes);
         }
         const REPLIES: [&str; 7] = [
             ROW_FOUND,
@@ -579,7 +874,7 @@ impl RuntimeKernel {
                 }
                 _ => None,
             });
-        let failed = |message: String| Self::store_failed(ask, message);
+        let failed = |message: String| RuntimeKernel::store_failed(ask, message);
         match reply {
             Some((event, payload)) => match answer_for(&ask.request, event, payload) {
                 Ok(answer) => self.checked_answer(&ask.request, answer),
@@ -592,30 +887,14 @@ impl RuntimeKernel {
         }
     }
 
-    /// `Wrote(Ok)` when the driver confirmed the ensure, else `Wrote(Err)` with its message.
-    pub(super) fn ensure_reply(ask: &StoreAsk, outcomes: &DispatchOutcomes) -> IoAnswer {
-        use crate::store_driver::*;
-        let reply = outcomes
-            .iter()
-            .flat_map(|(_, r)| r.effect_results.iter())
-            .find_map(|er| match &er.effect {
-                Effect::Emit { event, payload }
-                    if [ROWS_INDEXES_ENSURED, STORE_FAILED].contains(&event.as_str())
-                        && reply_key(payload) == Some(ask.key.as_str()) =>
-                {
-                    Some((event.as_str(), payload))
-                }
-                _ => None,
-            });
-        match reply {
-            Some((ROWS_INDEXES_ENSURED, _)) => IoAnswer::Wrote(Ok(Vec::new())),
-            Some((_, payload)) => IoAnswer::Wrote(Err(payload
-                .as_object()
-                .and_then(|o| o.get("message"))
-                .and_then(|m| m.as_str())
-                .unwrap_or("the driver failed without a message")
-                .to_string())),
-            None => IoAnswer::Wrote(Err(format!("the driver sent no reply for ask {}", ask.key))),
-        }
+    /// The answer to `ask` whose driver ended before it replied: its frame ends as an answered ask's does.
+    pub(crate) fn store_ended(&self, ask: &StoreAsk, ended: String) -> IoAnswer {
+        self.end_store_frame(&ask.key);
+        RuntimeKernel::store_failed(ask, ended)
+    }
+
+    /// The frame of store ask `key` ends: no step reads it as the ask's any more, and what it held goes (EXEC-STORE-4).
+    pub(crate) fn end_store_frame(&self, key: &str) {
+        self.exit_store_frame(key);
     }
 }

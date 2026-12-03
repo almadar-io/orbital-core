@@ -1917,6 +1917,14 @@ mod field_updates {
         orbital_core_eval::evaluator::context::BindingContextBuilder::new().user(v(json!({ "id": id, "role": role }))).build()
     }
 
+    fn role(role: orbital_core_eval::evaluator::context::StepRole) -> BindingContext {
+        orbital_core_eval::evaluator::context::BindingContextBuilder::new().step_role(role).build()
+    }
+
+    fn program_step() -> BindingContext {
+        role(orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() })
+    }
+
     fn update(patch: serde_json::Value) -> Effect {
         Effect::Persist {
             operation: PersistOperation::Update,
@@ -1970,8 +1978,7 @@ mod field_updates {
     #[test]
     fn a_program_step_writes_a_server_field_without_the_entity_update_and_a_mixed_write_still_meets_it() {
         let (executor, store) = executor(true);
-        let _step = crate::effects::executor::ProgramStepScope::enter();
-        let anonymous = BindingContext::new();
+        let anonymous = program_step();
         let server_only = executor.execute(&update(json!({ "id": "u1", "teamId": "t9" })), &anonymous);
         assert!(server_only.is_executed(), "{server_only:?}");
         assert_eq!(row(&store)["teamId"], json!("t9"));
@@ -1985,8 +1992,7 @@ mod field_updates {
     #[test]
     fn a_program_step_write_that_changes_nothing_is_not_refused_by_the_entity_update() {
         let (executor, store) = executor(true);
-        let _step = crate::effects::executor::ProgramStepScope::enter();
-        let anonymous = BindingContext::new();
+        let anonymous = program_step();
         let same = executor.execute(&update(json!({ "id": "u1", "teamId": "" })), &anonymous);
         assert!(same.is_executed(), "{same:?}");
         assert_eq!(row(&store)["teamId"], json!(""));
@@ -2002,9 +2008,6 @@ mod field_updates {
     #[test]
     fn control_a_viewer_session_after_a_program_step_is_denied_again_and_an_entity_without_rules_is_unchanged() {
         let (executor, _store) = executor(true);
-        {
-            let _step = crate::effects::executor::ProgramStepScope::enter();
-        }
         let after = executor.execute(&update(json!({ "id": "u1", "teamId": "t9" })), &viewer("u1", "member"));
         assert!(after.is_failed(), "{after:?}");
         let (plain, store) = executor_without();
@@ -2097,8 +2100,7 @@ mod field_updates {
         let batched = executor.execute(&batch, &viewer("u1", "admin"));
         assert!(batched.is_failed(), "{batched:?}");
         assert!(store.find("Invite", "i2").unwrap().is_none() && store.find("Invite", "i3").unwrap().is_none());
-        let _step = crate::effects::executor::ProgramStepScope::enter();
-        let created = executor.execute(&create_invite("i1"), &BindingContext::new());
+        let created = executor.execute(&create_invite("i1"), &program_step());
         assert!(created.is_executed(), "{created:?}");
         assert!(store.find("Invite", "i1").unwrap().is_some());
     }
@@ -2106,8 +2108,8 @@ mod field_updates {
     #[test]
     fn a_seed_write_creates_a_server_created_row() {
         let (executor, store) = invite_executor(true);
-        let _seed = crate::effects::executor::SeedWriteScope::enter(true);
-        let created = executor.execute(&create_invite("i1"), &BindingContext::new());
+        let seed = role(orbital_core_eval::evaluator::context::StepRole { seed_writer: true, ..Default::default() });
+        let created = executor.execute(&create_invite("i1"), &seed);
         assert!(created.is_executed(), "{created:?}");
         assert!(store.find("Invite", "i1").unwrap().is_some());
     }
@@ -2131,8 +2133,7 @@ mod field_updates {
         assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
         assert!(store.find("Invite", "member-made").unwrap().is_none());
         assert!(executor.execute(&create_invite("owner-made"), &viewer("u2", "owner")).is_executed());
-        let _step = crate::effects::executor::ProgramStepScope::enter();
-        assert!(executor.execute(&create_invite("sign-in-made"), &BindingContext::new()).is_executed());
+        assert!(executor.execute(&create_invite("sign-in-made"), &program_step()).is_executed());
         assert!(store.find("Invite", "sign-in-made").unwrap().is_some());
     }
 
@@ -2257,6 +2258,7 @@ mod declared_defaults {
         assert!(stored(&store, "Other", "o1").get("status").is_none());
     }
 }
+
 
 /// A write stamps the row's declared `createdAt` and `updatedAt` (EXEC-STEP-8, EXEC-FETCH-1): an upsert never stamped,
 /// so an entity that declares `createdAt` held upserted rows no ordered fetch returned (Project Friday 1.2 notification

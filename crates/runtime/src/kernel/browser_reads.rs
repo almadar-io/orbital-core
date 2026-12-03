@@ -457,10 +457,10 @@ impl RuntimeKernel {
         (table, sendable)
     }
 
-    /// `delta` narrowed to what the browser reads (EXEC-DIST-8): only a session's delta, since an unversioned one
-    /// is the state a stateless host's browser carries back.
+    /// `delta` narrowed to what the browser reads (EXEC-DIST-8), but a stateless host's unversioned delta, which is the
+    /// state its browser carries back.
     pub(super) fn browser_frames(&self, delta: &mut FrameDelta) {
-        if delta.session.is_none() {
+        if delta.session.is_none() && !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let facts = self.browser_facts();
@@ -474,7 +474,7 @@ impl RuntimeKernel {
             match op {
                 FrameOp::Put { frame, fields } => keep(frame, fields),
                 FrameOp::Set { frames } => frames.iter_mut().for_each(|(frame, fields)| keep(frame, fields)),
-                FrameOp::Del { .. } | FrameOp::Clear => {}
+                FrameOp::Del { .. } | FrameOp::Clear | FrameOp::State { .. } => {}
             }
         }
         delta.ops.retain(|op| !matches!(op, FrameOp::Set { frames } if frames.iter().all(|(_, f)| f.is_empty())));

@@ -22,7 +22,7 @@ fn heard_by(traits: Vec<Json>, who: &str) -> bool {
             "traits": traits
         }]
     }));
-    let outcomes = kernel.dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().any(|(t, r)| t == who && r.executed)
 }
 
@@ -120,7 +120,7 @@ fn diamond(first: Json, second: Json) -> Json {
 
 fn sink_runs_in_dispatch(first: Json, second: Json) -> usize {
     let kernel = TestKernel::server().build(diamond(first, second));
-    let outcomes = kernel.dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().filter(|(t, r)| t == "Sink" && r.executed).count()
 }
 
@@ -143,7 +143,7 @@ fn sink_runs_in_fold(first: Json, second: Json) -> usize {
         emitted_events: vec![done("Left", first), done("Right", second)],
         ..Default::default()
     };
-    let outcomes = kernel.apply_server_response(&response, &HashSet::new()).unwrap();
+    let outcomes = kernel.host_turn(None).apply_server_response(&response, &HashSet::new()).unwrap();
     outcomes.iter().filter(|(t, r)| t == "Sink" && r.executed).count()
 }
 
@@ -185,7 +185,7 @@ fn job_kernel() -> orbital_core_runtime::kernel::RuntimeKernel {
 }
 
 fn state_of(kernel: &orbital_core_runtime::kernel::RuntimeKernel) -> String {
-    kernel.get_state("Job", None).expect("Job has a held state").current_state
+    kernel.host_turn(None).get_state("Job", None).expect("Job has a held state").current_state
 }
 
 type Parked = (
@@ -193,11 +193,11 @@ type Parked = (
     Vec<orbital_core_runtime::resumable::PendingRequest>,
 );
 
-/// Start GO and answer every ask until the keyed call is outstanding; the lane is free while it is parked (EXEC-CONC-0).
+/// Start GO and answer every ask until the keyed call is outstanding; its process is free while it is parked (EXEC-CONC-0).
 fn parked_on_the_keyed_call(kernel: &orbital_core_runtime::kernel::RuntimeKernel) -> Parked {
     use orbital_core_runtime::resumable::{BlockingHost, IoReply, IoRequest, Progress};
     let store = orbital_core_runtime::entity_source::InMemoryEntityCache::new();
-    let mut progress = kernel.start_dispatch("Job", None, "GO", Value::Null, None, None).unwrap();
+    let mut progress = kernel.host_turn(None).start_dispatch("Job", None, "GO", Value::Null, None, None).unwrap();
     loop {
         match progress {
             Progress::Done(_) => panic!("GO finished before its keyed ask"),
@@ -246,7 +246,7 @@ fn exec_queue_11_a_parked_step_holds_its_entered_state_and_a_state_moved_meanwhi
     let kernel = job_kernel();
     let parked = parked_on_the_keyed_call(&kernel);
     assert_eq!(state_of(&kernel), "working", "the transition committed before the keyed call answered");
-    let overlapping = kernel.dispatch("Job", None, "ABORT", Value::Null).unwrap();
+    let overlapping = kernel.host_turn(None).dispatch("Job", None, "ABORT", Value::Null).unwrap();
     assert!(
         overlapping.iter().any(|(t, r)| t == "Job" && r.executed),
         "an overlapping dispatch saw the entered state, so ABORT (from working) fired"
@@ -281,7 +281,7 @@ fn exec_event_payload_1_a_kernel_refuses_a_payload_that_breaks_the_declared_even
         }]
     });
     let send = |kernel: &orbital_core_runtime::kernel::RuntimeKernel, payload: Json| {
-        kernel.dispatch("Composer", None, "SEND", from_json_value::<Value>(&payload).unwrap())
+        kernel.host_turn(None).dispatch("Composer", None, "SEND", from_json_value::<Value>(&payload).unwrap())
     };
     let server = TestKernel::server().build(program.clone());
     let refused = |r: &Result<_, KernelError>, needle: &str| {
@@ -293,7 +293,7 @@ fn exec_event_payload_1_a_kernel_refuses_a_payload_that_breaks_the_declared_even
         refused(&send(&server, json!({ "value": "hi", "particles": { "id": "p" } })), "particles (wrong-type, expected [object])"),
         "server: a value that is not the declared container is refused"
     );
-    assert!(server.get_state("Composer", None).is_none_or(|s| s.current_state == "idle"), "no transition ran for a refused payload");
+    assert!(server.host_turn(None).get_state("Composer", None).is_none_or(|s| s.current_state == "idle"), "no transition ran for a refused payload");
     assert!(send(&server, json!({ "value": "hi", "particles": [{ "id": "p" }] })).is_ok(), "control: a conforming payload dispatches");
     let client = TestKernel::client().build(program);
     assert!(refused(&send(&client, json!({})), "value (missing, expected string)"), "a client kernel's UI event is an entry too (G-CROSS-335)");

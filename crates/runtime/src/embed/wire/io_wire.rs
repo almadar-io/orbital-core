@@ -394,6 +394,8 @@ pub enum IoAnswerWire {
     ServiceCancelled,
     /// The call was started and its outcome arrives later as a dispatch of its own.
     ServiceDeferred,
+    /// The host provides nothing for this ask: the kernel words the refusal from its one table.
+    Unprovided,
     Cancelled {
         result: Settled<(), String>,
     },
@@ -527,7 +529,7 @@ pub enum ServerProgressWire {
     },
 }
 
-/// A queued request the kernel started once the lane freed, under the ticket `start` answered with.
+/// A queued request the kernel started once its process was free, under the ticket `start` answered with.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
@@ -539,11 +541,14 @@ pub enum NextWire {
     Failed {
         ticket: u64,
         error: String,
+        code: String,
+        status: u16,
     },
 }
 
 /// Where a row-set resolve through a host-answered store stands: the resolved page, or `requests` to answer
-/// before `resumeResolve`-ing the `flight`.
+/// before `resumeResolve`-ing the `flight`. An `Await` with no `requests` is parked on a store call: the host
+/// resumes it when the kernel's wake (`resolveReady`) says the reply landed, and never polls.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]

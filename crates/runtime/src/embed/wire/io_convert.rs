@@ -93,6 +93,7 @@ impl From<IoRequestWire> for IoRequest {
                 args,
                 key,
                 site: site.map(CallSite::from),
+                asker: crate::resumable::Asker::default(),
             },
             IoRequestWire::PageFacts { fields } => Self::PageFacts {
                 fields: fields.into_iter().map(PageFactField::from).collect(),
@@ -165,7 +166,7 @@ impl From<IoRequestWire> for IoRequest {
                 event,
                 payload,
                 row,
-                grants,
+                grants: Box::new(grants),
                 leg,
                 key,
                 site: site.map(CallSite::from),
@@ -231,7 +232,7 @@ impl From<&IoRequest> for IoRequestWire {
                 site: site.as_ref().map(CallSiteWire::from),
             },
             IoRequest::CancelCall { key } => Self::CancelCall { key: key.clone() },
-            IoRequest::Substrate { op, args, key, site } => Self::Substrate {
+            IoRequest::Substrate { op, args, key, site, .. } => Self::Substrate {
                 op: op.clone(),
                 args: args.clone(),
                 key: key.clone(),
@@ -310,8 +311,8 @@ impl From<&IoRequest> for IoRequestWire {
                 key: key.clone(),
                 site: CallSiteWire::from(site),
             },
-            IoRequest::GuestOpen { key, site, .. } => Self::Substrate {
-                op: "program/open".to_string(),
+            IoRequest::GuestWork { op, key, site, .. } => Self::Substrate {
+                op: op.to_string(),
                 args: Vec::new(),
                 key: key.clone(),
                 site: site.as_ref().map(CallSiteWire::from),
@@ -322,7 +323,7 @@ impl From<&IoRequest> for IoRequestWire {
                 event: event.clone(),
                 payload: payload.clone(),
                 row: row.clone(),
-                grants: grants.clone(),
+                grants: (**grants).clone(),
                 leg: leg.clone(),
                 key: key.clone(),
                 site: site.as_ref().map(CallSiteWire::from),
@@ -380,6 +381,7 @@ impl From<&IoAnswer> for IoAnswerWire {
             },
             IoAnswer::ServiceCancelled => Self::ServiceCancelled,
             IoAnswer::ServiceDeferred => Self::ServiceDeferred,
+            IoAnswer::Unprovided => Self::Unprovided,
             IoAnswer::Cancelled(r) => Self::Cancelled {
                 result: r.clone().into(),
             },
@@ -473,6 +475,7 @@ impl From<IoAnswerWire> for IoAnswer {
             IoAnswerWire::Service { result } => Self::Service(result.into()),
             IoAnswerWire::ServiceCancelled => Self::ServiceCancelled,
             IoAnswerWire::ServiceDeferred => Self::ServiceDeferred,
+            IoAnswerWire::Unprovided => Self::Unprovided,
             IoAnswerWire::Cancelled { result } => Self::Cancelled(result.into()),
             IoAnswerWire::Substrate { result } => {
                 let result: Result<Value, SubstrateFailureWire> = result.into();

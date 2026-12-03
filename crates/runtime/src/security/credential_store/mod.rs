@@ -5,7 +5,9 @@
 //! which this store no longer reads or writes.
 //! Everything here compiles on wasm32 except the file medium; a host whose rows answer asynchronously keeps the store over
 //! [`RecordedCredentialRows`] and applies the recorded writes itself.
-use orbital_core_base::json_value::{from_json_str, from_json_value};
+use orbital_core_base::json_value::from_json_value;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+use orbital_core_base::json_value::from_json_str;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -317,6 +319,7 @@ fn chrono_free_now_ms() -> i64 {
 }
 
 /// Write `bytes` to `path` readable by the owner alone (0600 where the platform has file modes).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();

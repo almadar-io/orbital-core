@@ -56,7 +56,7 @@ fn kernel() -> RuntimeKernel {
 #[test]
 fn discovery_lists_every_trait_whose_held_state_handles_the_event() {
     assert_eq!(
-        kernel().discover_handlers(&names(), None, "GO"),
+        kernel().host_turn(None).discover_handlers(&names(), None, "GO"),
         ["Second", "Third"]
     );
 }
@@ -64,23 +64,23 @@ fn discovery_lists_every_trait_whose_held_state_handles_the_event() {
 #[test]
 fn control_a_trait_moved_past_the_arm_is_not_discovered() {
     let k = kernel();
-    k.dispatch("Second", None, "GO", Value::Null).unwrap();
-    assert_eq!(k.discover_handlers(&names(), None, "GO"), ["Third"]);
+    k.host_turn(None).dispatch("Second", None, "GO", Value::Null).unwrap();
+    assert_eq!(k.host_turn(None).discover_handlers(&names(), None, "GO"), ["Third"]);
 }
 
 #[test]
 fn edge_no_trait_handling_the_event_discovers_nothing() {
     assert!(kernel()
-        .discover_handlers(&names(), None, "NOPE")
+        .host_turn(None).discover_handlers(&names(), None, "NOPE")
         .is_empty());
 }
 
 #[test]
 fn dispatch_each_runs_every_discovered_trait_and_only_those() {
     let k = kernel();
-    let handlers = k.discover_handlers(&names(), None, "GO");
+    let handlers = k.host_turn(None).discover_handlers(&names(), None, "GO");
     let ran: Vec<String> = k
-        .dispatch_each(&handlers, None, "GO", Value::Null)
+        .host_turn(None).dispatch_each(&handlers, None, "GO", Value::Null)
         .unwrap()
         .into_iter()
         .filter(|(_, r)| r.executed)

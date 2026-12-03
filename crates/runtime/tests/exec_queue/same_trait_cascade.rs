@@ -33,7 +33,7 @@ fn kernel() -> RuntimeKernel {
 }
 
 fn emitted(k: &RuntimeKernel) -> Vec<String> {
-    k.dispatch("Counter", None, "GO", Value::Null)
+    k.host_turn(None).dispatch("Counter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -55,7 +55,7 @@ fn a_trait_drives_its_own_loop_to_completion_in_one_dispatch() {
     let e = emitted(&k);
     assert!(e.contains(&"DONE".to_string()), "{e:?}");
     assert_eq!(
-        k.get_state("Counter", None)
+        k.host_turn(None).get_state("Counter", None)
             .unwrap()
             .current_state,
         "idle"

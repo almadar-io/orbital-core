@@ -14,9 +14,6 @@ use crate::trait_owners::TraitOwners;
 use orbital_core_base::event_wires::EventWire;
 use orbital_core_base::schema::types::{ListenSource, StringOrArray, TraitDefinition};
 
-/// The session key of the program session (ticks, boot, hooks).
-const PROGRAM_SESSION: &str = "";
-
 fn names(list: impl IntoIterator<Item = String>) -> Value {
     Value::array(list.into_iter().map(Value::string).collect::<Vec<_>>())
 }
@@ -89,33 +86,21 @@ fn machine_entry(def: &TraitDefinition) -> (Value, Value) {
 }
 
 impl RuntimeKernel {
-    fn page_session_key(&self) -> Arc<str> {
-        self.thread_session()
-            .unwrap_or_else(|| Arc::from(PROGRAM_SESSION))
-    }
 
-    /// This thread's session opened `page` by a route mount.
-    pub(super) fn record_session_page(&self, page: &str) {
-        let session = self.page_session_key().to_string();
-        self.sessions.pages.write().insert(session, Arc::from(page));
-    }
-
-    /// This thread's session opened `route` by a route mount: record the page it resolves to. A browser kernel calls it
-    /// for the route mounts it runs itself, whose `$MOUNT` its host delivers (EXEC-SEED-7).
     pub fn record_route_page(&self, route: &str) -> Result<(), String> {
-        if let Some(page) = self.page_circuit(None, Some(route))?.page {
-            self.record_session_page(&page);
-        }
-        Ok(())
+        self.turn_here().record_route_page(route)
     }
 
-    /// The page this thread's session last opened by a route mount.
     pub fn session_page(&self) -> Option<Arc<str>> {
-        self.sessions
-            .pages
-            .read()
-            .get(&*self.page_session_key())
-            .cloned()
+        self.turn_here().session_page()
+    }
+
+    pub fn session_route(&self) -> Option<Arc<str>> {
+        self.turn_here().session_route()
+    }
+
+    pub fn request_payload(&self, request: &EventRequest, payload: Value) -> Value {
+        self.turn_here().request_payload(request, payload)
     }
 
     fn boot_traits(&self) -> Vec<String> {
@@ -134,38 +119,6 @@ impl RuntimeKernel {
             }
         });
         out
-    }
-
-    /// Each running instance of `trait_name` in this thread's session: `{ entityId, state }`.
-    fn session_instances(&self, trait_name: &str) -> Value {
-        let held: Vec<(Option<String>, String)> = self
-            .state_manager
-            .read()
-            .get_instances_for_trait(trait_name)
-            .into_iter()
-            .filter_map(|s| {
-                Some((
-                    self.session_instance_id(s.entity_id.as_deref())?,
-                    s.current_state.clone(),
-                ))
-            })
-            .collect();
-        Value::array(
-            held.into_iter()
-                .map(|(entity_id, state)| {
-                    let mut row = ValueMap::default();
-                    row.insert(
-                        "entityId".into(),
-                        Value::string(entity_id.map_or_else(
-                            || "singleton".to_string(),
-                            |id| crate::process_result::public_entity_id(&id).to_string(),
-                        )),
-                    );
-                    row.insert("state".into(), Value::string(state));
-                    Value::object(row)
-                })
-                .collect::<Vec<_>>(),
-        )
     }
 
     /// Traits of other orbitals the mounted traits talk to: one wire from a mounted trait into an orbital that owns no
@@ -220,6 +173,89 @@ impl RuntimeKernel {
         linked
     }
 
+}
+
+impl crate::kernel::Turn<'_> {
+    /// This thread's session opened `page` by a route mount of `route`: the session keeps both, and the route's params.
+    pub(super) fn record_session_page(&self, page: &str, route: &str) {
+        let Some(session) = self.session_key() else {
+            return;
+        };
+        let opened = super::dispatch_scope::SessionPage { page: Arc::from(page), route: Arc::from(route), params: self.route_mount_payload(route) };
+        self.records.write(&session, |record| record.page = Some(Box::new(opened)));
+    }
+
+    /// This thread's session opened `route` by a route mount: record the page it resolves to. A browser kernel calls it
+    /// for the route mounts it runs itself, whose `$MOUNT` its host delivers (EXEC-SEED-7).
+    pub fn record_route_page(&self, route: &str) -> Result<(), String> {
+        if let Some(page) = self.page_circuit(None, Some(route))?.page {
+            self.record_session_page(&page, route);
+        }
+        Ok(())
+    }
+
+    /// The page this thread's session last opened by a route mount.
+    pub fn session_page(&self) -> Option<Arc<str>> {
+        self.records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.page))).flatten()
+    }
+
+    /// The route this thread's session last opened a page by.
+    pub fn session_route(&self) -> Option<Arc<str>> {
+        self.records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.route))).flatten()
+    }
+
+    /// The payload a mount or lifecycle request runs with and is checked against (EXEC-SEED-7, EXEC-DIST-15): the params
+    /// of the route it names; for one naming no route, the params this session opened its page with, when it targets a
+    /// trait of that page. A key the payload carries wins. Any other request's payload is its own.
+    pub fn request_payload(&self, request: &EventRequest, payload: Value) -> Value {
+        let mounting = request.mount.as_ref().is_some_and(|seeds| !seeds.is_empty());
+        if !mounting && crate::effects::response::LifecycleEvent::parse(&request.event).is_none() {
+            return payload;
+        }
+        let params = match request.route.as_deref() {
+            Some(route) => self.route_mount_payload(route),
+            None => self.opened_page_params(request),
+        };
+        RuntimeKernel::merge_route_params(params, payload)
+    }
+
+    /// The params this session opened its page with, when `request` targets a trait of that page.
+    fn opened_page_params(&self, request: &EventRequest) -> Value {
+        let Some(opened) = self.session_key().and_then(|session| self.records.page(&session)) else {
+            return Value::Null;
+        };
+        let Ok(circuit) = self.page_circuit(Some(&*opened.page), None) else {
+            return Value::Null;
+        };
+        let mut targets = request
+            .mount
+            .iter()
+            .flatten()
+            .map(|seed| seed.r#trait.as_str())
+            .chain(request.target_trait.as_deref())
+            .chain(request.traits.iter().flatten().map(|t| t.r#trait.as_str()));
+        if targets.any(|target| circuit.traits.iter().any(|t| t == target)) {
+            opened.params
+        } else {
+            Value::Null
+        }
+    }
+
+    /// Each running instance of `trait_name` in this thread's session: `{ entityId, state }`.
+    pub(super) fn session_instances(&self, trait_name: &str) -> Value {
+        let held: Vec<(String, String)> = self.session_key().map(|session| self.records.instances_of(&session, trait_name)).unwrap_or_default();
+        Value::array(
+            held.into_iter()
+                .map(|(entity_id, state)| {
+                    let mut row = ValueMap::default();
+                    row.insert("entityId".into(), Value::string(crate::process_result::public_entity_id(&entity_id).to_string()));
+                    row.insert("state".into(), Value::string(state));
+                    Value::object(row)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// The mounted orbital of this thread's session as `{ page, traits }`, each trait
     /// `{ trait, orbital, parent, depth, embeddedIn, renders, linked, observer, stepsIn, linkedEntity, instances, states, transitions, emits, listens }`.
     pub(super) fn mounted_tree(&self) -> Result<Value, String> {
@@ -235,7 +271,7 @@ impl RuntimeKernel {
                 mounted.push(name.clone());
             }
         }
-        let owners = TraitOwners::from_kernel(self);
+        let owners = TraitOwners::from_kernel(self.kernel());
         let wires: Vec<EventWire> = self
             .registry
             .schemas

@@ -125,7 +125,7 @@ fn persist_sees_the_row_id_set_earlier_in_the_same_transition() {
     let kernel = kernel_with(stamp_then_persist_schema(), cache.clone());
 
     let result = kernel
-        .process_event(
+        .host_turn(None).process_event(
             "PolicyManage",
             Some("singleton"),
             "ARCHIVE",
@@ -161,7 +161,7 @@ fn a_set_value_reads_a_field_set_earlier_in_the_same_transition() {
     let kernel = kernel_with(chained_set_schema(), cache);
 
     let result = kernel
-        .process_event(
+        .host_turn(None).process_event(
             "PolicyManage",
             Some("singleton"),
             "ARCHIVE",
@@ -222,7 +222,7 @@ fn control_flow_reads_the_transitions_earlier_sets() {
         Default::default(),
     );
     kernel.register_schema(compound_schema()).unwrap();
-    let outcomes = kernel.dispatch("T", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("T", None, "GO", Value::Null).unwrap();
     let emitted: Vec<(String, Value)> = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

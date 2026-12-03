@@ -25,6 +25,18 @@ impl EffectExecutor {
         }
     }
 
+    /// This executor as the step `step` names it sees the host: every handler that asks the host asks it for that step.
+    pub(super) fn in_step(&self, step: &dyn StepLedgerRef) -> Self {
+        Self {
+            persistence: self.persistence.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            fetch_handler: self.fetch_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            service_handler: self.service_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            call_canceller: self.call_canceller.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            substrate_handler: self.substrate_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
+            ..self.clone()
+        }
+    }
+
     /// Set where a trait name's dispatch mode is read, which places a trace subscription (EXEC-DIST-14).
     /// List this kernel's client host asks for the opener's viewer instead of running them as substrate asks (a guest).
     pub fn set_asks_viewer(&self, asks: bool) {

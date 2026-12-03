@@ -57,7 +57,7 @@ fn answered(rows: serde_json::Value) -> Vec<String> {
     let kernel = kernel();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
     let progress = kernel
-        .start_dispatch("Browse", None, "LOAD", Value::Null, None, None)
+        .host_turn(None).start_dispatch("Browse", None, "LOAD", Value::Null, None, None)
         .unwrap();
     let outcomes = drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::ListRows { .. } => {
@@ -93,7 +93,7 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
-    let progress = kernel.start_dispatch("Browse", None, "LOAD", Value::Null, None, None).unwrap();
+    let progress = kernel.host_turn(None).start_dispatch("Browse", None, "LOAD", Value::Null, None, None).unwrap();
     let outcomes = drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::QueryRows { .. } => IoAnswer::Page(Ok(orbital_core_runtime::row_query::RowPage { rows: rows.clone(), total: rows.len() })),
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect())),

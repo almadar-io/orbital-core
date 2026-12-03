@@ -1,7 +1,7 @@
 //! The one dispatch loop. A dispatch is a [`DispatchRun`]: the seeds to deliver, and for the seed in
 //! flight its worklist, visited keys, dispatch memory and place in the seed's stages. The loop moves it
 //! one unit at a time (one delivery of the worklist, or one seed scope), and a unit commits to the run
-//! only once all its I/O is answered. A blocking host runs the units straight through; an async host
+//! only once all its I/O is answered. A host that answers at once has its asks answered at the ask point; an async host
 //! runs each with the answers recorded so far and gets [`Progress::Await`] at the first one missing.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
@@ -22,6 +22,8 @@ use orbital_core_eval::util::visit_key::VisitFrame;
 /// has put the run and the kernel back as they were before it).
 pub(crate) enum Fault {
     Kernel(KernelError),
+    /// A call this unit waited on ended without an answer: the named end, passed on (EXEC-CALL-1).
+    Down(super::call::Down),
     Suspended,
 }
 
@@ -32,9 +34,17 @@ impl From<KernelError> for Fault {
 }
 
 impl Fault {
+    pub(crate) fn into_dispatch(self) -> crate::resumable::DispatchError {
+        match self {
+            Fault::Down(down) => crate::resumable::DispatchError::Down(down),
+            other => crate::resumable::DispatchError::Kernel(other.into_kernel()),
+        }
+    }
+
     pub(crate) fn into_kernel(self) -> KernelError {
         match self {
             Fault::Kernel(e) => e,
+            Fault::Down(down) => down.into(),
             Fault::Suspended => {
                 KernelError::Internal("a dispatch suspended outside a resumable run".to_string())
             }
@@ -49,11 +59,14 @@ struct Cascade {
     steps: usize,
     wide: bool,
     drops: VecDeque<keyed_rows::RowDrop>,
+    /// The popped delivery's call to another owner, sent and not yet applied (P5-4): the unit that popped it ended with
+    /// [`Fault::Suspended`] and the next unit applies the reply where it was popped.
+    called: Option<Box<super::owners::PendingCall>>,
 }
 
 impl Cascade {
     fn new(queue: VecDeque<CascadeItem>) -> Self {
-        Self { queue, steps: 0, wide: false, drops: VecDeque::new() }
+        Self { queue, steps: 0, wide: false, drops: VecDeque::new(), called: None }
     }
 
     /// Called right after a delivery is taken off the worklist: the worklist draining to empty ends a settle pass that
@@ -79,6 +92,8 @@ enum Stage {
         directives: Vec<(String, bool)>,
     },
     Main(Cascade),
+    /// The one unit another owner called this kernel for (EXEC-CONC-13).
+    Called(Box<units::CalledStage>),
 }
 
 /// A seed that fires a trait's tick instead of delivering an event.
@@ -137,6 +152,52 @@ struct Preamble {
     deliveries: VecDeque<CascadeItem>,
 }
 
+/// A step's transition committed while the step waits on the host (EXEC-QUEUE-11), held by its parked run. Dropped
+/// unreached, because its dispatch was dropped or crashed, the state goes back to the one the step left.
+pub(crate) struct ParkedCommit {
+    commit: Option<ProvisionalCommit>,
+    records: Arc<super::dispatch_scope::ProcessRecords>,
+}
+
+impl ParkedCommit {
+    pub(crate) fn commit(&self) -> Option<&ProvisionalCommit> {
+        self.commit.as_ref()
+    }
+
+    /// The commit, reached by the replay of its step.
+    pub(crate) fn reach(mut self: Box<Self>) -> Option<ProvisionalCommit> {
+        self.commit.take()
+    }
+}
+
+impl Drop for ParkedCommit {
+    fn drop(&mut self) {
+        if let Some(commit) = self.commit.take() {
+            unmove(&self.records, &commit);
+        }
+    }
+}
+
+/// Put a trait whose step ended without its transition back to the state the step left, in the record of the process
+/// that committed it, unless another dispatch moved it meanwhile.
+pub(super) fn unmove(records: &super::dispatch_scope::ProcessRecords, commit: &ProvisionalCommit) {
+    let Some(process) = commit.process.as_ref() else { return };
+    records.write_existing(process.key_ref(), |record| {
+        if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
+            if held.current_state == commit.to {
+                *held = commit.from.clone();
+            }
+        }
+    });
+}
+
+impl RuntimeKernel {
+    /// Hold `commit`, the transition of a step that suspended, in its run.
+    pub(crate) fn park_commit(&self, commit: ProvisionalCommit) -> ParkedCommit {
+        ParkedCommit { commit: Some(commit), records: Arc::clone(&self.records) }
+    }
+}
+
 pub(crate) struct DispatchRun {
     trace_seeds: Vec<crate::dispatch_trace::TraceSeed>,
     plans: VecDeque<SeedPlan>,
@@ -147,7 +208,7 @@ pub(crate) struct DispatchRun {
     locale: Option<String>,
     origin: Origin,
     /// The transition the step in flight committed when it suspended (G-CROSS-259).
-    provisional: Option<Box<ProvisionalCommit>>,
+    provisional: Option<Box<ParkedCommit>>,
     /// The deliveries this run made from a viewer's session to traits of the server's orbitals: stepped as one more
     /// seed, in the program session, when everything else is done (EXEC-DIST-9).
     program_deliveries: VecDeque<CascadeItem>,
@@ -159,11 +220,17 @@ pub(crate) struct DispatchRun {
     /// session asked. The driver is the store seam, with no viewer of its own: in the asking session its steps would read
     /// that session's `@user`, a store ask of its own when the identity is store-bound.
     program: bool,
+    /// The run's first seed continues a program-session step a viewer asked for (the completion of a keyed ask that
+    /// step made): it steps as that step did, for the same asker (EXEC-FIELD-3).
+    continues_program_step: bool,
     /// One step and no cascade (`kernel/step` on a hosted guest, EXEC-METAL-7): the seed steps on its trait alone, its asks
     /// parking and resuming as any run's, and nothing it emits, releases or drops is queued.
     isolated: bool,
     /// Open from the run's start to its end, across every ask it parks on.
     span: tracing::Span,
+    /// Who the run steps for, fixed when it starts (the thread that drives it later decides nothing). Boxed: the layout
+    /// pins hold the run's size.
+    context: viewer_scope::RunContext,
 }
 
 impl DispatchRun {
@@ -171,12 +238,22 @@ impl DispatchRun {
         self.origin.seq
     }
 
-    /// The event of the seed in flight, which names a dispatch parked on its ask.
-    fn parked_event(&self) -> String {
-        self.seed
-            .as_ref()
-            .map(|seed| seed.event_name.clone())
-            .unwrap_or_default()
+    /// The trait the run's first seed steps, before any seed began.
+    pub(crate) fn first_trait(&self) -> Option<&str> {
+        self.plans.front().map(|plan| plan.trait_name.as_str())
+    }
+
+    /// The viewer session the run was started for, `None` for the program session.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.context.session()
+    }
+
+    /// The reply slot of the call to another owner the run's seed in flight is parked on (P5-4).
+    pub(crate) fn parked_owner_call(&self) -> Option<&Arc<super::owners::CalledSlot>> {
+        match &self.seed.as_ref()?.stage {
+            Stage::Released(cascade) | Stage::Main(cascade) => cascade.called.as_deref().map(super::owners::PendingCall::slot),
+            _ => None,
+        }
     }
 }
 
@@ -193,29 +270,68 @@ pub enum InboundStart {
 }
 
 impl RuntimeKernel {
+    pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
+        self.turn_here().dispatch_envelope(envelope)
+    }
+
+    fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
+        tracing::error!(
+            target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+            envelope = %envelope.id,
+            error = %error,
+            "envelope:dispatch-failed",
+        );
+        EnvelopeVerdict::Rejected(DeliverRefusal {
+            kind: DeliverRefusalKind::Down,
+            id: envelope.id.clone(),
+        })
+    }
+
+    pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
+        self.turn_here().start_dispatch_envelope(envelope)
+    }
+
+}
+
+impl crate::kernel::Turn<'_> {
     /// Run an inbound [`Envelope`] as a fresh dispatch of `envelope.event` with `envelope.payload` at its target,
     /// carrying the envelope's hop and causal id so the emits it makes continue the chain (EXEC-QUEUE-9). The
     /// verdict is `Accepted` once the dispatch has run, `Duplicate` for an id already accepted from the sender,
     /// `Rejected` for `hop-cap`, `unknown-instance`, or `down` when the dispatch itself failed.
     pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
-        let _lane = match self.lane.enter(None) {
-            Ok(lane) => lane,
-            Err(error) => return Self::envelope_down(&envelope, &error),
-        };
-        let admitted = match self.admit_envelope(&envelope) {
-            Ok(admitted) => admitted,
-            Err(verdict) => return verdict,
-        };
-        // The receiving listener's `when` guard, judged here against the emit it heard (EXEC-QUEUE-9): a guard that
-        // does not pass takes the envelope and runs nothing, as a local listen does (owner 2026-11-12, G-ORB-325).
-        if !self.envelope_listen_passes(&envelope) {
-            tracing::debug!(envelope = %envelope.id, event = %envelope.event, "envelope:listen-guard-blocked");
-            return EnvelopeVerdict::Accepted;
+        self.contain_dispatch(|| Ok::<_, KernelError>(self.dispatch_envelope_uncontained(&envelope)))
+            .unwrap_or_else(|error| RuntimeKernel::envelope_down(&envelope, &error))
+    }
+
+    fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
+        let early: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
+        let (judged, sent) = (Arc::clone(&early), envelope.clone());
+        let ran = self.run_here(move |kernel| {
+            let envelope = &sent;
+            kernel.admit_entry()?;
+            let admitted = match kernel.admit_envelope(envelope) {
+                Ok(admitted) => admitted,
+                Err(verdict) => {
+                    *judged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verdict);
+                    return Ok(Progress::Done(Vec::new()));
+                }
+            };
+            // The receiving listener's `when` guard, judged here against the emit it heard (EXEC-QUEUE-9): a guard that
+            // does not pass takes the envelope and runs nothing, as a local listen does (owner 2026-11-12, G-ORB-325).
+            if !kernel.envelope_listen_passes(envelope) {
+                tracing::debug!(envelope = %envelope.id, event = %envelope.event, "envelope:listen-guard-blocked");
+                *judged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EnvelopeVerdict::Accepted);
+                return Ok(Progress::Done(Vec::new()));
+            }
+            let run = kernel.run_of_envelope(envelope.event.clone(), envelope.payload.clone(), admitted);
+            kernel.drive_entry(RuntimeKernel::continuation_of(run))
+        });
+        if let Some(verdict) = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return verdict;
         }
-        let run = self.run_of_envelope(envelope.event.clone(), envelope.payload.clone(), admitted);
-        match self.run_straight_through(run) {
+        match ran {
             Ok(_) => EnvelopeVerdict::Accepted,
-            Err(error) => Self::envelope_down(&envelope, &error),
+            Err(error) => RuntimeKernel::envelope_down(envelope, &error),
         }
     }
 
@@ -237,39 +353,25 @@ impl RuntimeKernel {
         else {
             return true;
         };
-        let Ok(config) = self.listener_config(target) else {
+        let Ok(viewer) = self.session_user() else {
             return false;
         };
         let from = self.current_state_name(target, None);
-        super::listen_guard_passes(&guard, &listen.payload, &from, config, &crate::kernel::DispatchView::default())
-    }
-
-    fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
-        tracing::error!(
-            target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-            envelope = %envelope.id,
-            error = %error,
-            "envelope:dispatch-failed",
-        );
-        EnvelopeVerdict::Rejected(DeliverRefusal {
-            kind: DeliverRefusalKind::Down,
-            id: envelope.id.clone(),
-        })
+        self.listen_guard_passes(&guard, target, &listen.payload, &from, self.stamp_now(), &viewer, &crate::kernel::DispatchView::default())
     }
 
     /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
     pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
-        let lane = match self.lane.enter(None) {
-            Ok(lane) => lane,
-            Err(error) => return InboundStart::Admitted(Box::new(Err(error.into()))),
-        };
+        if let Err(error) = self.admit_entry() {
+            return InboundStart::Admitted(Box::new(Err(error.into())));
+        }
         let admitted = match self.admit_envelope(&envelope) {
             Ok(admitted) => admitted,
             Err(verdict) => return InboundStart::Declined(verdict),
         };
         let run = self.run_of_envelope(envelope.event, envelope.payload, admitted);
-        InboundStart::Admitted(Box::new(self.drive_entry(lane, Self::continuation_of(run))))
+        InboundStart::Admitted(Box::new(self.drive_entry(RuntimeKernel::continuation_of(run))))
     }
 
     fn run_of_envelope(
@@ -284,8 +386,8 @@ impl RuntimeKernel {
     }
 }
 
-use super::lane;
-
 mod entry;
+pub(crate) use entry::{note_answer_unwound, DispatchPeak};
 mod drive;
 mod units;
+pub(crate) use units::{CalledReply, CalledUnit};

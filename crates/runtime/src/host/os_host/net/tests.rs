@@ -30,11 +30,9 @@ fn grants(entries: &[(String, &[NetKind])]) -> OsGrants {
 
 fn with_host<R>(grants: OsGrants, check: impl FnOnce(&OsHost<'_>) -> R) -> R {
     let handles = OsHandles::default();
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     check(&OsHost {
         grants: &grants,
         handles: &handles,
-        on_event: &on_event,
         secrets: None,
     })
 }
@@ -149,9 +147,8 @@ fn a_keyed_tcp_listen_streams_each_accepted_connection_to_the_message_route_unti
     use crate::resumable::completion_event;
     let handles = OsHandles::default();
     let rx = collecting_sink(&handles);
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let listen_grants = grants(&[("127.0.0.1:0".to_string(), &[NetKind::Listen])]);
-    let listening = OsHost { grants: &listen_grants, handles: &handles, on_event: &on_event, secrets: None };
+    let listening = OsHost { grants: &listen_grants, handles: &handles, secrets: None };
     let site = listen_site();
     let bound = answer(OsOp::TcpListen, &[s("127.0.0.1"), n(0)], Some("l1"), Some(&site), &listening)
         .expect("net answers tcp-listen")
@@ -164,9 +161,12 @@ fn a_keyed_tcp_listen_streams_each_accepted_connection_to_the_message_route_unti
     let Value::Object(fields) = &bound else { panic!("listener reply must be an object") };
     let names: Vec<&str> = fields.keys().map(|k| k.as_str()).collect();
     let contract = orbital_core_base::emit_contract::success_payload("os/tcp-listen", orbital_core_base::emit_contract::CallVariant::Plain);
-    assert!(orbital_core_base::emit_contract::undeclared_reads(&names, &contract, &[]).is_empty(), "the published contract must expose every field the listener returns");
+    let orbital_core_base::emit_contract::ProducedPayload::Shape(shape) = contract else { panic!("os/tcp-listen declares its payload") };
+    let record = shape.iter().find(|f| f.name == "value").expect("the answer is read under `value`");
+    let declared = orbital_core_base::emit_contract::ProducedPayload::Shape(record.fields);
+    assert!(orbital_core_base::emit_contract::undeclared_reads(&names, &declared, &[]).is_empty(), "the published contract must expose every field the listener returns");
     let connect_grants = tcp_grant(port as u16);
-    let client = OsHost { grants: &connect_grants, handles: &handles, on_event: &on_event, secrets: None };
+    let client = OsHost { grants: &connect_grants, handles: &handles, secrets: None };
     let mut accepted = Vec::new();
     for _ in 0..2 {
         let sock = field(&ask(&client, OsOp::TcpConnect, &[s("127.0.0.1"), n(port)]).expect("connected"), "sock");
@@ -175,8 +175,8 @@ fn a_keyed_tcp_listen_streams_each_accepted_connection_to_the_message_route_unti
         let (event, payload) = completion_event(&at, &key, outcome).expect("routed");
         assert_eq!(event, "ACCEPTED", "each connection fires the message route, never success");
         assert_eq!(payload.get_path("key"), Some(&s("l1")));
-        assert!(matches!(payload.get_path("peer"), Some(Value::String(p)) if p.starts_with("127.0.0.1:")));
-        let conn = payload.get_path("sock").cloned().expect("the accepted socket");
+        assert!(matches!(payload.get_path("value.peer"), Some(Value::String(p)) if p.starts_with("127.0.0.1:")));
+        let conn = payload.get_path("value.sock").cloned().expect("the accepted socket");
         assert_ne!(id_of(&conn), listener);
         accepted.push((sock, conn));
     }
@@ -200,9 +200,8 @@ fn a_keyed_tcp_listen_streams_each_accepted_connection_to_the_message_route_unti
 }
 
 fn accept_one(handles: &OsHandles, rx: &mpsc::Receiver<Fired>) -> (i64, TcpStream) {
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let listen_grants = grants(&[("127.0.0.1:0".to_string(), &[NetKind::Listen])]);
-    let host = OsHost { grants: &listen_grants, handles, on_event: &on_event, secrets: None };
+    let host = OsHost { grants: &listen_grants, handles, secrets: None };
     let bound = answer(OsOp::TcpListen, &[s("127.0.0.1"), n(0)], Some("lc"), Some(&listen_site()), &host)
         .expect("answered")
         .expect("listening");
@@ -226,9 +225,8 @@ fn an_accepted_connection_takes_sends_over_time_reads_a_second_request_and_repor
     let handles = OsHandles::default();
     let rx = collecting_sink(&handles);
     let (conn, mut client) = accept_one(&handles, &rx);
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let none = OsGrants::default();
-    let host = OsHost { grants: &none, handles: &handles, on_event: &on_event, secrets: None };
+    let host = OsHost { grants: &none, handles: &handles, secrets: None };
     client.write_all(b"req1").expect("write");
     assert_eq!(field(&ask(&host, OsOp::Recv, &[n(conn), n(16)]).expect("read"), "data"), bytes_value(b"req1"));
     for chunk in [b"a", b"b"] {
@@ -265,9 +263,8 @@ fn a_keyed_send_to_a_peer_that_never_reads_returns_at_once_and_completes_later()
     let handles = OsHandles::default();
     let rx = collecting_sink(&handles);
     let (conn, client) = accept_one(&handles, &rx);
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let none = OsGrants::default();
-    let host = OsHost { grants: &none, handles: &handles, on_event: &on_event, secrets: None };
+    let host = OsHost { grants: &none, handles: &handles, secrets: None };
     let big = vec![b'a'; 16 * 1024 * 1024];
     let started = Instant::now();
     assert!(send_later(&[n(conn), bytes_value(&big)], "s1", &listen_site(), &host).is_ok());
@@ -289,9 +286,8 @@ fn keyed_sends_on_one_socket_are_written_in_call_order_and_never_interleave() {
     let handles = OsHandles::default();
     let rx = collecting_sink(&handles);
     let (conn, mut client) = accept_one(&handles, &rx);
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let none = OsGrants::default();
-    let host = OsHost { grants: &none, handles: &handles, on_event: &on_event, secrets: None };
+    let host = OsHost { grants: &none, handles: &handles, secrets: None };
     let first = vec![b'a'; 2 * 1024 * 1024];
     let total = first.len() + 6;
     assert!(send_later(&[n(conn), bytes_value(&first)], "s1", &listen_site(), &host).is_ok());
@@ -316,9 +312,8 @@ fn closing_a_connection_with_a_pending_keyed_recv_ends_it_at_once() {
     let handles = OsHandles::default();
     let rx = collecting_sink(&handles);
     let (conn, mut client) = accept_one(&handles, &rx);
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let none = OsGrants::default();
-    let host = OsHost { grants: &none, handles: &handles, on_event: &on_event, secrets: None };
+    let host = OsHost { grants: &none, handles: &handles, secrets: None };
     assert!(recv_later(&[n(conn), n(16)], "watch", &listen_site(), &host).is_ok());
     std::thread::sleep(Duration::from_millis(50));
     answer(OsOp::Close, &[n(conn)], None, None, &host).expect("a socket").expect("closed");
@@ -338,9 +333,8 @@ fn closing_a_connection_with_a_pending_keyed_recv_ends_it_at_once() {
 #[test]
 fn cancelling_a_listen_key_ends_its_stream_and_a_listen_needs_a_key_a_sink_and_a_grant() {
     let handles = OsHandles::default();
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let listen_grants = grants(&[("127.0.0.1:0".to_string(), &[NetKind::Listen])]);
-    let host = OsHost { grants: &listen_grants, handles: &handles, on_event: &on_event, secrets: None };
+    let host = OsHost { grants: &listen_grants, handles: &handles, secrets: None };
     let site = listen_site();
     let args = [s("127.0.0.1"), n(0)];
     let no_sink = answer(OsOp::TcpListen, &args, Some("l0"), Some(&site), &host).expect("answered");
@@ -387,16 +381,15 @@ fn listening_needs_the_listen_grant_the_program_check_requires_and_a_tcp_grant_a
     for (op, key) in [(OsOp::TcpListen, "g1")] {
         let handles = OsHandles::default();
         let _rx = collecting_sink(&handles);
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         let listen_only = grants(&[("127.0.0.1:0".to_string(), &[NetKind::Listen])]);
-        let host = OsHost { grants: &listen_only, handles: &handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &listen_only, handles: &handles, secrets: None };
         assert!(
             answer(op, &args, Some(key), Some(&site), &host).expect("answered").is_ok(),
             "{}: a listen grant alone listens",
             op.name()
         );
         let tcp_only = grants(&[("127.0.0.1:0".to_string(), &[NetKind::Tcp])]);
-        let host = OsHost { grants: &tcp_only, handles: &handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &tcp_only, handles: &handles, secrets: None };
         let denied = answer(op, &args, Some("other"), Some(&site), &host).expect("answered");
         assert_eq!(kind_of(denied), OsErrorKind::Denied, "control {}: a tcp grant does not listen", op.name());
         handles.close_all();
@@ -774,9 +767,8 @@ fn an_os_send_credential_segment_is_filled_in_at_the_boundary_and_the_request_na
         buf
     });
     let (grants, handles) = (tcp_grant(port), OsHandles::default());
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let held = Held("REDIS_PW", "s3cret-pässword");
-    let host = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: Some(&held) };
+    let host = OsHost { grants: &grants, handles: &handles, secrets: Some(&held) };
     let sock = field(&ask(&host, OsOp::TcpConnect, &[s("127.0.0.1"), n(port as i64)]).expect("connect"), "sock");
     let segment = |text: &str, credential: &str| {
         Value::object(orbital_core_base::value::ValueMap::from_iter([("bytes".into(), bytes_value(text.as_bytes())), ("credential".into(), s(credential))]))
@@ -797,7 +789,7 @@ fn an_os_send_credential_segment_is_filled_in_at_the_boundary_and_the_request_na
     assert_eq!(kind_of(answered(&host, &nameless)), OsErrorKind::Invalid);
     let bare = send_request(&sock, vec![s("AAAA")]);
     assert_eq!(kind_of(answered(&host, &bare)), OsErrorKind::Invalid, "a segment is an object");
-    let blind = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None };
+    let blind = OsHost { grants: &grants, handles: &handles, secrets: None };
     assert_eq!(kind_of(answered(&blind, &send_request(&sock, vec![segment("", "REDIS_PW")]))), OsErrorKind::Denied, "no credential source");
     assert!(answered(&blind, &send_request(&sock, vec![segment("", "")])).is_ok(), "control: bytes alone need no source");
     handles.close_all();
@@ -829,8 +821,7 @@ fn the_viewer_of_an_os_send_ask_picks_the_value_of_a_user_segment() {
         buf
     });
     let (grants, handles) = (tcp_grant(port), OsHandles::default());
-    let on_event = |_: Option<&CallSite>, _: Value| {};
-    let host = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: Some(&PerViewer) };
+    let host = OsHost { grants: &grants, handles: &handles, secrets: Some(&PerViewer) };
     let sock = field(&ask(&host, OsOp::TcpConnect, &[s("127.0.0.1"), n(port as i64)]).expect("connect"), "sock");
     let segment = |scope: Option<&str>, tail: &str| {
         let mut fields = vec![("bytes".into(), bytes_value(tail.as_bytes())), ("credential".into(), s("TOKEN"))];
@@ -897,12 +888,10 @@ fn an_accepted_stream_reads_with_no_host_chosen_timeout() {
     use crate::resumable::completion_event;
     let handles = OsHandles::default();
     let rx = collecting_sink(&handles);
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let listen_grants = grants(&[("127.0.0.1:0".to_string(), &[NetKind::Listen])]);
     let listening = OsHost {
         grants: &listen_grants,
         handles: &handles,
-        on_event: &on_event,
         secrets: None,
     };
     let bound = answer(
@@ -919,7 +908,6 @@ fn an_accepted_stream_reads_with_no_host_chosen_timeout() {
     let client = OsHost {
         grants: &connect_grants,
         handles: &handles,
-        on_event: &on_event,
         secrets: None,
     };
     ask(&client, OsOp::TcpConnect, &[s("127.0.0.1"), n(port)]).expect("connected");
@@ -928,7 +916,7 @@ fn an_accepted_stream_reads_with_no_host_chosen_timeout() {
         .expect("an accepted connection arrives");
     let (_, payload) = completion_event(&at, &key, outcome).expect("routed");
     let conn = payload
-        .get_path("sock")
+        .get_path("value.sock")
         .cloned()
         .expect("the accepted socket");
     let (read, write) = stream_timeouts(&handles, &conn);
@@ -948,12 +936,10 @@ fn closing_a_stream_ends_its_pending_keyed_read_at_once() {
     let server = std::thread::spawn(move || listener.accept().expect("accept").0);
     let handles = OsHandles::default();
     let rx = collecting_sink(&handles);
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let connect_grants = tcp_grant(port);
     let host = OsHost {
         grants: &connect_grants,
         handles: &handles,
-        on_event: &on_event,
         secrets: None,
     };
     let sock = field(

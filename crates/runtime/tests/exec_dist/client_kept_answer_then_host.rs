@@ -79,30 +79,30 @@ fn host_answer() -> EventResponse {
 }
 
 fn n(k: &RuntimeKernel) -> Value {
-    let row = k.snapshot_trait("Body", None).entity;
+    let row = k.host_turn(None).snapshot_trait("Body", None).entity;
     row.as_object().and_then(|o| o.get("n").cloned()).unwrap_or(Value::Null)
 }
 
 fn state(k: &RuntimeKernel) -> String {
-    k.get_state("Body", None).map(|s| s.current_state).unwrap_or_default()
+    k.host_turn(None).get_state("Body", None).map(|s| s.current_state).unwrap_or_default()
 }
 
 #[test]
 fn the_hosts_answer_folded_after_a_kept_answer_painted_reaches_the_client_page() {
     let k = client();
-    let d = k.dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    k.dispatch_with_server_leg("Store", "Bridge", None, "KEPT_READ", Value::Null, Some("c1")).unwrap();
+    k.host_turn(None).dispatch_with_server_leg("Store", "Bridge", None, "KEPT_READ", Value::Null, Some("c1")).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(1.0)), "the kept answer paints first");
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
+    k.host_turn(None).apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(11.0)));
 }
 
 #[test]
 fn control_the_hosts_answer_alone_reaches_the_client_page() {
     let k = client();
-    let d = k.dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
+    k.host_turn(None).apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(11.0)));
 }
 
@@ -186,7 +186,7 @@ fn browser_schema() -> OrbitalSchema {
 }
 
 fn embedded_n(k: &orbital_core_runtime::embed::EmbeddedKernel) -> Value {
-    let row = k.kernel().snapshot_trait("Body", None).entity;
+    let row = k.kernel().host_turn(None).snapshot_trait("Body", None).entity;
     row.as_object().and_then(|o| o.get("n").cloned()).unwrap_or(Value::Null)
 }
 
@@ -212,7 +212,7 @@ fn host(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, leg
                     .collect();
                 progress = server.resume(flight, replies).unwrap();
             }
-            ServerProgress::Queued { .. } => panic!("the host lane is free"),
+            ServerProgress::Queued { .. } => panic!("the host's process is free"),
         }
     }
 }
@@ -228,6 +228,8 @@ fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKe
     let groups = if mount.legs.is_empty() { &mount.stateful_legs } else { &mount.legs };
     assert!(!groups.is_empty(), "the mount posts a leg");
     let mount_flight = mount.seeds.iter().filter_map(|w| w.flight).min().expect("the mount opened a flight");
+    // The host answers the mount, posted first, before the kept read's leg: it refuses a session never mounted (G-CROSS-706).
+    let mount_answers: Vec<EventResponse> = groups.iter().map(|group| host(&server, &group.orbital, group.leg.clone())).collect();
     let mut kept_flight = None;
     if kept_first {
         let kept = browser.dispatch("Bridge", None, "READ", from_json_value(&json!({ "found": true, "value": { "n": 1 }, "key": "k1" })).unwrap()).unwrap();
@@ -236,15 +238,12 @@ fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKe
         let flight = kept.flight.expect("the kept read's leg opened a flight");
         let response = host(&server, &kept.server_legs[0].orbital, kept.server_legs[0].leg.clone());
         let delivered = kept.already_delivered.iter().cloned().collect();
-        let base = browser.fold_base(kept.server_legs[0].leg.entity_by_trait.as_ref(), &kept.fold_seeded, None);
-        assert!(matches!(browser.fold_in_order(flight, response, delivered, base).unwrap(), FoldProgress::Queued { .. }), "it waits for the mount");
+        assert!(matches!(browser.fold_in_order(flight, response, delivered).unwrap(), FoldProgress::Queued { .. }), "it waits for the mount");
         kept_flight = Some(flight);
     }
-    for group in groups {
-        let response = host(&server, &group.orbital, group.leg.clone());
-        let base = browser.fold_base(group.leg.entity_by_trait.as_ref(), &group.fold_seeded, None);
+    for (group, response) in groups.iter().zip(mount_answers) {
         let delivered = group.already_delivered.iter().cloned().collect();
-        assert!(matches!(browser.fold_in_order(mount_flight, response, delivered, base).unwrap(), FoldProgress::Applied(_)));
+        assert!(matches!(browser.fold_in_order(mount_flight, response, delivered).unwrap(), FoldProgress::Applied(_)));
     }
     for w in &mount.seeds {
         if let Some(f) = w.flight { browser.end_flight(f); }

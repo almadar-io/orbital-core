@@ -5,6 +5,7 @@
 use std::prelude::v1::*;
 
 use crate::kernel::RuntimeKernel;
+use crate::kernel::call::Down;
 use crate::kernel::mount_barrier::LineageTicket;
 pub use crate::resumable::completion_event;
 use crate::effects::executor::SubstrateFailure;
@@ -14,12 +15,42 @@ use crate::resumable::{
 use orbital_core_base::os::{OsError, OsErrorKind};
 use orbital_core_base::secret::Secret;
 use orbital_core_base::value::Value;
-use orbital_core_base::sync::{Condvar, Mutex};
+use orbital_core_base::sync::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A stream item's credit (G-ORBITAL-CORE-312): dropped once its reader has run the item, or the item was dropped
+/// unrun, and only then does its stream make the next one.
+pub struct Taken(Option<Box<dyn FnOnce() + Send>>);
+
+impl Taken {
+    pub fn new(on_taken: impl FnOnce() + Send + 'static) -> Self {
+        Taken(Some(Box::new(on_taken)))
+    }
+
+    /// The credit of a producer that does not wait for its reader yet: socket reads and process output (P-058 W6).
+    pub fn unawaited() -> Self {
+        Taken(None)
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if let Some(on_taken) = self.0.take() {
+            on_taken();
+        }
+    }
+}
+
 /// Receives the outcome of a deferred keyed `os/` call, on the host's watcher thread.
 pub trait OsCompletionSink: Send + Sync {
+    /// One event of a keyed stream with its credit: a sink that runs a kernel holds `taken` until the reader has run
+    /// the event; any other sink has handed it on once [`Self::message`] returns.
+    fn message_taken(&self, site: &CallSite, key: &str, event: Value, taken: Taken) {
+        self.message(site, key, event);
+        drop(taken);
+    }
+
     fn complete(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>);
 
     /// A deferred substrate op's completion, its payload already shaped: `Ok` takes `emit.success`, `Err`
@@ -30,10 +61,27 @@ pub trait OsCompletionSink: Send + Sync {
     /// record of asks ignores it.
     fn ended(&self, _site: &CallSite, _key: &str) {}
 
+    /// The host dropped `key`'s open call (`cancel-call`, or its session ended): nothing more of it is delivered. A sink
+    /// that keeps no record of asks ignores it.
+    fn cancelled(&self, _key: &str) {}
+
+    /// The host keys of the asks whose parked dispatch the kernel dropped since the last call: their work is cancelled.
+    fn dropped_asks(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The host settled a dropped ask's key: no answer to it can arrive, so the kernel's refusal of it goes.
+    fn dropped_ask_settled(&self, _key: &str) {}
+
     /// One event of a keyed stream: the completion of the call's `onMessage` route, the call staying open.
     /// The sink was installed on a host's completions: a sink that runs a kernel's dispatches may offer to run its
-    /// owners' too (EXEC-CONC-10).
+    /// owners' too (EXEC-CONC-12).
     fn attached(self: Arc<Self>) {}
+
+    /// The bell of the kernel this sink runs ([`crate::kernel::HostWake`]); a sink that runs no kernel has none.
+    fn host_wake(&self) -> Option<Arc<crate::kernel::HostWake>> {
+        None
+    }
 
     fn message(&self, site: &CallSite, key: &str, event: Value) {
         let routed = CallSite {
@@ -61,7 +109,17 @@ pub struct Completions {
     live: Mutex<HashMap<String, u64>>,
     next: std::sync::atomic::AtomicU64,
     /// Claimed completions still being delivered: open until their dispatch (and any call it starts) has run.
-    delivering: Mutex<HashMap<String, Vec<u64>>>,
+    delivering: Mutex<HashMap<String, usize>>,
+    /// Stream items being handed to the sink: a `cancel` meanwhile tells the sink once the last is handed.
+    handing: Mutex<HashMap<String, Handing>>,
+    /// The bell of the kernel the sink runs, rung when a key closes.
+    wake: Mutex<Option<Arc<crate::kernel::HostWake>>>,
+}
+
+#[derive(Default)]
+struct Handing {
+    count: usize,
+    cancelled: bool,
 }
 
 impl Completions {
@@ -78,6 +136,7 @@ impl Completions {
 
     pub fn set_sink(&self, sink: Arc<dyn OsCompletionSink>) {
         *self.sink.lock() = Some(Arc::clone(&sink));
+        *self.wake.lock() = sink.host_wake();
         sink.attached();
     }
 
@@ -86,6 +145,7 @@ impl Completions {
     }
 
     pub(super) fn begin_lease(&self, key: &str) -> Option<u64> {
+        self.cancel_dropped_asks();
         let mut live = self.live.lock();
         if live.contains_key(key) { return None; }
         let lease = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -112,32 +172,51 @@ impl Completions {
         }
     }
 
-    pub(crate) fn message(&self, key: &str, lease: u64, site: &CallSite, event: Value) -> bool {
-        if !self.is_current(key, lease) { return false; }
-        self.delivering.lock().entry(key.to_string()).or_default().push(lease);
-        self.deliver_with(key, |sink| sink.message(site, key, event));
+    pub(crate) fn message(&self, key: &str, lease: u64, site: &CallSite, event: Value, taken: Taken) -> bool {
+        {
+            let live = self.live.lock();
+            if live.get(key) != Some(&lease) { return false; }
+            self.handing.lock().entry(key.to_string()).or_default().count += 1;
+        }
+        if let Some(sink) = self.sink() { sink.message_taken(site, key, event, taken); }
+        let cancelled = {
+            let mut handing = self.handing.lock();
+            let left = handing.get_mut(key).map(|entry| {
+                entry.count = entry.count.saturating_sub(1);
+                entry.count
+            });
+            left == Some(0) && handing.remove(key).is_some_and(|entry| entry.cancelled)
+        };
+        if cancelled {
+            if let Some(sink) = self.sink() { sink.cancelled(key); }
+        }
         true
     }
 
-    /// The keys of every open call, sorted: completions still wanted (streams, pending deferred answers) and claimed
-    /// completions whose delivery has not finished.
+    /// Whether `key` has a claimed completion or a stream item still being handed to the sink.
+    fn in_hand(&self, key: &str) -> bool {
+        let delivering = self.delivering.lock().contains_key(key);
+        delivering || self.handing.lock().contains_key(key)
+    }
+
+    /// The keys of every open call, sorted: completions still wanted (streams, pending deferred answers), claimed
+    /// completions whose delivery has not finished, and stream items still being handed, open until their dispatch has
+    /// run even when it closed the stream (G-ORBITAL-CORE-157).
     pub fn live_keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self.live.lock().keys().cloned().collect();
         keys.extend(self.delivering.lock().keys().cloned());
+        keys.extend(self.handing.lock().keys().cloned());
         keys.sort();
         keys.dedup();
         keys
     }
 
-    /// The lease the next call will hold: a call opened from now on holds this lease or a later one.
-    pub fn lease_mark(&self) -> u64 {
-        self.next.load(std::sync::atomic::Ordering::Relaxed)
+    pub(crate) fn live_count(&self) -> usize {
+        self.live.lock().len()
     }
 
-    /// Whether a call opened at or after `mark` ([`Self::lease_mark`]) is still open or being delivered.
-    pub fn opened_since(&self, mark: u64) -> bool {
-        self.live.lock().values().any(|lease| *lease >= mark)
-            || self.delivering.lock().values().flatten().any(|lease| *lease >= mark)
+    pub(crate) fn delivering_count(&self) -> usize {
+        self.delivering.lock().len()
     }
 
     /// The `denied` answers deferred work delivered.
@@ -147,23 +226,57 @@ impl Completions {
 
     /// Drop the pending completion of `key`: its outcome is never delivered. `false` when none is pending.
     pub fn cancel(&self, key: &str) -> bool {
-        let cancelled = self.live.lock().remove(key).is_some();
+        let (cancelled, handing) = {
+            let mut live = self.live.lock();
+            let cancelled = live.remove(key).is_some();
+            let handing = cancelled
+                && match self.handing.lock().get_mut(key) {
+                    Some(entry) => {
+                        entry.cancelled = true;
+                        true
+                    }
+                    None => false,
+                };
+            (cancelled, handing)
+        };
         if cancelled {
             tracing::debug!(key, "completion:cancelled");
+            if !handing {
+                if let Some(sink) = self.sink() { sink.cancelled(key); }
+            }
+            self.ring();
         }
         cancelled
     }
 
+    /// Cancel the work of every ask whose parked dispatch the kernel dropped. A key that held a live lease is cancelled:
+    /// nothing of it can arrive, so the kernel's refusal of it goes at once. A key in hand is being delivered: the refusal
+    /// stays until that answer reaches the kernel's route, which lets it go. A key neither live nor in hand has no answer
+    /// coming, so its refusal goes too.
+    pub(super) fn cancel_dropped_asks(&self) {
+        let Some(sink) = self.sink() else { return };
+        for key in sink.dropped_asks() {
+            if self.cancel(&key) || !self.in_hand(&key) {
+                sink.dropped_ask_settled(&key);
+            }
+        }
+    }
+
     pub(super) fn cancel_current(&self, key: &str, lease: u64) -> bool {
-        let mut live = self.live.lock();
-        if live.get(key) != Some(&lease) { return false; }
-        live.remove(key);
+        {
+            let mut live = self.live.lock();
+            if live.get(key) != Some(&lease) { return false; }
+            live.remove(key);
+        }
+        self.ring();
         true
     }
 
     pub(super) fn clear(&self) {
         self.live.lock().clear();
         self.delivering.lock().clear();
+        self.handing.lock().clear();
+        self.ring();
     }
 
     /// Take the right to deliver `key`'s completion: `false` when it was cancelled first. Once claimed, a late
@@ -182,11 +295,11 @@ impl Completions {
         }
         live.remove(key);
         let mut delivering = self.delivering.lock();
-        let leases = delivering.entry(key.to_string()).or_default();
-        if !leases.is_empty() {
-            tracing::debug!(key, delivering = leases.len(), "completion:key-already-delivering");
+        let count = delivering.entry(key.to_string()).or_default();
+        if *count > 0 {
+            tracing::debug!(key, delivering = *count, "completion:key-already-delivering");
         }
-        leases.push(lease);
+        *count += 1;
         true
     }
 
@@ -199,17 +312,26 @@ impl Completions {
     }
 
     fn deliver_with(&self, key: &str, hand: impl FnOnce(&dyn OsCompletionSink)) {
+        self.cancel_dropped_asks();
         if let Some(sink) = self.sink() {
             hand(sink.as_ref());
         }
-        let mut delivering = self.delivering.lock();
-        if let Some(leases) = delivering.get_mut(key) {
-            if !leases.is_empty() {
-                leases.remove(0);
+        {
+            let mut delivering = self.delivering.lock();
+            if let Some(count) = delivering.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    delivering.remove(key);
+                }
             }
-            if leases.is_empty() {
-                delivering.remove(key);
-            }
+        }
+        self.ring();
+    }
+
+    /// Tell the host's sleeping thread an open call may have closed ([`crate::kernel::HostWake`]).
+    fn ring(&self) {
+        if let Some(wake) = self.wake.lock().as_ref() {
+            wake.ring();
         }
     }
 
@@ -263,7 +385,6 @@ impl Completions {
             move |_| {
                 work()
                     .and_then(|value| crate::agent_ports::program_answer(&op, &args, value))
-                    .map(|value| crate::agent_ports::completion_result(&op, value))
                     .map_err(|failure| crate::agent_ports::failure_payload(&failure))
             },
             |completions, key, site, outcome| {
@@ -284,7 +405,7 @@ impl Completions {
     }
 
     /// Answer a keyed guest start (R-a) by running `work`, the guest kernel's whole life, on a thread of its own and
-    /// settling its completion through the sink: `{ result, text }`, or `{ error, kind }` for a failure.
+    /// settling its completion through the sink: the answer, or `{ error, kind }` for a failure.
     pub fn defer_guest(
         this: &Arc<Self>,
         key: &str,
@@ -297,7 +418,6 @@ impl Completions {
             site,
             move |_| {
                 work()
-                    .map(|value| crate::agent_ports::completion_result("program/dispatch", value))
                     .map_err(|failure| crate::agent_ports::guest_failure_payload(&failure))
             },
             |completions, key, site, outcome| {
@@ -338,11 +458,9 @@ impl Completions {
             return Err(RunLaterError::KeyPending);
         };
         let (completions, key, site) = (this.clone(), key.to_string(), site.clone());
-        let lineage = crate::kernel::mount_barrier::thread_lineage();
         let started = schedule(Box::new({
             let (completions, key) = (completions.clone(), key.clone());
             move || {
-                let _lineage = crate::kernel::mount_barrier::enter_lineage(lineage);
                 #[cfg(test)]
                 completions.observe_test_phase(&key, lease, CompletionTestPhase::BeforeWork);
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(lease))) {
@@ -350,18 +468,18 @@ impl Completions {
                         #[cfg(test)]
                         completions.observe_test_phase(&key, lease, CompletionTestPhase::BeforeClaim);
                         if completions.claim_current(&key, lease) {
-                            deliver(&completions, &key, &site, outcome);
+                            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deliver(&completions, &key, &site, outcome))) {
+                                let why = panic_text(panic.as_ref());
+                                tracing::error!(key = %key, %why, "a deferred ask's delivery crashed; its asker hears a crashed failure");
+                                completions.deliver_crashed(&key, &site, &why);
+                            }
                         }
                     }
                     Err(panic) => {
-                        let why = panic
-                            .downcast_ref::<&str>()
-                            .map(|s| s.to_string())
-                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "a panic".to_string());
+                        let why = panic_text(panic.as_ref());
                         tracing::error!(key = %key, %why, "a deferred ask crashed; its asker hears a crashed failure");
                         if completions.claim_current(&key, lease) {
-                            completions.deliver(&key, &site, Err(OsError::new(OsErrorKind::Crashed, format!("the host's work for this ask crashed: {why}"))));
+                            completions.deliver_crashed(&key, &site, &why);
                         }
                     }
                 }
@@ -373,6 +491,10 @@ impl Completions {
             completions.cancel_current(&key, lease);
             RunLaterError::Spawn(e)
         })
+    }
+
+    fn deliver_crashed(&self, key: &str, site: &CallSite, why: &str) {
+        self.deliver(key, site, Err(OsError::new(OsErrorKind::Crashed, format!("the host's work for this ask crashed: {why}"))));
     }
 
     /// Claim then deliver in one step, for tests that do not reap a child between them.
@@ -400,6 +522,7 @@ pub enum StreamPoll {
 
 
 /// Why [`Completions::run_later`] did not start.
+#[derive(Debug)]
 pub(super) enum RunLaterError {
     KeyPending,
     Spawn(std::io::Error),
@@ -426,8 +549,50 @@ impl OsSessionPending {
 }
 
 impl crate::kernel::SessionPending for OsSessionPending {
+    fn close_socket(&self, sock: i64) -> Option<Result<(), OsError>> {
+        let request = IoRequest::Os { op: orbital_core_base::os::OsOp::Close, args: vec![Value::Number(sock as f64)], key: None, site: None, principal: None, orbital: None };
+        Some(match answered_in_place(&*self.sink.answer, &request) {
+            IoAnswer::Os(answer) => answer.map(|_| ()),
+            other => Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("os/close: unexpected host answer {other:?}"))),
+        })
+    }
+
     fn pending(&self, session: &str) -> bool {
         self.sink.session_pending(session, &self.completions.live_keys())
+    }
+
+    /// An ended session's open calls are cancelled and its booked requesters dropped (EXEC-DIST-9); one still in hand is
+    /// left to its delivery, which drops it for the ended session.
+    fn session_freed(&self, session: &str) {
+        for key in self.sink.keys_of_session(session) {
+            if !self.completions.cancel(&key) && !self.completions.in_hand(&key) {
+                self.sink.cancelled(&key);
+            }
+        }
+    }
+
+    fn tables(&self) -> Vec<(&'static str, usize)> {
+        let live = self.completions.live_count();
+        let delivering = self.completions.delivering_count();
+        let owners = self.sink.owner_count();
+        let requesters = self.sink.requester_count();
+        let stream_requesters = self.sink.stream_requester_count();
+        let lineage_requesters = self.sink.lineage_requester_count();
+        let parked = self.sink.parked_count();
+        let parked_bytes = self.sink.parked_bytes();
+        let (keyed_asks, keyed_oldest) = self.sink.open_keyed_asks();
+        vec![
+            ("completionsLive", live),
+            ("completionsDelivering", delivering),
+            ("completionOwners", owners),
+            ("completionRequesters", requesters),
+            ("completionStreamRequesters", stream_requesters),
+            ("completionLineageRequesters", lineage_requesters),
+            ("completionParked", parked),
+            ("completionParkedBytes", parked_bytes),
+            ("keyedAsksOpen", keyed_asks),
+            ("keyedAsksOldestMs", keyed_oldest),
+        ]
     }
 }
 
@@ -436,8 +601,8 @@ impl crate::kernel::SessionPending for OsSessionPending {
 /// outcome dispatches nothing. A completion can end before the dispatch that started the call has committed, so
 /// the sink remembers which dispatch deferred which key: a host runs every dispatch that may defer a call
 /// inside a [`DispatchScope`] ([`Self::begin_dispatch`], or [`Self::drive`]), and a completion for key K waits
-/// for the dispatch that deferred K to end; the kernel's dispatch lane then orders it FIFO behind every other
-/// dispatch (EXEC-CONC-1).
+/// for the dispatch that deferred K to end; the process's mailbox then orders it FIFO behind every other
+/// message of that process (EXEC-CONC-1).
 pub struct KernelCompletionSink {
     /// Weak: the kernel holds this sink (through its completions and session-pending check), so a strong edge back
     /// would keep an ended kernel, and everything it holds, alive for the life of the process.
@@ -446,9 +611,43 @@ pub struct KernelCompletionSink {
     done: Arc<CompletionDone>,
     owners: Arc<Mutex<HashMap<String, Arc<Ended>>>>,
     requesters: Requesters,
+    opened: Opened,
     /// Completions held for a `.lolo` kernel to run (`program/open { kernel: "lolo" }`) instead of this sink; `None`
     /// while the sink runs them itself.
     parked: Mutex<Option<Vec<ParkedCompletion>>>,
+    /// This sink, once a host installed it: what a completion handed to an owner's mailbox runs on.
+    me: std::sync::OnceLock<std::sync::Weak<KernelCompletionSink>>,
+    in_flight: Mutex<HashMap<String, InFlight>>,
+    /// The owners' mailboxes run on the thread that sends to them, in the canonical order, not on scheduler threads.
+    calling_thread: bool,
+    /// The run queue those mailboxes are drained from when they run on the calling thread.
+    here: crate::kernel::scheduler::here::HereQueue,
+}
+
+/// A key's runs handed to an owner's mailbox and not yet run, and the requester a cancel withdrew meanwhile: dropped once
+/// the last of them has run, so each still runs as its asker.
+#[derive(Default)]
+struct InFlight {
+    mailed: usize,
+    withdrawn: Option<Arc<Requester>>,
+}
+
+/// One mailed run of a key, counted landed when dropped, run or not.
+struct Landed {
+    sink: std::sync::Weak<KernelCompletionSink>,
+    key: String,
+    /// The asking lineage's ticket while the run is mailed (a stream's item holds none of its own, EXEC-INBOUND-1).
+    _ticket: Option<LineageTicket>,
+    /// A stream item's credit, given back once the run is done.
+    _taken: Option<Taken>,
+}
+
+impl Drop for Landed {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.upgrade() {
+            sink.landed(&self.key);
+        }
+    }
 }
 
 /// A completion's route event held for a `.lolo` kernel to run: what [`KernelCompletionSink`] would have dispatched,
@@ -465,44 +664,113 @@ pub struct ParkedCompletion {
     pub ticket: Option<Arc<LineageTicket>>,
 }
 
-/// The session and asker a held completion's runner steps it in.
-pub struct ParkedScope {
-    _asker: Option<crate::kernel::AskerGuard>,
-    _session: Option<crate::kernel::SessionGuard>,
-}
 
 /// Who asked for a deferred key: the client and session of the dispatch that deferred it.
 #[derive(Debug, Clone, Default)]
 pub struct Requester {
     pub client_id: Option<String>,
-    /// The frame session of the dispatch that deferred it (EXEC-DIST-9); `None` is the program session.
-    pub session: Option<Arc<str>>,
     /// The route mount whose `$MOUNT` work the dispatch is part of (EXEC-SEED-7): its deferred asks hold tickets.
     pub lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>,
-    /// The client session that asked for the program-session step which made the ask (EXEC-FIELD-3): its completion
-    /// reads that viewer as `@user`. `None` outside such a step.
-    pub asker: Option<Arc<str>>,
+    /// The store ask whose driver frame made the ask (EXEC-STORE-4): its completion is that driver's work, a message
+    /// to the frame, and answers the ask's call; it reads no viewer.
+    pub store_frame: Option<String>,
+    /// The context of the run that made the ask (EXEC-FIELD-3): the frame session of the dispatch that deferred it
+    /// (EXEC-DIST-9, `None` is the program session), the client session that asked for the program-session step which
+    /// made the ask (its completion reads that viewer as `@user`), who it steps as, whether it was a program-session
+    /// step or on the seam, whether it was detached, and the locale and theme it fixed. Its completion resumes in it.
+    pub(crate) context: Arc<crate::kernel::viewer_dispatch::RunContext>,
+}
+
+impl Requester {
+    /// The requester of work no viewer and no awaiting dispatch asked for.
+    fn detached() -> Self {
+        Requester { context: Arc::new(crate::kernel::viewer_dispatch::RunContext::detached()), ..Requester::default() }
+    }
+
+    /// The frame session of the dispatch that deferred the ask; `None` is the program session.
+    pub fn session(&self) -> Option<&str> {
+        self.context.session()
+    }
+
+    fn session_held(&self) -> Option<Arc<str>> {
+        self.context.session_held().cloned()
+    }
+
+    /// The client session that asked for the program-session step which made the ask; `None` outside such a step.
+    pub fn asker(&self) -> Option<&str> {
+        self.context.asker().map(|asker| &**asker)
+    }
+
+    fn asker_held(&self) -> Option<Arc<str>> {
+        self.context.asker().cloned()
+    }
 }
 
 /// Each deferred key's requester, whether the key is a stream (kept until a new ask reuses the key), and the lineage
 /// ticket a finite key holds until its completion has run.
 type Requesters = Arc<Mutex<HashMap<String, (Arc<Requester>, bool, Option<LineageTicket>)>>>;
 
+/// When each finite key was booked open, by the kernel's dispatch clock, and whether it was logged as open past
+/// [`crate::kernel::store_park::OPEN_CALL_REPORT_MS`]; a key no longer booked is dropped when the ages are read.
+type Opened = Arc<Mutex<HashMap<String, (f64, bool)>>>;
+
 /// Whether a dispatch has ended, and the keys it deferred.
 #[derive(Default)]
 struct Ended {
     over: Mutex<bool>,
-    ended: Condvar,
     keys: Mutex<Vec<String>>,
+    /// Runs held until the dispatch has ended: each is called once, by the thread that ends it.
+    then: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Ended {
+    /// Run `run` now when the dispatch has ended, else when it ends.
+    fn after(&self, run: Box<dyn FnOnce() + Send>) {
+        let over = self.over.lock();
+        if *over {
+            drop(over);
+            return run();
+        }
+        self.then.lock().push(run);
+    }
 }
 
 /// One dispatch in flight: its asks go through [`Self::answer`]; dropping it ends the dispatch for every completion
 /// waiting on a key it deferred.
 pub struct DispatchScope {
+    kernel: std::sync::Weak<RuntimeKernel>,
     ended: Arc<Ended>,
     owners: Arc<Mutex<HashMap<String, Arc<Ended>>>>,
     requester: Arc<Requester>,
     requesters: Requesters,
+    opened: Opened,
+    /// Whether dropping this scope ends its dispatch: false for a scope a called unit borrows from its caller's.
+    ends: bool,
+    /// This scope as the innermost host scope of the thread that opened it, while it lives.
+    _open: Option<crate::kernel::owners::HostScopeTicket>,
+}
+
+/// `inner`'s answer to `request`, a synchronous host ask a scheduler thread waits on in place (P5-1 compensation).
+fn answered_in_place(inner: &dyn Fn(&IoRequest) -> IoAnswer, request: &IoRequest) -> IoAnswer {
+    let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::HostAsk);
+    inner(request)
+}
+
+/// What a dispatch's scope hands the kernel to carry: its requester and its end gate, under which a unit the dispatch
+/// calls another owner for answers its asks (EXEC-CONC-12, step 4c).
+struct CallerHandle {
+    requester: Arc<Requester>,
+    ended: Arc<Ended>,
+}
+
+/// A substrate ask as its host answers it: its asker serving `requester`'s tab in `requester`'s route mount (P-058 step 11
+/// W9), so work the host begins for it runs for them.
+fn serving(request: &IoRequest, requester: &Requester) -> Option<IoRequest> {
+    let IoRequest::Substrate { op, args, key, site, asker } = request else {
+        return None;
+    };
+    let asker = asker.clone().serving(requester.client_id.as_deref(), requester.lineage.clone());
+    Some(IoRequest::Substrate { op: op.clone(), args: args.clone(), key: key.clone(), site: site.clone(), asker })
 }
 
 impl DispatchScope {
@@ -515,67 +783,89 @@ impl DispatchScope {
             // A keyed substrate ask routed `onMessage` is a stream (EXEC-QUEUE-13): every item runs in the asking session.
             IoRequest::Substrate { key: Some(key), site: Some(site), .. } => (key, site.emit.on_message.is_some()),
             IoRequest::Guest { key: Some(key), site: Some(_), .. } => (key, false),
-            IoRequest::GuestOpen { key: Some(key), site: Some(_), .. } => (key, false),
-            _ => return inner(request),
+            IoRequest::GuestWork { key: Some(key), site: Some(_), .. } => (key, false),
+            _ => return answered_in_place(inner, serving(request, &self.requester).as_ref().unwrap_or(request)),
         };
-        // A store leg's work is awaited by the very dispatch that asked it: its completions wait for this ask to be
-        // registered and for the asking step's pass to commit (its TLS state then holds what the ask used), not for that
-        // dispatch to end.
-        let store_leg = crate::kernel::mount_barrier::thread_lineage().filter(|lineage| lineage.store_ask().is_some());
-        let leg_asking = store_leg.as_ref().map(|_| Arc::new(Ended::default()));
-        match &leg_asking {
-            Some(asking) => {
-                self.owners.lock().insert(key.clone(), asking.clone());
-            }
-            None => {
-                self.owners.lock().insert(key.clone(), self.ended.clone());
-                self.ended.keys.lock().push(key.clone());
-            }
+        // A store driver's work is awaited by the call of the dispatch that asked it, never by this dispatch's end: its
+        // completions run in the frame's mailbox, behind the pass that asked (EXEC-STORE-4).
+        let frame = self.store_frame(request);
+        if frame.is_none() {
+            self.owners.lock().insert(key.clone(), self.ended.clone());
+            self.ended.keys.lock().push(key.clone());
         }
-        let answered = inner(request);
+        // Booked before the host answers, so work the host starts for the ask is begun in the asker's lineage.
+        let requester = self.requester_of_ask(key, frame.clone());
+        let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
+        let served = serving(request, &requester);
+        let previous = self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
+        let rebooked = previous.is_some();
+        let answered = answered_in_place(inner, served.as_ref().unwrap_or(request));
         let open = match &answered {
             IoAnswer::ServiceDeferred => true,
             IoAnswer::Os(Ok(_)) => stream,
             _ => false,
         };
+        if !open {
+            let mut requesters = self.requesters.lock();
+            match previous {
+                Some(previous) => requesters.insert(key.clone(), previous),
+                None => requesters.remove(key),
+            };
+        }
         if open {
-            let requester = self.requester_of_ask(key, store_leg);
-            let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
-            if self.requesters.lock().insert(key.clone(), (requester, stream, ticket)).is_some() {
+            if rebooked {
                 tracing::debug!(key = %key, "completion:key-rebooked-while-open");
             }
-        } else if leg_asking.is_some() {
-            self.owners.lock().remove(key);
-        } else {
+            if let (false, Some(kernel)) = (stream, self.kernel.upgrade()) {
+                self.opened.lock().insert(key.clone(), (kernel.clock_now(), false));
+            }
+            if let (Some(frame), false, false, Some(kernel)) = (&frame, stream, rebooked, self.kernel.upgrade()) {
+                kernel.store_calls.book(frame, key);
+            }
+        } else if frame.is_none() {
             self.release(key);
-        }
-        if let Some(asking) = leg_asking {
-            crate::kernel::mount_barrier::hold_until_pass_commits(Box::new(move || {
-                *asking.over.lock() = true;
-                asking.ended.notify_all();
-            }));
         }
         answered
     }
 
     /// Who asked for `key`: the dispatch's client, in the session of the step that made the ask, which the kernel wrote
     /// into the key ([`crate::resumable::host_call_key`]); a key the kernel did not scope keeps the dispatch's session.
-    fn requester_of_ask(&self, key: &str, store_leg: Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> Arc<Requester> {
+    fn requester_of_ask(&self, key: &str, store_frame: Option<String>) -> Arc<Requester> {
+        if store_frame.is_some() {
+            return Arc::new(Requester { store_frame, ..Requester::detached() });
+        }
         let session = match crate::resumable::call_key_session(key) {
             Some(stepped) => stepped.map(Arc::<str>::from),
-            None => self.requester.session.clone(),
+            None => self.requester.session_held(),
         };
-        // A store driver's work steps with no viewer (EXEC-STORE-4), and so do its completions.
-        let asker = match (&store_leg, &session) {
-            (None, None) => self.requester.session.clone().or_else(|| self.requester.asker.clone()),
-            _ => None,
+        let viewer = || self.requester.asker_held().or_else(|| self.requester.session_held());
+        let Some(kernel) = self.kernel.upgrade() else {
+            let asker = if session.is_none() { viewer() } else { None };
+            if session == self.requester.session_held() && asker == self.requester.asker_held() && self.requester.store_frame.is_none() {
+                return self.requester.clone();
+            }
+            let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
+            return Arc::new(Requester { client_id: self.requester.client_id.clone(), lineage: self.requester.lineage.clone(), store_frame: None, context });
         };
-        let lineage = store_leg.or_else(|| self.requester.lineage.clone());
-        let same = session == self.requester.session && asker == self.requester.asker && lineage.as_ref().map(Arc::as_ptr) == self.requester.lineage.as_ref().map(Arc::as_ptr);
+        let asked = kernel.ask_context(key);
+        let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
+        let detached = session.is_none() && asker.is_none() && self.requester.lineage.is_none();
+        let context = asked.stepping_as(session.clone(), asker.clone(), detached);
+        let same = session == self.requester.session_held() && asker.is_none() && self.requester.store_frame.is_none() && Arc::ptr_eq(&self.requester.context, &context);
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id: self.requester.client_id.clone(), session, lineage, asker })
+        Arc::new(Requester { client_id: self.requester.client_id.clone(), lineage: self.requester.lineage.clone(), store_frame: None, context })
+    }
+
+    /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
+    fn store_frame(&self, request: &IoRequest) -> Option<String> {
+        let site = match request {
+            IoRequest::Os { site, .. } | IoRequest::Substrate { site, .. } | IoRequest::Guest { site, .. } | IoRequest::GuestWork { site, .. } => site.as_ref()?,
+            _ => return None,
+        };
+        let kernel = self.kernel.upgrade()?;
+        kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone())
     }
 
     fn release(&self, key: &str) {
@@ -584,17 +874,69 @@ impl DispatchScope {
             owners.remove(key);
         }
     }
+
+    /// The dispatch's turn ended with units left (P5-1b): this thread no longer serves it, so a run started here
+    /// carries none of it.
+    fn leave_thread(&mut self) {
+        self._open = None;
+    }
+
+    /// The dispatch's next turn runs on this thread: a run started here carries it again.
+    fn enter_thread(&mut self) {
+        if !self.ends || self._open.is_some() {
+            return;
+        }
+        let handle: crate::kernel::owners::HostHandle = Arc::new(CallerHandle { requester: Arc::clone(&self.requester), ended: Arc::clone(&self.ended) });
+        self._open = self.kernel.upgrade().map(|kernel| kernel.open_host_scope(handle));
+    }
+}
+
+/// A dispatch's scope as the kernel holds it across its turns (P5-1b): the keyed asks it books stay postponed until the
+/// whole cascade ends, and its asks are answered with the sink's answerer.
+struct SinkScope {
+    scope: DispatchScope,
+    answer: Arc<CompletionAnswerer>,
+}
+
+impl crate::kernel::process_drive::AskScope for SinkScope {
+    fn answer(&self, _kernel: &RuntimeKernel, request: &IoRequest) -> IoAnswer {
+        self.scope.answer(&*self.answer, request)
+    }
+
+    fn enter_thread(&mut self) {
+        self.scope.enter_thread();
+    }
+
+    fn leave_thread(&mut self) {
+        self.scope.leave_thread();
+    }
+}
+
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic".to_string())
 }
 
 impl Drop for DispatchScope {
     fn drop(&mut self) {
-        crate::kernel::mount_barrier::release_held();
+        if !self.ends {
+            return;
+        }
         let keys = std::mem::take(&mut *self.ended.keys.lock());
         for key in &keys {
             self.release(key);
         }
         *self.ended.over.lock() = true;
-        self.ended.ended.notify_all();
+        let held = std::mem::take(&mut *self.ended.then.lock());
+        for run in held {
+            run();
+        }
+        if let (false, Some(kernel)) = (keys.is_empty(), self.kernel.upgrade()) {
+            kernel.wake_postponed();
+        }
     }
 }
 
@@ -604,14 +946,26 @@ impl KernelCompletionSink {
         answer: Arc<CompletionAnswerer>,
         done: Arc<CompletionDone>,
     ) -> Self {
+        kernel.serve_runtime_rows();
         Self {
             kernel: Arc::downgrade(&kernel),
             answer,
             done,
             owners: Arc::default(),
             requesters: Arc::default(),
+            opened: Arc::default(),
             parked: Mutex::new(None),
+            me: std::sync::OnceLock::new(),
+            in_flight: Mutex::new(HashMap::new()),
+            calling_thread: false,
+            here: Default::default(),
         }
+    }
+
+    /// Have the owners' mailboxes run on the calling thread (EXEC-CONC-2), as a host with no scheduler threads runs them.
+    pub fn on_calling_thread(mut self) -> Self {
+        self.calling_thread = true;
+        self
     }
 
     /// Hold every completion from now on for a `.lolo` kernel to run ([`Self::take_parked`]) instead of running it.
@@ -620,6 +974,61 @@ impl KernelCompletionSink {
         if parked.is_none() {
             *parked = Some(Vec::new());
         }
+    }
+
+    pub(crate) fn owner_count(&self) -> usize {
+        self.owners.lock().len()
+    }
+
+    pub(crate) fn requester_count(&self) -> usize {
+        self.requesters.lock().len()
+    }
+
+    pub(crate) fn stream_requester_count(&self) -> usize {
+        self.requesters.lock().values().filter(|(_, stream, _)| *stream).count()
+    }
+
+    pub(crate) fn lineage_requester_count(&self) -> usize {
+        self.requesters.lock().values().filter(|(requester, _, _)| requester.lineage.is_some()).count()
+    }
+
+    /// The finite keyed asks booked open and the age in whole milliseconds of the oldest, 0 when none; each open past
+    /// [`crate::kernel::store_park::OPEN_CALL_REPORT_MS`] is logged once. The asks stay open.
+    pub(crate) fn open_keyed_asks(&self) -> (usize, usize) {
+        let requesters = self.requesters.lock();
+        let now = requesters.values().any(|(_, stream, _)| !*stream).then(|| self.kernel.upgrade().map(|kernel| kernel.clock_now())).flatten();
+        let mut opened = self.opened.lock();
+        opened.retain(|key, _| requesters.get(key).is_some_and(|(_, stream, _)| !*stream));
+        let (mut open, mut oldest) = (0, 0.0_f64);
+        for (key, (requester, stream, _)) in requesters.iter() {
+            if *stream {
+                continue;
+            }
+            open += 1;
+            let (Some(now), Some((at, reported))) = (now, opened.get_mut(key)) else { continue };
+            let age = (now - *at).max(0.0);
+            oldest = oldest.max(age);
+            if age >= crate::kernel::store_park::OPEN_CALL_REPORT_MS && !*reported {
+                *reported = true;
+                tracing::warn!(key = %key, store_frame = ?requester.store_frame, session = ?requester.session(), asker = ?requester.asker(), client = ?requester.client_id, age_ms = age as u64, "completion: keyed ask open past the report age, still waiting for the host");
+            }
+        }
+        (open, oldest as usize)
+    }
+
+    pub(crate) fn parked_count(&self) -> usize {
+        self.parked.lock().as_ref().map_or(0, Vec::len)
+    }
+
+    pub(crate) fn parked_bytes(&self) -> usize {
+        let mut held = orbital_core_base::held::HeldBytes::default();
+        if let Some(parked) = self.parked.lock().as_ref() {
+            for completion in parked {
+                held.raw((completion.key.capacity() + completion.event.capacity()) as u64);
+                held.value(&completion.payload);
+            }
+        }
+        usize::try_from(held.bytes()).unwrap_or(usize::MAX)
     }
 
     /// The completions held since the last take, in arrival order.
@@ -641,12 +1050,10 @@ impl KernelCompletionSink {
         taken
     }
 
-    /// The session and asker a held completion runs in (EXEC-QUEUE-10, EXEC-FIELD-3), held while its runner steps it.
-    pub fn enter_parked(&self, parked: &ParkedCompletion) -> Option<ParkedScope> {
+    /// The context a held completion runs in (EXEC-QUEUE-10, EXEC-FIELD-3), held while its runner steps it.
+    pub fn enter_parked(&self, parked: &ParkedCompletion) -> Option<crate::kernel::viewer_dispatch::RunEntry> {
         let kernel = self.kernel.upgrade()?;
-        let session = parked.requester.session.as_ref().map(|session| kernel.enter_session(session));
-        let asker = parked.requester.asker.is_some().then(|| kernel.enter_asker(parked.requester.asker.clone()));
-        Some(ParkedScope { _asker: asker, _session: session })
+        Some(kernel.enter_context(&parked.requester.context))
     }
 
     /// A held completion's run, made by its runner: told as a completion this sink dispatched is told.
@@ -659,23 +1066,52 @@ impl KernelCompletionSink {
         self.begin_dispatch_for(None)
     }
 
-    /// Start tracking one dispatch serving `client_id`; the session this thread entered is its requester's.
+    /// Start tracking one dispatch serving `client_id`, in no route mount's lineage; the session this thread entered is
+    /// its requester's.
     pub fn begin_dispatch_for(&self, client_id: Option<&str>) -> DispatchScope {
+        self.begin_dispatch_in(client_id, None)
+    }
+
+    /// [`Self::begin_dispatch_for`] for a dispatch that is a route mount's work (EXEC-SEED-7): the keyed asks it defers
+    /// hold `lineage`'s tickets until their completions have run.
+    pub fn begin_dispatch_in(&self, client_id: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> DispatchScope {
         let kernel = self.kernel.upgrade();
+        let session = kernel.as_ref().and_then(|kernel| kernel.thread_session());
         self.scope(Arc::new(Requester {
             client_id: client_id.map(str::to_string),
-            session: kernel.as_ref().and_then(|kernel| kernel.thread_session()),
-            lineage: crate::kernel::mount_barrier::thread_lineage(),
-            asker: None,
+            lineage,
+            store_frame: None,
+            context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false)),
         }))
     }
 
     fn scope(&self, requester: Arc<Requester>) -> DispatchScope {
+        let ended: Arc<Ended> = Arc::default();
+        let handle: crate::kernel::owners::HostHandle = Arc::new(CallerHandle { requester: Arc::clone(&requester), ended: Arc::clone(&ended) });
         DispatchScope {
-            ended: Arc::default(),
+            kernel: self.kernel.clone(),
+            ended,
             owners: self.owners.clone(),
             requester,
             requesters: self.requesters.clone(),
+            opened: self.opened.clone(),
+            ends: true,
+            _open: self.kernel.upgrade().map(|kernel| kernel.open_host_scope(handle)),
+        }
+    }
+
+    /// The caller's scope, for a unit it called another owner for: its asks are booked as the caller's, and its keyed
+    /// asks' completions wait for the caller's dispatch to end; dropping it ends nothing.
+    fn borrowed(&self, caller: &CallerHandle) -> DispatchScope {
+        DispatchScope {
+            kernel: self.kernel.clone(),
+            ended: Arc::clone(&caller.ended),
+            owners: self.owners.clone(),
+            requester: Arc::clone(&caller.requester),
+            requesters: self.requesters.clone(),
+            opened: self.opened.clone(),
+            ends: false,
+            _open: None,
         }
     }
 
@@ -688,6 +1124,57 @@ impl KernelCompletionSink {
             .any(|(key, (requester, _, _))| holds_session(requester, session) && live.contains(key))
     }
 
+    /// The keys booked to run in `session`.
+    pub(crate) fn keys_of_session(&self, session: &str) -> Vec<String> {
+        self.requesters
+            .lock()
+            .iter()
+            .filter(|(_, (requester, _, _))| requester.session() == Some(session))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    fn mailing(&self, key: &str, me: &std::sync::Weak<KernelCompletionSink>, ticket: Option<LineageTicket>, taken: Option<Taken>) -> Landed {
+        self.in_flight.lock().entry(key.to_string()).or_default().mailed += 1;
+        Landed { sink: me.clone(), key: key.to_string(), _ticket: ticket, _taken: taken }
+    }
+
+    /// A ticket of the lineage `key`'s ask was made in, held while one run of its answer is handed over and run.
+    fn handed_ticket(&self, key: &str) -> Option<LineageTicket> {
+        let lineage = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.lineage.clone());
+        lineage.map(|lineage| lineage.ticket())
+    }
+
+    fn landed(&self, key: &str) {
+        let withdrawn = {
+            let mut in_flight = self.in_flight.lock();
+            let left = in_flight.get_mut(key).map(|mailed| {
+                mailed.mailed = mailed.mailed.saturating_sub(1);
+                mailed.mailed
+            });
+            if left == Some(0) { in_flight.remove(key).and_then(|mailed| mailed.withdrawn) } else { None }
+        };
+        if let Some(booked) = withdrawn {
+            self.withdraw(key, &booked);
+        }
+    }
+
+    /// Drop `key`'s requester when it is still `booked` (a new ask may have booked the key since), and its owner gate
+    /// once that dispatch has ended.
+    fn withdraw(&self, key: &str, booked: &Arc<Requester>) {
+        let removed = {
+            let mut requesters = self.requesters.lock();
+            let current = requesters.get(key).is_some_and(|(requester, _, _)| Arc::ptr_eq(requester, booked));
+            current && requesters.remove(key).is_some()
+        };
+        if removed {
+            let mut owners = self.owners.lock();
+            if owners.get(key).is_some_and(|owner| *owner.over.lock()) {
+                owners.remove(key);
+            }
+        }
+    }
+
     /// The requester of `key`: taken for a finite ask, with its lineage ticket, kept for a stream's later items.
     fn requester_of(&self, key: &str) -> (Arc<Requester>, Option<LineageTicket>) {
         let mut requesters = self.requesters.lock();
@@ -696,7 +1183,7 @@ impl KernelCompletionSink {
             Some(_) => requesters.remove(key).map(|(requester, _, ticket)| (requester, ticket)).unwrap_or_default(),
             None => {
                 tracing::debug!(key, "completion:no-requester");
-                (Arc::default(), None)
+                (Arc::new(Requester::detached()), None)
             }
         }
     }
@@ -713,62 +1200,85 @@ impl KernelCompletionSink {
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
         drive_blocking(&kernel, progress, &answer)
     }
-
-    /// Wait for the dispatch that deferred `key` to end, when one is still running.
-    fn wait_for_owner(&self, kernel: &RuntimeKernel, key: &str) {
-        kernel.wait_for_parked_key(key);
-        let owner = self.owners.lock().get(key).cloned();
-        if let Some(owner) = owner {
-            let mut over = owner.over.lock();
-            while !*over {
-                owner.ended.wait(&mut over);
-            }
-        }
-        let store_leg_work = self.requesters.lock().get(key).is_some_and(|(requester, _, _)| {
-            requester.lineage.as_ref().is_some_and(|lineage| lineage.store_ask().is_some())
-        });
-        if store_leg_work {
-            self.owners.lock().remove(key);
-            kernel.wait_for_lane_turn();
-        }
-    }
 }
 
 impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
-    /// A message an owner was sent runs as the program session's own work: its keyed asks are booked as a completion's
-    /// are, and what it did is reported as a completion's is.
-    fn run_owned(&self, kernel: &RuntimeKernel, first: (&str, &str, &str), progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>) {
-        let scope = self.scope(Arc::new(Requester::default()));
-        let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-        let result = crate::resumable::drive_concurrent(kernel, progress, &answer);
-        let (trait_name, row, event) = first;
-        let site = CallSite {
-            orbital: None,
-            trait_name: trait_name.to_string(),
-            follow_on: true,
-            entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
-            emit: crate::resumable::CallRoutes::default(),
+    fn threads(&self) -> bool {
+        !self.calling_thread
+    }
+
+    fn here_queue(&self) -> Option<&crate::kernel::scheduler::here::HereQueue> {
+        self.calling_thread.then_some(&self.here)
+    }
+
+    /// A message's cascade or a store driver's pass is the program's own work: its keyed asks are booked as a completion's
+    /// are. A called unit's asks are the caller's when its host opened a scope for the caller's dispatch; with none (a bare
+    /// kernel dispatch), they are the program's own work too. A viewer's dispatch is scoped to its tab and route mount.
+    fn scope(&self, of: crate::kernel::process_drive::AskScopeOf<'_>) -> Box<dyn crate::kernel::process_drive::AskScope> {
+        use crate::kernel::process_drive::AskScopeOf;
+        let scope = match of {
+            AskScopeOf::Program => self.scope(Arc::new(Requester::default())),
+            AskScopeOf::Caller(caller) => match caller.and_then(|handle| handle.downcast_ref::<CallerHandle>()) {
+                Some(caller) => self.borrowed(caller),
+                None => self.scope(Arc::new(Requester::default())),
+            },
+            AskScopeOf::Viewer { client_id, lineage } => self.begin_dispatch_in(client_id, lineage),
         };
-        (self.done)(&site, event, &Value::Null, None, result);
+        Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) })
+    }
+
+    fn report(&self, site: &CallSite, event: &str, payload: &Value, client_id: Option<&str>, result: Result<DispatchOutcomes, DispatchError>) {
+        (self.done)(site, event, payload, client_id, result);
+    }
+
+    fn run_completion(&self, _kernel: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _postponed: bool) {
+        let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt } = completion;
+        let _receipt = receipt;
+        self.run_kind(&site, &key, kind);
+    }
+
+    /// The dispatch that deferred `key` has not ended, a dispatch parked on it is still parked, or a
+    /// dispatch of the session that asked waits on a call (owner 2026-11-30, Q1).
+    fn completion_waits(&self, key: &str, session_waits: &dyn Fn(&str) -> bool) -> bool {
+        let session = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session_held());
+        if session.is_some_and(|session| session_waits(&*session)) {
+            return true;
+        }
+        if self.kernel.upgrade().is_some_and(|kernel| kernel.keyed_parks.is_open(key)) {
+            return true;
+        }
+        let owner = self.owners.lock().get(key).cloned();
+        owner.is_some_and(|owner| !*owner.over.lock())
     }
 }
 
 impl KernelCompletionSink {
     /// The kernel that owns `site`'s row (EXEC-CONC-10): a scheduler for a program-wide row, else the program's.
+    /// A store driver's work belongs to the driver's frame, a program-session row: the row kernel the frame's key chose,
+    /// never chosen through the session that asked the store.
     fn owner_kernel(&self, site: &CallSite, key: &str) -> Option<Arc<RuntimeKernel>> {
         let kernel = self.kernel.upgrade()?;
+        let frame = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.store_frame.clone());
+        if let Some(frame) = frame.or_else(|| kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone())) {
+            return Some(kernel.owner_of_frame(&frame));
+        }
         let owner = kernel.owner_of_site(&site.trait_name, &site.entity_id);
         if !Arc::ptr_eq(&owner, &kernel) {
             return Some(owner);
         }
         // An ask a viewer's dispatch made completes on that viewer's scheduler, as the rest of its work runs there.
-        let viewer = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session.clone().or_else(|| requester.asker.clone()));
+        let viewer = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session_held().or_else(|| requester.asker_held()));
         Some(viewer.and_then(|viewer| kernel.viewer_owner(&viewer)).unwrap_or(kernel))
     }
 }
 
 impl OsCompletionSink for KernelCompletionSink {
+    fn host_wake(&self) -> Option<Arc<crate::kernel::HostWake>> {
+        self.kernel.upgrade().map(|kernel| kernel.host_wake())
+    }
+
     fn attached(self: Arc<Self>) {
+        let _ = self.me.set(Arc::downgrade(&self));
         if let Some(kernel) = self.kernel.upgrade() {
             let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = self;
             kernel.serve_owners(Arc::downgrade(&runner));
@@ -776,47 +1286,172 @@ impl OsCompletionSink for KernelCompletionSink {
     }
 
     fn complete(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
+        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Complete(outcome), None);
+    }
 
-        // The deferring dispatch parks a TLS operation only after the host deferred its raw ask, and a read whose bytes
-        // were already waiting completes at once: the park is read once that dispatch has ended.
-        if let Some(kernel) = self.kernel.upgrade() {
-            self.wait_for_owner(&kernel, key);
-        }
-        let outcome = self.finish_tls(key, outcome);
-        let Some(kernel) = self.owner_kernel(site, key) else { return };
-        match kernel.completion_route(site, key, outcome) {
-            Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed),
-            None => self.end_unrouted(&kernel, site, key),
-        }
+    fn message_taken(&self, site: &CallSite, key: &str, event: Value, taken: Taken) {
+        let routed = CallSite { emit: CallRoutes { success: site.emit.on_message.clone(), ..CallRoutes::default() }, ..site.clone() };
+        self.to_owner(&routed, key, crate::kernel::owners::CompletionKind::Complete(Ok(event)), Some(taken));
     }
 
     fn settle(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>) {
-        let failed = outcome.is_err();
-        match crate::resumable::substrate_completion_event(site, key, outcome) {
-            Some((event, payload)) => self.dispatch_completion(site, key, event, payload, failed),
-            None => {
-                if let Some(kernel) = self.owner_kernel(site, key) {
-                    self.wait_for_owner(&kernel, key);
-                    self.end_unrouted(&kernel, site, key);
-                }
-            }
-        }
+        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Settle(outcome), None);
     }
 
     fn ended(&self, site: &CallSite, key: &str) {
-        let Some(kernel) = self.owner_kernel(site, key) else { return };
-        self.wait_for_owner(&kernel, key);
-        self.end_unrouted(&kernel, site, key);
+        self.to_owner(site, key, crate::kernel::owners::CompletionKind::Ended, None);
+    }
+
+    fn dropped_asks(&self) -> Vec<String> {
+        self.kernel.upgrade().map(|kernel| kernel.take_dropped_ask_keys()).unwrap_or_default()
+    }
+
+    fn dropped_ask_settled(&self, key: &str) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            kernel.release_closed_ask(key);
+        }
+    }
+
+    fn cancelled(&self, key: &str) {
+        let Some(booked) = self.requesters.lock().get(key).map(|(requester, _, _)| Arc::clone(requester)) else { return };
+        if let Some(mailed) = self.in_flight.lock().get_mut(key) {
+            mailed.withdrawn = Some(booked);
+            return;
+        }
+        self.withdraw(key, &booked);
     }
 }
 
 impl KernelCompletionSink {
-    /// A keyed call that ended with no route event to carry it (a stream's end, an outcome its call declared no route
-    /// for): its ask ends all the same, so the row it held can go (EXEC-QUEUE-10, EXEC-STORE-4).
-    fn end_unrouted(&self, kernel: &RuntimeKernel, site: &CallSite, key: &str) {
+    /// Run `run` as the owner of `site`'s row (EXEC-CONC-12): handed to that owner's mailbox, so a host's answer never
+    /// steps a row while its owner has a message in hand, answers to one owner run in the order they arrived, and a
+    /// completion waits there while the dispatch that asked is open. A store driver's work goes to its frame's mailbox
+    /// (EXEC-STORE-4); a mount's work keeps its lineage ticket until it has run there (EXEC-SEED-7). One held for a
+    /// `.lolo` kernel is parked for it, never run here. A completion no owner takes is dropped and its waiter hears the
+    /// `Down` ([`Self::drop_completion`]).
+    fn to_owner(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind, taken: Option<Taken>) {
+        enum To {
+            Owner(Arc<RuntimeKernel>),
+            Frame(String),
+        }
+        let ticket = self.handed_ticket(key);
+        let Some(me) = self.me.get().cloned() else {
+            drop(ticket);
+            return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: no host attached its sink, so no owner takes it")));
+        };
+        let Some(kernel) = self.kernel.upgrade() else {
+            return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: its kernel ended")));
+        };
+        let requester = self.requesters.lock().get(key).map(|(requester, _, _)| Arc::clone(requester));
+        // An answer that arrives before its ask is booked is still the frame's when its site steps in one. A frame's
+        // answer always goes to its mailbox, behind the pass that asked; it is never held for a `.lolo` kernel.
+        let frame = match &requester {
+            Some(requester) => requester.store_frame.clone(),
+            None => kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone()),
+        };
+        let to = match frame {
+            Some(frame) => To::Frame(frame),
+            None if self.parked.lock().is_some() => {
+                // The park the asking dispatch registers is read only once that dispatch has ended (the order the
+                // mailbox gives), by a callback, never a wait.
+                let ended = self.owners.lock().get(key).cloned();
+                let (site, key) = (site.clone(), key.to_string());
+                let run: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    let _ticket = ticket;
+                    let _taken = taken;
+                    if let Some(sink) = me.upgrade() {
+                        sink.run_kind(&site, &key, kind);
+                    }
+                });
+                match ended {
+                    Some(ended) => ended.after(run),
+                    None => run(),
+                }
+                return;
+            }
+            None => match self.owner_kernel(site, key) {
+                Some(owner) => To::Owner(owner),
+                None => return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: its owner kernel did not resolve"))),
+            },
+        };
+        let completion = crate::kernel::owners::OwnerCompletion {
+            site: site.clone(),
+            key: key.to_string(),
+            kind,
+            receipt: Some(crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket, taken))),
+        };
+        let sent = match to {
+            To::Owner(owner) => kernel.mail_completion(&owner, None, completion),
+            To::Frame(frame) => kernel.mail_completion(&kernel.owner_of_frame(&frame), Some(&frame), completion),
+        };
+        if let Err(refused) = sent {
+            let crate::kernel::owners::OwnerCompletion { key, receipt, .. } = refused;
+            let _receipt = receipt;
+            self.drop_completion(&key, Down::Refused(format!("the completion of `{key}` was refused: no owner's mailbox took it")));
+        }
+    }
+
+    /// A completion nothing can take: counted, logged, and its waiter (the store call that booked it) hears `down`; the
+    /// requester it was booked under is released with it.
+    fn drop_completion(&self, key: &str, down: Down) {
+        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, down = %down, "completion:dropped");
+        let booked = self.requesters.lock().remove(key);
+        self.owners.lock().remove(key);
+        let Some(kernel) = self.kernel.upgrade() else { return };
+        kernel.keyed_parks.completion_dropped();
+        if let Some(frame) = booked.and_then(|(requester, _, _)| requester.store_frame.clone()) {
+            kernel.store_calls.fail_call(&frame, &down);
+        }
+    }
+
+    /// Run a host's answer, taken from its owner's mailbox once the dispatch that asked had ended.
+    fn run_kind(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind) {
+        match kind {
+            crate::kernel::owners::CompletionKind::Complete(outcome) => self.complete_now(site, key, outcome),
+            crate::kernel::owners::CompletionKind::Settle(outcome) => self.settle_now(site, key, outcome),
+            crate::kernel::owners::CompletionKind::Ended => self.ended_now(site, key),
+        }
+    }
+
+    fn complete_now(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
+        let outcome = self.finish_tls(key, outcome);
+        let Some(kernel) = self.owner_kernel(site, key) else { return };
+        match kernel.completion_route(site, key, outcome) {
+            Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed),
+            None => self.answer_unrouted(key),
+        }
+    }
+
+    fn settle_now(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>) {
+        let failed = outcome.is_err();
+        match crate::resumable::substrate_completion_event(site, key, outcome) {
+            Some((event, payload)) => self.dispatch_completion(site, key, event, payload, failed),
+            None => self.answer_unrouted(key),
+        }
+    }
+
+    /// A store driver's ask whose outcome takes no declared route is still answered: its call never waits on it.
+    fn answer_unrouted(&self, key: &str) {
+        let Some(kernel) = self.kernel.upgrade() else { return };
+        let frame = {
+            let mut requesters = self.requesters.lock();
+            let booked = requesters.get(key).is_some_and(|(requester, stream, _)| !*stream && requester.store_frame.is_some());
+            if booked { requesters.remove(key).and_then(|(requester, _, _)| requester.store_frame.clone()) } else { None }
+        };
+        if let Some(frame) = frame {
+            drop(kernel.store_calls.booked(&frame, key));
+        }
+    }
+
+    fn ended_now(&self, site: &CallSite, key: &str) {
+        let Some(kernel) = self.owner_kernel(site, key) else { return };
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
-        let requester = program_wide_requester(kernel, site, requester);
-        let _session = requester.session.as_ref().map(|session| kernel.enter_session(session));
+        let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
+        let requester = program_wide_requester(&kernel, site, requester);
+        if requester.session().is_some_and(|session| kernel.session_ended(session)) {
+            return;
+        }
+        let _session = requester.session().map(|session| kernel.enter_session(session));
         if let Err(error) = kernel.end_keyed_ask(&site.trait_name, &site.entity_id, key) {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call that ended with no route could not settle its row");
         }
@@ -830,16 +1465,18 @@ fn in_lineage(parked: &ParkedCompletion, lineage: &Arc<crate::kernel::mount_barr
 }
 
 fn holds_session(requester: &Requester, session: &str) -> bool {
-    requester.session.as_deref() == Some(session) || requester.asker.as_deref() == Some(session)
+    requester.session() == Some(session) || requester.asker() == Some(session)
 }
 
 /// A completion routed to a trait mounted only on a `boot` endpoint runs in the program session, its one instance's
 /// session, whatever session asked; the asking client still receives its result (EXEC-DIST-9).
 fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Arc<Requester>) -> Arc<Requester> {
-    if requester.session.is_none() || !kernel.program_wide(&site.trait_name) {
+    if requester.session().is_none() || !kernel.program_wide(&site.trait_name) {
         return requester;
     }
-    Arc::new(Requester { client_id: requester.client_id.clone(), session: None, lineage: requester.lineage.clone(), asker: requester.asker.clone().or_else(|| requester.session.clone()) })
+    let asker = requester.asker_held().or_else(|| requester.session_held());
+    let context = requester.context.stepping_as(None, asker.clone(), asker.is_none() && requester.lineage.is_none());
+    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_frame: requester.store_frame.clone(), context })
 }
 
 impl KernelCompletionSink {
@@ -859,7 +1496,7 @@ impl KernelCompletionSink {
                 Some(TlsCompletion::Done(done)) => return done,
                 Some(TlsCompletion::Ask { op, args }) => {
                     parked = true;
-                    raw = match (self.answer)(&IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None }) {
+                    raw = match answered_in_place(&*self.answer, &IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None }) {
                         IoAnswer::Os(answer) => answer.map(Secret::into_inner),
                         other => Err(OsError::new(orbital_core_base::os::OsErrorKind::Io, format!("unexpected host answer {other:?}"))),
                     };
@@ -878,12 +1515,18 @@ impl KernelCompletionSink {
     fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool) {
         // A completion that outlives its kernel has nothing to dispatch into.
         let Some(kernel) = self.owner_kernel(site, key) else { return };
-        self.wait_for_owner(&kernel, key);
         let (requester, ticket) = self.requester_of(key);
+        // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
+        let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
-        tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session, asker = ?requester.asker, "completion requester");
-        // A store leg's work is awaited in place by the dispatch that asked it, so it is never held for a runner.
-        let store_leg_work = requester.lineage.as_ref().is_some_and(|lineage| lineage.store_ask().is_some());
+        // A session that ended owns nothing to step: its completion is dropped, as a message to an ended owner is.
+        if requester.session().is_some_and(|session| kernel.session_ended(session)) {
+            tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session(), "completion:session-ended");
+            return;
+        }
+        tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, session = ?requester.session(), asker = ?requester.asker(), "completion requester");
+        // A store driver's work is awaited by the call of the dispatch that asked it, so it is never held for a runner.
+        let store_leg_work = requester.store_frame.is_some();
         let ticket = {
             let mut held = self.parked.lock();
             match (store_leg_work, held.as_mut()) {
@@ -901,14 +1544,33 @@ impl KernelCompletionSink {
             }
         };
         let _ticket = ticket;
-        // A completion no viewer and no awaiting dispatch asked for is detached: its cascade is nobody's answer.
-        let _detached = (requester.session.is_none() && requester.asker.is_none() && requester.lineage.is_none())
-            .then(crate::kernel::owners::DetachedScope::enter);
-        let _lineage = crate::kernel::mount_barrier::enter_lineage(requester.lineage.clone());
-        let _session = requester.session.as_ref().map(|session| kernel.enter_session(session));
-        // A completion stepping in the program session for a viewer's ask reads that viewer as who asked (EXEC-FIELD-3).
-        let _asker = requester.asker.is_some().then(|| kernel.enter_asker(requester.asker.clone()));
+        // It resumes in the context of the run that made the ask (EXEC-FIELD-3): its session, asker, who it steps as,
+        // whether it was a program step, on the seam, or detached, whoever the session is signed in as now.
+        let _context = kernel.enter_context(&requester.context);
         let scope = self.scope(requester.clone());
+        // Run as its owner's mailbox message, the route is driven on that owner's turns and parks on the calls it waits on
+        // (P-058 L3); anywhere else (one kernel, no owners served) each run is driven whole here.
+        if kernel.parks_here() {
+            if let Some(refused) = kernel.refused_route(site, key, &event) {
+                (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));
+                return;
+            }
+            let Some(runner) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
+            let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = runner;
+            let route = kernel.begin_route(site, event, payload, failed);
+            let end = crate::kernel::process_drive::RouteReply {
+                site: site.clone(),
+                key: key.to_string(),
+                route,
+                context: Arc::clone(&requester.context),
+                client_id: requester.client_id.clone(),
+                frame: requester.store_frame.clone(),
+                _ticket,
+                _work,
+            };
+            let scope = Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) });
+            return kernel.drive_route(&runner, scope, end);
+        }
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
         let delivered = kernel.dispatch_route(site, key, event, payload, failed, &answer);
         (self.done)(site, &delivered.event, &delivered.payload, requester.client_id.as_deref(), delivered.result);
@@ -937,7 +1599,6 @@ mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         ));
         let sink = Arc::new(KernelCompletionSink::new(
             kernel.clone(),
@@ -960,35 +1621,106 @@ mod tests {
     }
 
     fn recv_ask(key: &str) -> IoRequest {
-        IoRequest::Os { op: orbital_core_base::os::OsOp::Recv, args: vec![Value::Number(3.0), Value::Number(16.0)], key: Some(key.to_string()), site: None, principal: None, orbital: None }
+        recv_ask_at(key, None)
+    }
+
+    fn recv_ask_at(key: &str, site: Option<CallSite>) -> IoRequest {
+        IoRequest::Os { op: orbital_core_base::os::OsOp::Recv, args: vec![Value::Number(3.0), Value::Number(16.0)], key: Some(key.to_string()), site, principal: None, orbital: None }
     }
 
     fn asked(sink: &KernelCompletionSink, key: &str) -> bool {
         sink.owners.lock().get(key).is_none_or(|owner| *owner.over.lock())
     }
 
+    fn program_dispatch_ask(key: Option<&str>) -> IoRequest {
+        let site = key.map(|_| CallSite { emit: CallRoutes { success: Some("DONE".to_string()), ..CallRoutes::default() }, ..rows_site() });
+        IoRequest::Substrate { op: "program/dispatch".to_string(), args: Vec::new(), key: key.map(str::to_string), site, asker: crate::resumable::Asker::default() }
+    }
+
+    fn asker_the_host_saw(scope: &DispatchScope, request: &IoRequest) -> crate::resumable::Asker {
+        let seen = std::sync::Mutex::new(None);
+        scope.answer(&|request| {
+            if let IoRequest::Substrate { asker, .. } = request {
+                *seen.lock().unwrap() = Some(asker.clone());
+            }
+            IoAnswer::ServiceDeferred
+        }, request);
+        seen.into_inner().unwrap().expect("the host was asked")
+    }
+
+    // P-058 step 11 W9: the host answering a substrate ask is told, on the ask, the tab and route mount of the dispatch
+    // that asked, so work it begins for the ask runs for them without reading its own thread.
     #[test]
-    fn a_store_legs_ask_counts_as_asked_only_once_the_asking_pass_commits() {
+    fn a_substrate_ask_carries_the_asking_dispatchs_tab_and_mount_to_its_host() {
         let (sink, _kernel) = served_sink();
-        let lineage = crate::kernel::mount_barrier::MountLineage::for_store_ask("store-9");
-        let _leg = crate::kernel::mount_barrier::enter_lineage(Some(lineage));
+        let lineage = Arc::new(crate::kernel::mount_barrier::MountLineage::default());
+        let scope = sink.begin_dispatch_in(Some("tab-a"), Some(lineage.clone()));
+        for request in [program_dispatch_ask(None), program_dispatch_ask(Some("k-1"))] {
+            let asker = asker_the_host_saw(&scope, &request);
+            assert_eq!(asker.client(), Some("tab-a"), "{request:?}");
+            assert!(asker.lineage().is_some_and(|seen| Arc::ptr_eq(seen, &lineage)), "{request:?}");
+        }
+    }
+
+    // Control: an ask from a dispatch serving no tab outside any route mount carries neither.
+    #[test]
+    fn control_a_substrate_ask_from_a_dispatch_with_no_tab_carries_none() {
+        let (sink, _kernel) = served_sink();
+        let scope = sink.begin_dispatch_in(None, None);
+        let asker = asker_the_host_saw(&scope, &program_dispatch_ask(None));
+        assert_eq!((asker.client(), asker.lineage().is_some()), (None, false));
+    }
+
+    // EXEC-STORE-4: a store frame's ask books no gate on the dispatch that asked it: its completion waits in the frame's
+    // mailbox behind the pass that asked, never on a dispatch's end.
+    #[test]
+    fn a_store_frames_ask_books_no_gate_on_the_asking_dispatch() {
+        let (sink, kernel) = served_sink();
+        kernel.open_store_ask_frame_for_test("store-9");
         let scope = sink.scope(Arc::new(Requester::default()));
-        let answer = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask("k"));
+        let answer = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
         assert!(matches!(answer, IoAnswer::ServiceDeferred));
-        assert!(!asked(&sink, "k"));
-        crate::kernel::mount_barrier::release_held();
+        assert!(sink.owners.lock().get("k").is_none());
         assert!(asked(&sink, "k"));
     }
 
     #[test]
-    fn control_an_ask_outside_a_store_leg_is_released_with_its_dispatch_not_its_pass() {
+    fn control_an_ask_outside_a_store_leg_is_released_with_its_dispatch() {
         let (sink, _kernel) = served_sink();
         let scope = sink.scope(Arc::new(Requester::default()));
         let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask("k"));
-        crate::kernel::mount_barrier::release_held();
         assert!(!asked(&sink, "k"));
         drop(scope);
         assert!(asked(&sink, "k"));
+    }
+
+    // EXEC-STORE-4: a store driver's deferred ask belongs to the driver's frame: it reads no viewer, holds no lineage
+    // ticket, and its completion runs on the row kernel the frame's key chose, never the asking session's kernel.
+    #[test]
+    fn a_store_frames_ask_is_booked_as_the_drivers_work_not_the_asking_viewers() {
+        let (sink, kernel) = served_sink();
+        kernel.open_store_ask_frame_for_test("store-9");
+        let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
+        let scope = sink.scope(Arc::new(viewer));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
+        let booked = sink.requesters.lock().get("k").map(|(requester, _, ticket)| (Arc::clone(requester), ticket.is_some())).expect("the ask is booked");
+        assert_eq!(booked.0.store_frame.as_deref(), Some("store-9"));
+        assert_eq!((booked.0.session(), booked.0.asker(), booked.0.client_id.as_deref(), booked.1), (None, None, None, false));
+        let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
+        assert!(Arc::ptr_eq(&ran_on, &kernel.owner_of_frame("store-9")), "a store frame's completion runs on its frame's kernel");
+        let viewers = kernel.viewer_owner("tab-a").expect("a served program has session kernels");
+        assert!(!Arc::ptr_eq(&ran_on, &viewers), "a store frame's completion runs on the asking session's kernel");
+    }
+
+    #[test]
+    fn control_the_same_ask_outside_a_store_frame_keeps_the_asking_viewer() {
+        let (sink, _kernel) = served_sink();
+        let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
+        let scope = sink.scope(Arc::new(viewer));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
+        let booked = sink.requesters.lock().get("k").map(|(requester, _, _)| Arc::clone(requester)).expect("the ask is booked");
+        assert_eq!(booked.store_frame, None);
+        assert_eq!(booked.client_id.as_deref(), Some("tab"));
     }
 
     #[test]
@@ -997,6 +1729,47 @@ mod tests {
         sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
         let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
         assert!(Arc::ptr_eq(&ran_on, &kernel));
+    }
+
+    fn opened_ago(sink: &KernelCompletionSink, key: &str, ms: f64) {
+        sink.opened.lock().get_mut(key).expect("the ask's open time is booked").0 -= ms;
+    }
+
+    #[test]
+    fn a_deferred_keyed_ask_is_open_with_its_age_until_its_booking_ends() {
+        let (sink, _kernel) = served_sink();
+        let scope = sink.scope(Arc::new(Requester::default()));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask("k"));
+        drop(scope);
+        assert_eq!(sink.open_keyed_asks().0, 1);
+        opened_ago(&sink, "k", 500.0);
+        let (open, oldest) = sink.open_keyed_asks();
+        assert_eq!(open, 1);
+        assert!((500..crate::kernel::store_park::OPEN_CALL_REPORT_MS as usize).contains(&oldest), "{oldest}");
+        sink.cancelled("k");
+        assert_eq!(sink.open_keyed_asks(), (0, 0));
+        assert!(sink.opened.lock().is_empty(), "an ended booking's open time is dropped");
+    }
+
+    #[test]
+    fn a_keyed_ask_open_past_the_report_age_is_reported_once_and_stays_booked() {
+        let (sink, _kernel) = served_sink();
+        let scope = sink.scope(Arc::new(Requester::default()));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask("k"));
+        opened_ago(&sink, "k", crate::kernel::store_park::OPEN_CALL_REPORT_MS);
+        assert!(sink.open_keyed_asks().1 >= crate::kernel::store_park::OPEN_CALL_REPORT_MS as usize);
+        assert_eq!(sink.opened.lock().get("k").map(|(_, reported)| *reported), Some(true));
+        assert!(sink.requesters.lock().contains_key("k"), "a report ends nothing");
+    }
+
+    #[test]
+    fn control_a_stream_or_an_answered_ask_is_no_open_keyed_ask() {
+        let (sink, _kernel) = served_sink();
+        assert_eq!(sink.open_keyed_asks(), (0, 0));
+        sink.requesters.lock().insert("s".to_string(), (Arc::new(Requester::default()), true, None));
+        let scope = sink.scope(Arc::new(Requester::default()));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::Os(Ok(Value::Null.into())), &recv_ask("k"));
+        assert_eq!(sink.open_keyed_asks(), (0, 0));
     }
     use orbital_core_base::json_value::from_json_value;
     use crate::resumable::CallRoutes;
@@ -1023,10 +1796,14 @@ mod tests {
 
     fn scope_of(session: Option<&str>, asker: Option<&str>) -> DispatchScope {
         DispatchScope {
+            kernel: std::sync::Weak::new(),
             ended: Arc::default(),
             owners: Arc::default(),
-            requester: Arc::new(Requester { client_id: Some("c".to_string()), session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from) }),
+            requester: Arc::new(Requester { client_id: Some("c".to_string()), ..requester(session, asker) }),
             requesters: Default::default(),
+            opened: Default::default(),
+            ends: true,
+            _open: None,
         }
     }
 
@@ -1036,28 +1813,28 @@ mod tests {
     fn an_ask_a_program_session_completion_makes_for_a_viewer_keeps_that_viewer_as_who_asked() {
         let key = crate::resumable::host_call_key(None, "T", "row", "k");
         let next = scope_of(None, Some("viewer-1")).requester_of_ask(&key, None);
-        assert_eq!(next.session, None);
-        assert_eq!(next.asker.as_deref(), Some("viewer-1"));
+        assert_eq!(next.session(), None);
+        assert_eq!(next.asker(), Some("viewer-1"));
     }
 
     #[test]
     fn control_a_program_session_ask_no_viewer_asked_for_has_no_asker() {
         let key = crate::resumable::host_call_key(None, "T", "row", "k");
-        assert_eq!(scope_of(None, None).requester_of_ask(&key, None).asker, None);
+        assert_eq!(scope_of(None, None).requester_of_ask(&key, None).asker(), None);
     }
 
     #[test]
     fn control_a_program_session_ask_made_in_a_viewer_dispatch_reads_that_viewer() {
         let key = crate::resumable::host_call_key(None, "T", "row", "k");
-        assert_eq!(scope_of(Some("viewer-2"), None).requester_of_ask(&key, None).asker.as_deref(), Some("viewer-2"));
+        assert_eq!(scope_of(Some("viewer-2"), None).requester_of_ask(&key, None).asker(), Some("viewer-2"));
     }
 
     #[test]
     fn control_a_viewer_session_ask_runs_in_that_session_with_no_asker() {
         let key = crate::resumable::host_call_key(Some("viewer-3"), "T", "row", "k");
         let next = scope_of(Some("viewer-3"), None).requester_of_ask(&key, None);
-        assert_eq!(next.session.as_deref(), Some("viewer-3"));
-        assert_eq!(next.asker, None);
+        assert_eq!(next.session(), Some("viewer-3"));
+        assert_eq!(next.asker(), None);
     }
 
     // G-CROSS-922: a store driver steps with no viewer (EXEC-STORE-4). Were its completions to step for the viewer whose
@@ -1065,24 +1842,22 @@ mod tests {
     #[test]
     fn a_store_legs_ask_made_in_a_viewer_dispatch_has_no_asker() {
         let key = crate::resumable::host_call_key(None, "RowsHttp", "store-9", "send");
-        let leg = crate::kernel::mount_barrier::MountLineage::for_store_ask("store-9");
-        let next = scope_of(Some("viewer-4"), None).requester_of_ask(&key, Some(leg));
-        assert_eq!(next.session, None);
-        assert_eq!(next.asker, None);
-        assert!(next.lineage.as_ref().is_some_and(|lineage| lineage.store_ask() == Some("store-9")));
+        let next = scope_of(Some("viewer-4"), None).requester_of_ask(&key, Some("store-9".to_string()));
+        assert_eq!(next.session(), None);
+        assert_eq!(next.asker(), None);
+        assert_eq!(next.store_frame.as_deref(), Some("store-9"));
     }
 
     #[test]
     fn edge_a_store_legs_ask_made_by_a_completion_stepping_for_a_viewer_has_no_asker() {
         let key = crate::resumable::host_call_key(None, "RowsHttp", "store-9", "read");
-        let leg = crate::kernel::mount_barrier::MountLineage::for_store_ask("store-9");
         let mut scope = scope_of(None, Some("viewer-5"));
-        scope.requester = Arc::new(Requester { lineage: Some(leg.clone()), ..(*scope.requester).clone() });
-        assert_eq!(scope.requester_of_ask(&key, Some(leg)).asker, None);
+        scope.requester = Arc::new(Requester { store_frame: Some("store-9".to_string()), ..(*scope.requester).clone() });
+        assert_eq!(scope.requester_of_ask(&key, Some("store-9".to_string())).asker(), None);
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {
-        Requester { client_id: None, session: session.map(Arc::from), lineage: None, asker: asker.map(Arc::from) }
+        Requester { client_id: None, lineage: None, store_frame: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)) }
     }
 
     // A session whose viewer a program-session ask is still running for is not quiet: freeing it would drop the identity
@@ -1106,7 +1881,7 @@ mod tests {
             completion_event(&site(Some("OK"), Some("BAD")), "k1", Ok(exited(3.0)))
                 .expect("routed");
         assert_eq!(event, "OK");
-        assert_eq!(payload.get_path("code"), Some(&Value::Number(3.0)));
+        assert_eq!(payload.get_path("value.code"), Some(&Value::Number(3.0)));
         assert_eq!(
             payload.get_path("key"),
             Some(&Value::string("k1"))
@@ -1161,16 +1936,13 @@ mod tests {
         }
         let grants = OsGrants::default();
         let handles = OsHandles::default();
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         let os = OsHost {
             grants: &grants,
             handles: &handles,
-            on_event: &on_event,
             secrets: None,
         };
         let host = PortHost {
             secrets: &NoSecrets,
-            on_event: &on_event,
             os: Some(&os),
         };
         assert!(handles.completions.begin("w1"));
@@ -1208,27 +1980,41 @@ mod tests {
             IoRequest::ReadRow { .. } => IoAnswer::Row(Err("no row".to_string())),
             _ => IoAnswer::Service(Err("no host".to_string())),
         });
+        let (finished, ran) = std::sync::mpsc::channel();
+        let finished = Mutex::new(finished);
         let done: Arc<CompletionDone> =
-            Arc::new(|_, _, _, _, result| assert!(result.is_ok(), "{result:?}"));
-        let sink = KernelCompletionSink::new(kernel.clone(), answer, done);
+            Arc::new(move |_, _, _, _, result| {
+                assert!(result.is_ok(), "{result:?}");
+                let _ = finished.lock().send(());
+            });
+        let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
         let mut at_row = site(Some("OK"), None);
         at_row.trait_name = "Host".to_string();
         at_row.entity_id = "row-7".to_string();
         sink.complete(&at_row, "k", Ok(exited(0.0)));
-        assert_eq!(kernel.snapshot_trait("Host", Some("row-7")).state, "done");
+        ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert_eq!(kernel.host_turn(None).snapshot_trait("Host", Some("row-7")).state, "done");
         assert_ne!(
-            kernel.snapshot_trait("Host", None).state,
+            kernel.host_turn(None).snapshot_trait("Host", None).state,
             "done",
             "control: the singleton frame is untouched"
         );
         let mut at_singleton = site(Some("OK"), None);
         at_singleton.trait_name = "Host".to_string();
         sink.complete(&at_singleton, "k2", Ok(exited(0.0)));
+        ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the singleton completion ran");
         assert_eq!(
-            kernel.snapshot_trait("Host", None).state,
+            kernel.host_turn(None).snapshot_trait("Host", None).state,
             "done",
             "control: an id-less call addresses the singleton"
         );
+    }
+
+    /// A sink serving owners, as every host attaches it: its completions are mailbox messages.
+    fn attach(sink: KernelCompletionSink) -> Arc<KernelCompletionSink> {
+        let sink = Arc::new(sink);
+        sink.clone().attached();
+        sink
     }
 
     /// The kernel is returned so the test holds it: the sink only borrows it weakly.
@@ -1240,13 +2026,16 @@ mod tests {
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
         ));
-        let answer: Arc<CompletionAnswerer> = Arc::new(|_| IoAnswer::Service(Err("no host".to_string())));
+        let answer: Arc<CompletionAnswerer> = Arc::new(|request: &IoRequest| match request {
+            IoRequest::Clock => IoAnswer::Clock(Ok(0)),
+            _ => IoAnswer::Service(Err("no host".to_string())),
+        });
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
         let done: Arc<CompletionDone> = Arc::new(move |_, event, _, _, _| {
             let _ = told.lock().send(event.to_string());
         });
-        (Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
     }
 
     #[test]
@@ -1265,7 +2054,7 @@ mod tests {
 
     /// A sink over a kernel whose `Sup` trait declares `DONE { need : string! }` and `BAD`, reporting each completion's final event.
     fn contract_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<(String, bool)>) {
-        let (sink, kernel, ran) = lone_sink();
+        let (_, kernel, ran) = lone_sink();
         drop(ran);
         let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
             "name": "Contract", "typeContractVersion": 1, "orbitals": [{
@@ -1275,7 +2064,7 @@ mod tests {
                     "stateMachine": {
                         "states": [{ "name": "idle", "isInitial": true }],
                         "events": [
-                            { "key": "DONE", "name": "Done", "payloadSchema": [{ "name": "need", "type": "string", "required": true }, { "name": "key", "type": "string" }] },
+                            { "key": "DONE", "name": "Done", "payloadSchema": [{ "name": "value", "type": "object", "required": true, "properties": [{ "name": "need", "type": "string", "required": true }] }, { "name": "key", "type": "string" }] },
                             { "key": "BAD", "name": "Bad" }],
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "DONE" },
@@ -1294,7 +2083,7 @@ mod tests {
         let done: Arc<CompletionDone> = Arc::new(move |_, event, _, _, result| {
             let _ = told.lock().send((event.to_string(), result.is_ok()));
         });
-        (Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
     }
 
     #[test]
@@ -1346,9 +2135,10 @@ mod tests {
             let viewer = seen.upgrade().map(|k| k.session_viewer().expect("the session's viewer"));
             let _ = told.lock().send((event.to_string(), client_id.map(str::to_string), viewer));
         });
-        (Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, asked)
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, asked)
     }
 
+    /// The anonymous viewer as a step reads it: stamped with the kernel's `roster` fact (these programs keep none).
     fn anonymous() -> Value {
         Value::object(ValueMap::from_iter([
             ("id".into(), Value::String("anonymous".into())),
@@ -1365,12 +2155,17 @@ mod tests {
         ]))
     }
 
+    /// [`viewer`] as a step reads it once bound: stamped with the kernel's `roster` fact (these programs keep none).
+    fn viewer_read(id: &str) -> Value {
+        Value::object(ValueMap::from_iter([("id".into(), Value::String(id.to_string().into())), ("roster".into(), Value::Bool(false))]))
+    }
+
     #[test]
     fn a_completion_runs_in_the_session_and_for_the_client_whose_dispatch_deferred_its_key() {
         let (sink, kernel, asked) = requester_sink();
         let asking = {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
             scope
@@ -1380,7 +2175,7 @@ mod tests {
         let (event, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(event, "DONE");
         assert_eq!(client.as_deref(), Some("tab-1"));
-        assert_eq!(ran_as, Some(viewer("ada")), "the deferring session's identity");
+        assert_eq!(ran_as, Some(viewer_read("ada")), "the deferring session's identity");
         complete_on_a_thread(&sink, "k1", "AGAIN").join().expect("k1 again");
         let (_, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!((client, ran_as), (None, Some(anonymous())), "control: a finite key's requester is used once");
@@ -1407,8 +2202,8 @@ mod tests {
         let (sink, kernel, asked) = requester_sink();
         kernel.register_schema(boot_only_program()).expect("registered");
         {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         }
@@ -1418,7 +2213,7 @@ mod tests {
         std::thread::spawn(move || completing.complete(&at, "k1", Ok(exited(0.0)))).join().expect("k1");
         let (event, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!((event.as_str(), client.as_deref()), ("DONE", Some("tab-1")));
-        assert_eq!(ran_as, Some(viewer("ada")), "the asking session's identity, not the program session's");
+        assert_eq!(ran_as, Some(viewer_read("ada")), "the asking session's identity, not the program session's");
     }
 
     /// `Bg` (on a boot page, or on a route page when `on_boot` is false) creates an `Invite` row, which only a program step may
@@ -1455,7 +2250,6 @@ mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles,
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         ));
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
         let (told, ran) = std::sync::mpsc::channel();
@@ -1467,10 +2261,10 @@ mod tests {
             };
             let _ = told.lock().send(failures);
         });
-        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+        let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
         {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         }
@@ -1526,7 +2320,18 @@ mod tests {
     }
 
     /// A kernel serving that program whose sink reports, per completion, the `seen` each `Panel` step wrote.
-    fn panel_seen_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Vec<Value>>) {
+    /// The keys the sink's answerer deferred, where a program-wide trait's keyed ask is actually answered.
+    #[derive(Clone, Default)]
+    struct DeferredKeys(Arc<Mutex<Vec<String>>>);
+
+    impl DeferredKeys {
+        fn first(&self) -> String {
+            wait_until("Bg's deferred keyed ask", || !self.0.lock().is_empty());
+            self.0.lock()[0].clone()
+        }
+    }
+
+    fn panel_seen_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Vec<Value>>, DeferredKeys) {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let config = KernelConfig {
@@ -1536,8 +2341,13 @@ mod tests {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
         kernel.register_schema(boot_emits_to_a_page_trait()).expect("registered");
+        let deferred = DeferredKeys::default();
+        let recorded = deferred.clone();
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
-            IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
+            IoRequest::Os { key: Some(key), .. } => {
+                recorded.0.lock().push(key.clone());
+                IoAnswer::ServiceDeferred
+            }
             other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
         });
         let (told, ran) = std::sync::mpsc::channel();
@@ -1554,28 +2364,21 @@ mod tests {
                 .unwrap_or_default();
             let _ = told.lock().send(seen);
         });
-        (Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran, deferred)
     }
 
     /// `kind` set on the viewer's `Panel`, then `GO` sent from `client` (its asks deferred), parking `Bg` on its keyed ask;
     /// the deferred key.
-    fn upload_asked_by(sink: &KernelCompletionSink, kernel: &RuntimeKernel, client: Option<&str>) -> String {
-        let _session = kernel.enter_session("tab-1");
-        kernel.bind_test_identity(viewer("ada"));
+    fn upload_asked_by(sink: &KernelCompletionSink, kernel: &RuntimeKernel, deferred: &DeferredKeys, client: Option<&str>) -> String {
+        let turn = kernel.host_turn(Some("tab-1"));
+        turn.bind_test_identity(viewer("ada"));
         let kind = Value::object(ValueMap::from_iter([("kind".into(), Value::string("image".to_string()))]));
-        kernel.dispatch("Panel", None, "SET", kind).expect("the viewer set its kind");
-        let keys = Mutex::new(Vec::new());
+        turn.dispatch("Panel", None, "SET", kind).expect("the viewer set its kind");
         let scope = sink.begin_dispatch_for(client);
-        let answer = |request: &IoRequest| {
-            if let IoRequest::Os { key: Some(key), .. } = request {
-                keys.lock().push(key.clone());
-            }
-            scope.answer(&*sink.answer, request)
-        };
-        let started = kernel.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
+        let answer = |request: &IoRequest| scope.answer(&*sink.answer, request);
+        let started = turn.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
         crate::resumable::drive_blocking(kernel, started, &answer).expect("GO ran to its end");
-        let key = keys.lock().first().cloned().expect("Bg deferred its keyed ask");
-        key
+        deferred.first()
     }
 
     fn complete_bg(sink: &Arc<KernelCompletionSink>, key: String) {
@@ -1589,8 +2392,8 @@ mod tests {
     // steps that viewer's instance of a per-session trait it reaches, not the program session's.
     #[test]
     fn a_program_wide_completion_steps_the_askers_instance_of_a_page_trait() {
-        let (sink, kernel, ran) = panel_seen_sink();
-        let key = upload_asked_by(&sink, &kernel, Some("tab-1"));
+        let (sink, kernel, ran, deferred) = panel_seen_sink();
+        let key = upload_asked_by(&sink, &kernel, &deferred, Some("tab-1"));
         complete_bg(&sink, key);
         let seen = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(seen, vec![Value::string("image".to_string())], "the asker's Panel stepped, reading its own kind");
@@ -1598,13 +2401,116 @@ mod tests {
 
     #[test]
     fn control_the_program_sessions_page_trait_keeps_its_own_state() {
-        let (sink, kernel, ran) = panel_seen_sink();
-        let key = upload_asked_by(&sink, &kernel, Some("tab-1"));
+        let (sink, kernel, ran, deferred) = panel_seen_sink();
+        let key = upload_asked_by(&sink, &kernel, &deferred, Some("tab-1"));
         complete_bg(&sink, key);
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
-        let program_panel = kernel.snapshot_trait("Panel", None);
+        let program_panel = kernel.host_turn(None).snapshot_trait("Panel", None);
         let entity = serde_json::to_value(&program_panel.entity).expect("an entity");
         assert_ne!(entity["seen"], serde_json::json!("image"), "the program session's Panel was not the one stepped: {entity}");
+    }
+
+    /// A page trait `Panel` sends `GO` to the program-wide `Bg`, which makes a `Job` row and stamps its `stamp`, a field
+    /// only a program-session step may change (`@update server`). With `after_ask` the stamp is written by the
+    /// completion of a keyed ask `Bg` made first; without it, in the step that made the row.
+    fn stamping_program(after_ask: bool) -> orbital_core_base::schema::types::OrbitalSchema {
+        let stamp = serde_json::json!(["persist", "update", "Job", "j1", { "stamp": "b" }]);
+        let made = serde_json::json!(["persist", "create", "Job", { "id": "j1", "stamp": "a" }]);
+        let work = if after_ask {
+            serde_json::json!([made, ["os/wait", 7, { "key": "up-1", "emit": { "success": "DONE" } }]])
+        } else {
+            serde_json::json!([made, stamp])
+        };
+        from_json_value(&(serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Panel", "linkedEntity": "View",
+                    "emits": [{ "event": "FWD", "scope": "external" }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "FWD", {}]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Panel" }] }]
+            }, {
+                "name": "Jobs",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "stamp", "type": "string", "default": "", "update": { "server": "stamped by the writer" } }] },
+                "traits": [{ "name": "Bg", "linkedEntity": "Job",
+                    "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "orbital", "orbital": "Main", "trait": "Panel" } }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "WORK", "effects": work },
+                        { "from": "idle", "to": "idle", "event": "DONE", "effects": [stamp] }] } }],
+                "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Bg" }] }]
+            }]
+        })))
+        .expect("a program")
+    }
+
+    /// What `Bg`'s effects answered in `outcomes`: each effect's error, in step order.
+    fn bg_refusals(outcomes: &DispatchOutcomes) -> Vec<String> {
+        outcomes
+            .iter()
+            .filter(|(name, _)| name == "Bg")
+            .flat_map(|(_, result)| result.effect_results.iter())
+            .filter_map(|er| er.error.clone())
+            .collect()
+    }
+
+    /// A kernel serving `schema` whose keyed asks defer, and what `Bg` was refused in each completion it ran.
+    fn stamping_sink(schema: orbital_core_base::schema::types::OrbitalSchema) -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Vec<String>>, DeferredKeys) {
+        use crate::config::KernelConfig;
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let config = KernelConfig {
+            service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+            ..KernelConfig::default()
+        };
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        kernel.register_schema(schema).expect("registered");
+        let deferred = DeferredKeys::default();
+        let recorded = deferred.clone();
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(key), .. } => {
+                recorded.0.lock().push(key.clone());
+                IoAnswer::ServiceDeferred
+            }
+            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+        });
+        let (told, ran) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, _, _, _, result| {
+            let _ = told.lock().send(result.map(|outcomes| bg_refusals(&outcomes)).unwrap_or_else(|error| vec![error.to_string()]));
+        });
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran, deferred)
+    }
+
+    /// `GO` sent by the viewer of `tab-1`: what `Bg` was refused in that dispatch, and the keys it deferred.
+    fn go_as_a_viewer(sink: &KernelCompletionSink, kernel: &RuntimeKernel) -> Vec<String> {
+        let turn = kernel.host_turn(Some("tab-1"));
+        turn.bind_test_identity(viewer("ada"));
+        let scope = sink.begin_dispatch_for(Some("tab-1"));
+        let answer = |request: &IoRequest| scope.answer(&*sink.answer, request);
+        let started = turn.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
+        let outcomes = crate::resumable::drive_blocking(kernel, started, &answer).expect("GO ran to its end");
+        bg_refusals(&outcomes)
+    }
+
+    // G-CROSS-892: a program-wide trait's step is a program-session step before and after its keyed ask.
+    #[test]
+    fn a_program_wide_traits_completion_may_write_a_server_only_field() {
+        let (sink, kernel, ran, deferred) = stamping_sink(stamping_program(true));
+        let refused = go_as_a_viewer(&sink, &kernel);
+        assert_eq!(refused, Vec::<String>::new(), "the step that made the row");
+        complete_bg(&sink, deferred.first());
+        let refused = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
+        assert_eq!(refused, Vec::<String>::new(), "the completion's write of the server-only field was refused");
+    }
+
+    #[test]
+    fn control_a_program_wide_traits_first_step_writes_a_server_only_field() {
+        let (sink, kernel, _ran, deferred) = stamping_sink(stamping_program(false));
+        let refused = go_as_a_viewer(&sink, &kernel);
+        assert_eq!(refused, Vec::<String>::new());
+        assert!(deferred.0.lock().is_empty());
     }
 
     /// A sink whose completions report the event, the client they were delivered for and the session they ran in.
@@ -1620,13 +2526,13 @@ mod tests {
             let session = seen.upgrade().and_then(|k| k.thread_session()).map(|s| s.to_string());
             let _ = told.lock().send((event.to_string(), client_id.map(str::to_string), session));
         });
-        (Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
     }
 
     fn substrate_ask(key: String, trait_name: &str) -> IoRequest {
         let mut at = site(Some("DONE"), None);
         at.trait_name = trait_name.to_string();
-        IoRequest::Substrate { op: "program/dispatch".to_string(), args: Vec::new(), key: Some(key), site: Some(at) }
+        IoRequest::Substrate { op: "program/dispatch".to_string(), args: Vec::new(), key: Some(key), site: Some(at), asker: Default::default() }
     }
 
     fn settle_on_a_thread(sink: &Arc<KernelCompletionSink>, key: String, trait_name: &str) {
@@ -1681,6 +2587,37 @@ mod tests {
         assert_eq!(session.as_deref(), Some("tab-1"));
     }
 
+    /// A keyed ask made in a scratch session, the completion settled while `keep` holds the guard or after it dropped.
+    fn settle_scratch_ask(keep: bool) -> (Option<(String, Option<String>, Option<String>)>, String) {
+        let (sink, kernel, ran) = session_sink();
+        let guard = kernel.enter_scratch_session();
+        let scratch = kernel.thread_session().expect("a scratch session is entered").to_string();
+        let key = crate::resumable::host_call_key(Some(&scratch), "Panel", "", "load-1");
+        {
+            let scope = sink.begin_dispatch_for(None);
+            assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Panel")), IoAnswer::ServiceDeferred));
+        }
+        let held = keep.then_some(guard);
+        settle_on_a_thread(&sink, key, "Panel");
+        let dispatched = ran.recv_timeout(std::time::Duration::from_millis(500)).ok();
+        drop(held);
+        (dispatched, scratch)
+    }
+
+    // EXEC-DIST-9: a scratch session ends when its guard drops; a completion that arrives after is dropped.
+    #[test]
+    fn a_completion_after_its_scratch_sessions_guard_dropped_dispatches_nothing() {
+        let (dispatched, scratch) = settle_scratch_ask(false);
+        assert_eq!(dispatched, None, "the completion stepped into the dropped scratch session {scratch}");
+    }
+
+    #[test]
+    fn control_a_completion_while_its_scratch_session_is_held_runs_in_it() {
+        let (dispatched, scratch) = settle_scratch_ask(true);
+        let (_, _, session) = dispatched.expect("dispatched");
+        assert_eq!(session.as_deref(), Some(scratch.as_str()));
+    }
+
     #[test]
     fn control_a_completion_deferred_with_no_client_or_session_runs_as_the_anonymous_viewer() {
         let (sink, _kernel, asked) = requester_sink();
@@ -1695,15 +2632,15 @@ mod tests {
     fn a_stream_keeps_its_requester_for_every_item() {
         let (sink, kernel, asked) = requester_sink();
         {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&|_| IoAnswer::Os(Ok(Value::Null.into())), &listens("s1")), IoAnswer::Os(Ok(_))));
         }
         for _ in 0..2 {
             complete_on_a_thread(&sink, "s1", "MSG").join().expect("s1");
             let (_, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
-            assert_eq!((client.as_deref(), ran_as), (Some("tab-1"), Some(viewer("ada"))));
+            assert_eq!((client.as_deref(), ran_as), (Some("tab-1"), Some(viewer_read("ada"))));
         }
     }
 
@@ -1752,6 +2689,42 @@ mod tests {
         complete_on_a_thread(&sink, "stranger", "STRANGER").join().expect("stranger");
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("STRANGER"));
         drop(open);
+    }
+
+    #[test]
+    fn a_completion_held_for_a_lolo_kernel_never_blocks_the_thread_that_delivers_it() {
+        let (sink, _kernel, _ran) = lone_sink();
+        sink.park_completions();
+        let open = sink.begin_dispatch();
+        assert!(matches!(open.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        complete_on_a_thread(&sink, "k1", "DONE").join().expect("the delivering thread returned with the asking dispatch open");
+        drop(open);
+    }
+
+    #[test]
+    fn a_completion_no_owner_takes_is_dropped_and_counted_and_a_served_one_is_not() {
+        use crate::config::KernelConfig;
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let kernel = Arc::new(RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+            KernelConfig::default(),
+        ));
+        let answer: Arc<CompletionAnswerer> = Arc::new(|_: &IoRequest| IoAnswer::Service(Err("no host".to_string())));
+        let (told, ran) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, event, _, _, _| {
+            let _ = told.lock().send(event.to_string());
+        });
+        let unserved = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+        unserved.complete(&site(Some("LOST"), None), "k", Ok(exited(0.0)));
+        assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a sink serving no owners runs nothing in place");
+        assert_eq!(kernel.keyed_parks.completions_dropped(), 1);
+
+        let (served, served_kernel, heard) = lone_sink();
+        served.complete(&site(Some("KEPT"), None), "k", Ok(exited(0.0)));
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("KEPT"));
+        assert_eq!(served_kernel.keyed_parks.completions_dropped(), 0, "control: a served completion is not dropped");
     }
 
     fn listens(key: &str) -> IoRequest {
@@ -1805,6 +2778,36 @@ mod tests {
     }
 
     #[test]
+    fn a_delivery_that_panics_answers_its_asker_once_with_a_crashed_failure() {
+        struct Heard(Mutex<Vec<Result<Value, OsError>>>, std::sync::mpsc::Sender<()>, std::sync::atomic::AtomicBool);
+        impl OsCompletionSink for Heard {
+            fn complete(&self, _site: &CallSite, _key: &str, outcome: Result<Value, OsError>) {
+                if self.2.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("sink boom");
+                }
+                self.0.lock().push(outcome);
+                let _ = self.1.send(());
+            }
+        }
+        let run = |panics: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let heard = Arc::new(Heard(Mutex::new(Vec::new()), tx, std::sync::atomic::AtomicBool::new(panics)));
+            let completions = Arc::new(Completions::default());
+            completions.set_sink(heard.clone());
+            Completions::run_later(&completions, "k", &site(Some("OK"), Some("BAD")), || -> Result<Value, OsError> { Ok(Value::Null) }).unwrap();
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the asker hears an answer");
+            let got = heard.0.lock().clone();
+            (got, completions)
+        };
+        let (got, _) = run(false);
+        assert!(got.len() == 1 && got[0].is_ok(), "control: a delivery that holds answers its outcome: {got:?}");
+        let (got, completions) = run(true);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].clone().unwrap_err().kind, OsErrorKind::Crashed);
+        assert!(!completions.is_live("k"), "the key is free again");
+    }
+
+    #[test]
     fn a_stream_message_fires_the_message_route_and_never_success() {
         let mut routed = site(Some("OK"), Some("BAD"));
         routed.emit.on_message = Some("MSG".to_string());
@@ -1824,13 +2827,35 @@ mod tests {
         assert!(got[1].is_none(), "control: a stream with no onMessage route fires nothing");
     }
 
+    /// A sink over a kernel whose `Sup` trait takes `RAW` and `TLS`, so a route that ran is told from one that was refused.
+    #[cfg(feature = "wire-drivers")]
+    fn routed_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<String>) {
+        let (sink, kernel, ran) = lone_sink();
+        let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
+            "name": "Routed", "typeContractVersion": 1, "orbitals": [{
+                "name": "R",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Sup", "linkedEntity": "Cell",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "RAW", "name": "Raw" }, { "key": "TLS", "name": "Tls" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "RAW" },
+                            { "from": "idle", "to": "idle", "event": "TLS" }]
+                    } }]
+            }]
+        })))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        (sink, kernel, ran)
+    }
+
     fn complete_routed_on_a_thread(
         sink: &Arc<KernelCompletionSink>,
         key: &'static str,
     ) -> std::thread::JoinHandle<()> {
         let sink = sink.clone();
-        let mut at = site(Some("RAW"), Some("TLS"));
-        at.trait_name = "Nowhere".to_string();
+        let at = site(Some("RAW"), Some("TLS"));
         std::thread::spawn(move || sink.complete(&at, key, Ok(exited(0.0))))
     }
 
@@ -1839,7 +2864,7 @@ mod tests {
     #[cfg(feature = "wire-drivers")]
     #[test]
     fn a_completion_reads_the_tls_park_its_dispatch_registers_after_the_host_deferred() {
-        let (sink, kernel, ran) = lone_sink();
+        let (sink, kernel, ran) = routed_sink();
         let open = sink.begin_dispatch();
         assert!(matches!(
             open.answer(&deferred, &defers("r1")),
@@ -1861,7 +2886,7 @@ mod tests {
     #[cfg(feature = "wire-drivers")]
     #[test]
     fn control_a_completion_with_no_tls_park_answers_its_raw_outcome() {
-        let (sink, _kernel, ran) = lone_sink();
+        let (sink, _kernel, ran) = routed_sink();
         let open = sink.begin_dispatch();
         assert!(matches!(
             open.answer(&deferred, &defers("r2")),
@@ -1875,6 +2900,85 @@ mod tests {
             Ok("RAW")
         );
         worker.join().expect("r2");
+    }
+
+    /// A completion held for a `.lolo` kernel reads the TLS park only after its asking dispatch has ended.
+    #[cfg(feature = "wire-drivers")]
+    #[test]
+    fn a_held_completion_reads_the_tls_park_only_once_its_asking_dispatch_has_ended() {
+        let (sink, kernel, _ran) = routed_sink();
+        sink.park_completions();
+        let open = sink.begin_dispatch();
+        assert!(matches!(open.answer(&deferred, &defers("h1")), IoAnswer::ServiceDeferred));
+        let worker = complete_routed_on_a_thread(&sink, "h1");
+        worker.join().expect("h1");
+        assert!(sink.take_parked().is_empty(), "nothing is read or held while the asking dispatch is open");
+        kernel.tls_park_for_test("h1");
+        drop(open);
+        let held = sink.take_parked();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].event, "TLS", "the park registered before the dispatch ended answers, never the raw read");
+    }
+
+    #[cfg(feature = "wire-drivers")]
+    #[test]
+    fn control_a_held_completion_of_an_ended_dispatch_is_held_at_once() {
+        let (sink, _kernel, _ran) = routed_sink();
+        sink.park_completions();
+        let open = sink.begin_dispatch();
+        assert!(matches!(open.answer(&deferred, &defers("h2")), IoAnswer::ServiceDeferred));
+        drop(open);
+        complete_routed_on_a_thread(&sink, "h2").join().expect("h2");
+        let held = sink.take_parked();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].event, "RAW");
+    }
+
+    #[test]
+    fn a_runtime_entitys_row_read_inside_a_completion_never_reaches_the_hosts_answerer() {
+        use crate::config::KernelConfig;
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let kernel = {
+            let kernel = Arc::new(RuntimeKernel::new(
+                RuntimeEnvironment::Server,
+                Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+                KernelConfig::default(),
+            ));
+            let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
+                "name": "Routed", "typeContractVersion": 1, "orbitals": [{
+                    "name": "R",
+                    "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [{ "name": "Sup", "linkedEntity": "Cell",
+                        "stateMachine": {
+                            "states": [{ "name": "idle", "isInitial": true }],
+                            "events": [{ "key": "RAW", "name": "Raw" }],
+                            "transitions": [{ "from": "idle", "to": "idle", "event": "RAW" }]
+                        } }]
+                }]
+            })))
+            .unwrap();
+            kernel.register_schema(schema).unwrap();
+            kernel
+        };
+        let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = reads.clone();
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request| match request {
+            IoRequest::Clock => IoAnswer::Clock(Ok(0)),
+            IoRequest::ReadRow { entity_type, .. } => {
+                seen.lock().push(entity_type.clone());
+                IoAnswer::Row(Err("no row".to_string()))
+            }
+            _ => IoAnswer::Service(Err("no host".to_string())),
+        });
+        let (told, ran) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, event, _, _, _| {
+            let _ = told.lock().send(event.to_string());
+        });
+        let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
+        sink.complete(&site(Some("RAW"), None), "k", Ok(exited(0.0)));
+        assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("RAW"));
+        assert!(reads.lock().is_empty(), "the host was asked for rows of {:?}", reads.lock());
     }
 
     #[test]
@@ -1951,10 +3055,10 @@ mod tests {
         let current = completions.begin_lease("reused").expect("second call");
         assert_ne!(old, current);
         assert!(!completions.is_current("reused", old));
-        assert!(!completions.message("reused", old, &site, exited(1.0)));
+        assert!(!completions.message("reused", old, &site, exited(1.0), Taken::unawaited()));
         assert!(!completions.cancel_current("reused", old));
         assert!(!completions.claim_current("reused", old));
-        assert!(completions.message("reused", current, &site, exited(2.0)));
+        assert!(completions.message("reused", current, &site, exited(2.0), Taken::unawaited()));
         assert!(completions.claim_current("reused", current));
         completions.deliver("reused", &site, Ok(exited(3.0)));
         assert_eq!(*sink.0.lock(), vec![exited(2.0), exited(3.0)]);
@@ -2036,6 +3140,306 @@ mod tests {
         }
     }
 
+    /// A program with an `[identity]` entity whose page trait `Bg` persists a `Note` (no write rule) when its keyed ask
+    /// completes; the kernel's store answers its row asks; what `Bg` was refused in each completion it ran.
+    #[allow(clippy::type_complexity)]
+    fn writing_completion_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, Arc<crate::entity_source::InMemoryEntityCache>, std::sync::mpsc::Receiver<Vec<String>>) {
+        use crate::config::KernelConfig;
+        use crate::entity_source::{EntitySource, InMemoryEntityCache};
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let cache = Arc::new(InMemoryEntityCache::new());
+        let config = KernelConfig {
+            service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+            ..KernelConfig::default()
+        };
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config));
+        kernel
+            .register_schema(from_json_value(&serde_json::json!({
+                "name": "App", "typeContractVersion": 1,
+                "orbitals": [{
+                    "name": "People",
+                    "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": []
+                }, {
+                    "name": "Jobs",
+                    "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] },
+                    "traits": [{ "name": "Bg", "linkedEntity": "Note",
+                        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                            { "from": "idle", "to": "idle", "event": "DONE", "effects": [["persist", "create", "Note", { "id": "n1", "body": "x" }]] }] } }],
+                    "pages": [{ "name": "Jobs", "path": "/jobs", "traits": [{ "ref": "Bg" }] }]
+                }]
+            }))
+            .expect("a program"))
+            .expect("registered");
+        let store = cache.clone();
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
+            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+        });
+        let (told, ran) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, _, _, _, result| {
+            let _ = told.lock().send(result.map(|outcomes| bg_refusals(&outcomes)).unwrap_or_else(|error| vec![error.to_string()]));
+        });
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, cache, ran)
+    }
+
+    /// EXEC-FIELD-3/-4: a keyed ask a program-session step made (a viewerless tick, an inbound hook) completes as a
+    /// program-session step, so its write is the program's, not the anonymous viewer's.
+    #[test]
+    fn a_program_steps_ask_completes_as_a_program_step_and_its_write_is_the_programs() {
+        let (sink, _kernel, cache, ran) = writing_completion_sink();
+        {
+            let _step = _kernel.enter_program_step(true);
+            let scope = sink.begin_dispatch();
+            assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        }
+        complete_bg(&sink, "k1".to_string());
+        let refused = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert!(refused.is_empty(), "the program step's completion was refused nothing: {refused:?}");
+        assert!(crate::entity_source::EntitySource::find(&*cache, "Note", "n1").unwrap().is_some(), "the program step's completion wrote the row");
+    }
+
+    #[test]
+    fn control_an_anonymous_viewers_ask_completes_as_that_viewer_and_its_write_is_refused() {
+        let (sink, kernel, cache, ran) = writing_completion_sink();
+        {
+            let _session = kernel.enter_session("tab-1");
+            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        }
+        complete_bg(&sink, "k1".to_string());
+        let refused = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert!(
+            refused.iter().any(|error| error.contains("the anonymous viewer may not write `Note` rows")),
+            "the signed-out viewer's completion is refused by EXEC-FIELD-4, not by a host that never answered: {refused:?}"
+        );
+        assert!(crate::entity_source::EntitySource::find(&*cache, "Note", "n1").unwrap().is_none(), "a signed-out viewer's completion writes nothing no `anyone` opens");
+    }
+
+    /// The program-wide `Clock` and the page trait `View`: `beat` (Clock's tick) and `ASK` read `@user.id` into `mark`
+    /// and make a keyed `os/wait`, whose `DONE` reads `@user.id` into `mark` again.
+    fn marking_program() -> orbital_core_base::schema::types::OrbitalSchema {
+        let ask = serde_json::json!([["set", "@entity.mark", "@user.id"], ["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]]);
+        let machine = serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": ask },
+            { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.mark", "@user.id"]] }] });
+        let entity = |name: &str| serde_json::json!({ "name": name, "persistence": "runtime",
+            "fields": [{ "name": "id", "type": "string" }, { "name": "mark", "type": "string", "default": "" }] });
+        from_json_value(&serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": [
+            { "name": "Jobs", "entity": entity("Job"),
+              "traits": [{ "name": "Clock", "linkedEntity": "Job",
+                  "ticks": [{ "name": "beat", "interval": 1000, "effects": ask }], "stateMachine": machine }],
+              "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Clock" }] }] },
+            { "name": "Ui", "entity": entity("Note"),
+              "traits": [{ "name": "View", "linkedEntity": "Note", "stateMachine": machine }],
+              "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
+        .expect("a program")
+    }
+
+    /// The `mark` the last executed step of `trait_name` in `outcomes` left.
+    fn mark_of(outcomes: &DispatchOutcomes, trait_name: &str) -> Option<String> {
+        outcomes.iter().rev().find(|(name, result)| name == trait_name && result.executed).and_then(|(_, result)| {
+            serde_json::to_value(result.entity_data.to_value()).ok()?.get("mark")?.as_str().map(str::to_string)
+        })
+    }
+
+    /// A kernel serving [`marking_program`] whose keyed asks defer, and the `mark` each completion's step left.
+    fn marking_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Option<String>>) {
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::config::KernelConfig::default()));
+        kernel.register_schema(marking_program()).expect("registered");
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
+            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+        });
+        let (told, marks) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |site: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            let _ = told.lock().send(result.ok().and_then(|outcomes| mark_of(&outcomes, &site.trait_name)));
+        });
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, marks)
+    }
+
+    /// Drive `started` through a dispatch scope for `client`: the keyed ask it deferred, with its site, and the `mark`
+    /// `trait_name`'s step left.
+    fn drive_marking(sink: &KernelCompletionSink, kernel: &RuntimeKernel, client: Option<&str>, started: Progress<DispatchOutcomes>, trait_name: &str) -> ((String, CallSite), Option<String>) {
+        let asked = Mutex::new(None);
+        let scope = sink.begin_dispatch_for(client);
+        let answer = |request: &IoRequest| {
+            if let IoRequest::Os { key: Some(key), site: Some(site), .. } = request {
+                *asked.lock() = Some((key.clone(), site.clone()));
+            }
+            scope.answer(&*sink.answer, request)
+        };
+        let outcomes = crate::resumable::drive_blocking(kernel, started, &answer).expect("ran to its end");
+        drop(scope);
+        let asked = asked.lock().clone().expect("the step deferred its keyed ask");
+        (asked, mark_of(&outcomes, trait_name))
+    }
+
+    fn complete_asked(sink: &Arc<KernelCompletionSink>, (key, site): (String, CallSite)) {
+        let completing = sink.clone();
+        std::thread::spawn(move || completing.complete(&site, &key, Ok(exited(0.0)))).join().expect("completed");
+    }
+
+    /// EXEC-IDENTITY-1 with EXEC-FIELD-3: a program-session tick reads no viewer though the program session is signed in,
+    /// and the completion of its keyed ask continues that step, so it reads no viewer either.
+    #[test]
+    fn a_completion_of_a_keyed_ask_a_program_session_tick_made_reads_no_viewer_when_the_program_session_is_signed_in() {
+        let (sink, kernel, marks) = marking_sink();
+        kernel.host_turn(None).bind_test_identity(viewer("ada"));
+        let started = kernel.host_turn(None).start_dispatch_tick("Clock", None, "beat").expect("the tick started");
+        let (asked, ticked_as) = drive_marking(&sink, &kernel, None, started, "Clock");
+        assert_eq!(ticked_as.as_deref(), Some("anonymous"), "control: the tick itself read no viewer");
+        complete_asked(&sink, asked);
+        let completed_as = marks.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert_eq!(completed_as.as_deref(), Some("anonymous"), "the completion of the tick's ask read the program session's signed-in subject");
+    }
+
+    #[test]
+    fn control_a_completion_of_a_viewers_keyed_ask_reads_that_viewer() {
+        let (sink, kernel, marks) = marking_sink();
+        let asked = {
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("bea"));
+            let started = turn.start_dispatch("View", None, "ASK", Value::Null, None, None).expect("ASK started");
+            let (asked, asked_as) = drive_marking(&sink, &kernel, Some("tab-1"), started, "View");
+            assert_eq!(asked_as.as_deref(), Some("bea"));
+            asked
+        };
+        complete_asked(&sink, asked);
+        let completed_as = marks.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert_eq!(completed_as.as_deref(), Some("bea"));
+    }
+
+    fn hook_program() -> orbital_core_base::schema::types::OrbitalSchema {
+        from_json_value(&(serde_json::json!({
+            "name": "HookApp", "inbound": ["h"], "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Hooks",
+                "entity": { "name": "Req", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Hook", "linkedEntity": "Req",
+                    "emits": [{ "event": "ANSWERED" }, { "event": "ASKED" }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "HOOK", "inbound": { "name": "h", "answers": "ANSWERED" } }, { "key": "LATER" }, { "key": "DONE" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "HOOK", "effects": [["os/wait", 7, { "key": "up-1", "emit": { "success": "DONE" } }]] },
+                            { "from": "idle", "to": "idle", "event": "DONE", "effects": [["emit", "ASKED", {}]] },
+                            { "from": "idle", "to": "idle", "event": "LATER", "effects": [["emit", "ANSWERED", { "status": 200, "body": "{\"later\":true}" }]] }] } }] }]
+        })))
+        .expect("a program")
+    }
+
+    type Delivery = Arc<Mutex<Option<Arc<crate::kernel::mount_barrier::MountLineage>>>>;
+
+    /// A kernel serving the hook program whose keyed asks defer.
+    fn hook_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, Delivery) {
+        use crate::config::KernelConfig;
+        use orbital_core_base::effect_types::RuntimeEnvironment;
+        let config = KernelConfig {
+            service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+            ..KernelConfig::default()
+        };
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        kernel.register_schema(hook_program()).expect("registered");
+        let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
+            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+        });
+        let done: Arc<CompletionDone> = Arc::new(|_, _, _, _, _| {});
+        let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
+        (sink, kernel, Arc::default())
+    }
+
+    /// `Hook.LATER` queued to the program's mailbox in the delivery's lineage, as a host's work thread queues it without
+    /// waiting; it does not start until the returned gate is sent on, so it is still queued when the keyed ask's
+    /// completion has run.
+    fn queue_later(kernel: &Arc<RuntimeKernel>, delivery: &Delivery) -> (crate::kernel::viewer_dispatch::ViewerReply, std::sync::mpsc::Sender<()>) {
+        let program = Arc::clone(kernel);
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| {
+            let _ = gate.recv();
+            program.start_dispatch_program("Hook", "LATER", Value::Null)
+        });
+        let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, delivery.lock().clone(), None, start);
+        match kernel.host_turn(None).send_program_dispatch(dispatch) {
+            Ok(reply) => (reply, open),
+            Err(_) => panic!("the program's mailbox did not take the dispatch"),
+        }
+    }
+
+    /// The hook delivered in a lineage of its own: its handler asks a keyed `os/wait`; `between` runs before that ask's
+    /// completion, which is then delivered; the delivery's answer.
+    fn deliver_hook(sink: &Arc<KernelCompletionSink>, kernel: &Arc<RuntimeKernel>, delivery: &Delivery, between: impl FnOnce(&RuntimeKernel), after_completion: impl FnOnce(&crate::kernel::mount_barrier::MountLineage)) -> orbital_core_base::inbound::InboundAnswer {
+        let route = kernel.inbound_route("h").expect("served");
+        let wait = kernel.await_inbound(&route);
+        *delivery.lock() = Some(wait.lineage());
+        let keys = Mutex::new(Vec::new());
+        let outcomes = {
+            let scope = sink.begin_dispatch_in(None, Some(wait.lineage()));
+            let answer = |request: &IoRequest| {
+                if let IoRequest::Os { key: Some(key), .. } = request {
+                    keys.lock().push(key.clone());
+                }
+                scope.answer(&*sink.answer, request)
+            };
+            let started = kernel.start_inbound(&route, [], "", None).expect("delivered");
+            crate::resumable::drive_blocking(kernel, started, &answer).expect("the delivering dispatch ran")
+        };
+        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer");
+        between(kernel);
+        let key = keys.lock().first().cloned().expect("the handler deferred its keyed ask");
+        let mut at = site(Some("DONE"), None);
+        at.trait_name = "Hook".to_string();
+        let completing = sink.clone();
+        std::thread::spawn(move || completing.complete(&at, &key, Ok(exited(0.0)))).join().expect("completed");
+        after_completion(&wait.lineage());
+        wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(10)))
+    }
+
+    // G-CROSS-935: the answer comes from a program dispatch the completion queued, with no keyed call open in between.
+    #[test]
+    fn an_awaited_hook_answered_by_a_program_dispatch_its_completion_queued_reaches_its_caller() {
+        let (sink, kernel, delivery) = hook_sink();
+        let queued = Mutex::new(Vec::new());
+        let answer = deliver_hook(
+            &sink,
+            &kernel,
+            &delivery,
+            |_| queued.lock().push(queue_later(&kernel, &delivery)),
+            |_| {
+                // The queued dispatch is ahead of the completion in the program's mailbox (EXEC-CONC-1): opening its gate
+                // lets both run in order, and the wait must not answer while the queued dispatch's ticket is open.
+                for (_, gate) in queued.lock().iter() {
+                    gate.send(()).expect("the queued dispatch waits on its gate");
+                }
+            },
+        );
+        assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
+    }
+
+    #[test]
+    fn control_a_completion_that_queues_nothing_leaves_the_hook_unanswered() {
+        let (sink, kernel, delivery) = hook_sink();
+        let answer = deliver_hook(&sink, &kernel, &delivery, |_| {}, |_| {});
+        assert_eq!(answer.status, 500);
+        assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
+    }
+
+    // The answer is emitted inside the cascade of a dispatch a keyed `program/dispatch` runs (SelfSubstrate::run), before the call completes.
+    #[test]
+    fn an_awaited_hook_answered_inside_a_keyed_program_dispatchs_cascade_reaches_its_caller() {
+        let (sink, kernel, delivery) = hook_sink();
+        let answer = deliver_hook(&sink, &kernel, &delivery, |kernel| {
+            kernel.dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
+        }, |_| {});
+        assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
+    }
+
     #[test]
     fn a_stream_message_being_delivered_keeps_its_key_open_after_its_dispatch_closes_the_stream() {
         // G-ORBITAL-CORE-157: an HTTP client closes its connection inside the read's dispatch, then answers.
@@ -2054,37 +3458,12 @@ mod tests {
         let closer = Arc::new(Closer { completions: Arc::downgrade(&completions), seen_after_close: Mutex::new(Vec::new()) });
         completions.set_sink(closer.clone());
         let lease = completions.begin_lease("read").expect("read opens");
-        assert!(completions.message("read", lease, &site(Some("OK"), None), Value::Null));
+        assert!(completions.message("read", lease, &site(Some("OK"), None), Value::Null, Taken::unawaited()));
         assert_eq!(*closer.seen_after_close.lock(), vec![vec!["read".to_string()]], "the message's dispatch is still an open call");
         assert!(completions.live_keys().is_empty(), "once its dispatch has run, the closed stream is no open call");
-        assert!(!completions.message("read", lease, &site(Some("OK"), None), Value::Null), "a closed stream takes no message");
-    }
-
-    #[test]
-    fn opened_since_counts_only_calls_opened_at_or_after_the_mark_until_their_delivery_has_run() {
-        struct Probe {
-            completions: std::sync::Weak<Completions>,
-            mark: u64,
-            seen: Mutex<Vec<bool>>,
-        }
-        impl OsCompletionSink for Probe {
-            fn complete(&self, _: &CallSite, _: &str, _: Result<Value, OsError>) {
-                let completions = self.completions.upgrade().expect("completions");
-                self.seen.lock().push(completions.opened_since(self.mark));
-            }
-        }
-        let completions = Arc::new(Completions::default());
-        assert!(completions.begin("before"));
-        let mark = completions.lease_mark();
-        let probe = Arc::new(Probe { completions: Arc::downgrade(&completions), mark, seen: Mutex::new(Vec::new()) });
-        completions.set_sink(probe.clone());
-        assert!(!completions.opened_since(mark), "a call open before the mark is not counted");
-        let lease = completions.begin_lease("after").expect("after opens");
-        assert!(completions.opened_since(mark), "a call opened after the mark is counted");
-        assert!(completions.claim_current("after", lease));
-        completions.deliver("after", &site(Some("OK"), None), Ok(exited(0.0)));
-        assert_eq!(*probe.seen.lock(), vec![true], "its delivery still counts while its dispatch runs");
-        assert!(!completions.opened_since(mark), "once delivered it is no longer open");
-        assert!(completions.is_live("before"), "the earlier call is untouched");
+        assert!(
+            !completions.message("read", lease, &site(Some("OK"), None), Value::Null, Taken::unawaited()),
+            "a closed stream takes no message"
+        );
     }
 }

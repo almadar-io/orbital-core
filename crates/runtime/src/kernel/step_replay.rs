@@ -80,7 +80,14 @@ impl SecretSource for StepCredentials {
 pub struct StepAnswers {
     scripted: Mutex<Vec<(usize, OsOp, Option<Result<Value, OsError>>)>>,
     host: Mutex<Vec<(usize, String, Option<RelayedAnswer>)>>,
-    deferred: Mutex<Vec<(CallSite, String, Result<Value, OsError>)>>,
+    deferred: Mutex<Vec<(CallSite, String, Deferred)>>,
+}
+
+/// A deferred ask's outcome waiting for the dispatch that asked to end: a scripted os/* answer the kernel completes, or a
+/// guest work's outcome settled as a live host's completion sink settles it.
+enum Deferred {
+    Complete(Result<Value, OsError>),
+    Settle(Result<Value, Value>),
 }
 
 #[derive(Default)]
@@ -121,7 +128,7 @@ impl StepAnswers {
         left.into_iter().map(|(n, op)| format!("answers[{n}] ({op})")).collect()
     }
 
-    fn take_deferred(&self) -> Vec<(CallSite, String, Result<Value, OsError>)> {
+    fn take_deferred(&self) -> Vec<(CallSite, String, Deferred)> {
         std::mem::take(&mut *self.deferred.lock())
     }
 }
@@ -568,8 +575,8 @@ pub fn with_step_config(
 /// answer waits for the dispatch to end and arrives as its completion); any other keyed os/* ask is left pending (its
 /// answer event is a later step's to play, G-ORB-459); a `cancel-call` succeeds, since a replay leaves every keyed call
 /// pending and withdrawing one leaves nothing to stop, as a live host answers a key with no call in flight; a credential
-/// ask is answered from the step's `credentials`; every
-/// other ask is answered as a kernel with no host answers it.
+/// ask is answered from the step's `credentials`; a keyed guest work runs here and its outcome arrives as its completion
+/// once the dispatch that asked has ended, as a live host settles it; every other ask is answered as a kernel with no host answers it.
 pub fn step_answer(
     kernel: &RuntimeKernel,
     credentials: &StepCredentials,
@@ -580,17 +587,21 @@ pub fn step_answer(
         if let Some(outcome) = answers.take(*op) {
             return match (key, site) {
                 (Some(key), Some(site)) if op.defers_completion() => {
-                    answers.deferred.lock().push((site.clone(), key.clone(), outcome));
+                    answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Complete(outcome)));
                     IoAnswer::ServiceDeferred
                 }
                 _ => IoAnswer::Os(outcome.map(Into::into)),
             };
         }
     }
+    if let IoRequest::GuestWork { work, key: Some(key), site: Some(site), .. } = request {
+        let outcome = work.run().map_err(|failure| crate::agent_ports::guest_failure_payload(&failure));
+        answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Settle(outcome)));
+        return IoAnswer::ServiceDeferred;
+    }
     match request {
         IoRequest::Os { key: Some(_), .. }
         | IoRequest::Guest { .. }
-        | IoRequest::GuestOpen { .. }
         | IoRequest::Substrate {
             key: Some(_),
             site: Some(_),
@@ -605,7 +616,6 @@ pub fn step_answer(
         .answer_with_ports(
             &PortHost {
                 secrets: credentials,
-                on_event: &|_, _| {},
                 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                 os: None,
             },
@@ -647,7 +657,14 @@ pub fn replay_dispatch(
             break;
         }
         for (site, key, outcome) in deferred {
-            let Some((event, payload, failed)) = kernel.completion_route(&site, &key, outcome) else { continue };
+            let routed = match outcome {
+                Deferred::Complete(outcome) => kernel.completion_route(&site, &key, outcome),
+                Deferred::Settle(outcome) => {
+                    let failed = outcome.is_err();
+                    crate::resumable::substrate_completion_event(&site, &key, outcome).map(|(event, payload)| (event, payload, failed))
+                }
+            };
+            let Some((event, payload, failed)) = routed else { continue };
             let delivered = kernel.dispatch_route(&site, &key, event, payload, failed, &answer);
             if let Ok(hops) = &delivered.result {
                 asks.extend(host_asks(hops));
@@ -670,7 +687,7 @@ pub fn replay_dispatch(
             completions.push(StepCompletion {
                 event,
                 payload,
-                failed: matches!(outcome, RelayedAnswer::Refused { .. }),
+                failed: matches!(outcome, RelayedAnswer::Refused { .. } | RelayedAnswer::Unprovided { .. }),
                 outcomes: hops.map_err(|e| e.to_string()),
             });
         }
@@ -788,7 +805,10 @@ fn play_step(
     }
     let session = match &step["session"] {
         serde_json::Value::Null => None,
-        serde_json::Value::String(session) if !session.is_empty() => Some(kernel.enter_session(session)),
+        serde_json::Value::String(session) => match orbital_core_base::session_key::SessionKey::viewer(session) {
+            Ok(key) => Some(kernel.enter_session(key.wire())),
+            Err(_) => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in, and not `{}`", orbital_core_base::session_key::PROGRAM_WIRE)),
+        },
         _ => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in")),
     };
     let in_session = session.is_some();
@@ -1042,6 +1062,15 @@ mod tests {
         program: &str,
         steps: serde_json::Value,
     ) -> Result<serde_json::Value, StepRefusal> {
+        play_checked(program, steps, KernelConfig::default().load_check)
+    }
+
+    /// [`play_refusable`] on a kernel whose check at load runs in `load_check` mode.
+    fn play_checked(
+        program: &str,
+        steps: serde_json::Value,
+        load_check: crate::config::LoadCheck,
+    ) -> Result<serde_json::Value, StepRefusal> {
         let schema: OrbitalSchema = from_json_str(program).unwrap();
         let clock = StepClock::new();
         let kernel = RuntimeKernel::new(
@@ -1049,6 +1078,7 @@ mod tests {
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
             KernelConfig {
                 clock: Some(clock.dispatch_clock()),
+                load_check,
                 ..Default::default()
             },
         );
@@ -1075,7 +1105,10 @@ mod tests {
         {"from":"idle","to":"idle","event":"LITERAL","effects":[["log","plain line"]]},
         {"from":"idle","to":"idle","event":"COMPUTED","effects":[["log",["str/concat","n is ","@entity.n"]]]},
         {"from":"idle","to":"idle","event":"LEVELLED","effects":[["log",["str/concat","n is ","@entity.n"],"debug"]]},
-        {"from":"idle","to":"idle","event":"BROKEN","effects":[["log",["str/concat","n is ",["+","a",1]]]]},
+        {"from":"idle","to":"idle","event":"BROKEN","effects":[["log",["str/concat","n is ",["+","a",1]]]]}
+    ]}}]}]}"#;
+
+    const LOUD_LOGGING: &str = r#"{"name":"LogApp","typeContractVersion":1,"orbitals":[{"name":"Logs","entity":{"name":"Doc","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Logger","linkedEntity":"Doc","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
         {"from":"idle","to":"idle","event":"LOUD","effects":[["log","text","loud"]]}
     ]}}]}]}"#;
 
@@ -1108,9 +1141,13 @@ mod tests {
     }
 
     fn logged(event: &str) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
+        logged_in(LOGGING, event, KernelConfig::default().load_check)
+    }
+
+    fn logged_in(program: &str, event: &str, load_check: crate::config::LoadCheck) -> (serde_json::Value, Vec<(String, tracing::Level, String)>) {
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let report = tracing::subscriber::with_default(Lines(lines.clone()), || {
-            play_on(LOGGING, serde_json::json!([{ "trait": "Logger", "event": event }])).unwrap()
+            play_checked(program, serde_json::json!([{ "trait": "Logger", "event": event }]), load_check).map_err(|refusal| refusal.error).unwrap()
         });
         let program: Vec<_> = lines.lock().unwrap().iter().filter(|(target, ..)| target == "almadar:program").cloned().collect();
         (report["steps"][0]["outcomes"][0]["effects"][0].clone(), program)
@@ -1207,14 +1244,17 @@ mod tests {
 
     #[test]
     fn a_log_with_an_unknown_level_is_not_an_effect() {
-        let (effect, lines) = logged("LOUD");
+        let codes: Vec<String> = crate::kernel::load_check::check(&from_json_str(LOUD_LOGGING).unwrap()).into_iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, [crate::kernel::load_check::EFFECT_UNPARSEABLE], "the default refuses it at load");
+        // Report: the subject is the step skipping the log a program that reached the kernel unchecked still holds.
+        let (effect, lines) = logged_in(LOUD_LOGGING, "LOUD", crate::config::LoadCheck::Report);
         assert_eq!(effect["status"], "skipped", "{effect}");
         assert!(lines.is_empty());
     }
 
     const GPU: &str = r#"{"name":"GpuApp","typeContractVersion":1,"osGrants":{"gpu":[{"target":"device:1024","kinds":["open"]}]},"orbitals":[{"name":"Gpu","entity":{"name":"Job","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Host","linkedEntity":"Job","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"opening"},{"name":"opened"},{"name":"made"},{"name":"failed"}],"transitions":[
         {"from":"idle","to":"opening","event":"OPEN","effects":[["gpu/device-open",{},{"key":"dev","emit":{"success":"OPENED","failure":"FAILED"}}]]},
-        {"from":"opening","to":"opened","event":"OPENED","effects":[["gpu/buffer-create","@payload.device",{"size":16,"usage":["storage"]},{"key":"buf","emit":{"success":"MADE","failure":"FAILED"}}]]},
+        {"from":"opening","to":"opened","event":"OPENED","effects":[["gpu/buffer-create","@payload.value.device",{"size":16,"usage":["storage"]},{"key":"buf","emit":{"success":"MADE","failure":"FAILED"}}]]},
         {"from":"opened","to":"made","event":"MADE"},
         {"from":"opening","to":"failed","event":"FAILED"},
         {"from":"opened","to":"failed","event":"FAILED"}
@@ -1248,7 +1288,7 @@ mod tests {
     #[test]
     fn control_a_device_fed_as_a_payload_is_a_forged_number_and_the_kernel_refuses_it() {
         let report = play_on(GPU, serde_json::json!([
-            { "trait": "Host", "from": "opening", "event": "OPENED", "payload": { "device": 1, "key": "dev" }, "answers": [] }
+            { "trait": "Host", "from": "opening", "event": "OPENED", "payload": { "value": { "device": 1 }, "key": "dev" }, "answers": [] }
         ]))
         .unwrap();
         assert_eq!(last_state(&report), "failed", "{report}");
@@ -1281,8 +1321,8 @@ mod tests {
     }
 
     const CONSENT: &str = r#"{"name":"ConsentApp","typeContractVersion":1,"orbitals":[{"name":"Consents","entity":{"name":"Grant","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"seen","type":"string","default":""}]},"pages":[],"traits":[{"name":"Caller","linkedEntity":"Grant","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"granted"},{"name":"failed"}],"transitions":[
-        {"from":"idle","to":"idle","event":"GO","effects":[["audio/clock",{"authorizeUrl":"https://idp.example/authorize"},{"key":"c1","emit":{"success":"GRANTED","failure":"FAILED"}}]]},
-        {"from":"idle","to":"idle","event":"GO_SUCCESS_ONLY","effects":[["audio/clock",{"authorizeUrl":"https://idp.example/authorize"},{"key":"c2","emit":{"success":"GRANTED"}}]]},
+        {"from":"idle","to":"idle","event":"GO","effects":[["audio/clock",{"key":"c1","emit":{"success":"GRANTED","failure":"FAILED"}}]]},
+        {"from":"idle","to":"idle","event":"GO_SUCCESS_ONLY","effects":[["audio/clock",{"key":"c2","emit":{"success":"GRANTED"}}]]},
         {"from":"idle","to":"granted","event":"GRANTED","effects":[["set","@entity.seen",["str/concat","@payload.code","-","@payload.key"]]]},
         {"from":"idle","to":"failed","event":"FAILED","effects":[["set","@entity.seen",["str/concat","@payload.kind","-","@payload.error","-","@payload.key"]]]}
     ]}}]}]}"#;
@@ -1610,7 +1650,9 @@ mod tests {
     #[test]
     fn a_replayed_cancel_call_withdraws_the_pending_call_and_succeeds() {
         const CANCELLING: &str = r#"{"name":"CancelApp","typeContractVersion":1,"orbitals":[{"name":"Timer","entity":{"name":"Clock","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"key","type":"string","default":"k"}]},"pages":[],"traits":[{"name":"Timeout","linkedEntity":"Clock","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"running"}],"transitions":[
-            {"from":"running","to":"idle","event":"CANCEL","effects":[["cancel-call","@entity.key"]]},
+            {"from":"running","to":"idle","event":"CANCEL","effects":[["cancel-call","@entity.key"]]}
+        ]}}]}]}"#;
+        const CANCELLING_BAD: &str = r#"{"name":"CancelApp","typeContractVersion":1,"orbitals":[{"name":"Timer","entity":{"name":"Clock","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Timeout","linkedEntity":"Clock","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"running"}],"transitions":[
             {"from":"running","to":"idle","event":"BAD","effects":[["cancel-call",1]]}
         ]}}]}]}"#;
         let report = play_on(CANCELLING, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "CANCEL" }])).unwrap();
@@ -1618,7 +1660,12 @@ mod tests {
         assert_eq!(outcome["newState"], "idle");
         assert_eq!(outcome["effects"][0]["status"], "executed", "{outcome}");
         assert_eq!(outcome["failure"], serde_json::Value::Null);
-        let control = play_on(CANCELLING, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "BAD" }])).unwrap();
+        let codes: Vec<String> = crate::kernel::load_check::check(&from_json_str(CANCELLING_BAD).unwrap()).into_iter().map(|finding| finding.code).collect();
+        assert_eq!(codes, [crate::kernel::load_check::EFFECT_UNPARSEABLE], "control: the default refuses a key that is not text at load");
+        // Report: the control's subject is the step's handling of that key in a program that reached it unchecked.
+        let control = play_checked(CANCELLING_BAD, serde_json::json!([{ "trait": "Timeout", "from": "running", "event": "BAD" }]), crate::config::LoadCheck::Report)
+            .map_err(|refusal| refusal.error)
+            .unwrap();
         assert_ne!(control["steps"][0]["outcomes"][0]["effects"][0]["status"], "executed", "control: a key that is not text is not cancelled");
     }
 

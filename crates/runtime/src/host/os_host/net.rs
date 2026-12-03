@@ -490,7 +490,7 @@ fn deliver_connection(
         ("sock", Value::Number(conn as f64)),
         ("peer", Value::string(peer.to_string())),
     ]);
-    if completions.message(key, lease, site, event) {
+    if completions.message(key, lease, site, event, super::completion::Taken::unawaited()) {
         return true;
     }
     socks.remove(conn);
@@ -529,12 +529,19 @@ pub(super) fn listen(
     let socks = host.handles.net.socks.clone();
     let id = socks.insert(SockEntry::Listener(listener));
     let (owned_key, owned_site) = (key.to_string(), site.clone());
-    let started = std::thread::Builder::new()
-        .name(format!("os-listen-{key}"))
-        .spawn({
-            let (completions, socks) = (completions.clone(), socks.clone());
-            move || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease)
-        });
+    let thread_name = format!("os-listen-{key}");
+    let gave_up = {
+        let (completions, key, site) = (completions.clone(), owned_key.clone(), owned_site.clone());
+        move || {
+            if completions.claim_current(&key, lease) {
+                completions.deliver(&key, &site, Err(err(op, OsErrorKind::Crashed, "the listener's accept loop crashed too often and was given up on")));
+            }
+        }
+    };
+    let started = super::supervise::spawn(thread_name, {
+        let (completions, socks) = (completions.clone(), socks.clone());
+        move || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease)
+    }, gave_up);
     if let Err(e) = started {
         completions.cancel_current(key, lease);
         socks.remove(id);
@@ -547,7 +554,8 @@ pub(super) fn listen(
     ]))
 }
 
-/// Accepts on the listener the table holds, so closing the handle stops listening at once.
+/// Accepts on the listener the table holds, so closing the handle stops listening at once. It runs supervised: a panic
+/// in `on_accept` restarts the loop on the same listener and lease.
 fn accept_loop(
     op: OsOp,
     id: i64,
@@ -557,10 +565,10 @@ fn accept_loop(
     site: &CallSite,
     on_accept: OnAccept,
     lease: u64,
-) {
+) -> super::supervise::Exit {
     loop {
         if !completions.is_current(key, lease) {
-            return;
+            return super::supervise::Exit::Done;
         }
         let accepted = socks.with(id, |entry| match entry {
             SockEntry::Listener(listener) => Some(listener.accept()),
@@ -568,7 +576,7 @@ fn accept_loop(
         });
         let Some(Some(accepted)) = accepted else {
             completions.cancel_current(key, lease);
-            return;
+            return super::supervise::Exit::Done;
         };
         match accepted {
             Ok((stream, peer)) => {
@@ -581,7 +589,7 @@ fn accept_loop(
                     continue;
                 }
                 if !on_accept(stream, peer, socks, completions, key, site, lease) {
-                    return;
+                    return super::supervise::Exit::Done;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
@@ -595,7 +603,7 @@ fn accept_loop(
                 if completions.claim_current(key, lease) {
                     completions.deliver(key, site, Err(io_error(op, &e)));
                 }
-                return;
+                return super::supervise::Exit::Done;
             }
         }
     }
@@ -748,6 +756,74 @@ fn raise_open_file_limit() {
 #[cfg(test)]
 mod accept_tests {
     use super::*;
+
+    static CRASHED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn crashes_on_the_first_connection(
+        stream: TcpStream,
+        peer: SocketAddr,
+        socks: &Arc<HandleSlab<SockEntry>>,
+        completions: &Arc<Completions>,
+        key: &str,
+        site: &CallSite,
+        lease: u64,
+    ) -> bool {
+        if !CRASHED_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            panic!("an injected accept crash");
+        }
+        deliver_connection(stream, peer, socks, completions, key, site, lease)
+    }
+
+    #[test]
+    fn an_accept_loop_whose_on_accept_panics_is_restarted_and_accepts_the_next_connection() {
+        use super::super::completion::OsCompletionSink;
+        use super::super::supervise::thread_named;
+        use orbital_core_base::os_grants::{NetGrant, OsGrants};
+        use std::sync::mpsc;
+        use std::time::Instant;
+        struct Accepted(std::sync::Mutex<mpsc::Sender<Result<Value, OsError>>>);
+        impl OsCompletionSink for Accepted {
+            fn complete(&self, _: &CallSite, _: &str, outcome: Result<Value, OsError>) {
+                let _ = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(outcome);
+            }
+        }
+        let handles = super::super::OsHandles::default();
+        let (tx, rx) = mpsc::channel();
+        handles.completions.set_sink(Arc::new(Accepted(std::sync::Mutex::new(tx))));
+        let grants = OsGrants { net: vec![NetGrant { target: "127.0.0.1:0".to_string(), kinds: vec![NetKind::Listen] }], ..OsGrants::default() };
+        let host = OsHost { grants: &grants, handles: &handles, secrets: None };
+        let site = CallSite {
+            orbital: None,
+            trait_name: "T".to_string(),
+            follow_on: false,
+            entity_id: "singleton".to_string(),
+            emit: crate::resumable::CallRoutes { on_message: Some("ACCEPTED".to_string()), failure: Some("FAILED".to_string()), ..crate::resumable::CallRoutes::default() },
+        };
+        let key = "accept-crash-once";
+        let name = format!("os-listen-{key}");
+        let bound = listen(OsOp::TcpListen, NetKind::Listen, crashes_on_the_first_connection, &[Value::string("127.0.0.1".to_string()), Value::Number(0.0)], Some(key), Some(&site), &host)
+            .expect("listening");
+        let field = |name: &str| match bound.as_object().and_then(|m| m.get(name)) {
+            Some(Value::Number(n)) => *n as i64,
+            other => panic!("{name}: {other:?}"),
+        };
+        let (listener, port) = (field("sock"), field("port") as u16);
+        let _crashed = TcpStream::connect(("127.0.0.1", port)).expect("first connect");
+        let _accepted = TcpStream::connect(("127.0.0.1", port)).expect("second connect");
+        let delivered = rx.recv_timeout(Duration::from_secs(5)).expect("the restarted loop accepts the next connection");
+        assert!(delivered.as_ref().is_ok_and(|v| v.as_object().is_some_and(|m| m.get("sock").is_some())), "{delivered:?}");
+        let row = thread_named(&name).expect("the listener's thread is supervised");
+        assert!(row.restarts == 1 && !row.given_up && row.last_crash.as_deref() == Some("an injected accept crash"), "{row:?}");
+
+        close(&[Value::Number(listener as f64)], &handles.net).expect("a socket").expect("closed");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while thread_named(&name).is_some() {
+            assert!(Instant::now() < deadline, "control: closing the listener ends its loop on purpose: {:?}", thread_named(&name));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!handles.completions.is_live(key), "the closed listener's key is freed, not restarted");
+        handles.close_all();
+    }
 
     #[test]
     fn an_accept_that_ran_out_of_descriptors_keeps_the_listener() {

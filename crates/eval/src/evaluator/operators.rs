@@ -742,6 +742,7 @@ operator_dispatch! {
 /// Core expression evaluator - used by operators. The kernel trusts validated types: an operator raises where it
 /// reads an argument of the wrong kind, and no per-argument signature check runs here.
 pub fn eval_expr(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
+    super::steps::step()?;
     if super::trace::is_active() {
         return super::trace::step(expr, ctx, eval_node);
     }
@@ -819,7 +820,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
                     .into());
                 }
                 if let Some(operator) = get_operator(op) {
-                    if let Some(expected) = arg_types::declared_signature(&operator).and_then(|signature| signature.arity_breach(arr.len() - 1)) {
+                    if let Some(expected) = arg_types::declared_signature(&operator).and_then(|signature| signature.arity_breach(&arr[1..])) {
                         return Err(EvalError::ArityMismatch { operator: op.clone().into_inner(), expected, actual: arr.len() - 1 }.into());
                     }
                     return operator.evaluate(&arr[1..], ctx).inspect_err(|error| {
@@ -830,8 +831,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
                 // know is refused, never read as data (owner ruling 2026-10-24; data lists like it are quoted).
                 if op.contains('/')
                     && orbital_core_base::language_data::operator_data().is_ok()
-                    && orbital_core_base::language::registry::get_operator(op).is_none()
-                    && !orbital_core_base::effect_types::is_known_effect_name(op)
+                    && !orbital_core_base::effect_types::is_known_head(op)
                 {
                     return Err(EvalError::UnknownOperator(op.clone().into_inner()).into());
                 }

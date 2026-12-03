@@ -340,7 +340,7 @@ fn client_kernel_persisted_awaited_posts_leg_and_folds() {
     // The echoed CREATED was already locally delivered (it cascaded to Watcher
     // as part of the SAME local dispatch that built the leg) — the fold must
     // not re-fire Watcher's listener a second time.
-    let watcher_state = kernel.embedded.kernel().get_state("Watcher", None).unwrap();
+    let watcher_state = kernel.embedded.kernel().host_turn(None).get_state("Watcher", None).unwrap();
     assert_eq!(
         watcher_state.current_state, "watched",
         "an echoed already-delivered event must not re-dispatch and advance Watcher again"
@@ -515,7 +515,7 @@ fn client_kernel_runtime_optimistic_restores_on_error() {
         kernel
             .embedded
             .kernel()
-            .get_state("Move", None)
+            .host_turn(None).get_state("Move", None)
             .unwrap()
             .current_state,
         "idle",
@@ -605,7 +605,7 @@ fn a_transport_failure_leaves_the_restored_repaint_for_the_next_response() {
     let kernel = mounted_optimistic(Err("down".into()));
     assert!(kernel.dispatch("Move", None, "MOVE", Value::Null).is_err());
     let mut next = EventResponse::default();
-    next.fold_rerenders(&kernel.embedded.kernel().rerender_stale());
+    next.fold_rerenders(&kernel.embedded.kernel().host_turn(None).rerender_stale());
     assert_eq!(
         hud_paints(&next),
         vec![0.0],
@@ -626,7 +626,7 @@ fn control_a_successful_optimistic_leg_adds_no_repaint_beyond_the_commit() {
         vec![5.0],
         "one repaint, the committed value"
     );
-    assert!(kernel.embedded.kernel().rerender_stale().is_empty());
+    assert!(kernel.embedded.kernel().host_turn(None).rerender_stale().is_empty());
 }
 
 #[test]
@@ -763,7 +763,7 @@ fn a_tick_emit_fans_out_to_its_listener() {
         kernel
             .embedded
             .kernel()
-            .get_state("Listener", None)
+            .host_turn(None).get_state("Listener", None)
             .unwrap()
             .current_state,
         "heard"
@@ -783,7 +783,7 @@ fn control_a_tick_without_an_emit_leaves_the_listener_idle() {
     assert!(kernel
         .embedded
         .kernel()
-        .get_state("Listener", None)
+        .host_turn(None).get_state("Listener", None)
         .is_none_or(|s| s.current_state == "idle"));
 }
 
@@ -1533,7 +1533,7 @@ fn control_a_client_seed_that_emits_nothing_leaves_its_page_waiting() {
 }
 
 /// The in-process server behind a bridge that ends the client's session once: the first request that is not a mount,
-/// after `end_after` requests, is refused `SESSION_ENDED` (EXEC-DIST-9), as `orb serve` answers 409 once a session's streams
+/// after `end_after` requests, is refused `SESSION_ENDED` (EXEC-DIST-19), as `orb serve` answers 409 once a session's streams
 /// dropped. A mount is always admitted, since it revives the session.
 struct EndingServer {
     server: crate::client::bridge::KernelBridge,
@@ -1597,6 +1597,116 @@ fn control_a_live_session_posts_the_leg_once() {
     let begun = kernel.begin("Stats", None, "LOAD", Value::Null).unwrap();
     kernel.settle(&begun).unwrap();
     assert_eq!(posted(&server), ["mount List,Stats", "LOAD"]);
+}
+
+/// A host that sets a client's session up only on a mount (G-CROSS-706): a request but a mount before one is refused
+/// `SESSION_ENDED`; with `always`, every request but a mount is, as a host whose session never takes.
+struct AdmittingServer {
+    server: crate::client::bridge::KernelBridge,
+    sent: Mutex<Vec<crate::effects::response::EventRequest>>,
+    set_up: Mutex<bool>,
+    always: bool,
+}
+impl ServerBridge for AdmittingServer {
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        panic!("AdmittingServer only answers send_request");
+    }
+    fn send_request(&self, orbital: &str, request: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
+        self.sent.lock().push(request.clone());
+        if crate::kernel::RuntimeKernel::request_mounts(request) {
+            *self.set_up.lock() = true;
+        } else if self.always || !*self.set_up.lock() {
+            return Err(BridgeError::SessionEnded("session never set up: mount first".into()));
+        }
+        self.server.send_request(orbital, request)
+    }
+}
+
+/// `Saver`'s `SAVE` (no lifecycle event) fetches a server-held row, so it posts a leg; `/` is its page.
+fn saving_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "SaveApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "PageOrbital",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Saver", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT" },
+                    { "from": "idle", "to": "idle", "event": "SAVE", "effects": [["fetch", "Item", {}]] }
+                ] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Saver" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn admitting_kernel(always: bool) -> (ClientKernel, Arc<AdmittingServer>) {
+    let server = Arc::new(AdmittingServer {
+        server: crate::client::bridge::KernelBridge::new(saving_schema()).unwrap(),
+        sent: Mutex::new(Vec::new()),
+        set_up: Mutex::new(false),
+        always,
+    });
+    let kernel = ClientKernel::new(saving_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    (kernel, server)
+}
+
+fn admitted_posts(server: &AdmittingServer) -> Vec<String> {
+    server
+        .sent
+        .lock()
+        .iter()
+        .map(|r| match (&r.mount, &r.route) {
+            (Some(seeds), route) => format!("{} mount [{}] {}", r.event, seeds.iter().map(|s| s.r#trait.as_str()).collect::<Vec<_>>().join(","), route.as_deref().unwrap_or("-")),
+            (None, _) => r.event.clone(),
+        })
+        .collect()
+}
+
+/// G-CROSS-706: a client holding nothing to mount whose first leg the host refuses sets its session up with an empty
+/// `$MOUNT` and posts the leg once more.
+#[test]
+fn g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg() {
+    let (kernel, server) = admitting_kernel(false);
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    let settled = kernel.settle(&begun).expect("the leg lands once the session is set up");
+    assert!(settled.success, "{settled:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// The empty mount names the route the client last opened, so the host announces the page it is on.
+#[test]
+fn g_cross_706_the_empty_mount_names_the_route_the_client_last_opened() {
+    let (kernel, server) = admitting_kernel(false);
+    let opened = kernel.begin_route_mount(Some("/"), &[], Value::Null).unwrap();
+    kernel.settle_mount(&opened).unwrap();
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    kernel.settle(&begun).expect("the leg lands once the session is set up");
+    let posts = admitted_posts(&server);
+    assert_eq!(posts[posts.len() - 3..], ["SAVE", "$MOUNT mount [] /", "SAVE"]);
+}
+
+/// A second refusal is the caller's: the leg is posted twice, never in a loop.
+#[test]
+fn g_cross_706_a_second_refusal_surfaces_after_one_retry() {
+    let (kernel, server) = admitting_kernel(true);
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    let refused = kernel.settle(&begun).expect_err("a host that refuses again is answered as is");
+    assert!(matches!(refused, BridgeError::SessionEnded(_)), "{refused:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Control: a client that mounted seeds there mounts them again, not an empty mount.
+#[test]
+fn g_cross_706_control_a_client_holding_seeds_mounts_them_again() {
+    let (kernel, server) = admitting_kernel(false);
+    let mounted = kernel.begin_mount(&[seed("Saver", "INIT")], Value::Null).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    *server.set_up.lock() = false;
+    server.sent.lock().clear();
+    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
+    kernel.settle(&begun).expect("the leg lands after the remount");
+    assert_eq!(admitted_posts(&server), ["SAVE", "INIT mount [Saver] -", "SAVE"]);
 }
 
 /// A bridge that counts the live streams it opens and how many are still held.
@@ -1747,6 +1857,474 @@ fn control_a_pushed_dispatch_nobody_here_listens_to_posts_nothing() {
     assert_eq!(kernel.snapshot_trait("Reader", None).state, "loading");
 }
 
+fn remount_payload(payload: Value) -> Option<serde_json::Value> {
+    let server = Arc::new(EndingServer {
+        server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
+        sent: Mutex::new(Vec::new()),
+        end_after: Some(1),
+    });
+    let kernel = ClientKernel::new(mount_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    let mounted = kernel.begin_mount(&[seed("List", "INIT"), seed("Stats", "LOAD")], payload).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    let begun = kernel.begin("Stats", None, "LOAD", Value::Null).unwrap();
+    kernel.settle(&begun).unwrap();
+    let sent = server.sent.lock();
+    let mounts: Vec<&crate::effects::response::EventRequest> = sent.iter().filter(|r| r.mount.is_some()).collect();
+    assert_eq!(mounts.len(), 2, "the mount, then the one that revives the session: {sent:?}");
+    mounts[1].payload.as_ref().map(|p| serde_json::to_value(p).unwrap())
+}
+
+/// A mount that revives an ended session sends no payload when the page was mounted with none, as the web's `remount`.
+#[test]
+fn a_remount_of_a_page_mounted_without_a_payload_sends_none() {
+    assert_eq!(remount_payload(Value::Null), None);
+}
+
+#[test]
+fn control_a_remount_carries_the_payload_the_page_was_mounted_with() {
+    let payload: Value = from_json_value(&serde_json::json!({ "page": 2.0 })).unwrap();
+    assert_eq!(remount_payload(payload), Some(serde_json::json!({ "page": 2.0 })));
+}
+
+/// A host of a declared topology that answers each request with `answer` and records it.
+struct TopologyHost {
+    topology: HostTopology,
+    /// The program names the client told the host when it asked for its topology.
+    registered: Mutex<Vec<String>>,
+    sent: Mutex<Vec<crate::effects::response::EventRequest>>,
+    answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
+}
+impl ServerBridge for TopologyHost {
+    fn register(&self, schema: &OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        self.registered.lock().push(schema.name.clone());
+        Ok(self.topology)
+    }
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        panic!("TopologyHost only answers send_request");
+    }
+    fn send_request(&self, _orbital: &str, request: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
+        self.sent.lock().push(request.clone());
+        Ok((self.answer)(request))
+    }
+}
+
+fn answered(_: &crate::effects::response::EventRequest) -> EventResponse {
+    EventResponse { success: true, ..Default::default() }
+}
+
+fn topology_kernel(
+    schema: OrbitalSchema,
+    topology: HostTopology,
+    answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
+) -> (ClientKernel, Arc<TopologyHost>) {
+    let host = Arc::new(TopologyHost { topology, registered: Mutex::new(Vec::new()), sent: Mutex::new(Vec::new()), answer });
+    let kernel = ClientKernel::new(schema, Some(Arc::clone(&host) as Arc<dyn ServerBridge>)).unwrap();
+    (kernel, host)
+}
+
+/// `Lister`'s `OPEN` is server-backed and delegates nothing; `LOAD` fetches; `Badge` is client-only.
+fn shop_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "shop", "typeContractVersion": 1, "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Lister", "linkedEntity": "Item", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "open" }],
+                    "transitions": [
+                        { "from": "idle", "to": "open", "event": "INIT", "effects": [] },
+                        { "from": "idle", "to": "open", "event": "OPEN", "effects": [] },
+                        { "from": "open", "to": "open", "event": "LOAD", "effects": [["fetch", "Item", {}]] }] } },
+                { "name": "Loader", "linkedEntity": "Item", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                    "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Item", {}]] }] } },
+                { "name": "Badge", "linkedEntity": "Scratch", "dispatch": "client", "stateMachine": {
+                    "states": [{ "name": "off", "isInitial": true }, { "name": "on" }],
+                    "transitions": [
+                        { "from": "off", "to": "on", "event": "INIT", "effects": [] },
+                        { "from": "off", "to": "on", "event": "FLIP", "effects": [] }] } }
+            ]
+        }, {
+            "name": "Scratchpad",
+            "entity": { "name": "Scratch", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": []
+        }]
+    }))
+    .unwrap()
+}
+
+fn posted_events(host: &TopologyHost) -> Vec<(String, Option<String>)> {
+    host.sent.lock().iter().map(|r| (r.event.clone(), r.target_trait.clone())).collect()
+}
+
+/// A host that holds the circuit state is posted the event of a server-backed dispatch that delegated nothing, so its
+/// copy moves (EXEC-DIST-11, the web's `planDispatch`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_stateful_leg_of_a_dispatch_that_delegated_nothing() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
+    assert!(begun.has_legs());
+    assert_eq!(begun.awaiting().iter().map(|a| a.trait_name.as_str()).collect::<Vec<_>>(), ["Lister"]);
+    kernel.settle(&begun).unwrap();
+    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string()))]);
+}
+
+/// The client learns the topology from the host's answer to its program, once, and posts the legs that answer selects
+/// (G-CROSS-923): no builder names it.
+#[test]
+fn a_client_posts_the_stateful_leg_once_the_host_it_registered_with_declares_it_holds_the_circuit_state() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    assert!(host.registered.lock().is_empty(), "nothing is asked before the first leg is planned");
+    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
+    kernel.dispatch("Lister", None, "LOAD", Value::Null).unwrap();
+    assert_eq!(*host.registered.lock(), ["shop"], "asked once");
+    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string())), ("LOAD".to_string(), Some("Lister".to_string()))]);
+}
+
+/// Control: a host that carries the circuit state is posted nothing for it, as before, and a client-only dispatch posts
+/// nothing on either topology.
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_nothing_for_a_dispatch_that_delegated_nothing() {
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::CarriesCircuitState, answered);
+    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
+    assert!(!begun.has_legs());
+    kernel.settle(&begun).unwrap();
+    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
+    assert!(host.sent.lock().is_empty());
+    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
+    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
+    assert!(host.sent.lock().is_empty());
+}
+
+fn posted_load(topology: HostTopology) -> (crate::effects::response::EventRequest, serde_json::Value, ClientKernel) {
+    let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
+    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
+    let begun = kernel.begin("Lister", None, "LOAD", Value::Null).unwrap();
+    let planned = begun.planned.by.get(topology).legs[0].leg.clone();
+    kernel.settle(&begun).unwrap();
+    let sent = serde_json::to_value(host.sent.lock().last().unwrap()).unwrap();
+    (planned, sent, kernel)
+}
+
+/// A server leg posted to a host that holds the circuit state is shaped for it: no carried states (`stateful_leg`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_server_leg_without_the_states_it_carries() {
+    let (planned, sent, kernel) = posted_load(HostTopology::HoldsCircuitState);
+    assert_eq!(sent, serde_json::to_value(kernel.embedded.stateful_leg(planned)).unwrap());
+    assert!(sent.get("traits").is_none_or(serde_json::Value::is_null), "{sent}");
+}
+
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_the_server_leg_as_planned() {
+    let (planned, sent, _) = posted_load(HostTopology::CarriesCircuitState);
+    assert_eq!(sent, serde_json::to_value(planned).unwrap());
+}
+
+fn mounted_traits(topology: HostTopology) -> Vec<Vec<String>> {
+    let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
+    let seeds = [seed("Lister", "INIT"), seed("Loader", "INIT"), seed("Badge", "INIT")];
+    let begun = kernel.begin_mount(&seeds, Value::Null).unwrap();
+    kernel.settle_mount(&begun).unwrap();
+    let sent = host.sent.lock();
+    sent.iter()
+        .filter_map(|r| r.mount.as_ref())
+        .map(|seeds| seeds.iter().map(|s| s.r#trait.clone()).collect())
+        .collect()
+}
+
+/// A host that holds the circuit state is posted the mount of every server-backed seed, the one that delegated nothing
+/// included (`MountWire.stateful_legs`, the web's `settleMount`).
+#[test]
+fn a_host_that_holds_the_circuit_state_is_posted_the_mount_of_the_seed_that_delegated_nothing() {
+    assert_eq!(mounted_traits(HostTopology::HoldsCircuitState), [vec!["Lister".to_string(), "Loader".to_string()]]);
+}
+
+#[test]
+fn control_a_host_that_carries_the_circuit_state_is_posted_the_mount_of_the_seed_that_delegated() {
+    assert_eq!(mounted_traits(HostTopology::CarriesCircuitState), [vec!["Loader".to_string()]]);
+}
+
+/// `Editor`'s `SAVE` writes the note locally and fetches, so its leg carries the row it was dispatched from.
+fn editor_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "EditApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [
+                { "name": "id", "type": "string" }, { "name": "note", "type": "string" }, { "name": "count", "type": "number" }] },
+            "traits": [{ "name": "Editor", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE",
+                    "effects": [["set", "@entity.note", "@payload.note"], ["fetch", "Item", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host answers as a host that ran SAVE from the row the leg carried does: the note SAVE set, and a field of its own
+/// changed (a seal sends each written field as the frame holds it, EXEC-DIST-7).
+fn echo_carried(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let rows = serde_json::to_value(&request.entity_by_trait).unwrap();
+    let mut row = rows["Editor"].clone();
+    assert!(row.is_object(), "the leg carries the row it was dispatched from: {rows}");
+    row["note"] = serde_json::to_value(&request.payload).unwrap()["note"].clone();
+    row["count"] = serde_json::json!(4.0);
+    EventResponse {
+        success: true,
+        frames: Some(crate::effects::FrameDelta::absolute([("Editor".to_string(), from_json_value::<ValueMap>(&row).unwrap())])),
+        ..Default::default()
+    }
+}
+
+/// The answer to a flight closes its prediction (EXEC-DIST-7a): the client shows what the host wrote, its own write
+/// included, and the field the host changed folds.
+#[test]
+fn a_hosts_answer_replaces_the_prediction_of_the_flight_it_answers() {
+    let (kernel, _) = topology_kernel(editor_schema(), HostTopology::CarriesCircuitState, echo_carried);
+    kernel.restore_trait(
+        "Editor",
+        None,
+        TraitSnapshot { state: "idle".into(), entity: from_json_value(&serde_json::json!({ "id": "i1", "note": "old", "count": 1.0 })).unwrap() },
+    );
+    let note: Value = from_json_value(&serde_json::json!({ "note": "new" })).unwrap();
+    kernel.dispatch("Editor", None, "SAVE", note).unwrap();
+    let row = serde_json::to_value(kernel.snapshot_trait("Editor", None).entity).unwrap();
+    assert_eq!(row["note"], serde_json::json!("new"), "the host's note is the one SAVE set: {row}");
+    assert_eq!(row["count"].as_f64(), Some(4.0), "the field the host changed folds: {row}");
+}
+
+/// `Writer`'s `LOAD` fetches, so it posts a leg whose answer carries a frame delta.
+fn writer_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "WriteApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Doc", "persistence": "persistent", "collection": "docs", "fields": [
+                { "name": "id", "type": "string" }, { "name": "v", "type": "string" }] },
+            "traits": [{ "name": "Writer", "linkedEntity": "Doc", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "LOAD", "effects": [["fetch", "Doc", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The leg's answer starts past the version held (frames 1 and 2 were lost); `$FRAMES` answers the snapshot.
+fn gap_then_snapshot(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let fields = |v: &str| from_json_value::<ValueMap>(&serde_json::json!({ "v": v })).unwrap();
+    let frames = if request.event == "$FRAMES" {
+        crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 0,
+            to: 3,
+            ops: vec![crate::effects::FrameOp::Clear, crate::effects::FrameOp::Put { frame: "Writer".into(), fields: fields("three") }],
+            ..Default::default()
+        }
+    } else {
+        crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 2,
+            to: 3,
+            ops: vec![crate::effects::FrameOp::Set { frames: vec![("Writer".into(), fields("three"))] }],
+            ..Default::default()
+        }
+    };
+    EventResponse { success: true, frames: Some(frames), ..Default::default() }
+}
+
+/// A fold that finds the host numbered frames past the version held posts `$FRAMES` for the frames since that version
+/// under the leg's client id and folds the snapshot (EXEC-DIST-7, the web's `resyncFrames`).
+#[test]
+fn a_fold_past_the_version_held_resyncs_the_frames_since_it() {
+    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, gap_then_snapshot);
+    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
+    let sent = host.sent.lock();
+    assert_eq!(sent.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(), ["LOAD", "$FRAMES"]);
+    assert_eq!(sent[1].frames_since, Some(0));
+    assert_eq!(sent[1].client_id.as_deref(), Some(kernel.embedded.client_id()));
+    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
+    assert_eq!(row["v"], serde_json::json!("three"));
+}
+
+/// Control: an answer at the version held is folded and nothing more is posted.
+#[test]
+fn control_a_fold_at_the_version_held_posts_no_resync() {
+    fn in_order(_: &crate::effects::response::EventRequest) -> EventResponse {
+        let fields = from_json_value::<ValueMap>(&serde_json::json!({ "v": "one" })).unwrap();
+        let frames = crate::effects::FrameDelta {
+            session: Some("host-session".into()),
+            from: 0,
+            to: 1,
+            ops: vec![crate::effects::FrameOp::Set { frames: vec![("Writer".into(), fields)] }],
+            ..Default::default()
+        };
+        EventResponse { success: true, frames: Some(frames), ..Default::default() }
+    }
+    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, in_order);
+    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
+    assert_eq!(host.sent.lock().iter().map(|r| r.event.clone()).collect::<Vec<_>>(), ["LOAD"]);
+    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
+    assert_eq!(row["v"], serde_json::json!("one"));
+}
+
+/// `Alpha` (optimistic, orbital `First`) and `Beta` (orbital `Second`) each fetch on `INIT`: one mount group each.
+fn two_group_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "TwoGroups", "typeContractVersion": 1, "orbitals": [{
+            "name": "First",
+            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Alpha", "linkedEntity": "Item", "dispatch": "optimistic", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Item", {}]] }] } }]
+        }, {
+            "name": "Second",
+            "entity": { "name": "Thing", "persistence": "persistent", "collection": "things", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Beta", "linkedEntity": "Thing", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
+                "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Thing", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host refuses the mount that carries `Alpha`.
+fn refuses_alpha(request: &crate::effects::response::EventRequest) -> EventResponse {
+    let alpha = request.mount.iter().flatten().any(|s| s.r#trait == "Alpha");
+    EventResponse { success: !alpha, error: alpha.then(|| "refused".to_string()), ..Default::default() }
+}
+
+/// A mount group the host refuses rolls its optimistic seeds back, its refusal is folded and the next group still goes
+/// (the web's `sendLegs` for a mount): the mount reports the failure.
+#[test]
+fn a_refused_mount_group_rolls_back_and_the_next_group_is_still_posted() {
+    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, refuses_alpha);
+    // A snapshot of a trait not held yet has no state to restore (`restore_trait` keeps the state), on the web as here.
+    kernel.restore_trait(
+        "Alpha",
+        None,
+        TraitSnapshot { state: "idle".into(), entity: from_json_value(&serde_json::json!({ "id": "a1" })).unwrap() },
+    );
+    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
+    let settled = kernel.settle_mount(&begun).unwrap();
+    let mounted: Vec<Vec<String>> =
+        host.sent.lock().iter().filter_map(|r| r.mount.as_ref()).map(|m| m.iter().map(|s| s.r#trait.clone()).collect()).collect();
+    assert_eq!(mounted, [vec!["Alpha".to_string()], vec!["Beta".to_string()]]);
+    assert!(!settled.success);
+    assert_eq!(settled.error.as_deref(), Some("refused"));
+    assert_eq!(kernel.snapshot_trait("Alpha", None).state, "idle", "the optimistic seed is rolled back");
+}
+
+#[test]
+fn control_a_mount_the_host_takes_posts_every_group_and_keeps_its_steps() {
+    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, answered);
+    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
+    let settled = kernel.settle_mount(&begun).unwrap();
+    assert_eq!(host.sent.lock().iter().filter(|r| r.mount.is_some()).count(), 2);
+    assert!(settled.success);
+    assert_eq!(kernel.snapshot_trait("Alpha", None).state, "ready");
+}
+
+fn group(orbital: &str, seeds: &[&str]) -> MountLegWire {
+    MountLegWire {
+        orbital: orbital.to_string(),
+        seeds: seeds
+            .iter()
+            .map(|t| crate::embed::wire::SeedWire { trait_name: t.to_string(), event: "INIT".to_string() })
+            .collect(),
+        leg: Default::default(),
+        already_delivered: Vec::new(),
+        awaiting: Vec::new(),
+    }
+}
+
+fn orbitals(groups: &[MountLegWire]) -> Vec<&str> {
+    groups.iter().map(|g| g.orbital.as_str()).collect()
+}
+
+/// Mount groups go in the order of their oldest seed's flight, as the web posts them: a group whose first seed opened
+/// no flight goes by its oldest seed that did.
+#[test]
+fn mount_groups_go_in_the_order_of_their_oldest_flight() {
+    let seeds = [("Quiet", false), ("Early", true), ("Late", true)].map(|(t, flown)| (t.to_string(), "INIT".to_string(), flown));
+    let groups = in_flight_order(vec![group("A", &["Quiet", "Late"]), group("B", &["Early"]), group("C", &[])], &seeds);
+    assert_eq!(orbitals(&groups), ["B", "A", "C"]);
+}
+
+#[test]
+fn control_groups_already_in_flight_order_keep_it() {
+    let seeds = [("One", true), ("Two", true)].map(|(t, flown)| (t.to_string(), "INIT".to_string(), flown));
+    let groups = in_flight_order(vec![group("A", &["One"]), group("B", &["Two"])], &seeds);
+    assert_eq!(orbitals(&groups), ["A", "B"]);
+}
+
+/// `Machine` (optimistic) steps past `describing` on its own mount; `List` is a plain server-backed trait.
+fn stepped_past_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "docs", "typeContractVersion": 1, "orbitals": [{
+            "name": "Page",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "List", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "loading", "isInitial": true }, { "name": "ready" }],
+                    "transitions": [
+                        { "from": "loading", "to": "loading", "event": "INIT", "effects": [] },
+                        { "from": "loading", "to": "ready", "event": "LOADED", "effects": [] }] } },
+                { "name": "Machine", "linkedEntity": "View", "dispatch": "optimistic",
+                  "emits": [{ "event": "DESCRIBED", "scope": "internal" }],
+                  "stateMachine": {
+                    "states": [{ "name": "describing", "isInitial": true }, { "name": "idle" }],
+                    "transitions": [
+                        { "from": "describing", "to": "describing", "event": "INIT", "effects": [["emit", "DESCRIBED", {}]] },
+                        { "from": "describing", "to": "idle", "event": "DESCRIBED", "effects": [] }] } }
+            ]
+        }, {
+            "name": "Views",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": []
+        }]
+    }))
+    .unwrap()
+}
+
+/// The host's answer after it replayed `Machine`'s `INIT` from `machine_from`, painting both traits; the paints the
+/// folded host dispatch hands back.
+fn painted_after_host_answer(machine_from: &str) -> Vec<String> {
+    let (kernel, _) = topology_kernel(stepped_past_schema(), HostTopology::CarriesCircuitState, answered);
+    let mounted = kernel.begin_mount(&[seed("List", "INIT"), seed("Machine", "INIT")], Value::Null).unwrap();
+    kernel.settle_mount(&mounted).unwrap();
+    assert_eq!(kernel.snapshot_trait("Machine", None).state, "idle");
+    let response: EventResponse = serde_json::from_value(serde_json::json!({
+        "success": true, "emittedEvents": [],
+        "states": { "List": "ready", "Machine": "describing" },
+        "transitions": [
+            { "trait": "List", "from": "loading", "to": "ready", "event": "LOADED", "effects": [] },
+            { "trait": "Machine", "from": machine_from, "to": "describing", "event": "INIT", "effects": [] }],
+        "clientEffectsByTrait": [
+            { "traitName": "Machine", "effect": ["render-ui", "main", { "type": "typography", "content": "loading" }] },
+            { "traitName": "List", "effect": ["render-ui", "main", { "type": "typography", "content": "rows" }] }]
+    }))
+    .unwrap();
+    let request = crate::effects::response::EventRequest { event: "LOADED".into(), target_trait: Some("List".into()), ..Default::default() };
+    let settled = kernel
+        .fold_host_dispatch(&crate::client::http::PushedDispatch { orbital_name: "Page".into(), request, response })
+        .unwrap();
+    settled.client_effects_by_trait.iter().flatten().map(|p| p.trait_name.clone()).collect()
+}
+
+/// A host paint of an optimistic trait the client stepped past is not handed back: the settled response carries the
+/// fold's filtered host paints, never the answer's raw renders (EXEC-DIST-4, the web's `hostPaints`).
+#[test]
+fn a_host_paint_of_a_trait_the_client_stepped_past_is_not_handed_back() {
+    let painted = painted_after_host_answer("describing");
+    assert!(!painted.iter().any(|t| t == "Machine"), "{painted:?}");
+    assert!(painted.iter().any(|t| t == "List"), "{painted:?}");
+}
+
+#[test]
+fn control_a_host_paint_from_the_state_the_client_holds_is_handed_back() {
+    let painted = painted_after_host_answer("idle");
+    assert!(painted.iter().any(|t| t == "Machine"), "{painted:?}");
+}
+
 /// G-ORB-676: a control's event that its own server-run trait routes to itself (`Panel.ADD -> HIDE`) while another
 /// server-run trait listens too (`Panel.ADD -> PICK`) must reach both (EXEC-SEED-3, EXEC-QUEUE-2). The web client sent
 /// only `HIDE`, so Friday's people picker never opened ("adding people to chat does not work").
@@ -1791,4 +2369,894 @@ fn control_a_seed_whose_listeners_need_no_server_posts_nothing() {
     kernel.dispatch("Panel", None, "HIDE", Value::Null).unwrap();
     let posted: Vec<(Option<String>, String)> = bridge.calls.lock().iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
     assert!(posted.is_empty(), "control: an arm with no server work stays in the browser: {posted:?}");
+}
+
+fn as_http(answer: Result<EventResponse, BridgeError>) -> LegAnswer {
+    match answer {
+        Ok(response) => LegAnswer::Answered { status: 200, body: serde_json::to_string(&response).unwrap() },
+        Err(BridgeError::SessionEnded(reason)) => {
+            LegAnswer::Answered { status: 409, body: serde_json::json!({ "code": "SESSION_ENDED", "error": reason }).to_string() }
+        }
+        Err(BridgeError::Network(message)) => LegAnswer::Unreachable { message },
+        Err(other) => LegAnswer::Answered { status: 500, body: other.to_string() },
+    }
+}
+
+fn taken(port: &ClientPort) -> Vec<ClientOut> {
+    std::iter::from_fn(|| port.take()).collect()
+}
+
+/// A host on the port: it answers the register as a host with no register route, and posts every leg raw to `server`.
+fn host_on(port: &ClientPort, server: &dyn ServerBridge) -> Vec<ClientOut> {
+    let mut seen = Vec::new();
+    loop {
+        port.run(0);
+        let outs = taken(port);
+        if !outs.iter().any(|out| matches!(out, ClientOut::Register | ClientOut::Post { .. })) {
+            seen.extend(outs);
+            return seen;
+        }
+        for out in &outs {
+            match out {
+                ClientOut::Register => {
+                    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+                }
+                ClientOut::Post { ask, orbital, leg } => {
+                    port.post(ClientIn::Answer { ask: *ask, answer: as_http(server.send_request(orbital, leg)) });
+                }
+                _ => {}
+            }
+        }
+        seen.extend(outs);
+    }
+}
+
+fn add_invoice() -> ClientIn {
+    ClientIn::Dispatch { trait_name: "InvoiceList".into(), entity_id: None, event: "ADD".into(), payload: None }
+}
+
+fn ok_answer() -> LegAnswer {
+    as_http(Ok(EventResponse { success: true, ..Default::default() }))
+}
+
+/// P-058 W12, Track B ask n: the port asks the host for its register answer first; meanwhile every input paints and
+/// only its posts wait (the web's legacy client painted every local arm at once).
+#[test]
+fn a_port_paints_before_the_register_answer_and_holds_only_its_posts() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    port.run(0);
+    let first = taken(&port);
+    assert!(matches!(first.first(), Some(ClientOut::Register)), "{first:?}");
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)), "it paints now: {first:?}");
+    assert!(!first.iter().any(|out| matches!(out, ClientOut::Post { .. })), "nothing is posted yet: {first:?}");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    let answered = taken(&port);
+    assert!(answered.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: its leg goes once answered: {answered:?}");
+    assert!(!answered.iter().any(|out| matches!(out, ClientOut::Local { .. })), "control: it does not paint again: {answered:?}");
+}
+
+/// Track B ask n: a mount paints its seeds before the register answer; its legs go after it.
+#[test]
+fn a_port_mounts_before_the_register_answer_and_posts_after_it() {
+    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT")], payload: None });
+    port.run(0);
+    let first = taken(&port);
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Mounted { input: i, .. } if *i == input)), "{first:?}");
+    assert!(!first.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{first:?}");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    let answered = taken(&port);
+    assert!(answered.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: {answered:?}");
+}
+
+/// Track B ask n: a host that declares, after an input began, that it holds the circuit state is told what the input
+/// awaits on such a host beyond what it named when it painted.
+#[test]
+fn a_stateful_register_answer_names_what_an_earlier_input_awaits_there() {
+    let outs = registered_after_open(LegAnswer::Answered { status: 200, body: r#"{"success":true,"topology":"stateful"}"#.into() });
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Awaiting { awaiting, .. } if !awaiting.is_empty())), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{outs:?}");
+}
+
+#[test]
+fn control_a_stateless_register_answer_names_nothing_more() {
+    let outs = registered_after_open(LegAnswer::Answered { status: 404, body: String::new() });
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Awaiting { .. })), "{outs:?}");
+}
+
+fn registered_after_open(answer: LegAnswer) -> Vec<ClientOut> {
+    let port = ClientPort::new(shop_schema(), "port-test").unwrap();
+    port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "OPEN".into(), payload: None });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Registered { answer });
+    port.run(0);
+    taken(&port)
+}
+
+/// Track B ask o: a leg the host refused fails its input with the refusal's status and body, so a host tells a refusal
+/// from a missing answer without reading the message.
+#[test]
+fn a_refused_leg_fails_its_input_with_the_refusal() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || LegAnswer::Answered { status: 429, body: r#"{"error":"Too many requests"}"#.into() });
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, cause: Some(FailedCause::Refused { status: 429, .. }), .. } if *i == input)),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn control_an_unanswered_leg_fails_its_input_as_unreachable() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, cause: Some(FailedCause::Unreachable { .. }), .. } if *i == input)),
+        "{outs:?}"
+    );
+}
+
+/// P-058 W12: a later dispatch's leg is handed out only after the earlier dispatch settled, with no thread waiting.
+#[test]
+fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    port.run(0);
+    let outs = taken(&port);
+    let painted: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Local { input, .. } = out { Some(*input) } else { None }).collect();
+    assert_eq!(painted, [first, second], "both paint at once: {outs:?}");
+    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "only the earlier dispatch's leg is out: {outs:?}");
+    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
+    port.run(0);
+    let after = taken(&port);
+    assert!(matches!(after.first(), Some(ClientOut::Folded { input, .. }) if *input == first), "the answer paints as it folds: {after:?}");
+    assert!(matches!(after.get(1), Some(ClientOut::Done { input, .. }) if *input == first), "{after:?}");
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: the later leg goes once the earlier settled: {after:?}");
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
+}
+
+/// P-058 W12, G-CROSS-994: a ported client revives a session the host ended and posts the leg again, the same posts the
+/// blocking client makes (`g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg`).
+#[test]
+fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {
+    let (_, server) = admitting_kernel(false);
+    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let seen = host_on(&port, server.as_ref());
+    assert!(seen.iter().any(|out| matches!(out, ClientOut::Done { input: done, .. } if *done == input)), "{seen:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Control: a second refusal fails the input after one retry, as the blocking client's does.
+#[test]
+fn control_a_ported_client_fails_the_input_on_a_second_refusal() {
+    let (_, server) = admitting_kernel(true);
+    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let seen = host_on(&port, server.as_ref());
+    assert!(seen.iter().any(|out| matches!(out, ClientOut::Failed { input: failed, .. } if *failed == input)), "{seen:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Edge: a leg the network never answered fails its input, and the next dispatch's leg goes.
+#[test]
+fn edge_an_unreachable_host_fails_the_input_and_releases_the_next() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    port.post(add_invoice());
+    port.run(0);
+    let ask = taken(&port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap();
+    port.post(ClientIn::Answer { ask, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(matches!(after.first(), Some(ClientOut::Failed { input, .. }) if *input == first), "{after:?}");
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{after:?}");
+}
+
+/// The port's messages are kind-tagged JSON a host writes and reads; an absent optional field is none.
+#[test]
+fn a_port_message_reads_from_its_kind_tagged_json() {
+    let read: ClientIn = serde_json::from_str(r#"{"kind":"dispatch","trait":"Saver","event":"SAVE"}"#).unwrap();
+    assert_eq!(read, ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let answer: ClientIn = serde_json::from_str(r#"{"kind":"answer","ask":3,"answer":{"kind":"unreachable","message":"x"}}"#).unwrap();
+    assert_eq!(answer, ClientIn::Answer { ask: 3, answer: LegAnswer::Unreachable { message: "x".into() } });
+    let wake = serde_json::to_value(ClientOut::NextWake { in_ms: Some(5) }).unwrap();
+    assert_eq!(wake, serde_json::json!({ "kind": "nextWake", "inMs": 5 }));
+}
+
+fn registered_port() -> ClientPort {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn opens(outs: &[ClientOut]) -> Vec<Option<String>> {
+    outs.iter().filter_map(|out| if let ClientOut::OpenFeed { since } = out { Some(since.clone()) } else { None }).collect()
+}
+
+fn next_wake(outs: &[ClientOut]) -> Option<Option<u64>> {
+    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })
+}
+
+fn failed_dispatch_frame() -> String {
+    serde_json::json!({ "type": "dispatch", "orbitalName": "Books", "request": { "event": "SAVE" }, "response": { "success": false } }).to_string()
+}
+
+/// P-058 W12: the port owns the live stream's reopen: a dropped stream is asked for again after the reopen delay, named as
+/// the next wake, resuming after the last numbered frame.
+#[test]
+fn a_port_reopens_a_dropped_stream_after_the_delay_resuming_after_the_last_frame() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    port.run(0);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::FeedFrame { id: Some("boot-1".into()), data: serde_json::json!({ "type": "ping" }).to_string() });
+    port.post(ClientIn::FeedClosed { refused: false });
+    port.run(10);
+    let outs = taken(&port);
+    assert!(opens(&outs).is_empty(), "control: nothing reopens before the delay: {outs:?}");
+    assert_eq!(next_wake(&outs), Some(Some(1_000)), "{outs:?}");
+    port.run(1_009);
+    assert!(opens(&taken(&port)).is_empty(), "edge: one millisecond early");
+    port.run(1_010);
+    assert_eq!(opens(&taken(&port)), vec![Some("boot-1".to_string())]);
+}
+
+#[test]
+fn a_replayed_frame_is_dropped_and_a_new_one_folds() {
+    let port = registered_port();
+    for id in ["boot-2", "boot-2", "boot-1", "boot-3"] {
+        port.post(ClientIn::FeedFrame { id: Some(id.into()), data: failed_dispatch_frame() });
+    }
+    port.run(0);
+    let done: Vec<usize> =
+        taken(&port).iter().filter_map(|out| if let ClientOut::Done { responses, .. } = out { Some(responses.len()) } else { None }).collect();
+    assert_eq!(done, vec![1, 0, 0, 1], "a replay and an older frame fold nothing; a later one folds");
+}
+
+#[test]
+fn a_refused_open_backs_off_doubling_up_to_the_cap() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    let mut now = 0;
+    port.run(now);
+    taken(&port);
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        port.post(ClientIn::FeedClosed { refused: true });
+        port.run(now);
+        let wait = next_wake(&taken(&port)).flatten().unwrap();
+        waits.push(wait);
+        now += wait;
+        port.run(now);
+        assert_eq!(opens(&taken(&port)).len(), 1);
+    }
+    assert_eq!(waits, vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::FeedClosed { refused: true });
+    port.run(now);
+    assert_eq!(next_wake(&taken(&port)), Some(Some(1_000)), "control: an open stream resets the backoff");
+}
+
+#[test]
+fn a_page_away_past_the_delay_closes_the_stream_and_reopens_it_when_back() {
+    let port = registered_port();
+    port.post(ClientIn::FeedStart);
+    port.post(ClientIn::FeedOpened);
+    port.post(ClientIn::Presence { away: true });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Presence { away: false });
+    port.post(ClientIn::Presence { away: true });
+    port.run(30_000);
+    assert_eq!(next_wake(&taken(&port)), Some(Some(60_000)), "control: coming back restarts the away delay");
+    port.run(89_999);
+    assert!(!taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)), "edge: one millisecond early");
+    port.run(90_000);
+    assert!(taken(&port).iter().any(|out| matches!(out, ClientOut::CloseFeed)));
+    port.post(ClientIn::Presence { away: false });
+    port.run(95_000);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+/// P-058 W12: the host's background and foreground are inputs, ordered with the rest: a paused clock names no wake for its
+/// ticks, and a resumed one names one again.
+#[test]
+fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
+    let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    let armed = next_wake(&taken(&port)).flatten();
+    assert!(armed.is_some(), "control: a running clock names its next tick");
+    port.post(ClientIn::Pause);
+    port.run(10);
+    assert_eq!(next_wake(&taken(&port)), Some(None));
+    port.post(ClientIn::Resume);
+    port.run(20);
+    assert!(next_wake(&taken(&port)).flatten().is_some());
+}
+
+/// Books with a client `Tally` that counts each `ADDED` with `count`, and an `INIT` on `InvoiceList` for a mount.
+fn books_with_tally(count: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "books", "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "InvoiceList", "linkedEntity": "Invoice",
+                  "emits": [{ "event": "ADDED", "scope": "external" }],
+                  "stateMachine": {
+                    "states": [{ "name": "browsing", "isInitial": true }],
+                    "transitions": [
+                        { "from": "browsing", "to": "browsing", "event": "INIT", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADDED", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADD", "effects": [["persist", "create", "Invoice", {}, { "emit": { "success": "ADDED" } }]] }] } }]
+        }, {
+            "name": "Counter",
+            "entity": { "name": "Count", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "app", "type": "string" }] },
+            "traits": [
+                { "name": "Tally", "linkedEntity": "Count", "dispatch": "client",
+                  "listens": [{ "event": "ADDED", "source": { "kind": "orbital", "orbital": "Books", "trait": "InvoiceList" }, "triggers": "COUNT" }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "counting" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                        { "from": "idle", "to": "counting", "event": "COUNT", "effects": count }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// Run `port` until it asks nothing more, answering the register as a host with no register route and each post with
+/// `answer`; every out, in order.
+fn answered_by(port: &ClientPort, answer: impl Fn() -> LegAnswer) -> Vec<ClientOut> {
+    let mut seen = Vec::new();
+    loop {
+        port.run(0);
+        let outs = taken(port);
+        if !outs.iter().any(|out| matches!(out, ClientOut::Register | ClientOut::Post { .. })) {
+            seen.extend(outs);
+            return seen;
+        }
+        for out in &outs {
+            match out {
+                ClientOut::Register => {
+                    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+                }
+                ClientOut::Post { ask, .. } => {
+                    port.post(ClientIn::Answer { ask: *ask, answer: answer() });
+                }
+                _ => {}
+            }
+        }
+        seen.extend(outs);
+    }
+}
+
+/// P-058 W12 (Track B's batch 2): an answer paints as it folds: its addition goes out as `folded` before the input's next
+/// post, and `done` carries only what the input added past its folds.
+#[test]
+fn a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    let folded: Vec<&EventResponse> =
+        outs.iter().filter_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then_some(response) } else { None }).collect();
+    assert_eq!(folded.len(), 1, "{outs:?}");
+    assert_eq!(folded[0].states.get("Tally").map(String::as_str), Some("counting"), "the fold's cascade is in its own out: {folded:?}");
+    let Some(ClientOut::Done { responses, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    assert!(responses.iter().all(|r| !r.states.contains_key("Tally")), "control: done does not paint the fold again: {responses:?}");
+    assert!(responses.last().is_some_and(|r| r.success), "{responses:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): the rejections a fold surfaced close the input with it, in fold order.
+#[test]
+fn a_ported_fold_whose_listener_effect_fails_ends_its_input_with_that_rejection() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    let Some(ClientOut::Done { rejections, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let codes: Vec<_> = rejections.iter().map(|r| (r.code, r.trait_name.as_deref())).collect();
+    assert_eq!(codes, vec![(crate::effects::response::TransitionRejectionCode::EffectFailed, Some("Tally"))]);
+}
+
+#[test]
+fn control_a_clean_ported_fold_ends_its_input_with_no_rejection() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, rejections, .. } if *i == input && rejections.is_empty())), "{outs:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): a mount's local paint is its own out, one entry per lifecycle event it ran, with the
+/// trait's dispatch mode.
+#[test]
+fn a_ported_mount_paints_each_seed_with_its_event_and_mode() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
+    let outs = answered_by(&port, ok_answer);
+    let Some(ClientOut::Mounted { seeds, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Mounted { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let named: Vec<_> = seeds.iter().map(|s| (s.trait_name.as_str(), s.event.as_str(), s.mode)).collect();
+    assert_eq!(named, vec![("InvoiceList", "INIT", DispatchMode::PersistedAwaited)]);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)), "control: a mount paints as mounted only: {outs:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): an input whose request failed names the orbital it was posted to.
+#[test]
+fn a_ported_input_whose_request_fails_names_its_orbital() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, orbital: Some(o), .. } if *i == input && o == "Books")),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn control_an_input_that_fails_before_any_request_names_no_orbital() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Nowhere".into(), entity_id: None, event: "ADD".into(), payload: None });
+    let outs = answered_by(&port, ok_answer);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, orbital: None, .. } if *i == input)), "{outs:?}");
+}
+
+fn tally_init() -> ClientIn {
+    ClientIn::Dispatch { trait_name: "Tally".into(), entity_id: None, event: "INIT".into(), payload: None }
+}
+
+/// The blocking twin of `a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest`: the same fold settles into
+/// the one response.
+#[test]
+fn a_blocking_dispatch_settles_the_fold_the_port_paints_as_it_folds() {
+    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(added_answer())]));
+    let kernel = ClientKernel::new(books_with_tally(serde_json::json!([])), Some(bridge)).unwrap();
+    kernel.dispatch("Tally", None, "INIT", Value::Null).unwrap();
+    let response = kernel.dispatch("InvoiceList", None, "ADD", Value::Null).unwrap();
+    assert_eq!(response.states.get("Tally").map(String::as_str), Some("counting"), "{response:?}");
+}
+
+fn enter(key: &str, traits: &[&str]) -> ClientIn {
+    ClientIn::Enter { route: None, mount_key: key.into(), traits: traits.iter().map(|t| t.to_string()).collect() }
+}
+
+fn release_posts(outs: &[ClientOut]) -> Vec<(u64, String)> {
+    outs.iter().filter_map(|out| if let ClientOut::Post { ask, orbital, .. } = out { Some((*ask, orbital.clone())) } else { None }).collect()
+}
+
+/// P-058 W12: a page entered under a new key answers the traits that left, and the port posts the legs that release them
+/// on their hosts; their answers fold nothing, and a failed one fails no input.
+#[test]
+fn a_ported_page_entered_under_a_new_key_releases_the_traits_the_old_page_held() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(enter("a", &["InvoiceList", "Tally"]));
+    port.run(0);
+    assert!(release_posts(&taken(&port)).is_empty(), "a first page releases nothing");
+    let input = port.post(enter("b", &["Tally"]));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Entered { input: i, left, .. } if *i == input && left == &["InvoiceList".to_string()])),
+        "{outs:?}"
+    );
+    let posts = release_posts(&outs);
+    assert_eq!(posts.iter().map(|(_, orbital)| orbital.as_str()).collect::<Vec<_>>(), ["Books"], "{outs:?}");
+    port.post(ClientIn::Answer { ask: posts[0].0, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Failed { .. } | ClientOut::Folded { .. })), "{after:?}");
+}
+
+/// P-058 W12: a page that closes posts the legs that release what it entered; a page closing after another entered
+/// leaves nothing.
+#[test]
+fn a_ported_page_that_closes_releases_its_traits() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(enter("a", &["Tally"]));
+    port.post(enter("b", &["Tally", "InvoiceList"]));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Leave { mount_key: Some("a".into()) });
+    port.run(0);
+    assert!(release_posts(&taken(&port)).is_empty(), "control: the page that entered first already left");
+    port.post(ClientIn::Leave { mount_key: Some("b".into()) });
+    port.run(0);
+    let mut released: Vec<String> = release_posts(&taken(&port)).into_iter().map(|(_, orbital)| orbital).collect();
+    released.sort();
+    assert_eq!(released, ["Books", "Counter"]);
+}
+
+fn bus_frame(event: &str, trait_name: &str, target: Option<&str>) -> ClientIn {
+    let mut frame = serde_json::json!({ "type": "bus", "event": event, "source": { "orbital": "Counter", "trait": trait_name } });
+    if let Some(target) = target {
+        frame["target"] = serde_json::json!(target);
+    }
+    ClientIn::FeedFrame { id: None, data: frame.to_string() }
+}
+
+fn responses_of(outs: &[ClientOut], input: u64) -> Vec<&EventResponse> {
+    outs.iter()
+        .flat_map(|out| match out {
+            ClientOut::Folded { input: i, response } if *i == input => vec![response],
+            ClientOut::Done { input: i, responses, .. } if *i == input => responses.iter().collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// P-058 step 11 (Track B's ask d): a live message of this client's own running call runs as the caller's own event while
+/// that call is still in flight, and its done names what it folded.
+#[test]
+fn a_live_message_of_the_running_call_runs_as_the_callers_event_while_the_call_is_in_flight() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let init = port.post(tally_init());
+    let add = port.post(add_invoice());
+    port.run(0);
+    let first = taken(&port);
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Post { .. })), "the call is in flight: {first:?}");
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Done { input, item: None, .. } if *input == init)), "control: a dispatch's done names no frame: {first:?}");
+    let live = port.post(bus_frame("COUNT", "Tally", Some("origin")));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Done { input, item: Some(FeedFolded::Peer { event, target: crate::effects::LiveTarget::Origin, trait_name: Some(t) }), .. }
+            if *input == live && event == "COUNT" && t == "Tally")),
+        "{outs:?}"
+    );
+    assert!(responses_of(&outs, live).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == add)), "the call is still open: {outs:?}");
+}
+
+#[test]
+fn control_a_peer_frame_of_the_same_event_reaches_listeners_only() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(tally_init());
+    port.run(0);
+    taken(&port);
+    let live = port.post(bus_frame("COUNT", "Tally", None));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Done { input, item: Some(FeedFolded::Peer { target: crate::effects::LiveTarget::Peers, trait_name: None, .. }), .. } if *input == live)),
+        "{outs:?}"
+    );
+    assert!(!responses_of(&outs, live).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask g): a mount whose seed's own lifecycle event failed here names that seed.
+#[test]
+fn a_ported_mount_whose_seed_fails_here_names_the_seed() {
+    let port = registered_port();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Nowhere", "INIT")], payload: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, trait_name: Some(t), event: Some(e), .. } if *i == input && t == "Nowhere" && e == "INIT")),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn control_a_failed_dispatch_names_no_seed() {
+    let port = registered_port();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Nowhere".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, trait_name: None, event: None, .. } if *i == input)), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask e): a host dispatch is in view when it writes a frame a declared trait owns: the trait's
+/// own frame, its `[shared]` entity's frame, or a trait instance's state.
+#[test]
+fn a_delta_writing_a_frame_a_declared_trait_owns_is_in_view() {
+    use crate::effects::frame_delta::{FrameDelta, FrameOp};
+    let kernel = ClientKernel::new(books_with_tally(serde_json::json!([])), None).unwrap();
+    let writes = |op: FrameOp| kernel.embedded.kernel().delta_writes_declared_frame(&FrameDelta { ops: vec![op], ..Default::default() });
+    assert!(writes(FrameOp::Put { frame: "Tally".into(), fields: ValueMap::default() }));
+    assert!(writes(FrameOp::Set { frames: vec![("$shared::Count".into(), ValueMap::default())] }));
+    assert!(writes(FrameOp::State { frame: "Tally\u{1e}r1".into(), state: "counting".into() }));
+    assert!(!writes(FrameOp::Put { frame: "Elsewhere".into(), fields: ValueMap::default() }), "control");
+    assert!(!writes(FrameOp::Set { frames: vec![("$shared::Elsewhere".into(), ValueMap::default())] }), "control");
+    assert!(!writes(FrameOp::State { frame: "Elsewhere\u{1e}r1".into(), state: "x".into() }), "control");
+    assert!(!writes(FrameOp::Clear), "control: a clear writes no frame");
+}
+
+/// Track B's ask p: a fold reports the state each `state` op of the answer moved, since a host paints states only from
+/// what an out reports.
+#[test]
+fn a_folded_answer_reports_the_states_its_state_ops_moved() {
+    let folded = loaded_with(vec![crate::effects::frame_delta::FrameOp::State { frame: "Loader".into(), state: "ready".into() }]);
+    assert_eq!(folded.states.get("Loader").map(String::as_str), Some("ready"), "{folded:?}");
+}
+
+#[test]
+fn control_an_answer_with_no_state_op_reports_no_state_it_did_not_move() {
+    let folded = loaded_with(Vec::new());
+    assert!(!folded.states.contains_key("Loader"), "{folded:?}");
+}
+
+/// Track B's ask p: a host whose record is not versioned answers `states`; the states the fold adopts from them are
+/// reported too.
+#[test]
+fn a_folded_answer_reports_the_states_it_adopted_from_an_unversioned_host() {
+    let folded = loaded_by(EventResponse { success: true, states: [("Loader".to_string(), "ready".to_string())].into_iter().collect(), ..Default::default() });
+    assert_eq!(folded.states.get("Loader").map(String::as_str), Some("ready"), "{folded:?}");
+}
+
+fn loaded_with(ops: Vec<crate::effects::frame_delta::FrameOp>) -> EventResponse {
+    let frames = (!ops.is_empty()).then(|| crate::effects::frame_delta::FrameDelta { from: 0, to: 1, ops, ..Default::default() });
+    loaded_by(EventResponse { success: true, frames, ..Default::default() })
+}
+
+fn loaded_by(answer: EventResponse) -> EventResponse {
+    let port = ClientPort::new(shop_schema(), "port-test").unwrap();
+    port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "OPEN".into(), payload: None });
+    let input = port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "LOAD".into(), payload: None });
+    let outs = answered_by(&port, || as_http(Ok(answer.clone())));
+    outs.iter()
+        .find_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then(|| response.clone()) } else { None })
+        .unwrap_or_else(|| panic!("no fold: {outs:?}"))
+}
+
+fn books_in_two_locales() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "books", "locales": ["en", "sl"], "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "InvoiceList", "linkedEntity": "Invoice",
+                  "stateMachine": {
+                    "states": [{ "name": "browsing", "isInitial": true }],
+                    "transitions": [
+                        { "from": "browsing", "to": "browsing", "event": "ADD", "effects": [["persist", "create", "Invoice", {}]] }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn posted_locales(outs: &[ClientOut]) -> Vec<(u64, Option<String>)> {
+    outs.iter().filter_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((*ask, leg.locale.clone())) } else { None }).collect()
+}
+
+/// P-058 step 11 (Track B's ask h): every leg carries the page's locale in force when its input was posted; a locale
+/// change is ordered with the dispatches around it.
+#[test]
+fn a_ported_leg_carries_the_page_locale_its_input_was_posted_under() {
+    let port = ClientPort::new(books_in_two_locales(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(add_invoice());
+    port.post(add_invoice());
+    port.post(ClientIn::ViewerLocale { locale: Some("sl".into()) });
+    port.post(add_invoice());
+    let mut locales = Vec::new();
+    port.run(0);
+    loop {
+        let posted = posted_locales(&taken(&port));
+        if posted.is_empty() {
+            break;
+        }
+        for (ask, locale) in posted {
+            locales.push(locale);
+            port.post(ClientIn::Answer { ask, answer: ok_answer() });
+        }
+        port.run(0);
+    }
+    assert_eq!(locales, vec![None, None, Some("sl".to_string())], "control: the two legs queued before the change keep the old locale");
+}
+
+#[test]
+fn edge_a_locale_the_program_does_not_declare_fails_its_input() {
+    let port = ClientPort::new(books_in_two_locales(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let input = port.post(ClientIn::ViewerLocale { locale: Some("fr".into()) });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask i): a host that declares it has no host gets the local paint and no post, and the input
+/// settles.
+#[test]
+fn a_port_whose_host_declares_no_host_paints_and_settles_without_posting() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    port.run(0);
+    let mut outs = taken(&port);
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    let later = taken(&port);
+    assert!(!later.iter().any(|out| matches!(out, ClientOut::Local { .. })), "it painted before the answer: {later:?}");
+    outs.extend(later);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{outs:?}");
+}
+
+#[test]
+fn control_no_host_answers_only_the_register() {
+    let port = registered_port();
+    port.post(add_invoice());
+    port.run(0);
+    let ask = taken(&port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap();
+    port.post(ClientIn::Answer { ask, answer: LegAnswer::NoHost });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { .. })), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask j): an emit raised on the page outside any trait runs its source trait's own arm, then
+/// every other listener hears it.
+#[test]
+fn a_page_emit_runs_its_source_traits_own_arm() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(tally_init());
+    port.run(0);
+    taken(&port);
+    let source = BusEventSource { r#trait: Some("Tally".into()), ..Default::default() };
+    let input = port.post(ClientIn::Emit { event: "COUNT".into(), payload: None, source: Some(source) });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(responses_of(&outs, input).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+#[test]
+fn control_a_page_emit_with_no_source_reaches_listeners_only() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(tally_init());
+    port.run(0);
+    taken(&port);
+    let input = port.post(ClientIn::Emit { event: "COUNT".into(), payload: None, source: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    assert!(!responses_of(&outs, input).iter().any(|r| r.states.get("Tally").map(String::as_str) == Some("counting")), "{outs:?}");
+}
+
+/// P-058 step 11 (Track B's ask k): a ported dispatch's local paint carries the hops it ran, as the legacy wire did, for
+/// the host's transition observer.
+#[test]
+fn a_ported_dispatchs_local_paint_carries_the_hops_it_ran() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let input = port.post(tally_init());
+    port.run(0);
+    let outs = taken(&port);
+    let Some(ClientOut::Local { responses, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let hops = responses[0].transitions.as_ref().expect("the local paint names its hops");
+    assert!(hops.iter().any(|hop| hop.trait_name == "Tally" && hop.event == "INIT"), "{hops:?}");
+}
+
+fn wakes(outs: &[ClientOut]) -> Vec<Option<u64>> {
+    outs.iter().filter_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None }).collect()
+}
+
+/// P-058 step 11 (Track B's ask l): a tick of a trait not on the page never asks for a wake, and every wake names the
+/// next one, so a page's tick mounted after the clock started is woken at its beat.
+#[test]
+fn a_ported_tick_mounted_after_the_clock_started_is_woken_at_its_beat() {
+    let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "a".into(), traits: vec!["Listener".into()] });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    let before = wakes(&taken(&port));
+    assert!(!before.contains(&Some(0)), "control: a tick off the page asks for no wake now: {before:?}");
+    port.post(ClientIn::Enter { route: None, mount_key: "b".into(), traits: vec!["Ticker".into(), "Listener".into()] });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    port.post(ClientIn::Wake);
+    port.run(0);
+    let named = wakes(&taken(&port));
+    assert_eq!(named.last(), Some(&Some(1_000)), "the mounted tick is named at its beat: {named:?}");
+}
+
+fn refused_move_outs(answer: LegAnswer) -> (u64, Vec<ClientOut>) {
+    let port = ClientPort::new(runtime_optimistic_with_call_service_schema(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Dispatch { trait_name: "Move".into(), entity_id: None, event: "INIT".into(), payload: None });
+    let input = port.post(ClientIn::Dispatch { trait_name: "Move".into(), entity_id: None, event: "MOVE".into(), payload: None });
+    let outs = answered_by(&port, || answer.clone());
+    (input, outs)
+}
+
+/// P-058 step 11 (Track B's ask m): a refused optimistic leg's rollback reaches the host with the input: the state it
+/// restored is in what the input added.
+#[test]
+fn a_refused_optimistic_legs_rollback_is_painted_with_its_input() {
+    let (input, outs) = refused_move_outs(as_http(Ok(EventResponse::error("no"))));
+    let restored = responses_of(&outs, input).iter().any(|r| r.states.get("Move").map(String::as_str) == Some("idle"));
+    assert!(restored, "{outs:?}");
+}
+
+#[test]
+fn edge_an_unreachable_optimistic_legs_rollback_is_painted_before_it_fails() {
+    let (input, outs) = refused_move_outs(LegAnswer::Unreachable { message: "offline".into() });
+    let folded = outs.iter().position(|out| matches!(out, ClientOut::Folded { input: i, response } if *i == input && response.states.get("Move").map(String::as_str) == Some("idle")));
+    let failed = outs.iter().position(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input));
+    assert!(matches!((folded, failed), (Some(f), Some(e)) if f < e), "{outs:?}");
+}
+
+/// A client `Editor` whose `autosave` tick runs `effects` beside a browser-stored `Notes`.
+fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Draft", "persistence": "runtime",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "saved", "type": "number" }] },
+            "auxiliaryEntities": [
+                { "name": "Notes", "persistence": "persistent", "collection": "notes", "browser": true,
+                  "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] }
+            ],
+            "traits": [{
+                "name": "Editor", "linkedEntity": "Draft", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [] },
+                "ticks": [{ "name": "autosave", "interval": 0, "effects": effects }]
+            }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn woken_posts(effects: serde_json::Value) -> Vec<(String, crate::effects::response::EventRequest)> {
+    let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    taken(&port)
+        .into_iter()
+        .filter_map(|out| if let ClientOut::Post { orbital, leg, .. } = out { Some((orbital, leg)) } else { None })
+        .collect()
+}
+
+/// P-058 step 12 (Track B's tick-browser-store): a woken tick's own write to browser-stored data is posted as its
+/// `runTick` leg, so the host that owns the store applies it; the frame used to keep the leg and the port dropped it.
+#[test]
+fn a_woken_tick_posts_its_browser_store_write_as_its_run_tick_leg() {
+    let posts = woken_posts(serde_json::json!([["persist", "create", "Notes", { "text": "x" }]]));
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let (orbital, leg) = &posts[0];
+    assert_eq!(orbital, "Main");
+    let run_tick = leg.run_tick.as_ref().expect("a runTick leg");
+    assert_eq!((run_tick.trait_name.as_str(), run_tick.tick.as_str()), ("Editor", "autosave"));
+}
+
+#[test]
+fn control_a_woken_tick_that_writes_only_its_frame_posts_nothing() {
+    assert!(woken_posts(serde_json::json!([["set", "@entity.saved", 1]])).is_empty());
 }

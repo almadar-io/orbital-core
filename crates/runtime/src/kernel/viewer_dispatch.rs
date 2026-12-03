@@ -1,0 +1,311 @@
+//! A viewer's dispatch as a message to its session's owner (P-058 P5-3, owner 2026-11-30 night, R1): a dispatch a host
+//! begins for a viewer off the scheduler threads is sent to the mailbox of the session kernel that viewer's dispatches
+//! run on, and a scheduler thread runs it there, in the viewer's session and asker and in the host's own per-thread
+//! state, re-entered around every turn; the thread that began it waits for its result. A dispatch begun on a scheduler
+//! thread, on a kernel no host serves owners for, or nested in place runs where it is, as before.
+
+use super::call::{CallSlot, Callee, Down, OpenCalls};
+use super::RuntimeKernel;
+use crate::resumable::{DispatchError, DispatchOutcomes, Progress};
+use std::sync::Arc;
+
+pub use super::viewer_scope::RunEntry;
+pub(crate) use super::viewer_scope::RunContext;
+
+/// Enters a host's per-thread state for one turn of a dispatch; what it returns is held for the turn and dropped after.
+pub type ThreadEntry = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
+
+/// What starts a dispatch: everything it reads is its own, so any thread may run it.
+pub type DispatchStart = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
+
+/// A dispatch a host begins for a viewer, as a message carries it.
+pub struct ViewerDispatch {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) client_id: Option<String>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) lineage: Option<Arc<super::mount_barrier::MountLineage>>,
+    pub(crate) host: Option<ThreadEntry>,
+    pub(crate) start: DispatchStart,
+    /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
+    pub(crate) target: Option<(String, String)>,
+    /// The `(trait, event)` the dispatch starts with, when it starts with one: recorded with its message (G-CROSS-993).
+    pub(crate) named: Option<(String, String)>,
+    /// The route a mount's dispatch opens, when it is one: recorded with its message (G-CROSS-993).
+    pub(crate) route: Option<String>,
+    /// Whether it is that mount's announce of the route's `$MOUNT`, recorded as that event; else its seeds.
+    pub(crate) announces: bool,
+    /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
+    pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
+}
+
+impl ViewerDispatch {
+    /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7), with `host` re-entering the host's
+    /// per-thread state around each of its turns.
+    pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
+        let _ticket = lineage.as_ref().map(|l| l.ticket());
+        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, _ticket }
+    }
+
+    /// This dispatch as one that starts with `trait_name`'s `event`.
+    pub fn naming(mut self, trait_name: &str, event: &str) -> Self {
+        self.named = Some((trait_name.to_string(), event.to_string()));
+        self
+    }
+
+    /// This dispatch as one of the mount that opens `route`.
+    pub fn routing(mut self, route: &str) -> Self {
+        self.route = Some(route.to_string());
+        self
+    }
+
+    /// This dispatch as the announce of its route's `$MOUNT`.
+    pub fn announcing(mut self) -> Self {
+        self.announces = true;
+        self
+    }
+
+    /// This dispatch addressed to `trait_name`'s keyed `row` (P-058 L8b): a host's thread sends it to that row's owner.
+    pub fn addressed_to(mut self, trait_name: &str, row: &str) -> Self {
+        self.target = Some((trait_name.to_string(), row.to_string()));
+        self
+    }
+
+    /// The start, for a dispatch answered back to run where it is.
+    pub fn into_start(self) -> DispatchStart {
+        self.start
+    }
+}
+
+/// Who a viewer's dispatch runs as on whichever thread runs its turn: the context the thread that began it stepped in
+/// (its session, asker, detachment and who it stepped as), and the host's per-thread state.
+#[derive(Clone)]
+pub struct ViewerThread {
+    pub(crate) context: Arc<RunContext>,
+    pub(crate) host: Option<ThreadEntry>,
+}
+
+impl ViewerThread {
+    /// The thread `kernel` steps on now, as a turn of a dispatch it began enters it.
+    pub(crate) fn of_thread(kernel: &RuntimeKernel, host: Option<ThreadEntry>) -> Self {
+        ViewerThread { context: Arc::new(kernel.thread_context().viewer_entry(kernel.thread_detached())), host }
+    }
+}
+
+/// The scopes one turn of a viewer's dispatch holds on its thread; each puts back what the thread had when it drops.
+pub(crate) struct ViewerThreadGuard {
+    _host: Option<Box<dyn std::any::Any>>,
+    _context: super::viewer_scope::FrameGuard,
+}
+
+impl RuntimeKernel {
+    /// Run this thread as `thread` until the guard drops.
+    pub(crate) fn enter_viewer_thread(&self, thread: &ViewerThread) -> ViewerThreadGuard {
+        let context = self.enter_viewer_context(&thread.context);
+        let host = thread.host.as_ref().map(|enter| enter());
+        ViewerThreadGuard { _host: host, _context: context }
+    }
+}
+
+type Reply = Result<DispatchOutcomes, DispatchError>;
+
+/// A result and when it was sent, by the kernel's monotonic clock.
+type Sent = (u64, Reply);
+
+/// The legs of viewers' dispatches sent to their owners, as running totals (P-058 park cost).
+#[derive(Default)]
+pub(crate) struct ViewerTimes {
+    /// From the message being sent to its first turn starting.
+    pub(crate) queue: super::scheduler::Timing,
+    /// Each turn of a viewer's dispatch, its first and its resumes.
+    pub(crate) run: super::scheduler::Timing,
+    /// From a park to the reply it waits on landing.
+    pub(crate) parked: super::scheduler::Timing,
+    /// From the result being sent to the waiting thread having it.
+    reply: super::scheduler::Timing,
+    /// From the message being sent to the waiting thread having the result.
+    total: super::scheduler::Timing,
+}
+
+impl ViewerTimes {
+    pub(crate) fn tables(&self) -> Vec<(&'static str, usize)> {
+        let mut rows = Vec::with_capacity(15);
+        rows.extend(self.queue.rows(["viewerQueueUs", "viewerQueueCount", "viewerQueueMaxUs"]));
+        rows.extend(self.run.rows(["viewerRunUs", "viewerRunCount", "viewerRunMaxUs"]));
+        rows.extend(self.parked.rows(["viewerParkedUs", "viewerParkedCount", "viewerParkedMaxUs"]));
+        rows.extend(self.reply.rows(["viewerReplyUs", "viewerReplyCount", "viewerReplyMaxUs"]));
+        rows.extend(self.total.rows(["viewerTotalUs", "viewerTotalCount", "viewerTotalMaxUs"]));
+        rows
+    }
+}
+
+/// Where a viewer's dispatch's result goes: answered once; dropped unanswered (its mailbox, its kernel or its turn went),
+/// it answers that.
+pub struct ViewerReplyTo {
+    callee: Callee<Sent>,
+    pub(crate) wake: Option<WakeOnEnd>,
+    _open: OpenDispatch,
+    /// When the dispatch was sent to its owner.
+    pub(crate) sent_ns: u64,
+}
+
+impl ViewerReplyTo {
+    pub(crate) fn send(self, result: Reply) {
+        self.callee.answer(Ok((super::scheduler::clock_ns(), result)));
+    }
+}
+
+/// The caller's end of a viewer's dispatch sent to its owner.
+pub struct ViewerReply {
+    slot: Arc<CallSlot<Sent>>,
+    sent_ns: u64,
+    times: Arc<ViewerTimes>,
+    /// Where the dispatch was sent and who it runs as, for a later dispatch of the same work sent there with no thread to
+    /// read (a route mount's seeds); `None` for one run where it was posted.
+    pub(crate) resend: Option<Resend>,
+    /// The calling-thread pool it was sent to, whose queued turns its waiter runs until it lands.
+    pub(crate) here: Option<std::sync::Weak<super::owners::OwnerPool>>,
+}
+
+/// The mailbox a viewer's dispatch was sent to and the context it runs in, taken by value when it was sent.
+#[derive(Clone)]
+pub(crate) struct Resend {
+    pub(crate) to: Option<usize>,
+    pub(crate) viewer: String,
+    pub(crate) thread: ViewerThread,
+}
+
+/// A route mount a host posts (EXEC-SEED-7): the route's `$MOUNT` deliveries, then, once the work they started has
+/// settled, the page's seeds.
+pub struct RouteMount {
+    pub route: Option<String>,
+    pub crumb: Option<String>,
+    pub seeds: Vec<crate::effects::MountSeed>,
+    pub entity_id: Option<String>,
+    pub payload: orbital_core_base::value::Value,
+}
+
+/// Where a host posts a dispatch it begins (P-058 step 11 W9): the kernel sends it there, or runs it where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostTo {
+    /// The viewer's session owner, else the program's mailbox (a keyed row's owner when addressed to one).
+    Viewer,
+    /// The program's mailbox, or a keyed row's owner when addressed to one.
+    Program,
+    /// A guest's host posting on the guest's program, judged by the guest's own owners: `calls_back` for a guest that calls
+    /// back into its opener, `program_only` for a start that never looks for its viewer's owner.
+    Guest { calls_back: bool, program_only: bool },
+}
+
+impl ViewerReply {
+    /// A reply whose result is already in: the dispatch ran where it was posted.
+    pub(crate) fn answered(result: Reply) -> Self {
+        let slot = Arc::new(CallSlot::new("a dispatch run where it was posted".to_string(), None));
+        let now = super::scheduler::clock_ns();
+        slot.fill(Ok((now, result)));
+        ViewerReply { slot, sent_ns: now, times: Arc::default(), resend: None, here: None }
+    }
+
+    /// Run `then` with the result once it lands, on the thread that lands it, at once when it has.
+    pub(crate) fn when_ready(self, then: impl FnOnce(Reply) + Send + 'static) {
+        let slot = Arc::clone(&self.slot);
+        slot.when_ready(Box::new(move || {
+            let landed = self.slot.take().unwrap_or(Err(Down::NoReply));
+            then(self.landed(landed));
+        }));
+    }
+
+    fn landed(&self, landed: Result<Sent, Down>) -> Reply {
+        match landed {
+            Ok((replied_ns, result)) => {
+                self.times.reply.since(replied_ns);
+                self.times.total.since(self.sent_ns);
+                result
+            }
+            Err(down) => {
+                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, why = %down, "a viewer's dispatch ended unrun");
+                Err(DispatchError::Down(down))
+            }
+        }
+    }
+
+    /// Whether the dispatch's result has landed.
+    pub(crate) fn ready(&self) -> bool {
+        self.slot.ready()
+    }
+
+    /// Wait for the dispatch's result.
+    pub fn wait(self) -> Reply {
+        if let Some(pool) = self.here.as_ref().and_then(std::sync::Weak::upgrade) {
+            pool.drain_here_until(|| self.slot.ready());
+        }
+        let landed = self.slot.wait();
+        self.landed(landed)
+    }
+}
+
+/// A viewer's dispatch sent and not yet answered.
+struct OpenDispatch(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for OpenDispatch {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// A viewer's dispatch that has started: when it ends, its owners' postponed completions may run.
+pub struct WakeOnEnd(std::sync::Weak<RuntimeKernel>);
+
+impl WakeOnEnd {
+    pub(crate) fn new(program: std::sync::Weak<RuntimeKernel>) -> Self {
+        Self(program)
+    }
+}
+
+impl Drop for WakeOnEnd {
+    fn drop(&mut self) {
+        if let Some(program) = self.0.upgrade() {
+            program.wake_postponed();
+        }
+    }
+}
+
+/// An owner pool's book of viewers' dispatches sent and not answered.
+#[derive(Default)]
+pub(crate) struct ViewerBook {
+    open: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) times: Arc<ViewerTimes>,
+    calls: OpenCalls<Sent>,
+}
+
+impl ViewerBook {
+    pub(crate) fn reply_to(&self) -> (ViewerReplyTo, ViewerReply) {
+        let slot = Arc::new(CallSlot::new("viewer dispatch".to_string(), None));
+        self.calls.enroll(&slot);
+        self.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let sent_ns = super::scheduler::clock_ns();
+        let callee = Callee::new(
+            Arc::clone(&slot),
+            "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended",
+            "a turn of the viewer's dispatch panicked; the message was dropped",
+        );
+        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None })
+    }
+
+    /// End every dispatch sent and not answered with `down`.
+    pub(crate) fn end_open(&self, down: &Down) {
+        self.calls.end_all(down);
+    }
+
+    pub(crate) fn open(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// A viewer's dispatch in its session kernel's mailbox.
+pub(crate) struct ViewerMessage {
+    pub(crate) dispatch: ViewerDispatch,
+    pub(crate) thread: ViewerThread,
+    /// The session, else the asker, whose dispatches run on the mailbox's kernel.
+    pub(crate) viewer: String,
+    pub(crate) reply: ViewerReplyTo,
+}

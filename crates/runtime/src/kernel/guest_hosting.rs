@@ -87,9 +87,10 @@ pub trait GuestHost: Send + Sync {
     /// hosted guest's step to (EXEC-METAL-7). A host that runs no single step refuses.
     ///
     /// With `leg` (a leg `begin_leg` opened), the step runs in that leg's session and commits: its outcome joins the
-    /// leg's, for `finish_leg` to answer.
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>) -> Result<DispatchOutcomes, String> {
-        let _ = (trait_name, row, event, payload, tick, leg);
+    /// leg's, for `finish_leg` to answer. With `held` too, it runs as that held completion of the leg (its tab), which
+    /// [`Self::settle_leg`] handed out; without, as the leg's own request or completion (P-058 step 11 W9).
+    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>) -> Result<DispatchOutcomes, String> {
+        let _ = (trait_name, row, event, payload, tick, leg, held);
         Err("this guest's host runs no single step".to_string())
     }
     /// A split guest's server leg up to its dispatch, for a `.lolo` kernel to run the dispatch (`program/dispatch
@@ -111,13 +112,13 @@ pub trait GuestHost: Send + Sync {
         let _ = leg;
         Err("this guest's host opens no .lolo leg".to_string())
     }
-    /// Run `run` in the open leg's session, origin and locale.
+    /// Run `run` in the open leg's session and locale.
     fn in_leg(&self, leg: &str, run: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
         let _ = (leg, run);
         Err("this guest's host opens no .lolo leg".to_string())
     }
     /// Run `step` inside the open leg as the held completion `run` that [`Self::settle_leg`] handed it: in that
-    /// completion's session and asker, in the leg's lineage.
+    /// completion's session and asker.
     fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
         let _ = (leg, run, step);
         Err("this guest's host opens no .lolo leg".to_string())
@@ -145,6 +146,12 @@ pub trait GuestHost: Send + Sync {
     /// One tick pass of the guest on its host's clock: every due tick of a trait the guest's page holds, `[client]` ones
     /// included since a guest has no browser (EXEC-ENDPOINT-3a), and every due `[background]` tick; what they moved.
     fn tick_pass(&self) -> Result<DispatchOutcomes, String>;
+    /// One tick pass of the guest while no viewer watches it (P-058 L4): each due tick goes to the guest kernel's mailbox
+    /// as a message of its own, which parks on a call it must wait for, and what it moves goes where a served program's
+    /// ticks go. A host that serves its guest no owners runs [`Self::tick_pass`] and drops what it moved.
+    fn send_tick_pass(&self) -> Result<(), String> {
+        self.tick_pass().map(drop)
+    }
     /// The dispatches this guest's host ran on its own for a viewer since the last call (a completion that ran in a
     /// viewer's session), each `{ clientId, orbitalName, request, response }` as the host's live stream carries it: a
     /// split guest's viewer folds them as it folds a served app's host-run dispatches (EXEC-DIST-8).

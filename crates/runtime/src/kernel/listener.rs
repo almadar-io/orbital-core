@@ -249,9 +249,11 @@ impl ListenerManager {
     /// dispatch uses (the bus-subscription path needs a `trigger_callback`, which
     /// the wrapping client/server don't set).
     pub fn matching(&self, event: &str, source: &BusEventSource) -> Vec<ListenerInfo> {
+        // `order` before `listeners`, as `register` takes them: a registration during a fan-out (a lazy load on another
+        // owner kernel) then waits its turn and the two never hold one lock each (G-ORBITAL-CORE-248).
+        let order = self.order.read();
         let listeners = self.listeners.read();
-        self.order
-            .read()
+        order
             .iter()
             .filter_map(|name| listeners.get(name))
             .flatten()

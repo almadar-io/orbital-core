@@ -131,6 +131,17 @@ impl ConnectFailureKind {
             Self::Refused => "refused",
         }
     }
+
+    /// The class this kind belongs to.
+    pub fn failure(self) -> orbital_core_base::failure::FailureKind {
+        use orbital_core_base::failure::FailureKind;
+        match self {
+            Self::Unavailable => FailureKind::Unavailable,
+            Self::Unsigned | Self::Denied | Self::InvalidGrant | Self::InvalidClient | Self::Refused => FailureKind::Denied,
+            Self::Transport => FailureKind::Io,
+            Self::Malformed => FailureKind::Invalid,
+        }
+    }
 }
 
 /// A host's failure answer to a `credential-connect`.

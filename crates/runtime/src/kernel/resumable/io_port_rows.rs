@@ -11,6 +11,9 @@ impl EntitySource for IoPort {
     }
 
     fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
+        if self.at_hand() {
+            return self.row_at_hand(entity_type, |source| source.find(entity_type, id));
+        }
         if let Some(read) = self.read_before(entity_type, id) {
             return Ok(read);
         }
@@ -18,7 +21,6 @@ impl EntitySource for IoPort {
             entity_type: entity_type.to_string(),
             id: id.to_string(),
         }) {
-            Asked::Direct => self.source_for(entity_type).find(entity_type, id),
             Asked::Answer(IoAnswer::Row(Ok(Value::Null))) => {
                 self.remember_read(entity_type, id, None);
                 Ok(None)
@@ -46,12 +48,14 @@ impl EntitySource for IoPort {
                 other => Err(format!("the store driver answered an update with {other:?}")),
             };
         }
+        if self.at_hand() {
+            return self.row_at_hand(entity_type, |source| source.write(entity_type, id, data));
+        }
         match self.ask(|| IoRequest::WriteRow {
             entity_type: entity_type.to_string(),
             id: id.to_string(),
             data: data.clone(),
         }) {
-            Asked::Direct => self.source_for(entity_type).write(entity_type, id, data),
             Asked::Answer(IoAnswer::Row(row)) => {
                 self.forget_reads(entity_type);
                 row
@@ -70,11 +74,13 @@ impl EntitySource for IoPort {
                 other => Err(format!("the store driver answered a create with {other:?}")),
             };
         }
+        if self.at_hand() {
+            return self.row_at_hand(entity_type, |source| source.create(entity_type, data));
+        }
         match self.ask(|| IoRequest::CreateRow {
             entity_type: entity_type.to_string(),
             data: data.clone(),
         }) {
-            Asked::Direct => self.source_for(entity_type).create(entity_type, data),
             Asked::Answer(IoAnswer::Row(row)) => {
                 self.forget_reads(entity_type);
                 row
@@ -92,11 +98,13 @@ impl EntitySource for IoPort {
                 other => Err(format!("the store driver answered a delete with {other:?}")),
             };
         }
+        if self.at_hand() {
+            return self.row_at_hand(entity_type, |source| source.delete(entity_type, id));
+        }
         match self.ask(|| IoRequest::DeleteRow {
             entity_type: entity_type.to_string(),
             id: id.to_string(),
         }) {
-            Asked::Direct => self.source_for(entity_type).delete(entity_type, id),
             Asked::Answer(IoAnswer::Deleted(done)) => {
                 self.forget_reads(entity_type);
                 done
@@ -120,10 +128,12 @@ impl EntitySource for IoPort {
     }
 
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+        if self.at_hand() {
+            return self.row_at_hand(entity_type, |source| source.list(entity_type));
+        }
         match self.ask(|| IoRequest::ListRows {
             entity_type: entity_type.to_string(),
         }) {
-            Asked::Direct => self.source_for(entity_type).list(entity_type),
             Asked::Answer(IoAnswer::Rows(rows)) => rows,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -134,7 +144,7 @@ impl EntitySource for IoPort {
         entity_type: &str,
         visit: &mut dyn FnMut(&Arc<Value>) -> ScanControl,
     ) -> Result<(), String> {
-        if self.direct() {
+        if !self.in_step() {
             if self.store_bound(entity_type) {
                 return Err(self.store_off_path(entity_type));
             }
@@ -149,45 +159,46 @@ impl EntitySource for IoPort {
     }
 
     fn query_page(&self, entity_type: &str, query: &RowQuery) -> QueryAnswer<RowPage> {
-        if self.direct() {
+        if !self.in_step() {
             if self.store_bound(entity_type) {
                 return QueryAnswer::Failed(self.store_off_path(entity_type));
             }
             return self.source_for(entity_type).query_page(entity_type, query);
         }
         let capabilities = self.query_capabilities.read().get(entity_type).cloned();
-        if let Some(capabilities) = &capabilities {
-            match query_unsupported_reason(capabilities, query) {
-                Some(reason) => self.notice(
+        let sends = match &capabilities {
+            Some(capabilities) => match query_unsupported_reason(capabilities, query) {
+                Some(reason) => {
+                    self.notice("kernel.fetch.pushdown-fallback", entity_type, reason.as_str(), &refused_query(query));
+                    false
+                }
+                None => true,
+            },
+            None => self.kernel_answers(),
+        };
+        if sends {
+            match self.ask(|| IoRequest::QueryRows {
+                entity_type: entity_type.to_string(),
+                query: query.clone(),
+                project: RowProjection::Rows,
+            }) {
+                Asked::Answer(IoAnswer::Page(page)) => {
+                    return page
+                        .and_then(|page| {
+                            echo_checked(entity_type, query, &page)?;
+                            Ok(page)
+                        })
+                        .into()
+                }
+                Asked::Answer(IoAnswer::QueryUnsupported(detail)) => self.notice(
                     "kernel.fetch.pushdown-fallback",
                     entity_type,
-                    reason.as_str(),
-                    &refused_query(query),
+                    "host-declined",
+                    &detail,
                 ),
-                None => match self.ask(|| IoRequest::QueryRows {
-                    entity_type: entity_type.to_string(),
-                    query: query.clone(),
-                    project: RowProjection::Rows,
-                }) {
-                    Asked::Direct => return self.source_for(entity_type).query_page(entity_type, query),
-                    Asked::Answer(IoAnswer::Page(page)) => {
-                        return page
-                            .and_then(|page| {
-                                echo_checked(entity_type, query, &page)?;
-                                Ok(page)
-                            })
-                            .into()
-                    }
-                    Asked::Answer(IoAnswer::QueryUnsupported(detail)) => self.notice(
-                        "kernel.fetch.pushdown-fallback",
-                        entity_type,
-                        "host-declined",
-                        &detail,
-                    ),
-                    Asked::Answer(_) | Asked::Withheld => {
-                        return QueryAnswer::Failed(self.withheld_error())
-                    }
-                },
+                Asked::Answer(_) | Asked::Withheld => {
+                    return QueryAnswer::Failed(self.withheld_error())
+                }
             }
         }
         let mut run = QueryRun::new(query);
@@ -198,41 +209,38 @@ impl EntitySource for IoPort {
     }
 
     fn query_ids(&self, entity_type: &str, query: &RowQuery) -> QueryAnswer<RowIdPage> {
-        if self.direct() {
+        if !self.in_step() {
             if self.store_bound(entity_type) {
                 return QueryAnswer::Failed(self.store_off_path(entity_type));
             }
             return self.source_for(entity_type).query_ids(entity_type, query);
         }
         let capabilities = self.query_capabilities.read().get(entity_type).cloned();
-        if let Some(capabilities) = &capabilities {
-            let reason = if capabilities.ids_only == Some(true) {
-                query_unsupported_reason(capabilities, query).map(|r| r.as_str())
-            } else {
-                Some("ids-only")
-            };
-            match reason {
-                Some(reason) => {
-                    self.notice("kernel.fetch.pushdown-fallback", entity_type, reason, &refused_query(query))
+        let reason = match &capabilities {
+            Some(capabilities) if capabilities.ids_only == Some(true) => query_unsupported_reason(capabilities, query).map(|r| r.as_str()),
+            Some(_) => Some("ids-only"),
+            None if self.kernel_answers() => None,
+            None => Some(""),
+        };
+        match reason {
+            Some("") => {}
+            Some(reason) => self.notice("kernel.fetch.pushdown-fallback", entity_type, reason, &refused_query(query)),
+            None => match self.ask(|| IoRequest::QueryRows {
+                entity_type: entity_type.to_string(),
+                query: query.clone(),
+                project: RowProjection::Ids,
+            }) {
+                Asked::Answer(IoAnswer::IdPage(page)) => return page.into(),
+                Asked::Answer(IoAnswer::QueryUnsupported(detail)) => self.notice(
+                    "kernel.fetch.pushdown-fallback",
+                    entity_type,
+                    "host-declined",
+                    &detail,
+                ),
+                Asked::Answer(_) | Asked::Withheld => {
+                    return QueryAnswer::Failed(self.withheld_error())
                 }
-                None => match self.ask(|| IoRequest::QueryRows {
-                    entity_type: entity_type.to_string(),
-                    query: query.clone(),
-                    project: RowProjection::Ids,
-                }) {
-                    Asked::Direct => return self.source_for(entity_type).query_ids(entity_type, query),
-                    Asked::Answer(IoAnswer::IdPage(page)) => return page.into(),
-                    Asked::Answer(IoAnswer::QueryUnsupported(detail)) => self.notice(
-                        "kernel.fetch.pushdown-fallback",
-                        entity_type,
-                        "host-declined",
-                        &detail,
-                    ),
-                    Asked::Answer(_) | Asked::Withheld => {
-                        return QueryAnswer::Failed(self.withheld_error())
-                    }
-                },
-            }
+            },
         }
         let mut run = QueryRun::new(query);
         if let Err(e) = self.fallback_scan(entity_type, capabilities.as_ref(), query, &mut |row| run.visit(row)) {
@@ -255,7 +263,7 @@ impl EntitySource for IoPort {
                 return Some(outcome);
             }
         }
-        if self.direct() {
+        if !self.in_step() {
             if self.store_bound(op.entity_type()) {
                 return Some(Err(self.store_off_path(op.entity_type())));
             }
@@ -281,7 +289,7 @@ impl EntitySource for IoPort {
         if let Some(written) = self.local_writes(batch) {
             return Some(written);
         }
-        if self.direct() {
+        if !self.in_step() {
             if let Some(op) = batch
                 .ops
                 .iter()
@@ -313,6 +321,15 @@ impl EntitySource for IoPort {
 }
 
 impl IoPort {
+    /// A row operation with no step in flight and no answerer installed: the port's own source runs it, except for a
+    /// store-bound entity, whose rows only a driver answers.
+    fn row_at_hand<T>(&self, entity_type: &str, run: impl FnOnce(&dyn EntitySource) -> Result<T, String>) -> Result<T, String> {
+        if self.store_bound(entity_type) {
+            return Err(self.store_off_path(entity_type));
+        }
+        run(self.source_for(entity_type))
+    }
+
     /// The rows a query the store could not run is answered over: the store's answer to the query's narrowing
     /// when the store can run that (EXEC-FETCH-1), every row otherwise.
     fn fallback_scan(
@@ -354,11 +371,6 @@ impl IoPort {
             query: narrowed.clone(),
             project: RowProjection::Rows,
         }) {
-            Asked::Direct => match self.source_for(entity_type).query_page(entity_type, narrowed) {
-                QueryAnswer::Rows(page) => Ok(Some(page)),
-                QueryAnswer::Declined(_) => Ok(None),
-                QueryAnswer::Failed(e) => Err(e),
-            },
             Asked::Answer(IoAnswer::Page(page)) => {
                 let page = page?;
                 echo_checked(entity_type, narrowed, &page)?;

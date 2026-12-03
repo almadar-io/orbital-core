@@ -4,6 +4,7 @@ use super::*;
 
 /// Bridges the executor's Fetch and Persist effects to the kernel's entity
 /// source so list views resolve real data and mutations actually land.
+#[derive(Clone)]
 pub(super) struct EntitySourceHandler {
     pub(super) source: Arc<dyn EntitySource>,
     pub(super) io: Arc<IoPort>,
@@ -12,10 +13,42 @@ pub(super) struct EntitySourceHandler {
     /// Entity types the kernel has written since the render store last heard (EXEC-RENDER-3).
     pub(super) written: Arc<orbital_core_base::sync::Mutex<BTreeSet<String>>>,
     /// The sessions' identity bindings: a write to the persistent `[identity]` entity drops each held row (EXEC-IDENTITY-1).
-    pub(super) identities: Arc<RwLock<HashMap<String, identity_session::IdentityBinding>>>,
+    pub(super) records: Arc<super::dispatch_scope::ProcessRecords>,
+    /// The registry's row shapes and programs: a row is checked against its declaration before it is written.
+    pub(super) row_shapes: Arc<super::row_intake::RowShapes>,
+    pub(super) schemas: Arc<super::row_intake::Schemas>,
+    /// The writes made unchecked because their entity's declaration has no checkable shape.
+    pub(super) unchecked: Arc<super::row_intake::UncheckedWrites>,
 }
 
 impl EntitySourceHandler {
+    /// This handler asking the host for the step `step` names; `None` when `step` is not a step of this kernel.
+    pub(super) fn stepped(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<Self>> {
+        let io = Arc::new(self.io.view(Some(IoPort::step_of(step)?)));
+        Some(Arc::new(Self { source: io.clone(), io, ..self.clone() }))
+    }
+
+    /// Why the row a write would leave does not fit its entity's declaration: the check a store's answer is read
+    /// through, made before the store is asked. An update's `data` is checked as the fields it sets.
+    fn outgoing_misfit(&self, entity_type: &str, id: &str, data: &Value) -> Option<String> {
+        let misfit = super::row_intake::RowCheck { shapes: &self.row_shapes, definitions: &self.entity_definitions, schemas: &self.schemas }
+            .outgoing_misfit(entity_type, id, data, &self.unchecked);
+        if let Some(message) = &misfit {
+            tracing::warn!(entity_type, id, error = %message, "persist refused before the write: the row does not fit its declaration");
+        }
+        misfit
+    }
+
+    fn op_misfit(&self, op: &RowWriteOp) -> Option<String> {
+        match op {
+            RowWriteOp::Create { entity_type, data } | RowWriteOp::Upsert { entity_type, data } => {
+                self.outgoing_misfit(entity_type, super::row_intake::row_id(data), data)
+            }
+            RowWriteOp::Update { entity_type, id, data, .. } => self.outgoing_misfit(entity_type, id, data),
+            RowWriteOp::Delete { .. } | RowWriteOp::Rekey { .. } => None,
+        }
+    }
+
     pub(super) fn note_write(&self, entity_type: &str) {
         self.written.lock().insert(entity_type.to_string());
         let persistent_identity = self
@@ -24,11 +57,11 @@ impl EntitySourceHandler {
             .get(entity_type)
             .is_some_and(|def| def.identity && def.persistence != Some(orbital_core_base::schema::Persistence::Runtime));
         if persistent_identity {
-            for binding in self.identities.write().values_mut() {
+            self.records.each_identity_mut(|binding| {
                 if let identity_session::IdentityBinding::Subject { user, .. } = binding {
                     *user = None;
                 }
-            }
+            });
         }
     }
 }
@@ -37,7 +70,13 @@ impl PersistenceHandler for EntitySourceHandler {
     fn suspended(&self) -> bool {
         self.io.awaiting_host()
     }
+    fn in_step(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
+        self.stepped(step).map(|handler| handler as Arc<dyn PersistenceHandler>)
+    }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+        if let Some(misfit) = self.outgoing_misfit(entity_type, super::row_intake::row_id(data), data) {
+            return Err(misfit);
+        }
         let created = self.source.create(entity_type, data)?;
         self.note_write(entity_type);
         Ok(created)
@@ -51,6 +90,9 @@ impl PersistenceHandler for EntitySourceHandler {
             .map(|row| row.map(|r| (*r).clone()))
     }
     fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+        if let Some(misfit) = self.outgoing_misfit(entity_type, id, data) {
+            return Err(misfit);
+        }
         let written = self.source.write(entity_type, id, data)?;
         self.note_write(entity_type);
         Ok(written)
@@ -66,6 +108,9 @@ impl PersistenceHandler for EntitySourceHandler {
             .map(|rows| rows.iter().map(|row| (**row).clone()).collect())
     }
     fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
+        if let Some(misfit) = self.op_misfit(op) {
+            return Some(Err(misfit));
+        }
         let written = self.source.write_where(op);
         if let Some(Ok(outcome)) = &written {
             if outcome.applied() {
@@ -75,6 +120,9 @@ impl PersistenceHandler for EntitySourceHandler {
         written
     }
     fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
+        if let Some(misfit) = batch.ops.iter().find_map(|op| self.op_misfit(op)) {
+            return Some(Err(misfit));
+        }
         let written = self.source.write_batch(batch);
         if let Some(Ok(outcomes)) = &written {
             for (op, outcome) in batch.ops.iter().zip(outcomes) {
@@ -123,6 +171,14 @@ impl EntitySourceHandler {
         })
     }
 
+    /// The `@read` policy a read of `entity_type` at `site` is scoped by, once the read gate lets it through.
+    fn read_policy(&self, entity_type: &str, site: crate::entity_access::ReadSite) -> Result<Option<Value>, String> {
+        match crate::entity_access::read_gate(self.entity_policies.read().get(entity_type), entity_type, site) {
+            crate::entity_access::ReadScope::Refused(message) => Err(message),
+            scope => Ok(scope.policy().cloned()),
+        }
+    }
+
     /// The fields `entity_type`'s predicates may compare as present: `id` and the entity's required ones.
     pub(super) fn required_fields_of(&self, entity_type: &str) -> HashSet<String> {
         self.entity_policies
@@ -139,11 +195,8 @@ impl EntitySourceHandler {
     /// as they do there.
     pub(super) fn resolve_rows(&self, reference: &RowSetRef, ctx: &BindingContext) -> Result<RowPage, String> {
         let entity_type = reference.entity_type.as_str();
-        let policy = self
-            .entity_policies
-            .read()
-            .get(entity_type)
-            .and_then(|p| p.read.clone());
+        // A reference is rehydrated for the viewer asking, never as the program step that made it (EXEC-FIELD-3).
+        let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::VIEWER)?;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
         let viewer_policy = policy
@@ -252,11 +305,7 @@ impl EntitySourceHandler {
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
     ) -> Result<FetchPage, String> {
-        let policy = if crate::effects::executor::ProgramStepScope::active() {
-            None
-        } else {
-            self.entity_policies.read().get(entity_type).and_then(|p| p.read.clone())
-        };
+        let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
         let mut tier = "interpreted";
         let mut compiled: Option<FetchPage> = None;
         // EXEC-FETCH-1: a collection fetch with no authored order is ordered by `createdAt`, then `id`. An entity that
@@ -426,6 +475,9 @@ impl FetchHandler for EntitySourceHandler {
     fn suspended(&self) -> bool {
         self.io.awaiting_host()
     }
+    fn in_step(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<dyn FetchHandler>> {
+        self.stepped(step).map(|handler| handler as Arc<dyn FetchHandler>)
+    }
     #[allow(clippy::too_many_arguments)]
     fn fetch(
         &self,
@@ -490,11 +542,7 @@ impl FetchHandler for EntitySourceHandler {
         nearest: Option<&RowNearest>,
         ctx: &BindingContext,
     ) -> Result<RowSetRef, String> {
-        let policy = if crate::effects::executor::ProgramStepScope::active() {
-            None
-        } else {
-            self.entity_policies.read().get(entity_type).and_then(|p| p.read.clone())
-        };
+        let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
         let query = Self::compile_fetch(

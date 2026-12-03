@@ -79,7 +79,7 @@ fn payload(id: &str) -> Value {
 
 fn dispatch(schema: OrbitalSchema, trait_name: &str, event: &str) -> ClientDispatch {
     client(schema)
-        .dispatch_with_server_leg("App", trait_name, None, event, payload("n1"), None)
+        .host_turn(None).dispatch_with_server_leg("App", trait_name, None, event, payload("n1"), None)
         .unwrap()
 }
 
@@ -327,15 +327,22 @@ fn a_listener_riding_a_delivery_leg_is_carried_from_the_state_its_step_starts_in
     assert_eq!(carried_from(&d, "Form"), "closed");
 }
 
+/// `Bystander` is server-run, so its hop is the host's too (G-CROSS-862); `Hop`'s leg still carries it where the client
+/// left it, since it is outside `Hop`'s cascade.
 #[test]
-fn control_a_moved_trait_outside_the_legs_cascade_is_carried_where_the_client_left_it() {
+fn control_a_moved_trait_outside_the_legs_cascade_is_carried_where_the_client_left_it_and_posts_its_own_hop() {
     let form = opening("Form", "HOPPED", "Hop", json!([["persist", "create", "Note", { "title": "s" }]]));
     let bystander = opening("Bystander", "EDIT", "Browse", json!([["set", "@entity.title", "x"]]));
     let d = dispatch(schema(vec![client_browse(), bystander, hop(), form]), "Browse", "EDIT_ROW");
-    assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Hop"));
-    assert_eq!(carried_from(&d, "Bystander"), "open");
-    assert_eq!(carried_from(&d, "Form"), "closed");
+    let mut targets: Vec<&str> = d.server_legs.iter().map(|l| l.target_trait.as_deref().unwrap()).collect();
+    targets.sort();
+    assert_eq!(targets, vec!["Bystander", "Hop"], "{:?}", d.server_legs);
+    let hop_leg = d.server_legs.iter().find(|l| l.target_trait.as_deref() == Some("Hop")).unwrap();
+    let carried = |name: &str| {
+        hop_leg.traits.iter().flatten().find(|t| t.r#trait == name).map(|t| t.from.clone())
+    };
+    assert_eq!(carried("Bystander").as_deref(), Some("open"));
+    assert_eq!(carried("Form").as_deref(), Some("closed"));
 }
 
 #[test]
@@ -499,7 +506,7 @@ fn form_trait(node: Json) -> Json {
 
 fn open_form(schema: OrbitalSchema) -> ClientDispatch {
     client(schema)
-        .dispatch_with_server_leg("App", "Form", None, "OPEN", Value::Null, None)
+        .host_turn(None).dispatch_with_server_leg("App", "Form", None, "OPEN", Value::Null, None)
         .unwrap()
 }
 
@@ -573,8 +580,8 @@ fn carried_title(d: &ClientDispatch, name: &str) -> Option<String> {
 #[test]
 fn a_seed_leg_carries_the_row_of_a_listener_the_host_runs_in_its_cascade() {
     let k = client(schema(vec![browse(json!([])), stashing_listener()]));
-    k.dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
-    let d = k.dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
+    k.host_turn(None).dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Browse"));
     assert_eq!(carried_title(&d, "NoteEdit").as_deref(), Some("kept"));
@@ -593,8 +600,8 @@ fn a_delivery_leg_carries_the_row_of_a_listener_the_host_runs_below_its_target()
     let mut sink = stashing_listener();
     sink["listens"] = json!([{ "event": "RELAYED", "triggers": "NOTE_EDIT", "source": { "kind": "trait", "trait": "Relay" } }]);
     let k = client(schema(vec![client_browse(), relay, sink]));
-    k.dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
-    let d = k.dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
+    k.host_turn(None).dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Relay"));
     assert_eq!(carried_title(&d, "NoteEdit").as_deref(), Some("kept"));
@@ -609,4 +616,56 @@ fn control_a_listener_with_no_row_of_its_own_adds_no_carried_row() {
     );
     assert_eq!(d.server_legs.len(), 1);
     assert_eq!(carried_title(&d, "NoteEdit"), None);
+}
+
+fn saver(name: &str) -> Json {
+    json!({
+        "name": name, "linkedEntity": "Note", "dispatch": "client",
+        "stateMachine": {
+            "states": [{ "name": "ready", "isInitial": true }],
+            "transitions": [{ "from": "ready", "to": "ready", "event": "SAVE", "effects": persist_update_of_payload() }]
+        }
+    })
+}
+
+fn persist_update_of_payload() -> Json {
+    json!([["persist", "update", "Note", "@payload.id", { "title": "x" }]])
+}
+
+fn client_with_collector(schema: OrbitalSchema) -> (RuntimeKernel, Arc<ServerLegCollector>) {
+    let collector = Arc::new(ServerLegCollector::new());
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Client,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector.clone() as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+    );
+    kernel.register_schema(schema).unwrap();
+    (kernel, collector)
+}
+
+fn save_from_thread(kernel: RuntimeKernel, collector: Arc<ServerLegCollector>, trait_name: &'static str, times: usize) -> std::thread::JoinHandle<Vec<String>> {
+    std::thread::spawn(move || {
+        for _ in 0..times {
+            kernel.host_turn(None).dispatch(trait_name, None, "SAVE", payload("n1")).unwrap();
+        }
+        collector.drain_attributed().1.into_iter().collect()
+    })
+}
+
+// Two kernels' units delegating at once on two threads are each attributed to their own trait.
+#[test]
+fn units_delegating_at_once_on_two_threads_are_attributed_to_their_own_traits() {
+    let (a, collect_a) = client_with_collector(schema(vec![saver("SaverA")]));
+    let (b, collect_b) = client_with_collector(schema(vec![saver("SaverB")]));
+    let first = save_from_thread(a, collect_a, "SaverA", 200);
+    let second = save_from_thread(b, collect_b, "SaverB", 200);
+    assert_eq!(first.join().unwrap(), vec!["SaverA".to_string()]);
+    assert_eq!(second.join().unwrap(), vec!["SaverB".to_string()]);
+}
+
+// Control: one unit alone is attributed to its trait.
+#[test]
+fn control_one_unit_delegating_is_attributed_to_its_trait() {
+    let (kernel, collector) = client_with_collector(schema(vec![saver("SaverA")]));
+    assert_eq!(save_from_thread(kernel, collector, "SaverA", 1).join().unwrap(), vec!["SaverA".to_string()]);
 }

@@ -86,6 +86,15 @@ fn json_of(value: &Value, at: &str) -> Result<serde_json::Value, String> {
 /// The `id` and `role` of the viewer a session has before it signs in (EXEC-IDENTITY-1).
 pub const ANONYMOUS: &str = "anonymous";
 
+/// The `@user` the kernel binds when no identity is bound. Whether a step runs as it is the run's declared fact
+/// (EXEC-FIELD-4), never a reading of this value.
+pub fn anonymous_user() -> Value {
+    let mut map = ValueMap::default();
+    map.insert("id".into(), Value::string(ANONYMOUS));
+    map.insert("role".into(), Value::string(ANONYMOUS));
+    Value::object(map)
+}
+
 /// The identity effects (EXEC-IDENTITY-3).
 pub const SIGN_IN: &str = "identity/sign-in";
 pub const SIGN_OUT: &str = "identity/sign-out";

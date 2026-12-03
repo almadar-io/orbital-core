@@ -137,16 +137,16 @@ impl FetchHandler for InMemoryPersistence {
                     .unwrap_or_default(),
             }
         };
-        let policy = if super::ProgramStepScope::active() {
-            None
-        } else {
-            self.entity_policies
-                .as_ref()
-                .and_then(|table| table.read().get(entity_type).and_then(|p| p.read.clone()))
+        let scope = match &self.entity_policies {
+            Some(table) => crate::entity_access::read_gate(table.read().get(entity_type), entity_type, crate::entity_access::ReadSite::of(ctx)),
+            None => crate::entity_access::ReadScope::Unscoped,
         };
+        if let crate::entity_access::ReadScope::Refused(message) = &scope {
+            return Err(message.clone());
+        }
         let total = scope_fetched_rows(
             &mut entities,
-            policy.as_ref(),
+            scope.policy(),
             filter,
             limit,
             offset,

@@ -1,9 +1,27 @@
-//! EXEC-STORE-4 across deferred asks: a store driver's keyed I/O settles in later dispatches, so the ask parks without
-//! the lane until a dispatch of the driver's work replies or that work settles with no reply.
+//! EXEC-STORE-4, EXEC-STORE-7: a store ask is a call by reference. The asker parks on its call's reply slot; the
+//! dispatch of the driver's work that replies fills it, or, once the asker has parked, the last of the work booked for
+//! the call settling with no reply does. An identical read may follow a call whose driver has parked on its work.
 
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use super::call::{CallSlot, Down, Landing, Tap};
 use super::resumable::DispatchOutcomes;
+use super::RuntimeKernel;
+use crate::resumable::{DispatchContinuation, DispatchError, IoRequest, StoreAsk};
+use crate::config::DispatchClock;
 use crate::store_driver::{reply_key, REPLY_EVENTS};
 use orbital_core_base::effect_types::Effect;
+use orbital_core_base::sync::Mutex;
+use std::sync::Arc;
+
+/// A host without threads answers each read inside its own dispatch: no two are in flight, so nothing is shared.
+const SHARES: bool = cfg!(all(feature = "std", not(target_arch = "wasm32")));
+
+/// An open call or keyed ask older than this is logged once, at WARN, when the kernel's tables are read. It ends
+/// nothing (no timeout on a call, owner 2026-11-30): a reply takes milliseconds to a few seconds and a host's own
+/// network asks give up within 30 s, so a minute open is an answer that is most likely lost.
+pub(crate) const OPEN_CALL_REPORT_MS: f64 = 60_000.0;
 
 /// Whether `outcomes` carry the driver's reply to the ask `key`.
 pub(crate) fn carries_reply(key: &str, outcomes: &DispatchOutcomes) -> bool {
@@ -12,298 +30,418 @@ pub(crate) fn carries_reply(key: &str, outcomes: &DispatchOutcomes) -> bool {
     })
 }
 
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-mod native {
-    use super::*;
-    use crate::kernel::mount_barrier::{enter_lineage, LineageScope, MountLineage};
-    use crate::resumable::{IoRequest, StoreAsk};
-    use orbital_core_base::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    #[derive(Clone, Debug)]
-    enum Role {
-        Own,
-        Lead(Arc<ReadLead>),
-        /// Set once the follower has parked: driven again with no reply, it runs its own driver.
-        Follow(Arc<AtomicBool>),
-    }
-
-    #[derive(Clone, Debug)]
-    pub(crate) struct LegWait {
-        lineage: Arc<MountLineage>,
-        role: Role,
-    }
-
-    impl LegWait {
-        fn new(key: &str) -> Self {
-            Self {
-                lineage: MountLineage::for_store_ask(key),
-                role: Role::Own,
-            }
-        }
-
-        /// Deferred asks and their completions on this thread are the leg's work until the scope drops.
-        pub(crate) fn enter(&self) -> LineageScope {
-            enter_lineage(Some(self.lineage.clone()))
-        }
-
-        pub(crate) fn has_open_work(&self) -> bool {
-            !matches!(self.role, Role::Follow(_)) && self.lineage.open_tickets() > 0
-        }
-
-        /// The reply has come, or the driver's work has settled without one: waiting would not block. A follower
-        /// is ready only once the read it shares has a reply.
-        pub(crate) fn ready(&self) -> bool {
-            match self.role {
-                Role::Follow(_) => self.lineage.has_reply(),
-                _ => self.lineage.has_reply() || self.lineage.open_tickets() == 0,
-            }
-        }
-
-        pub(crate) fn wait(&self) {
-            match self.role {
-                Role::Follow(_) => self.lineage.wait_offered(),
-                _ => self.lineage.wait_reply(),
-            }
-        }
-
-        pub(crate) fn take_reply(&self) -> Option<DispatchOutcomes> {
-            self.lineage.take_reply()
-        }
-
-        /// For a follower, the key of the read it shares; `None` for a leg that runs its own driver.
-        pub(crate) fn shared_key(&self) -> Option<&str> {
-            match self.role {
-                Role::Follow(_) => self.lineage.store_ask(),
-                _ => None,
-            }
-        }
-
-        /// A follower driven before its read replied: true the first time (it parks), false after.
-        pub(crate) fn park_follower(&self) -> bool {
-            match &self.role {
-                Role::Follow(parked) => !parked.swap(true, Ordering::SeqCst),
-                _ => false,
-            }
-        }
-
-        /// A leading read has its reply: every follower takes it, and the read stops taking followers.
-        pub(crate) fn landed(&self, outcomes: &DispatchOutcomes) {
-            if let Role::Lead(lead) = &self.role {
-                if !self.lineage.has_reply() {
-                    self.lineage.offer_reply(outcomes.clone());
-                }
-                lead.close();
-            }
-        }
-    }
-
-    struct InFlight {
-        driver: String,
-        request: IoRequest,
-        lineage: Arc<MountLineage>,
-    }
-
-    /// EXEC-STORE-7: the row reads in flight that an identical read may share, and every store ask awaiting its
-    /// driver's reply, by key: a reply names its ask, so it reaches it from whichever dispatch emits it (EXEC-STORE-4).
-    #[derive(Clone, Default)]
-    pub(crate) struct SharedReads {
-        in_flight: Arc<Mutex<Vec<InFlight>>>,
-        awaiting: Arc<Mutex<std::collections::HashMap<String, std::sync::Weak<MountLineage>>>>,
-    }
-
-    impl std::fmt::Debug for SharedReads {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("SharedReads")
-                .field("in_flight", &self.in_flight.lock().len())
-                .finish()
-        }
-    }
-
-    /// The leader of a shared read; dropped before its reply came, it ends every follower with no reply.
-    pub(crate) struct ReadLead {
-        reads: SharedReads,
-        lineage: Arc<MountLineage>,
-    }
-
-    impl std::fmt::Debug for ReadLead {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("ReadLead").finish()
-        }
-    }
-
-    impl ReadLead {
-        fn close(&self) {
-            self.reads
-                .in_flight
-                .lock()
-                .retain(|read| !Arc::ptr_eq(&read.lineage, &self.lineage));
-        }
-    }
-
-    impl Drop for ReadLead {
-        fn drop(&mut self) {
-            self.close();
-            if !self.lineage.has_reply() {
-                self.lineage.offer_reply(DispatchOutcomes::default());
-            }
-        }
-    }
-
-    fn entity_of(request: &IoRequest) -> Option<&str> {
-        match request {
-            IoRequest::ReadRow { entity_type, .. }
-            | IoRequest::ListRows { entity_type }
-            | IoRequest::QueryRows { entity_type, .. } => Some(entity_type),
+fn reply_keys(outcomes: &DispatchOutcomes) -> Vec<&str> {
+    outcomes
+        .iter()
+        .flat_map(|(_, r)| r.effect_results.iter())
+        .filter_map(|er| match &er.effect {
+            Effect::Emit { event, payload } if REPLY_EVENTS.contains(&event.as_str()) => reply_key(payload),
             _ => None,
+        })
+        .collect()
+}
+
+/// What a call's reply slot holds: the outcomes of the dispatch that replied (none when the work settled without a
+/// reply), or why the driver ended before it could reply. [`Down::Crashed`] and [`Down::Refused`] are the driver's pass
+/// failing, which ends the asking dispatch as it would have in place ([`driver_failure`]).
+pub(crate) type CallReply = Result<DispatchOutcomes, Down>;
+
+pub(crate) use super::call::Wake;
+
+/// The error that ends the asking dispatch when `reply` says the driver's pass crashed or was refused.
+pub(crate) fn driver_failure(reply: &CallReply) -> Option<DispatchError> {
+    match reply {
+        Err(down @ (Down::Crashed(_) | Down::Refused(_))) => Some(DispatchError::Down(down.clone())),
+        _ => None,
+    }
+}
+
+type StoreSlot = CallSlot<DispatchOutcomes>;
+
+/// One asker's call: the key the driver's reply carries (for a follower, the read it shares) and its reply slot.
+#[derive(Clone)]
+pub(crate) struct StoreCall {
+    key: String,
+    slot: Arc<StoreSlot>,
+    follows: bool,
+}
+
+/// The first pass of a store ask's driver, run as the first message of the ask's frame mailbox (EXEC-STORE-4): every
+/// completion of the frame's asks queues behind it.
+pub(crate) struct DriverPass {
+    pub(crate) driver: DispatchContinuation,
+    pub(crate) call: StoreCall,
+}
+
+impl std::fmt::Debug for StoreCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreCall")
+            .field("key", &self.key)
+            .field("follows", &self.follows)
+            .field("replied", &self.ready())
+            .finish()
+    }
+}
+
+impl StoreCall {
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// A follower runs no driver: its reply is the one the read it shares lands.
+    pub(crate) fn follows(&self) -> bool {
+        self.follows
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.slot.ready()
+    }
+
+    pub(crate) fn reply(&self) -> Option<CallReply> {
+        self.slot.reply()
+    }
+
+    /// Wait in place for the reply: for a caller that holds nothing the reply's producer needs.
+    pub(crate) fn wait(&self) {
+        self.slot.wait_landed();
+    }
+
+    /// Run `wake` once the reply has landed, at once when it already has; every wake registered runs.
+    pub(crate) fn when_ready(&self, wake: Wake) {
+        self.slot.when_ready(wake);
+    }
+
+    /// A caller that cannot wait in place ends its own call with no reply; a reply that came first stands.
+    pub(crate) fn give_up(&self) {
+        self.slot.fill(Ok(DispatchOutcomes::default()));
+    }
+
+    /// End this asker's call, and no other, for `down`; a reply that came first stands.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn end(&self, down: Down) {
+        self.slot.fill(Err(down));
+    }
+}
+
+struct OpenCall {
+    key: String,
+    driver: String,
+    request: IoRequest,
+    shares: bool,
+    /// The asker's driver run has ended: from now on the call ends with no reply once its booked work has settled.
+    parked: bool,
+    callers: Vec<Arc<StoreSlot>>,
+    /// The host keys of the driver's deferred asks booked for this call and not yet answered, once per booking.
+    work: Vec<String>,
+    /// When the call opened, by the kernel's dispatch clock.
+    opened_ms: f64,
+    /// Logged once as open past [`OPEN_CALL_REPORT_MS`].
+    reported: bool,
+}
+
+/// A call dropped with callers still waiting (its table went with the kernel) ends them: an ask never waits forever.
+impl Drop for OpenCall {
+    fn drop(&mut self) {
+        if self.callers.is_empty() {
+            return;
+        }
+        let message = format!("store driver {} ended before it replied to ask {}", self.driver, self.key);
+        for slot in std::mem::take(&mut self.callers) {
+            slot.fill(Err(Down::Ended(message.clone())));
+        }
+    }
+}
+
+/// The store calls in flight, by the key of the ask whose driver answers them; shared by every kernel of a program.
+/// Their ages read the kernel's dispatch clock (`None`: the wall clock).
+#[derive(Clone, Default)]
+pub(crate) struct StoreCalls(Arc<Mutex<Vec<OpenCall>>>, Option<DispatchClock>, Arc<Mutex<Option<Tap>>>);
+
+impl std::fmt::Debug for StoreCalls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreCalls")
+            .field("in_flight", &self.0.lock().len())
+            .finish()
+    }
+}
+
+fn entity_of(request: &IoRequest) -> Option<&str> {
+    match request {
+        IoRequest::ReadRow { entity_type, .. }
+        | IoRequest::ListRows { entity_type }
+        | IoRequest::QueryRows { entity_type, .. } => Some(entity_type),
+        _ => None,
+    }
+}
+
+fn deliver(mut call: OpenCall, outcomes: &DispatchOutcomes) {
+    tracing::debug!(key = %call.key, callers = call.callers.len(), replied = carries_reply(&call.key, outcomes), "store-call: landed");
+    for slot in std::mem::take(&mut call.callers) {
+        slot.fill(Ok(outcomes.clone()));
+    }
+}
+
+fn end_callers(mut call: OpenCall, down: &Down) {
+    for slot in std::mem::take(&mut call.callers) {
+        slot.fill(Err(down.clone()));
+    }
+}
+
+impl StoreCalls {
+    pub(crate) fn clocked(clock: Option<DispatchClock>) -> Self {
+        Self(Arc::default(), clock, Arc::default())
+    }
+
+    /// Record every call's landing on the schedule `tap` follows, as `call-landed:<ask key>`; `None` stops.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn follow(&self, tap: Option<Tap>) {
+        *self.2.lock() = tap;
+    }
+
+    fn landing_of(&self, key: &str) -> Option<Landing> {
+        self.2.lock().clone().map(|tap| Landing { tap, label: key.to_string() })
+    }
+
+    fn now(&self) -> f64 {
+        match &self.1 {
+            Some(clock) => clock(),
+            None => orbital_core_base::time_util::now_millis_f64(),
         }
     }
 
-    impl SharedReads {
-        /// The wait for `ask`: a follower of an identical read in flight, a leader others may follow, or a leg of
-        /// its own. A write stops every read in flight of the entities it writes from taking followers.
-        pub(crate) fn wait_for(&self, ask: &StoreAsk) -> LegWait {
-            let mut in_flight = self.in_flight.lock();
-            if let IoRequest::WriteRows { batch } = &ask.request {
-                in_flight.retain(|read| {
-                    entity_of(&read.request)
-                        .is_none_or(|entity| !batch.ops.iter().any(|op| op.entity_type() == entity))
-                });
-            }
-            if ask.ensure.is_some() || entity_of(&ask.request).is_none() {
-                drop(in_flight);
-                return self.own(&ask.key);
-            }
-            if let Some(read) = in_flight
-                .iter()
-                .find(|read| read.driver == ask.driver && read.request == ask.request)
-            {
-                return LegWait {
-                    lineage: read.lineage.clone(),
-                    role: Role::Follow(Arc::new(AtomicBool::new(false))),
-                };
-            }
-            let lineage = MountLineage::for_store_ask(&ask.key);
-            self.await_reply(&ask.key, &lineage);
-            in_flight.push(InFlight {
-                driver: ask.driver.clone(),
-                request: ask.request.clone(),
-                lineage: lineage.clone(),
-            });
-            LegWait {
-                lineage: lineage.clone(),
-                role: Role::Lead(Arc::new(ReadLead {
-                    reads: self.clone(),
-                    lineage,
-                })),
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    /// The age in whole milliseconds of the oldest open call, 0 when none; each call open past
+    /// [`OPEN_CALL_REPORT_MS`] is logged once. The calls stay open.
+    pub(crate) fn oldest_age_ms(&self) -> usize {
+        let mut open = self.0.lock();
+        if open.is_empty() {
+            return 0;
+        }
+        let now = self.now();
+        let mut oldest: f64 = 0.0;
+        for call in open.iter_mut() {
+            let age = (now - call.opened_ms).max(0.0);
+            oldest = oldest.max(age);
+            if age >= OPEN_CALL_REPORT_MS && !call.reported {
+                call.reported = true;
+                tracing::warn!(key = %call.key, driver = %call.driver, entity = ?entity_of(&call.request), parked = call.parked, callers = call.callers.len(), work = ?call.work, age_ms = age as u64, "store-call: open past the report age, still waiting for its driver's reply");
             }
         }
+        oldest as usize
+    }
 
-        /// The wait for an ask that runs its own driver and is shared with no other.
-        pub(crate) fn own(&self, key: &str) -> LegWait {
-            let wait = LegWait::new(key);
-            self.await_reply(key, &wait.lineage);
-            wait
+    pub(crate) fn booking_count(&self) -> usize {
+        self.0.lock().iter().map(|call| call.work.len()).sum()
+    }
+
+    /// The program registered `drivers` again: their open calls end, each asker failing with the ask named. A
+    /// registration replaces a driver orbital's definition, so the work booked under the old one answers nobody.
+    pub(crate) fn end_driven_by(&self, drivers: &[String]) {
+        let ended: Vec<OpenCall> = {
+            let mut open = self.0.lock();
+            let (ended, kept): (Vec<OpenCall>, Vec<OpenCall>) =
+                std::mem::take(&mut *open).into_iter().partition(|call| drivers.contains(&call.driver));
+            *open = kept;
+            ended
+        };
+        for call in ended {
+            tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its driver was registered again");
+            let down = Down::ReRegistered(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
+            end_callers(call, &down);
         }
+    }
 
-        fn await_reply(&self, key: &str, lineage: &Arc<MountLineage>) {
-            let mut awaiting = self.awaiting.lock();
-            awaiting.retain(|_, held| held.strong_count() > 0);
-            awaiting.insert(key.to_string(), Arc::downgrade(lineage));
+    /// The program was registered again: every open call ends, whatever its driver, each asker failing with the ask named.
+    pub(crate) fn end_all(&self) {
+        let ended: Vec<OpenCall> = std::mem::take(&mut *self.0.lock());
+        for call in ended {
+            tracing::debug!(key = %call.key, driver = %call.driver, "store-call: the program was registered again");
+            let down = Down::ReRegistered(format!("the program was registered again before store driver {} replied to ask {}", call.driver, call.key));
+            end_callers(call, &down);
         }
+    }
 
-        /// Hand a finished dispatch's outcomes to each store ask a reply in them names; the first reply an ask gets
-        /// stands.
-        pub(crate) fn offer_reply(&self, outcomes: &DispatchOutcomes) {
-            let replies: Vec<&str> = outcomes
-                .iter()
-                .flat_map(|(_, r)| r.effect_results.iter())
-                .filter_map(|er| match &er.effect {
-                    Effect::Emit { event, payload } if REPLY_EVENTS.contains(&event.as_str()) => reply_key(payload),
-                    _ => None,
-                })
-                .collect();
-            for key in replies {
-                let lineage = self.awaiting.lock().get(key).and_then(std::sync::Weak::upgrade);
-                match lineage {
-                    Some(lineage) if !lineage.has_reply() => {
-                        tracing::debug!(key, "store-leg: reply offered");
-                        lineage.offer_reply(outcomes.clone());
-                    }
-                    Some(_) => tracing::debug!(key, "store-leg: a later reply for an answered ask is dropped"),
-                    None => tracing::debug!(key, "store-leg: reply for no awaiting ask"),
+    /// The call for a step's `ask`: a follower of an identical read whose driver has parked on its own work, or a call
+    /// of its own. A write stops every call reading an entity it writes from taking followers.
+    pub(crate) fn call_for(&self, ask: &StoreAsk) -> StoreCall {
+        let now = self.now();
+        let landing = self.landing_of(&ask.key);
+        let mut open = self.0.lock();
+        if let IoRequest::WriteRows { batch } = &ask.request {
+            for call in open.iter_mut() {
+                if entity_of(&call.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)) {
+                    call.shares = false;
                 }
             }
         }
+        let shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some();
+        if shares {
+            if let Some(call) = open
+                .iter_mut()
+                .find(|call| call.shares && call.parked && call.driver == ask.driver && call.request == ask.request)
+            {
+                let slot = Arc::new(StoreSlot::new(String::new(), landing));
+                call.callers.push(Arc::clone(&slot));
+                return StoreCall { key: call.key.clone(), slot, follows: true };
+            }
+        }
+        Self::open(&mut open, ask, shares, now, landing)
+    }
+
+    /// A call that is never shared and stops no read from sharing: a seed, an index ensure, a resolve's read.
+    pub(crate) fn own(&self, ask: &StoreAsk) -> StoreCall {
+        let now = self.now();
+        let landing = self.landing_of(&ask.key);
+        let mut open = self.0.lock();
+        Self::open(&mut open, ask, false, now, landing)
+    }
+
+    fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, shares: bool, opened_ms: f64, landing: Option<Landing>) -> StoreCall {
+        let slot = Arc::new(StoreSlot::new(String::new(), landing));
+        open.push(OpenCall {
+            key: ask.key.clone(),
+            driver: ask.driver.clone(),
+            request: ask.request.clone(),
+            shares,
+            parked: false,
+            callers: vec![Arc::clone(&slot)],
+            work: Vec::new(),
+            opened_ms,
+            reported: false,
+        });
+        StoreCall { key: ask.key.clone(), slot, follows: false }
+    }
+
+    /// Every caller of `key` has `outcomes`: the driver replied in its own run, or failed (no reply).
+    pub(crate) fn land(&self, key: &str, outcomes: &DispatchOutcomes) {
+        let landed = {
+            let mut open = self.0.lock();
+            open.iter().position(|call| call.key == key).map(|at| open.remove(at))
+        };
+        if let Some(call) = landed {
+            deliver(call, outcomes);
+        }
+    }
+
+    /// The driver's pass for call `key` failed, crashed or was refused: every caller of it ends for `down`.
+    pub(crate) fn fail_call(&self, key: &str, down: &Down) {
+        let failed = {
+            let mut open = self.0.lock();
+            open.iter().position(|call| call.key == key).map(|at| open.remove(at))
+        };
+        if let Some(call) = failed {
+            end_callers(call, down);
+        }
+    }
+
+    /// The driver's own run ended without a reply: the call now waits for the work booked for it, and ends with no
+    /// reply at once when none is open.
+    pub(crate) fn park(&self, call: &StoreCall) {
+        let settled = {
+            let mut open = self.0.lock();
+            let Some(at) = open.iter().position(|c| c.key == call.key) else { return };
+            open[at].parked = true;
+            let done = open[at].work.is_empty();
+            done.then(|| open.remove(at))
+        };
+        if let Some(settled) = settled {
+            deliver(settled, &DispatchOutcomes::default());
+        }
+    }
+
+    /// A finished dispatch's outcomes reply to every call whose key a reply event carries.
+    pub(crate) fn offer(&self, outcomes: &DispatchOutcomes) {
+        let keys = reply_keys(outcomes);
+        if keys.is_empty() {
+            return;
+        }
+        let landed: Vec<OpenCall> = {
+            let mut open = self.0.lock();
+            let (landed, kept): (Vec<OpenCall>, Vec<OpenCall>) =
+                std::mem::take(&mut *open).into_iter().partition(|call| keys.contains(&call.key.as_str()));
+            *open = kept;
+            landed
+        };
+        for call in landed {
+            deliver(call, outcomes);
+        }
+    }
+
+    /// The driver's work for call `key` deferred the host ask `work`: the call waits for it too.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn book(&self, key: &str, work: &str) {
+        if let Some(call) = self.0.lock().iter_mut().find(|call| call.key == key) {
+            call.work.push(work.to_string());
+        }
+    }
+
+    /// The booking of `work` for call `key`, answered when the guard drops (its completion has run, whatever it did).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn booked(&self, key: &str, work: &str) -> BookedWork {
+        BookedWork { calls: self.clone(), key: key.to_string(), work: work.to_string() }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn answered(&self, key: &str, work: &str) {
+        let settled = {
+            let mut open = self.0.lock();
+            let Some(at) = open.iter().position(|c| c.key == key) else { return };
+            let call = &mut open[at];
+            if let Some(one) = call.work.iter().position(|w| w == work) {
+                call.work.remove(one);
+            }
+            let done = call.parked && call.work.is_empty();
+            done.then(|| open.remove(at))
+        };
+        if let Some(settled) = settled {
+            deliver(settled, &DispatchOutcomes::default());
+        }
     }
 }
 
-#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-mod native {
-    use super::*;
+/// One booked ask of a store call's work: dropped once its completion has run (or the host ended it), it is answered,
+/// and the last one of a parked call ends that call with no reply.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct BookedWork {
+    calls: StoreCalls,
+    key: String,
+    work: String,
+}
 
-    /// A kernel with no completion sink: a driver's asks are answered in its own dispatch and nothing parks.
-    #[derive(Clone, Debug)]
-    pub(crate) struct LegWait;
-
-    impl LegWait {
-        pub(crate) fn new(_key: &str) -> Self {
-            Self
-        }
-
-        pub(crate) fn enter(&self) {}
-
-        pub(crate) fn has_open_work(&self) -> bool {
-            false
-        }
-
-        pub(crate) fn ready(&self) -> bool {
-            true
-        }
-
-        pub(crate) fn wait(&self) {}
-
-        pub(crate) fn take_reply(&self) -> Option<DispatchOutcomes> {
-            None
-        }
-    }
-
-    impl LegWait {
-        pub(crate) fn shared_key(&self) -> Option<&str> {
-            None
-        }
-
-        pub(crate) fn park_follower(&self) -> bool {
-            false
-        }
-
-        pub(crate) fn landed(&self, _outcomes: &DispatchOutcomes) {}
-    }
-
-    /// A kernel with no completion sink answers each read in its own dispatch: no two are in flight together.
-    #[derive(Clone, Debug, Default)]
-    pub(crate) struct SharedReads;
-
-    impl SharedReads {
-        pub(crate) fn wait_for(&self, ask: &crate::resumable::StoreAsk) -> LegWait {
-            LegWait::new(&ask.key)
-        }
-
-        pub(crate) fn own(&self, key: &str) -> LegWait {
-            LegWait::new(key)
-        }
-
-        pub(crate) fn offer_reply(&self, _outcomes: &DispatchOutcomes) {}
+impl Drop for BookedWork {
+    fn drop(&mut self) {
+        self.calls.answered(&self.key, &self.work);
     }
 }
 
-pub(crate) use native::{LegWait, SharedReads};
+impl RuntimeKernel {
+    /// Whether `row` is the frame of a store ask a driver is answering now (EXEC-STORE-4).
+    pub(crate) fn is_store_ask_frame(&self, row: &str) -> bool {
+        self.records.frame_open(row)
+    }
+
+    /// Whether `row` is the frame of a store ask that ended while an instance of it still waits on deferred I/O.
+    pub(crate) fn is_retired_store_ask(&self, row: &str) -> bool {
+        self.records.frame_retired(row)
+    }
+
+    /// The frame of store ask `key` opens: its record holds the driver `driver`'s instance under the key.
+    pub(crate) fn open_store_ask_frame(&self, key: &str, driver: &str) {
+        self.records.open_frame(key, driver);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_store_ask_frame_for_test(&self, key: &str) {
+        self.records.write_key(&super::process::ProcessKey::frame(key), |record| record.frame.open = true);
+    }
+}
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::resumable::{IoRequest, StoreAsk};
     use crate::row_query::{RowWriteBatch, RowWriteFailureMode, RowWriteOp};
     use orbital_core_base::value::Value;
 
@@ -335,88 +473,69 @@ mod tests {
         }
     }
 
+    /// A read whose driver deferred work `w-<key>` and has parked on it.
+    fn parked_read(calls: &StoreCalls, key: &str, entity: &str, id: &str) -> StoreCall {
+        let call = calls.call_for(&ask(key, read(entity, id)));
+        calls.book(key, &format!("w-{key}"));
+        calls.park(&call);
+        call
+    }
+
     #[test]
     fn an_identical_read_in_flight_is_followed_and_answered_by_the_leaders_reply() {
-        let reads = SharedReads::default();
-        let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
-        let follow = reads.wait_for(&ask("s2", read("Project", "p1")));
-        assert_eq!(lead.shared_key(), None);
-        assert_eq!(follow.shared_key(), Some("s1"));
+        let calls = StoreCalls::default();
+        let lead = parked_read(&calls, "s1", "Project", "p1");
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")));
+        assert!(!lead.follows());
+        assert!(follow.follows());
+        assert_eq!(follow.key(), "s1");
         assert!(!follow.ready());
-        lead.landed(&DispatchOutcomes::default());
+        calls.land("s1", &DispatchOutcomes::default());
         assert!(follow.ready());
-        assert!(follow.take_reply().is_some());
+        assert!(follow.reply().is_some());
+        assert!(lead.ready());
     }
 
     #[test]
     fn control_a_different_read_leads_its_own() {
-        let reads = SharedReads::default();
-        let _first = reads.wait_for(&ask("s1", read("Project", "p1")));
-        assert_eq!(
-            reads
-                .wait_for(&ask("s2", read("Project", "p2")))
-                .shared_key(),
-            None
-        );
-        assert_eq!(
-            reads.wait_for(&ask("s3", read("Task", "p1"))).shared_key(),
-            None
-        );
+        let calls = StoreCalls::default();
+        let _first = parked_read(&calls, "s1", "Project", "p1");
+        assert!(!calls.call_for(&ask("s2", read("Project", "p2"))).follows());
+        assert!(!calls.call_for(&ask("s3", read("Task", "p1"))).follows());
     }
 
     #[test]
     fn a_landed_read_takes_no_more_followers() {
-        let reads = SharedReads::default();
-        let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
-        lead.landed(&DispatchOutcomes::default());
-        assert_eq!(
-            reads
-                .wait_for(&ask("s2", read("Project", "p1")))
-                .shared_key(),
-            None
-        );
+        let calls = StoreCalls::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        calls.land("s1", &DispatchOutcomes::default());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
     }
 
     #[test]
     fn a_write_to_the_entity_stops_a_read_in_flight_from_taking_followers() {
-        let reads = SharedReads::default();
-        let _lead = reads.wait_for(&ask("s1", read("Project", "p1")));
-        let _write = reads.wait_for(&ask("w1", write("Project")));
-        assert_eq!(
-            reads
-                .wait_for(&ask("s2", read("Project", "p1")))
-                .shared_key(),
-            None
-        );
+        let calls = StoreCalls::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let _write = calls.call_for(&ask("w1", write("Project")));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
     }
 
     #[test]
     fn control_a_write_to_another_entity_keeps_the_read_shared() {
-        let reads = SharedReads::default();
-        let _lead = reads.wait_for(&ask("s1", read("Project", "p1")));
-        let _write = reads.wait_for(&ask("w1", write("Task")));
-        assert_eq!(
-            reads
-                .wait_for(&ask("s2", read("Project", "p1")))
-                .shared_key(),
-            Some("s1")
-        );
+        let calls = StoreCalls::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let _write = calls.call_for(&ask("w1", write("Task")));
+        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1"))).key(), "s1");
     }
 
     #[test]
-    fn a_leader_dropped_before_its_reply_ends_its_followers_with_none() {
-        let reads = SharedReads::default();
-        let lead = reads.wait_for(&ask("s1", read("Project", "p1")));
-        let follow = reads.wait_for(&ask("s2", read("Project", "p1")));
-        drop(lead);
-        assert!(follow.ready());
-        assert_eq!(follow.take_reply().map(|o| o.len()), Some(0));
-        assert_eq!(
-            reads
-                .wait_for(&ask("s3", read("Project", "p1")))
-                .shared_key(),
-            None
-        );
+    fn a_leader_whose_driver_failed_ends_its_followers_with_none() {
+        let calls = StoreCalls::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")));
+        calls.land("s1", &DispatchOutcomes::default());
+        assert_eq!(follow.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
+        assert!(!calls.call_for(&ask("s3", read("Project", "p1"))).follows());
     }
 
     fn reply(key: &str) -> DispatchOutcomes {
@@ -453,62 +572,289 @@ mod tests {
         vec![("RowsDriver".to_string(), result)]
     }
 
+    fn one_reply(call: &StoreCall) -> bool {
+        call.reply().is_some_and(|reply| reply.is_ok_and(|outcomes| outcomes.len() == 1))
+    }
+
     // G-CROSS-922: a deadline tick runs outside the ask's lineage; the reply it emits still answers the ask by key.
     #[test]
     fn a_reply_emitted_outside_the_asks_lineage_reaches_the_ask_by_its_key() {
-        let reads = SharedReads::default();
-        let leg = reads.wait_for(&ask("s1", read("Person", "p1")));
-        reads.offer_reply(&reply("s1"));
-        assert!(leg.take_reply().is_some());
+        let calls = StoreCalls::default();
+        let leg = calls.call_for(&ask("s1", read("Person", "p1")));
+        calls.offer(&reply("s1"));
+        assert!(one_reply(&leg));
     }
 
     #[test]
     fn a_reply_outside_the_lineage_reaches_an_unshared_ask_and_its_followers() {
-        let reads = SharedReads::default();
-        let own = reads.own("w1");
-        let lead = reads.wait_for(&ask("s1", read("Person", "p1")));
-        let follow = reads.wait_for(&ask("s2", read("Person", "p1")));
-        reads.offer_reply(&reply("w1"));
-        reads.offer_reply(&reply("s1"));
-        assert!(own.take_reply().is_some());
+        let calls = StoreCalls::default();
+        let own = calls.own(&ask("w1", read("Person", "p2")));
+        let lead = parked_read(&calls, "s1", "Person", "p1");
+        let follow = calls.call_for(&ask("s2", read("Person", "p1")));
+        assert!(follow.follows());
+        calls.offer(&reply("w1"));
+        calls.offer(&reply("s1"));
+        assert!(one_reply(&own));
         assert!(follow.ready());
         drop(lead);
-        assert!(follow.take_reply().is_some_and(|outcomes| outcomes.len() == 1));
+        assert!(one_reply(&follow));
     }
 
     #[test]
     fn control_a_reply_naming_another_ask_leaves_the_ask_waiting() {
-        let reads = SharedReads::default();
-        let leg = reads.wait_for(&ask("s1", read("Person", "p1")));
-        reads.offer_reply(&reply("s9"));
-        assert!(leg.take_reply().is_none());
+        let calls = StoreCalls::default();
+        let leg = calls.call_for(&ask("s1", read("Person", "p1")));
+        calls.offer(&reply("s9"));
+        assert!(!leg.ready());
     }
 
     #[test]
     fn edge_a_reply_for_an_ask_already_ended_is_dropped() {
-        let reads = SharedReads::default();
-        drop(reads.own("w1"));
-        reads.offer_reply(&reply("w1"));
-        assert!(reads.own("w2").take_reply().is_none());
+        let calls = StoreCalls::default();
+        let ended = calls.own(&ask("w1", read("Person", "p1")));
+        calls.park(&ended);
+        calls.offer(&reply("w1"));
+        assert_eq!(ended.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
+        assert!(!calls.own(&ask("w2", read("Person", "p2"))).ready());
     }
 
     #[test]
     fn edge_the_first_reply_stands_when_the_lineage_and_the_key_both_offer() {
-        let reads = SharedReads::default();
-        let leg = reads.own("w1");
-        let _in = leg.enter();
-        reads.offer_reply(&reply("w1"));
-        reads.offer_reply(&reply("w1"));
-        assert!(leg.take_reply().is_some_and(|outcomes| outcomes.len() == 1));
+        let calls = StoreCalls::default();
+        let leg = calls.own(&ask("w1", read("Person", "p1")));
+        calls.offer(&reply("w1"));
+        calls.land("w1", &DispatchOutcomes::default());
+        calls.offer(&reply("w1"));
+        assert!(one_reply(&leg));
     }
 
     #[test]
     fn a_write_never_shares() {
-        let reads = SharedReads::default();
-        let _first = reads.wait_for(&ask("w1", write("Project")));
-        assert_eq!(
-            reads.wait_for(&ask("w2", write("Project"))).shared_key(),
-            None
-        );
+        let calls = StoreCalls::default();
+        let first = calls.call_for(&ask("w1", write("Project")));
+        calls.book("w1", "w");
+        calls.park(&first);
+        assert!(!calls.call_for(&ask("w2", write("Project"))).follows());
+    }
+
+    #[test]
+    fn a_read_whose_leader_is_still_running_its_driver_leads_its_own() {
+        let calls = StoreCalls::default();
+        let _running = calls.call_for(&ask("s1", read("Project", "p1")));
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1"))).follows());
+    }
+
+    #[test]
+    fn a_call_parked_with_no_booked_work_ends_at_once_with_no_reply() {
+        let calls = StoreCalls::default();
+        let call = calls.call_for(&ask("s1", read("Project", "p1")));
+        calls.park(&call);
+        assert_eq!(call.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
+        assert_eq!(calls.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn a_parked_call_ends_with_no_reply_once_its_last_booked_work_is_answered() {
+        let calls = StoreCalls::default();
+        let call = calls.call_for(&ask("s1", read("Project", "p1")));
+        calls.book("s1", "k1");
+        calls.book("s1", "k2");
+        calls.park(&call);
+        drop(calls.booked("s1", "k1"));
+        assert!(!call.ready());
+        drop(calls.booked("s1", "k2"));
+        assert_eq!(call.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
+    }
+
+    #[test]
+    fn control_work_booked_again_under_the_same_key_while_its_completion_runs_keeps_the_call_open() {
+        let calls = StoreCalls::default();
+        let call = calls.call_for(&ask("s1", read("Project", "p1")));
+        calls.book("s1", "read");
+        calls.park(&call);
+        let running = calls.booked("s1", "read");
+        calls.book("s1", "read");
+        drop(running);
+        assert!(!call.ready());
+    }
+
+    #[test]
+    fn control_a_call_whose_work_is_answered_before_it_parks_waits_for_the_park() {
+        let calls = StoreCalls::default();
+        let call = calls.call_for(&ask("s1", read("Project", "p1")));
+        calls.book("s1", "k1");
+        drop(calls.booked("s1", "k1"));
+        assert!(!call.ready());
+        calls.park(&call);
+        assert_eq!(call.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
+    }
+
+    #[test]
+    fn a_driver_registered_again_ends_its_open_calls_naming_each_ask() {
+        let calls = StoreCalls::default();
+        let lead = parked_read(&calls, "s1", "Project", "p1");
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")));
+        calls.end_driven_by(&["Rows".to_string()]);
+        for call in [&lead, &follow] {
+            let ended = call.reply().expect("the call ended").expect_err("with no reply");
+            assert!(ended.contains("store driver Rows") && ended.contains("s1"), "{ended}");
+        }
+        assert_eq!((calls.in_flight_count(), calls.booking_count()), (0, 0));
+    }
+
+    #[test]
+    fn control_another_drivers_registration_leaves_the_call_open() {
+        let calls = StoreCalls::default();
+        let lead = parked_read(&calls, "s1", "Project", "p1");
+        calls.end_driven_by(&["Other".to_string()]);
+        assert!(!lead.ready());
+        assert_eq!((calls.in_flight_count(), calls.booking_count()), (1, 1));
+    }
+
+    #[test]
+    fn a_table_dropped_with_callers_waiting_ends_them() {
+        let calls = StoreCalls::default();
+        let lead = parked_read(&calls, "s1", "Project", "p1");
+        drop(calls);
+        assert!(lead.reply().is_some_and(|reply| reply.is_err_and(|ended| ended.contains("store driver Rows"))));
+    }
+
+    #[test]
+    fn every_path_that_ends_a_call_leaves_no_call_and_no_booking() {
+        let calls = StoreCalls::default();
+        let replied = parked_read(&calls, "s1", "Project", "p1");
+        calls.land("s1", &DispatchOutcomes::default());
+        let settled = parked_read(&calls, "s2", "Project", "p2");
+        drop(calls.booked("s2", "w-s2"));
+        let failed = calls.call_for(&ask("s3", read("Project", "p3")));
+        calls.book("s3", "w-s3");
+        calls.land("s3", &DispatchOutcomes::default());
+        let ended = parked_read(&calls, "s4", "Project", "p4");
+        calls.end_driven_by(&["Rows".to_string()]);
+        assert!([&replied, &settled, &failed, &ended].iter().all(|call| call.ready()));
+        assert_eq!((calls.in_flight_count(), calls.booking_count()), (0, 0));
+        assert_eq!(calls.oldest_age_ms(), 0);
+    }
+
+    #[test]
+    fn a_caller_that_gives_up_ends_only_its_own_call() {
+        let calls = StoreCalls::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")));
+        follow.give_up();
+        assert!(follow.ready());
+        assert_eq!(calls.in_flight_count(), 1);
+    }
+
+    fn counting_wake(woken: &Arc<std::sync::atomic::AtomicUsize>) -> Wake {
+        let woken = Arc::clone(woken);
+        Box::new(move || {
+            woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+
+    // P5-4: an asker parked on its call is woken exactly once, by the reply that lands, on every path that ends a call.
+    #[test]
+    fn a_parked_asker_is_woken_once_by_whatever_ends_its_call() {
+        for path in ["reply", "settled", "registered", "dropped"] {
+            let calls = StoreCalls::default();
+            let call = parked_read(&calls, "s1", "Project", "p1");
+            let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            call.when_ready(counting_wake(&woken));
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0, "{path}");
+            match path {
+                "reply" => calls.land("s1", &DispatchOutcomes::default()),
+                "settled" => drop(calls.booked("s1", "w-s1")),
+                "registered" => calls.end_driven_by(&["Rows".to_string()]),
+                _ => drop(calls),
+            }
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1, "{path}");
+            call.give_up();
+            assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1, "a second fill woke the asker again ({path})");
+        }
+    }
+
+    // Control: a wake registered after the reply landed runs at once.
+    #[test]
+    fn control_a_wake_registered_after_the_reply_runs_at_once() {
+        let calls = StoreCalls::default();
+        let call = parked_read(&calls, "s1", "Project", "p1");
+        calls.land("s1", &DispatchOutcomes::default());
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        call.when_ready(counting_wake(&woken));
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Calls on a clock the test moves, starting at `start` ms.
+    fn clocked_calls(start: u64) -> (StoreCalls, Arc<std::sync::atomic::AtomicU64>) {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        let read = Arc::clone(&now);
+        let clock: DispatchClock = Arc::new(move || read.load(std::sync::atomic::Ordering::SeqCst) as f64);
+        (StoreCalls::clocked(Some(clock)), now)
+    }
+
+    fn set(now: &std::sync::atomic::AtomicU64, ms: u64) {
+        now.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn an_open_calls_age_grows_with_the_kernel_clock_and_is_zero_once_it_ends_by_each_path() {
+        for path in ["reply", "settled", "registered"] {
+            let (calls, now) = clocked_calls(1_000);
+            let _call = parked_read(&calls, "s1", "Project", "p1");
+            assert_eq!(calls.oldest_age_ms(), 0, "{path}");
+            set(&now, 1_250);
+            assert_eq!(calls.oldest_age_ms(), 250, "{path}");
+            set(&now, 1_700);
+            assert_eq!(calls.oldest_age_ms(), 700, "{path}");
+            match path {
+                "reply" => calls.land("s1", &DispatchOutcomes::default()),
+                "settled" => drop(calls.booked("s1", "w-s1")),
+                _ => calls.end_driven_by(&["Rows".to_string()]),
+            }
+            assert_eq!(calls.oldest_age_ms(), 0, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_oldest_of_several_open_calls_is_reported() {
+        let (calls, now) = clocked_calls(1_000);
+        let _first = parked_read(&calls, "s1", "Project", "p1");
+        set(&now, 1_300);
+        let _second = parked_read(&calls, "s2", "Project", "p2");
+        set(&now, 1_600);
+        assert_eq!(calls.oldest_age_ms(), 600);
+        calls.land("s1", &DispatchOutcomes::default());
+        assert_eq!(calls.oldest_age_ms(), 300);
+    }
+
+    #[test]
+    fn a_follower_reads_the_age_of_the_call_it_joined() {
+        let (calls, now) = clocked_calls(1_000);
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        set(&now, 1_400);
+        let _follow = calls.call_for(&ask("s2", read("Project", "p1")));
+        assert_eq!(calls.oldest_age_ms(), 400);
+    }
+
+    #[test]
+    fn a_call_open_past_the_report_age_is_reported_once_and_stays_open() {
+        let (calls, now) = clocked_calls(0);
+        let call = parked_read(&calls, "s1", "Project", "p1");
+        set(&now, OPEN_CALL_REPORT_MS as u64 - 1);
+        calls.oldest_age_ms();
+        assert!(!calls.0.lock()[0].reported);
+        set(&now, OPEN_CALL_REPORT_MS as u64);
+        assert_eq!(calls.oldest_age_ms(), OPEN_CALL_REPORT_MS as usize);
+        assert!(calls.0.lock()[0].reported);
+        assert!(!call.ready(), "a report ends nothing");
+        assert_eq!((calls.in_flight_count(), calls.booking_count()), (1, 1));
+    }
+
+    #[test]
+    fn control_with_no_call_open_the_oldest_age_is_zero() {
+        let (calls, now) = clocked_calls(1_000);
+        set(&now, 90_000);
+        assert_eq!(calls.oldest_age_ms(), 0);
     }
 }

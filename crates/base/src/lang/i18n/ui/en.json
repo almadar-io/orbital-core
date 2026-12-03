@@ -242,6 +242,8 @@
   "filterGroup.allOf": "All {{label}}",
   "filterGroup.activeCount": "{{count}} active",
   "filterGroup.remove": "Remove filter {{label}}: {{value}}",
+  "filterGroup.moreFilters": "More filters",
+  "filterGroup.anyTime": "Any time",
   "debug.guardEvaluationsHint": "Guard evaluations will appear when transitions or ticks with guards execute",
   "debug.expression": "Expression",
   "debug.inputs": "Inputs",
@@ -1292,6 +1294,8 @@
   "agentActivity.toolFailed": "{{tool}} — failed",
   "aria.annotatedMedia": "Media to review",
   "aria.annotatedTimeline": "Comment timeline",
+  "aria.selectComment": "Select comment {{n}}",
+  "form.timePlaceholder": "HH:MM",
   "dataList.replyOne": "1 reply",
   "dataList.replyOther": "{{count}} replies"
 }

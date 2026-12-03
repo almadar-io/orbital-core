@@ -17,7 +17,7 @@ impl IoPort {
                 "a write batch cannot mix [runtime] rows, which live in the kernel, with rows of a host store".to_string(),
             ));
         }
-        if self.direct() {
+        if !self.in_step() {
             return Some(
                 self.memory
                     .write_batch(batch)
@@ -26,7 +26,7 @@ impl IoPort {
         }
         Some(match self.ask(|| IoRequest::WriteRows { batch: batch.clone() }) {
             Asked::Answer(IoAnswer::Wrote(outcomes)) => outcomes,
-            Asked::Direct | Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
+            Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         })
     }
 
@@ -70,7 +70,7 @@ impl IoPort {
                 Asked::Answer(IoAnswer::Committed(Ok(true))) => return Ok(outcomes),
                 Asked::Answer(IoAnswer::Committed(Ok(false))) => continue,
                 Asked::Answer(IoAnswer::Committed(Err(error))) => return Err(error),
-                Asked::Direct | Asked::Answer(_) | Asked::Withheld => return Err(self.withheld_error()),
+                Asked::Answer(_) | Asked::Withheld => return Err(self.withheld_error()),
             }
         }
         Err("the rows kept changing".to_string())
@@ -79,7 +79,11 @@ impl IoPort {
     /// Send `batch` as one `WriteRows` when the host declared capabilities covering every op; `None` when it
     /// did not (or declined) and nothing was written.
     pub(super) fn push_writes(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
-        let commits = {
+        let source_writes = self.kernel_answers() && {
+            let declared = self.write_capabilities.read();
+            batch.ops.iter().all(|op| !declared.contains_key(op.entity_type()))
+        };
+        let commits = !source_writes && {
             let declared = self.write_capabilities.read();
             !batch.ops.is_empty()
                 && batch.ops.iter().all(|op| declared.get(op.entity_type()).and_then(|c| c.commit_rows) == Some(true))
@@ -91,7 +95,7 @@ impl IoPort {
             .ops
             .iter()
             .any(|op| matches!(op, RowWriteOp::Rekey { .. }));
-        {
+        if !source_writes {
             let declared = self.write_capabilities.read();
             for op in batch
                 .ops
@@ -149,10 +153,6 @@ impl IoPort {
         match self.ask(|| IoRequest::WriteRows {
             batch: batch.clone(),
         }) {
-            Asked::Direct => self
-                .source
-                .write_batch(batch)
-                .or_else(|| rekey.then(|| Err("rekey is unsupported by this store".to_string()))),
             Asked::Answer(IoAnswer::Wrote(outcomes)) => {
                 for op in &batch.ops {
                     self.forget_reads(op.entity_type());
@@ -213,20 +213,16 @@ impl ServiceHandler for IoPort {
             args: args.clone(),
             key: key.map(|key| self.host_key(key)),
             caller: caller.cloned(),
-            site: self.site.lock().clone(),
+            site: self.scratch().site.lock().clone(),
         }) {
-            Asked::Direct => match &self.service {
-                Some(handler) => handler.call(service, method, args, key, caller),
-                None => Err("no service handler configured".to_string()),
-            },
             Asked::Answer(IoAnswer::Service(out)) => out,
             Asked::Answer(IoAnswer::ServiceCancelled) => {
-                *self.verdict.lock() = Some(CallVerdict::Cancelled);
+                *self.scratch().verdict.lock() = Some(CallVerdict::Cancelled);
                 Err(CALL_CANCELLED.to_string())
             }
             Asked::Answer(IoAnswer::ServiceDeferred) => {
-                *self.verdict.lock() = Some(CallVerdict::Deferred);
-                *self.deferred_call.lock() = Some(DeferredCall {
+                *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
+                *self.scratch().deferred_call.lock() = Some(DeferredCall {
                     operator: "call-service".to_string(),
                     args: vec![Value::string(service.to_string()), Value::string(method.to_string()), args.clone()],
                 });
@@ -244,20 +240,19 @@ impl ServiceHandler for IoPort {
         match self.ask(|| IoRequest::CancelCall {
             key: host_key.clone(),
         }) {
-            Asked::Direct => match &self.service {
-                Some(handler) => handler.cancel(key),
-                None => Err("no service handler configured".to_string()),
-            },
             Asked::Answer(IoAnswer::Cancelled(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
+    }
+
+    fn in_step(&self, step: &dyn StepLedgerRef) -> Option<Arc<dyn ServiceHandler>> {
+        Some(Arc::new(self.view(Some(Self::step_of(step)?))))
     }
 }
 
 impl IoPort {
     pub(crate) fn page_facts(&self, fields: &[PageFactField]) -> Result<PageFacts, String> {
         match self.ask(|| IoRequest::PageFacts { fields: fields.to_vec() }) {
-            Asked::Direct => Err(NO_PAGE_FACTS_HOST.to_string()),
             Asked::Answer(IoAnswer::PageFacts(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -270,10 +265,9 @@ impl IoPort {
             schema: schema.to_string(),
             key: key.map(|key| self.host_key(key)),
         }) {
-            Asked::Direct => Err(ModelFailure::new(ModelFailureKind::Unconfigured, NO_PROMPT_HOST)),
             Asked::Answer(IoAnswer::Prompt(out)) => out,
             Asked::Answer(IoAnswer::ServiceCancelled) => {
-                *self.verdict.lock() = Some(CallVerdict::Cancelled);
+                *self.scratch().verdict.lock() = Some(CallVerdict::Cancelled);
                 Err(ModelFailure::new(ModelFailureKind::Failed, CALL_CANCELLED))
             }
             Asked::Answer(_) | Asked::Withheld => Err(ModelFailure::new(ModelFailureKind::Failed, self.withheld_error())),
@@ -283,23 +277,22 @@ impl IoPort {
     /// One `browser/embed` ask, as [`Self::prompt`].
     pub(crate) fn embed(&self, texts: &[String], key: Option<&str>) -> Result<Vec<Vec<f64>>, ModelFailure> {
         match self.ask(|| IoRequest::Embed { texts: texts.to_vec(), key: key.map(|key| self.host_key(key)) }) {
-            Asked::Direct => Err(ModelFailure::new(ModelFailureKind::Unconfigured, NO_EMBED_HOST)),
             Asked::Answer(IoAnswer::Embed(out)) => out,
             Asked::Answer(IoAnswer::ServiceCancelled) => {
-                *self.verdict.lock() = Some(CallVerdict::Cancelled);
+                *self.scratch().verdict.lock() = Some(CallVerdict::Cancelled);
                 Err(ModelFailure::new(ModelFailureKind::Failed, CALL_CANCELLED))
             }
             Asked::Answer(_) | Asked::Withheld => Err(ModelFailure::new(ModelFailureKind::Failed, self.withheld_error())),
         }
     }
 
+    #[cfg(test)]
     /// One raw `browser/tab-*` ask. A host that answers it cancelled records the verdict for the kernel's route.
     pub(crate) fn tab(&self, ask: &TabAsk, key: Option<&str>) -> Result<Value, TabFailure> {
         match self.ask(|| IoRequest::Tab { ask: ask.clone(), key: key.map(|key| self.host_key(key)) }) {
-            Asked::Direct => Err(TabFailure::new(TabFailureKind::Unavailable, NO_TAB_HOST)),
             Asked::Answer(IoAnswer::Tab(out)) => out,
             Asked::Answer(IoAnswer::ServiceCancelled) => {
-                *self.verdict.lock() = Some(CallVerdict::Cancelled);
+                *self.scratch().verdict.lock() = Some(CallVerdict::Cancelled);
                 Err(TabFailure::new(TabFailureKind::Failed, CALL_CANCELLED))
             }
             Asked::Answer(_) | Asked::Withheld => Err(TabFailure::new(TabFailureKind::Failed, self.withheld_error())),
@@ -311,12 +304,12 @@ impl IoPort {
             name: name.to_string(),
             principal: principal.map(str::to_string),
         }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::Secret(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn store_secret(
         &self,
         name: &str,
@@ -330,19 +323,18 @@ impl IoPort {
             ttl_ms,
             principal: principal.map(str::to_string),
         }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::SecretSet(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rotate_secret(&self, name: &str, value: &str, principal: Option<&str>) -> Result<(), String> {
         match self.ask(|| IoRequest::SecretRotate {
             name: name.to_string(),
             value: Secret::new(value.to_string()),
             principal: principal.map(str::to_string),
         }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::SecretRotate(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -360,13 +352,6 @@ impl IoPort {
             orbital: orbital.map(str::to_string),
         };
         let answer = match self.ask(request) {
-            Asked::Direct => {
-                let direct = self.direct_os.read().clone();
-                match direct.and_then(|direct| direct.ask(request(), self.site.lock().clone())) {
-                    Some(answer) => answer,
-                    None => return Err(OsError::new(OsErrorKind::Unsupported, NO_PORT_HOST)),
-                }
-            }
             Asked::Answer(answer) => answer,
             Asked::Withheld => return Err(OsError::new(OsErrorKind::Io, self.withheld_error())),
         };
@@ -375,12 +360,12 @@ impl IoPort {
                 .map(Secret::into_inner)
                 .and_then(|answer| orbital_core_base::os::answer_with_declared_bytes(op, answer)),
             IoAnswer::ServiceDeferred => {
-                *self.verdict.lock() = Some(CallVerdict::Deferred);
-                *self.deferred_call.lock() = Some(DeferredCall { operator: op.name().to_string(), args: args.to_vec() });
+                *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
+                *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: op.name().to_string(), args: args.to_vec() });
                 Ok(Value::Null)
             }
             IoAnswer::ServiceCancelled => {
-                *self.verdict.lock() = Some(CallVerdict::Cancelled);
+                *self.scratch().verdict.lock() = Some(CallVerdict::Cancelled);
                 Err(OsError::new(OsErrorKind::Closed, CALL_CANCELLED))
             }
             _ => Err(OsError::new(OsErrorKind::Io, self.withheld_error())),
@@ -388,23 +373,23 @@ impl IoPort {
     }
 
     pub(crate) fn peek_call_verdict(&self) -> Option<CallVerdict> {
-        *self.verdict.lock()
+        *self.scratch().verdict.lock()
     }
 
     pub(crate) fn os_site(&self, op: OsOp, key: Option<&str>) -> Option<CallSite> {
-        let site = self.site.lock().clone()?;
+        let site = self.scratch().site.lock().clone()?;
         let routed = site.emit.success.is_some() || site.emit.failure.is_some();
         ((op.is_stream() && (op != OsOp::StdinRead || key.is_some()))
             || (op.defers_completion() && key.is_some() && routed))
             .then_some(site)
     }
 
+    #[cfg(test)]
     pub(crate) fn clock(&self) -> Result<i64, String> {
         if let Some(clock) = &self.clock {
             return Ok(clock() as i64);
         }
         match self.ask(|| IoRequest::Clock) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::Clock(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -412,7 +397,6 @@ impl IoPort {
 
     pub(crate) fn random(&self, bytes: u32) -> Result<Vec<u8>, String> {
         match self.ask(|| IoRequest::Random { bytes }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::Random(out)) => out.map(Secret::into_inner),
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -423,7 +407,6 @@ impl IoPort {
             name: name.to_string(),
             principal: principal.map(str::to_string),
         }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialStatus(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -434,7 +417,6 @@ impl IoPort {
             name: name.to_string(),
             principal: principal.map(str::to_string),
         }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialForget(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -444,9 +426,8 @@ impl IoPort {
         &self,
         grant: crate::credential_admin::CredentialGrant,
     ) -> Result<crate::credential_admin::CredentialStanding, crate::credential_admin::ConnectFailure> {
-        use crate::credential_admin::{ConnectFailure, ConnectFailureKind, NO_CONNECT};
+        use crate::credential_admin::{ConnectFailure, ConnectFailureKind};
         match self.ask(|| IoRequest::CredentialConnect { grant: Box::new(grant) }) {
-            Asked::Direct => Err(ConnectFailure::new(ConnectFailureKind::Unavailable, NO_CONNECT)),
             Asked::Answer(IoAnswer::CredentialConnect(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(ConnectFailure::new(ConnectFailureKind::Malformed, self.withheld_error())),
         }
@@ -454,7 +435,6 @@ impl IoPort {
 
     pub(crate) fn credential_store_list(&self) -> Result<Option<StoreListing>, String> {
         match self.ask(|| IoRequest::CredentialStoreList) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialStoreList(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -462,16 +442,7 @@ impl IoPort {
 
     pub(crate) fn credential_env_tails(&self, names: &[String]) -> Result<crate::credential_admin::EnvTails, String> {
         match self.ask(|| IoRequest::CredentialEnvTails { names: names.to_vec() }) {
-            Asked::Direct => Ok(crate::credential_admin::EnvTails::Unsupported),
             Asked::Answer(IoAnswer::CredentialEnvTails(out)) => out,
-            Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
-        }
-    }
-
-    pub(crate) fn credential_store_read(&self, name: &str) -> Result<Option<String>, String> {
-        match self.ask(|| IoRequest::CredentialStoreRead { name: name.to_string() }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
-            Asked::Answer(IoAnswer::CredentialStoreRead(out)) => out.map(|value| value.map(Secret::into_inner)),
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
     }
@@ -482,7 +453,6 @@ impl IoPort {
             name: name.to_string(),
             value: Secret::new(value.to_string()),
         }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialStoreWrite(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -490,7 +460,6 @@ impl IoPort {
 
     pub(crate) fn credential_store_remove(&self, name: &str) -> Result<bool, String> {
         match self.ask(|| IoRequest::CredentialStoreRemove { name: name.to_string() }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialStoreRemove(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -498,7 +467,6 @@ impl IoPort {
 
     pub(crate) fn credential_store_rotate(&self) -> Result<RotateCounts, String> {
         match self.ask(|| IoRequest::CredentialStoreRotate) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialStoreRotate(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -506,7 +474,6 @@ impl IoPort {
 
     pub(crate) fn credential_mode_read(&self) -> Result<Option<String>, String> {
         match self.ask(|| IoRequest::CredentialModeRead) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialModeRead(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -514,7 +481,6 @@ impl IoPort {
 
     pub(crate) fn credential_mode_write(&self, mode: &str) -> Result<String, String> {
         match self.ask(|| IoRequest::CredentialModeWrite { mode: mode.to_string() }) {
-            Asked::Direct => Err(NO_PORT_HOST.to_string()),
             Asked::Answer(IoAnswer::CredentialModeWrite(out)) => out,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         }
@@ -525,24 +491,34 @@ impl IoPort {
         matches!(self.substrate_site(), (Some(_), Some(_)))
     }
 
-    /// A `program/open { path }` the host runs, journaled: keyed with a declared route the host runs `work` off the lane
-    /// and the open's answer arrives as a keyed event of the call site's routes, `Ok(None)`; unkeyed the host answers it
-    /// in place, `Ok(Some(answer))`.
-    pub(crate) fn guest_open(&self, work: GuestOpenWork, call: Vec<Value>) -> Result<Option<Value>, SubstrateFailure> {
-        let (key, site) = match self.substrate_site() {
+    /// Guest work `op` the host runs, journaled: keyed with a declared route the host runs `work` off the dispatch and its
+    /// answer arrives as a keyed event of the call site's routes, `Ok(None)`; unkeyed the host answers it in place,
+    /// `Ok(Some(answer))`.
+    pub(crate) fn guest_work(&self, op: &'static str, work: GuestWorkOnce, call: Vec<Value>) -> Result<Option<Value>, SubstrateFailure> {
+        let (key, site) = self.substrate_site();
+        self.guest_work_at(op, work, call, key, site)
+    }
+
+    /// The routed call site of the `os/*` call in hand, when its declared route names a success or failure event.
+    pub(crate) fn routed_os_site(&self) -> Option<CallSite> {
+        self.scratch().site.lock().clone().filter(|site| site.emit.success.is_some() || site.emit.failure.is_some())
+    }
+
+    /// [`Self::guest_work`] keyed by `key` (an `os/*` call's own host key) at `site`; either missing, it is unkeyed.
+    pub(crate) fn guest_work_at(&self, op: &'static str, work: GuestWorkOnce, call: Vec<Value>, key: Option<String>, site: Option<CallSite>) -> Result<Option<Value>, SubstrateFailure> {
+        let (key, site) = match (key, site) {
             (Some(key), Some(site)) => (Some(key), Some(site)),
             _ => (None, None),
         };
         let keyed = key.is_some();
-        match self.ask(|| IoRequest::GuestOpen { work, key, site }) {
+        match self.ask(|| IoRequest::GuestWork { op, work, key, site }) {
             Asked::Answer(IoAnswer::ServiceDeferred) if keyed => {
-                *self.verdict.lock() = Some(CallVerdict::Deferred);
-                *self.deferred_call.lock() = Some(DeferredCall { operator: "program/open".to_string(), args: call });
+                *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
+                *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: op.to_string(), args: call });
                 Ok(None)
             }
             Asked::Answer(IoAnswer::Substrate(Ok(answer))) if !keyed => Ok(Some(answer)),
             Asked::Answer(IoAnswer::Substrate(Err(failure))) => Err(failure),
-            Asked::Direct => Err(crate::agent_ports::guest_failure(OsErrorKind::Unsupported, NO_PORT_HOST)),
             Asked::Answer(_) | Asked::Withheld => Err(SubstrateFailure {
                 message: self.withheld_error(),
                 errors: Vec::new(),
@@ -571,15 +547,14 @@ impl IoPort {
             _ => (None, None),
         };
         let keyed = key.is_some();
-        match self.ask(|| IoRequest::Guest { guest, kernel, targets, event, payload, row, grants, leg, key, site, reply }) {
+        match self.ask(|| IoRequest::Guest { guest, kernel: Box::new(kernel), targets, event, payload, row, grants: Box::new(grants), leg, key, site, reply }) {
             Asked::Answer(IoAnswer::ServiceDeferred) if keyed => {
-                *self.verdict.lock() = Some(CallVerdict::Deferred);
-                *self.deferred_call.lock() = Some(DeferredCall { operator: "program/dispatch".to_string(), args: call });
+                *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
+                *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: "program/dispatch".to_string(), args: call });
                 Ok(None)
             }
             Asked::Answer(IoAnswer::Substrate(Ok(answer))) if !keyed => Ok(Some(answer)),
             Asked::Answer(IoAnswer::Substrate(Err(failure))) => Err(failure),
-            Asked::Direct => Err(crate::agent_ports::guest_failure(OsErrorKind::Unsupported, NO_PORT_HOST)),
             Asked::Answer(_) | Asked::Withheld => Err(SubstrateFailure {
                 message: self.withheld_error(),
                 errors: Vec::new(),
@@ -596,7 +571,7 @@ impl IoPort {
             site,
         }) {
             Asked::Answer(IoAnswer::Deliver(out)) => DeliverAsk::Answered(out),
-            Asked::Direct | Asked::Answer(_) => DeliverAsk::Answered(Err(DeliverRefusal {
+            Asked::Answer(_) => DeliverAsk::Answered(Err(DeliverRefusal {
                 kind: DeliverRefusalKind::Down,
                 id: envelope.id.clone(),
             })),
@@ -621,15 +596,12 @@ impl SubstrateHandler for IoPort {
             args: args.to_vec(),
             key,
             site,
+            asker: self.asker(),
         }) {
-            Asked::Direct => match &self.substrate {
-                Some(handler) => handler.run(op, args),
-                None => Err(crate::agent_ports::no_host_failure(format!("no substrate host configured for {op}"))),
-            },
             Asked::Answer(IoAnswer::Substrate(out)) => out,
             Asked::Answer(IoAnswer::ServiceDeferred) => {
-                *self.verdict.lock() = Some(CallVerdict::Deferred);
-                *self.deferred_call.lock() = Some(DeferredCall { operator: op.to_string(), args: args.to_vec() });
+                *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
+                *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: op.to_string(), args: args.to_vec() });
                 Ok(Value::Null)
             }
             Asked::Answer(_) | Asked::Withheld => Err(SubstrateFailure {
@@ -637,5 +609,9 @@ impl SubstrateHandler for IoPort {
                 errors: Vec::new(),
             }),
         }
+    }
+
+    fn in_step(&self, step: &dyn StepLedgerRef) -> Option<Arc<dyn SubstrateHandler>> {
+        Some(Arc::new(self.view(Some(Self::step_of(step)?))))
     }
 }

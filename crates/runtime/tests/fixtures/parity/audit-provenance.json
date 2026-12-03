@@ -72,6 +72,7 @@
               {
                 "name": "before",
                 "type": "object",
+                "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                 "default": {},
                 "description": "The state of the entity prior to the modification.",
                 "synonyms": "previous, original, old value"
@@ -79,6 +80,7 @@
               {
                 "name": "after",
                 "type": "object",
+                "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                 "default": {},
                 "description": "The state of the entity after a modification.",
                 "synonyms": "new, updated, post, subsequent"
@@ -676,6 +678,7 @@
                 {
                   "name": "before",
                   "type": "object",
+                  "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                   "default": {},
                   "description": "The state of the entity prior to the modification.",
                   "synonyms": "previous, original, old value"
@@ -683,6 +686,7 @@
                 {
                   "name": "after",
                   "type": "object",
+                  "properties": { "id": { "type": "string" }, "name": { "type": "string" } },
                   "default": {},
                   "description": "The state of the entity after a modification.",
                   "synonyms": "new, updated, post, subsequent"

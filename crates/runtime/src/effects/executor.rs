@@ -8,12 +8,12 @@ use orbital_core_base::bus_event::ServerEffectCode;
 use orbital_core_base::runs_on::{runs_on, RunsOn};
 use orbital_core_base::effect_types::{call_key_text, Effect, EffectResult, FetchDeliver, LogLevel, PersistOperation, RuntimeEnvironment};
 use orbital_core_base::value::ValueMap;
-use orbital_core_eval::evaluator::context::BindingContext;
+use orbital_core_eval::evaluator::context::{BindingContext, StepLedgerRef};
 use orbital_core_eval::evaluator::Evaluator;
 use orbital_core_base::value::Value;
 use orbital_core_base::events::types::Event;
 use orbital_core_base::events::bus::SharedEventBus;
-use crate::entity_access::{apply_derived, changed_fields, changes_only_server_fields, check_field_updates, check_mutation_access, missing_required_fields, scope_fetched_rows, EntityAccessTable};
+use crate::entity_access::{scope_fetched_rows, EntityAccessTable};
 use crate::row_query::{compare_rows, compile_predicate, default_row_order, lower_object_filter, PredicateRole, RowWriteBatch, RowWriteFailureMode, RowWriteOp, RowWriteOutcome};
 use orbital_core_base::row_set::{nearest_rows, RowDirection, RowNearest, RowOrder, RowPredicate, RowSetRef, RowTotalMode};
 use orbital_core_base::schema::sexpr::SExpression;
@@ -57,6 +57,11 @@ pub trait PersistenceHandler: Send + Sync {
     /// Whether the step in flight is awaiting host I/O (a replay divergence is not): an `Err` it just returned is "no answer yet", not a failure.
     fn suspended(&self) -> bool {
         false
+    }
+    /// This handler as the step `step` names it sees the host: the handler an effect of that step runs through. `None`
+    /// when the handler asks the host for nothing.
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
+        None
     }
 }
 
@@ -158,6 +163,10 @@ pub trait FetchHandler: Send + Sync {
     fn suspended(&self) -> bool {
         false
     }
+    /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn FetchHandler>> {
+        None
+    }
 }
 
 /// A fetch's rows after `@read`, `filter:`, offset and limit, with `total` counted
@@ -215,6 +224,11 @@ pub trait ServiceHandler: Send + Sync {
     /// Abort the in-flight call started with `key`. A call that already
     /// finished (or never started) is not an error.
     fn cancel(&self, key: &str) -> Result<(), String>;
+
+    /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn ServiceHandler>> {
+        None
+    }
 }
 
 /// A substrate operator's failure: the message, plus any structured issues (a program's
@@ -232,11 +246,21 @@ pub trait SubstrateHandler: Send + Sync {
     /// Run one op with its positional arguments (the trailing `{ emit }` already split off).
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure>;
 
+    /// [`Self::run`] for the step `asker` names: a host that answers by stepping the kernel again steps as it.
+    fn run_as(&self, _asker: &crate::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+        self.run(op, args)
+    }
+
     /// The resolved program at the absolute `path`, and each lazy program it resolved under the file (`orbRef`) its
     /// lazy page names: what `program/open { path }` opens, typed, so a host builds no value of the program between
     /// the file and the kernel. A handler that reads no programs refuses.
     fn resolved_program(&self, path: &str) -> Result<(orbital_core_base::schema::OrbitalSchema, HashMap<String, orbital_core_base::schema::OrbitalSchema>), SubstrateFailure> {
         Err(SubstrateFailure { message: format!("program/open: this host's program port reads no program, so not {path}"), errors: Vec::new() })
+    }
+
+    /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn SubstrateHandler>> {
+        None
     }
 }
 
@@ -296,6 +320,7 @@ pub trait EffectDelegate: Send + Sync {
 
 
 /// Effect executor with environment-aware routing
+#[derive(Clone)]
 pub struct EffectExecutor {
     /// Current runtime environment
     environment: RuntimeEnvironment,
@@ -378,7 +403,6 @@ mod persist_types;
 use in_memory::*;
 use persist_types::*;
 pub use in_memory::InMemoryPersistence;
-pub(crate) use persist::{ProgramStepScope, SeedWriteScope};
 pub(crate) use persist_types::page_ordered_rows;
 
 #[cfg(test)]

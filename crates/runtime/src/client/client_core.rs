@@ -15,7 +15,7 @@ use orbital_core_base::json_value::from_json_value;
 use std::prelude::v1::*;
 
 use crate::client::client_kernel::{BegunDispatch, BegunFrame, BegunMount, ClientKernel};
-use crate::client::helpers::{format_value, get_string, SlotContent};
+use crate::client::helpers::{get_string, SlotContent};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use orbital_core_base::client_effect::{ClientEffect, HostAskCompletion};
@@ -56,7 +56,14 @@ pub struct PendingHostAsk {
 
 /// How a client host turns its answer to one of its kernel's asks into the asking trait's route event and payload
 /// (EXEC-DIST-13): base's one implementation, the same a guest relay returns through.
-pub use orbital_core_base::host_ask::{return_route as host_ask_route, RelayedAnswer as HostAskOutcome};
+pub use orbital_core_base::host_ask::RelayedAnswer as HostAskOutcome;
+
+/// The route event and payload a host's outcome fires: an `unprovided` outcome is worded from the kernel's one table
+/// and fires the failure route typed `unavailable`.
+pub fn host_ask_route(completion: &HostAskCompletion, outcome: &HostAskOutcome) -> Option<(String, Value)> {
+    let worded = outcome.refuse_unprovided(|op| crate::resumable::unprovided_message(op));
+    orbital_core_base::host_ask::return_route(completion, &worded)
+}
 
 /// A page mount whose trait failed to start (the web paints it as the `error-state` named by `TRAIT_MOUNT_ERROR_TESTID`).
 #[derive(Debug, Clone, PartialEq)]
@@ -841,6 +848,10 @@ impl ClientCore {
                     Ok(response) => self.process_response(&emitted.event, None, response),
                     Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
                 },
+                FeedItem::Origin(emitted) => match kernel.fold_origin_emit(emitted) {
+                    Ok(response) => self.process_response(&emitted.event, None, response),
+                    Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
+                },
             }
         }
         !items.is_empty()
@@ -921,19 +932,13 @@ impl ClientCore {
         }
     }
 
-    /// Move to the page whose path matches `path` (`:param` segments match any value), in this
-    /// orbital first, then any other, with its route params merged under `params` (explicit wins,
+    /// Move to the page whose path most specifically matches `path` across every orbital, with its route params merged under `params` (explicit wins,
     /// as the web router merges them); an unknown path keeps the page and says so.
     pub fn navigate_to(&mut self, path: &str, params: Option<&Value>) {
         if !self.load_lazy_route(path) {
             return;
         }
-        let most_specific = |idx: usize| {
-            let paths: Vec<String> = route_pages_of(&self.schema, idx).map(|p| p.path.clone()).collect();
-            let best = orbital_core_base::route::best_path_match(path, paths.iter().map(String::as_str))?.to_string();
-            route_pages_of(&self.schema, idx).find(|p| p.path == best).and_then(|p| orbital_core_base::route::route_params(&p.path, path).map(|r| (idx, p.name.clone(), r)))
-        };
-        let found = most_specific(self.current_orbital_idx).or_else(|| (0..self.schema.orbitals.len()).find_map(most_specific));
+        let found = self.resolve_route(path);
         let Some((idx, page, mut route)) = found.or_else(|| self.not_found_target()) else {
             tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
             self.status_message = Some((format!("No page at {path}"), true));
@@ -955,13 +960,31 @@ impl ClientCore {
         self.enter_page(idx, Some(page), route);
     }
 
+    /// The page `path` opens and its route params (EXEC-ENDPOINT-3): the page the client kernel's circuit resolves, or,
+    /// for a core with no client kernel, the page the same `route::best_path_match` ranks first; `None` when no page matches.
+    fn resolve_route(&self, path: &str) -> Option<(usize, String, ValueMap)> {
+        let routes = || (0..self.schema.orbitals.len()).flat_map(|idx| route_pages_of(&self.schema, idx).map(move |page| (idx, page)));
+        let (idx, page) = match &self.client_kernel {
+            Some(kernel) => {
+                let circuit = kernel.page_circuit(path).ok().filter(|circuit| !circuit.not_found)?;
+                let name = circuit.page?;
+                routes().find(|(_, page)| page.name == name)?
+            }
+            None => {
+                let best = orbital_core_base::route::best_path_match(path, routes().map(|(_, page)| page.path.as_str()))?;
+                routes().find(|(_, page)| page.path == best)?
+            }
+        };
+        orbital_core_base::route::route_params(&page.path, path).map(|params| (idx, page.name.clone(), params))
+    }
+
     /// The viewer's locale follows the route, as the web's `LocaleRoot` does: the declared locale the path names, else
-    /// the first declared; a program that declares none keeps the kernel's default.
+    /// the session's own when declared, else the first declared; a program that declares none keeps the kernel's default.
     fn set_route_locale(&self, path: &str) {
         let (Some(kernel), Some(locales)) = (&self.client_kernel, self.schema.locales.as_ref()) else {
             return;
         };
-        if let Some(locale) = orbital_core_base::messages::locale_of_path(locales, path) {
+        if let Some(locale) = orbital_core_base::messages::viewer_locale_of_path(locales, path, kernel.effective_locale().as_deref()) {
             if let Err(error) = kernel.set_viewer_locale(Some(locale.to_string())) {
                 tracing::warn!(target: "almadar::client", path = %path, "route locale refused: {error}");
             }
@@ -1281,25 +1304,6 @@ impl ClientCore {
         // clobber the view the user is looking at).
         if let Some(new_state) = response.states.get(&active) {
             self.current_state = new_state.clone();
-        }
-
-        // Track the edited entity for form pre-population.
-        if event == "EDIT" || event == "VIEW" {
-            for (_entity_type, entities) in response.data.iter().flatten() {
-                if entities.len() == 1 {
-                    self.editing_entity = Some(entities[0].clone());
-                    if let Some(obj) = entities[0].as_object() {
-                        self.form_data.clear();
-                        for (key, value) in obj {
-                            self.form_data.insert(key.to_string(), format_value(value));
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        if event == "CANCEL" || event == "SAVE" || event == "INIT" {
-            self.editing_entity = None;
         }
 
         // Clear the non-`main` slots about to be re-rendered; `main` is per source (below).

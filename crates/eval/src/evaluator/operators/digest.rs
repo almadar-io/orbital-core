@@ -188,6 +188,7 @@ impl StrictOperator for HashPbkdf2Op {
         else {
             return Ok(Value::Null);
         };
+        crate::evaluator::steps::charge(u64::from(iterations).saturating_mul(u64::from(length).div_ceil(32)))?;
         let key = codec::pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations, length as usize);
         Ok(Value::bytes(key))
     }

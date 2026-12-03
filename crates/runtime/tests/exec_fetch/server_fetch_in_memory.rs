@@ -36,7 +36,7 @@ fn run_rows(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> Ve
             from_json_value(&json!({ "id": format!("t{i}"), "score": i })).unwrap();
         cache.write("Ticket", &format!("t{i}"), &row).unwrap();
     }
-    let out = k.dispatch("T", None, "LIST", Value::Null).unwrap();
+    let out = k.host_turn(None).dispatch("T", None, "LIST", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
@@ -100,7 +100,7 @@ fn missed_fetch(fetch_cfg: serde_json::Value) -> orbital_core_base::effect_types
     .unwrap();
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let out = k.dispatch("T", None, "OPEN", Value::Null).unwrap();
+    let out = k.host_turn(None).dispatch("T", None, "OPEN", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .find(|er| matches!(er.effect, orbital_core_base::effect_types::Effect::Fetch { .. }))
@@ -148,7 +148,7 @@ fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serd
         cache.write("Ticket", &id, &row).unwrap();
     }
     let payload: Value = from_json_value(&payload).unwrap();
-    let out = k.dispatch("T", None, "LIST", payload).unwrap();
+    let out = k.host_turn(None).dispatch("T", None, "LIST", payload).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
@@ -232,8 +232,8 @@ fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<Stri
         orbital_core_runtime::config::KernelConfig { runtime_rows_in_kernel: true, ..Default::default() },
     );
     k.register_schema(schema).unwrap();
-    k.dispatch("T", None, "SAVE", Value::Null).unwrap();
-    let out = k.dispatch("T", None, "LIST", Value::Null).unwrap();
+    k.host_turn(None).dispatch("T", None, "SAVE", Value::Null).unwrap();
+    let out = k.host_turn(None).dispatch("T", None, "LIST", Value::Null).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| er.return_value.as_ref()?.as_array().cloned())
@@ -272,7 +272,7 @@ fn fetch_completions(fetch_cfg: serde_json::Value, payload: serde_json::Value) -
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
     cache.write("Ticket", "t0", &from_json_value(&json!({ "id": "t0" })).unwrap()).unwrap();
-    let out = k.dispatch("T", None, "OPEN", from_json_value(&payload).unwrap()).unwrap();
+    let out = k.host_turn(None).dispatch("T", None, "OPEN", from_json_value(&payload).unwrap()).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .filter_map(|er| match &er.effect {
@@ -369,7 +369,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
         let id = row["id"].as_str().unwrap().to_string();
         cache.write("Chunk", &id, &from_json_value::<Value>(&row).unwrap()).unwrap();
     }
-    let out = k.dispatch("T", None, "LIST", Value::Null).unwrap();
+    let out = k.host_turn(None).dispatch("T", None, "LIST", Value::Null).unwrap();
     let ids = |out: &[(String, orbital_core_runtime::process_result::ProcessEventResult)]| {
         let mut ids: Vec<String> = out
             .iter()
@@ -384,7 +384,7 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
     assert_eq!(ids(&out), vec!["anon", "lesson"], "dispatch fetch");
     let reference: orbital_core_base::row_set::RowSetRef = from_json_value(&json!({ "entityType": "Chunk", "ids": ["lesson", "anon", "theirs", "orphan"], "total": 4, "query": {} }))
     .unwrap();
-    let page = k.resolve_rows(&reference).unwrap();
+    let page = k.host_turn(None).resolve_rows(&reference).unwrap();
     let mut resolved: Vec<String> = page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect();
     resolved.sort();
     assert_eq!(resolved, vec!["anon", "lesson"], "row-set resolve");

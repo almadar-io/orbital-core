@@ -19,11 +19,11 @@ impl EffectExecutor {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %entity_type, operation = ?operation, reason, "kernel.write.per-op");
             PersistPrep::Legacy
         };
-        if self.persistence.is_none() {
+        let Some(persistence) = self.persistence.as_ref() else {
             return PersistPrep::Legacy;
-        }
-        let scope = self.persist_scope(entity_type, operation);
-        let data = Self::with_declared_defaults(Self::with_stamps(Self::without_intrinsic(resolved_data, &scope.intrinsic), &scope.stamps, ctx.now_millis()), &scope.defaults);
+        };
+        let table = self.access_table();
+        let policies = table.get(entity_type);
         let refuse = |effect: Effect, e: String, code: Option<ServerEffectCode>| {
             let failed = EffectResult::failed(effect, &e);
             PersistPrep::Refused(Box::new(match code {
@@ -31,31 +31,28 @@ impl EffectExecutor {
                 None => failed,
             }))
         };
-        let data = match self.persistence.as_ref().map(|persistence| {
-            self.with_derived(persistence.as_ref(), operation, entity_type, data, id, &scope, ctx, view)
-        }) {
-            Some(Ok(data)) => data,
-            Some(Err(DerivedFault::Failed(message))) => {
-                return refuse(effect, message, Some(ServerEffectCode::DerivedFailed))
-            }
-            Some(Err(DerivedFault::Store(message))) => return refuse(effect, message, None),
-            None => return legacy("derived-unavailable"),
+        if operation == PersistOperation::Read {
+            return legacy("read");
+        }
+        let data = match self.plan_run_write(persistence.as_ref(), policies, operation, entity_type, resolved_data, id, ctx, view) {
+            Ok(planned) => planned.data,
+            Err((message, code)) => return refuse(effect, message, code),
         };
+        let declared_required: &[String] = match policies {
+            Some(policies) => &policies.required_fields,
+            None => &[],
+        };
+        let guard_policy = Self::guard_directive(policies, operation);
         let (op, row_id, guard) = match operation {
             PersistOperation::Read => return legacy("read"),
             PersistOperation::Create | PersistOperation::Upsert => {
                 let Some(row_id) = Self::row_id_of(&data).map(str::to_string) else {
                     return legacy("create-without-id");
                 };
-                if operation == PersistOperation::Upsert && {
-                    let update = self.persist_scope(entity_type, PersistOperation::Update);
-                    update.policy.is_some() || !update.field_updates.is_empty()
-                } {
+                if operation == PersistOperation::Upsert
+                    && policies.is_some_and(|p| p.update.is_some() || !p.field_updates.is_empty())
+                {
                     return legacy("upsert-with-update-rules");
-                }
-                let mut refused_code = None;
-                if let Err(denial) = Self::check_create(entity_type, &data, &scope, ctx, &mut refused_code) {
-                    return refuse(effect, denial, refused_code);
                 }
                 let op = if operation == PersistOperation::Create {
                     RowWriteOp::Create {
@@ -86,12 +83,10 @@ impl EffectExecutor {
                     Ok(row_id) => row_id,
                     Err(e) => return refuse(effect, e, Some(ServerEffectCode::NoRowKey)),
                 };
-                if operation == PersistOperation::Update && Self::names_ruled_field(&scope, &data) {
+                if operation == PersistOperation::Update && Self::names_ruled_field(policies, &data) {
                     return legacy("ruled-field");
                 }
-                let Ok(guard) =
-                    Self::write_guard(scope.policy.as_ref(), ctx, &scope.declared_required)
-                else {
+                let Ok(guard) = Self::write_guard(guard_policy, ctx, declared_required) else {
                     return legacy("guard-not-expressible");
                 };
                 let op = if operation == PersistOperation::Update {
@@ -159,8 +154,15 @@ impl EffectExecutor {
         effects: &[Effect],
         ctx: &BindingContext,
     ) -> Vec<EffectResult> {
+        match &ctx.step_role().ledger {
+            Some(step) => self.in_step(step.as_ref()).persist_run(effects, ctx),
+            None => self.persist_run(effects, ctx),
+        }
+    }
+
+    fn persist_run(&self, effects: &[Effect], ctx: &BindingContext) -> Vec<EffectResult> {
         if self.environment.is_client() || self.persistence.is_none() {
-            return effects.iter().map(|e| self.execute(e, ctx)).collect();
+            return effects.iter().map(|e| self.run_effect(e, ctx)).collect();
         }
         let mut out: Vec<Option<EffectResult>> = vec![None; effects.len()];
         let mut pending: Vec<(usize, PreparedWrite)> = Vec::new();
@@ -175,7 +177,7 @@ impl EffectExecutor {
             } = effect
             else {
                 self.flush_writes(&mut pending, &mut out, ctx);
-                out[k] = Some(self.execute(effect, ctx));
+                out[k] = Some(self.run_effect(effect, ctx));
                 continue;
             };
             let mut result_effect = effect.clone();

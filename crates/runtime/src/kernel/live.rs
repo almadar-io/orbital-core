@@ -1,0 +1,444 @@
+//! The live stream's items and frames (EXEC-QUEUE-10, EXEC-DIST-9): which items a response makes, and how a client's
+//! items are numbered and replayed after a reopen. A host holds the socket and sends what this hands it.
+
+use super::*;
+use crate::effects::{EventResponse, LiveBroadcastItem};
+use std::collections::VecDeque;
+
+/// Frames a connection was already sent that stay for a reopen naming an earlier one: what a dying socket swallowed.
+pub const SENT_KEPT: u64 = 256;
+
+/// The completion a host ran for a deferred call: which trait stepped, on what, for the tab that asked.
+pub struct HostRan<'a> {
+    pub orbital: Option<String>,
+    pub trait_name: &'a str,
+    pub event: &'a str,
+    pub payload: &'a Value,
+    pub entity_id: &'a str,
+}
+
+impl RuntimeKernel {
+    /// The live items a request's `response` makes for the connection `client_id`: its persisted rows and the emits of
+    /// program-wide traits a browser listens to, each for every other connection.
+    pub fn live_items_of(&self, response: &EventResponse, client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
+        let mut items = LiveBroadcastItem::persisted(response, client_id);
+        items.extend(LiveBroadcastItem::program_wide(self.program_wide_emits(response), client_id));
+        items
+    }
+
+    /// [`Self::live_items_of`] across the JSON boundary: `EventResponse` in, `LiveBroadcastItem[]` out.
+    pub fn live_items_json(&self, response_json: &str, client_id: Option<&str>) -> Result<String, String> {
+        let response: EventResponse = orbital_core_base::json_value::parse_deep_json(response_json, "response_json")?;
+        serde_json::to_string(&self.live_items_of(&response, client_id)).map_err(|e| e.to_string())
+    }
+
+    /// [`LiveBroadcastItem::frame_value`] across the JSON boundary: the `program/live` frame of one item.
+    pub fn live_frame_json(item_json: &str) -> Result<String, String> {
+        let item: LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
+        serde_json::to_string(&item.frame_value()).map_err(|e| e.to_string())
+    }
+
+    /// [`Self::live_items_of`] for a deferred completion: the asking tab also hears the program-wide emits, and gets
+    /// the completion as a dispatch it folds when a browser runs a trait it stepped ([`Self::completion_push`]).
+    pub fn live_items_of_completion(&self, ran: &HostRan<'_>, response: EventResponse, client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
+        let mut items = LiveBroadcastItem::persisted(&response, client_id);
+        items.extend(LiveBroadcastItem::program_wide_completion(self.program_wide_emits(&response), client_id));
+        items.extend(self.host_dispatch_item(ran, response, client_id));
+        items
+    }
+
+    /// One live message of a running `call-service` (its site's `emit.onMessage`): `event` stamped as the calling trait
+    /// `trait_name`, for the tab that asked only.
+    pub fn live_message_item(&self, trait_name: &str, event: &str, payload: Value, client_id: Option<&str>) -> LiveBroadcastItem {
+        let mut source = self.emit_source(trait_name);
+        source.event_id = self.emit_event_id(trait_name, event);
+        source.origin_client_id = client_id.map(str::to_string);
+        LiveBroadcastItem {
+            event: event.to_string(),
+            payload: Some(payload),
+            source,
+            origin_client_id: client_id.map(str::to_string),
+            target: crate::effects::LiveTarget::Origin,
+            dispatch: None,
+        }
+    }
+
+    /// [`Self::live_message_item`] across the JSON boundary: the payload JSON in, the `LiveBroadcastItem` JSON out.
+    pub fn live_message_item_json(&self, trait_name: &str, event: &str, payload_json: &str, client_id: Option<&str>) -> Result<String, String> {
+        let payload: Value = orbital_core_base::json_value::parse_deep_json(payload_json, "payload_json")?;
+        serde_json::to_string(&self.live_message_item(trait_name, event, payload, client_id)).map_err(|e| e.to_string())
+    }
+
+    /// The dispatch a completion sends the tab that asked: with no asking tab, a trait of no orbital, or a completion
+    /// that stepped nothing a browser runs, none.
+    pub fn host_dispatch_item(&self, ran: &HostRan<'_>, response: EventResponse, client_id: Option<&str>) -> Option<LiveBroadcastItem> {
+        let orbital = ran.orbital.clone().or_else(|| self.orbital_of_trait(ran.trait_name))?;
+        let client_id = client_id?;
+        let response = self.completion_push(ran.trait_name, response)?;
+        let response = self.client_view(response);
+        let payload = self.browser_completion_payload(ran.trait_name, ran.payload);
+        Some(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, crate::process_result::public_entity_id(ran.entity_id), response, client_id))
+    }
+}
+
+/// Frames a client's window keeps unsent before the oldest is dropped.
+pub const LIVE_FRAME_CAPACITY: usize = 4096;
+
+/// The boot a kernel's frame ids carry: a frame id of another boot names nothing this kernel numbered.
+pub fn live_boot_id() -> String {
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| format!("{:x}", orbital_core_base::time_util::now_millis())).clone()
+}
+
+/// One open live stream of a client (EXEC-DIST-9): while it is open the client's session lives, and it reads the
+/// client's numbered frames from after the one it resumed at.
+pub struct LiveStream {
+    client: String,
+    cursor: u64,
+    _session: session_life::SessionStream,
+}
+
+/// One frame a live stream sends: its id (`<boot>-<n>`) and the item.
+pub struct LiveFrame {
+    pub id: String,
+    pub item: LiveBroadcastItem,
+}
+
+impl LiveFrame {
+    /// The `program/live` frame the client receives: the item's frame with its `id`.
+    pub fn value(&self) -> Value {
+        let frame = self.item.frame_value();
+        let Value::Object(fields) = frame else { return frame };
+        let mut fields = orbital_core_base::value::ValueMap::clone(&fields);
+        fields.insert("id".to_string().into(), Value::string(self.id.clone()));
+        Value::object(fields)
+    }
+}
+
+impl LiveStream {
+    pub fn client(&self) -> &str {
+        &self.client
+    }
+
+    /// The client's next frame after the last this stream sent; `None` until another is published.
+    pub fn next(&mut self, kernel: &RuntimeKernel) -> Option<LiveFrame> {
+        let (n, id, item) = kernel.live_next(&self.client, self.cursor)?;
+        self.cursor = n;
+        Some(LiveFrame { id, item })
+    }
+}
+
+impl RuntimeKernel {
+    /// Open a live stream of `client`, resumed after the frame `since` names (the last the client applied). The client's
+    /// window is made on its first stream and kept with its session record, so frames published while it has no stream
+    /// open are sent on the next one; the session's end drops it, and a stream does not overtake an end already asked
+    /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id.
+    pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
+        let key = dispatch_scope::table_key(Some(client))?;
+        if self.session_lives.end_asked(client) {
+            self.turn_here().end_session_by_message(client);
+        }
+        let session = self.open_session_stream(client);
+        let cursor = self.records.write(&key, |record| record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY))).resume(client, since));
+        Some(LiveStream { client: client.to_string(), cursor, _session: session })
+    }
+
+    /// Number `item` as the next frame of every client holding a window that it reaches: addressed to the client, and
+    /// its entity's `@read` admits the identity bound to the client's session. A session whose end is asked holds none,
+    /// though its record is dropped only when the end runs (EXEC-DIST-9). Answers those clients.
+    pub fn live_publish(&self, item: &LiveBroadcastItem) -> Vec<String> {
+        let mut holders = Vec::new();
+        self.records.each(|key, record| {
+            if let (process::ProcessKey::Session(viewer), Some(_)) = (key, record.live.as_ref()) {
+                holders.push(viewer.as_str().to_string());
+            }
+        });
+        holders.retain(|client| !self.session_lives.end_asked(client) &&self.live_reaches(item, client) && self.live_admit(client, item.clone()));
+        holders
+    }
+
+    fn live_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {
+        let turn = self.host_turn(Some(client));
+        turn.session_viewer().is_ok_and(|viewer| item.delivered_to(Some(client), |item| self.live_item_visible_to(item, &viewer)))
+    }
+
+    fn live_admit(&self, client: &str, item: LiveBroadcastItem) -> bool {
+        let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
+        self.records.write_existing(dispatch_scope::KeyRef::of(&key), |record| record.live.as_mut().map(|frames| frames.admit(item))).flatten().is_some()
+    }
+
+    fn live_next(&self, client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
+        let key = dispatch_scope::table_key(Some(client))?;
+        self.records.write_existing(dispatch_scope::KeyRef::of(&key), |record| record.live.as_mut().and_then(|frames| frames.next_after(client, cursor))).flatten()
+    }
+
+    /// How many frames `client`'s window keeps.
+    pub fn live_kept(&self, client: &str) -> usize {
+        let Some(key) = dispatch_scope::table_key(Some(client)) else { return 0 };
+        self.records.read(&key, |record| record.live.as_deref().map_or(0, LiveFrames::kept)).unwrap_or(0)
+    }
+}
+
+/// One client's numbered live frames. It outlives the client's streams, so a frame made while no stream is open, or
+/// written to a stream that was already gone, is sent when the client reopens after the last frame it applied.
+pub struct LiveFrames {
+    boot: String,
+    capacity: usize,
+    last: u64,
+    sent: u64,
+    frames: VecDeque<(u64, LiveBroadcastItem)>,
+}
+
+impl LiveFrames {
+    pub fn new(boot: &str, capacity: usize) -> Self {
+        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new() }
+    }
+
+    /// Number `item` as the client's next frame.
+    pub fn admit(&mut self, item: LiveBroadcastItem) {
+        self.last += 1;
+        self.frames.push_back((self.last, item));
+    }
+
+    /// The cursor of a stream `client` opens: after the frame `since` names (`<boot>-<n>`, the id of the last frame the
+    /// client applied); with none, or one of another boot, after the last frame any of its streams was sent.
+    pub fn resume(&mut self, client: &str, since: Option<&str>) -> u64 {
+        let named = since.and_then(|since| since.rsplit_once('-')).and_then(|(boot, n)| Some((boot, n.parse::<u64>().ok()?)));
+        match named {
+            Some((boot, n)) if boot == self.boot && n <= self.last => {
+                let oldest = self.frames.front().map_or(self.last + 1, |frame| frame.0);
+                if n + 1 < oldest {
+                    tracing::error!(target: orbital_core_base::logging::ns::SERVER_DATA, session = client, since = n, oldest, "session live stream resumed past its kept frames: items were dropped");
+                }
+                while self.frames.front().is_some_and(|frame| frame.0 <= n) {
+                    self.frames.pop_front();
+                }
+                n
+            }
+            _ => self.sent,
+        }
+    }
+
+    /// The first frame after `cursor` as `(id, item)`; sending it moves the sent mark and drops the frames sent long ago.
+    pub fn next_after(&mut self, client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
+        while self.frames.len() > self.capacity {
+            if let Some((n, _)) = self.frames.pop_front() {
+                if n > self.sent {
+                    tracing::error!(target: orbital_core_base::logging::ns::SERVER_DATA, frame = n, session = client, "session live mailbox is full: an unsent item was dropped");
+                }
+            }
+        }
+        let at = self.frames.partition_point(|frame| frame.0 <= cursor);
+        let (n, item) = self.frames.get(at).cloned()?;
+        self.sent = self.sent.max(n);
+        let sent = self.sent;
+        while self.frames.front().is_some_and(|frame| frame.0 + SENT_KEPT <= sent) {
+            self.frames.pop_front();
+        }
+        Some((n, format!("{}-{n}", self.boot), item))
+    }
+
+    pub fn kept(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> RuntimeKernel {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+    }
+
+    #[test]
+    fn ending_a_session_drops_its_clients_live_window_and_no_other() {
+        let kernel = kernel();
+        let ana = kernel.open_live_stream("ana", None).unwrap();
+        let mut ben = kernel.open_live_stream("ben", None).unwrap();
+        assert_eq!(kernel.live_publish(&LiveBroadcastItem::call_message("ONE".to_string(), Value::Null, "Feed".to_string(), None)).len(), 0, "control: an item for the asking tab with no tab reaches no window");
+        for client in ["ana", "ben"] {
+            assert_eq!(kernel.live_publish(&item_for("ONE", client)), vec![client.to_string()]);
+        }
+        assert_eq!((kernel.live_kept("ana"), kernel.live_kept("ben")), (1, 1), "control: both windows hold their frame");
+        drop(ana);
+        assert!(kernel.session_ended("ana"));
+        assert_eq!(kernel.live_kept("ana"), 0);
+        assert!(kernel.live_publish(&item_for("TWO", "ana")).is_empty(), "an ended session's window is not made again by a publish");
+        assert_eq!(kernel.live_kept("ana"), 0);
+        assert_eq!(kernel.live_kept("ben"), 1, "control: another client keeps its own window");
+        assert_eq!(ben.next(&kernel).map(|frame| frame.item.event).as_deref(), Some("ONE"));
+    }
+
+    fn item(event: &str) -> LiveBroadcastItem {
+        item_for(event, "c1")
+    }
+
+    fn item_for(event: &str, client: &str) -> LiveBroadcastItem {
+        LiveBroadcastItem::call_message(event.to_string(), Value::Null, "Feed".to_string(), Some(client.to_string()))
+    }
+
+    fn sent(kernel: &RuntimeKernel, stream: &mut LiveStream) -> Option<(String, String)> {
+        stream.next(kernel).map(|frame| (frame.id, frame.item.event))
+    }
+
+    #[test]
+    fn g_cross_853_a_frame_made_while_no_stream_is_open_is_sent_when_the_client_reopens() {
+        let kernel = kernel();
+        let _tab = kernel.open_session_stream("c1");
+        let mut first = kernel.open_live_stream("c1", None).unwrap();
+        kernel.live_publish(&item("ONE"));
+        let (id, event) = sent(&kernel, &mut first).expect("the open stream carries it");
+        assert_eq!(event, "ONE");
+        drop(first);
+        assert_eq!(kernel.live_publish(&item("TWO")), vec!["c1".to_string()], "the window outlives its streams");
+        let mut again = kernel.open_live_stream("c1", Some(&id)).unwrap();
+        assert_eq!(sent(&kernel, &mut again).map(|f| f.1).as_deref(), Some("TWO"), "the frame made while closed arrives after the reopen");
+        assert!(sent(&kernel, &mut again).is_none(), "and the frame the client applied is not sent again");
+    }
+
+    #[test]
+    fn a_frame_written_to_a_stream_that_was_gone_is_sent_again_after_the_frame_the_client_names() {
+        let kernel = kernel();
+        let _tab = kernel.open_session_stream("c1");
+        let mut first = kernel.open_live_stream("c1", None).unwrap();
+        kernel.live_publish(&item("ONE"));
+        kernel.live_publish(&item("TWO"));
+        let (applied, _) = sent(&kernel, &mut first).expect("one");
+        assert_eq!(sent(&kernel, &mut first).map(|f| f.1).as_deref(), Some("TWO"), "written, never applied by the client");
+        drop(first);
+        let mut again = kernel.open_live_stream("c1", Some(&applied)).unwrap();
+        assert_eq!(sent(&kernel, &mut again).map(|f| f.1).as_deref(), Some("TWO"));
+    }
+
+    #[test]
+    fn control_a_reopen_naming_no_frame_starts_after_the_last_frame_sent() {
+        let kernel = kernel();
+        let _tab = kernel.open_session_stream("c1");
+        let mut first = kernel.open_live_stream("c1", None).unwrap();
+        kernel.live_publish(&item("ONE"));
+        assert!(sent(&kernel, &mut first).is_some());
+        drop(first);
+        kernel.live_publish(&item("TWO"));
+        let mut again = kernel.open_live_stream("c1", None).unwrap();
+        assert_eq!(sent(&kernel, &mut again).map(|f| f.1).as_deref(), Some("TWO"));
+        assert!(sent(&kernel, &mut again).is_none());
+    }
+
+    #[test]
+    fn edge_a_frame_id_of_another_boot_resumes_like_no_id() {
+        let kernel = kernel();
+        let _tab = kernel.open_session_stream("c1");
+        let mut first = kernel.open_live_stream("c1", None).unwrap();
+        kernel.live_publish(&item("ONE"));
+        assert!(sent(&kernel, &mut first).is_some());
+        drop(first);
+        kernel.live_publish(&item("TWO"));
+        let mut again = kernel.open_live_stream("c1", Some("otherboot-7")).unwrap();
+        assert_eq!(sent(&kernel, &mut again).map(|f| f.1).as_deref(), Some("TWO"));
+    }
+
+    #[test]
+    fn edge_an_item_not_delivered_to_the_client_takes_no_number() {
+        let kernel = kernel();
+        let mut stream = kernel.open_live_stream("c1", None).unwrap();
+        assert!(kernel.live_publish(&item_for("ELSEWHERE", "c2")).is_empty());
+        assert_eq!(kernel.live_publish(&item("SHOWN")), vec!["c1".to_string()]);
+        let (id, event) = sent(&kernel, &mut stream).expect("a frame");
+        assert_eq!(event, "SHOWN");
+        assert!(id.ends_with("-1"), "{id}");
+    }
+
+    #[test]
+    fn control_a_client_that_never_opened_a_stream_has_no_window() {
+        let kernel = kernel();
+        let _tab = kernel.open_session_stream("c1");
+        assert!(kernel.live_publish(&item("ONE")).is_empty());
+        assert_eq!(kernel.live_kept("c1"), 0);
+    }
+
+    #[test]
+    fn edge_sent_frames_beyond_the_kept_window_are_dropped_through_the_stream() {
+        let kernel = kernel();
+        let mut stream = kernel.open_live_stream("c1", None).unwrap();
+        for n in 0..(SENT_KEPT + 40) {
+            kernel.live_publish(&item(&format!("E{n}")));
+            assert!(sent(&kernel, &mut stream).is_some());
+        }
+        assert_eq!(kernel.live_kept("c1") as u64, SENT_KEPT);
+    }
+
+    #[test]
+    fn a_stream_frame_value_carries_its_id() {
+        let kernel = kernel();
+        let mut stream = kernel.open_live_stream("c1", None).unwrap();
+        kernel.live_publish(&item("ONE"));
+        let frame = stream.next(&kernel).unwrap();
+        let Value::Object(fields) = frame.value() else { panic!("an object frame") };
+        assert_eq!(fields.get("id").and_then(Value::as_str), Some(frame.id.as_str()));
+        assert_eq!(fields.get("event").and_then(Value::as_str), Some("ONE"));
+    }
+
+    fn take(frames: &mut LiveFrames, cursor: &mut u64) -> Option<(String, String)> {
+        let (n, id, item) = frames.next_after("c1", *cursor)?;
+        *cursor = n;
+        Some((id, item.event))
+    }
+
+    #[test]
+    fn a_reopen_naming_the_last_applied_frame_gets_only_what_came_after_it() {
+        let mut frames = LiveFrames::new("b", 16);
+        frames.admit(item("ONE"));
+        let mut cursor = frames.resume("c1", None);
+        let (id, _) = take(&mut frames, &mut cursor).unwrap();
+        frames.admit(item("TWO"));
+        let mut again = frames.resume("c1", Some(&id));
+        assert_eq!(take(&mut frames, &mut again).map(|f| f.1).as_deref(), Some("TWO"));
+        assert!(take(&mut frames, &mut again).is_none());
+    }
+
+    #[test]
+    fn control_a_window_resumed_naming_no_frame_starts_after_the_last_frame_sent() {
+        let mut frames = LiveFrames::new("b", 16);
+        frames.admit(item("ONE"));
+        let mut cursor = frames.resume("c1", None);
+        take(&mut frames, &mut cursor).unwrap();
+        frames.admit(item("TWO"));
+        let mut again = frames.resume("c1", None);
+        assert_eq!(take(&mut frames, &mut again).map(|f| f.1).as_deref(), Some("TWO"));
+    }
+
+    #[test]
+    fn edge_a_window_resumed_at_a_frame_id_of_another_boot_resumes_like_no_id() {
+        let mut frames = LiveFrames::new("b", 16);
+        frames.admit(item("ONE"));
+        let mut cursor = frames.resume("c1", None);
+        take(&mut frames, &mut cursor).unwrap();
+        frames.admit(item("TWO"));
+        let mut again = frames.resume("c1", Some("other-7"));
+        assert_eq!(take(&mut frames, &mut again).map(|f| f.1).as_deref(), Some("TWO"));
+    }
+
+    #[test]
+    fn edge_sent_frames_beyond_the_kept_window_are_dropped_and_unsent_ones_stay() {
+        let mut frames = LiveFrames::new("b", 1024);
+        let mut cursor = 0;
+        for n in 0..(SENT_KEPT + 40) {
+            frames.admit(item(&format!("E{n}")));
+            assert!(take(&mut frames, &mut cursor).is_some());
+        }
+        assert_eq!(frames.kept() as u64, SENT_KEPT);
+        frames.admit(item("UNSENT"));
+        assert_eq!(frames.kept() as u64, SENT_KEPT + 1);
+    }
+
+    #[test]
+    fn frame_ids_number_from_one_under_the_boot() {
+        let mut frames = LiveFrames::new("b", 16);
+        frames.admit(item("ONE"));
+        assert_eq!(frames.next_after("c1", 0).map(|f| f.1).as_deref(), Some("b-1"));
+    }
+}

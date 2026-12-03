@@ -183,13 +183,38 @@ impl StampShape {
 
 /// The entity's declared `createdAt` and `updatedAt` (stored, not `@intrinsic` or `@derived`) with their shapes.
 pub fn declared_stamps(def: &EntityDefinition) -> Vec<(String, StampShape)> {
-    def.fields
+    declared_stamps_of(&def.fields)
+}
+
+/// [`declared_stamps`] over a field list.
+pub fn declared_stamps_of(fields: &[orbital_core_base::schema::FieldDefinition]) -> Vec<(String, StampShape)> {
+    fields
         .iter()
         .filter(|f| f.intrinsic != Some(true) && f.derived.is_none())
         .filter_map(|f| {
             let name = f.name.as_deref()?;
             (name == "createdAt" || name == "updatedAt").then(|| (name.to_string(), StampShape::of(&f.field_type)))
         })
+        .collect()
+}
+
+/// Whether `field` declares the binding `@now` as its default: the instant of the step that creates the row.
+pub fn defaults_to_now(field: &orbital_core_base::schema::FieldDefinition) -> bool {
+    field.default.as_ref().and_then(|default| default.as_str()) == Some("@now")
+}
+
+/// The entity's stored fields whose default is `@now`, with the shape their type holds an instant in: a create that
+/// passes no value for one stores the step's instant (owner ruling 2026-12-01).
+pub fn now_defaults(def: &EntityDefinition) -> Vec<(String, StampShape)> {
+    now_defaults_of(&def.fields)
+}
+
+/// [`now_defaults`] over a field list.
+pub fn now_defaults_of(fields: &[orbital_core_base::schema::FieldDefinition]) -> Vec<(String, StampShape)> {
+    fields
+        .iter()
+        .filter(|f| f.intrinsic != Some(true) && f.derived.is_none() && defaults_to_now(f))
+        .filter_map(|f| Some((f.name.clone()?, StampShape::of(&f.field_type))))
         .collect()
 }
 
@@ -228,6 +253,8 @@ pub struct EntityAccessPolicies {
     pub field_updates: Vec<(String, FieldUpdate)>,
     /// `@create server`: the reason only a program-session step creates the entity's rows.
     pub create_server: Option<String>,
+    /// `@read server`: the reason only a server trait reads the entity's rows; a step that runs in the client is refused.
+    pub read_server: Option<String>,
     /// This entity's stored fields that declare a default, with that default's value: a `persist create` that
     /// passes no value (or `null`) for one stores the default. Never `@intrinsic` or `@derived` fields.
     pub declared_defaults: Vec<(String, Value)>,
@@ -237,9 +264,31 @@ pub struct EntityAccessPolicies {
     /// The entity's declared `createdAt`/`updatedAt`: a create or upsert stamps both and an update refreshes
     /// `updatedAt` when the write passes no value (EXEC-STEP-8); the store keeps a replaced row's `createdAt`.
     pub stamps: Vec<(String, StampShape)>,
+    /// The entity's `@now` defaults ([`now_defaults`]): a create sets each it does not pass to the step's instant.
+    pub now_defaults: Vec<(String, StampShape)>,
+    /// `@create anyone` / `@update anyone` / `@delete anyone`: the anonymous viewer may make that write (EXEC-FIELD-4).
+    pub create_anyone: bool,
+    pub update_anyone: bool,
+    pub delete_anyone: bool,
 }
 
 impl EntityAccessPolicies {
+    /// What a new row of an entity with these `fields` is made from: the `@intrinsic` names, the stamps, the `@now`
+    /// defaults and the literal defaults. No access directive.
+    pub fn of_fields(fields: &[orbital_core_base::schema::FieldDefinition]) -> Self {
+        Self {
+            intrinsic_fields: fields.iter().filter(|f| f.intrinsic == Some(true)).filter_map(|f| f.name.clone()).collect(),
+            declared_defaults: fields
+                .iter()
+                .filter(|f| f.intrinsic != Some(true) && f.derived.is_none())
+                .filter_map(|f| Some((f.name.clone()?, crate::kernel::field_default(f)?)))
+                .collect(),
+            stamps: declared_stamps_of(fields),
+            now_defaults: now_defaults_of(fields),
+            ..Self::default()
+        }
+    }
+
     /// Whether **this entity's author** declared any of the four directives.
     /// An entity that declared none is a candidate to inherit its collection's
     /// policy (`R-SHADOW-ENTITY-SHARES-COLLECTION-DIRECTIVES-DONT-APPLY`); one
@@ -250,7 +299,10 @@ impl EntityAccessPolicies {
                 || self.create.is_some()
                 || self.create_server.is_some()
                 || self.update.is_some()
-                || self.delete.is_some())
+                || self.delete.is_some()
+                || self.create_anyone
+                || self.update_anyone
+                || self.delete_anyone)
     }
 }
 
@@ -308,8 +360,43 @@ pub fn resolve_collection_inheritance(table: &mut EntityAccessTable) {
         policies.create_server = source.create_server.clone();
         policies.update = source.update.clone();
         policies.delete = source.delete.clone();
+        policies.create_anyone = source.create_anyone;
+        policies.update_anyone = source.update_anyone;
+        policies.delete_anyone = source.delete_anyone;
         policies.inherited = true;
     }
+}
+
+/// The kernel's `@user.roster` fact: the program keeps an `[identity]` roster (P-061).
+pub fn keeps_roster(user: &Value) -> bool {
+    matches!(user.get("roster"), Some(Value::Bool(true)))
+}
+
+/// EXEC-FIELD-4: in a program that keeps an `[identity]` roster, the anonymous viewer's own step makes a write only
+/// where `@<op> anyone` opens it; a predicate, `none` or no directive refuses it whatever the predicate says. A
+/// program-session step and the declared seed writer are the program acting, not the anonymous viewer. `unbound` is
+/// the run's declared fact that no identity is bound for it, never a reading of `@user`.
+pub fn check_anonymous_write(
+    operation: PersistOperation,
+    open_to_anyone: bool,
+    roster: bool,
+    program_acting: bool,
+    unbound: bool,
+    entity_type: &str,
+) -> Result<(), AccessDenied> {
+    if program_acting || !roster || open_to_anyone || !unbound {
+        return Ok(());
+    }
+    let line = match operation {
+        PersistOperation::Create => "`@create anyone`",
+        PersistOperation::Upsert => "`@create anyone` and `@update anyone`",
+        PersistOperation::Update => "`@update anyone`",
+        PersistOperation::Delete => "`@delete anyone`",
+        PersistOperation::Read => return Ok(()),
+    };
+    Err(AccessDenied(format!(
+        "@{operation:?} denied: the anonymous viewer may not write `{entity_type}` rows; {line} on `{entity_type}` allows it"
+    )))
 }
 
 /// Schema-derived policy table, `entity name -> its four directives`. Built
@@ -655,10 +742,313 @@ pub fn missing_required_fields(required: &[String], data: &Value) -> Vec<String>
         .collect()
 }
 
+/// What counts as a blank value in a row being made: `null` (or absent) only, or the empty text as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blank {
+    Null,
+    NullOrEmpty,
+}
+
+impl Blank {
+    fn holds(self, value: Option<&Value>) -> bool {
+        match value {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => self == Self::NullOrEmpty && text.is_empty(),
+            Some(_) => false,
+        }
+    }
+}
+
+/// `@intrinsic` fields are the trait's frame, never a column: a write leaves them out.
+fn without_intrinsic(row: &Value, intrinsic: &[String]) -> Value {
+    match row {
+        Value::Object(fields) if fields.keys().any(|k| intrinsic.contains(k)) => Value::Object(
+            fields
+                .iter()
+                .filter(|(k, _)| !intrinsic.contains(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The one door every row passes to be written: `row` with the entity's `@intrinsic` fields left out, then the
+/// stamps `op` sets, the `@now` defaults and the literal defaults (a create only), each set where the row leaves the
+/// field blank. A persist, an authored instance and a host seed make their rows here (EXEC-DATA-1, EXEC-STEP-8).
+/// `blank` decides stamps and `@now` defaults; a literal default fills an absent or `null` field only.
+pub fn prepare_new_row(
+    policies: &EntityAccessPolicies,
+    op: PersistOperation,
+    row: &Value,
+    now_ms: f64,
+    blank: Blank,
+) -> Value {
+    let Value::Object(mut fields) = without_intrinsic(row, &policies.intrinsic_fields) else {
+        return row.clone();
+    };
+    let stamped = |name: &str| match op {
+        PersistOperation::Create => policies.now_defaults.iter().all(|(now, _)| now.as_str() != name),
+        PersistOperation::Upsert => true,
+        PersistOperation::Update => name == "updatedAt",
+        PersistOperation::Delete | PersistOperation::Read => false,
+    };
+    for (name, shape) in policies.stamps.iter().filter(|(name, _)| stamped(name)) {
+        if blank.holds(fields.get(name.as_str())) {
+            fields.insert(name.clone().into(), shape.value(now_ms));
+        }
+    }
+    if op == PersistOperation::Create {
+        for (name, shape) in &policies.now_defaults {
+            if blank.holds(fields.get(name.as_str())) {
+                fields.insert(name.clone().into(), shape.value(now_ms));
+            }
+        }
+        for (name, value) in &policies.declared_defaults {
+            if Blank::Null.holds(fields.get(name.as_str())) {
+                fields.insert(name.clone().into(), value.clone());
+            }
+        }
+    }
+    Value::Object(fields)
+}
+
+/// Who acts in a write, as the facts the access rules read: the program-session step (EXEC-FIELD-1/2), the declared
+/// seed writer, the run with no identity bound and the program's `[identity]` roster (EXEC-FIELD-4). `exempt_anonymous`
+/// is the program acting, which EXEC-FIELD-4 does not bind.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteActor {
+    pub program_step: bool,
+    pub seed_writer: bool,
+    pub unbound: bool,
+    pub roster: bool,
+    pub exempt_anonymous: bool,
+}
+
+/// Whether a plan is a write about to happen, or a question about one (`access-check`, a host's check): a question
+/// leaves out what is about the row's completeness, not who may write it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    Apply,
+    Ask,
+}
+
+/// The row a write changes, as far as the plan may read it: none, the row `@derived` fields are computed over (the
+/// store enforces the directive on it), or the row the directive and the field rules are tested on.
+#[derive(Debug, Clone, Copy)]
+pub enum Existing<'a> {
+    Absent,
+    Derive(&'a Value),
+    Check(&'a Value),
+}
+
+/// Why a write has no plan: an access rule refused it, a required column is missing, or a `@derived` field failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Denied {
+    Access(AccessDenied),
+    Missing(String),
+    Derived(String),
+}
+
+impl Denied {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Access(denied) => denied.into_message(),
+            Self::Missing(message) | Self::Derived(message) => message,
+        }
+    }
+}
+
+/// A write that passed every rule that reads only the data and the row: the data to store, and the row `@derived`
+/// fields computed (a create's own row, an update's row as it will stand) when the entity has any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Planned {
+    pub data: Value,
+    pub derived_row: Option<Value>,
+}
+
+/// EXEC-FIELD-4: the anonymous viewer's write is refused unless `@<op> anyone` opens it; the first check of any write.
+pub fn admit_write(
+    policies: &EntityAccessPolicies,
+    entity: &str,
+    op: PersistOperation,
+    actor: WriteActor,
+) -> Result<(), AccessDenied> {
+    let open = match op {
+        PersistOperation::Create => policies.create_anyone,
+        PersistOperation::Upsert => policies.create_anyone && policies.update_anyone,
+        PersistOperation::Update => policies.update_anyone,
+        PersistOperation::Delete => policies.delete_anyone,
+        PersistOperation::Read => true,
+    };
+    check_anonymous_write(op, open, actor.roster, actor.exempt_anonymous, actor.unbound, entity)
+}
+
+/// The entity's `@update` on the row as it stands (not asked of a program-session step that changes nothing or only
+/// `server` fields), then the `@update` of each field the write changes.
+pub fn check_update_write(
+    policies: &EntityAccessPolicies,
+    existing: &Value,
+    patch: &Value,
+    program_step: bool,
+    mode: WriteMode,
+    ctx: &BindingContext,
+    entity: &str,
+) -> Result<(), AccessDenied> {
+    let changed = changed_fields(existing, patch);
+    let server_only = mode == WriteMode::Apply
+        && program_step
+        && (changed.is_empty() || changes_only_server_fields(&changed, &policies.field_updates));
+    tracing::debug!(entity, program_step, server_only, ?changed, user = ?ctx.resolve("user.id"), "persist update access");
+    if policies.update.is_some() && !server_only {
+        check_mutation_access(PersistOperation::Update, existing, policies.update.as_ref(), ctx, entity)?;
+    }
+    check_field_updates(existing, &changed, &policies.field_updates, program_step, ctx, entity)
+}
+
+/// The one plan of a write: the anonymous check, the row made ([`prepare_new_row`]), the `@derived` fields, then the
+/// rules that read the data (required columns, `@create server`, `@create`) or the row (`@update`, the field rules,
+/// `@delete`). A persist, a batch op, `access-check` and a host's check all plan here. An entity the kernel does not
+/// know (`policies` none) has no rules: its data is the plan.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_write(
+    policies: Option<&EntityAccessPolicies>,
+    entity: &str,
+    op: PersistOperation,
+    data: &Value,
+    existing: Existing<'_>,
+    actor: WriteActor,
+    mode: WriteMode,
+    ctx: &BindingContext,
+) -> Result<Planned, Denied> {
+    let Some(policies) = policies else {
+        return Ok(Planned { data: data.clone(), derived_row: None });
+    };
+    admit_write(policies, entity, op, actor).map_err(Denied::Access)?;
+    let prepared = prepare_new_row(policies, op, data, ctx.now_millis(), Blank::Null);
+    let (data, derived_row) = if policies.derived_fields.is_empty() {
+        (prepared, None)
+    } else {
+        match op {
+            PersistOperation::Create | PersistOperation::Upsert => {
+                let computed = apply_derived(&policies.derived_fields, &prepared, ctx, op, entity)
+                    .map_err(|failure| Denied::Derived(failure.0))?;
+                (computed.clone(), Some(computed))
+            }
+            PersistOperation::Update => match existing {
+                Existing::Derive(row) | Existing::Check(row) => {
+                    let mut merged = row.as_object().cloned().unwrap_or_default();
+                    for (field, value) in prepared.as_object().cloned().unwrap_or_default() {
+                        merged.insert(field, value);
+                    }
+                    let computed = apply_derived(&policies.derived_fields, &Value::object(merged), ctx, op, entity)
+                        .map_err(|failure| Denied::Derived(failure.0))?;
+                    let mut patch = prepared.as_object().cloned().unwrap_or_default();
+                    for (name, _) in &policies.derived_fields {
+                        if let Some(value) = computed.as_object().and_then(|o| o.get(name)) {
+                            patch.insert(name.clone().into(), value.clone());
+                        }
+                    }
+                    (Value::object(patch), Some(computed))
+                }
+                Existing::Absent => (prepared, None),
+            },
+            PersistOperation::Delete | PersistOperation::Read => (prepared, None),
+        }
+    };
+    match op {
+        PersistOperation::Create | PersistOperation::Upsert => {
+            if mode == WriteMode::Apply {
+                let missing = missing_required_fields(&policies.required_create_fields, &data);
+                if !missing.is_empty() {
+                    return Err(Denied::Missing(format!(
+                        "persist create {entity}: required field(s) {} missing",
+                        missing.join(", ")
+                    )));
+                }
+            }
+            let create_server = if actor.seed_writer { None } else { policies.create_server.as_deref() };
+            let policy = if op == PersistOperation::Create && actor.seed_writer { None } else { policies.create.as_ref() };
+            match create_rule(create_server, policy.is_some(), actor.program_step, entity).map_err(Denied::Access)? {
+                CreateRule::Allowed => {}
+                CreateRule::CheckPredicate => {
+                    check_mutation_access(PersistOperation::Create, &data, policy, ctx, entity).map_err(Denied::Access)?;
+                }
+            }
+        }
+        PersistOperation::Update => {
+            if let Existing::Check(row) = existing {
+                check_update_write(policies, row, &data, actor.program_step, mode, ctx, entity).map_err(Denied::Access)?;
+            }
+        }
+        PersistOperation::Delete => {
+            if let (Existing::Check(row), Some(policy)) = (existing, policies.delete.as_ref()) {
+                check_mutation_access(PersistOperation::Delete, row, Some(policy), ctx, entity).map_err(Denied::Access)?;
+            }
+        }
+        PersistOperation::Read => {}
+    }
+    Ok(Planned { data, derived_row })
+}
+
+/// Where a read runs: the program-session step (EXEC-FIELD-3: not scoped by `@read`) and the client-run step (refused
+/// an `@read server` entity). A viewer resolving rows asks as `VIEWER`: neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadSite {
+    pub program_step: bool,
+    pub client_step: bool,
+}
+
+impl ReadSite {
+    pub const VIEWER: Self = Self { program_step: false, client_step: false };
+
+    /// The site of the step `ctx` belongs to.
+    pub fn of(ctx: &BindingContext) -> Self {
+        let role = ctx.step_role();
+        Self { program_step: role.program_step, client_step: role.client_step }
+    }
+}
+
+/// What the read gate decided for one entity.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReadScope {
+    /// No `@read` applies to this read.
+    Unscoped,
+    /// The `@read` policy every row must satisfy.
+    Scoped(Value),
+    /// The read is refused with this message.
+    Refused(String),
+}
+
+impl ReadScope {
+    pub fn policy(&self) -> Option<&Value> {
+        match self {
+            Self::Scoped(policy) => Some(policy),
+            _ => None,
+        }
+    }
+}
+
+/// The one gate of a read: `@read server` refuses a client-run step; a program-session step is not scoped by `@read`
+/// (EXEC-FIELD-3); every other read is scoped by the entity's `@read`. Every door that returns rows asks here.
+pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: ReadSite) -> ReadScope {
+    let Some(policies) = policies else {
+        return ReadScope::Unscoped;
+    };
+    if site.client_step && policies.read_server.is_some() {
+        return ReadScope::Refused(format!(
+            "{entity} declares `@read server`, so only a server trait reads it; this step runs in the client"
+        ));
+    }
+    match policies.read.as_ref() {
+        Some(policy) if !site.program_step => ReadScope::Scoped(policy.clone()),
+        _ => ReadScope::Unscoped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orbital_core_base::json_value::from_json_value;
     use orbital_core_eval::evaluator::context::BindingContextBuilder;
     use orbital_core_base::value::ValueMap;
 
@@ -996,3 +1386,10 @@ mod role_satisfying_policy_tests {
 use orbital_core_base::entity_vocabulary::{USER_SIGIL};
 #[allow(unused_imports)]
 pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identity_field, user_field_of};
+
+/// Whether `def` is a `[runtime]` entity with [`now_defaults`]: an instance that never writes a row holds them in its
+/// frame, resolved when the frame first exists (owner ruling 2026-12-01). Allocates nothing.
+pub fn has_runtime_now_defaults(def: &EntityDefinition) -> bool {
+    def.persistence == Some(orbital_core_base::schema::Persistence::Runtime)
+        && def.fields.iter().any(|f| f.intrinsic != Some(true) && f.derived.is_none() && defaults_to_now(f))
+}

@@ -180,12 +180,66 @@ impl GpuTable {
             ))),
         }
     }
+
+    /// Take hold of what a step changed from `base` to `step`, leaving every entry it never touched as this table holds
+    /// it; each touched device's held bytes are recounted from its live handles.
+    fn merge(&mut self, base: &GpuTable, step: &GpuTable) {
+        let mut touched = BTreeSet::new();
+        for (id, entry) in &step.devices {
+            if !base.devices.contains_key(id) {
+                self.devices.insert(*id, entry.clone());
+                touched.insert(*id);
+            }
+        }
+        for (id, entry) in &step.handles {
+            match base.handles.get(id) {
+                None => {
+                    self.handles.insert(*id, entry.clone());
+                    touched.insert(entry.device);
+                }
+                Some(before) if before.live && !entry.live => {
+                    if let Some(handle) = self.handles.get_mut(id) {
+                        handle.live = false;
+                    }
+                    touched.insert(entry.device);
+                }
+                Some(_) => {}
+            }
+        }
+        for (id, entry) in &step.devices {
+            if !entry.live && base.devices.get(id).is_some_and(|before| before.live) {
+                self.close_device(*id);
+            }
+        }
+        for id in touched {
+            let used = self
+                .handles
+                .values()
+                .filter(|handle| handle.live && handle.device == id)
+                .fold(0u64, |sum, handle| sum.saturating_add(handle.bytes));
+            if let Some(device) = self.devices.get_mut(&id) {
+                device.used = if device.live { used } else { 0 };
+            }
+        }
+    }
 }
+
+/// A running step's staged table and the snapshot it was cloned from, so its settle applies only what the step changed.
+#[derive(Debug)]
+struct Staging {
+    base: GpuTable,
+    table: GpuTable,
+}
+
+/// A kernel (by id) and the thread whose unit stages on it.
+pub(super) type StageKey = (u64, orbital_core_base::sync::ThreadKey);
 
 #[derive(Debug, Default)]
 struct GpuInner {
     committed: GpuTable,
-    staged: Option<GpuTable>,
+    /// Each running unit's staged copy, by its kernel's id and the thread it steps on: a unit stages and settles its own,
+    /// never another owner's or another process's.
+    staged: std::collections::HashMap<StageKey, Staging>,
     /// A keyed ask the host deferred, by host key: its op and what its answer does to the table once the completion
     /// brings it (a device-open mints the device, a create mints its handle, a release or close takes hold).
     pending: BTreeMap<String, (OsOp, After)>,
@@ -199,22 +253,31 @@ pub(super) struct GpuState {
 }
 
 impl GpuState {
-    fn seen<R>(&self, f: impl FnOnce(&GpuTable) -> R) -> R {
+    pub(super) fn entry_count(&self) -> usize {
         let inner = self.inner.lock();
-        f(inner.staged.as_ref().unwrap_or(&inner.committed))
+        inner.committed.devices.len() + inner.committed.handles.len() + inner.staged.len() + inner.pending.len()
     }
 
-    fn staged<R>(&self, f: impl FnOnce(&mut GpuTable) -> R) -> R {
+    fn seen<R>(&self, kernel: StageKey, f: impl FnOnce(&GpuTable) -> R) -> R {
+        let inner = self.inner.lock();
+        f(inner.staged.get(&kernel).map_or(&inner.committed, |staging| &staging.table))
+    }
+
+    fn staged<R>(&self, kernel: StageKey, f: impl FnOnce(&mut GpuTable) -> R) -> R {
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
         let committed = &inner.committed;
-        f(inner.staged.get_or_insert_with(|| committed.clone()))
+        let staging = inner.staged.entry(kernel).or_insert_with(|| Staging {
+            base: committed.clone(),
+            table: committed.clone(),
+        });
+        f(&mut staging.table)
     }
 
-    pub(super) fn settle(&self, committed: bool) {
+    pub(super) fn settle(&self, kernel: StageKey, committed: bool) {
         let mut inner = self.inner.lock();
-        if let (Some(table), true) = (inner.staged.take(), committed) {
-            inner.committed = table;
+        if let (Some(staging), true) = (inner.staged.remove(&kernel), committed) {
+            inner.committed.merge(&staging.base, &staging.table);
         }
     }
 
@@ -226,12 +289,13 @@ impl GpuState {
         self.inner.lock().pending.remove(key)
     }
 
-    /// Apply a completion's change in the committed table and in the running step's staged one.
+    /// Apply a completion's change in the committed table and in every running step's staged one.
     fn completed(&self, change: impl Fn(&mut GpuTable) -> Result<(), OsError>) -> Result<(), OsError> {
         let mut inner = self.inner.lock();
         change(&mut inner.committed)?;
-        if let Some(staged) = inner.staged.as_mut() {
-            change(staged)?;
+        for staging in inner.staged.values_mut() {
+            change(&mut staging.base)?;
+            change(&mut staging.table)?;
         }
         Ok(())
     }
@@ -774,36 +838,6 @@ impl RuntimeKernel {
             .ok_or_else(|| refuse(OsErrorKind::Denied, "no gpu grant lists `open`"))
     }
 
-    /// Answer a `gpu/*` op: validate it against the table and the grants, unwrap its handles to ids, ask the host, and
-    /// mint the sealed handles of its answer. `None` for an op outside the family. A keyed `gpu/device-open` the host
-    /// defers answers later as a completion; [`Self::gpu_complete`] mints its device.
-    pub(super) fn gpu_os(
-        &self,
-        op: OsOp,
-        args: &[Value],
-        host_key: Option<&str>,
-        principal: Option<&str>,
-        orbital: Option<&str>,
-    ) -> Option<Result<Value, OsError>> {
-        if family_of(op) != OsFamily::Gpu {
-            return None;
-        }
-        let run = || -> Result<Value, OsError> {
-            let plan = self
-                .gpu
-                .seen(|table| self.gpu_plan(table, op, args, orbital))?;
-            let answer = self.io.os(op, &plan.ask, host_key, principal, orbital)?;
-            let deferred =
-                answer.is_null() && self.io.peek_call_verdict() == Some(CallVerdict::Deferred);
-            self.gpu_answered(op, plan.after, answer, deferred, host_key)
-        };
-        Some(
-            run().map_err(|error| {
-                OsError::new(error.kind, format!("{}: {}", op.name(), error.message))
-            }),
-        )
-    }
-
     fn gpu_answered(
         &self,
         op: OsOp,
@@ -822,15 +856,15 @@ impl RuntimeKernel {
             After::Nothing => Ok(answer),
             After::Open { max_bytes } => {
                 let (id, minted) = mint_device(&answer, max_bytes)?;
-                self.gpu.staged(|table| table.add_device(id, max_bytes))?;
+                self.gpu.staged(self.stage_key(), |table| table.add_device(id, max_bytes))?;
                 Ok(minted)
             }
             After::Close { device } => {
-                self.gpu.staged(|table| table.close_device(device));
+                self.gpu.staged(self.stage_key(), |table| table.close_device(device));
                 Ok(answer)
             }
             After::Release { id } => {
-                self.gpu.staged(|table| table.release(id));
+                self.gpu.staged(self.stage_key(), |table| table.release(id));
                 Ok(answer)
             }
             After::Mint {
@@ -841,7 +875,7 @@ impl RuntimeKernel {
             } => {
                 let id = answered_id(&answer, field)?;
                 self.gpu
-                    .staged(|table| table.add_handle(id, minted.kind(), device, bytes))?;
+                    .staged(self.stage_key(), |table| table.add_handle(id, minted.kind(), device, bytes))?;
                 with_field(&answer, field, minted.value(id, device))
             }
         }
@@ -891,9 +925,13 @@ impl RuntimeKernel {
         }
     }
 
+    pub(super) fn stage_key(&self) -> StageKey {
+        (self.id, orbital_core_base::sync::current_thread())
+    }
+
     /// End the step: its gpu table changes take hold when `committed`, and are dropped otherwise.
     pub(super) fn settle_gpu(&self, committed: bool) {
-        self.gpu.settle(committed);
+        self.gpu.settle(self.stage_key(), committed);
     }
 
     fn gpu_plan(
@@ -1190,6 +1228,211 @@ impl RuntimeKernel {
     }
 }
 
+impl crate::kernel::Turn<'_> {
+    /// Answer a `gpu/*` op: validate it against the table and the grants, unwrap its handles to ids, ask the host, and
+    /// mint the sealed handles of its answer. `None` for an op outside the family. A keyed `gpu/device-open` the host
+    /// defers answers later as a completion; [`Self::gpu_complete`] mints its device.
+    pub(super) fn gpu_os(
+        &self,
+        op: OsOp,
+        args: &[Value],
+        host_key: Option<&str>,
+        principal: Option<&str>,
+        orbital: Option<&str>,
+    ) -> Option<Result<Value, OsError>> {
+        if family_of(op) != OsFamily::Gpu {
+            return None;
+        }
+        let run = || -> Result<Value, OsError> {
+            let plan = self
+                .gpu
+                .seen(self.stage_key(), |table| self.gpu_plan(table, op, args, orbital))?;
+            let io = self.step_io();
+            let answer = io.os(op, &plan.ask, host_key, principal, orbital)?;
+            let deferred =
+                answer.is_null() && io.peek_call_verdict() == Some(CallVerdict::Deferred);
+            self.gpu_answered(op, plan.after, answer, deferred, host_key)
+        };
+        Some(
+            run().map_err(|error| {
+                OsError::new(error.kind, format!("{}: {}", op.name(), error.message))
+            }),
+        )
+    }
+}
+
 fn natural_value(value: Option<&Value>, what: &str) -> Result<Value, OsError> {
     Ok(Value::Int(as_int64(non_negative(value, what)?)?))
+}
+
+#[cfg(test)]
+mod owner_staging_tests {
+    use super::*;
+
+    fn program() -> RuntimeKernel {
+        let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
+        RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default())
+    }
+
+    /// `a` stages a gpu change in a step still running; `b`'s step fails and settles. Answers whether `a` still holds
+    /// what it staged.
+    fn a_keeps_its_staging_after_bs_failed_step(a: &RuntimeKernel, b: &RuntimeKernel) -> bool {
+        a.gpu.staged(a.stage_key(), |_| ());
+        b.settle_gpu(false);
+        a.gpu.inner.lock().staged.contains_key(&a.stage_key())
+    }
+
+    #[test]
+    fn an_owners_staged_gpu_change_survives_another_owners_failed_step() {
+        let program = program();
+        assert!(a_keeps_its_staging_after_bs_failed_step(&program.owner_kernel(), &program.owner_kernel()), "another owner's failed step dropped this owner's staged gpu change");
+    }
+
+    #[test]
+    fn control_two_programs_never_share_gpu_staging() {
+        assert!(a_keeps_its_staging_after_bs_failed_step(&program(), &program()));
+    }
+
+    fn committed(kernel: &RuntimeKernel) -> GpuTable {
+        kernel.gpu.inner.lock().committed.clone()
+    }
+
+    fn live_device(table: &GpuTable, id: i64) -> bool {
+        table.devices.get(&id).is_some_and(|device| device.live)
+    }
+
+    fn live_handle(table: &GpuTable, id: i64) -> bool {
+        table.handles.get(&id).is_some_and(|handle| handle.live)
+    }
+
+    fn seed_devices(program: &RuntimeKernel, ids: &[i64]) {
+        for &id in ids {
+            program.gpu.completed(|table| table.add_device(id, 64)).expect("seed device");
+        }
+    }
+
+    fn adds_device(kernel: &RuntimeKernel, id: i64) {
+        kernel.gpu.staged(kernel.stage_key(), |table| table.add_device(id, 64)).expect("add device");
+    }
+
+    #[test]
+    fn overlapping_owner_steps_both_keep_the_devices_they_added() {
+        let program = program();
+        let (a, b) = (program.owner_kernel(), program.owner_kernel());
+        adds_device(&a, 1);
+        adds_device(&b, 2);
+        a.settle_gpu(true);
+        b.settle_gpu(true);
+        let table = committed(&program);
+        assert!(live_device(&table, 1), "the later settle erased the device the earlier step committed");
+        assert!(live_device(&table, 2));
+    }
+
+    #[test]
+    fn control_owner_steps_one_after_the_other_keep_both_devices() {
+        let program = program();
+        let (a, b) = (program.owner_kernel(), program.owner_kernel());
+        adds_device(&a, 1);
+        a.settle_gpu(true);
+        adds_device(&b, 2);
+        b.settle_gpu(true);
+        let table = committed(&program);
+        assert!(live_device(&table, 1) && live_device(&table, 2));
+    }
+
+    fn handle_add_and_device_close(overlap: bool) -> GpuTable {
+        let program = program();
+        seed_devices(&program, &[1, 2]);
+        let (a, b) = (program.owner_kernel(), program.owner_kernel());
+        a.gpu.staged(a.stage_key(), |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
+        if !overlap {
+            a.settle_gpu(true);
+        }
+        b.gpu.staged(b.stage_key(), |table| table.close_device(2));
+        if overlap {
+            a.settle_gpu(true);
+        }
+        b.settle_gpu(true);
+        committed(&program)
+    }
+
+    #[test]
+    fn overlapping_handle_add_and_device_close_both_take_hold() {
+        let table = handle_add_and_device_close(true);
+        assert!(live_handle(&table, 10), "the close's settle erased the handle the other step added");
+        assert!(!live_device(&table, 2), "the handle's settle reopened the device the other step closed");
+        assert_eq!(table.devices.get(&1).map(|device| device.used), Some(8));
+    }
+
+    #[test]
+    fn control_handle_add_then_device_close_both_take_hold() {
+        let table = handle_add_and_device_close(false);
+        assert!(live_handle(&table, 10) && !live_device(&table, 2));
+        assert_eq!(table.devices.get(&1).map(|device| device.used), Some(8));
+    }
+
+    /// `a` commits a device while `b`'s step, staged before or after that commit, fails. Answers the committed table
+    /// right after `a`'s commit and after `b`'s failed settle.
+    fn failed_step_after_a_commit(overlap: bool) -> (String, String) {
+        let program = program();
+        let (a, b) = (program.owner_kernel(), program.owner_kernel());
+        adds_device(&a, 1);
+        if overlap {
+            adds_device(&b, 2);
+        }
+        a.settle_gpu(true);
+        let after_a = format!("{:?}", committed(&program));
+        if !overlap {
+            adds_device(&b, 2);
+        }
+        b.settle_gpu(false);
+        (after_a, format!("{:?}", committed(&program)))
+    }
+
+    #[test]
+    fn an_overlapping_failed_step_leaves_the_other_owners_commit_as_it_was() {
+        let (after_a, after_b) = failed_step_after_a_commit(true);
+        assert_eq!(after_a, after_b);
+    }
+
+    #[test]
+    fn control_a_later_failed_step_leaves_the_commit_as_it_was() {
+        let (after_a, after_b) = failed_step_after_a_commit(false);
+        assert_eq!(after_a, after_b);
+    }
+
+    /// A completion registers device 2 and a buffer on device 1 while `a`'s step (staged first when `overlap`) adds a
+    /// buffer on device 1. Answers the committed table once `a` commits.
+    fn completion_during_a_step(overlap: bool) -> GpuTable {
+        let program = program();
+        seed_devices(&program, &[1]);
+        let a = program.owner_kernel();
+        let step = |a: &RuntimeKernel| {
+            a.gpu.staged(a.stage_key(), |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
+        };
+        if overlap {
+            step(&a);
+        }
+        program.gpu.completed(|table| table.add_device(2, 64)).expect("complete device");
+        program.gpu.completed(|table| table.add_handle(11, GPU_BUFFER, 1, 4)).expect("complete handle");
+        if !overlap {
+            step(&a);
+        }
+        a.settle_gpu(true);
+        committed(&program)
+    }
+
+    #[test]
+    fn a_completion_during_a_step_survives_the_steps_commit() {
+        let table = completion_during_a_step(true);
+        assert!(live_device(&table, 2) && live_handle(&table, 11) && live_handle(&table, 10));
+        assert_eq!(table.devices.get(&1).map(|device| device.used), Some(12));
+    }
+
+    #[test]
+    fn control_a_completion_before_a_step_survives_the_steps_commit() {
+        let table = completion_during_a_step(false);
+        assert!(live_device(&table, 2) && live_handle(&table, 11) && live_handle(&table, 10));
+        assert_eq!(table.devices.get(&1).map(|device| device.used), Some(12));
+    }
 }

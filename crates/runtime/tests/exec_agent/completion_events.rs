@@ -95,8 +95,8 @@ fn kernel_over(
 }
 
 fn after_go(kernel: &RuntimeKernel) -> (String, serde_json::Value) {
-    kernel.dispatch("Runner", None, "GO", Value::Null).unwrap();
-    let snapshot = kernel.snapshot_trait("Runner", None);
+    kernel.host_turn(None).dispatch("Runner", None, "GO", Value::Null).unwrap();
+    let snapshot = kernel.host_turn(None).snapshot_trait("Runner", None);
     let entity = serde_json::to_value(&snapshot.entity).unwrap();
     (snapshot.state, entity["got"].clone())
 }
@@ -129,7 +129,7 @@ fn a_call_service_success_fires_its_success_event_with_the_result() {
     );
     let (state, got) = after_go(&k);
     assert_eq!(state, "done");
-    assert_eq!(got, json!({ "embeddings": [1.0] }));
+    assert_eq!(got, json!({ "value": { "embeddings": [1.0] } }));
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn a_substrate_op_success_fires_its_success_event_with_the_result() {
     );
     let (state, got) = after_go(&k);
     assert_eq!(state, "done");
-    assert_eq!(got, json!({ "result": "ok" }));
+    assert_eq!(got, json!({ "value": "ok" }));
 }
 
 #[test]
@@ -269,8 +269,10 @@ mod agent_ports {
         for row in fixture["rows"]["Note"].as_array().unwrap() {
             cache.create("Note", &as_value(row)).unwrap();
         }
+        // Report: the shared corpus holds malformed calls whose run-time refusal is the vector's subject.
         let config = KernelConfig {
             substrate_handler: host.map(|h| h as Arc<dyn SubstrateHandler>),
+            load_check: orbital_core_runtime::config::LoadCheck::Report,
             ..KernelConfig::default()
         };
         let kernel = RuntimeKernel::new(
@@ -281,8 +283,8 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, Json::Array(effect)))
             .unwrap();
-        kernel.dispatch("Chat", None, "GO", Value::Null).unwrap();
-        let snapshot = kernel.snapshot_trait("Chat", None);
+        kernel.host_turn(None).dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (snapshot.state, norm(entity["got"].clone()))
     }
@@ -305,7 +307,7 @@ mod agent_ports {
             let expect = &case["expect"];
             if expect["ok"] == true {
                 assert_eq!(state, "done", "{name}");
-                assert_eq!(got["result"], norm(expect["result"].clone()), "{name}");
+                assert_eq!(got["value"], norm(expect["result"].clone()), "{name}");
                 assert!(got.get("text").is_none(), "{name}: the answer carries the result once, no text copy: {got}");
                 assert_eq!(got.as_object().map(|o| o.len()), Some(1), "{name}: the result only");
             } else {
@@ -348,7 +350,7 @@ mod agent_ports {
         let (state, got) = play(&fixture, &case, None);
         assert_eq!(state, "done");
         assert_eq!(
-            got["result"],
+            got["value"],
             json!({ "ok": false, "error": "'Desk.Chat.SECRET' is not a declared external input" })
         );
     }
@@ -367,9 +369,9 @@ mod agent_ports {
             .register_schema(schema_with(fixture, effect))
             .unwrap();
         kernel
-            .dispatch("Chat", None, "GO", as_value(&payload))
+            .host_turn(None).dispatch("Chat", None, "GO", as_value(&payload))
             .unwrap();
-        let snapshot = kernel.snapshot_trait("Chat", None);
+        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (snapshot.state, norm(entity["got"].clone()))
     }
@@ -412,7 +414,7 @@ mod agent_ports {
         let (state, got) = run_effect(&fixture, effect, json!({ "entity": "Tag" }));
         assert_eq!(state, "done");
         assert_eq!(
-            got["result"],
+            got["value"],
             json!({ "entity": "Tag", "count": 0, "rows": [] })
         );
     }
@@ -431,7 +433,7 @@ mod agent_ports {
         assert_eq!(state, "done");
         assert_eq!(got["key"], json!("k1"));
         assert_eq!(
-            got["result"],
+            got["value"],
             json!({ "entity": "Tag", "count": 0, "rows": [] })
         );
     }
@@ -496,7 +498,7 @@ mod agent_ports {
             .register_schema(schema_with(&fixture, effect))
             .unwrap();
         let mut progress = kernel
-            .start_dispatch("Chat", None, "GO", Value::Null, None, None)
+            .host_turn(None).start_dispatch("Chat", None, "GO", Value::Null, None, None)
             .unwrap();
         let mut asked = None;
         while let Progress::Await {
@@ -529,7 +531,7 @@ mod agent_ports {
             progress = kernel.resume(continuation, replies).unwrap();
         }
         let (key, routed) = asked.expect("GO asked its host for the op");
-        let snapshot = kernel.snapshot_trait("Chat", None);
+        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (key, routed, snapshot.state, norm(entity["got"].clone()))
     }
@@ -551,7 +553,7 @@ mod agent_ports {
             .register_schema(schema_with(&fixture, effect))
             .unwrap();
         let mut progress = kernel
-            .start_dispatch("Chat", None, "GO", Value::Null, None, None)
+            .host_turn(None).start_dispatch("Chat", None, "GO", Value::Null, None, None)
             .unwrap();
         let mut asked = None;
         while let Progress::Await {
@@ -601,8 +603,11 @@ mod agent_ports {
                 "audio/change-music",
                 vec![as_value(&json!("theme"))],
             ),
-            (json!(["audio/change-music"]), "audio/change-music", vec![]),
-            (json!(["audio/stop-music"]), "audio/stop-music", vec![]),
+            (
+                json!(["audio/stop-music", 250]),
+                "audio/stop-music",
+                vec![as_value(&json!(250))],
+            ),
             (json!(["auth/sign-out"]), "auth/sign-out", vec![]),
         ];
         for (effect, op, args) in cases {
@@ -611,6 +616,22 @@ mod agent_ports {
                 Some((op.to_string(), args)),
                 "{effect}"
             );
+        }
+    }
+
+    #[test]
+    fn edge_an_audio_effect_missing_its_declared_operand_is_refused_at_load() {
+        let fixture: Json = from_json_str(VECTORS).unwrap();
+        for op in ["audio/change-music", "audio/stop-music"] {
+            let kernel = RuntimeKernel::new(
+                RuntimeEnvironment::Server,
+                Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+                KernelConfig::default(),
+            );
+            let refusal = kernel
+                .register_schema(schema_with(&fixture, json!([op])))
+                .expect_err(op);
+            assert!(format!("{refusal:?}").contains("ORB_LOAD_ARITY"), "{op}: {refusal:?}");
         }
     }
 
@@ -650,7 +671,7 @@ mod agent_ports {
         let (_, _, state, got) = keyed_dispatch_answered(answer);
         assert_eq!(state, "done");
         assert_eq!(got["key"], json!("k1"));
-        assert_eq!(got["result"], json!({ "ok": true, "emitted": [] }));
+        assert_eq!(got["value"], json!({ "ok": true, "emitted": [] }));
     }
 
     #[test]
@@ -692,7 +713,7 @@ mod agent_ports {
         );
         assert_eq!(
             got,
-            json!({ "result": { "valid": true } }),
+            json!({ "value": { "valid": true } }),
             "with no key beside the result"
         );
     }
@@ -739,19 +760,19 @@ mod agent_ports {
         kernel.register_schema(schema).unwrap();
         crate::support::identity::enable(&kernel, &[]);
         crate::support::identity::sign_in(&kernel, user["id"].as_str().unwrap(), json!({}));
-        kernel.dispatch("Reader", None, "GO", Value::Null).unwrap();
-        let entity = serde_json::to_value(&kernel.snapshot_trait("Reader", None).entity).unwrap();
+        kernel.host_turn(None).dispatch("Reader", None, "GO", Value::Null).unwrap();
+        let entity = serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Reader", None).entity).unwrap();
         norm(entity["got"].clone())
     }
 
     #[test]
     fn a_named_read_returns_only_the_rows_the_viewer_may_read() {
         assert_eq!(
-            read_as(json!({ "id": "u1" }))["result"],
+            read_as(json!({ "id": "u1" }))["value"],
             json!({ "entity": "Ticket", "count": 2, "rows": [{ "id": "t1", "owner": "u1" }, { "id": "t3", "owner": "u1" }] })
         );
         assert_eq!(
-            read_as(json!({ "id": "u2" }))["result"],
+            read_as(json!({ "id": "u2" }))["value"],
             json!({ "entity": "Ticket", "count": 1, "rows": [{ "id": "t2", "owner": "u2" }] })
         );
     }
@@ -760,7 +781,7 @@ mod agent_ports {
     fn control_a_viewer_who_owns_nothing_reads_no_rows() {
         let read = read_as(json!({ "id": "u3" }));
         assert_eq!(
-            read["result"],
+            read["value"],
             json!({ "entity": "Ticket", "count": 0, "rows": [] })
         );
         assert!(read.get("text").is_none(), "no text copy of the result: {read}");
@@ -793,8 +814,8 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, effect))
             .unwrap();
-        kernel.dispatch("Chat", None, "GO", Value::Null).unwrap();
-        let snapshot = kernel.snapshot_trait("Chat", None);
+        kernel.host_turn(None).dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
         (
             snapshot.state,
             norm(serde_json::to_value(&snapshot.entity).unwrap()["got"].clone()),
@@ -811,7 +832,7 @@ mod agent_ports {
         let effect = json!(["program/dispatch", { "inbound": "github", "body": "{}", "headers": { "x-sig": "s" } }, options()]);
         let (state, got) = run_hosted(&fixture, effect, Some(host.clone()));
         assert_eq!(state, "done", "{got}");
-        assert_eq!(got["result"], json!({ "status": 202, "body": "queued" }));
+        assert_eq!(got["value"], json!({ "status": 202, "body": "queued" }));
         assert_eq!(
             host.asked.lock().clone(),
             [(
@@ -846,7 +867,7 @@ mod agent_ports {
         let (state, got) = run_hosted(&fixture, effect, Some(host.clone()));
         assert_eq!(state, "done", "{got}");
         assert_eq!(
-            got["result"],
+            got["value"],
             json!({ "success": true, "transitioned": false })
         );
         assert_eq!(
@@ -892,7 +913,7 @@ mod agent_ports {
             Some(host.clone()),
         );
         assert_eq!(state, "done", "{got}");
-        assert_eq!(got["result"]["trace"], json!([{ "seq": 1 }]));
+        assert_eq!(got["value"]["trace"], json!([{ "seq": 1 }]));
         assert_eq!(
             host.asked.lock().clone(),
             [("program/inputs".to_string(), json!([{ "trace": 2 }]))],
@@ -901,7 +922,7 @@ mod agent_ports {
         let (_, plain) = run_hosted(&fixture, json!(["program/inputs", options()]), None);
         for key in ["state", "stats", "trace"] {
             assert!(
-                plain["result"].get(key).is_none(),
+                plain["value"].get(key).is_none(),
                 "control: no option, no {key}: {plain}"
             );
         }
@@ -933,7 +954,7 @@ mod agent_ports {
                         "transitions": [
                             { "from": "idle", "to": "busy", "event": "GO", "effects": [["program/inputs", { "state": "Desk" }, { "emit": { "success": "READ" } }]] },
                             { "from": "busy", "to": "busy", "event": "STAY", "effects": [["program/inputs", { "state": "Desk" }, { "emit": { "success": "READ" } }]] },
-                            { "from": "busy", "to": "busy", "event": "READ", "effects": [["set", "@entity.got", ["json/stringify", "@payload.result"]]] }
+                            { "from": "busy", "to": "busy", "event": "READ", "effects": [["set", "@entity.got", ["json/stringify", "@payload.value"]]] }
                         ]
                     }
                 }]
@@ -952,8 +973,8 @@ mod agent_ports {
     #[test]
     fn an_effect_reading_the_states_sees_the_transition_it_belongs_to_committed() {
         let kernel = state_reading_kernel();
-        kernel.dispatch("Chat", None, "GO", Value::Null).unwrap();
-        let snapshot = kernel.snapshot_trait("Chat", None);
+        kernel.host_turn(None).dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
         let got: Json = from_json_str(
             serde_json::to_value(&snapshot.entity).unwrap()["got"]
                 .as_str()
@@ -974,8 +995,8 @@ mod agent_ports {
     #[test]
     fn control_an_event_that_fires_nothing_reads_nothing() {
         let kernel = state_reading_kernel();
-        kernel.dispatch("Chat", None, "STAY", Value::Null).unwrap();
-        let snapshot = kernel.snapshot_trait("Chat", None);
+        kernel.host_turn(None).dispatch("Chat", None, "STAY", Value::Null).unwrap();
+        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
         assert_eq!(snapshot.state, "idle");
         assert!(
             serde_json::to_value(&snapshot.entity).unwrap()["got"].is_null(),
@@ -992,7 +1013,7 @@ mod agent_ports {
             None,
         );
         assert_eq!(state, "done", "{got}");
-        let result = &got["result"];
+        let result = &got["value"];
         assert_eq!(result["state"]["orbital"], "Desk");
         let chat = result["state"]["traits"]
             .as_array()
@@ -1052,7 +1073,7 @@ mod substrate_arguments {
             json!(["program/eval", "@payload.program", { "nested": "@payload.program" }, options()]),
             config,
         );
-        k.dispatch("Runner", None, "GO", as_value_of(json!({ "program": "p" })))
+        k.host_turn(None).dispatch("Runner", None, "GO", as_value_of(json!({ "program": "p" })))
             .unwrap();
         assert_eq!(
             *host.seen.lock(),
@@ -1126,4 +1147,100 @@ fn control_a_fetch_error_that_merely_reads_like_a_denial_carries_no_code() {
         Arc::new(DownStore(words)),
     );
     assert_eq!(got, json!({ "error": words }));
+}
+
+// G-CROSS-935: an inbound whose handler asks a keyed `program/dispatch` is answered by the dispatch the host runs for it.
+mod inbound_wait_over_a_keyed_dispatch {
+    use super::*;
+    use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
+    use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoRequest};
+    use std::sync::{mpsc, OnceLock};
+
+    fn program() -> OrbitalSchema {
+        from_json_value(&json!({
+            "name": "HookApp", "inbound": ["h"], "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Hooks",
+                "entity": { "name": "Req", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Hook", "linkedEntity": "Req",
+                    "emits": [{ "event": "ANSWERED" }, { "event": "ASKED" }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "HOOK", "inbound": { "name": "h", "answers": "ANSWERED" } }, { "key": "LATER", "input": true }, { "key": "DONE" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "HOOK", "effects": [["program/dispatch", "Hooks.Hook.LATER", {}, { "key": "up-1", "emit": { "success": "DONE" } }]] },
+                            { "from": "idle", "to": "idle", "event": "DONE", "effects": [["emit", "ASKED", {}]] },
+                            { "from": "idle", "to": "idle", "event": "LATER", "effects": [["emit", "ANSWERED", { "status": 200, "body": "{\"later\":true}" }]] }] } }] }]
+        }))
+        .expect("a program")
+    }
+
+    /// The hook delivered while its handler's keyed `program/dispatch` runs on a host thread: `dispatching` is whether
+    /// that thread runs `Hook.LATER` (which answers) before it settles the ask.
+    fn delivered(dispatching: bool) -> orbital_core_base::inbound::InboundAnswer {
+        let config = KernelConfig {
+            substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn SubstrateHandler>),
+            ..KernelConfig::default()
+        };
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        kernel.register_schema(program()).expect("registered");
+        let (gate, opened) = mpsc::channel::<()>();
+        let opened = std::sync::Mutex::new(Some(opened));
+        let sink_cell: Arc<OnceLock<Arc<KernelCompletionSink>>> = Arc::default();
+        let answer: Arc<CompletionAnswerer> = {
+            let (kernel, sink_cell, store) = (kernel.clone(), sink_cell.clone(), store.clone());
+            Arc::new(move |request: &IoRequest| match request {
+                IoRequest::Substrate { key: Some(key), site: Some(site), .. } => {
+                    let (kernel, sink_cell, key, site) = (kernel.clone(), sink_cell.clone(), key.clone(), site.clone());
+                    let opened = opened.lock().unwrap().take().expect("one ask");
+                    std::thread::spawn(move || {
+                        let _ = opened.recv();
+                        if dispatching {
+                            kernel.host_turn(None).dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the host's dispatch ran");
+                        }
+                        let sink = sink_cell.get().expect("the sink is installed");
+                        sink.settle(&site, &key, Ok(from_json_value(&json!({ "ok": true })).unwrap()));
+                    });
+                    IoAnswer::ServiceDeferred
+                }
+                other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+            })
+        };
+        let done: Arc<CompletionDone> = Arc::new(|_, _, _, _, _| {});
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer.clone(), done));
+        sink_cell.set(sink.clone()).ok().expect("set once");
+        sink.clone().attached();
+
+        let route = kernel.inbound_route("h").expect("served");
+        let wait = kernel.await_inbound(&route);
+        let outcomes = {
+            let scope = sink.begin_dispatch_in(None, Some(wait.lineage()));
+            let ask = |request: &IoRequest| scope.answer(&*answer, request);
+            let started = kernel.start_inbound(&route, [], "", None).expect("delivered");
+            orbital_core_runtime::resumable::drive_blocking(&kernel, started, &ask).expect("the delivering dispatch ran")
+        };
+        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer: {outcomes:?}");
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(10))));
+            gate.send(()).expect("the host thread waits on its gate");
+            waiting.join().expect("the wait ended")
+        })
+    }
+
+    #[test]
+    fn an_inbound_whose_handler_asks_a_keyed_program_dispatch_that_answers_is_answered() {
+        let answer = delivered(true);
+        assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
+    }
+
+    #[test]
+    fn control_an_inbound_whose_handler_queues_nothing_is_unanswered() {
+        let answer = delivered(false);
+        let body: serde_json::Value = from_json_str(&answer.body).unwrap();
+        assert_eq!(answer.status, 500);
+        assert_eq!(
+            (body["code"].as_str(), body["trait"].as_str(), body["event"].as_str()),
+            (Some("inbound-unanswered"), Some("Hook"), Some("HOOK"))
+        );
+    }
 }

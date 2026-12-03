@@ -24,7 +24,7 @@ fn dispatch(mode: Option<&str>, effects: Json) -> ClientDispatch {
               "traits": [] }
         ]
     }));
-    kernel.dispatch_with_server_leg("Books", "InvoiceList", None, "INIT", Value::Null, Some("c1")).unwrap()
+    kernel.host_turn(None).dispatch_with_server_leg("Books", "InvoiceList", None, "INIT", Value::Null, Some("c1")).unwrap()
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn mode_of(declared: Option<&str>, entity_persistence: &str, collection: Option<
                     "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [] }] } }] }]
     }));
     kernel
-        .dispatch_with_server_leg("App", "Probe", None, "GO", Value::Null, Some("c1"))
+        .host_turn(None).dispatch_with_server_leg("App", "Probe", None, "GO", Value::Null, Some("c1"))
         .unwrap()
         .mode
 }
@@ -171,7 +171,7 @@ fn exec_dist_4_the_fold_skips_what_the_client_delivered_and_ignores_a_hosts_stat
     };
     let ran_listener = |delivered: HashSet<(String, String)>| {
         kernel()
-            .apply_server_response(&echo, &delivered)
+            .host_turn(None).apply_server_response(&echo, &delivered)
             .unwrap()
             .iter()
             .any(|(t, r)| t == "Listener" && r.executed)
@@ -197,16 +197,16 @@ fn exec_dist_4_the_fold_skips_what_the_client_delivered_and_ignores_a_hosts_stat
         }]
     }));
     let k = split();
-    k.dispatch_with_server_leg("Main", "Local", None, "GO", Value::Null, None).unwrap();
-    let d = k.dispatch_with_server_leg("Main", "Remote", None, "ASK", Value::Null, None).unwrap();
+    k.host_turn(None).dispatch_with_server_leg("Main", "Local", None, "GO", Value::Null, None).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("Main", "Remote", None, "ASK", Value::Null, None).unwrap();
     let host = EventResponse {
         success: true,
         transitioned: true,
         states: HashMap::from([("Local".to_string(), "idle".to_string()), ("Remote".to_string(), "answering".to_string())]),
         ..Default::default()
     };
-    k.apply_server_response(&host, &orbital_core_runtime::kernel::already_delivered_from(&d)).unwrap();
-    let state = |t: &str| k.get_state(t, None).map(|s| s.current_state);
+    k.host_turn(None).apply_server_response(&host, &orbital_core_runtime::kernel::already_delivered_from(&d)).unwrap();
+    let state = |t: &str| k.host_turn(None).get_state(t, None).map(|s| s.current_state);
     assert_eq!(state("Local").as_deref(), Some("busy"), "a host's state for a client-only trait is ignored");
     assert_eq!(state("Remote").as_deref(), Some("answering"), "control: a trait that awaits the host takes its state");
 }

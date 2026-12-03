@@ -178,7 +178,7 @@ pub enum LegResidence {
 
 /// Client → server event dispatch request. Mirror of `OrbitalEventRequest` (`bus.ts`).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRequest {
     pub event: String,
@@ -242,15 +242,40 @@ pub struct EventRequest {
     /// is a response carrying only `frames`, a snapshot unless the client is current (EXEC-DIST-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_since: Option<u64>,
+    /// The frame protocol the client folds (EXEC-DIST-7): `2` declares it reads a delta's `epoch` and takes a
+    /// `framesSince` answer merged from the record's log; 0 (absent) or 1 is protocol 1, sent exactly what it was
+    /// before epochs.
+    #[serde(default, skip_serializing_if = "frames_protocol_1")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<u8>", optional))]
+    pub frames_protocol: u8,
     /// The payload is one the server holds under this ticket: a deferred `gpu/` completion whose bytes never left the
     /// kernel's memory (`answerGpu`). The server puts it in place of `payload` when the request starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_payload: Option<u64>,
+    /// The parked dispatch (its flight) whose host asks the host was answering when it made this request: a service that
+    /// dispatch called, dispatching back. The server refuses it when that dispatch holds the process it would run in,
+    /// since the dispatch waits on this request's answer (EXEC-CONC-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_under: Option<u64>,
+}
+
+fn frames_protocol_1(protocol: &u8) -> bool {
+    *protocol <= 1
 }
 
 /// The option keys of a `program/dispatch` event request that become request fields as they are named.
-const DISPATCH_REQUEST_KEYS: [&str; 13] =
-    ["event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait", "framesSince"];
+const DISPATCH_REQUEST_KEYS: [&str; 15] = [
+    "event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait",
+    "framesSince", "framesProtocol", "tick",
+];
+
+/// The option key carrying the traits a delegated leg carries: kept when it is not null, so an empty list stays.
+const DISPATCH_TRAITS_KEY: &str = "traits";
+
+/// The `EventRequest` fields no `program/dispatch` option names: the payload is its own argument, and the rest are
+/// set by the host or the kernel, never sent by a client.
+#[cfg(test)]
+const HOST_ONLY_REQUEST_KEYS: [&str; 8] = ["payload", "eventId", "sourceTrait", "runTick", "behavior", "residence", "heldPayload", "askedUnder"];
 
 /// An empty text, record or list in an event request is absent, as the HTTP routes read it.
 fn dispatch_option_present(value: &serde_json::Value) -> bool {
@@ -278,8 +303,8 @@ impl EventRequest {
                 request.insert(key.to_string(), value);
             }
         }
-        if let Some(traits) = option("traits").filter(|v| !v.is_null()) {
-            request.insert("traits".to_string(), traits);
+        if let Some(traits) = option(DISPATCH_TRAITS_KEY).filter(|v| !v.is_null()) {
+            request.insert(DISPATCH_TRAITS_KEY.to_string(), traits);
         }
         // A route opens a mount batch (EXEC-SEED-7): an absent mount is the mount of no traits, whose event is none.
         if request.contains_key("route") {
@@ -484,6 +509,14 @@ pub enum TransitionRejectionCode {
     /// A client request named an event no client can produce (EXEC-DIST-8) and no declared external input: an internal
     /// step only the program's own cascade delivers (G-CROSS-959).
     NotClientSendable,
+}
+
+impl TransitionRejectionCode {
+    /// Whether a fold's rejection of this code is a failure the dispatch's caller hears: something authored ran and
+    /// failed or was cut off, as opposed to an event that simply moved nothing.
+    pub fn is_failure(self) -> bool {
+        matches!(self, Self::EffectFailed | Self::RepaintFailed | Self::CascadeCapped)
+    }
 }
 
 /// Who sent a request to a server-role kernel, which decides what [`crate::RuntimeKernel::refusal`] admits.
@@ -750,6 +783,13 @@ impl EventResponse {
             }]),
             ..Default::default()
         }
+    }
+
+    /// The steps the host ran, on a response a tab folds: a tab adopts a client-run trait's state only from a step the
+    /// host ran from the state it holds (EXEC-DIST-4).
+    pub fn stamp_hops(&mut self, outcomes: &[(String, crate::process_result::ProcessEventResult)]) {
+        let hops = TransitionHop::of_outcomes(outcomes);
+        self.transitions = (!hops.is_empty()).then_some(hops);
     }
 
     /// A client-facing request naming an inbound hook's event: only `/api/hooks/<name>` delivers it.

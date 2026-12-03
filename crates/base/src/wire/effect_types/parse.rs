@@ -106,6 +106,11 @@ pub fn is_known_effect_name(op: &str) -> bool {
         || crate::ir::effects::is_substrate_operator(op)
 }
 
+/// Whether the installed operator table answers `op` at all: the one head predicate, as an operator or as an effect.
+pub fn is_known_head(op: &str) -> bool {
+    crate::language::registry::try_get_operator(op).is_some() || is_known_effect_name(op)
+}
+
 pub(super) fn parse_emit(args: &[SExpression]) -> Option<Effect> {
     if args.is_empty() {
         return None;
@@ -191,13 +196,13 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         .last()
         .and_then(|a| parse_emit_config(&Value::from(a.clone())));
 
-    // `delete` carries only an id (`[delete, Type, id]`); `update` with 4
+    // `delete` and `read` carry only an id (`[delete, Type, id]`); `update` with 4
     // (non-options) args is id + data, with 3 the data carries its own id;
     // `create` takes data. A trailing options object never counts toward
     // this arity — see `strip_trailing_emit_options`.
     let positional = strip_trailing_emit_options(args);
     let (id, data) = match operation {
-        PersistOperation::Delete => (
+        PersistOperation::Delete | PersistOperation::Read => (
             positional
                 .get(2)
                 .and_then(|a| a.as_str())

@@ -7,13 +7,44 @@ use super::*;
 pub(super) type StepRun = (Vec<EffectResult>, Value, Vec<EffectRun>, Option<String>, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>);
 
 impl RuntimeKernel {
+
+    /// `ctx` as the running step's effects read it: where the step runs, whether its trait is the guest's declared seed
+    /// writer, and whether only the server's own endpoints mount it (EXEC-FIELD-2), on top of the program-step flag and run
+    /// its context already carries.
+    fn step_effects_context<'a>(&self, ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+        let (client_step, seed_writer) = (self.step_runs_in_client(), self.step_is_seed_writer());
+        let role = ctx.step_role();
+        let program_step = role.program_step || self.step_is_endpoint();
+        if role.client_step == client_step && role.seed_writer == seed_writer && role.program_step == program_step {
+            return std::borrow::Cow::Borrowed(ctx);
+        }
+        let mut stepped = ctx.clone();
+        stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, seed_writer, program_step, ..role.clone() });
+        std::borrow::Cow::Owned(stepped)
+    }
+
+    fn step_is_seed_writer(&self) -> bool {
+        self.turn_here().step_is_seed_writer()
+    }
+
+    fn step_is_endpoint(&self) -> bool {
+        self.turn_here().step_is_endpoint()
+    }
+
+    fn step_runs_in_client(&self) -> bool {
+        self.turn_here().step_runs_in_client()
+    }
+
+}
+
+impl crate::kernel::Turn<'_> {
     /// Execute effects and capture Set-effect data.
     pub(super) fn execute_effects_with_entity(
         &self,
         effects: &[SExpression],
         ctx: &BindingContext,
     ) -> Result<(Vec<EffectResult>, Value, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>), KernelError> {
-        let (effect_results, entity_data, _, _, scopes) = self.execute_effects_traced(effects, ctx)?;
+        let (effect_results, entity_data, _, _, scopes) = self.execute_effects_traced(effects, ctx, None)?;
         Ok((effect_results, entity_data, scopes))
     }
 
@@ -22,8 +53,11 @@ impl RuntimeKernel {
         &self,
         effects: &[SExpression],
         ctx: &BindingContext,
+        trait_name: Option<&str>,
     ) -> Result<StepRun, KernelError> {
-        let outer_scopes = std::mem::take(&mut *self.step.render_scopes.write());
+        let stepped = self.step_effects_context(ctx);
+        let ctx: &BindingContext = &stepped;
+        let outer_scopes = std::mem::take(&mut *self.scratch().render_scopes.write());
         let evaluator = Evaluator::new();
         let mut effect_results = Vec::new();
         let mut entity_data = PendingSets::new(ctx);
@@ -33,7 +67,7 @@ impl RuntimeKernel {
         let mut run_results: HashMap<usize, EffectResult> = HashMap::new();
         for (index, effect_expr) in effects.iter().enumerate() {
             let _effect = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "effect", op = ?effect_expr.operator()).entered();
-            let _peak = EffectPeak::open(effect_expr, || self.step.step_site.read().clone().unwrap_or_default().0);
+            let _peak = EffectPeak::open(effect_expr, || self.scratch().step_site.read().clone().unwrap_or_default().0);
             if failure.is_some() {
                 runs.push(EffectRun {
                     cost: None,
@@ -53,7 +87,7 @@ impl RuntimeKernel {
                 let run = match persist_run(effects, index) {
                     Ok(run) => run,
                     Err(fault) => {
-                        *self.step.render_scopes.write() = outer_scopes;
+                        *self.scratch().render_scopes.write() = outer_scopes;
                         return Err(fault.into());
                     }
                 };
@@ -68,7 +102,7 @@ impl RuntimeKernel {
                 let declared = match orbital_core_base::effect_types::parse_effect(effect_expr) {
                     Ok(declared) => declared,
                     Err(fault) => {
-                        *self.step.render_scopes.write() = outer_scopes;
+                        *self.scratch().render_scopes.write() = outer_scopes;
                         return Err(fault.into());
                     }
                 };
@@ -99,7 +133,7 @@ impl RuntimeKernel {
                     &mut entity_data,
                     &mut nested,
                 ) {
-                    *self.step.render_scopes.write() = outer_scopes;
+                    *self.scratch().render_scopes.write() = outer_scopes;
                     return Err(fault.into());
                 }
             }
@@ -115,7 +149,12 @@ impl RuntimeKernel {
             }
         }
 
-        let mut scopes = std::mem::replace(&mut *self.step.render_scopes.write(), outer_scopes);
+        if let (Some(trait_name), Some(collector)) = (trait_name, self.server_leg_collector()) {
+            if effect_results.iter().any(EffectResult::is_delegated) {
+                collector.attribute(trait_name);
+            }
+        }
+        let mut scopes = std::mem::replace(&mut *self.scratch().render_scopes.write(), outer_scopes);
         if failure.is_some() {
             effect_results.retain(is_thrown_failure);
             scopes.clear();
@@ -298,7 +337,7 @@ impl RuntimeKernel {
             if current.secret(&name).is_some() {
                 continue;
             }
-            if let Ok(Some(value)) = self.io.secret(&name, None) {
+            if let Ok(Some(value)) = self.step_io().secret(&name, None) {
                 if !value.expose().is_empty() {
                     held = Some(current.clone().with_secret(&name, value));
                 }
@@ -307,25 +346,26 @@ impl RuntimeKernel {
         held
     }
 
-    /// Why the running step may not fetch `entity`: it declares `@read server` and the step's trait runs in the client
-    /// (`[client]` or `[optimistic]`). `None` for every other fetch.
-    fn server_read_refusal(&self, entity: &str) -> Option<String> {
-        let server_only = self.registry.entity_definitions.read().get(entity).is_some_and(|def| {
-            def.access_waivers.as_ref().is_some_and(|waivers| waivers.read_server.is_some())
-        });
-        if !server_only {
-            return None;
-        }
-        let (trait_name, _) = self.step.step_site.read().clone().unwrap_or_default();
-        let refusal = || {
-            Some(format!(
-                "fetch: `{entity}` declares `@read server`, so only a server trait reads it; `{trait_name}` runs in the client"
-            ))
+    fn step_is_seed_writer(&self) -> bool {
+        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.is_seed_writer(trait_name))
+    }
+
+    fn step_is_endpoint(&self) -> bool {
+        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.endpoint_step(trait_name))
+    }
+
+    /// Whether the running step's trait runs in the client (`[client]`, or `[optimistic]` outside the server's own
+    /// endpoints): the step the read gate refuses an `@read server` entity (`entity_access::read_gate`).
+    fn step_runs_in_client(&self) -> bool {
+        let scratch = self.scratch();
+        let site = scratch.step_site.read();
+        let Some((trait_name, _)) = &*site else {
+            return false;
         };
-        match self.trait_dispatch_mode(&trait_name) {
-            Some(DispatchMode::HybridClientOnly) => refusal(),
-            Some(DispatchMode::RuntimeOptimistic) if !self.registry.endpoint_traits.read().contains(&trait_name) => refusal(),
-            _ => None,
+        match self.trait_dispatch_mode(trait_name) {
+            Some(DispatchMode::HybridClientOnly) => true,
+            Some(DispatchMode::RuntimeOptimistic) => !self.registry.endpoint_traits.read().contains(trait_name),
+            _ => false,
         }
     }
 
@@ -344,13 +384,6 @@ impl RuntimeKernel {
         let Some(effect) = orbital_core_base::effect_types::parse_effect(effect_expr)? else {
             return Ok(());
         };
-        if let Effect::Fetch { entity_type, .. } = &effect {
-            if let Some(refusal) = self.server_read_refusal(entity_type) {
-                tracing::error!(site = %self.effect_site(), entity = %entity_type, "kernel: fetch of a server-read entity refused");
-                effect_results.push(EffectResult::failed(effect.clone(), &refusal));
-                return Ok(());
-            }
-        }
         match &effect {
             Effect::Set { path, value } => {
                 let source = effect_expr.arguments().and_then(|args| args.get(1));
@@ -482,7 +515,7 @@ impl RuntimeKernel {
                 ctx,
                 effect_results,
                 CallShape::HOST,
-                |e, _| self.run_access_check(e),
+                |e, _| self.run_access_check(e, ctx),
             ),
             // A browser kernel's page is its host's: the facts are asked as a host-ask once the kernel has checked their names.
             Effect::BrowserPageFacts { emit, .. } if self.effect_executor.environment().is_client() => {
@@ -557,6 +590,8 @@ impl RuntimeKernel {
                             Value::Array(named) => named.iter().filter_map(|k| k.as_str()).collect(),
                             single => single.as_str().into_iter().collect(),
                         };
+                        #[cfg(feature = "wire-drivers")]
+                        self.cancel_socket_ops(&keys);
                         self.end_asks_of_keys(&keys);
                     }
                     effect_results.push(result);
@@ -564,7 +599,7 @@ impl RuntimeKernel {
             }
             Effect::RenderUi { .. } => {
                 if let Some(scope) = ctx.local_scope() {
-                    self.step.render_scopes.write().push((effect_results.len(), scope));
+                    self.scratch().render_scopes.write().push((effect_results.len(), scope));
                 }
                 effect_results.push(self.effect_executor.execute(&effect, ctx));
             }
@@ -595,13 +630,14 @@ impl RuntimeKernel {
             if delegated {
                 (self.effect_executor.execute(&resolved, ctx), None)
             } else {
+                let io = self.step_io();
                 if shape.at_call_site {
-                    self.io.set_call_site(self.call_site_of(emit));
+                    io.set_call_site(self.call_site_of(emit));
                 }
                 let result = run(&resolved, key.as_deref());
-                let verdict = shape.settles.and_then(|_| self.io.take_call_verdict());
+                let verdict = shape.settles.and_then(|_| io.take_call_verdict());
                 if shape.at_call_site {
-                    self.io.set_call_site(None);
+                    io.set_call_site(None);
                 }
                 (result, verdict)
             };
@@ -644,10 +680,11 @@ impl RuntimeKernel {
             );
             (EffectResult::failed(resolved.clone(), &message), None)
         } else {
-            self.io.set_call_site(self.call_site_of(emit.as_ref()));
+            let io = self.step_io();
+            io.set_call_site(self.call_site_of(emit.as_ref()));
             let result = self.effect_executor.execute(&resolved, ctx);
-            let verdict = self.io.take_call_verdict();
-            self.io.set_call_site(None);
+            let verdict = io.take_call_verdict();
+            io.set_call_site(None);
             (result, verdict)
         };
         if verdict == Some(CallVerdict::Deferred) {
@@ -679,8 +716,8 @@ impl RuntimeKernel {
                 .and_then(|k| k.as_str().map(str::to_string)),
             _ => None,
         };
-        self.io
-            .set_substrate_call(self.call_site_of(emit.as_ref()), key.clone());
+        let io = self.step_io();
+        io.set_substrate_call(self.call_site_of(emit.as_ref()), key.clone());
         let kernel_answers = matches!(effect, Effect::Custom { name, args, .. }
             if orbital_core_base::runs_on::is_local_mounted_reflection(name, args)
                 || orbital_core_base::runs_on::is_loaded_reflection(name, args)
@@ -691,8 +728,8 @@ impl RuntimeKernel {
         } else {
             self.run_agent_port(effect, ctx)
         };
-        let verdict = self.io.take_call_verdict();
-        self.io.set_call_site(None);
+        let verdict = io.take_call_verdict();
+        io.set_call_site(None);
         if verdict == Some(CallVerdict::Deferred) {
             self.note_deferred_ask(key.as_deref(), emit.as_ref().map(routes_of).unwrap_or_default());
         }
@@ -718,11 +755,11 @@ impl RuntimeKernel {
             return;
         };
         let key = custom_key(&resolved);
-        self.io
-            .set_substrate_call(self.call_site_of(Some(op_emit)), key.clone());
+        let io = self.step_io();
+        io.set_substrate_call(self.call_site_of(Some(op_emit)), key.clone());
         let mut result = self.effect_executor.execute(&resolved, ctx);
-        let verdict = self.io.take_call_verdict();
-        self.io.set_call_site(None);
+        let verdict = io.take_call_verdict();
+        io.set_call_site(None);
         if verdict == Some(CallVerdict::Deferred) {
             self.note_deferred_ask(key.as_deref(), routes_of(op_emit));
         }
@@ -762,7 +799,7 @@ impl RuntimeKernel {
                     continue;
                 }
                 super::relations::inject_relation_options(
-                    &*self.entity_source,
+                    &self.step_io(),
                     &defs,
                     &linked,
                     content,
@@ -773,9 +810,9 @@ impl RuntimeKernel {
 
     /// The call site of a `call-service` made by the step in flight.
     pub(super) fn call_site_of(&self, emit: Option<&FetchEmit>) -> Option<CallSite> {
-        let (trait_name, follow_on) = self.step.step_site.read().clone()?;
+        let (trait_name, follow_on) = self.scratch().step_site.read().clone()?;
         let entity_id = self
-            .step
+            .scratch()
             .step_frame
             .read()
             .clone()
@@ -797,16 +834,16 @@ impl RuntimeKernel {
     }
 
     /// The seed an unseeded `prob/*` stream of this dispatch takes: one journaled `Random` ask, made on first use, so a
-    /// replay from the journal draws the same values and two dispatches draw different ones. Built once per kernel
-    /// (the dispatch's own draw state lives in its context), so a dispatch only clones it.
+    /// replay from the journal draws the same values and two dispatches draw different ones. It asks through the
+    /// port as the step in flight sees it, so the draw is journaled in that step.
     pub(super) fn prob_entropy(&self) -> EntropySource {
-        self.prob_entropy.clone()
+        dispatch_scope::entropy_from(Arc::new(self.step_io()))
     }
 
     /// The boundary a cryptographic operator that draws entropy runs through: the entropy is fresh and never journaled,
     /// the journal records the operator's output, and a replay returns it without running the operator.
     pub(super) fn sealed_outputs(&self) -> SealedOutputs {
-        self.sealed_outputs.clone()
+        dispatch_scope::sealed_from(Arc::new(self.step_io()))
     }
 }
 
@@ -904,10 +941,14 @@ impl std::fmt::Display for EffectSite {
 }
 
 impl RuntimeKernel {
+
+}
+
+impl crate::kernel::Turn<'_> {
     /// The refusal of a null written to `field` of the step's own entity when that field declares no null (`T?`),
     /// EXEC-STEP-3: validate refuses every unguarded write that can carry one, so a validated program never reaches it.
     fn null_refused_by(&self, field: &str) -> Option<String> {
-        let (trait_name, _) = self.step.step_site.read().clone()?;
+        let (trait_name, _) = self.scratch().step_site.read().clone()?;
         let entity = self.linked_entity_of(&trait_name).unwrap_or(trait_name);
         let definitions = self.registry.entity_definitions.read();
         let declared = definitions
@@ -919,7 +960,7 @@ impl RuntimeKernel {
     }
 
     pub(super) fn effect_site(&self) -> EffectSite {
-        let trait_name = self.step.step_site.read().clone().map(|(t, _)| t);
+        let trait_name = self.scratch().step_site.read().clone().map(|(t, _)| t);
         let orbital = trait_name.as_deref().and_then(|t| self.emit_source(t).orbital);
         EffectSite { trait_name, orbital }
     }
@@ -1017,5 +1058,27 @@ impl Drop for EffectPeak {
         if let Some((window, op, trait_name)) = self.0.take() {
             tracing::debug!(target: "almadar:runtime:mem", trait_name = %trait_name, op = %op, peak_bytes = window.close(), "effect peak");
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_writer_step_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> RuntimeKernel {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.set_seed_writer(Some("Seeder".to_string()));
+        kernel
+    }
+
+    #[test]
+    fn a_tick_of_a_seed_writing_trait_is_not_a_seed_writer_but_its_event_entry_is() {
+        let kernel = kernel();
+        *kernel.scratch().step_site.write() = Some(("Seeder".to_string(), false));
+        assert!(kernel.host_turn(None).step_is_seed_writer(), "control: the event entry of the seed writer");
+        let _tick = kernel.enter_tick_step();
+        assert!(!kernel.host_turn(None).step_is_seed_writer(), "a tick of the seed writer");
     }
 }

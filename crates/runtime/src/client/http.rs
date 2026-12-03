@@ -3,7 +3,6 @@
 //! The blocking HTTP transport a client renderer posts events through
 //! (`SyncServerBridge`, feature `client-http`). All server-side effects (fetch,
 //! persist, call-service) are delegated through it.
-use orbital_core_base::json_value::from_json_str;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -35,10 +34,14 @@ pub enum BridgeError {
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
 
-    /// The host freed this client's session (EXEC-DIST-9, `409 SESSION_ENDED`): a mount with the frames the client holds
+    /// The host freed this client's session (EXEC-DIST-19, `409 SESSION_ENDED`): a mount with the frames the client holds
     /// revives it (the web transport's `SessionEndedError`).
     #[error("Session ended: {0}")]
     SessionEnded(String),
+
+    /// The host refused the request: its HTTP `status` (400 or above) and `body`.
+    #[error("Server error: status {status}: {body}")]
+    Refused { status: u16, body: String },
 }
 
 /// Build the canonical `EventRequest` (`@almadar/core`'s `OrbitalEventRequest` mirror)
@@ -72,38 +75,8 @@ pub struct PushedDispatch {
 pub enum FeedItem {
     Dispatch(PushedDispatch),
     Peer(orbital_core_base::bus_event::EmittedEvent),
-}
-
-#[cfg(feature = "client-http")]
-#[derive(serde::Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-enum FeedFrame {
-    #[serde(rename_all = "camelCase")]
-    Dispatch { orbital_name: String, request: EventRequest, response: EventResponse },
-    Bus {
-        event: String,
-        #[serde(default)]
-        payload: Option<Value>,
-        #[serde(default)]
-        source: Option<orbital_core_base::bus_event::BusEventSource>,
-    },
-    #[serde(other)]
-    Other,
-}
-
-/// A numbered frame's id, `<server boot>-<n>` (the web's `FrameNumber`): a reopened stream resumes after the last one
-/// applied, and a replay of one already applied is dropped.
-#[cfg(feature = "client-http")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FrameNumber {
-    boot: String,
-    n: u64,
-}
-
-#[cfg(feature = "client-http")]
-fn parse_frame_number(id: &str) -> Option<FrameNumber> {
-    let dash = id.rfind('-').filter(|dash| *dash > 0)?;
-    Some(FrameNumber { boot: id[..dash].to_string(), n: id[dash + 1..].parse().ok()? })
+    /// A live message of this client's own running call (a bus frame targeted at its origin).
+    Origin(orbital_core_base::bus_event::EmittedEvent),
 }
 
 /// The delay before a dropped stream is opened again.
@@ -151,15 +124,15 @@ impl Drop for LiveFeed {
 #[cfg(feature = "client-http")]
 fn read_frames(
     stream: impl std::io::BufRead,
-    seen: &mut Option<FrameNumber>,
+    seen: &mut crate::client::feed::Seen,
     mut deliver: impl FnMut(FeedItem) -> bool,
 ) {
     let mut data = String::new();
-    let mut id: Option<FrameNumber> = None;
+    let mut id: Option<String> = None;
     for line in stream.lines() {
         let Ok(line) = line else { return };
         if let Some(raw) = line.strip_prefix("id:") {
-            id = parse_frame_number(raw.strip_prefix(' ').unwrap_or(raw));
+            id = Some(raw.strip_prefix(' ').unwrap_or(raw).to_string());
             continue;
         }
         if let Some(chunk) = line.strip_prefix("data:") {
@@ -177,24 +150,16 @@ fn read_frames(
         if text.is_empty() {
             continue;
         }
-        if let Some(number) = number {
-            if seen.as_ref().is_some_and(|last| last.boot == number.boot && number.n <= last.n) {
-                continue;
-            }
-            *seen = Some(number);
+        if !seen.fresh(number.as_deref()) {
+            continue;
         }
-        match from_json_str::<FeedFrame>(&text) {
-            Ok(FeedFrame::Dispatch { orbital_name, request, response }) => {
-                if !deliver(FeedItem::Dispatch(PushedDispatch { orbital_name, request, response })) {
+        match crate::client::feed::item_of_frame(&text) {
+            Ok(Some(item)) => {
+                if !deliver(item) {
                     return;
                 }
             }
-            Ok(FeedFrame::Bus { event, payload, source }) => {
-                if !deliver(FeedItem::Peer(orbital_core_base::bus_event::EmittedEvent { event, payload, source })) {
-                    return;
-                }
-            }
-            Ok(FeedFrame::Other) => {}
+            Ok(None) => {}
             Err(e) => warn!(error = %e, "live feed: a frame was not understood"),
         }
     }
@@ -209,6 +174,8 @@ fn read_frames(
 pub struct SyncServerBridge {
     base_url: String,
     bearer: Bearer,
+    /// What the host declared in its `/register` answer; stateless until it has answered.
+    topology: std::sync::Arc<std::sync::RwLock<crate::client::bridge::HostTopology>>,
 }
 
 /// The bearer the native host holds for its viewer, shared by every clone of a bridge and read at each request, so a
@@ -225,17 +192,27 @@ fn refused(sent: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, 
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(status, response)) => {
             let body = response.into_string().unwrap_or_default();
-            let refusal: Option<serde_json::Value> = orbital_core_base::json_value::from_json_str(&body).ok();
-            let code = refusal.as_ref().and_then(|r| r.get("code")).and_then(serde_json::Value::as_str);
-            if status == 409 && code == Some("SESSION_ENDED") {
-                let error = refusal.as_ref().and_then(|r| r.get("error")).and_then(serde_json::Value::as_str).unwrap_or("the session ended");
-                return Err(BridgeError::SessionEnded(error.to_string()));
+            if let crate::client::refusal::HostRefusal::SessionEnded { reason } = crate::client::refusal::refusal_of_answer(status, &body) {
+                return Err(BridgeError::SessionEnded(reason));
             }
             error!(status, body = %body, "Server refused the event");
-            Err(BridgeError::Server(format!("status {status}: {body}")))
+            Err(BridgeError::Refused { status, body: body.to_string() })
         }
         Err(other) => Err(BridgeError::Network(other.to_string())),
     }
+}
+
+/// A sent request's HTTP status and body, whatever the status; only a request that got no answer is an error.
+#[cfg(feature = "client-http")]
+fn raw(sent: Result<ureq::Response, ureq::Error>) -> Result<(u16, String), BridgeError> {
+    let response = match sent {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(other) => return Err(BridgeError::Network(other.to_string())),
+    };
+    let status = response.status();
+    let body = response.into_string().map_err(|e| BridgeError::Network(e.to_string()))?;
+    Ok((status, body))
 }
 
 #[cfg(feature = "client-http")]
@@ -253,7 +230,27 @@ impl SyncServerBridge {
         let base_url = base_url.into();
         info!(url = %base_url, "Creating SyncServerBridge");
 
-        Self { base_url, bearer: Bearer::default() }
+        Self { base_url, bearer: Bearer::default(), topology: Default::default() }
+    }
+
+    /// What the host declared when [`Self::register`] last succeeded (stateless before it has).
+    pub fn topology(&self) -> crate::client::bridge::HostTopology {
+        self.topology.read().map(|held| *held).unwrap_or_default()
+    }
+
+    /// Post `schema` to the host's `/api/orbitals/register` and keep the topology its answer declares (the web
+    /// transport's `register`).
+    pub fn register(&self, schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<crate::client::bridge::HostTopology, BridgeError> {
+        let url = format!("{}/api/orbitals/register", self.base_url);
+        let (status, body) = raw(authorized(ureq::post(&url), &self.bearer).send_json(serde_json::json!({ "schema": schema })))?;
+        if matches!(status, 404 | 405) {
+            warn!(url = %url, status, "the host has no register route and declared no topology: its circuit state is carried on every leg");
+        }
+        let declared = crate::client::refusal::topology_of_register(status, &body)?;
+        if let Ok(mut held) = self.topology.write() {
+            *held = declared;
+        }
+        Ok(declared)
     }
 
     /// Hold `bearer` for every later request of this bridge and its clones; `None` sends none (signed out).
@@ -276,7 +273,7 @@ impl SyncServerBridge {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (base, client_id, halted, bearer) = (self.base_url.clone(), client_id.to_string(), stop.clone(), self.bearer.clone());
         std::thread::spawn(move || {
-            let mut seen = None;
+            let mut seen = crate::client::feed::Seen::default();
             while !halted.load(std::sync::atomic::Ordering::SeqCst) {
                 match stream_once(&base, &client_id, &bearer, &mut seen, &halted, &tx) {
                     Ok(()) => {}
@@ -389,17 +386,12 @@ impl SyncServerBridge {
 
         debug!(url = %url, event = %request.event, "Sending server leg (sync)");
 
-        let response = refused(authorized(ureq::post(&url), &self.bearer).send_json(request))?;
-
-        if response.status() != 200 {
-            let body = response.into_string().unwrap_or_default();
-            error!(body = %body, "Server returned error");
-            return Err(BridgeError::Server(body));
-        }
-
-        let event_response: EventResponse = response
-            .into_json()
-            .map_err(|e| BridgeError::Parse(e.to_string()))?;
+        let (status, body) = raw(authorized(ureq::post(&url), &self.bearer).send_json(request))?;
+        let event_response = crate::client::refusal::answer_of_leg(status, &body).inspect_err(|e| {
+            if !matches!(e, BridgeError::SessionEnded(_)) {
+                error!(status, body = %body, "Server refused the leg");
+            }
+        })?;
 
         debug!(
             success = event_response.success,
@@ -417,7 +409,7 @@ fn stream_once(
     base: &str,
     client_id: &str,
     bearer: &Bearer,
-    seen: &mut Option<FrameNumber>,
+    seen: &mut crate::client::feed::Seen,
     halted: &std::sync::atomic::AtomicBool,
     tx: &std::sync::mpsc::Sender<FeedItem>,
 ) -> Result<(), BridgeError> {
@@ -434,8 +426,8 @@ fn stream_once(
     let mut request = authorized(ureq::get(&format!("{base}/api/events")), bearer)
         .query("clientId", client_id)
         .query("ticket", &minted.ticket);
-    if let Some(last) = seen.as_ref() {
-        request = request.query("since", &format!("{}-{}", last.boot, last.n));
+    if let Some(since) = seen.since() {
+        request = request.query("since", &since);
     }
     let stream = request.call().map_err(|e| BridgeError::Network(e.to_string()))?;
     read_frames(std::io::BufReader::new(stream.into_reader()), seen, |frame| {
@@ -453,7 +445,7 @@ pub struct ServerBridgeBuilder {
 impl ServerBridgeBuilder {
     /// Create a new builder
     pub fn new() -> Self {
-        Self { base_url: None }
+        Self::default()
     }
 
     /// Set the server URL
@@ -469,7 +461,7 @@ impl ServerBridgeBuilder {
             .base_url
             .ok_or_else(|| BridgeError::InvalidRequest("Server URL is required".to_string()))?;
 
-        Ok(SyncServerBridge { base_url, bearer: Bearer::default() })
+        Ok(SyncServerBridge { base_url, bearer: Bearer::default(), topology: Default::default() })
     }
 }
 
@@ -481,6 +473,87 @@ mod tests {
     fn the_builder_keeps_the_url() {
         let bridge = ServerBridgeBuilder::new().url("http://localhost:3030").build_sync().unwrap();
         assert_eq!(bridge.base_url, "http://localhost:3030");
+    }
+
+    /// A host that answers every request with `answer` as JSON.
+    fn answering_host(answer: &'static str) -> String {
+        host_answering("200 OK", answer)
+    }
+
+    /// A host that reads each whole request and answers it with `status` and `answer`.
+    fn host_answering(status: &'static str, answer: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let Ok(mut connection) = connection else { return };
+                let mut reader = BufReader::new(connection.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let _ = write!(connection, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+            }
+        });
+        url
+    }
+
+    fn program() -> orbital_core_base::schema::types::OrbitalSchema {
+        orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "shop", "typeContractVersion": 1, "orbitals": [{
+                "name": "Shop",
+                "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": []
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_bridge_takes_its_topology_from_the_hosts_register_answer() {
+        use crate::client::bridge::HostTopology;
+        let bridge = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"stateful"}"#));
+        assert_eq!(bridge.topology(), HostTopology::CarriesCircuitState, "nothing is declared before the host answers");
+        assert_eq!(bridge.register(&program()).unwrap(), HostTopology::HoldsCircuitState);
+        assert_eq!(bridge.topology(), HostTopology::HoldsCircuitState);
+        assert_eq!(bridge.clone().topology(), HostTopology::HoldsCircuitState, "a clone shares the one answer");
+    }
+
+    #[test]
+    fn control_a_host_that_declares_no_topology_or_a_stateless_one_is_carried_the_state() {
+        use crate::client::bridge::HostTopology;
+        for answer in [r#"{"success":true}"#, r#"{"success":true,"topology":"stateless"}"#] {
+            let bridge = SyncServerBridge::new(answering_host(answer));
+            assert_eq!(bridge.register(&program()).unwrap(), HostTopology::CarriesCircuitState);
+        }
+    }
+
+    #[test]
+    fn control_a_host_with_no_register_route_declares_nothing_and_keeps_carrying_the_state() {
+        use crate::client::bridge::HostTopology;
+        let bridge = SyncServerBridge::new(host_answering("404 Not Found", ""));
+        assert_eq!(bridge.register(&program()).unwrap(), HostTopology::CarriesCircuitState);
+        assert_eq!(bridge.topology(), HostTopology::CarriesCircuitState);
+    }
+
+    #[test]
+    fn edge_a_host_that_refuses_the_program_or_names_an_unknown_topology_declares_nothing() {
+        use crate::client::bridge::HostTopology;
+        let refusing = SyncServerBridge::new(answering_host(r#"{"success":false,"error":"no"}"#));
+        assert!(matches!(refusing.register(&program()), Err(BridgeError::Server(_))));
+        let unknown = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"holds"}"#));
+        assert!(matches!(unknown.register(&program()), Err(BridgeError::Parse(_))));
+        assert_eq!(unknown.topology(), HostTopology::CarriesCircuitState);
     }
 
     #[test]
@@ -664,7 +737,7 @@ mod tests {
         fn a_bus_frame_is_handed_on_as_a_peer_emit_with_its_payload_and_source() {
             let mut seen = Vec::new();
             let frame = "data: {\"type\":\"bus\",\"event\":\"SAVED\",\"payload\":{\"title\":\"t\"},\"source\":{\"orbital\":\"Main\",\"trait\":\"Writer\"},\"timestamp\":1}\n\n";
-            read_frames(std::io::Cursor::new(frame), &mut None, |item| {
+            read_frames(std::io::Cursor::new(frame), &mut crate::client::feed::Seen::default(), |item| {
                 seen.push(item);
                 true
             });
@@ -679,7 +752,7 @@ mod tests {
         #[test]
         fn control_a_frame_that_is_neither_a_dispatch_nor_a_bus_emit_is_skipped() {
             let mut seen = Vec::new();
-            read_frames(std::io::Cursor::new("data: {\"type\":\"trace\",\"event\":\"X\"}\n\n"), &mut None, |item| {
+            read_frames(std::io::Cursor::new("data: {\"type\":\"trace\",\"event\":\"X\"}\n\n"), &mut crate::client::feed::Seen::default(), |item| {
                 seen.push(item);
                 true
             });

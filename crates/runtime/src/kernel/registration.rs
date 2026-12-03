@@ -2,84 +2,39 @@
 
 use orbital_core_base::json_value::from_json_value;
 use super::*;
+use crate::render_store::Process;
 
 impl RuntimeKernel {
-    /// Traits entering the mount: routed deliveries to them wait for their own lifecycle event.
     pub fn mount_traits<I, S>(&self, traits: I)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let traits: Vec<String> = traits.into_iter().map(Into::into).collect();
-        self.start_from_initial(&traits);
-        let awaiting = self.awaiting_lifecycle(traits);
-        self.mount.write().awaiting.extend(awaiting);
+        self.turn_here().mount_traits(traits)
     }
 
-    /// EXEC-SEED-8: every instance the current session holds of an entering trait is dropped, so it is made again at its
-    /// initial state, with its own frames (what it wrote to its `@entity`; a `[shared]` entity's frame is not its own),
-    /// and its last paint is forgotten so the lifecycle arm's paint is never taken for a repeat.
-    pub(super) fn start_from_initial(&self, traits: &[String]) {
-        self.state_manager.write().retain_instances(|state| {
-            !(traits.contains(&state.trait_name) && self.session_instance_id(state.entity_id.as_deref()).is_some())
-        });
-        self.frames.write().retain(|(key, eid), _| {
-            !(traits.contains(key) && self.session_instance_id(Some(eid)).is_some())
-        });
-        self.renders.write().forget_traits(traits.iter().map(String::as_str));
+    pub(super) fn mount_awaiting(&self) -> Vec<String> {
+        self.turn_here().mount_awaiting()
     }
 
-    /// `trait_name` is held in a state a step seeded (`program/step`'s `from`): it is past its lifecycle event, so a
-    /// delivery to it is not held for one (EXEC-SEED-2).
     pub fn seeded_past_lifecycle(&self, trait_name: &str) {
-        self.mount.write().awaiting.remove(trait_name);
+        self.turn_here().seeded_past_lifecycle(trait_name)
     }
 
-    /// The traits among `traits` that handle a lifecycle event: only those have one to wait for (a mount seeds
-    /// exactly them, `mounts_of`), so a trait with none is ready at once and hears its listens.
-    fn awaiting_lifecycle<I, S>(&self, traits: I) -> Vec<String>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        traits
-            .into_iter()
-            .map(Into::into)
-            .filter(|t: &String| self.lifecycle_event_of(t).is_some())
-            .collect()
-    }
-
-    /// A new mount replacing the previous one (a page switch): nothing held for
-    /// the old mount survives, and `traits` await their lifecycle event.
     pub fn remount_traits<I, S>(&self, traits: I)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let traits: Vec<String> = traits.into_iter().map(Into::into).collect();
-        self.start_from_initial(&traits);
-        let awaiting = self.awaiting_lifecycle(traits);
-        let mut mount = self.mount.write();
-        mount.awaiting.clear();
-        mount.held.clear();
-        self.renders.write().clear();
-        mount.awaiting.extend(awaiting);
+        self.turn_here().remount_traits(traits)
     }
 
-    /// Traits leaving the mount: nothing stays held for them.
     pub fn unmount_traits<I, S>(&self, traits: I)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut mount = self.mount.write();
-        let mut renders = self.renders.write();
-        for t in traits {
-            let t = t.into();
-            mount.awaiting.remove(&t);
-            mount.held.remove(&t);
-            renders.forget_traits([t.as_str()]);
-        }
+        self.turn_here().unmount_traits(traits)
     }
 
     /// Create a kernel with a trigger callback for listener events.
@@ -119,78 +74,6 @@ impl RuntimeKernel {
             .cloned()
             .for_each(add);
         Ok(found)
-    }
-
-    /// `credential-list`'s raw reply with the credentials the registered programs declare and the installed services registry's catalog beside the store's rows; any
-    /// other reply as it is.
-    pub(super) fn with_declared(&self, op: orbital_core_base::credential_admin::CredentialAdminOp, reply: Value) -> Result<Value, String> {
-        use orbital_core_base::credential_admin::CredentialAdminOp;
-        let (CredentialAdminOp::List, Value::Object(mut fields)) = (op, reply.clone()) else {
-            return Ok(reply);
-        };
-        let credentials = self.program_credentials()?;
-        let mut names: Vec<String> = Vec::new();
-        for credential in &credentials {
-            if !names.contains(&credential.env_var) {
-                names.push(credential.env_var.clone());
-            }
-        }
-        let held = if names.is_empty() {
-            crate::credential_admin::EnvTails::Held { tails: Vec::new() }
-        } else {
-            self.io.credential_env_tails(&names)?
-        };
-        let env = match held {
-            crate::credential_admin::EnvTails::Held { tails } => tails
-                .into_iter()
-                .map(|tail| {
-                    let mut row = ValueMap::from_iter([("name".into(), Value::String(tail.name.into()))]);
-                    if let Some(last4) = tail.last4 {
-                        row.insert("last4".into(), Value::String(last4.into()));
-                    }
-                    Value::object(row)
-                })
-                .collect::<Vec<_>>(),
-            crate::credential_admin::EnvTails::Unsupported => Vec::new(),
-        };
-        fields.insert("env".into(), Value::array(env));
-        let declared = credentials
-            .into_iter()
-            .map(|credential| {
-                Value::object(ValueMap::from_iter([
-                    ("group".into(), Value::String(credential.group.into())),
-                    ("envVar".into(), Value::String(credential.env_var.into())),
-                    ("description".into(), Value::String(credential.description.into())),
-                ]))
-            })
-            .collect::<Vec<_>>();
-        fields.insert("declared".into(), Value::array(declared));
-        let services = orbital_core_base::language::registry::baked_service_catalog()
-            .iter()
-            .map(|service| {
-                let credentials = service
-                    .credentials
-                    .iter()
-                    .map(|credential| {
-                        Value::object(ValueMap::from_iter([
-                            ("envVar".into(), Value::String(credential.env_var.clone().into())),
-                            ("required".into(), Value::Bool(credential.required)),
-                            ("description".into(), Value::String(credential.description.clone().into())),
-                        ]))
-                    })
-                    .collect::<Vec<_>>();
-                let mut fields = ValueMap::from_iter([
-                    ("name".into(), Value::String(service.name.clone().into())),
-                    ("credentials".into(), Value::array(credentials)),
-                ]);
-                if let Some(backend) = &service.backend {
-                    fields.insert("backend".into(), Value::String(backend.clone().into()));
-                }
-                Value::object(fields)
-            })
-            .collect::<Vec<_>>();
-        fields.insert("services".into(), Value::array(services));
-        Ok(Value::object(fields))
     }
 
     /// Name the program whose credentials this kernel's credential effects manage beside its own (an integrations
@@ -238,12 +121,54 @@ impl RuntimeKernel {
         self.register_schema_from(schema, "")
     }
 
+    /// Register `schema` in place of the registered program of the same name, as the host asks: every call still open
+    /// ends named as re-registered. [`Self::register_schema`] refuses a name already taken.
+    pub fn reregister_schema(&self, schema: OrbitalSchema) -> Result<(), KernelError> {
+        self.register_program(schema, "", true)
+    }
+
     /// [`Self::register_schema`] for a program read from `file` (relative to the booted `.orb`, empty for the booted one): its
     /// lazy orbitals sit beside it.
-    pub(super) fn register_schema_from(&self, mut schema: OrbitalSchema, file: &str) -> Result<(), KernelError> {
+    pub(super) fn register_schema_from(&self, schema: OrbitalSchema, file: &str) -> Result<(), KernelError> {
+        self.register_program(schema, file, false)
+    }
+
+    fn register_program(&self, schema: OrbitalSchema, file: &str, replace: bool) -> Result<(), KernelError> {
+        let orbitals: Vec<String> = schema.orbitals.iter().map(|orbital| orbital.name.clone()).collect();
+        let schema_name = schema.name.clone();
+        self.register_schema_body(schema, file, replace)?;
+        // A store driver registered again answers none of the calls its earlier definition had open (EXEC-STORE-4).
+        self.store_calls.end_driven_by(&orbitals);
+        if file.is_empty() {
+            self.end_open_calls_re_registered(&schema_name);
+            self.reload_tick_clock();
+        }
+        Ok(())
+    }
+
+    /// The program `name` was registered again: every call still open, of every kind, ends naming that (owner 2026-12-01).
+    fn end_open_calls_re_registered(&self, name: &str) {
+        let down = super::call::Down::ReRegistered(format!("the program {name} was registered again before the call was answered"));
+        self.store_calls.end_all();
+        self.end_all_reply_waits(&down);
+        self.end_owner_and_viewer_calls(&down);
+    }
+
+    fn register_schema_body(&self, mut schema: OrbitalSchema, file: &str, replace: bool) -> Result<(), KernelError> {
         if schema.resolved.is_none() && schema.type_contract_version.is_none() {
             return Err(KernelError::UnresolvedProgram { program: schema.name });
         }
+        if !replace && self.registry.schemas.read().contains_key(&schema.name) {
+            if file.is_empty() {
+                return Err(KernelError::DuplicateProgram { program: schema.name });
+            }
+            let orbital = schema.orbitals.first().map(|o| o.name.clone()).unwrap_or_default();
+            return Err(KernelError::LazyLoad {
+                reason: format!("{file} is named {name}, the name of a program already registered; a lazy file takes its orbital's name, so it would replace that program", name = schema.name),
+                orbital,
+            });
+        }
+        self.check_at_load(&schema)?;
         self.registry.row_shapes.write().clear();
         schema.bind_unlinked_traits_to_host_entity();
         if let Some(kernel) = &schema.dispatch_kernel {
@@ -330,6 +255,7 @@ impl RuntimeKernel {
                                 derived_fields: crate::entity_access::derived_field_exprs(def),
                                 field_updates: crate::entity_access::field_update_rules(def),
                                 create_server: def.access_waivers.as_ref().and_then(|w| w.create_server.clone()),
+                                read_server: def.access_waivers.as_ref().and_then(|w| w.read_server.clone()),
                                 declared_defaults: def
                                     .fields
                                     .iter()
@@ -338,6 +264,10 @@ impl RuntimeKernel {
                                     .collect(),
                                 declares_created_at: def.fields.iter().any(|f| f.name.as_deref() == Some("createdAt")),
                                 stamps: crate::entity_access::declared_stamps(def),
+                                now_defaults: crate::entity_access::now_defaults(def),
+                                create_anyone: def.access_waivers.as_ref().is_some_and(|w| w.create_anyone),
+                                update_anyone: def.access_waivers.as_ref().is_some_and(|w| w.update_anyone),
+                                delete_anyone: def.access_waivers.as_ref().is_some_and(|w| w.delete_anyone),
                             },
                         );
                     }
@@ -371,7 +301,7 @@ impl RuntimeKernel {
                 }
             }
         }
-        self.frames.write().mark_all();
+        self.records.mark_all_frames();
         {
             let defs = self.registry.entity_definitions.read();
             let mut defaults_held = self.registry.entity_defaults.write();
@@ -737,11 +667,10 @@ impl RuntimeKernel {
         *fork.i18n.write() = self.i18n.read().clone();
         *fork.mount_ledger.write() = self.mount_ledger.read().clone();
         *fork.grants.managed_credentials.write() = self.grants.managed_credentials.read().clone();
-        *fork.sessions.identities.write() = self.sessions.identities.read().clone();
+        fork.records.copy_identities_from(&self.records);
         fork.deliveries
             .write()
             .copy_placement(&self.deliveries.read());
-        fork.state_manager.write().share_definitions_from(&self.state_manager.read());
         let share_listeners = !fork.listener_manager.has_trigger_callback();
         if share_listeners {
             fork.listener_manager.share_from(&self.listener_manager);
@@ -786,13 +715,13 @@ impl RuntimeKernel {
             fork.bind_program_rows(&schemas[name]);
         }
         fork.inherit_lazy_stubs(self, share_listeners)?;
+        fork.reload_tick_clock();
         Ok(fork)
     }
 
-    /// One definition per trait, shared by the state manager and the registry.
+    /// One definition per trait, held by the registry alone.
     pub(super) fn register_trait(&self, trait_def: Arc<TraitDefinition>) -> Result<super::callsite_capture::TraitScan, KernelError> {
         debug!(trait_name = %trait_def.name, "Registering trait");
-        self.state_manager.write().register_shared_trait(Arc::clone(&trait_def));
         self.register_sealed_emit_fields(&trait_def);
         let scan = super::callsite_capture::scan(&trait_def);
         Arc::make_mut(&mut *self.registry.embedded_trait_refs.write()).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
@@ -819,6 +748,229 @@ impl RuntimeKernel {
     }
 }
 
+impl crate::kernel::Turn<'_> {
+    /// Traits entering the mount: routed deliveries to them wait for their own lifecycle event.
+    pub fn mount_traits<I, S>(&self, traits: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let traits: Vec<String> = traits.into_iter().map(Into::into).collect();
+        self.start_from_initial(&traits);
+        let awaiting = self.awaiting_lifecycle(traits);
+        self.with_session_mount(|mount| mount.awaiting.extend(awaiting));
+    }
+
+    /// `f` over the mount of the session this thread's dispatch runs in: the run's own session, entered on the thread
+    /// that drives it, and the program session for a viewer-less one (EXEC-SEED-2).
+    fn with_session_mount<R>(&self, f: impl FnOnce(&mut SessionMount) -> R) -> R {
+        match self.session_key() {
+            Some(session) => self.records.with_mount(&session, f),
+            None => f(&mut SessionMount::default()),
+        }
+    }
+
+    pub(super) fn mount_holds(&self, item: &CascadeItem) -> bool {
+        !self.mount.read().announcing
+            && !orbital_core_base::events::is_bus_excluded_event(&item.event)
+            && self.session_key().is_some_and(|session| self.records.mount_awaits(&session, &item.trait_name))
+    }
+
+    /// Hold `item` for its trait's lifecycle event in this session's mount; answers it back when it is not held.
+    pub(super) fn hold_for_mount(&self, item: CascadeItem) -> Option<CascadeItem> {
+        if !self.mount_holds(&item) {
+            return Some(item);
+        }
+        match self.session_key() {
+            Some(session) => self.records.mount_hold(&session, item),
+            None => Some(item),
+        }
+    }
+
+    /// This session's client posted its mount (`_awaitingInit`): the held deliveries it releases.
+    pub(super) fn sync_mount(&self, awaiting: HashSet<String>, lifecycle_targets: &[&str]) -> Vec<CascadeItem> {
+        self.with_session_mount(|mount| mount.sync(awaiting, lifecycle_targets))
+    }
+
+    /// `trait_name`'s instance `row` just ran `event` in this session: when that is the mount's lifecycle step, its held
+    /// deliveries. A keyed row's own `INIT` is the row's, never the trait's mount step.
+    pub(super) fn release_mount_after(&self, trait_name: &str, row: &str, event: &str) -> Vec<CascadeItem> {
+        if !orbital_core_base::events::is_bus_excluded_event(event) || self.is_keyed_row(trait_name, row) {
+            return Vec::new();
+        }
+        if !self.mount_awaits(trait_name) {
+            return Vec::new();
+        }
+        self.with_session_mount(|mount| mount.release_after(trait_name, event))
+    }
+
+    /// Whether `trait_name` awaits its lifecycle event in this session's mount.
+    pub(super) fn mount_awaits(&self, trait_name: &str) -> bool {
+        self.session_key().is_some_and(|session| self.records.mount_awaits(&session, trait_name))
+    }
+
+    /// The traits awaiting their lifecycle event in this session's mount.
+    pub(super) fn mount_awaiting(&self) -> Vec<String> {
+        self.session_key().map(|session| self.records.mount_awaiting(&session)).unwrap_or_default()
+    }
+
+    /// Whether this session's mount holds a delivery for `trait_name` on `row`.
+    pub(super) fn mount_holds_row(&self, trait_name: &str, row: &str) -> bool {
+        self.session_key().is_some_and(|session| self.records.mount_holds_row(&session, trait_name, row))
+    }
+
+    /// EXEC-SEED-8: every instance the current session holds of an entering trait is dropped, so it is made again at its
+    /// initial state, with its own frames (what it wrote to its `@entity`; a `[shared]` entity's frame is not its own),
+    /// its armed deadlines forgotten (EXEC-TICK-9), and its last paint is forgotten so the lifecycle arm's paint is never
+    /// taken for a repeat.
+    pub(super) fn start_from_initial(&self, traits: &[String]) {
+        let session = self.session_key();
+        if let Some(session) = &session {
+            self.records.drop_instances_of_traits(session, traits);
+        }
+        self.with_frames_mut(|frames| frames.retain(|(key, _), _| !traits.contains(key)));
+        if let Some(session) = &session {
+            self.records.forget_deadlines_of(session, traits);
+        }
+        self.with_render_viewer(|viewer| self.renders.write().forget_traits(viewer, traits.iter().map(String::as_str)));
+    }
+
+    /// `f` for the process this thread's dispatch runs as: the renders it acts on are its own alone. A reserved session
+    /// holds none, so `f` does not run for it.
+    pub(super) fn with_render_viewer<R: Default>(&self, f: impl FnOnce(&Process) -> R) -> R {
+        self.session_key().map(|process| f(&process)).unwrap_or_default()
+    }
+
+    /// `trait_name` is held in a state a step seeded (`program/step`'s `from`): it is past its lifecycle event, so a
+    /// delivery to it is not held for one (EXEC-SEED-2).
+    pub fn seeded_past_lifecycle(&self, trait_name: &str) {
+        self.with_session_mount(|mount| mount.awaiting.remove(trait_name));
+    }
+
+    /// The traits among `traits` that handle a lifecycle event: only those have one to wait for (a mount seeds
+    /// exactly them, `mounts_of`), so a trait with none is ready at once and hears its listens.
+    fn awaiting_lifecycle<I, S>(&self, traits: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        traits
+            .into_iter()
+            .map(Into::into)
+            .filter(|t: &String| self.lifecycle_event_of(t).is_some())
+            .collect()
+    }
+
+    /// A new mount replacing the previous one (a page switch): nothing held for
+    /// the old mount survives, and `traits` await their lifecycle event.
+    pub fn remount_traits<I, S>(&self, traits: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let traits: Vec<String> = traits.into_iter().map(Into::into).collect();
+        self.start_from_initial(&traits);
+        let awaiting = self.awaiting_lifecycle(traits);
+        self.with_session_mount(|mount| {
+            mount.awaiting.clear();
+            mount.held.clear();
+            self.with_render_viewer(|viewer| self.renders.write().clear(viewer));
+            mount.awaiting.extend(awaiting);
+        });
+    }
+
+    /// Traits leaving the mount: nothing stays held for them.
+    pub fn unmount_traits<I, S>(&self, traits: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.with_session_mount(|mount| {
+            self.with_render_viewer(|viewer| {
+                let mut renders = self.renders.write();
+                for t in traits {
+                    let t = t.into();
+                    mount.awaiting.remove(&t);
+                    mount.held.remove(&t);
+                    renders.forget_traits(viewer, [t.as_str()]);
+                }
+            });
+        });
+    }
+
+    /// `credential-list`'s raw reply with the credentials the registered programs declare and the installed services registry's catalog beside the store's rows; any
+    /// other reply as it is.
+    pub(super) fn with_declared(&self, op: orbital_core_base::credential_admin::CredentialAdminOp, reply: Value) -> Result<Value, String> {
+        use orbital_core_base::credential_admin::CredentialAdminOp;
+        let (CredentialAdminOp::List, Value::Object(mut fields)) = (op, reply.clone()) else {
+            return Ok(reply);
+        };
+        let credentials = self.program_credentials()?;
+        let mut names: Vec<String> = Vec::new();
+        for credential in &credentials {
+            if !names.contains(&credential.env_var) {
+                names.push(credential.env_var.clone());
+            }
+        }
+        let held = if names.is_empty() {
+            crate::credential_admin::EnvTails::Held { tails: Vec::new() }
+        } else {
+            self.step_io().credential_env_tails(&names)?
+        };
+        let env = match held {
+            crate::credential_admin::EnvTails::Held { tails } => tails
+                .into_iter()
+                .map(|tail| {
+                    let mut row = ValueMap::from_iter([("name".into(), Value::String(tail.name.into()))]);
+                    if let Some(last4) = tail.last4 {
+                        row.insert("last4".into(), Value::String(last4.into()));
+                    }
+                    Value::object(row)
+                })
+                .collect::<Vec<_>>(),
+            crate::credential_admin::EnvTails::Unsupported => Vec::new(),
+        };
+        fields.insert("env".into(), Value::array(env));
+        let declared = credentials
+            .into_iter()
+            .map(|credential| {
+                Value::object(ValueMap::from_iter([
+                    ("group".into(), Value::String(credential.group.into())),
+                    ("envVar".into(), Value::String(credential.env_var.into())),
+                    ("description".into(), Value::String(credential.description.into())),
+                ]))
+            })
+            .collect::<Vec<_>>();
+        fields.insert("declared".into(), Value::array(declared));
+        let services = orbital_core_base::language::registry::baked_service_catalog()
+            .iter()
+            .map(|service| {
+                let credentials = service
+                    .credentials
+                    .iter()
+                    .map(|credential| {
+                        Value::object(ValueMap::from_iter([
+                            ("envVar".into(), Value::String(credential.env_var.clone().into())),
+                            ("required".into(), Value::Bool(credential.required)),
+                            ("description".into(), Value::String(credential.description.clone().into())),
+                        ]))
+                    })
+                    .collect::<Vec<_>>();
+                let mut fields = ValueMap::from_iter([
+                    ("name".into(), Value::String(service.name.clone().into())),
+                    ("credentials".into(), Value::array(credentials)),
+                ]);
+                if let Some(backend) = &service.backend {
+                    fields.insert("backend".into(), Value::String(backend.clone().into()));
+                }
+                Value::object(fields)
+            })
+            .collect::<Vec<_>>();
+        fields.insert("services".into(), Value::array(services));
+        Ok(Value::object(fields))
+    }
+}
+
 impl RuntimeKernel {
     /// The kernel's policy for an `os/fetch`: the url must be text and its origin one the asking orbital's own program
     /// declares in `egress`. An ask no orbital makes is held to the union the deployment unit declares.
@@ -839,5 +991,38 @@ impl RuntimeKernel {
             return None;
         }
         Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Denied, format!("{}: {url} is not an origin the program declares in egress", op.name())))
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod re_registration_tests {
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::call::Down;
+    use crate::kernel::RuntimeKernel;
+    use crate::resumable::GuestReply;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::value::Value;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn program() -> orbital_core_base::schema::types::OrbitalSchema {
+        from_json_value(&json!({ "name": "app", "typeContractVersion": 1, "orbitals": [{
+            "name": "Things",
+            "entity": { "name": "Thing", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [] }] }))
+        .unwrap()
+    }
+
+    /// EXEC-CONC-9a: a call open when the program is registered again ends at once, named as re-registered.
+    #[test]
+    fn a_call_open_when_the_program_is_registered_again_ends_named_re_registered() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.register_schema(program()).unwrap();
+        let wait = kernel.await_reply(&GuestReply { events: vec!["DONE".into()], field: "id".into(), value: Value::string("1"), timeout_ms: 60_000 });
+        kernel.reregister_schema(program()).unwrap();
+        let down = wait.wait(std::time::Duration::from_secs(5)).expect_err("the wait ended");
+        assert!(matches!(down, Down::ReRegistered(_)), "ended as {down:?}");
+        assert!(down.contains("registered again"), "{down}");
     }
 }

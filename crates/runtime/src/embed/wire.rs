@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 /// A server leg and the orbital that owns the trait it is addressed to (the route it posts to).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutedLeg {
     pub orbital: String,
     pub leg: EventRequest,
@@ -60,8 +60,6 @@ pub struct DispatchWire {
     pub awaiting: Vec<AwaitingTrait>,
     /// The plain leg a stateful host is posted when the dispatch delegated no effect.
     pub stateful_leg: Option<StatefulLegWire>,
-    /// The traits whose pre-dispatch frame is the base a posted answer is folded against (`foldBase`).
-    pub fold_seeded: Vec<String>,
     /// The steps the dispatch ran, in order, for a mount batch to read as one cascade (EXEC-DIST-10).
     #[serde(skip)]
     #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]
@@ -84,7 +82,7 @@ pub struct BatchStep {
 
 /// The leg of a server-backed dispatch that delegated nothing, and the traits awaiting its answer.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatefulLegWire {
     pub orbital: String,
@@ -103,8 +101,6 @@ pub struct MountLegWire {
     /// The union of the seeds' already-realized `(trait, event)` pairs.
     pub already_delivered: Vec<(String, String)>,
     pub awaiting: Vec<AwaitingTrait>,
-    /// The seeds whose pre-dispatch frame is the fold base (`foldBase`).
-    pub fold_seeded: Vec<String>,
 }
 
 /// A mount batch: each seed's local dispatch and the legs to post, per host topology.
@@ -173,6 +169,10 @@ pub struct AppliedWire {
     /// `frames_since(since)` and fold the snapshot (EXEC-DIST-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resync: Option<crate::kernel::FramesResync>,
+    /// The fold's rejections the dispatch's caller hears ([`TransitionRejectionCode::is_failure`]).
+    ///
+    /// [`TransitionRejectionCode::is_failure`]: crate::effects::response::TransitionRejectionCode::is_failure
+    pub surfaced: Vec<crate::effects::response::TransitionRejection>,
 }
 
 /// Where an answer folded in flight order stands: folded, or queued behind an older flight.
@@ -201,6 +201,16 @@ pub struct FiredTick {
     #[serde(rename = "trait")]
     pub trait_name: String,
     pub tick: String,
+}
+
+/// What one wake of the program's clock hands its host (P-058 step 11 W10): the ticks due, each started as a `runTick`
+/// request to the orbital that keys it, the relayed items whose window closed, and when to wake next.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Wake {
+    pub ticks: BTreeMap<String, Vec<FiredTick>>,
+    pub relayed: Vec<crate::effects::LiveBroadcastItem>,
+    pub next_wake_in_ms: Option<u64>,
 }
 
 /// The listener cascade of one tick `emit`.

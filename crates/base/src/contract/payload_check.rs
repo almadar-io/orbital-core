@@ -9,9 +9,38 @@ use crate::schema::types::{split_event_address, ListenSource, PayloadField};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// The declared input a `listens`-addressed event names, resolved from the calling trait's position: `EVENT` is that
-/// trait's own, `Trait.EVENT` a trait of its orbital, `Orbital.Trait.EVENT` any orbital. A `*.EVENT` wildcard names
-/// none; so does a trait-relative address without a calling orbital. Mirrors the L2 rule in `orbital-compiler` `config_type.rs` `EventRefIndex::check`.
+/// The trait an event address names, from the position of the one that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventTarget {
+    Trait { orbital: String, trait_name: String },
+    /// `*.EVENT`: any trait.
+    Any,
+    /// A trait-relative address with no calling orbital, or a bare event with no calling trait.
+    Unresolved,
+}
+
+/// The one resolution of an event address: `EVENT` is the calling trait's own, `Trait.EVENT` a trait of the calling
+/// orbital, `Orbital.Trait.EVENT` any orbital, `*.EVENT` any trait. A caller that does not accept a bare event passes
+/// no `caller_trait`.
+pub fn resolve_event_ref(
+    source: Option<&ListenSource>,
+    caller_orbital: Option<&str>,
+    caller_trait: Option<&str>,
+) -> EventTarget {
+    let (orbital, trait_name) = match source {
+        Some(ListenSource::Any) => return EventTarget::Any,
+        Some(ListenSource::Orbital { orbital, trait_name, .. }) => (Some(orbital.as_str()), Some(trait_name.as_str())),
+        Some(ListenSource::Trait { trait_name, .. }) => (caller_orbital, Some(trait_name.as_str())),
+        None => (caller_orbital, caller_trait),
+    };
+    match (orbital, trait_name) {
+        (Some(orbital), Some(trait_name)) => EventTarget::Trait { orbital: orbital.to_string(), trait_name: trait_name.to_string() },
+        _ => EventTarget::Unresolved,
+    }
+}
+
+/// The declared input a `listens`-addressed event names, resolved by [`resolve_event_ref`]. A `*.EVENT` wildcard
+/// names none.
 pub fn find_input_by_address<'a>(
     inputs: &'a [ExternalInput],
     address: &str,
@@ -19,15 +48,8 @@ pub fn find_input_by_address<'a>(
     caller_trait: &str,
 ) -> Option<&'a ExternalInput> {
     let (event, source) = split_event_address(address);
-    let (orbital, trait_name) = match &source {
-        Some(ListenSource::Any) => return None,
-        Some(ListenSource::Orbital {
-            orbital,
-            trait_name,
-            ..
-        }) => (orbital.as_str(), trait_name.as_str()),
-        Some(ListenSource::Trait { trait_name, .. }) => (caller_orbital?, trait_name.as_str()),
-        None => (caller_orbital?, caller_trait),
+    let EventTarget::Trait { orbital, trait_name } = resolve_event_ref(source.as_ref(), caller_orbital, Some(caller_trait)) else {
+        return None;
     };
     inputs
         .iter()
@@ -675,5 +697,20 @@ mod tests {
             "control: not a declared input"
         );
         assert_eq!(find("*.DO_CREATE"), None, "a wildcard is not an address");
+    }
+
+    #[test]
+    fn one_resolution_serves_every_address_form() {
+        let t = |o: &str, n: &str| EventTarget::Trait { orbital: o.into(), trait_name: n.into() };
+        let r = |address: &str, orbital: Option<&str>, tr: Option<&str>| {
+            resolve_event_ref(split_event_address(address).1.as_ref(), orbital, tr)
+        };
+        assert_eq!(r("ASK", Some("O"), Some("T")), t("O", "T"));
+        assert_eq!(r("ASK", Some("O"), None), EventTarget::Unresolved, "a knob value must address a trait");
+        assert_eq!(r("ASK", None, Some("T")), EventTarget::Unresolved);
+        assert_eq!(r("X.ASK", Some("O"), Some("T")), t("O", "X"));
+        assert_eq!(r("X.ASK", None, Some("T")), EventTarget::Unresolved);
+        assert_eq!(r("P.X.ASK", None, None), t("P", "X"));
+        assert_eq!(r("*.ASK", Some("O"), Some("T")), EventTarget::Any);
     }
 }
