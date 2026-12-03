@@ -14,7 +14,7 @@ use crate::row_query::RowPage;
 use orbital_core_base::js_readable::to_js_readable_json;
 use orbital_core_base::row_set::RowSetRef;
 use crate::config::KernelConfig;
-use crate::tick_clock::{Calendar, TickClock};
+use crate::tick_clock::Calendar;
 use crate::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
 use crate::kernel::{EntryError, KernelError, RequestSession, RuntimeKernel, SessionStream};
 use crate::entity_source::EntitySource;
@@ -149,17 +149,11 @@ impl RunQueue {
     }
 }
 
-fn clock_of(kernel: &RuntimeKernel) -> Mutex<TickClock> {
-    Mutex::new(TickClock::from_programs(&kernel.registered_programs()))
-}
-
 /// A server-role kernel and the dispatches it has in flight.
 pub struct EmbeddedServer {
     kernel: Arc<RuntimeKernel>,
     /// The coalesced relay of tick-stamped dispatches to the other clients.
     tick_relay: Mutex<super::tick_relay::TickRelay>,
-    /// Which declared ticks are due on each pass ([`Self::tick_pass`]), the clock every host runs.
-    ticks: Mutex<TickClock>,
     flights: Mutex<HashMap<u64, Flight>>,
     /// The parked dispatches dropped because their session ended, by flight, with that session: the host's late answer to
     /// one is refused as `SESSION_ENDED` (EXEC-CONC-9a).
@@ -303,7 +297,6 @@ impl EmbeddedServer {
             .register_schema(schema)
             .map_err(EntryError::Register)?;
         Ok(Self {
-            ticks: clock_of(&kernel),
             kernel,
             tick_relay: Mutex::new(Default::default()),
             flights: Mutex::new(HashMap::new()),
@@ -324,7 +317,6 @@ impl EmbeddedServer {
         let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?.shared();
         kernel.answer_calls_by_host();
         Ok(Self {
-            ticks: clock_of(&kernel),
             kernel,
             tick_relay: Mutex::new(Default::default()),
             flights: Mutex::new(HashMap::new()),
@@ -350,7 +342,6 @@ impl EmbeddedServer {
             .map_err(EntryError::ForkProgram)?.shared();
         kernel.answer_calls_by_host();
         Ok(Self {
-            ticks: clock_of(&kernel),
             kernel,
             tick_relay: Mutex::new(Default::default()),
             flights: Mutex::new(HashMap::new()),
@@ -417,19 +408,10 @@ impl EmbeddedServer {
     /// starts each as a `runTick` request to the orbital named. Same selection as the native host's tick pass for
     /// `[background]` ticks.
     pub fn tick_pass(&self, now_ms: u64) -> BTreeMap<String, Vec<FiredTick>> {
-        self.kernel.free_quiet_sessions();
-        let mut clock = self.ticks.lock();
-        let mut due = clock.due(now_ms, || Calendar::at(self.kernel.clock_now() as i64));
-        if !clock.is_paused() {
-            due.extend(self.kernel.due_deadline_ticks());
-        }
+        let due = self.kernel.due_ticks_at(now_ms, || Calendar::at(self.kernel.clock_now() as i64));
         let mut by_orbital: BTreeMap<String, Vec<FiredTick>> = BTreeMap::new();
         for (trait_name, tick) in due {
-            if !self.kernel.tick_runs(&trait_name, &tick) {
-                continue;
-            }
-            let owner = self.kernel.orbital_of_trait(&trait_name);
-            let Some(orbital) = clock.orbital_of(&trait_name, &tick).map(str::to_string).or(owner) else { continue };
+            let Some(orbital) = self.kernel.tick_orbital(&trait_name, &tick) else { continue };
             let orbital = orbital.as_str();
             let entry = FiredTick { trait_name, tick };
             match by_orbital.get_mut(orbital) {
@@ -446,33 +428,27 @@ impl EmbeddedServer {
     /// [`Self::tick_pass`] can run anything, the declared ticks and the armed deadlines alike; `None` while nothing is
     /// due ever (no tick declared, or the clock paused with no deadline armed). A host sleeps until then.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        let clock = self.ticks.lock();
-        let ticks = clock.next_due_in_ms(now_ms);
-        let deadline = (!clock.is_paused())
-            .then(|| self.kernel.next_deadline_ms())
-            .flatten()
-            .map(|due| (due - self.kernel.clock_now()).max(0.0).ceil() as u64);
-        ticks.into_iter().chain(deadline).min()
+        self.kernel.next_wake_in_ms(now_ms)
     }
 
     /// Whether the program declares any tick: a host runs its timer only then.
     pub fn declares_ticks(&self) -> bool {
-        !self.ticks.lock().is_empty()
+        self.kernel.declares_ticks()
     }
 
     /// Stop the tick clock; declared ticks and their phase are kept.
     pub fn tick_pause(&self) {
-        self.ticks.lock().pause();
+        self.kernel.tick_pause();
     }
 
     /// Restart the tick clock; the paused span is never counted.
     pub fn tick_resume(&self) {
-        self.ticks.lock().resume();
+        self.kernel.tick_resume();
     }
 
     /// Whether the tick clock is stopped.
     pub fn tick_paused(&self) -> bool {
-        self.ticks.lock().is_paused()
+        self.kernel.tick_paused()
     }
 
     /// This host holds the circuit state ([`RuntimeKernel::set_stateful`]).

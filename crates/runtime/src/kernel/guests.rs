@@ -63,8 +63,6 @@ pub struct GuestSession {
     route: Arc<RwLock<GuestRoute>>,
     /// When a viewer's stream last ticked the guest ([`guest_ticks_now_ms`]); its host ticks it while none has lately.
     viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
-    /// The tick clock of a guest with no host of its own: `program/tick { guest }` passes it on the asking step's clock.
-    ticks: Arc<orbital_core_base::sync::Mutex<crate::tick_clock::TickClock>>,
     /// The tags (`program/open { log }`, e.g. app and release) every JSON log line of the guest's work carries.
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
     /// A client-role guest (`program/open { role: "client" }`): its dispatches answer the legs it plans.
@@ -2162,7 +2160,6 @@ impl crate::kernel::Turn<'_> {
                     mounted,
                 })),
                 viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                ticks: Arc::new(orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&opened_kernel.registered_programs()))),
                 log_tags: log_tags.clone(),
                 client: None,
                 served,
@@ -2344,7 +2341,6 @@ impl crate::kernel::Turn<'_> {
                 mounted: seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
             })),
             viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            ticks: Arc::new(orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&kernel.registered_programs()))),
             log_tags: None,
             client: Some(ClientGuest { embedded, holds }),
             served: None,
@@ -2968,7 +2964,7 @@ impl crate::kernel::Turn<'_> {
         }
         let viewer: Option<Arc<str>> = session_option(args.first(), "program/tick")?.map(Arc::from);
         let now_ms = (*self.scratch().dispatch_now.read()).unwrap_or_else(|| self.clock_now()).max(0.0) as u64;
-        let interval = session.ticks.lock().due(now_ms, || crate::tick_clock::Calendar::at(self.clock_now() as i64));
+        let interval = session.kernel.declared_ticks_due(now_ms, || crate::tick_clock::Calendar::at(self.clock_now() as i64));
         // A pass named for an ended session steps nothing in it: its instances ended with it (EXEC-DIST-9).
         let ended = viewer.as_deref().is_some_and(|name| session.kernel.session_ended(name));
         let interval: Vec<_> = interval.into_iter().filter(|_| !ended).collect();
@@ -3383,7 +3379,6 @@ impl GuestSession {
                 read: orbital_core_base::sync::Mutex::new(Default::default()),
             }),
             viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            ticks: Arc::new(orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[]))),
             client: None,
             served: None,
         }

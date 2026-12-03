@@ -8,15 +8,89 @@ use super::resumable::DispatchOutcomes;
 /// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
 pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 
-/// How many times a deadline tick's `at` failed to evaluate; the armed rows are in each process's record.
-#[derive(Default)]
+/// The program's one clock (P-058 step 11 W7b): the declared interval and cron ticks' phases, beside the armed deadline
+/// rows each process's record holds, and how many times a deadline tick's `at` failed to evaluate.
 pub(crate) struct Deadlines {
     instants_failed: std::sync::atomic::AtomicUsize,
+    clock: orbital_core_base::sync::Mutex<crate::tick_clock::TickClock>,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Deadlines { instants_failed: Default::default(), clock: orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[])) }
+    }
 }
 
 impl Deadlines {
     pub(super) fn note_instant_failed(&self) {
         self.instants_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl RuntimeKernel {
+    /// The declared ticks of every registered program, their phases started again: run when a program is registered.
+    pub(super) fn reload_tick_clock(&self) {
+        *self.deadlines.clock.lock() = crate::tick_clock::TickClock::from_programs(&self.registered_programs());
+    }
+
+    /// One pass of the program's clock at monotonic `now_ms`, after freeing the sessions gone quiet: the declared ticks
+    /// due and, unless the clock is paused, the deadline ticks with a row whose instant has come, each that this kernel
+    /// runs (`tick_runs`), in that order. `calendar` is read only when a cron tick reaches its check.
+    pub fn due_ticks_at(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> Vec<(String, String)> {
+        self.free_quiet_sessions();
+        let mut due = {
+            let mut clock = self.deadlines.clock.lock();
+            let mut due = clock.due(now_ms, calendar);
+            if !clock.is_paused() {
+                due.extend(self.due_deadline_ticks());
+            }
+            due
+        };
+        due.retain(|(trait_name, tick)| self.tick_runs(trait_name, tick));
+        due
+    }
+
+    /// The declared interval and cron ticks due at monotonic `now_ms`, deadlines aside: for a pass that fires the deadline
+    /// rows each in the session that armed them.
+    pub(super) fn declared_ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> Vec<(String, String)> {
+        self.deadlines.clock.lock().due(now_ms, calendar)
+    }
+
+    /// The one fact a host's clock needs: how many milliseconds after monotonic `now_ms` the next [`Self::due_ticks_at`]
+    /// can answer anything, the declared ticks and the armed deadlines alike; `None` while nothing is ever due (no tick
+    /// declared, or the clock paused with no deadline armed). A host sleeps until then.
+    pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        let clock = self.deadlines.clock.lock();
+        let ticks = clock.next_due_in_ms(now_ms);
+        let deadline = (!clock.is_paused())
+            .then(|| self.next_deadline_ms())
+            .flatten()
+            .map(|due| (due - self.clock_now()).max(0.0).ceil() as u64);
+        ticks.into_iter().chain(deadline).min()
+    }
+
+    /// The orbital a due `(trait, tick)` is started on: the one that declares the tick, else the one that owns the trait.
+    pub fn tick_orbital(&self, trait_name: &str, tick: &str) -> Option<String> {
+        self.deadlines.clock.lock().orbital_of(trait_name, tick).map(str::to_string).or_else(|| self.orbital_of_trait(trait_name))
+    }
+
+    /// Whether any registered program declares a tick: a host runs its timer only then.
+    pub fn declares_ticks(&self) -> bool {
+        !self.deadlines.clock.lock().is_empty()
+    }
+
+    /// Stop the clock; declared ticks and their phase are kept.
+    pub fn tick_pause(&self) {
+        self.deadlines.clock.lock().pause();
+    }
+
+    /// Restart the clock; the paused span is never counted.
+    pub fn tick_resume(&self) {
+        self.deadlines.clock.lock().resume();
+    }
+
+    pub fn tick_paused(&self) -> bool {
+        self.deadlines.clock.lock().is_paused()
     }
 }
 
@@ -126,5 +200,50 @@ impl crate::kernel::Turn<'_> {
             (Some(entered), Some(at)) => Some(entered.max(at)),
             (one, other) => one.or(other),
         }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod clock_tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn registered(ticks: serde_json::Value) -> RuntimeKernel {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let program = serde_json::json!({ "name": "clock", "typeContractVersion": 1, "orbitals": [{
+            "name": "Clock",
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Pulse", "linkedEntity": "Beat",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                "ticks": ticks }] }] });
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+        kernel
+    }
+
+    fn noon() -> crate::tick_clock::Calendar {
+        crate::tick_clock::Calendar::at(43_200_000)
+    }
+
+    // P-058 step 11 W7b: a registered program's declared ticks are on its kernel's one clock, which names the next wake
+    // and answers what is due, so no host keeps a clock of its own.
+    #[test]
+    fn a_registered_programs_ticks_are_on_its_kernels_clock_which_names_the_next_wake() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }]));
+        assert!(kernel.declares_ticks());
+        assert_eq!(kernel.next_wake_in_ms(0), Some(0), "a tick no pass has captured is due on the next pass");
+        assert!(kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
+        assert_eq!(kernel.next_wake_in_ms(400), Some(600));
+        assert_eq!(kernel.due_ticks_at(1000, noon), [("Pulse".to_string(), "beat".to_string())]);
+        assert_eq!(kernel.tick_orbital("Pulse", "beat").as_deref(), Some("Clock"));
+    }
+
+    // Control: a program that declares no tick has no wake and nothing due.
+    #[test]
+    fn control_a_program_declaring_no_tick_names_no_wake() {
+        let kernel = registered(serde_json::json!([]));
+        assert!(!kernel.declares_ticks());
+        assert_eq!(kernel.next_wake_in_ms(0), None);
+        assert!(kernel.due_ticks_at(5000, noon).is_empty());
     }
 }

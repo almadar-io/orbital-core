@@ -141,6 +141,7 @@ impl RuntimeKernel {
         self.store_calls.end_driven_by(&orbitals);
         if file.is_empty() {
             self.end_open_calls_re_registered(&schema_name);
+            self.reload_tick_clock();
         }
         Ok(())
     }
@@ -700,6 +701,7 @@ impl RuntimeKernel {
             fork.bind_program_rows(&schemas[name]);
         }
         fork.inherit_lazy_stubs(self, share_listeners)?;
+        fork.reload_tick_clock();
         Ok(fork)
     }
 
