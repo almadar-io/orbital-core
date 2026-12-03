@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// A host's answer to one request the port asked it to make.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum LegAnswer {
     /// The host answered with an HTTP `status` and `body`; the kernel reads it.
     Answered { status: u16, body: String },
@@ -31,8 +32,9 @@ pub enum LegAnswer {
 }
 
 /// What a host posts into the port.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ClientIn {
     /// The host's answer to [`ClientOut::Register`]; work posted before it waits.
     Registered { answer: LegAnswer },
@@ -40,12 +42,23 @@ pub enum ClientIn {
     Dispatch {
         #[serde(rename = "trait")]
         trait_name: String,
+        #[serde(rename = "entityId")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         entity_id: Option<String>,
         event: String,
+        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload", optional))]
         payload: Option<Value>,
     },
     /// A page's mount: each seed's lifecycle event, then one mount leg per owning orbital.
-    Mount { route: Option<String>, crumb: Option<String>, seeds: Vec<MountSeed>, payload: Option<Value> },
+    Mount {
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        route: Option<String>,
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        crumb: Option<String>,
+        seeds: Vec<MountSeed>,
+        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload", optional))]
+        payload: Option<Value>,
+    },
     /// The answer to [`ClientOut::Post`] `ask`.
     Answer { ask: u64, answer: LegAnswer },
     /// The instant the kernel named in [`ClientOut::NextWake`] came: its due ticks run.
@@ -53,11 +66,15 @@ pub enum ClientIn {
 }
 
 /// What the port hands a host.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ClientOut {
     /// Tell the host the program this client runs, and post its answer as [`ClientIn::Registered`].
-    Register { program: Box<OrbitalSchema> },
+    Register {
+        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject"))]
+        program: Box<OrbitalSchema>,
+    },
     /// Post `leg` to `orbital` raw, and post its answer as [`ClientIn::Answer`] `ask`.
     Post { ask: u64, orbital: String, leg: EventRequest },
     /// What input `input` painted before anything was posted, and the traits now awaiting its legs.
@@ -68,7 +85,10 @@ pub enum ClientOut {
     Failed { input: u64, message: String },
     /// How many milliseconds after the last [`ClientPort::run`]'s instant to post [`ClientIn::Wake`]; `None` while
     /// nothing is ever due.
-    NextWake { in_ms: Option<u64> },
+    NextWake {
+        #[serde(rename = "inMs")]
+        in_ms: Option<u64>,
+    },
 }
 
 /// A job waiting for the answer to its post.

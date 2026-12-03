@@ -10,11 +10,13 @@ use std::path::PathBuf;
 use ts_rs::Config;
 
 use super::super::serde_index::{flat_index, flat_index_of_source, index, Flat};
-use super::{annotate, collect_all, record_of, shape_of, Shape, Strict, TypeInfo};
+use super::{annotate, collect_all, discriminator, record_of, shape_of, Shape, Strict, TypeInfo};
 
 /// The wire types the native bridges decode; every wire type reachable from one is generated with it.
 const NATIVE_ROOTS: &[&str] = &[
     "AppliedWire",
+    "ClientIn",
+    "ClientOut",
     "DispatchMode",
     "DispatchWire",
     "EventRequest",
@@ -52,6 +54,8 @@ enum Decl {
     Struct(Vec<(String, Ty)>),
     Enum(Vec<String>),
     Flat { own: Vec<(String, Ty)>, flattened: Vec<(String, String)> },
+    /// A serde internally tagged enum: `tag` names the key whose wire value picks the variant; each variant's own fields.
+    Tagged { tag: String, variants: Vec<(String, Vec<(String, Ty)>)> },
 }
 
 struct Model {
@@ -170,6 +174,11 @@ impl Resolver<'_> {
             return self.flat(name, &flat);
         }
         let shape = self.strict.shape(name);
+        if let Shape::Union(items) = &shape {
+            if let Some(tag) = discriminator(items) {
+                return self.tagged(name, &tag, items);
+            }
+        }
         match &shape {
             Shape::Literal(l) if l.starts_with('"') => Decl::Enum(vec![l.trim_matches('"').to_string()]),
             Shape::Record(..) | Shape::Object(_) => Decl::Struct(self.fields(name, &shape)),
@@ -185,6 +194,33 @@ impl Resolver<'_> {
             other => panic!("kernel_wire_native: `{name}` is not a struct or a string enum ({other:?}); name it in OPAQUE or model it"),
         }
     }
+
+    fn tagged(&mut self, name: &str, tag: &str, items: &[Shape]) -> Decl {
+        let mut variants = Vec::new();
+        for item in items {
+            let (fields, deny) = record_of(item).unwrap_or_else(|| panic!("kernel_wire_native: a variant of `{name}` is not an object"));
+            let wire = fields
+                .iter()
+                .find(|f| f.key == tag)
+                .and_then(|f| match &f.shape {
+                    Shape::Literal(l) if l.starts_with('"') => Some(l.trim_matches('"').to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("kernel_wire_native: a variant of `{name}` has no text `{tag}`"));
+            let own = Shape::Record(fields.into_iter().filter(|f| f.key != tag).collect(), deny);
+            let fields = self.fields(&format!("{name}.{wire}"), &own);
+            variants.push((wire, fields));
+        }
+        let cases: Vec<String> = variants.iter().map(|(wire, _)| wire.clone()).collect();
+        enum_cases(&cases, name);
+        Decl::Tagged { tag: tag.to_string(), variants }
+    }
+}
+
+/// `word` with its first letter upper-cased: the name a variant's payload type takes.
+fn upper_first(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 fn resolve(strict: &Strict<'_>, flats: &BTreeMap<String, Flat>, roots: &[&str], opaque: &[&str]) -> Model {
@@ -419,6 +455,57 @@ fn swift(model: &Model) -> String {
                 }
                 out.push_str("    }\n}\n");
             }
+            Decl::Tagged { tag, variants } => {
+                let key = name_in(tag, SWIFT_KEYWORDS, name);
+                out.push_str(&format!("\nenum Kernel{name}: Codable {{\n"));
+                for (wire, fields) in variants {
+                    let case = name_in(&identifier(wire, name), SWIFT_KEYWORDS, name);
+                    if fields.is_empty() {
+                        out.push_str(&format!("    case {case}\n"));
+                    } else {
+                        out.push_str(&format!("    case {case}(Kernel{name}{})\n", upper_first(&identifier(wire, name))));
+                    }
+                }
+                out.push_str(&format!("\n    private enum Tag: String, CodingKey {{\n        case {key} = {tag:?}\n    }}\n"));
+                out.push_str(&format!(
+                    "\n    init(from decoder: Decoder) throws {{\n        let tag = try decoder.container(keyedBy: Tag.self).decode(String.self, forKey: .{key})\n        switch tag {{\n"
+                ));
+                for (wire, fields) in variants {
+                    let id = identifier(wire, name);
+                    let case = name_in(&id, SWIFT_KEYWORDS, name);
+                    if fields.is_empty() {
+                        out.push_str(&format!("        case {wire:?}: self = .{case}\n"));
+                    } else {
+                        out.push_str(&format!("        case {wire:?}: self = .{case}(try Kernel{name}{}(from: decoder))\n", upper_first(&id)));
+                    }
+                }
+                out.push_str(&format!(
+                    "        default: throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: \"Kernel{name} has no {tag} \\(tag)\"))\n        }}\n    }}\n"
+                ));
+                out.push_str("\n    func encode(to encoder: Encoder) throws {\n        var tag = encoder.container(keyedBy: Tag.self)\n        switch self {\n");
+                for (wire, fields) in variants {
+                    let case = name_in(&identifier(wire, name), SWIFT_KEYWORDS, name);
+                    if fields.is_empty() {
+                        out.push_str(&format!("        case .{case}:\n            try tag.encode({wire:?}, forKey: .{key})\n"));
+                        continue;
+                    }
+                    out.push_str(&format!(
+                        "        case .{case}(let value):\n            try tag.encode({wire:?}, forKey: .{key})\n            try value.encode(to: encoder)\n"
+                    ));
+                }
+                out.push_str("        }\n    }\n}\n");
+                for (wire, fields) in variants.iter().filter(|(_, fields)| !fields.is_empty()) {
+                    out.push_str(&format!("\nstruct Kernel{name}{}: Codable {{\n", upper_first(&identifier(wire, name))));
+                    for (field, ty) in fields {
+                        let field = name_in(field, SWIFT_KEYWORDS, name);
+                        match ty {
+                            Ty::Opt(_) => out.push_str(&format!("    var {field}: {} = nil\n", swift_ty(ty))),
+                            _ => out.push_str(&format!("    let {field}: {}\n", swift_ty(ty))),
+                        }
+                    }
+                    out.push_str("}\n");
+                }
+            }
         }
     }
     out
@@ -429,7 +516,7 @@ fn kotlin(model: &Model) -> String {
         "// GENERATED by `cargo test -p orbital-core-runtime --features ts-export --lib kernel_wire_native` (KERNEL_WIRE_NATIVE_WRITE=1) from\n\
          // orbital-core `embed::wire`. Do not edit: change the Rust wire types and regenerate.\n\n\
          package generated.patterns.core\n\n\
-         import kotlinx.serialization.KSerializer\nimport kotlinx.serialization.Serializable\nimport kotlinx.serialization.SerialName\nimport kotlinx.serialization.SerializationException\nimport kotlinx.serialization.descriptors.SerialDescriptor\nimport kotlinx.serialization.encoding.Decoder\nimport kotlinx.serialization.encoding.Encoder\nimport kotlinx.serialization.json.JsonArray\nimport kotlinx.serialization.json.JsonDecoder\nimport kotlinx.serialization.json.JsonElement\nimport kotlinx.serialization.json.JsonEncoder\nimport kotlinx.serialization.json.JsonObject\nimport kotlinx.serialization.json.decodeFromJsonElement\nimport kotlinx.serialization.json.encodeToJsonElement\n",
+         import kotlinx.serialization.ExperimentalSerializationApi\nimport kotlinx.serialization.KSerializer\nimport kotlinx.serialization.Serializable\nimport kotlinx.serialization.SerialName\nimport kotlinx.serialization.SerializationException\nimport kotlinx.serialization.descriptors.SerialDescriptor\nimport kotlinx.serialization.encoding.Decoder\nimport kotlinx.serialization.encoding.Encoder\nimport kotlinx.serialization.json.JsonArray\nimport kotlinx.serialization.json.JsonClassDiscriminator\nimport kotlinx.serialization.json.JsonDecoder\nimport kotlinx.serialization.json.JsonElement\nimport kotlinx.serialization.json.JsonEncoder\nimport kotlinx.serialization.json.JsonObject\nimport kotlinx.serialization.json.decodeFromJsonElement\nimport kotlinx.serialization.json.encodeToJsonElement\n",
     );
     for (name, items) in &model.tuples {
         let name = format!("Kernel{name}");
@@ -496,6 +583,34 @@ fn kotlin(model: &Model) -> String {
                 }
                 out.push_str(&reads.join(",\n"));
                 out.push_str(&format!("\n        )\n    }}\n\n    override fun serialize(encoder: Encoder, value: Kernel{name}) {{\n        throw SerializationException(\"Kernel{name} is read from the kernel, never written\")\n    }}\n}}\n"));
+            }
+            Decl::Tagged { tag, variants } => {
+                out.push_str(&format!(
+                    "\n@OptIn(ExperimentalSerializationApi::class)\n@Serializable\n@JsonClassDiscriminator({tag:?})\nsealed class Kernel{name} {{\n"
+                ));
+                for (wire, fields) in variants {
+                    let class = upper_first(&identifier(wire, name));
+                    let serial = format!("{wire:?}").replace('$', "\\$");
+                    if fields.is_empty() {
+                        out.push_str(&format!("    @Serializable\n    @SerialName({serial})\n    object {class} : Kernel{name}()\n"));
+                        continue;
+                    }
+                    let params: Vec<String> = fields
+                        .iter()
+                        .map(|(field, ty)| {
+                            let field = name_in(field, KOTLIN_KEYWORDS, name);
+                            match ty {
+                                Ty::Opt(_) => format!("val {field}: {} = null", kotlin_ty(ty)),
+                                _ => format!("val {field}: {}", kotlin_ty(ty)),
+                            }
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        "    @Serializable\n    @SerialName({serial})\n    data class {class}({}) : Kernel{name}()\n",
+                        params.join(", ")
+                    ));
+                }
+                out.push_str("}\n");
             }
         }
     }
@@ -642,10 +757,24 @@ fn an_optional_key_decodes_when_absent_and_a_required_key_never_defaults() {
 }
 
 #[test]
+fn a_kind_tagged_union_becomes_a_tagged_enum_and_a_sealed_class() {
+    let source = "#[derive(Serialize)] #[serde(tag = \"kind\", rename_all = \"camelCase\")] enum U { Post { ask: u64, note: Option<String> }, Wake }";
+    let decl = "type U = { \"kind\": \"post\", ask: number, note?: string, } | { \"kind\": \"wake\" }";
+    let model = model_of_source(source, &[("U", decl)], &["U"], &[]);
+    let (swift, kotlin) = (swift(&model), kotlin(&model));
+    for line in ["enum KernelU: Codable", "case post(KernelUPost)", "case wake", "case \"post\":", "struct KernelUPost: Codable", "let ask: UInt64", "var note: String? = nil"] {
+        assert!(swift.contains(line), "{line} in {swift}");
+    }
+    for line in ["@JsonClassDiscriminator(\"kind\")", "sealed class KernelU {", "@SerialName(\"post\")", "data class Post(val ask: Long, val note: String? = null) : KernelU()", "object Wake : KernelU()"] {
+        assert!(kotlin.contains(line), "{line} in {kotlin}");
+    }
+}
+
+#[test]
 #[should_panic(expected = "name it in OPAQUE or model it")]
-fn a_tagged_union_the_generator_does_not_model_is_refused_loudly() {
-    let source = "#[derive(Serialize)] #[serde(tag = \"kind\")] enum U { X, Y }";
-    model_of_source(source, &[("U", "type U = { \"kind\": \"X\" } | { \"kind\": \"Y\" }")], &["U"], &[]);
+fn a_union_of_objects_without_a_tag_is_refused_loudly() {
+    let source = "#[derive(Serialize)] #[serde(untagged)] enum U { X { a: u64 }, Y { b: u64 } }";
+    model_of_source(source, &[("U", "type U = { a: number, } | { b: number, }")], &["U"], &[]);
 }
 
 #[test]

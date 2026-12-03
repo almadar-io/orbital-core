@@ -167,6 +167,8 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<crate::client::bridge::PlannedDispatch>();
     collect.visit::<crate::client::bridge::SessionHeld>();
     collect.visit::<crate::client::bridge::ReseedPlan>();
+    collect.visit::<crate::client::ClientIn>();
+    collect.visit::<crate::client::ClientOut>();
     collect.visit::<orbital_core_base::failure::FailureKind>();
     collect.visit::<orbital_core_base::failure::Refusal>();
     collect.visit::<orbital_core_base::os::OsErrorKind>();
