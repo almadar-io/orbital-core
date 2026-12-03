@@ -679,6 +679,31 @@ fn control_the_client_view_keeps_the_fields_a_render_or_a_browser_step_reads() {
     assert_eq!(shown["Holder"]["chained"], json!("c"), "a step INIT's browser-site emit reaches reads it: {shown}");
 }
 
+fn browser_view_naming_no_client(stateful: bool) -> Json {
+    let server = EmbeddedServer::new(held_schema()).unwrap();
+    server.set_stateful(stateful);
+    let browser = orbital_core_runtime::kernel::request::RequestCaller { wire: true, ..Default::default() };
+    let request = EventRequest { event: "GO".into(), target_trait: Some("Holder".into()), ..Default::default() };
+    let full = match server.start_as("Main", request, browser).unwrap() {
+        ServerProgress::Done(response) => response,
+        _ => panic!("GO asks the host nothing"),
+    };
+    rows(&server.kernel().client_view(full))
+}
+
+#[test]
+fn the_client_view_of_a_browser_request_naming_no_client_drops_a_held_field_on_a_stateful_server() {
+    let shown = browser_view_naming_no_client(true);
+    assert!(shown["Holder"].get("blob").is_none(), "{shown}");
+    assert_eq!(shown["Holder"]["label"], json!("shown"), "{shown}");
+}
+
+#[test]
+fn control_a_stateless_server_sends_every_field_the_browser_carries_back() {
+    let shown = browser_view_naming_no_client(false);
+    assert_eq!(shown["Holder"]["blob"], json!("a-large-held-value"), "{shown}");
+}
+
 #[test]
 fn the_client_view_keeps_only_what_a_client_trait_bound_to_a_shared_frame_reads() {
     let server = EmbeddedServer::new(held_schema()).unwrap();

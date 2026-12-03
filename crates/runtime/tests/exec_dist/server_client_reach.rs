@@ -8,6 +8,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse, MountSeed};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::kernel::request::RequestCaller;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -156,6 +157,24 @@ fn attack_an_internal_server_step_is_refused_before_admission() {
     assert_eq!(refused.success, false, "{refused:?}");
     assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
     assert_ne!(field(&refused, "Signer", "signed"), json!("yes"), "nothing ran");
+}
+
+#[test]
+fn a_client_request_to_an_orbital_the_program_lacks_is_its_route_404_before_any_event_check() {
+    let server = served();
+    let refused = server.start_client("Nowhere", request(Some("Signer"), "SIGN")).err().expect("an unknown orbital is refused");
+    assert_eq!((refused.code, refused.status), ("ORBITAL_NOT_FOUND", 404), "{refused}");
+}
+
+#[test]
+fn control_an_input_request_to_an_orbital_the_program_lacks_is_refused_as_an_undeclared_input() {
+    let server = served();
+    let input = RequestCaller { input: true, ..RequestCaller::default() };
+    let refused = match server.start_as("Nowhere", request(Some("Signer"), "SIGN"), input).expect("an input caller learns no route") {
+        ServerProgress::Done(response) => response,
+        _ => panic!("nothing here asks the host"),
+    };
+    assert_eq!(code(&refused).as_deref(), Some("not-an-external-input"), "{refused:?}");
 }
 
 #[test]

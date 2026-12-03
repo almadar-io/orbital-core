@@ -143,11 +143,17 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    /// Open `request` against `orbital`, in one fixed order: the refusals that need no session (locale, the caller's
-    /// channel, carried state, `$UNMOUNT`), the orbital, the session's admission and mount record, the frames the client
+    /// Open `request` against `orbital`, in one fixed order: the orbital (after the refusals for an input caller, which
+    /// answers an unknown orbital as it answers an undeclared input), the refusals that need no session (locale, the
+    /// caller's channel, carried state, `$UNMOUNT`), the session's admission and mount record, the frames the client
     /// asks for, the carried states and rows, the payload check, and the plan. A request that fails before the
     /// orbital is known leaves no session and no mount behind.
     pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
+        let route = || {
+            self.ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
+            self.get_orbital(orbital).ok_or_else(|| RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")))
+        };
+        let routed = if caller.input { None } else { Some(route()?) };
         if let Some(refused) = self.refusal(orbital, request, caller.channel()) {
             let locale = refused.rejections.as_ref().and_then(|r| r.first()).is_some_and(|r| r.code == TransitionRejectionCode::LocaleNotDeclared);
             return match locale {
@@ -158,9 +164,9 @@ impl crate::kernel::Turn<'_> {
         if let Some(released) = self.release_request(orbital, request) {
             return Ok(Opened::Answered(released));
         }
-        self.ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
-        let Some(detail) = self.get_orbital(orbital) else {
-            return Err(RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")));
+        let detail = match routed {
+            Some(detail) => detail,
+            None => route()?,
         };
         let admitted = self.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), caller.wire)?;
         self.record_request_mount(orbital, request);
