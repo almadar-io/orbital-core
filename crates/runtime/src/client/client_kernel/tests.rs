@@ -2422,7 +2422,7 @@ fn ok_answer() -> LegAnswer {
 /// P-058 W12: the port asks the host for its register answer first, and no work runs or posts before it.
 #[test]
 fn a_port_asks_for_the_register_answer_before_any_work_runs() {
-    let port = ClientPort::new(books_schema()).unwrap();
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
     port.post(add_invoice());
     port.run(0);
     let first = taken(&port);
@@ -2438,7 +2438,7 @@ fn a_port_asks_for_the_register_answer_before_any_work_runs() {
 /// P-058 W12: a later dispatch's leg is handed out only after the earlier dispatch settled, with no thread waiting.
 #[test]
 fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
-    let port = ClientPort::new(books_schema()).unwrap();
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let first = port.post(add_invoice());
     let second = port.post(add_invoice());
@@ -2461,7 +2461,7 @@ fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
 #[test]
 fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {
     let (_, server) = admitting_kernel(false);
-    let port = ClientPort::new(saving_schema()).unwrap();
+    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
     let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
     let seen = host_on(&port, server.as_ref());
     assert!(seen.iter().any(|out| matches!(out, ClientOut::Done { input: done, .. } if *done == input)), "{seen:?}");
@@ -2472,7 +2472,7 @@ fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {
 #[test]
 fn control_a_ported_client_fails_the_input_on_a_second_refusal() {
     let (_, server) = admitting_kernel(true);
-    let port = ClientPort::new(saving_schema()).unwrap();
+    let port = ClientPort::new(saving_schema(), "port-test").unwrap();
     let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
     let seen = host_on(&port, server.as_ref());
     assert!(seen.iter().any(|out| matches!(out, ClientOut::Failed { input: failed, .. } if *failed == input)), "{seen:?}");
@@ -2482,7 +2482,7 @@ fn control_a_ported_client_fails_the_input_on_a_second_refusal() {
 /// Edge: a leg the network never answered fails its input, and the next dispatch's leg goes.
 #[test]
 fn edge_an_unreachable_host_fails_the_input_and_releases_the_next() {
-    let port = ClientPort::new(books_schema()).unwrap();
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let first = port.post(add_invoice());
     port.post(add_invoice());

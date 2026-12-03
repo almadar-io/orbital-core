@@ -279,6 +279,10 @@ impl ClientKernel {
         schema: OrbitalSchema,
         bridge: Option<Arc<dyn ServerBridge>>,
     ) -> Result<Self, crate::kernel::EntryError> {
+        Self::named(schema, bridge, next_client_id())
+    }
+
+    fn named(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>, client_id: String) -> Result<Self, crate::kernel::EntryError> {
         let mut server_hosted = std::collections::HashSet::new();
         for orbital in &schema.orbitals {
             let entities =
@@ -292,7 +296,7 @@ impl ClientKernel {
             }
         }
         let program = bridge.is_some().then(|| schema.clone());
-        let embedded = EmbeddedKernel::new(schema, next_client_id())?;
+        let embedded = EmbeddedKernel::new(schema, client_id)?;
         Ok(Self {
             embedded,
             bridge,
@@ -308,11 +312,16 @@ impl ClientKernel {
 
     /// A client kernel whose host answers its posts through a [`ClientPort`]: it is told the program, and every leg
     /// waits for the host's register answer.
-    fn ported(schema: OrbitalSchema) -> Result<Self, crate::kernel::EntryError> {
-        let mut kernel = Self::new(schema.clone(), None)?;
+    fn ported(schema: OrbitalSchema, client_id: String) -> Result<Self, crate::kernel::EntryError> {
+        let mut kernel = Self::named(schema.clone(), None, client_id)?;
         kernel.program = Some(schema);
         kernel.ported = true;
         Ok(kernel)
+    }
+
+    /// The embedded kernel this client runs, for the reads a host makes directly (state, snapshot, rows, theme).
+    pub fn embedded(&self) -> &EmbeddedKernel {
+        &self.embedded
     }
 
     /// Whether a planned leg has a host to go to: a bridge, or a host behind the port.

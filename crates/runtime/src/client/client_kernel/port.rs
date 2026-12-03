@@ -120,9 +120,9 @@ pub struct ClientPort {
 }
 
 impl ClientPort {
-    /// A port over a fresh client kernel for `schema`.
-    pub fn new(schema: OrbitalSchema) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { kernel: ClientKernel::ported(schema)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
+    /// A port over a fresh client kernel for `schema`, whose session the host names `client_id`.
+    pub fn new(schema: OrbitalSchema, client_id: impl Into<String>) -> Result<Self, crate::kernel::EntryError> {
+        Ok(Self { kernel: ClientKernel::ported(schema, client_id.into())?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
     }
 
     /// The kernel behind the port, for the direct reads (state, circuits, theme).
