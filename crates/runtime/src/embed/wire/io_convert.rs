@@ -93,6 +93,7 @@ impl From<IoRequestWire> for IoRequest {
                 args,
                 key,
                 site: site.map(CallSite::from),
+                asker: crate::resumable::Asker::default(),
             },
             IoRequestWire::PageFacts { fields } => Self::PageFacts {
                 fields: fields.into_iter().map(PageFactField::from).collect(),
@@ -231,7 +232,7 @@ impl From<&IoRequest> for IoRequestWire {
                 site: site.as_ref().map(CallSiteWire::from),
             },
             IoRequest::CancelCall { key } => Self::CancelCall { key: key.clone() },
-            IoRequest::Substrate { op, args, key, site } => Self::Substrate {
+            IoRequest::Substrate { op, args, key, site, .. } => Self::Substrate {
                 op: op.clone(),
                 args: args.clone(),
                 key: key.clone(),

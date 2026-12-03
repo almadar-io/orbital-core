@@ -564,7 +564,7 @@ mod answer_now_tests {
 
     #[test]
     fn a_substrate_ask_with_no_host_is_refused_with_one_failure_by_both_answerers() {
-        let ask = IoRequest::Substrate { op: "program/read".to_string(), args: Vec::new(), key: None, site: None };
+        let ask = IoRequest::Substrate { op: "program/read".to_string(), args: Vec::new(), key: None, site: None, asker: Default::default() };
         let kernel_side = port().answer_here(&ask);
         let host_side = BlockingHost { source: &HostAnswered, service: None, substrate: None }.answer(&ask);
         let expected = super::super::hosts::unprovided(&ask).substrate_failure();

@@ -246,6 +246,11 @@ pub trait SubstrateHandler: Send + Sync {
     /// Run one op with its positional arguments (the trailing `{ emit }` already split off).
     fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure>;
 
+    /// [`Self::run`] for the step `asker` names: a host that answers by stepping the kernel again steps as it.
+    fn run_as(&self, _asker: &crate::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+        self.run(op, args)
+    }
+
     /// The resolved program at the absolute `path`, and each lazy program it resolved under the file (`orbRef`) its
     /// lazy page names: what `program/open { path }` opens, typed, so a host builds no value of the program between
     /// the file and the kernel. A handler that reads no programs refuses.

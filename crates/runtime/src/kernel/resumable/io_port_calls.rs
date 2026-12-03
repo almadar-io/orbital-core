@@ -596,6 +596,7 @@ impl SubstrateHandler for IoPort {
             args: args.to_vec(),
             key,
             site,
+            asker: self.asker(),
         }) {
             Asked::Answer(IoAnswer::Substrate(out)) => out,
             Asked::Answer(IoAnswer::ServiceDeferred) => {

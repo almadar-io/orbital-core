@@ -717,7 +717,7 @@ fn asking_kernel(keyed: bool) -> Asking {
         .with_substrate(Some(nested.clone() as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
         .with_substrate_later(Some({
             let kernel = kernel.clone();
-            Arc::new(move |_: &str, args: &[Value], _: Option<std::sync::Arc<orbital_core_runtime::kernel::mount_barrier::MountLineage>>| {
+            Arc::new(move |_: &str, args: &[Value], _: &orbital_core_runtime::resumable::Asker, _: Option<std::sync::Arc<orbital_core_runtime::kernel::mount_barrier::MountLineage>>| {
                 let (kernel, args) = (kernel.clone(), args.to_vec());
                 Box::new(move || Nested::dispatch(&kernel, &args)) as orbital_core_runtime::native_host::SubstrateWork
             }) as Arc<orbital_core_runtime::native_host::SubstrateLater>

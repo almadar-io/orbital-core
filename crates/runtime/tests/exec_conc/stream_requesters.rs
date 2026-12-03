@@ -143,7 +143,7 @@ fn book_stream(served: &Served, session: Option<&str>, key: &str, source: Source
         }
         _ => panic!("only the stream is asked"),
     };
-    let request = IoRequest::Substrate { op: "program/live".to_string(), args: Vec::new(), key: Some(host_key.clone()), site: Some(site) };
+    let request = IoRequest::Substrate { op: "program/live".to_string(), args: Vec::new(), key: Some(host_key.clone()), site: Some(site), asker: Default::default() };
     assert!(matches!(scope.answer(&inner, &request), IoAnswer::ServiceDeferred), "the stream opened");
     drop(scope);
     host_key

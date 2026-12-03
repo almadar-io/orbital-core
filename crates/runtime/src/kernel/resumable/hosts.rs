@@ -215,8 +215,8 @@ impl BlockingHost<'_> {
                 Some(handler) => handler.cancel(key),
                 None => Ok(()),
             }),
-            IoRequest::Substrate { op, args, .. } => IoAnswer::Substrate(match self.substrate {
-                Some(handler) => handler.run(op, args),
+            IoRequest::Substrate { op, args, asker, .. } => IoAnswer::Substrate(match self.substrate {
+                Some(handler) => handler.run_as(asker, op, args),
                 None => Err(unprovided(request).substrate_failure()),
             }),
             IoRequest::GuestWork { work, .. } => IoAnswer::Substrate(work.run()),
@@ -308,7 +308,7 @@ mod unprovided_tests {
         assert_eq!(accepted(os.clone()), unprovided_answer(&os));
         assert!(matches!(accepted(os), IoAnswer::Os(Err(_))));
 
-        let sign_out = IoRequest::Substrate { op: "auth/sign-out".to_string(), args: Vec::new(), key: None, site: None };
+        let sign_out = IoRequest::Substrate { op: "auth/sign-out".to_string(), args: Vec::new(), key: None, site: None, asker: Default::default() };
         let IoAnswer::Substrate(Err(failure)) = accepted(sign_out.clone()) else { panic!("a substrate refusal") };
         assert_eq!(failure.message, "no host sign-out is configured for auth/sign-out");
         assert_eq!(accepted(sign_out.clone()), unprovided_answer(&sign_out));

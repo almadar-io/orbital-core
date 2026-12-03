@@ -790,9 +790,25 @@ impl IoPort {
         reads: Reads,
         step: impl FnOnce(&IoPort) -> R,
     ) -> (R, StepEnd) {
-        let handle = StepHandle::mint(journal, reads);
+        self.run_step_as(journal, reads, Asker::default(), step)
+    }
+
+    /// [`Self::run_step_reading`] for a step that works for `asker`: every ask it makes carries it.
+    pub(crate) fn run_step_as<R>(
+        &self,
+        journal: Vec<Exchange>,
+        reads: Reads,
+        asker: Asker,
+        step: impl FnOnce(&IoPort) -> R,
+    ) -> (R, StepEnd) {
+        let handle = StepHandle::mint(journal, reads, asker);
         let result = step(&self.view(Some(handle.clone())));
         (result, handle.finish())
+    }
+
+    /// Who the step this view asks for works for; outside a step, the program session.
+    pub(super) fn asker(&self) -> Asker {
+        self.step.as_ref().map(|step| step.asker().clone()).unwrap_or_default()
     }
 
     /// The row the dispatch already read from the host, when the step this view asks for may answer from it.

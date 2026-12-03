@@ -2668,7 +2668,7 @@ mod tests {
     fn substrate_ask(key: String, trait_name: &str) -> IoRequest {
         let mut at = site(Some("DONE"), None);
         at.trait_name = trait_name.to_string();
-        IoRequest::Substrate { op: "program/dispatch".to_string(), args: Vec::new(), key: Some(key), site: Some(at) }
+        IoRequest::Substrate { op: "program/dispatch".to_string(), args: Vec::new(), key: Some(key), site: Some(at), asker: Default::default() }
     }
 
     fn settle_on_a_thread(sink: &Arc<KernelCompletionSink>, key: String, trait_name: &str) {

@@ -146,6 +146,8 @@ pub enum IoRequest {
         args: Vec<Value>,
         key: Option<String>,
         site: Option<CallSite>,
+        /// Who the asking step works for: a host that answers by stepping the kernel again steps as it.
+        asker: Asker,
     },
     /// A `program/dispatch` into the guest session `guest` that the host runs (EXEC-CONC-7): `event` with `payload` (a copy)
     /// to each of `targets` in the session `kernel`, its asks answered by a host holding only `grants`. Keyed, the host runs
@@ -297,6 +299,24 @@ pub enum IoRequest {
 }
 
 /// The events a `call-service` call site routes its outcome and live messages to.
+/// Who an ask is made for, carried by the ask (P-058 step 11): the session the asking step runs in, or for a program-session
+/// step the viewer it works for (EXEC-FIELD-3). `None` is the program session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Asker {
+    session: Option<Arc<str>>,
+}
+
+impl Asker {
+    pub(crate) fn new(session: Option<Arc<str>>) -> Self {
+        Asker { session }
+    }
+
+    /// The asking session; `None` is the program session.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CallRoutes {
     pub success: Option<String>,

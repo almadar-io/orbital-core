@@ -1465,6 +1465,7 @@ fn the_wire_round_trips_every_request_and_answer() {
             args: vec![Value::Null],
             key: None,
             site: None,
+            asker: Default::default(),
         },
         IoRequest::Substrate {
             op: "program/dispatch".into(),
@@ -1482,6 +1483,7 @@ fn the_wire_round_trips_every_request_and_answer() {
                     on_message: None,
                 },
             }),
+            asker: Default::default(),
         },
         IoRequest::Deliver {
             envelope: sample_envelope(),

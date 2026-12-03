@@ -467,9 +467,10 @@ impl crate::kernel::Turn<'_> {
             // while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256).
             let outer_commit = std::mem::replace(&mut *self.scratch().suspended_commit.write(), c.run.provisional.take().and_then(|p| p.reach()));
             let journal = std::mem::take(&mut c.journal);
+            let asker = crate::resumable::Asker::new(self.asking_session());
             let (result, mut end) =
                 self.io
-                    .run_step_reading(journal, std::mem::take(&mut c.reads), |io| {
+                    .run_step_as(journal, std::mem::take(&mut c.reads), asker, |io| {
                         let _unit = crate::kernel::scheduler::TurnBudget::off();
                         self.unit(&mut c.run, parks, child, io)
                     });

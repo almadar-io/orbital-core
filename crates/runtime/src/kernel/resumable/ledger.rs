@@ -153,6 +153,8 @@ pub(super) struct Scratch {
 pub(super) struct StepInner {
     pub(super) ledger: Mutex<StepLedger>,
     pub(super) scratch: Scratch,
+    /// Who the step works for: what its asks carry.
+    pub(super) asker: Asker,
 }
 
 /// One step's ledger, minted by the drive that runs the step. An ask made through a port view that names it is journaled
@@ -173,9 +175,13 @@ impl orbital_core_eval::evaluator::context::StepLedgerRef for StepHandle {
 }
 
 impl StepHandle {
-    pub(super) fn mint(journal: Vec<Exchange>, reads: Reads) -> Self {
+    pub(super) fn mint(journal: Vec<Exchange>, reads: Reads, asker: Asker) -> Self {
         let ledger = StepLedger { reads_at_start: reads.clone(), reads, journal, ..StepLedger::default() };
-        Self(Arc::new(StepInner { ledger: Mutex::new(ledger), scratch: Scratch::default() }))
+        Self(Arc::new(StepInner { ledger: Mutex::new(ledger), scratch: Scratch::default(), asker }))
+    }
+
+    pub(super) fn asker(&self) -> &Asker {
+        &self.0.asker
     }
 
     pub(super) fn ledger(&self) -> MutexGuard<'_, StepLedger> {

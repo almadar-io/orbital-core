@@ -22,9 +22,9 @@ pub type StreamEvents = dyn Fn(Option<&CallSite>, Value) + Send + Sync;
 /// it; a host that serves the op as the asking viewer captures that viewer when it builds the work.
 pub type SubstrateWork = Box<dyn FnOnce() -> Result<Value, SubstrateFailure> + Send>;
 
-/// Builds the [`SubstrateWork`] of a deferred op from its name, its arguments and the route mount lineage the ask was
-/// made in (EXEC-SEED-7): a dispatch the work runs is begun in that lineage.
-pub type SubstrateLater = dyn Fn(&str, &[Value], Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> SubstrateWork + Send + Sync;
+/// Builds the [`SubstrateWork`] of a deferred op from its name, its arguments, who asked for it, and the route mount
+/// lineage the ask was made in (EXEC-SEED-7): a dispatch the work runs is begun in that lineage, as that asker.
+pub type SubstrateLater = dyn Fn(&str, &[Value], &crate::resumable::Asker, Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> SubstrateWork + Send + Sync;
 
 /// The source of one substrate stream, polled off the asking thread.
 pub type SubstrateSource = Box<dyn FnMut() -> crate::os_host::completion::StreamPoll + Send>;
@@ -128,7 +128,7 @@ impl NativeHost {
     /// A keyed substrate op with a declared route, when a completion sink is installed, runs as a dispatch of its own
     /// (R-a): the ask is answered `ServiceDeferred` and its outcome settles through the sink.
     fn defer_substrate(&self, request: &IoRequest) -> Option<IoAnswer> {
-        let IoRequest::Substrate { op, args, key: Some(key), site: Some(site) } = request else {
+        let IoRequest::Substrate { op, args, key: Some(key), site: Some(site), asker } = request else {
             return None;
         };
         self.handles.completions.sink()?;
@@ -138,10 +138,10 @@ impl NativeHost {
             }
         }
         let work = match (&self.substrate_later, &self.substrate) {
-            (Some(later), _) => later(op, args, self.handles.completions.lineage_of(key)),
+            (Some(later), _) => later(op, args, asker, self.handles.completions.lineage_of(key)),
             (None, Some(handler)) => {
-                let (handler, op, args) = (handler.clone(), op.clone(), args.clone());
-                Box::new(move || handler.run(&op, &args)) as SubstrateWork
+                let (handler, op, args, asker) = (handler.clone(), op.clone(), args.clone(), asker.clone());
+                Box::new(move || handler.run_as(&asker, &op, &args)) as SubstrateWork
             }
             (None, None) => return None,
         };
@@ -229,7 +229,7 @@ pub(crate) mod tests {
     }
 
     fn ask(host: &NativeHost) -> IoAnswer {
-        host.answer(&IoRequest::Substrate { op: "program/read".to_string(), args: vec![Value::Null], key: None, site: None })
+        host.answer(&IoRequest::Substrate { op: "program/read".to_string(), args: vec![Value::Null], key: None, site: None, asker: Default::default() })
     }
 
     #[test]
@@ -242,7 +242,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_program_prove_ask_reaches_the_handler_and_a_host_without_one_names_it() {
-        let prove = || IoRequest::Substrate { op: "program/prove".to_string(), args: vec![Value::Null, Value::Null], key: None, site: None };
+        let prove = || IoRequest::Substrate { op: "program/prove".to_string(), args: vec![Value::Null, Value::Null], key: None, site: None, asker: Default::default() };
         match host().with_substrate(Some(Arc::new(Echo))).answer(&prove()) {
             IoAnswer::Substrate(Ok(Value::String(answer))) => assert_eq!(answer, "program/prove/2"),
             other => panic!("expected the handler's answer, got {other:?}"),
@@ -300,6 +300,7 @@ pub(crate) mod tests {
                 entity_id: "singleton".to_string(),
                 emit: crate::resumable::CallRoutes { success: Some("DONE".to_string()), ..Default::default() },
             }),
+            asker: Default::default(),
         }
     }
 
