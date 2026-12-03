@@ -222,6 +222,8 @@ pub struct EmbeddedKernel {
     /// The page the host just left and the traits it had entered: a re-enter under the same key before any other page is
     /// that mount continuing (a strict-mode remount), not a new one.
     departed: Mutex<Option<(String, std::collections::BTreeMap<String, String>)>>,
+    /// What this client mounted on each orbital and the route it last opened: what revives a session its host ended.
+    reseed: Mutex<crate::client::bridge::ReseedRecord>,
     /// The `gpu/` asks held for a host that installed a GPU answerer ([`Self::hold_gpu`]).
     gpu: std::sync::Arc<client_gpu::ClientGpu>,
 }
@@ -277,6 +279,7 @@ impl EmbeddedKernel {
             entered: Mutex::new(std::collections::BTreeMap::new()),
             mount_key: Mutex::new(None),
             departed: Mutex::new(None),
+            reseed: Mutex::new(crate::client::bridge::ReseedRecord::default()),
             gpu,
         }
         .mounted_at_load()
@@ -583,6 +586,8 @@ impl EmbeddedKernel {
         let MountPlan { legs, stateful_legs, hops } = if failed.is_some() {
             MountPlan { legs: Vec::new(), stateful_legs: Vec::new(), hops: Vec::new() }
         } else {
+            let ran: Vec<MountSeed> = dispatched.iter().map(|(seed, _)| (*seed).clone()).collect();
+            self.record_mounted(&ran, &payload, route, crumb)?;
             self.plan_mount(&dispatched, route, crumb, entity_id)?
         };
         Ok(MountWire {
@@ -1546,10 +1551,49 @@ impl EmbeddedKernel {
             self.mount(entering.clone());
         }
         let seeds = match route_path {
-            Some(path) => self.route_mounts(path).into_iter().filter(|seed| entering.contains(&seed.r#trait)).collect(),
+            Some(path) => {
+                let mut record = self.reseed.lock();
+                if record.opened.as_ref().map(|opened| opened.route.as_str()) != Some(path) {
+                    record.opened = Some(crate::client::bridge::OpenedRoute { route: path.to_string(), crumb: None });
+                }
+                drop(record);
+                self.route_mounts(path).into_iter().filter(|seed| entering.contains(&seed.r#trait)).collect()
+            }
             None => Vec::new(),
         };
         Ok(Entered { seeds, left })
+    }
+
+    /// Keep what a mount ran on each orbital and the request it carried, and the route it opened: a mount that revives
+    /// the session the host ended sets them up again (EXEC-DIST-19, G-CROSS-706).
+    pub(crate) fn record_mounted(&self, seeds: &[MountSeed], payload: &Value, route: Option<&str>, crumb: Option<&str>) -> Result<(), String> {
+        let mut record = self.reseed.lock();
+        if let Some(route) = route {
+            record.opened = Some(crate::client::bridge::OpenedRoute { route: route.to_string(), crumb: crumb.map(str::to_string) });
+        }
+        for seed in seeds {
+            let orbital = self.owning_orbital(&seed.r#trait)?;
+            let at = match record.mounted.iter().position(|m| m.orbital == orbital) {
+                Some(at) => at,
+                None => {
+                    record.mounted.push(crate::client::bridge::MountedOrbital { orbital, seeds: Vec::new(), payload: None, route: None, crumb: None });
+                    record.mounted.len() - 1
+                }
+            };
+            let entry = &mut record.mounted[at];
+            if !entry.seeds.iter().any(|kept| kept.r#trait == seed.r#trait) {
+                entry.seeds.push(seed.clone());
+            }
+            entry.payload = Some(payload.clone()).filter(|payload| !payload.is_null());
+            entry.route = route.map(str::to_string);
+            entry.crumb = crumb.map(str::to_string);
+        }
+        Ok(())
+    }
+
+    /// What this client mounted and last opened ([`Self::record_mounted`]).
+    pub fn reseed_record(&self) -> crate::client::bridge::ReseedRecord {
+        self.reseed.lock().clone()
     }
 
     /// Every trait the page entered leaves (the page closes): the legs that release them on their hosts.

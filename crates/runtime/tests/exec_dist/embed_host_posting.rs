@@ -122,6 +122,58 @@ fn a_failing_seed_stops_the_mount_and_is_named() {
     assert!(mount.legs.is_empty());
 }
 
+fn reseed(k: &EmbeddedKernel, orbital: &str) -> serde_json::Value {
+    let plan = orbital_core_runtime::client::bridge::plans::reseed(k, &json!({ "orbital": orbital, "locale": "ar" }).to_string()).unwrap();
+    serde_json::to_value(&plan).unwrap()
+}
+
+/// EXEC-DIST-19: the kernel keeps what it mounted, so a host refused with `SESSION_ENDED` names only where the leg went;
+/// the plan mounts again the seeds that ran on that orbital, with the mount's route and the host's locale.
+#[test]
+fn a_reseed_mounts_again_the_seeds_the_kernel_mounted_on_the_refused_orbital() {
+    let k = kernel();
+    let mount = k.dispatch_route_mount_crumbed(Some("/shop"), Some("c-1"), &[seed("Loader"), seed("Badge")], None, row(json!({ "name": "project-friday" }))).unwrap();
+    assert!(mount.failed.is_none());
+    let plan = reseed(&k, "Shop");
+    let legs = plan["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 1, "{plan}");
+    assert_eq!(legs[0]["orbital"], "Shop");
+    assert_eq!(legs[0]["foldOnlyOnSuccess"], false);
+    let mounted: Vec<&str> = legs[0]["leg"]["mount"].as_array().unwrap().iter().filter_map(|s| s["trait"].as_str()).collect();
+    assert_eq!(mounted, ["Loader", "Badge"]);
+    assert_eq!((legs[0]["leg"]["route"].as_str(), legs[0]["leg"]["crumb"].as_str(), legs[0]["leg"]["locale"].as_str()), (Some("/shop"), Some("c-1"), Some("ar")));
+    assert_eq!(legs[0]["leg"]["payload"], json!({ "name": "project-friday" }));
+}
+
+#[test]
+fn a_seedless_mount_reseeds_with_an_empty_mount_of_its_route_and_crumb() {
+    let k = kernel();
+    k.dispatch_route_mount_crumbed(Some("/live/set-1"), Some("Set"), &[], None, Value::Null).unwrap();
+    let plan = reseed(&k, "Shop");
+    let legs = plan["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 1, "{plan}");
+    assert_eq!(legs[0]["leg"]["mount"], json!([]));
+    assert_eq!((legs[0]["leg"]["route"].as_str(), legs[0]["leg"]["crumb"].as_str()), (Some("/live/set-1"), Some("Set")));
+}
+
+#[test]
+fn control_a_kernel_that_mounted_nothing_reseeds_with_an_empty_mount_of_the_route_it_entered() {
+    let k = kernel();
+    k.enter(Some("/shop"), "page", Vec::new()).unwrap();
+    let plan = reseed(&k, "Shop");
+    let legs = plan["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 1, "{plan}");
+    assert_eq!(legs[0]["foldOnlyOnSuccess"], true);
+    assert_eq!(legs[0]["leg"]["route"], "/shop");
+}
+
+#[test]
+fn edge_a_failed_mount_is_not_kept_for_a_reseed() {
+    let k = kernel();
+    k.dispatch_mount(&[seed("Loader"), seed("Missing")], None, Value::Null).unwrap();
+    assert!(k.reseed_record().mounted.is_empty());
+}
+
 fn row(v: serde_json::Value) -> Value {
     from_json_value(&v).unwrap()
 }

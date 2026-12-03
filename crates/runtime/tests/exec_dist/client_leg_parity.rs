@@ -11,7 +11,7 @@
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::client::bridge::{HostTopology, ServerBridge};
+use orbital_core_runtime::client::bridge::{plan_reseed, HostTopology, ServerBridge, SessionHeld};
 use orbital_core_runtime::client::http::{BridgeError, PushedDispatch};
 use orbital_core_runtime::client::ClientKernel;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
@@ -21,7 +21,6 @@ use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, FoldProgress, 
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 use orbital_core_runtime::DispatchMode;
 use serde_json::{json, Map, Value as Json};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -251,8 +250,6 @@ struct Web {
     client: EmbeddedKernel,
     host: EmbeddedServer,
     carries: bool,
-    /// `mountedSeeds`: the seeds each orbital mounted, in first-mount order, which a refused session mounts again.
-    mounted: RefCell<Vec<(String, Vec<MountSeed>)>>,
 }
 
 impl Web {
@@ -261,7 +258,6 @@ impl Web {
             client: EmbeddedKernel::new(schema(&case["program"]), CLIENT).unwrap(),
             host: host_of(case, topology),
             carries: !topology.holds_state(),
-            mounted: RefCell::new(Vec::new()),
         }
     }
 
@@ -288,43 +284,25 @@ impl Web {
         }
     }
 
-    /// `sendReseeding`: a request the host refuses for its session mounts again (the seeds of `orbital`, else of every
-    /// orbital this client mounted, else an empty `$MOUNT`), each answer folded, then is sent once more. The answer
-    /// returned is not recorded yet.
+    /// `sendReseeding`: a request the host refuses for its session posts the kernel's reseed plan, each answer folded as
+    /// the plan says, then is sent once more. The answer returned is not recorded yet.
     fn send(&self, orbital: &str, request: &EventRequest, flight: u64, took: &mut Took) -> EventResponse {
         if let Ok(answer) = self.post(orbital, request) {
             return answer;
         }
         took.record(orbital, request, None);
-        let mounted: Vec<(String, Vec<MountSeed>)> = self.mounted.borrow().iter().filter(|(_, seeds)| !seeds.is_empty()).cloned().collect();
-        let own: Vec<(String, Vec<MountSeed>)> = mounted.iter().filter(|(o, _)| o == orbital).cloned().collect();
-        if !own.is_empty() {
-            own.iter().for_each(|(o, seeds)| self.remount(o, seeds, flight, took));
-        } else if !mounted.is_empty() {
-            mounted.iter().for_each(|(o, seeds)| self.remount(o, seeds, flight, took));
-        } else {
-            self.mount_opened_route(orbital, request.client_id.clone(), flight, took);
+        let plan = plan_reseed(&self.client, &SessionHeld { orbital: orbital.to_string(), entity_id: None, locale: None });
+        for reseed in plan.legs {
+            if reseed.leg.mount.as_ref().is_some_and(|seeds| !seeds.is_empty()) {
+                took.reseed_legs.push(to_json(&reseed.leg));
+            }
+            let answer = self.post(&reseed.orbital, &reseed.leg).unwrap_or_else(|refusal| panic!("a reseed mount was refused: {refusal}"));
+            took.record(&reseed.orbital, &reseed.leg, Some(&answer));
+            if answer.success || !reseed.fold_only_on_success {
+                self.fold_answer(flight, answer, took);
+            }
         }
         self.post(orbital, request).unwrap_or_else(|refusal| panic!("{} refused twice: {refusal}", request.event))
-    }
-
-    /// `remount`.
-    fn remount(&self, orbital: &str, seeds: &[MountSeed], flight: u64, took: &mut Took) {
-        let leg = self.client.reseed_leg(seeds, None);
-        took.reseed_legs.push(to_json(&leg));
-        let answer = self.post(orbital, &leg).unwrap_or_else(|refusal| panic!("a mount was refused: {refusal}"));
-        took.record(orbital, &leg, Some(&answer));
-        self.fold_answer(flight, answer, took);
-    }
-
-    /// `mountOpenedRoute`: this harness opens no route.
-    fn mount_opened_route(&self, orbital: &str, client_id: Option<String>, flight: u64, took: &mut Took) {
-        let empty = EventRequest { event: "$MOUNT".to_string(), client_id, ..self.client.reseed_leg(&[], None) };
-        let answer = self.post(orbital, &empty).unwrap_or_else(|refusal| panic!("an empty mount was refused: {refusal}"));
-        took.record(orbital, &empty, Some(&answer));
-        if answer.success {
-            self.fold_answer(flight, answer, took);
-        }
     }
 
     /// `resyncFrames`: the frames the host numbered past the version this kernel holds, folded (EXEC-DIST-7).
@@ -420,21 +398,6 @@ impl Web {
         assert!(mount.failed.is_none(), "a seed failed: {:?}", mount.failed.as_ref().map(|f| &f.message));
         assert!(mount.announced.is_none(), "the harness opens no route");
         took.wire = Some(replayable(to_json(&mount)));
-        {
-            let mut mounted = self.mounted.borrow_mut();
-            for wire in &mount.seeds {
-                let at = match mounted.iter().position(|(orbital, _)| *orbital == wire.orbital) {
-                    Some(at) => at,
-                    None => {
-                        mounted.push((wire.orbital.clone(), Vec::new()));
-                        mounted.len() - 1
-                    }
-                };
-                if !mounted[at].1.iter().any(|seed| seed.r#trait == wire.seed.trait_name) {
-                    mounted[at].1.push(MountSeed { r#trait: wire.seed.trait_name.clone(), event: LifecycleEvent::Init });
-                }
-            }
-        }
         let groups =if self.carries { &mount.legs } else { &mount.stateful_legs };
         let mut planned: Vec<(u64, Vec<usize>, Planned)> = groups
             .iter()

@@ -153,41 +153,37 @@ impl HostTopology {
 }
 
 /// What a client mounted on one orbital, for the mount that revives its ended session.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct MountedOrbital {
     pub orbital: String,
     pub seeds: Vec<MountSeed>,
-    #[serde(default)]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload", optional))]
     pub payload: Option<Value>,
-    #[serde(default)]
     pub route: Option<String>,
-    #[serde(default)]
     pub crumb: Option<String>,
 }
 
 /// The route a client last opened and the crumb of the navigate that opened it.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct OpenedRoute {
     pub route: String,
-    #[serde(default)]
     pub crumb: Option<String>,
 }
 
-/// What a client holds when its host refuses a leg with `SESSION_ENDED`.
+/// What a client kernel mounted, kept by the kernel from its own mounts and page entries: what a mount that revives
+/// an ended session sets up again (EXEC-DIST-19).
+#[derive(Debug, Clone, Default)]
+pub struct ReseedRecord {
+    pub mounted: Vec<MountedOrbital>,
+    pub opened: Option<OpenedRoute>,
+}
+
+/// What only the host knows when it refuses a leg with `SESSION_ENDED`: where the leg went and what it carried.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHeld {
     /// The orbital the refused leg was posted to.
     pub orbital: String,
-    pub mounted: Vec<MountedOrbital>,
-    #[serde(default)]
-    pub opened: Option<OpenedRoute>,
     #[serde(default)]
     pub entity_id: Option<String>,
     #[serde(default)]
@@ -218,6 +214,7 @@ pub struct ReseedPlan {
 /// The mounts that revive a session the host ended: what the client mounted on the refused orbital with the frames it
 /// holds, else what it mounted on every orbital, else an empty `$MOUNT` of the route it last opened.
 pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld) -> ReseedPlan {
+    let record = embedded.reseed_record();
     let revive = |mounted: &MountedOrbital| {
         let mut leg = embedded.reseed_leg(&mounted.seeds, held.entity_id.as_deref());
         leg.payload = mounted.payload.clone().filter(|payload| !payload.is_null());
@@ -226,7 +223,7 @@ pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld) 
         leg.locale = held.locale.clone();
         ReseedLeg { orbital: mounted.orbital.clone(), leg, fold_only_on_success: false }
     };
-    let mounts: Vec<&MountedOrbital> = held.mounted.iter().filter(|mounted| !mounted.seeds.is_empty()).collect();
+    let mounts: Vec<&MountedOrbital> = record.mounted.iter().filter(|mounted| !mounted.seeds.is_empty()).collect();
     let here: Vec<&MountedOrbital> = mounts.iter().copied().filter(|mounted| mounted.orbital == held.orbital).collect();
     let legs = if !here.is_empty() {
         here.into_iter().map(revive).collect()
@@ -235,7 +232,7 @@ pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld) 
     } else {
         let mut leg = embedded.reseed_leg(&[], None);
         leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
-        if let Some(opened) = &held.opened {
+        if let Some(opened) = &record.opened {
             leg.route = Some(opened.route.clone());
             leg.crumb = opened.crumb.clone();
         }

@@ -34,7 +34,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::bridge::{plan_reseed, resync_leg, seed_into, HostTopology, MountedOrbital, OpenedRoute, PlannedDispatch, PlannedLeg, ServerBridge, SessionHeld};
+use crate::client::bridge::{plan_reseed, resync_leg, seed_into, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge, SessionHeld};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use crate::embed::wire::{MountLegWire, RoutedLeg};
@@ -159,12 +159,6 @@ pub struct ClientKernel {
     begin_order: Mutex<()>,
     flights: Arc<FlightOrder>,
     feed: Mutex<Option<Box<dyn crate::client::http::HostFeed>>>,
-    /// Per orbital, the seeds this client mounted there and the request they were mounted with: a leg the host refuses
-    /// because the session ended is resent after a mount of them (EXEC-DIST-9; the web's `mountedSeeds`/`mountedBase`).
-    mounted: Mutex<Vec<MountedOrbital>>,
-    /// The route this client last opened and its crumb: a client that holds nothing to mount sets its session up with an
-    /// empty mount of it (G-CROSS-706).
-    opened: Mutex<Option<OpenedRoute>>,
     /// The program the host is told when this client first needs its topology (`ServerBridge::register`).
     program: Option<OrbitalSchema>,
     /// What the host declared in answer to it; read once, before the first leg is planned.
@@ -302,8 +296,6 @@ impl ClientKernel {
             begin_order: Mutex::new(()),
             flights: Arc::new(FlightOrder::default()),
             feed: Mutex::new(None),
-            mounted: Mutex::new(Vec::new()),
-            opened: Mutex::new(None),
             program,
             topology: Mutex::new(None),
         })
@@ -978,28 +970,8 @@ impl ClientKernel {
 
     /// Keep what `begun` mounts on each orbital, so a mount can revive the session if the host ends it.
     fn record_mounted(&self, begun: &BegunMount) -> Result<(), BridgeError> {
-        if let Some(route) = &begun.route {
-            *self.opened.lock() = Some(OpenedRoute { route: route.clone(), crumb: begun.crumb.clone() });
-        }
-        let mut mounted = self.mounted.lock();
-        for (seed, _) in &begun.seeds {
-            let orbital = self.owning_orbital(&seed.r#trait)?;
-            let at = match mounted.iter().position(|m| m.orbital == orbital) {
-                Some(at) => at,
-                None => {
-                    mounted.push(MountedOrbital { orbital, seeds: Vec::new(), payload: None, route: None, crumb: None });
-                    mounted.len() - 1
-                }
-            };
-            let entry = &mut mounted[at];
-            if !entry.seeds.iter().any(|kept| kept.r#trait == seed.r#trait) {
-                entry.seeds.push(seed.clone());
-            }
-            entry.payload = Some(begun.payload.clone()).filter(|payload| !payload.is_null());
-            entry.route = begun.route.clone();
-            entry.crumb = begun.crumb.clone();
-        }
-        Ok(())
+        let seeds: Vec<crate::effects::response::MountSeed> = begun.seeds.iter().map(|(seed, _)| seed.clone()).collect();
+        self.embedded.record_mounted(&seeds, &begun.payload, begun.route.as_deref(), begun.crumb.as_deref()).map_err(BridgeError::Server)
     }
 
     /// Post `leg`; when the host refuses it because this client's session ended or was never set up there (EXEC-DIST-19,
@@ -1016,7 +988,7 @@ impl ClientKernel {
                 tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, %orbital, %reason, "session refused: mounting again");
                 let plan = plan_reseed(
                     &self.embedded,
-                    &SessionHeld { orbital: orbital.to_string(), mounted: self.mounted.lock().clone(), opened: self.opened.lock().clone(), entity_id: None, locale: None },
+                    &SessionHeld { orbital: orbital.to_string(), entity_id: None, locale: None },
                 );
                 for reseed in &plan.legs {
                     let answer = bridge.send_request(&reseed.orbital, &reseed.leg)?;
