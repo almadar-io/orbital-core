@@ -10,7 +10,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::owners::UNITS_PER_TURN;
-use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::schedule::{RecordedEntry, Schedule};
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
@@ -175,7 +175,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
         let turn = kernel.host_turn(Some(viewer.as_str()));
         let program = Arc::clone(&kernel);
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch(trait_name, None, event, payload(body), None, None));
-        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start).naming(trait_name, event)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -340,6 +340,50 @@ fn a_viewers_two_dispatches_run_in_order_and_the_first_yields_to_another_owner()
     let strangers = ran.iter().position(|(owner, what)| *owner != chain_owner && what == "dispatch").expect("the stranger's dispatch ran");
     assert!(strangers < first_continue, "the other owner's dispatch waited for the whole chain: {ran:?}");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+}
+
+/// The dispatches `viewers` began, each ended before the next began, under a one-slot picking schedule that runs free
+/// throughout (a pick it stops at blocks its thread, whose slot a spare takes: the stops are not one slot until W6): what
+/// the schedule recorded.
+fn recorded_dispatches(viewers: &[&str]) -> Vec<RecordedEntry> {
+    let served = served(viewer_program());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    schedule.run_free();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    for viewer in viewers {
+        ended(&begin(&served.kernel, viewer, "Chain", "SECOND", serde_json::Value::Null), viewer);
+    }
+    until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+    schedule.recorded()
+}
+
+fn dispatch_of(process: &str) -> RecordedEntry {
+    RecordedEntry {
+        process: process.to_string(),
+        message: "dispatch",
+        trait_name: Some("Chain".to_string()),
+        event: Some("SECOND".to_string()),
+        tick: None,
+        key: None,
+        completion: None,
+        units: Some(4),
+        parked: Some(false),
+    }
+}
+
+// G-CROSS-981: two sessions' dispatches under a one-slot picker that runs free are recorded as their processes' messages,
+// in the order they ran, each with its trait and event, the units it ran and that it did not park: the entries the .lolo
+// kernel replays.
+#[test]
+fn two_sessions_dispatches_under_a_free_picker_record_their_processes_in_run_order() {
+    assert_eq!(recorded_dispatches(&["a", "b"]), [dispatch_of("session:a"), dispatch_of("session:b")]);
+}
+
+// Control: one session's one dispatch records one entry.
+#[test]
+fn control_one_sessions_one_dispatch_records_one_entry() {
+    assert_eq!(recorded_dispatches(&["a"]), [dispatch_of("session:a")]);
 }
 
 fn looked(outcomes: &DispatchOutcomes) -> Option<String> {

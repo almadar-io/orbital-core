@@ -779,7 +779,7 @@ fn dispatch_served(
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
         Box::new(move |_| program.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
-    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, None, start);
+    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, None, start).naming(trait_name, event);
     if let Some(row) = row {
         dispatch = dispatch.addressed_to(trait_name, row);
     }

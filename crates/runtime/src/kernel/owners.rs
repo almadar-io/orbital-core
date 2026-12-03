@@ -481,13 +481,19 @@ impl DueTicks {
 }
 
 thread_local! {
-    /// The dispatch whose rest the runner sent on from the mailbox message this thread runs (P-058 L4).
-    static DUE_REST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The dispatch whose rest the runner sent on from the mailbox message this thread runs (P-058 L4), and whether the
+    /// turn ended parked on a reply.
+    static DUE_REST: std::cell::Cell<(Option<u64>, bool)> = const { std::cell::Cell::new((None, false)) };
 }
 
-/// The mailbox message this thread runs leaves `turn` as the rest of its dispatch.
-fn note_rest(turn: &YieldedTurn) {
-    DUE_REST.with(|held| held.set(Some(turn.continuation.dispatch_id())));
+/// The mailbox message this thread runs leaves `turn` as the rest of its dispatch, parked on a reply when `parked`.
+fn note_rest(turn: &YieldedTurn, parked: bool) {
+    DUE_REST.with(|held| held.set((Some(turn.continuation.dispatch_id()), parked)));
+}
+
+/// The mailbox message this store frame's turn runs ended parked on a reply.
+fn note_frame_parked() {
+    DUE_REST.with(|held| held.set((held.get().0, true)));
 }
 
 /// The most messages one owner's or one store frame's mailbox holds waiting (owner 2026-11-30 night: a bound with a
@@ -529,28 +535,34 @@ fn refused_call() -> KernelError {
 }
 
 impl OwnerMessage {
-    /// [`Self::point`] for a message of the process `id`: a store frame's messages are named by their frame.
+    /// The schedule point that records this message's start on the process `id` (P-058 recorded schedule).
     fn point_in(&self, id: &ProcessId) -> String {
-        match (id, self) {
-            (ProcessId::Frame(frame), OwnerMessage::Completion(completion)) => format!("frame:{frame}:completion:{}:{}", completion.kind.as_str(), completion.key),
-            (ProcessId::Frame(frame), OwnerMessage::Continue(turn)) => format!("frame:{frame}:continue:{}", turn.what),
-            _ => self.point(),
-        }
+        self.recorded(id).point()
     }
 
-    /// The schedule point that records this message's start on its owner (P-058 recorded schedule).
-    fn point(&self) -> String {
+    /// This message as the process `id` records it (G-CROSS-981): the one source of its schedule point.
+    fn recorded(&self, id: &ProcessId) -> super::schedule::RecordedEntry {
+        let named = |message: &'static str, trait_name: &str, event: Option<&str>, tick: Option<&str>| super::schedule::RecordedEntry {
+            trait_name: Some(trait_name.to_string()),
+            event: event.map(str::to_string),
+            tick: tick.map(str::to_string),
+            ..super::schedule::RecordedEntry::of(id.spelled(), message)
+        };
+        let keyed = |message: &'static str, key: &str| super::schedule::RecordedEntry { key: Some(key.to_string()), ..super::schedule::RecordedEntry::of(id.spelled(), message) };
         match self {
-            OwnerMessage::Deliver(sent) => format!("message:deliver:{}:{}", sent.trait_name(), sent.event()),
-            OwnerMessage::Tick { trait_name, tick, .. } => format!("message:tick:{trait_name}:{tick}"),
-            OwnerMessage::Completion(completion) => format!("message:completion:{}:{}", completion.kind.as_str(), completion.key),
-            OwnerMessage::Call(unit, _) => format!("message:call:{}:{}", unit.trait_name(), unit.event()),
-            OwnerMessage::DueTick { trait_name, tick } => format!("message:due-tick:{trait_name}:{tick}"),
-            OwnerMessage::Continue(turn) => format!("message:continue:{}", turn.what),
-            OwnerMessage::EndSession { session, .. } => format!("message:end-session:{session}"),
-            OwnerMessage::Dispatch(_) => "message:dispatch".to_string(),
-            OwnerMessage::Pass(pass) => format!("frame:{}:pass", pass.call.key()),
-            OwnerMessage::GuestTickPass { handle, .. } => format!("message:guest-tick-pass:{handle}"),
+            OwnerMessage::Deliver(sent) => named("deliver", sent.trait_name(), Some(sent.event()), None),
+            OwnerMessage::Tick { trait_name, tick, .. } => named("tick", trait_name, None, Some(tick)),
+            OwnerMessage::Completion(completion) => super::schedule::RecordedEntry { completion: Some(completion.kind.as_str()), ..keyed("completion", &completion.key) },
+            OwnerMessage::Call(unit, _) => named("call", unit.trait_name(), Some(unit.event()), None),
+            OwnerMessage::DueTick { trait_name, tick } => named("due-tick", trait_name, None, Some(tick)),
+            OwnerMessage::Continue(turn) => keyed("continue", &turn.what),
+            OwnerMessage::EndSession { session, .. } => keyed("end-session", session),
+            OwnerMessage::Dispatch(message) => match &message.dispatch.named {
+                Some((trait_name, event)) => named("dispatch", trait_name, Some(event), None),
+                None => super::schedule::RecordedEntry::of(id.spelled(), "dispatch"),
+            },
+            OwnerMessage::Pass(pass) => keyed("pass", pass.call.key()),
+            OwnerMessage::GuestTickPass { handle, .. } => keyed("guest-tick-pass", handle),
         }
     }
 
@@ -1947,7 +1959,9 @@ impl OwnerPool {
     fn run_taken(&self, id: &ProcessId, to: Option<usize>, runner: Option<Arc<dyn OwnerRunner>>, next: OwnerMessage) {
         let (Some(kernel), Some(runner)) = (self.kernel(to), runner) else { return };
         super::scheduler::note_message();
-        let point = next.point_in(id);
+        let entry = next.recorded(id);
+        let point = entry.point();
+        let budgeted = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::GuestTickPass { .. });
         let next_is_dispatch = matches!(next, OwnerMessage::Dispatch(_));
         let due = self.due_ticks.of(to, &next);
         let kind = match &next {
@@ -1956,7 +1970,7 @@ impl OwnerPool {
             _ if due.is_some() => MessageKind::DueTick,
             _ => MessageKind::Other,
         };
-        let outer_rest = DUE_REST.with(|held| held.replace(None));
+        let outer_rest = DUE_REST.with(|held| held.replace((None, false)));
         let row_dispatch = matches!(next_is_dispatch, true) && matches!(id, ProcessId::Row(..));
         let pass_call = match &next {
             OwnerMessage::Pass(pass) => Some(pass.call.clone()),
@@ -1980,11 +1994,17 @@ impl OwnerPool {
             };
             if dropped {
                 self.end_unrun(Some(&kernel), to, id, next, Unrun::SessionEnded);
-                return;
+                return None;
             }
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            kernel.schedule_note(&point);
+            // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
+            // parks on a call it must wait for (P-058 L1-L5, P5-3, P5-4).
+            let turn = budgeted.then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
             Self::run_message(&kernel, &runner, next, self, id);
+            Some(turn.as_ref().map_or(0, super::scheduler::TurnBudget::spent))
         });
-        if let Err(cause) = ran {
+        if let Err(cause) = &ran {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, cause = %cause, "crashed: an owner's message panicked; it is dropped and the mailbox goes on");
             // A pass that panicked inside its runner's turn was already failed when the turn's hold dropped.
             if let Some(call) = pass_call.filter(|call| !call.ready()) {
@@ -1998,7 +2018,14 @@ impl OwnerPool {
         if let Some(began) = began {
             self.parks.frame_pass_run.since(began);
         }
-        self.due_ticks.ended(due, DUE_REST.with(|held| held.replace(outer_rest)));
+        let (rest, parked) = DUE_REST.with(|held| held.replace(outer_rest));
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let (Ok(Some(units)), Some(tap)) = (&ran, kernel.schedule_tap()) {
+            tap.record(super::schedule::RecordedEntry { units: Some(*units), parked: Some(parked), ..entry });
+        }
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let _ = (entry, parked);
+        self.due_ticks.ended(due, rest);
         // An owner's turn kept for a park its runner never made (a crash between them) is given back with the message.
         if let Some(unclaimed) = take_parked_session_turn() {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, process = ?unclaimed.process, "owner: a turn parked on a call was not kept; its owner's turn is given back");
@@ -2064,15 +2091,10 @@ impl OwnerPool {
             // A store driver's first pass runs on its row kernel, in bounded turns that park on the calls it waits for,
             // apart from the detachment of whoever asked (P-058 L5).
             OwnerMessage::Pass(pass) => {
-                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                kernel.schedule_note(&format!("frame:{}:pass", pass.call.key()));
-                let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 kernel.host_turn(None).run_driver_pass(*pass, runner);
                 return;
             }
             OwnerMessage::GuestTickPass { handle, host } => {
-                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                kernel.schedule_note(&format!("message:guest-tick-pass:{handle}"));
                 let _open = GuestTickOpen { guests: &pool.due_ticks.guests, handle: &handle };
                 run_guest_tick_pass(&handle, &host);
                 return;
@@ -2080,9 +2102,6 @@ impl OwnerPool {
             // A due tick runs as the pass ran it, not detached and not in place, in bounded turns that park on a call it
             // must wait for (P-058 L4).
             OwnerMessage::DueTick { trait_name, tick } => {
-                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                kernel.schedule_note(&format!("message:due-tick:{trait_name}:{tick}"));
-                let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
                 match kernel.host_turn(None).start_dispatch_tick(&trait_name, None, &tick) {
                     Ok(progress) => kernel.drive_owned(runner, (&trait_name, "", &event), progress),
@@ -2093,12 +2112,9 @@ impl OwnerPool {
             // A viewer's dispatch runs as the host's request thread ran it, in the viewer's own thread state: not in place,
             // its own detachment, bounded turns (P5-3).
             OwnerMessage::Dispatch(message) => {
-                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                kernel.schedule_note("message:dispatch");
                 ParkCounts::note(&pool.parks.viewer_dispatches);
                 let began = super::scheduler::clock_ns();
                 pool.viewer_dispatches.times.queue.since(message.reply.sent_ns);
-                let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 let super::viewer_dispatch::ViewerMessage { dispatch, thread, reply, .. } = *message;
                 kernel.run_viewer_message(runner, dispatch, thread, reply);
                 pool.viewer_dispatches.times.run.since(began);
@@ -2113,17 +2129,12 @@ impl OwnerPool {
                         ParkCounts::note(&pool.parks.not_ready);
                     }
                 }
-                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                if kernel.followed_schedule().is_some() {
-                    kernel.schedule_note(&format!("message:continue:{}", turn.what));
-                }
                 if turn.abandoned {
                     tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of an abandoned viewer's dispatch dropped");
                     kernel.host_turn(None).end_abandoned(*turn);
                     return;
                 }
                 drop(turn.session_turn.take());
-                let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 kernel.continue_held(runner, *turn);
                 pool.viewer_dispatches.times.run.since(began);
                 return;
@@ -2131,15 +2142,9 @@ impl OwnerPool {
             other => other,
         };
         {
-            // A message that parks reaches other owners as a dispatch there does: it calls them (P-058 slice 2, L6).
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-            kernel.schedule_note(&next.point_in(id));
             // A completion sets its own scope from who asked; every other message is nobody's answer.
             let entered = kernel.host_turn(None);
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
-            // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
-            // parks on a call it must wait for (P-058 L1), a called unit and a host's answer's route too (P-058 L2, L3).
-            let _turn = matches!(next, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::Completion(_)).then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
             let started = match next {
                 OwnerMessage::Continue(mut turn) => {
                     if let Some(resume) = turn.resume.take() {
@@ -2335,7 +2340,7 @@ impl RuntimeKernel {
     /// Answered back when no owners are served: it goes on where it is.
     pub(crate) fn continue_owner_turn(&self, turn: YieldedTurn) -> Result<(), YieldedTurn> {
         let (Some(pool), Some(who)) = (self.owners.get(), self.running_process(turn.continuation.run.session())) else { return Err(turn) };
-        note_rest(&turn);
+        note_rest(&turn, false);
         pool.send_front(self.owner_index, who, Box::new(turn));
         Ok(())
     }
@@ -2696,7 +2701,7 @@ impl RuntimeKernel {
             let on_owner = children.iter().any(|wait| matches!(wait, ChildWait::Owner(_)));
             ParkCounts::note(if on_owner { &pool.parks.on_owner_calls } else { &pool.parks.on_store_calls });
             pool.log_park(format!("children:{}", children.len()));
-            note_rest(&turn);
+            note_rest(&turn, true);
             pool.park_until(self.owner_index, who, turn, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
             return Ok(());
         }
@@ -2706,14 +2711,14 @@ impl RuntimeKernel {
             (Some(pool), Some(who), Some(call), _) => {
                 ParkCounts::note(&pool.parks.on_store_calls);
                 pool.log_park(format!("store:{}", call.key()));
-                note_rest(&turn);
+                note_rest(&turn, true);
                 pool.park(self.owner_index, who, turn, &call);
                 Ok(())
             }
             (Some(pool), Some(who), None, Some(slot)) => {
                 ParkCounts::note(&pool.parks.on_owner_calls);
                 pool.log_park(slot.what().to_string());
-                note_rest(&turn);
+                note_rest(&turn, true);
                 pool.park_on_owner_call(self.owner_index, who, turn, &slot);
                 Ok(())
             }
@@ -2734,6 +2739,7 @@ impl RuntimeKernel {
         if !children.is_empty() {
             turn.session_turn = take_parked_session_turn();
             pool.log_park(format!("frame:{frame}:children:{}", children.len()));
+            note_frame_parked();
             pool.park_frame(frame, turn, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
             return Ok(());
         }
@@ -2741,6 +2747,7 @@ impl RuntimeKernel {
             turn.session_turn = take_parked_session_turn();
             ParkCounts::note(&pool.parks.on_store_calls);
             pool.log_park(format!("frame:{frame}:store:{}", call.key()));
+            note_frame_parked();
             pool.park_frame(frame, turn, |wake| call.when_ready(wake));
             return Ok(());
         }
@@ -2748,6 +2755,7 @@ impl RuntimeKernel {
             turn.session_turn = take_parked_session_turn();
             ParkCounts::note(&pool.parks.on_owner_calls);
             pool.log_park(format!("frame:{frame}:{}", slot.what()));
+            note_frame_parked();
             pool.park_frame(frame, turn, |wake| slot.when_ready(wake));
             return Ok(());
         }

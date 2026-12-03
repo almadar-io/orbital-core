@@ -19,8 +19,56 @@ struct Points {
     passing: Vec<String>,
     free: bool,
     passed: Vec<String>,
+    recorded: Vec<RecordedEntry>,
     /// The mailboxes of the kernels following this schedule run on its one-slot scheduler, each turn picked at `pick:<label>`.
     picking: bool,
+}
+
+/// One message a process started, as the `.lolo` kernel replays it (G-CROSS-981): the recorded-schedule format of the
+/// host twins (`twin.schema.json`, `recordedEntry`). The message's schedule point is spelled from it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedEntry {
+    pub process: String,
+    pub message: &'static str,
+    #[serde(rename = "trait", skip_serializing_if = "Option::is_none")]
+    pub trait_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tick: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// A completion's kind, spelled in its point only.
+    #[serde(skip)]
+    pub completion: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parked: Option<bool>,
+}
+
+impl RecordedEntry {
+    pub(crate) fn of(process: String, message: &'static str) -> Self {
+        RecordedEntry { process, message, trait_name: None, event: None, tick: None, key: None, completion: None, units: None, parked: None }
+    }
+
+    /// The schedule point that records this message's start on its process.
+    pub(crate) fn point(&self) -> String {
+        let text = |field: &Option<String>| field.clone().unwrap_or_default();
+        let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
+        let frame = self.process.strip_prefix("frame:");
+        match (self.message, frame) {
+            ("completion", Some(frame)) => format!("frame:{frame}:completion:{}:{key}", self.completion.unwrap_or_default()),
+            ("completion", None) => format!("message:completion:{}:{key}", self.completion.unwrap_or_default()),
+            ("continue", Some(frame)) => format!("frame:{frame}:continue:{key}"),
+            ("pass", _) => format!("frame:{key}:pass"),
+            ("dispatch", _) => "message:dispatch".to_string(),
+            ("tick" | "due-tick", _) => format!("message:{}:{trait_name}:{tick}", self.message),
+            ("deliver" | "call", _) => format!("message:{}:{trait_name}:{event}", self.message),
+            (message, _) => format!("message:{message}:{key}"),
+        }
+    }
 }
 
 /// The points kernels wait at and the ones a test has let pass.
@@ -143,6 +191,11 @@ impl Schedule {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).passed.clone()
     }
 
+    /// The messages processes started and ended so far, in the order their turns ended.
+    pub fn recorded(&self) -> Vec<RecordedEntry> {
+        self.points.lock().unwrap_or_else(PoisonError::into_inner).recorded.clone()
+    }
+
     /// From now on the mailboxes of the kernels following this schedule run on the schedule's one-slot scheduler, the
     /// real scheduler with this schedule as its picker (EXEC-CONC-2, EXEC-CONC-9): every turn waits at `pick:<label>`
     /// (`program`, `scheduler-<n>`, `frame:<key>`) until it is allowed; a free schedule, or `let_pass("pick")`, lets the
@@ -218,6 +271,10 @@ pub(crate) struct ScheduleTap {
 impl ScheduleTap {
     pub(crate) fn note(&self, point: &str) {
         self.schedule.note(format!("{}:{point}", self.label));
+    }
+
+    pub(crate) fn record(&self, entry: RecordedEntry) {
+        self.schedule.points.lock().unwrap_or_else(PoisonError::into_inner).recorded.push(entry);
     }
 }
 

@@ -27,6 +27,17 @@ impl ProcessId {
     pub(crate) fn is_frame(&self) -> bool {
         matches!(self, ProcessId::Frame(_))
     }
+
+    /// The process as the `.lolo` kernel spells an owner: `program`, `session:<viewer>`, `<trait>#<row>` (a `[shared]`
+    /// entity's row: `<entity>#<row>`), `frame:<key>`.
+    pub(crate) fn spelled(&self) -> String {
+        match self {
+            ProcessId::Program => "program".to_string(),
+            ProcessId::Session(viewer) => format!("session:{viewer}"),
+            ProcessId::Row(owner, row) => format!("{owner}#{row}"),
+            ProcessId::Frame(key) => format!("frame:{key}"),
+        }
+    }
 }
 
 /// A process as the kernel's record table keys it: the same four processes as [`ProcessId`], held by shared parts. A

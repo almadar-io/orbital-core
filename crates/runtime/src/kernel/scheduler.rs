@@ -56,11 +56,16 @@ std::thread_local! {
 /// turn that can resume a yielded cascade, off inside a unit and while a host answers, restored when dropped. A turn
 /// armed to park (a viewer's dispatch run as its session's message, P5-4) may also end at a call its dispatch waits on.
 #[must_use = "a turn's budget holds only while its guard is held"]
-pub(crate) struct TurnBudget(Option<(usize, bool)>, bool);
+pub(crate) struct TurnBudget(Option<(usize, bool)>, bool, usize);
 
 impl TurnBudget {
     fn set(budget: Option<(usize, bool)>, parks: bool) -> Self {
-        TurnBudget(BUDGET.with(|held| held.replace(budget)), PARKS.with(|held| held.replace(parks)))
+        TurnBudget(BUDGET.with(|held| held.replace(budget)), PARKS.with(|held| held.replace(parks)), budget.map_or(0, |(units, _)| units))
+    }
+
+    /// The units this turn has run so far.
+    pub(crate) fn spent(&self) -> usize {
+        BUDGET.with(|budget| budget.get().map_or(0, |(left, _)| self.2.saturating_sub(left)))
     }
 
     #[cfg(test)]

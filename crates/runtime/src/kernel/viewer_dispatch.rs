@@ -28,6 +28,8 @@ pub struct ViewerDispatch {
     pub(crate) start: DispatchStart,
     /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
     pub(crate) target: Option<(String, String)>,
+    /// The `(trait, event)` the dispatch starts with, when it starts with one: recorded with its message (G-CROSS-981).
+    pub(crate) named: Option<(String, String)>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
@@ -37,7 +39,13 @@ impl ViewerDispatch {
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, host, start, target: None, _ticket }
+        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, _ticket }
+    }
+
+    /// This dispatch as one that starts with `trait_name`'s `event`.
+    pub fn naming(mut self, trait_name: &str, event: &str) -> Self {
+        self.named = Some((trait_name.to_string(), event.to_string()));
+        self
     }
 
     /// This dispatch addressed to `trait_name`'s keyed `row` (P-058 L8b): a host's thread sends it to that row's owner.
