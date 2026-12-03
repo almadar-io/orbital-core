@@ -2370,3 +2370,138 @@ fn control_a_seed_whose_listeners_need_no_server_posts_nothing() {
     let posted: Vec<(Option<String>, String)> = bridge.calls.lock().iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
     assert!(posted.is_empty(), "control: an arm with no server work stays in the browser: {posted:?}");
 }
+
+fn as_http(answer: Result<EventResponse, BridgeError>) -> LegAnswer {
+    match answer {
+        Ok(response) => LegAnswer::Answered { status: 200, body: serde_json::to_string(&response).unwrap() },
+        Err(BridgeError::SessionEnded(reason)) => {
+            LegAnswer::Answered { status: 409, body: serde_json::json!({ "code": "SESSION_ENDED", "error": reason }).to_string() }
+        }
+        Err(BridgeError::Network(message)) => LegAnswer::Unreachable { message },
+        Err(other) => LegAnswer::Answered { status: 500, body: other.to_string() },
+    }
+}
+
+fn taken(port: &ClientPort) -> Vec<ClientOut> {
+    std::iter::from_fn(|| port.take()).collect()
+}
+
+/// A host on the port: it answers the register as a host with no register route, and posts every leg raw to `server`.
+fn host_on(port: &ClientPort, server: &dyn ServerBridge) -> Vec<ClientOut> {
+    let mut seen = Vec::new();
+    loop {
+        port.run(0);
+        let outs = taken(port);
+        if !outs.iter().any(|out| matches!(out, ClientOut::Register { .. } | ClientOut::Post { .. })) {
+            seen.extend(outs);
+            return seen;
+        }
+        for out in &outs {
+            match out {
+                ClientOut::Register { .. } => {
+                    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+                }
+                ClientOut::Post { ask, orbital, leg } => {
+                    port.post(ClientIn::Answer { ask: *ask, answer: as_http(server.send_request(orbital, leg)) });
+                }
+                _ => {}
+            }
+        }
+        seen.extend(outs);
+    }
+}
+
+fn add_invoice() -> ClientIn {
+    ClientIn::Dispatch { trait_name: "InvoiceList".into(), entity_id: None, event: "ADD".into(), payload: None }
+}
+
+fn ok_answer() -> LegAnswer {
+    as_http(Ok(EventResponse { success: true, ..Default::default() }))
+}
+
+/// P-058 W12: the port asks the host for its register answer first, and no work runs or posts before it.
+#[test]
+fn a_port_asks_for_the_register_answer_before_any_work_runs() {
+    let port = ClientPort::new(books_schema()).unwrap();
+    port.post(add_invoice());
+    port.run(0);
+    let first = taken(&port);
+    assert!(matches!(first.first(), Some(ClientOut::Register { .. })), "{first:?}");
+    assert!(!first.iter().any(|out| matches!(out, ClientOut::Local { .. } | ClientOut::Post { .. })), "{first:?}");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    let answered = taken(&port);
+    assert!(answered.iter().any(|out| matches!(out, ClientOut::Local { .. })), "control: once answered it paints: {answered:?}");
+    assert!(answered.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: and posts: {answered:?}");
+}
+
+/// P-058 W12: a later dispatch's leg is handed out only after the earlier dispatch settled, with no thread waiting.
+#[test]
+fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
+    let port = ClientPort::new(books_schema()).unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    port.run(0);
+    let outs = taken(&port);
+    let painted: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Local { input, .. } = out { Some(*input) } else { None }).collect();
+    assert_eq!(painted, [first, second], "both paint at once: {outs:?}");
+    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "only the earlier dispatch's leg is out: {outs:?}");
+    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
+    port.run(0);
+    let after = taken(&port);
+    assert!(matches!(after.first(), Some(ClientOut::Done { input, .. }) if *input == first), "{after:?}");
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: the later leg goes once the earlier settled: {after:?}");
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
+}
+
+/// P-058 W12, G-CROSS-987: a ported client revives a session the host ended and posts the leg again, the same posts the
+/// blocking client makes (`g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg`).
+#[test]
+fn a_ported_client_revives_an_ended_session_and_resends_the_leg() {
+    let (_, server) = admitting_kernel(false);
+    let port = ClientPort::new(saving_schema()).unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let seen = host_on(&port, server.as_ref());
+    assert!(seen.iter().any(|out| matches!(out, ClientOut::Done { input: done, .. } if *done == input)), "{seen:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Control: a second refusal fails the input after one retry, as the blocking client's does.
+#[test]
+fn control_a_ported_client_fails_the_input_on_a_second_refusal() {
+    let (_, server) = admitting_kernel(true);
+    let port = ClientPort::new(saving_schema()).unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let seen = host_on(&port, server.as_ref());
+    assert!(seen.iter().any(|out| matches!(out, ClientOut::Failed { input: failed, .. } if *failed == input)), "{seen:?}");
+    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
+}
+
+/// Edge: a leg the network never answered fails its input, and the next dispatch's leg goes.
+#[test]
+fn edge_an_unreachable_host_fails_the_input_and_releases_the_next() {
+    let port = ClientPort::new(books_schema()).unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    port.post(add_invoice());
+    port.run(0);
+    let ask = taken(&port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap();
+    port.post(ClientIn::Answer { ask, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(matches!(after.first(), Some(ClientOut::Failed { input, .. }) if *input == first), "{after:?}");
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{after:?}");
+}
+
+/// The port's messages are kind-tagged JSON a host writes and reads; an absent optional field is none.
+#[test]
+fn a_port_message_reads_from_its_kind_tagged_json() {
+    let read: ClientIn = serde_json::from_str(r#"{"kind":"dispatch","trait":"Saver","event":"SAVE"}"#).unwrap();
+    assert_eq!(read, ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None });
+    let answer: ClientIn = serde_json::from_str(r#"{"kind":"answer","ask":3,"answer":{"kind":"unreachable","message":"x"}}"#).unwrap();
+    assert_eq!(answer, ClientIn::Answer { ask: 3, answer: LegAnswer::Unreachable { message: "x".into() } });
+    let wake = serde_json::to_value(ClientOut::NextWake { in_ms: Some(5) }).unwrap();
+    assert_eq!(wake, serde_json::json!({ "kind": "nextWake", "inMs": 5 }));
+}

@@ -80,7 +80,7 @@ impl Job {
             let step = match unit {
                 Unit::Post { legs, refusal, layer, base, origin } => {
                     let base = self.base(base);
-                    if legs.is_empty() || client.bridge.is_none() {
+                    if legs.is_empty() || !client.online() {
                         if !legs.is_empty() {
                             tracing::warn!(
                                 target: orbital_core_base::logging::ns::BRIDGE,

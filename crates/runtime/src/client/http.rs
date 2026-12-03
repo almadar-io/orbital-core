@@ -238,6 +238,19 @@ fn refused(sent: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, 
     }
 }
 
+/// A sent request's HTTP status and body, whatever the status; only a request that got no answer is an error.
+#[cfg(feature = "client-http")]
+fn raw(sent: Result<ureq::Response, ureq::Error>) -> Result<(u16, String), BridgeError> {
+    let response = match sent {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(other) => return Err(BridgeError::Network(other.to_string())),
+    };
+    let status = response.status();
+    let body = response.into_string().map_err(|e| BridgeError::Network(e.to_string()))?;
+    Ok((status, body))
+}
+
 #[cfg(feature = "client-http")]
 fn authorized(request: ureq::Request, bearer: &Bearer) -> ureq::Request {
     match bearer.read().ok().and_then(|held| held.clone()) {
@@ -265,18 +278,11 @@ impl SyncServerBridge {
     /// transport's `register`).
     pub fn register(&self, schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<crate::client::bridge::HostTopology, BridgeError> {
         let url = format!("{}/api/orbitals/register", self.base_url);
-        let sent = authorized(ureq::post(&url), &self.bearer).send_json(serde_json::json!({ "schema": schema }));
-        if let Err(ureq::Error::Status(status @ (404 | 405), _)) = &sent {
+        let (status, body) = raw(authorized(ureq::post(&url), &self.bearer).send_json(serde_json::json!({ "schema": schema })))?;
+        if matches!(status, 404 | 405) {
             warn!(url = %url, status, "the host has no register route and declared no topology: its circuit state is carried on every leg");
-            return Ok(crate::client::bridge::HostTopology::CarriesCircuitState);
         }
-        let answer: serde_json::Value = refused(sent)?
-            .into_json()
-            .map_err(|e| BridgeError::Parse(e.to_string()))?;
-        if answer.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
-            return Err(BridgeError::Server(format!("register refused: {answer}")));
-        }
-        let declared = crate::client::bridge::HostTopology::from_register_answer(&answer).map_err(BridgeError::Parse)?;
+        let declared = crate::client::refusal::topology_of_register(status, &body)?;
         if let Ok(mut held) = self.topology.write() {
             *held = declared;
         }
@@ -416,17 +422,12 @@ impl SyncServerBridge {
 
         debug!(url = %url, event = %request.event, "Sending server leg (sync)");
 
-        let response = refused(authorized(ureq::post(&url), &self.bearer).send_json(request))?;
-
-        if response.status() != 200 {
-            let body = response.into_string().unwrap_or_default();
-            error!(body = %body, "Server returned error");
-            return Err(BridgeError::Server(body));
-        }
-
-        let event_response: EventResponse = response
-            .into_json()
-            .map_err(|e| BridgeError::Parse(e.to_string()))?;
+        let (status, body) = raw(authorized(ureq::post(&url), &self.bearer).send_json(request))?;
+        let event_response = crate::client::refusal::answer_of_leg(status, &body).inspect_err(|e| {
+            if !matches!(e, BridgeError::SessionEnded(_)) {
+                error!(status, body = %body, "Server refused the leg");
+            }
+        })?;
 
         debug!(
             success = event_response.success,

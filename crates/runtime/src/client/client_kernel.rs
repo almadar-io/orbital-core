@@ -90,6 +90,37 @@ impl Order {
         state.slots.insert(number, Slot::Open);
         Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false) })
     }
+
+    /// Put `job` in `flight`'s place, ready to run once every earlier job is done.
+    fn fill(&self, flight: &Flight, job: jobs::Job) -> Result<(), BridgeError> {
+        if flight.claimed.swap(true, Ordering::AcqRel) {
+            return Err(BridgeError::InvalidRequest("a server flight was already settled".into()));
+        }
+        self.state.lock().slots.insert(flight.number, Slot::Ready(job));
+        self.ready.notify_all();
+        Ok(())
+    }
+
+    /// The front job, when it is ready to run; its place is held as running until [`Self::finish`].
+    fn take_front(&self) -> Option<(u64, jobs::Job)> {
+        let mut state = self.state.lock();
+        let number = state
+            .slots
+            .iter()
+            .find(|(_, slot)| !matches!(slot, Slot::Done(_)))
+            .filter(|(_, slot)| matches!(slot, Slot::Ready(_)))
+            .map(|(number, _)| *number)?;
+        match state.slots.insert(number, Slot::Running) {
+            Some(Slot::Ready(job)) => Some((number, job)),
+            _ => None,
+        }
+    }
+
+    /// A job that was taken is done: the next one may run.
+    fn finish(&self, number: u64) {
+        self.state.lock().slots.remove(&number);
+        self.ready.notify_all();
+    }
 }
 
 impl Drop for Flight {
@@ -135,6 +166,8 @@ pub struct ClientKernel {
     program: Option<OrbitalSchema>,
     /// What the host declared in answer to it; read once, before the first leg is planned.
     topology: Mutex<Option<HostTopology>>,
+    /// The host answers this kernel's posts through a [`ClientPort`] instead of a bridge.
+    ported: bool,
 }
 
 /// A dispatch whose local cascade ran ([`ClientKernel::begin`]) and whose server legs, if any,
@@ -269,7 +302,27 @@ impl ClientKernel {
             feed: Mutex::new(None),
             program,
             topology: Mutex::new(None),
+            ported: false,
         })
+    }
+
+    /// A client kernel whose host answers its posts through a [`ClientPort`]: it is told the program, and every leg
+    /// waits for the host's register answer.
+    fn ported(schema: OrbitalSchema) -> Result<Self, crate::kernel::EntryError> {
+        let mut kernel = Self::new(schema.clone(), None)?;
+        kernel.program = Some(schema);
+        kernel.ported = true;
+        Ok(kernel)
+    }
+
+    /// Whether a planned leg has a host to go to: a bridge, or a host behind the port.
+    fn online(&self) -> bool {
+        self.bridge.is_some() || self.ported
+    }
+
+    /// Keep what the host declared in answer to the program.
+    fn registered(&self, topology: HostTopology) {
+        *self.topology.lock() = Some(topology);
     }
 
     /// Load a lazy page's program into this kernel (EXEC-LOAD-2), as the web's `registerLazy`.
@@ -347,7 +400,7 @@ impl ClientKernel {
         emitted: &orbital_core_base::bus_event::EmittedEvent,
     ) -> Result<EventResponse, BridgeError> {
         let _turn = self.embedded.kernel().host_turn(None);
-        if self.bridge.is_none() {
+        if !self.online() {
             return Err(BridgeError::InvalidRequest("a peer's emit needs the bridge it came through".into()));
         }
         let applied = self.embedded.apply_peer_emit(emitted.clone()).map_err(BridgeError::Server)?;
@@ -396,7 +449,7 @@ impl ClientKernel {
         } else {
             EventResponse { success: true, emitted_events: response.emitted_events.clone(), ..Default::default() }
         };
-        if self.bridge.is_none() {
+        if !self.online() {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the bridge it came through".into()));
         }
         let none = std::collections::HashSet::new();
@@ -582,6 +635,12 @@ impl ClientKernel {
         begun: &BegunFrame,
         include_local: bool,
     ) -> Result<Vec<EventResponse>, BridgeError> {
+        self.run_in_order(begun.flight.as_ref(), Self::frame_job(begun, include_local))
+    }
+
+    /// The job that settles a frame's dispatches, each into a response of its own; with `include_local` each starts
+    /// from its local response, after the frame's own.
+    fn frame_job(begun: &BegunFrame, include_local: bool) -> jobs::Job {
         let first = include_local.then(|| begun.local[0].clone());
         let units = begun
             .dispatches
@@ -596,7 +655,7 @@ impl ClientKernel {
                 Self::post_unit(trait_name, &dispatch.seed.1, dispatch, planned, jobs::Base::Fresh(base))
             })
             .collect();
-        self.run_in_order(begun.flight.as_ref(), jobs::Job::new(first, units))
+        jobs::Job::new(first, units)
     }
 
     /// The seeds that mount `page`: its own traits, then every trait they embed through `@trait.X` (EXEC-EVAL-9).
@@ -698,8 +757,13 @@ impl ClientKernel {
         begun: &BegunDispatch,
         base: EventResponse,
     ) -> Result<EventResponse, BridgeError> {
+        self.run_in_order(begun.flight.as_ref(), Self::dispatch_job(begun, base)).map(last)
+    }
+
+    /// The job that settles `begun`, folding into `base`.
+    fn dispatch_job(begun: &BegunDispatch, base: EventResponse) -> jobs::Job {
         let unit = Self::post_unit(&begun.trait_name, &begun.event, &begun.dispatch, &begun.planned, jobs::Base::Carry);
-        self.run_in_order(begun.flight.as_ref(), jobs::Job::new(Some(base), vec![unit])).map(last)
+        jobs::Job::new(Some(base), vec![unit])
     }
 
     /// The local half of [`Self::dispatch`]: the cascade runs in-process and its response is
@@ -767,13 +831,16 @@ impl ClientKernel {
     /// The topology the bridge's host declared in answer to this client's program, asked once; an offline kernel posts
     /// nothing, so any answer serves it.
     fn topology(&self) -> Result<HostTopology, BridgeError> {
-        let (Some(bridge), Some(program)) = (&self.bridge, &self.program) else {
-            return Ok(HostTopology::default());
-        };
         let mut declared = self.topology.lock();
         if let Some(topology) = *declared {
             return Ok(topology);
         }
+        if self.ported {
+            return Err(BridgeError::InvalidRequest("the host has not answered this client's register yet".into()));
+        }
+        let (Some(bridge), Some(program)) = (&self.bridge, &self.program) else {
+            return Ok(HostTopology::default());
+        };
         let topology = bridge.register(program)?;
         *declared = Some(topology);
         Ok(topology)
@@ -893,6 +960,12 @@ impl ClientKernel {
     /// owning orbital (the server replays them in order) and each leg is folded once. A failed
     /// leg rolls back every optimistic seed it carried. JS twin: `postMountLeg`.
     pub fn settle_mount(&self, begun: &BegunMount) -> Result<EventResponse, BridgeError> {
+        self.run_in_order(begun.flight.as_ref(), Self::mount_job(begun)).map(last)
+    }
+
+    /// The job that settles a mount: the route's announce, the record that can revive the session, the one mount leg
+    /// per owning orbital, then the hops the host's replay cannot reach.
+    fn mount_job(begun: &BegunMount) -> jobs::Job {
         let mut units = Vec::new();
         if let Some(announced) = begun.announced.as_ref().filter(|a| a.has_legs()) {
             units.push(Self::post_unit(&announced.trait_name, &announced.event, &announced.dispatch, &announced.planned, jobs::Base::Carry));
@@ -937,12 +1010,7 @@ impl ClientKernel {
                 origin: mount.clone(),
             });
         }
-        let settled = EventResponse { success: true, ..Default::default() };
-        let job = jobs::Job::new(Some(settled), units);
-        match &begun.flight {
-            Some(flight) => self.run_in_order(Some(flight), job).map(last),
-            None => self.run_alone(job).map(last),
-        }
+        jobs::Job::new(Some(EventResponse { success: true, ..Default::default() }), units)
     }
 
     /// Run `job` in `flight`'s place in the order (none: a push, which waits for no flight). The front job is run by
@@ -1097,6 +1165,9 @@ fn server_own(
 
 mod jobs;
 mod legs;
+mod port;
+
+pub use port::{ClientIn, ClientOut, ClientPort, LegAnswer};
 
 #[cfg(test)]
 mod tests;

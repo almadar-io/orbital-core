@@ -15,7 +15,7 @@ pub mod refusal;
 pub mod render_probe;
 pub mod runtime;
 
-pub use client_kernel::ClientKernel;
+pub use client_kernel::{ClientIn, ClientKernel, ClientOut, ClientPort, LegAnswer};
 #[cfg(feature = "client-http")]
 pub use http::SyncServerBridge;
 pub use http::{BridgeError, ServerBridgeBuilder};

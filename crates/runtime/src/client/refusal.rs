@@ -2,6 +2,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use crate::client::http::BridgeError;
 use orbital_core_base::failure::SessionRefusal;
 use serde::Serialize;
 
@@ -43,6 +44,39 @@ pub fn refusal_of_answer(status: u16, body: &str) -> HostRefusal {
     }
     let reason = answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("the session ended");
     HostRefusal::SessionEnded { reason: reason.to_string() }
+}
+
+/// A posted leg's answer by its HTTP `status` and `body`, the one reading every client transport makes: a session end
+/// ([`refusal_of_answer`]) is [`BridgeError::SessionEnded`], any other refusal keeps its body, and a `200` is the
+/// host's response.
+pub fn answer_of_leg(status: u16, body: &str) -> Result<crate::effects::response::EventResponse, BridgeError> {
+    if status >= 400 {
+        if let HostRefusal::SessionEnded { reason } = refusal_of_answer(status, body) {
+            return Err(BridgeError::SessionEnded(reason));
+        }
+        return Err(BridgeError::Server(format!("status {status}: {body}")));
+    }
+    if status != 200 {
+        return Err(BridgeError::Server(body.to_string()));
+    }
+    serde_json::from_str(body).map_err(|e| BridgeError::Parse(e.to_string()))
+}
+
+/// A host's answer to `POST /api/orbitals/register` by its HTTP `status` and `body`: what it declared, or why it
+/// refused. A host with no register route (`404`, `405`) declares nothing, and its circuit state is carried on every
+/// leg.
+pub fn topology_of_register(status: u16, body: &str) -> Result<crate::client::bridge::HostTopology, BridgeError> {
+    if matches!(status, 404 | 405) {
+        return Ok(crate::client::bridge::HostTopology::CarriesCircuitState);
+    }
+    if status >= 400 {
+        return Err(BridgeError::Server(format!("status {status}: {body}")));
+    }
+    let answer: serde_json::Value = serde_json::from_str(body).map_err(|e| BridgeError::Parse(e.to_string()))?;
+    if answer.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Err(BridgeError::Server(format!("register refused: {answer}")));
+    }
+    crate::client::bridge::HostTopology::from_register_answer(&answer).map_err(BridgeError::Parse)
 }
 
 /// [`refusal_of_answer`] as the JSON a text host reads.

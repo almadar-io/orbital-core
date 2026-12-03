@@ -1198,6 +1198,15 @@ impl EmbeddedKernel {
             }))
     }
 
+    /// The one fact a host's frame clock needs: how many milliseconds after monotonic `now_ms` the next [`Self::frame`]
+    /// can fire anything, this kernel's declared ticks and its armed deadlines alike; `None` while nothing is ever due
+    /// (no tick declared, or the clock paused).
+    pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        let clock = self.ticks.lock();
+        let deadlines = if clock.is_paused() { None } else { self.kernel.next_wake_in_ms(now_ms) };
+        clock.next_due_in_ms(now_ms).into_iter().chain(deadlines).min()
+    }
+
     /// [`Self::frame`] for the client role: the emit cascades stay [`ClientDispatch`]es, which the client kernel posts
     /// and folds itself (no wire flight is opened).
     pub fn frame_client(&self, now_ms: u64) -> Result<Option<FrameParts<(String, ClientDispatch)>>, String> {
