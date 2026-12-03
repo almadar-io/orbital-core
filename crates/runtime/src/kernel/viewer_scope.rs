@@ -762,6 +762,11 @@ impl RuntimeKernel {
         Ok(())
     }
 
+    /// The page's locale ([`Self::set_viewer_locale`]), as the legs a client posts carry it.
+    pub fn viewer_locale(&self) -> Option<String> {
+        self.i18n.read().viewer.clone()
+    }
+
     /// Run the next dispatches as the viewer's `locale` until the guard drops. A program
     /// that declares locales refuses one it does not declare; one without accepts any.
     pub fn enter_locale(&self, locale: Option<&str>) -> Result<LocaleGuard, KernelError> {

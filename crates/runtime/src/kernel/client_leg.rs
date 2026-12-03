@@ -1622,6 +1622,7 @@ impl crate::kernel::Turn<'_> {
         // A state adopted here is no prediction: it is acknowledged over every open one (EXEC-DIST-7a).
         let track = self.inbound_views.tracking();
         let mut adopted = super::view_record::client_fold::Moved::new();
+        let mut moved: Vec<(String, String)> = Vec::new();
         {
             let now_ms = self.entry_ms();
             for (trait_name, state_name) in &response.states {
@@ -1642,6 +1643,9 @@ impl crate::kernel::Turn<'_> {
                     continue;
                 }
                 let _ = self.create_instance_then(trait_name, row, now_ms, |state| {
+                    if state.current_state != *state_name {
+                        moved.push((trait_name.clone(), state_name.clone()));
+                    }
                     if track && state.current_state != *state_name {
                         adopted.insert(
                             super::view_record::state_instance(trait_name, row),
@@ -1742,6 +1746,7 @@ impl crate::kernel::Turn<'_> {
         )?;
         let mut frames_applied = frames_applied;
         frames_applied.host_left = host_left;
+        frames_applied.states.extend(moved);
         Ok((outcomes, frames_applied))
     }
 

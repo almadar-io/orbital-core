@@ -54,7 +54,7 @@ pub fn answer_of_leg(status: u16, body: &str) -> Result<crate::effects::response
         if let HostRefusal::SessionEnded { reason } = refusal_of_answer(status, body) {
             return Err(BridgeError::SessionEnded(reason));
         }
-        return Err(BridgeError::Server(format!("status {status}: {body}")));
+        return Err(BridgeError::Refused { status, body: body.to_string() });
     }
     if status != 200 {
         return Err(BridgeError::Server(body.to_string()));
@@ -70,7 +70,7 @@ pub fn topology_of_register(status: u16, body: &str) -> Result<crate::client::br
         return Ok(crate::client::bridge::HostTopology::CarriesCircuitState);
     }
     if status >= 400 {
-        return Err(BridgeError::Server(format!("status {status}: {body}")));
+        return Err(BridgeError::Refused { status, body: body.to_string() });
     }
     let answer: serde_json::Value = serde_json::from_str(body).map_err(|e| BridgeError::Parse(e.to_string()))?;
     if answer.get("success").and_then(serde_json::Value::as_bool) == Some(false) {

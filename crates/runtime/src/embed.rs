@@ -926,6 +926,13 @@ impl EmbeddedKernel {
         applied
     }
 
+    /// [`Self::apply_peer_emit`] for a live message of this client's own running call ([`Self::deliver_origin_emit`]).
+    pub fn apply_origin_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
+        let applied = self.fold_ready(fold_order::Work::Emit(emitted, fold_order::EmitOrigin::Own));
+        self.fold_order.end_all();
+        applied
+    }
+
     /// The mount a reconnecting client posts to rebuild its session (EXEC-DIST-9): `seeds` with the state and the frame this
     /// client acknowledged for each seeded trait (never an open flight's predictions, EXEC-DIST-7a), as the host trusts them. A trait the client holds nothing for is left out of
     /// the carried copies, so the host runs its lifecycle event from defaults.
@@ -1004,6 +1011,11 @@ impl EmbeddedKernel {
         turn.note_moves(&outcomes);
         let mut merged = EventResponse::from_process_results(&outcomes, "", "")
             .with_server_effect_results(response);
+        // The fold's own cascade ran after the states the answer moved, so its states win.
+        let ran: HashSet<String> = merged.states.keys().cloned().collect();
+        for (trait_name, state) in frames.states.iter().filter(|(trait_name, _)| !ran.contains(trait_name)) {
+            merged.states.insert(trait_name.clone(), state.clone());
+        }
         let painted = turn.diff_frames(frames.writes);
         turn.seal_outcomes(&mut merged, &outcomes, None, false);
         if let Some(mut painted) = painted {
@@ -1204,9 +1216,10 @@ impl EmbeddedKernel {
     /// can fire anything, this kernel's declared ticks and its armed deadlines alike; `None` while nothing is ever due
     /// (no tick declared, or the clock paused).
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        let mounted = self.mounted.lock();
         let clock = self.ticks.lock();
-        let deadlines = if clock.is_paused() { None } else { self.kernel.next_wake_in_ms(now_ms) };
-        clock.next_due_in_ms(now_ms).into_iter().chain(deadlines).min()
+        let deadlines = if clock.is_paused() { None } else { self.kernel.next_deadline_in_ms() };
+        clock.next_due_among(now_ms, mounted.as_ref()).into_iter().chain(deadlines).min()
     }
 
     /// [`Self::frame`] for the client role: the emit cascades stay [`ClientDispatch`]es, which the client kernel posts

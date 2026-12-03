@@ -848,6 +848,10 @@ impl ClientCore {
                     Ok(response) => self.process_response(&emitted.event, None, response),
                     Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
                 },
+                FeedItem::Origin(emitted) => match kernel.fold_origin_emit(emitted) {
+                    Ok(response) => self.process_response(&emitted.event, None, response),
+                    Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
+                },
             }
         }
         !items.is_empty()

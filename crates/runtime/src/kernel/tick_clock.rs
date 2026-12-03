@@ -219,11 +219,18 @@ impl TickClock {
     /// been captured by a pass, the rest of its phase for an interval, the rest of its once-a-second check for a cron;
     /// `None` when paused or nothing is declared. A pass earlier than this fires nothing, so a host need not wake sooner.
     pub fn next_due_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_due_among(now_ms, None)
+    }
+
+    /// [`Self::next_due_in_ms`] over the ticks of the traits in `mounted` only, as [`Self::due_among`] passes them: a tick
+    /// that cannot fire never asks for a pass.
+    pub fn next_due_among(&self, now_ms: u64, mounted: Option<&BTreeSet<String>>) -> Option<u64> {
         if self.paused {
             return None;
         }
         self.entries
             .iter()
+            .filter(|entry| mounted.is_none_or(|m| m.contains(&entry.trait_name)))
             .map(|entry| {
                 let left = |period: u64, accumulated: u64| match entry.last_ms {
                     None => 0,

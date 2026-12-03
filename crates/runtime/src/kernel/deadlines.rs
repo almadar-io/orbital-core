@@ -122,11 +122,14 @@ impl RuntimeKernel {
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
         let clock = self.deadlines.clock.lock();
         let ticks = clock.next_due_in_ms(now_ms);
-        let deadline = (!clock.is_paused())
-            .then(|| self.next_deadline_ms())
-            .flatten()
-            .map(|due| (due - self.clock_now()).max(0.0).ceil() as u64);
+        let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
         ticks.into_iter().chain(deadline).min()
+    }
+
+    /// How many milliseconds until the next armed deadline tick is due; `None` with none armed. A client's embedded
+    /// clock runs its interval ticks itself and adds only this.
+    pub fn next_deadline_in_ms(&self) -> Option<u64> {
+        self.next_deadline_ms().map(|due| (due - self.clock_now()).max(0.0).ceil() as u64)
     }
 
     /// The orbital a due `(trait, tick)` is started on: the one that declares the tick, else the one that owns the trait.

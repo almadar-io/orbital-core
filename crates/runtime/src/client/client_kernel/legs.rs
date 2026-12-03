@@ -25,16 +25,27 @@ pub(crate) enum Undo {
 }
 
 impl Undo {
-    fn run(&self, client: &ClientKernel) {
+    /// Undo the dispatch's local work; what that repainted, for the host to paint: the states restored and, for a
+    /// dropped prediction, the frames written back. The bound traits it left stale are the caller's to repaint.
+    fn run(&self, client: &ClientKernel) -> EventResponse {
         let turn = client.embedded.kernel().host_turn(None);
+        let mut undone = EventResponse { success: false, ..Default::default() };
         match self {
-            Undo::Prediction(layer) => turn.drop_prediction(*layer),
+            Undo::Prediction(layer) => {
+                let rolled = turn.drop_prediction(*layer);
+                undone.frames = rolled.frames;
+                undone.states = rolled.states.into_iter().collect();
+            }
             Undo::Restore(snapshots) => {
                 for (trait_name, snapshot) in snapshots {
+                    if !snapshot.state.is_empty() {
+                        undone.states.insert(trait_name.clone(), snapshot.state.clone());
+                    }
                     turn.restore_trait(trait_name, None, snapshot.clone());
                 }
             }
         }
+        undone
     }
 }
 
@@ -283,7 +294,12 @@ impl Legs {
             Ok(answer) => answer,
             Err(e) => {
                 if let Refusal::RollBack(undo) | Refusal::RollBackAndFold(undo) = &refusal {
-                    undo.run(client);
+                    let mut undone = undo.run(client);
+                    // With no response to carry it, a settling caller leaves the repaint for the next one.
+                    if self.folds == Folds::Stream {
+                        undone.fold_rerenders(&turn.rerender_stale());
+                        self.folded.push(undone);
+                    }
                 }
                 return Some(Step::Done(Err(e)));
             }
@@ -291,13 +307,15 @@ impl Legs {
         if !answer.success {
             match refusal {
                 Refusal::RollBack(undo) => {
-                    undo.run(client);
+                    let undone = undo.run(client);
                     let mut refused = answer;
+                    carry_undone(&mut refused, undone);
                     refused.fold_rerenders(&turn.rerender_stale());
                     return Some(Step::Done(Ok(Sent::Refused(refused))));
                 }
                 Refusal::RollBackAndFold(undo) => {
-                    undo.run(client);
+                    let undone = undo.run(client);
+                    self.add(undone);
                     self.settled.success = false;
                     if answer.error.is_some() {
                         self.settled.error = answer.error.clone();
@@ -355,4 +373,17 @@ impl Legs {
         }
         None
     }
+}
+
+/// `undone`'s repaint carried on the refused answer `refused`: its restored states, its frames and its rerenders.
+fn carry_undone(refused: &mut EventResponse, mut undone: EventResponse) {
+    if let Some(frames) = undone.frames.take() {
+        match refused.frames.as_mut() {
+            Some(held) => held.ops.extend(frames.ops),
+            None => refused.frames = Some(frames),
+        }
+    }
+    let error = refused.error.clone();
+    refused.append_fold(undone);
+    refused.error = error;
 }

@@ -7,7 +7,7 @@ use std::prelude::v1::*;
 
 use super::legs::{self, Folds, Legs, Refusal, Step, Undo};
 use super::ClientKernel;
-use crate::client::bridge::PlannedLeg;
+use crate::client::bridge::{ByTopology, PlannedLeg};
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
@@ -15,6 +15,7 @@ use orbital_core_base::value::Value;
 use std::collections::VecDeque;
 
 /// What a unit's legs fold into.
+#[derive(Clone)]
 pub(crate) enum Base {
     /// The response the job has settled so far.
     Carry,
@@ -42,6 +43,8 @@ pub(crate) enum Unit {
     StopUnlessSuccess,
     /// Report the state each of these traits holds now in the settled response.
     HeldStates(Vec<String>),
+    /// The units the host's declared topology posts, picked when the job reaches them.
+    ByTopology(ByTopology<Vec<Unit>>),
 }
 
 /// What a refused leg of a dispatch in `mode` does: an optimistic dispatch rolls its flight's predictions back.
@@ -188,6 +191,15 @@ impl Job {
                     }
                     continue;
                 }
+                Unit::ByTopology(units) => match client.topology() {
+                    Ok(topology) => {
+                        for unit in units.select(topology).into_iter().rev() {
+                            self.units.push_front(unit);
+                        }
+                        continue;
+                    }
+                    Err(e) => return Advance::Done(Err(e)),
+                },
             };
             if let Some(advance) = self.stepped(client, step) {
                 return advance;

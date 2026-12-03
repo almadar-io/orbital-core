@@ -54,6 +54,8 @@ enum FeedFrame {
         payload: Option<Value>,
         #[serde(default)]
         source: Option<orbital_core_base::bus_event::BusEventSource>,
+        #[serde(default)]
+        target: crate::effects::LiveTarget,
     },
     #[serde(other)]
     Other,
@@ -65,8 +67,12 @@ pub(crate) fn item_of_frame(data: &str) -> Result<Option<FeedItem>, String> {
         FeedFrame::Dispatch { orbital_name, request, response } => {
             Ok(Some(FeedItem::Dispatch(PushedDispatch { orbital_name, request, response })))
         }
-        FeedFrame::Bus { event, payload, source } => {
-            Ok(Some(FeedItem::Peer(orbital_core_base::bus_event::EmittedEvent { event, payload, source })))
+        FeedFrame::Bus { event, payload, source, target } => {
+            let emitted = orbital_core_base::bus_event::EmittedEvent { event, payload, source };
+            Ok(Some(match target {
+                crate::effects::LiveTarget::Peers => FeedItem::Peer(emitted),
+                crate::effects::LiveTarget::Origin => FeedItem::Origin(emitted),
+            }))
         }
         FeedFrame::Other => Ok(None),
     }

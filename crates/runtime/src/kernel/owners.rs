@@ -541,25 +541,29 @@ impl OwnerMessage {
     }
 
     /// This message as the process `id` records it (G-CROSS-981): the one source of its schedule point.
-    fn recorded(&self, id: &ProcessId) -> super::schedule::RecordedEntry {
-        let named = |message: &'static str, trait_name: &str, event: Option<&str>, tick: Option<&str>| super::schedule::RecordedEntry {
+    fn recorded(&self, id: &ProcessId) -> super::process::RecordedEntry {
+        let named = |message: &'static str, trait_name: &str, event: Option<&str>, tick: Option<&str>| super::process::RecordedEntry {
             trait_name: Some(trait_name.to_string()),
             event: event.map(str::to_string),
             tick: tick.map(str::to_string),
-            ..super::schedule::RecordedEntry::of(id.spelled(), message)
+            ..super::process::RecordedEntry::of(id.spelled(), message)
         };
-        let keyed = |message: &'static str, key: &str| super::schedule::RecordedEntry { key: Some(key.to_string()), ..super::schedule::RecordedEntry::of(id.spelled(), message) };
+        let keyed = |message: &'static str, key: &str| super::process::RecordedEntry { key: Some(key.to_string()), ..super::process::RecordedEntry::of(id.spelled(), message) };
         match self {
             OwnerMessage::Deliver(sent) => named("deliver", sent.trait_name(), Some(sent.event()), None),
             OwnerMessage::Tick { trait_name, tick, .. } => named("tick", trait_name, None, Some(tick)),
-            OwnerMessage::Completion(completion) => super::schedule::RecordedEntry { completion: Some(completion.kind.as_str()), ..keyed("completion", &completion.key) },
+            OwnerMessage::Completion(completion) => super::process::RecordedEntry { completion: Some(completion.kind.as_str()), ..keyed("completion", &completion.key) },
             OwnerMessage::Call(unit, _) => named("call", unit.trait_name(), Some(unit.event()), None),
             OwnerMessage::DueTick { trait_name, tick } => named("due-tick", trait_name, None, Some(tick)),
             OwnerMessage::Continue(turn) => keyed("continue", &turn.what),
             OwnerMessage::EndSession { session, .. } => keyed("end-session", session),
             OwnerMessage::Dispatch(message) => match &message.dispatch.named {
                 Some((trait_name, event)) => named("dispatch", trait_name, Some(event), None),
-                None => super::schedule::RecordedEntry::of(id.spelled(), "dispatch"),
+                None => super::process::RecordedEntry {
+                    route: message.dispatch.route.clone(),
+                    event: message.dispatch.announces.then(|| "$MOUNT".to_string()),
+                    ..super::process::RecordedEntry::of(id.spelled(), "dispatch")
+                },
             },
             OwnerMessage::Pass(pass) => keyed("pass", pass.call.key()),
             OwnerMessage::GuestTickPass { handle, .. } => keyed("guest-tick-pass", handle),
@@ -2021,7 +2025,7 @@ impl OwnerPool {
         let (rest, parked) = DUE_REST.with(|held| held.replace(outer_rest));
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if let (Ok(Some(units)), Some(tap)) = (&ran, kernel.schedule_tap()) {
-            tap.record(super::schedule::RecordedEntry { units: Some(*units), parked: Some(parked), ..entry });
+            tap.record(super::process::RecordedEntry { units: Some(*units), parked: Some(parked), ..entry });
         }
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         let _ = (entry, parked);

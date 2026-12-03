@@ -24,52 +24,7 @@ struct Points {
     picking: bool,
 }
 
-/// One message a process started, as the `.lolo` kernel replays it (G-CROSS-981): the recorded-schedule format of the
-/// host twins (`twin.schema.json`, `recordedEntry`). The message's schedule point is spelled from it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecordedEntry {
-    pub process: String,
-    pub message: &'static str,
-    #[serde(rename = "trait", skip_serializing_if = "Option::is_none")]
-    pub trait_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tick: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    /// A completion's kind, spelled in its point only.
-    #[serde(skip)]
-    pub completion: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub units: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parked: Option<bool>,
-}
-
-impl RecordedEntry {
-    pub(crate) fn of(process: String, message: &'static str) -> Self {
-        RecordedEntry { process, message, trait_name: None, event: None, tick: None, key: None, completion: None, units: None, parked: None }
-    }
-
-    /// The schedule point that records this message's start on its process.
-    pub(crate) fn point(&self) -> String {
-        let text = |field: &Option<String>| field.clone().unwrap_or_default();
-        let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
-        let frame = self.process.strip_prefix("frame:");
-        match (self.message, frame) {
-            ("completion", Some(frame)) => format!("frame:{frame}:completion:{}:{key}", self.completion.unwrap_or_default()),
-            ("completion", None) => format!("message:completion:{}:{key}", self.completion.unwrap_or_default()),
-            ("continue", Some(frame)) => format!("frame:{frame}:continue:{key}"),
-            ("pass", _) => format!("frame:{key}:pass"),
-            ("dispatch", _) => "message:dispatch".to_string(),
-            ("tick" | "due-tick", _) => format!("message:{}:{trait_name}:{tick}", self.message),
-            ("deliver" | "call", _) => format!("message:{}:{trait_name}:{event}", self.message),
-            (message, _) => format!("message:{message}:{key}"),
-        }
-    }
-}
+pub use super::process::RecordedEntry;
 
 /// The points kernels wait at and the ones a test has let pass.
 #[derive(Default)]

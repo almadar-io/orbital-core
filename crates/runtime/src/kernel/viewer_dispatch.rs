@@ -30,6 +30,10 @@ pub struct ViewerDispatch {
     pub(crate) target: Option<(String, String)>,
     /// The `(trait, event)` the dispatch starts with, when it starts with one: recorded with its message (G-CROSS-981).
     pub(crate) named: Option<(String, String)>,
+    /// The route a mount's dispatch opens, when it is one: recorded with its message (G-CROSS-981).
+    pub(crate) route: Option<String>,
+    /// Whether it is that mount's announce of the route's `$MOUNT`, recorded as that event; else its seeds.
+    pub(crate) announces: bool,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
@@ -39,12 +43,24 @@ impl ViewerDispatch {
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, _ticket }
+        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.
     pub fn naming(mut self, trait_name: &str, event: &str) -> Self {
         self.named = Some((trait_name.to_string(), event.to_string()));
+        self
+    }
+
+    /// This dispatch as one of the mount that opens `route`.
+    pub fn routing(mut self, route: &str) -> Self {
+        self.route = Some(route.to_string());
+        self
+    }
+
+    /// This dispatch as the announce of its route's `$MOUNT`.
+    pub fn announcing(mut self) -> Self {
+        self.announces = true;
         self
     }
 

@@ -145,10 +145,47 @@ impl HostTopology {
 
     /// The mount legs a host of this topology is posted, of the two the kernel plans.
     pub fn mount_legs<T>(self, legs: Vec<T>, stateful_legs: Vec<T>) -> Vec<T> {
-        match self {
-            Self::CarriesCircuitState => legs,
-            Self::HoldsCircuitState => stateful_legs,
+        ByTopology { carries: legs, holds: stateful_legs }.select(self)
+    }
+}
+
+/// What a client posts to a host of each topology, held until the host has declared its own: the local half of a
+/// dispatch runs before the register answer, and only its posts wait for it.
+#[derive(Debug, Clone, Default)]
+pub struct ByTopology<T> {
+    pub carries: T,
+    pub holds: T,
+}
+
+impl<T> ByTopology<T> {
+    pub fn select(self, topology: HostTopology) -> T {
+        match topology {
+            HostTopology::CarriesCircuitState => self.carries,
+            HostTopology::HoldsCircuitState => self.holds,
         }
+    }
+
+    pub fn get(&self, topology: HostTopology) -> &T {
+        match topology {
+            HostTopology::CarriesCircuitState => &self.carries,
+            HostTopology::HoldsCircuitState => &self.holds,
+        }
+    }
+
+    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> ByTopology<U> {
+        ByTopology { carries: f(self.carries), holds: f(self.holds) }
+    }
+
+    pub fn as_ref(&self) -> ByTopology<&T> {
+        ByTopology { carries: &self.carries, holds: &self.holds }
+    }
+}
+
+impl ByTopology<PlannedDispatch> {
+    /// What `wire` posts to a host of each topology.
+    pub fn of_dispatch(wire: &DispatchWire) -> Self {
+        let legs = DispatchLegs::from(wire);
+        ByTopology { carries: HostTopology::CarriesCircuitState.plan_dispatch(&legs), holds: HostTopology::HoldsCircuitState.plan_dispatch(&legs) }
     }
 }
 

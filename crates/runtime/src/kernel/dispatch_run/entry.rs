@@ -334,11 +334,13 @@ impl RuntimeKernel {
             let (kernel, row) = (Arc::clone(self), entity_id.clone());
             Box::new(move |_| kernel.start_dispatch_mount(&seeds, row.as_deref(), payload))
         };
-        let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>| {
-            self.host_turn(None).post_dispatch(ViewerDispatch::new(client_id.clone(), lineage, None, start), to)
+        let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>, announces: bool| {
+            let dispatch = ViewerDispatch::new(client_id.clone(), lineage, None, start);
+            let dispatch = if announces { dispatch.announcing() } else { dispatch };
+            self.host_turn(None).post_dispatch(match route.as_deref() { Some(route) => dispatch.routing(route), None => dispatch }, to)
         };
         if announced.is_empty() {
-            return post(seeding, lineage);
+            return post(seeding, lineage, false);
         }
         let announce_lineage = Arc::new(super::mount_barrier::MountLineage::default());
         let announcing = AnnouncingHeld::enter(Arc::clone(self));
@@ -346,7 +348,7 @@ impl RuntimeKernel {
             let (kernel, row) = (Arc::clone(self), entity_id);
             Box::new(move |_| kernel.start_dispatch_announce(announced, row.as_deref()))
         };
-        let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)));
+        let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)), true);
         match (announce.resend.clone(), self.owners.get().cloned()) {
             (Some(resend), Some(pool)) => {
                 let (outer, mut waiting) = pool.viewer_dispatches_reply_to();
@@ -358,7 +360,7 @@ impl RuntimeKernel {
                     };
                     announce_lineage.when_settled(Box::new(move || {
                         drop(announcing);
-                        pool.resend(&resend, ViewerDispatch::new(client_id, lineage, None, seeding)).when_ready(move |seeded| {
+                        pool.resend(&resend, match route.as_deref() { Some(route) => ViewerDispatch::new(client_id, lineage, None, seeding).routing(route), None => ViewerDispatch::new(client_id, lineage, None, seeding) }).when_ready(move |seeded| {
                             outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
                         });
                     }));
@@ -374,7 +376,7 @@ impl RuntimeKernel {
                     return ViewerReply::answered(Err(error.into()));
                 }
                 drop(announcing);
-                ViewerReply::answered(post(seeding, lineage).wait().map(|seeded| {
+                ViewerReply::answered(post(seeding, lineage, false).wait().map(|seeded| {
                     outcomes.extend(seeded);
                     outcomes
                 }))

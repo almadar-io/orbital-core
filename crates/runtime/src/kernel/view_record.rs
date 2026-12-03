@@ -860,6 +860,13 @@ pub struct FramesResync {
     pub since: u64,
 }
 
+/// What a dropped prediction repainted: the frames it wrote back and the state each trait it moved went back to.
+#[derive(Debug, Default)]
+pub struct RolledBack {
+    pub frames: Option<FrameDelta>,
+    pub states: Vec<(String, String)>,
+}
+
 /// A server delta folded into this kernel: the writes it made (what a painter of this kernel's frames is owed) or
 /// the resync a version gap calls for.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -871,6 +878,8 @@ pub struct FramesApplied {
     /// The listeners of the answer's delivered emits the host's step list shows it did not run, which this fold ran:
     /// their steps are this client's to post (EXEC-DIST-10).
     pub host_left: Vec<String>,
+    /// The trait instances the fold moved, by trait: what its `state` ops moved or a dropped layer restored.
+    pub states: Vec<(String, String)>,
 }
 
 impl RuntimeKernel {
@@ -894,6 +903,20 @@ impl RuntimeKernel {
                 )
             }),
         }
+    }
+
+    /// Whether `delta` writes a frame a trait this program declares owns: a trait's own frame, a `[shared]` entity's
+    /// frame, or a trait instance's state.
+    pub(crate) fn delta_writes_declared_frame(&self, delta: &FrameDelta) -> bool {
+        delta.ops.iter().any(|op| match op {
+            FrameOp::Put { frame, .. } | FrameOp::Del { frame } => self.frame_home(frame).is_some(),
+            FrameOp::Set { frames } => frames.iter().any(|(frame, _)| self.frame_home(frame).is_some()),
+            FrameOp::State { frame, .. } => {
+                let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame.as_str(), |(t, _)| t);
+                self.trait_dispatch_mode(trait_name).is_some()
+            }
+            FrameOp::Clear => false,
+        })
     }
 
     /// Whether the client keeps its own copy of every trait bound to `frame`: a host's report of it is ignored.
@@ -1040,7 +1063,7 @@ impl RuntimeKernel {
         self.turn_here().end_prediction(flight, rolls_back)
     }
 
-    pub fn drop_prediction(&self, flight: u64) {
+    pub fn drop_prediction(&self, flight: u64) -> RolledBack {
         self.turn_here().drop_prediction(flight)
     }
 
@@ -1069,7 +1092,7 @@ impl crate::kernel::Turn<'_> {
         let owners = Owners { here: &here, state_here: &state_here };
         let folded = self.fold_client(&key, delta.is_some(), Message::Delta(delta), flight, &owners);
         let writes = self.paint_client(&folded.paint, &here);
-        self.restate_client(&folded.states);
+        let moved = self.restate_client(&folded.states);
         for applied in &folded.applied {
             if let Some(identity) = &applied.identity {
                 self.mirror_identity(identity);
@@ -1086,6 +1109,7 @@ impl crate::kernel::Turn<'_> {
             resync: folded.resync.map(|since| FramesResync { session: key, since }),
             ids: HashMap::new(),
             host_left: Vec::new(),
+            states: moved,
         })
     }
 
@@ -1160,10 +1184,11 @@ impl crate::kernel::Turn<'_> {
         writes
     }
 
-    /// Show each trait instance in the state a fold answers.
-    fn restate_client(&self, states: &[(String, String)]) {
+    /// Show each trait instance in the state a fold answers; the instances that moved, by trait.
+    fn restate_client(&self, states: &[(String, String)]) -> Vec<(String, String)> {
+        let mut moved = Vec::new();
         if states.is_empty() {
-            return;
+            return moved;
         }
         let now_ms = self.entry_ms();
         for (instance, state) in states {
@@ -1171,9 +1196,11 @@ impl crate::kernel::Turn<'_> {
             let _ = self.create_instance_then(trait_name, row, now_ms, |held| {
                 if held.current_state != *state {
                     held.transition_to(state, now_ms);
+                    moved.push((trait_name.to_string(), state.clone()));
                 }
             });
         }
+        moved
     }
 
     /// The trait instances `outcomes` moved: part of the dispatch running now, or acknowledged at once (EXEC-DIST-7a).
@@ -1247,10 +1274,11 @@ impl crate::kernel::Turn<'_> {
     /// leg). An optimistic dispatch's predictions drop, the frames it wrote and the states it moved: the rollback
     /// (EXEC-DIST-3). Any other dispatch is never rolled back and no answer will come for it, so everything it ran is
     /// acknowledged. A flight whose answer folded has no layer left.
-    pub fn drop_prediction(&self, flight: u64) {
+    pub fn drop_prediction(&self, flight: u64) -> RolledBack {
         if self.inbound_views.predictions.lock().rolls_back.remove(&flight) {
-            self.fold_predictions(Message::Refused, FoldFlight::One(flight));
-            return;
+            let (writes, states) = self.fold_predictions(Message::Refused, FoldFlight::One(flight));
+            let states = states.iter().map(|(instance, state)| (state_instance_parts(instance).0.to_string(), state.clone())).collect();
+            return RolledBack { frames: self.diff_frames(writes), states };
         }
         let here = |_: &str, _: &str| true;
         let state_here = |_: &str| true;
@@ -1258,15 +1286,17 @@ impl crate::kernel::Turn<'_> {
         let folded = self.fold_client("", false, Message::Delta(None), FoldFlight::One(flight), &owners);
         self.paint_client(&folded.paint, &here);
         self.restate_client(&folded.states);
+        RolledBack::default()
     }
 
-    fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) {
+    fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) -> (Vec<(String, FrameWrite)>, Vec<(String, String)>) {
         let here = |frame: &str, field: &str| self.field_owned_here(frame, field);
         let state_here = |instance: &str| self.state_owned_here(instance);
         let owners = Owners { here: &here, state_here: &state_here };
         let folded = self.fold_client("", false, message, flight, &owners);
-        self.paint_client(&folded.paint, &here);
+        let writes = self.paint_client(&folded.paint, &here);
         self.restate_client(&folded.states);
+        (writes, folded.states)
     }
 
     /// A trait instance as this client acknowledged it: its state and its frames with no open prediction on them (what

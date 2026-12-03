@@ -47,8 +47,16 @@ fn viewer_tables_are_empty(kernel: &RuntimeKernel) -> bool {
 /// One instance per viewer's session. `Probe`'s `PROBE` asks `os/getenv PROBE`. `Chain`'s `GO` starts a chain of `n + 1`
 /// `STEP`s, each its own unit; `SECOND` after the chain ends in `second`, before it ever started in `early`.
 fn viewer_program() -> OrbitalSchema {
+    viewer_program_with(json!([]))
+}
+
+fn viewer_program_with(pages: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&viewer_program_json(pages)).unwrap()
+}
+
+fn viewer_program_json(pages: serde_json::Value) -> serde_json::Value {
     let event = |name: &str| json!({ "key": name, "name": name });
-    from_json_value(&json!({ "name": "viewer-dispatch", "typeContractVersion": 1, "orbitals": [{
+    json!({ "name": "viewer-dispatch", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
@@ -68,8 +76,7 @@ fn viewer_program() -> OrbitalSchema {
                       { "from": "running", "to": "finished", "event": "STEP", "guard": ["=", "@payload.n", 0] },
                       { "from": "finished", "to": "second", "event": "SECOND" },
                       { "from": "idle", "to": "early", "event": "SECOND" }] } }],
-        "pages": [] }] }))
-    .unwrap()
+        "pages": pages }] })
 }
 
 /// `Desk` (one per session) fetches the store-bound `Ticket` t1 and reports `LOOKED`; `Outer` does nothing on `TOUCH`.
@@ -366,6 +373,7 @@ fn dispatch_of(process: &str) -> RecordedEntry {
         event: Some("SECOND".to_string()),
         tick: None,
         key: None,
+        route: None,
         completion: None,
         units: Some(4),
         parked: Some(false),
@@ -418,4 +426,63 @@ fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_ke
     assert_eq!(looked(&ended(&look, "the look")), Some("seen".to_string()));
     ended(&again, "the waiting viewer's second dispatch");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+}
+
+type Recorded = Vec<(String, &'static str, Option<String>, Option<String>)>;
+
+fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
+    let mut program = viewer_program_json(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Chain" }] }]));
+    if listening {
+        program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!({ "name": "Arrive", "linkedEntity": "Job",
+            "listens": [{ "event": "$MOUNT", "triggers": "SEEN" }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "SEEN" }] } }));
+        program["orbitals"][0]["pages"][0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Arrive" }));
+    }
+    let served = served(from_json_value(&program).unwrap());
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    schedule.run_free();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let mount = orbital_core_runtime::kernel::viewer_dispatch::RouteMount {
+        route: route.map(str::to_string),
+        crumb: None,
+        seeds: Vec::new(),
+        entity_id: None,
+        payload: orbital_core_base::value::Value::Null,
+    };
+    {
+        let _viewer = served.kernel.host_turn(Some("a"));
+        served
+            .kernel
+            .post_route_mount(mount, Some("a".to_string()), None, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer)
+            .wait()
+            .expect("the mount runs");
+    }
+    until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
+    schedule.recorded().into_iter().map(|entry| (entry.process, entry.message, entry.event, entry.route)).collect()
+}
+
+// G-CROSS-981 (Track D's ask): a mount's dispatch records the route it opens, so the .lolo kernel replays it as a mount.
+#[test]
+fn a_route_mounts_dispatch_records_its_route() {
+    assert_eq!(recorded_mount(Some("/home"), false), [("session:a".to_string(), "dispatch", None, Some("/home".to_string()))]);
+}
+
+// Control: a mount that names no route records none.
+#[test]
+fn control_a_mount_with_no_route_records_none() {
+    assert_eq!(recorded_mount(None, false), [("session:a".to_string(), "dispatch", None, None)]);
+}
+
+// G-CROSS-981 (Track D's ask): a route a trait listens on records its announce as `$MOUNT`, then its seeds.
+#[test]
+fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
+    let home = Some("/home".to_string());
+    assert_eq!(
+        recorded_mount(Some("/home"), true),
+        [
+            ("session:a".to_string(), "dispatch", Some("$MOUNT".to_string()), home.clone()),
+            ("session:a".to_string(), "dispatch", None, home),
+        ]
+    );
 }

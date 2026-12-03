@@ -38,6 +38,10 @@ pub enum BridgeError {
     /// revives it (the web transport's `SessionEndedError`).
     #[error("Session ended: {0}")]
     SessionEnded(String),
+
+    /// The host refused the request: its HTTP `status` (400 or above) and `body`.
+    #[error("Server error: status {status}: {body}")]
+    Refused { status: u16, body: String },
 }
 
 /// Build the canonical `EventRequest` (`@almadar/core`'s `OrbitalEventRequest` mirror)
@@ -71,6 +75,8 @@ pub struct PushedDispatch {
 pub enum FeedItem {
     Dispatch(PushedDispatch),
     Peer(orbital_core_base::bus_event::EmittedEvent),
+    /// A live message of this client's own running call (a bus frame targeted at its origin).
+    Origin(orbital_core_base::bus_event::EmittedEvent),
 }
 
 /// The delay before a dropped stream is opened again.
@@ -190,7 +196,7 @@ fn refused(sent: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, 
                 return Err(BridgeError::SessionEnded(reason));
             }
             error!(status, body = %body, "Server refused the event");
-            Err(BridgeError::Server(format!("status {status}: {body}")))
+            Err(BridgeError::Refused { status, body: body.to_string() })
         }
         Err(other) => Err(BridgeError::Network(other.to_string())),
     }

@@ -884,7 +884,9 @@
             "hostPaints": [],
             "response": {
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Workflow": "awaitingApproval"
+              },
               "success": true,
               "transitioned": false
             },
@@ -2231,7 +2233,9 @@
             "hostPaints": [],
             "response": {
               "emittedEvents": [],
-              "states": {},
+              "states": {
+                "Workflow": "approved"
+              },
               "success": true,
               "transitioned": false
             },
