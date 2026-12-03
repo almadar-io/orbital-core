@@ -1056,7 +1056,12 @@ struct ProcRun {
 
 impl Runnable for ProcRun {
     fn turn(&self) -> TurnEnd {
-        self.pool.upgrade().map_or(TurnEnd::Empty, |pool| pool.drain_turn(&self.id, self.place, super::scheduler::MESSAGES_PER_TURN))
+        let Some(pool) = self.pool.upgrade() else { return TurnEnd::Empty };
+        let end = pool.drain_turn(&self.id, self.place, super::scheduler::MESSAGES_PER_TURN);
+        if let Some(program) = pool.program.upgrade() {
+            program.ring_host();
+        }
+        end
     }
 
     fn label(&self) -> String {
@@ -3298,7 +3303,9 @@ impl crate::kernel::Turn<'_> {
         let scope = runner.scope(super::process_drive::AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage });
         let kernel = self.kernel();
         let answer = |request: &crate::resumable::IoRequest| scope.answer(kernel, request);
-        start(&kernel.turn_here()).and_then(|progress| crate::resumable::drive_concurrent(kernel, progress, &answer))
+        let ran = start(&kernel.turn_here()).and_then(|progress| crate::resumable::drive_concurrent(kernel, progress, &answer));
+        self.ring_host();
+        ran
     }
 
     /// Whether a dispatch begun on this thread runs where it is: on an owner kernel, on the store seam, running a step on

@@ -48,6 +48,11 @@ pub trait OsCompletionSink: Send + Sync {
     /// owners' too (EXEC-CONC-12).
     fn attached(self: Arc<Self>) {}
 
+    /// The bell of the kernel this sink runs ([`crate::kernel::HostWake`]); a sink that runs no kernel has none.
+    fn host_wake(&self) -> Option<Arc<crate::kernel::HostWake>> {
+        None
+    }
+
     fn message(&self, site: &CallSite, key: &str, event: Value) {
         let routed = CallSite {
             emit: CallRoutes {
@@ -77,6 +82,8 @@ pub struct Completions {
     delivering: Mutex<HashMap<String, usize>>,
     /// Stream items being handed to the sink: a `cancel` meanwhile tells the sink once the last is handed.
     handing: Mutex<HashMap<String, Handing>>,
+    /// The bell of the kernel the sink runs, rung when a key closes.
+    wake: Mutex<Option<Arc<crate::kernel::HostWake>>>,
 }
 
 #[derive(Default)]
@@ -99,6 +106,7 @@ impl Completions {
 
     pub fn set_sink(&self, sink: Arc<dyn OsCompletionSink>) {
         *self.sink.lock() = Some(Arc::clone(&sink));
+        *self.wake.lock() = sink.host_wake();
         sink.attached();
     }
 
@@ -204,6 +212,7 @@ impl Completions {
             if !handing {
                 if let Some(sink) = self.sink() { sink.cancelled(key); }
             }
+            self.ring();
         }
         cancelled
     }
@@ -222,9 +231,12 @@ impl Completions {
     }
 
     pub(super) fn cancel_current(&self, key: &str, lease: u64) -> bool {
-        let mut live = self.live.lock();
-        if live.get(key) != Some(&lease) { return false; }
-        live.remove(key);
+        {
+            let mut live = self.live.lock();
+            if live.get(key) != Some(&lease) { return false; }
+            live.remove(key);
+        }
+        self.ring();
         true
     }
 
@@ -232,6 +244,7 @@ impl Completions {
         self.live.lock().clear();
         self.delivering.lock().clear();
         self.handing.lock().clear();
+        self.ring();
     }
 
     /// Take the right to deliver `key`'s completion: `false` when it was cancelled first. Once claimed, a late
@@ -271,12 +284,22 @@ impl Completions {
         if let Some(sink) = self.sink() {
             hand(sink.as_ref());
         }
-        let mut delivering = self.delivering.lock();
-        if let Some(count) = delivering.get_mut(key) {
-            *count -= 1;
-            if *count == 0 {
-                delivering.remove(key);
+        {
+            let mut delivering = self.delivering.lock();
+            if let Some(count) = delivering.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    delivering.remove(key);
+                }
             }
+        }
+        self.ring();
+    }
+
+    /// Tell the host's sleeping thread an open call may have closed ([`crate::kernel::HostWake`]).
+    fn ring(&self) {
+        if let Some(wake) = self.wake.lock().as_ref() {
+            wake.ring();
         }
     }
 
@@ -1216,6 +1239,10 @@ impl KernelCompletionSink {
 }
 
 impl OsCompletionSink for KernelCompletionSink {
+    fn host_wake(&self) -> Option<Arc<crate::kernel::HostWake>> {
+        self.kernel.upgrade().map(|kernel| kernel.host_wake())
+    }
+
     fn attached(self: Arc<Self>) {
         let _ = self.me.set(Arc::downgrade(&self));
         if let Some(kernel) = self.kernel.upgrade() {

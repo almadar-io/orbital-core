@@ -1499,6 +1499,8 @@ mod mounted_tree;
 mod view_record;
 mod browser_reads;
 mod deadlines;
+#[cfg(feature = "std")]
+pub use deadlines::HostWake;
 pub mod owners;
 mod here_runner;
 pub mod process_drive;

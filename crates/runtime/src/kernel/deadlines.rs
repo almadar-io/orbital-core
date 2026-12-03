@@ -13,11 +13,18 @@ pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 pub(crate) struct Deadlines {
     instants_failed: std::sync::atomic::AtomicUsize,
     clock: orbital_core_base::sync::Mutex<crate::tick_clock::TickClock>,
+    #[cfg(feature = "std")]
+    wake: Arc<HostWake>,
 }
 
 impl Default for Deadlines {
     fn default() -> Self {
-        Deadlines { instants_failed: Default::default(), clock: orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[])) }
+        Deadlines {
+            instants_failed: Default::default(),
+            clock: orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[])),
+            #[cfg(feature = "std")]
+            wake: Arc::default(),
+        }
     }
 }
 
@@ -27,10 +34,63 @@ impl Deadlines {
     }
 }
 
+/// What a host's own thread sleeps on between passes of the program's clock (P-058 step 11 W7b): rung whenever the next
+/// wake may have moved earlier (a program registered, the clock resumed, a deadline armed) or the host's idle test may
+/// have changed (an owner's turn ended, a keyed call's key closed). A host sleeps until it rings or the next wake comes.
+#[cfg(feature = "std")]
+#[derive(Default)]
+pub struct HostWake {
+    generation: std::sync::Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "std")]
+impl HostWake {
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn ring(&self) {
+        *self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Block this host thread until a ring after `seen` or until `within` has passed (`None`: until a ring). A scheduler
+    /// thread never sleeps here.
+    pub fn sleep(&self, seen: u64, within: Option<std::time::Duration>) {
+        let until = within.map(|within| std::time::Instant::now() + within);
+        let mut generation = self.generation.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *generation == seen {
+            generation = match until {
+                None => self.changed.wait(generation).unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(until) => {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    self.changed.wait_timeout(generation, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0
+                }
+            };
+        }
+    }
+}
+
 impl RuntimeKernel {
+    /// The bell this program's host sleeps on ([`HostWake`]).
+    #[cfg(feature = "std")]
+    pub fn host_wake(&self) -> Arc<HostWake> {
+        Arc::clone(&self.deadlines.wake)
+    }
+
+    pub(crate) fn ring_host(&self) {
+        #[cfg(feature = "std")]
+        self.deadlines.wake.ring();
+    }
+
     /// The declared ticks of every registered program, their phases started again: run when a program is registered.
     pub(super) fn reload_tick_clock(&self) {
         *self.deadlines.clock.lock() = crate::tick_clock::TickClock::from_programs(&self.registered_programs());
+        self.ring_host();
     }
 
     /// One pass of the program's clock at monotonic `now_ms`, after freeing the sessions gone quiet: the declared ticks
@@ -87,6 +147,7 @@ impl RuntimeKernel {
     /// Restart the clock; the paused span is never counted.
     pub fn tick_resume(&self) {
         self.deadlines.clock.lock().resume();
+        self.ring_host();
     }
 
     pub fn tick_paused(&self) -> bool {
@@ -172,6 +233,7 @@ impl crate::kernel::Turn<'_> {
                 self.records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
             }
         }
+        self.ring_host();
     }
 
     /// The instant `tick` is due on a row, or `None` when the row is not armed: its trait is outside the tick's states,
@@ -245,5 +307,37 @@ mod clock_tests {
         assert!(!kernel.declares_ticks());
         assert_eq!(kernel.next_wake_in_ms(0), None);
         assert!(kernel.due_ticks_at(5000, noon).is_empty());
+    }
+
+    // P-058 step 11 W7b: a host sleeping on its kernel's bell with no wake named wakes when the clock is resumed, with
+    // no timer of its own.
+    #[test]
+    fn a_host_sleeping_on_the_bell_wakes_when_the_kernel_rings_it() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }]));
+        let bell = kernel.host_wake();
+        kernel.tick_pause();
+        let seen = bell.generation();
+        let (woke, wakes) = std::sync::mpsc::channel();
+        let sleeper = std::thread::spawn({
+            let bell = Arc::clone(&bell);
+            move || {
+                bell.sleep(seen, None);
+                woke.send(()).unwrap();
+            }
+        });
+        assert!(wakes.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "nothing rang yet");
+        kernel.tick_resume();
+        wakes.recv_timeout(std::time::Duration::from_secs(5)).expect("resuming the clock rings the bell");
+        sleeper.join().unwrap();
+    }
+
+    // Control: a sleep that names its next wake returns once it comes, with nothing rung.
+    #[test]
+    fn control_a_sleep_with_a_named_wake_returns_when_it_comes() {
+        let kernel = registered(serde_json::json!([]));
+        let bell = kernel.host_wake();
+        let started = std::time::Instant::now();
+        bell.sleep(bell.generation(), Some(std::time::Duration::from_millis(30)));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(30));
     }
 }

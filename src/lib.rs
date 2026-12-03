@@ -331,6 +331,7 @@ pub use orbital_core_runtime::kernel::already_delivered_from;
 pub use orbital_core_runtime::kernel::ClientDispatch;
 pub use orbital_core_runtime::kernel::KernelError;
 pub use orbital_core_runtime::kernel::RuntimeKernel;
+pub use orbital_core_runtime::kernel::HostWake;
 pub use orbital_core_runtime::kernel::TickDispatch;
 pub use orbital_core_runtime::kernel::TraitSnapshot;
 pub use orbital_core_runtime::listener::ListenerInfo;
