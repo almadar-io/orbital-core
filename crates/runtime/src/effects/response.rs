@@ -511,6 +511,14 @@ pub enum TransitionRejectionCode {
     NotClientSendable,
 }
 
+impl TransitionRejectionCode {
+    /// Whether a fold's rejection of this code is a failure the dispatch's caller hears: something authored ran and
+    /// failed or was cut off, as opposed to an event that simply moved nothing.
+    pub fn is_failure(self) -> bool {
+        matches!(self, Self::EffectFailed | Self::RepaintFailed | Self::CascadeCapped)
+    }
+}
+
 /// Who sent a request to a server-role kernel, which decides what [`crate::RuntimeKernel::refusal`] admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestChannel {

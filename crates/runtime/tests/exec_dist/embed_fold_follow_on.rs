@@ -7,6 +7,10 @@ use serde_json::json;
 use std::collections::HashSet;
 
 fn kernel(local: bool) -> EmbeddedKernel {
+    kernel_counting(local, json!([["fetch", "Invoice", {}]]))
+}
+
+fn kernel_counting(local: bool, count: serde_json::Value) -> EmbeddedKernel {
     let dispatch = if local { json!("client") } else { json!(null) };
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
@@ -27,7 +31,7 @@ fn kernel(local: bool) -> EmbeddedKernel {
                   "listens": [{ "event": "ADDED", "source": { "kind": "trait", "trait": "InvoiceList" }, "triggers": "COUNT" }],
                   "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "counting" }],
-                    "transitions": [{ "from": "idle", "to": "counting", "event": "COUNT", "effects": [["fetch", "Invoice", {}]] }] } }
+                    "transitions": [{ "from": "idle", "to": "counting", "event": "COUNT", "effects": count }] } }
             ]
         }, {
             "name": "Desk",
@@ -60,6 +64,23 @@ fn added() -> EventResponse {
 
 fn fold(k: &EmbeddedKernel) -> orbital_core_runtime::embed::wire::AppliedWire {
     k.apply_server_response(&added(), &HashSet::new()).unwrap()
+}
+
+// The kernel names the fold's rejections its caller hears: a failed effect surfaces, an event that moved nothing does not.
+#[test]
+fn a_fold_whose_listener_effect_fails_surfaces_that_failure_to_its_caller() {
+    let applied = fold(&kernel_counting(true, json!([["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]])));
+    let codes: Vec<_> = applied.surfaced.iter().map(|r| (r.code, r.trait_name.as_deref())).collect();
+    assert_eq!(codes, vec![(orbital_core_runtime::effects::response::TransitionRejectionCode::EffectFailed, Some("Tally"))]);
+    assert!(
+        applied.response.rejections.iter().flatten().all(|r| !r.code.is_failure() || applied.surfaced.contains(r)),
+        "every failure in the fold is surfaced"
+    );
+}
+
+#[test]
+fn control_a_clean_fold_surfaces_nothing() {
+    assert!(fold(&kernel(true)).surfaced.is_empty());
 }
 
 #[test]

@@ -1046,12 +1046,14 @@ impl EmbeddedKernel {
             .into_iter()
             .map(|(trait_name, result)| (trait_name, result.new_state))
             .collect();
+        let surfaced = merged.rejections.iter().flatten().filter(|rejection| rejection.code.is_failure()).cloned().collect();
         Ok(AppliedWire {
             applied,
             response: merged,
             host_paints,
             server_legs,
             resync,
+            surfaced,
         })
     }
 

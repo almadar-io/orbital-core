@@ -331,7 +331,7 @@ mod tests {
         })
     }
 
-    // G-ORBITAL-CORE-312: a source that always has more must not flood a reader that has not taken what it was sent.
+    // EXEC-CONC-16, G-ORBITAL-CORE-312: a source that always has more must not flood a reader that has not taken what it was sent.
     #[test]
     fn a_stream_hands_its_reader_one_item_and_the_next_only_once_the_reader_has_taken_it() {
         let pump = StreamPump::start("stream-pump-test-credit".to_string());

@@ -924,7 +924,7 @@ fn a_keyed_stream_delivers_each_item_to_its_message_route_in_order_until_cancell
     assert_eq!(watch(&live.kernel)["count"].as_f64(), Some(2.0));
 }
 
-// G-ORBITAL-CORE-312: a source that always has an item is asked for the next only once its reader has run the last, so a
+// EXEC-CONC-16, G-ORBITAL-CORE-312: a source that always has an item is asked for the next only once its reader has run the last, so a
 // slow reader holds at most one item it has not taken and the owner's mailbox never fills.
 #[test]
 fn a_stream_whose_source_always_has_an_item_makes_the_next_only_once_its_reader_ran_the_last() {

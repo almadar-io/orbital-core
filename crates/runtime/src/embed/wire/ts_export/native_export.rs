@@ -21,7 +21,11 @@ const NATIVE_ROOTS: &[&str] = &[
     "EventResponse",
     "FrameDelta",
     "FrameWire",
+    "PlannedDispatch",
+    "PlannedLeg",
     "RefusalWire",
+    "ReseedPlan",
+    "SessionHeld",
     "TraitSnapshot",
 ];
 

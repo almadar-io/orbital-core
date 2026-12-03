@@ -169,6 +169,10 @@ pub struct AppliedWire {
     /// `frames_since(since)` and fold the snapshot (EXEC-DIST-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resync: Option<crate::kernel::FramesResync>,
+    /// The fold's rejections the dispatch's caller hears ([`TransitionRejectionCode::is_failure`]).
+    ///
+    /// [`TransitionRejectionCode::is_failure`]: crate::effects::response::TransitionRejectionCode::is_failure
+    pub surfaced: Vec<crate::effects::response::TransitionRejection>,
 }
 
 /// Where an answer folded in flight order stands: folded, or queued behind an older flight.

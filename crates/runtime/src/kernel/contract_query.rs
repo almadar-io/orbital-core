@@ -51,6 +51,19 @@ pub enum ContractQuery {
         trait_name: String,
         event: String,
     },
+    /// An outside input to `trait.event` in `orbital`: `{ admitted: EventRequest }`, the request to send, when the
+    /// program declares it an external input, else `{ refused: EventResponse }`, the input channel's refusal.
+    #[serde(rename_all = "camelCase")]
+    AdmitInput {
+        orbital: String,
+        #[serde(rename = "trait")]
+        trait_name: String,
+        event: String,
+        #[serde(default)]
+        payload: Option<Value>,
+        #[serde(default)]
+        entity_id: Option<String>,
+    },
     /// The declared input a `listens`-addressed event names from the calling trait's position, or null.
     FindInputByAddress {
         address: String,
@@ -249,6 +262,25 @@ impl RuntimeKernel {
                     .iter()
                     .find_map(|schema| find_external_input(schema, &orbital, &trait_name, &event)),
             ),
+            ContractQuery::AdmitInput { orbital, trait_name, event, payload, entity_id } => {
+                let declared = self
+                    .registered_programs()
+                    .iter()
+                    .any(|schema| find_external_input(schema, &orbital, &trait_name, &event).is_some());
+                if !declared {
+                    return json(&serde_json::json!({
+                        "refused": crate::effects::response::EventResponse::not_an_external_input(&trait_name, &event)
+                    }));
+                }
+                let admitted = crate::effects::response::EventRequest {
+                    event,
+                    payload: Some(payload.unwrap_or_else(|| Value::object(orbital_core_base::value::ValueMap::default()))),
+                    entity_id,
+                    target_trait: Some(trait_name),
+                    ..Default::default()
+                };
+                json(&serde_json::json!({ "admitted": admitted }))
+            }
             ContractQuery::FindInputByAddress { address, caller } => {
                 let found = self.registered_programs().iter().find_map(|schema| {
                     let inputs = orbital_core_base::external_inputs::external_inputs_of(schema);
@@ -850,6 +882,33 @@ mod tests {
             "ADD"
         );
         assert!(ask(&k, json!({ "kind": "findExternalInput", "orbital": "Cal", "trait": "Push", "event": "PUSH" })).is_null());
+    }
+
+    // G-ORBITAL-SHELL-TYPESCRIPT-214: the kernel admits an outside input or refuses it, so no host builds the refusal.
+    #[test]
+    fn a_declared_input_is_admitted_as_the_request_to_send() {
+        let k = kernel();
+        assert_eq!(
+            ask(&k, json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "ADD", "payload": { "title": "t" }, "entityId": "n1" })),
+            json!({ "admitted": { "event": "ADD", "payload": { "title": "t" }, "entityId": "n1", "targetTrait": "Push" } })
+        );
+    }
+
+    #[test]
+    fn control_an_undeclared_input_is_refused_in_the_kernels_wording() {
+        let refused = ask(&kernel(), json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "PUSH" }));
+        assert_eq!(refused["refused"]["rejections"][0]["code"], "not-an-external-input", "{refused}");
+        assert_eq!(refused["refused"]["error"], "Push.PUSH is not a declared external input");
+        assert!(refused.get("admitted").is_none());
+    }
+
+    #[test]
+    fn edge_a_kernel_with_no_program_refuses_every_input() {
+        let refused = contract_query_without_program(
+            from_json_value(&json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "ADD" })).expect("query"),
+        )
+        .expect("answer");
+        assert_eq!(refused["refused"]["rejections"][0]["code"], "not-an-external-input", "{refused}");
     }
 
     #[test]
