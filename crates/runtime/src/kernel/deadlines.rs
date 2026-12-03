@@ -189,9 +189,16 @@ impl RuntimeKernel {
         self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
     }
 
-    /// The earliest instant any armed row is due, epoch milliseconds: how long a host's tick driver may sleep.
+    /// The earliest instant an armed row of a tick this kernel runs is due, epoch milliseconds: how long a host's clock
+    /// may sleep. A row of a tick it does not run (a mount-scoped tick no client holds) names no wake, or a host would
+    /// wake at once forever.
     pub fn next_deadline_ms(&self) -> Option<f64> {
-        self.records.next_deadline()
+        self.records
+            .next_deadlines()
+            .into_iter()
+            .filter(|((trait_name, tick), _)| self.tick_runs(trait_name, tick))
+            .map(|(_, at)| at)
+            .reduce(f64::min)
     }
 }
 

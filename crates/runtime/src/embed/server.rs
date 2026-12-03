@@ -6,7 +6,7 @@
 use std::prelude::v1::*;
 
 use crate::kernel::scheduler::pick::{Queued, RunQueue as PickQueue};
-use super::wire::{CallSiteWire, FiredTick, Settled, IoReplyWire, NextWire, PendingRequestWire, ResolveProgressWire, ServerProgressWire};
+use super::wire::{CallSiteWire, FiredTick, Settled, Wake, IoReplyWire, NextWire, PendingRequestWire, ResolveProgressWire, ServerProgressWire};
 use crate::effects::response::RunTick;
 use crate::effects::executor::{ServiceHandler, SubstrateHandler};
 use crate::resumable::{completion_event, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, HostAnswered, IoReply, PendingRequest, Progress, ResolveContinuation, ResolveProgress};
@@ -424,11 +424,19 @@ impl EmbeddedServer {
         by_orbital
     }
 
-    /// The one fact a host's clock needs (P-058 step 11 W7): how many milliseconds after monotonic `now_ms` the next
-    /// [`Self::tick_pass`] can run anything, the declared ticks and the armed deadlines alike; `None` while nothing is
-    /// due ever (no tick declared, or the clock paused with no deadline armed). A host sleeps until then.
+    /// The one fact a host's clock needs (P-058 step 11 W7, W10): how many milliseconds after monotonic `now_ms` the
+    /// next [`Self::wake`] can hand it anything, the declared ticks, the armed deadlines and the relay window alike;
+    /// `None` while nothing is due ever. A host sleeps until then, and asks again after each request it posts.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.kernel.next_wake_in_ms(now_ms)
+        self.kernel.next_wake_in_ms(now_ms).into_iter().chain(self.tick_relay.lock().due_in_ms(now_ms)).min()
+    }
+
+    /// One wake of the program's clock at monotonic `now_ms`: the ticks due ([`Self::tick_pass`]), the relayed items
+    /// whose window has closed, and the next wake.
+    pub fn wake(&self, now_ms: u64) -> Wake {
+        let ticks = self.tick_pass(now_ms);
+        let relayed = self.tick_relay.lock().flush_due(now_ms);
+        Wake { ticks, relayed, next_wake_in_ms: self.next_wake_in_ms(now_ms) }
     }
 
     /// Whether the program declares any tick: a host runs its timer only then.
@@ -473,21 +481,16 @@ impl EmbeddedServer {
         self.kernel.release_client(client);
     }
 
-    /// Queue the tick-stamped dispatch `request` of `orbital` for the coalesced peer relay: newest per (origin client,
-    /// orbital, event) wins. `Some(ms)` when it opened a window, which the host flushes after that long
-    /// ([`Self::flush_tick_relay`]); `None` for a request with no tick or one joining an open window.
-    pub fn relay_tick(&self, orbital: &str, request: &EventRequest) -> Option<u64> {
-        self.tick_relay.lock().queue(orbital, request)
+    /// Queue the tick-stamped dispatch `request` of `orbital`, at monotonic `now_ms`, for the coalesced peer relay:
+    /// newest per (origin client, orbital, event) wins, and the window's items come out of the [`Self::wake`] at its
+    /// close. `false` for a request with no tick.
+    pub fn relay_tick(&self, orbital: &str, request: &EventRequest, now_ms: u64) -> bool {
+        self.tick_relay.lock().queue(orbital, request, now_ms)
     }
 
     /// The window's cadence in ms; the default is 50 (≈20 Hz).
     pub fn set_tick_relay_interval(&self, interval_ms: u64) {
         self.tick_relay.lock().set_interval(interval_ms);
-    }
-
-    /// Every item queued since the window opened, in first-arrival order; the window closes.
-    pub fn flush_tick_relay(&self) -> Vec<crate::effects::LiveBroadcastItem> {
-        self.tick_relay.lock().flush()
     }
 
     /// The kernel's mounts for a host start on `side` (EXEC-ENDPOINT-3).

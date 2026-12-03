@@ -199,6 +199,16 @@ pub struct FiredTick {
     pub tick: String,
 }
 
+/// What one wake of the program's clock hands its host (P-058 step 11 W10): the ticks due, each started as a `runTick`
+/// request to the orbital that keys it, the relayed items whose window closed, and when to wake next.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Wake {
+    pub ticks: BTreeMap<String, Vec<FiredTick>>,
+    pub relayed: Vec<crate::effects::LiveBroadcastItem>,
+    pub next_wake_in_ms: Option<u64>,
+}
+
 /// The listener cascade of one tick `emit`.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]

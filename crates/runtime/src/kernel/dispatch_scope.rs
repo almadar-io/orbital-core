@@ -660,11 +660,15 @@ impl ProcessRecords {
         ticks
     }
 
-    pub(super) fn next_deadline(&self) -> Option<f64> {
-        let mut next: Option<f64> = None;
+    /// The earliest instant each deadline tick has a row due, over every process.
+    pub(super) fn next_deadlines(&self) -> std::collections::BTreeMap<(String, String), f64> {
+        let mut next: std::collections::BTreeMap<(String, String), f64> = std::collections::BTreeMap::new();
         self.each(|_, record| {
-            let soonest = record.deadlines.rows.values().flat_map(|armed| armed.values().copied()).reduce(f64::min);
-            next = next.into_iter().chain(soonest).reduce(f64::min);
+            for (key, armed) in &record.deadlines.rows {
+                let Some(soonest) = armed.values().copied().reduce(f64::min) else { continue };
+                let at = next.entry(key.clone()).or_insert(soonest);
+                *at = at.min(soonest);
+            }
         });
         next
     }

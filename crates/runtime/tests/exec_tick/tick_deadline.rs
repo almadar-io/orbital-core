@@ -11,6 +11,10 @@ use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::
 use serde_json::json;
 
 fn schema() -> OrbitalSchema {
+    schema_with_fire_in_background(true)
+}
+
+fn schema_with_fire_in_background(background: bool) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -32,7 +36,7 @@ fn schema() -> OrbitalSchema {
                     ]
                 },
                 "ticks": [
-                    { "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"],
+                    { "name": "fire", "at": "@entity.dueAt", "runsInBackground": background, "appliesTo": ["armed"],
                       "effects": [["set", "@entity.fired", ["+", "@entity.fired", 1]], ["set", "@entity.dueAt", null]] },
                     { "name": "askingStateTimeout", "interval": 100, "runsInBackground": true, "appliesTo": ["asking"],
                       "afterEntryMs": 1000, "effects": [] },
@@ -88,6 +92,23 @@ fn a_deadline_tick_is_due_at_the_instant_its_row_names_and_not_before() {
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     assert_eq!(due(&kernel), vec![("Timer".to_string(), "fire".to_string())]);
     assert!(fire(&kernel), "at its instant the row runs");
+}
+
+// P-058 step 11 W10: a row armed for a mount-scoped deadline tick no client holds names no wake, so a host that
+// sleeps until the next wake does not wake at once forever on a row the kernel will not run.
+#[test]
+fn a_due_row_of_a_tick_the_kernel_does_not_run_names_no_wake() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let now = Arc::clone(&clock);
+    let kernel = crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(schema_with_fire_in_background(false));
+    arm(&kernel, 500);
+    clock.store(1_800_000_000_900, Ordering::SeqCst);
+    assert!(!kernel.tick_runs("Timer", "fire"));
+    assert_eq!(kernel.next_deadline_ms(), None);
+    kernel.mount_client("tab-1", "Main", vec!["Timer".to_string()]);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: once a client holds the trait, its row names the wake");
 }
 
 #[test]

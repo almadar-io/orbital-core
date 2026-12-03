@@ -301,15 +301,41 @@ fn the_server_relays_tick_stamped_dispatches_coalesced() {
         source_trait: Some("Scoped".to_string()),
         ..Default::default()
     };
-    assert_eq!(server.relay_tick("Board", &stamped(1.0)), Some(50));
-    assert_eq!(server.relay_tick("Board", &stamped(2.0)), None);
-    server.set_tick_relay_interval(20);
-    let items = server.flush_tick_relay();
+    assert!(server.relay_tick("Board", &stamped(1.0), 1_000));
+    assert!(server.relay_tick("Board", &stamped(2.0), 1_010));
+    assert!(server.wake(1_049).relayed.is_empty(), "the window is still open");
+    let items = server.wake(1_050).relayed;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].payload, Some(Value::Number(2.0)));
-    assert_eq!(server.relay_tick("Board", &stamped(3.0)), Some(20));
+    server.set_tick_relay_interval(20);
+    assert!(server.relay_tick("Board", &stamped(3.0), 2_000));
+    assert_eq!(server.wake(2_020).relayed.len(), 1);
     let unstamped = EventRequest { tick: None, ..stamped(4.0) };
-    assert_eq!(server.relay_tick("Board", &unstamped), None, "control: no tick, no relay");
+    assert!(!server.relay_tick("Board", &unstamped, 3_000), "control: no tick, no relay");
+}
+
+// P-058 step 11 W10: the relay window's close is an instant on the kernel's clock, so the next wake names it and a
+// host keeps no relay timer.
+#[test]
+fn the_next_wake_names_the_relay_windows_close() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.tick_pause();
+    assert_eq!(server.next_wake_in_ms(1_000), None, "a paused clock with no window open names no wake");
+    let stamped = EventRequest { event: "MOVED".to_string(), tick: Some("beat".to_string()), ..Default::default() };
+    assert!(server.relay_tick("Board", &stamped, 1_000));
+    assert_eq!(server.next_wake_in_ms(1_030), Some(20));
+    let woke = server.wake(1_050);
+    assert_eq!(woke.relayed.len(), 1);
+    assert_eq!(woke.next_wake_in_ms, None, "the window closed with the wake");
+}
+
+// Control: a request with no tick opens no window and names no wake.
+#[test]
+fn control_an_unstamped_request_names_no_wake() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.tick_pause();
+    assert!(!server.relay_tick("Board", &EventRequest { event: "MOVED".to_string(), ..Default::default() }, 0));
+    assert_eq!(server.next_wake_in_ms(0), None);
 }
 
 #[test]
