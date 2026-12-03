@@ -2678,6 +2678,51 @@ fn control_a_signed_in_program_session_dispatch_to_a_boot_trait_keeps_its_viewer
     assert!(cache.find("Invite", "i-program").unwrap().is_none(), "a signed-in program session acts as its viewer, so its create needs a program step");
 }
 
+/// `server_create_schema` whose boot trait `Claimer` creates its row from INIT, the lifecycle event a host start mounts.
+fn boot_init_create_schema() -> OrbitalSchema {
+    let mut json = serde_json::to_value(server_create_schema()).unwrap();
+    json["orbitals"][1]["traits"][0]["stateMachine"]["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "from": "idle", "to": "idle", "event": "INIT", "effects": [["persist", "create", "Invite", { "id": "i-boot", "name": "Ada" }]] }));
+    from_json_value(&json).unwrap()
+}
+
+fn boot_init_kernel() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(boot_init_create_schema()).unwrap();
+    (kernel, cache)
+}
+
+/// EXEC-ENDPOINT-3 + EXEC-FIELD-1 (G-CROSS-987): a host starts its boot traits with a mount and no viewer, so that INIT is
+/// the program acting, as the program session's own dispatch to a boot trait is.
+#[test]
+fn a_host_starts_boot_mount_in_the_signed_out_program_session_is_a_program_step() {
+    let (kernel, cache) = boot_init_kernel();
+    let seeds = kernel.boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
+    kernel.dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
+    assert!(cache.find("Invite", "i-boot").unwrap().is_some(), "the boot mount's INIT created the server-created row");
+}
+
+#[test]
+fn control_a_viewer_sessions_mount_of_a_boot_trait_is_not_a_program_step() {
+    let (kernel, cache) = boot_init_kernel();
+    let seeds = kernel.boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
+    let _session = kernel.enter_session("s1");
+    kernel.dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
+    assert!(cache.find("Invite", "i-boot").unwrap().is_none(), "a viewer's own mount stays a viewer step (EXEC-FIELD-3)");
+}
+
+#[test]
+fn control_a_signed_in_program_sessions_boot_mount_keeps_its_viewer() {
+    let (kernel, cache) = boot_init_kernel();
+    let seeds = kernel.boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
+    kernel.bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
+    kernel.dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
+    assert!(cache.find("Invite", "i-boot").unwrap().is_none(), "a signed-in program session acts as its viewer");
+}
+
 /// `server_create_schema` with `Claimer` mounted on `pages`: an http endpoint alone, or that endpoint and a route.
 fn endpoint_create_schema(also_on_a_route: bool) -> OrbitalSchema {
     let mut json = serde_json::to_value(server_create_schema()).unwrap();

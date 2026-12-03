@@ -784,26 +784,41 @@ impl OsCompletionSink for KernelCompletionSink {
         }
         let outcome = self.finish_tls(key, outcome);
         let Some(kernel) = self.owner_kernel(site, key) else { return };
-        if let Some((event, payload, failed)) = kernel.completion_route(site, key, outcome) {
-            self.dispatch_completion(site, key, event, payload, failed);
+        match kernel.completion_route(site, key, outcome) {
+            Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed),
+            None => self.end_unrouted(&kernel, site, key),
         }
     }
 
     fn settle(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>) {
         let failed = outcome.is_err();
-        if let Some((event, payload)) = crate::resumable::substrate_completion_event(site, key, outcome) {
-            self.dispatch_completion(site, key, event, payload, failed);
+        match crate::resumable::substrate_completion_event(site, key, outcome) {
+            Some((event, payload)) => self.dispatch_completion(site, key, event, payload, failed),
+            None => {
+                if let Some(kernel) = self.owner_kernel(site, key) {
+                    self.wait_for_owner(&kernel, key);
+                    self.end_unrouted(&kernel, site, key);
+                }
+            }
         }
     }
 
     fn ended(&self, site: &CallSite, key: &str) {
         let Some(kernel) = self.owner_kernel(site, key) else { return };
         self.wait_for_owner(&kernel, key);
+        self.end_unrouted(&kernel, site, key);
+    }
+}
+
+impl KernelCompletionSink {
+    /// A keyed call that ended with no route event to carry it (a stream's end, an outcome its call declared no route
+    /// for): its ask ends all the same, so the row it held can go (EXEC-QUEUE-10, EXEC-STORE-4).
+    fn end_unrouted(&self, kernel: &RuntimeKernel, site: &CallSite, key: &str) {
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
-        let requester = program_wide_requester(&kernel, site, requester);
+        let requester = program_wide_requester(kernel, site, requester);
         let _session = requester.session.as_ref().map(|session| kernel.enter_session(session));
         if let Err(error) = kernel.end_keyed_ask(&site.trait_name, &site.entity_id, key) {
-            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "the end of a stream could not settle its row");
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call that ended with no route could not settle its row");
         }
     }
 }
