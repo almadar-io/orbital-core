@@ -80,6 +80,17 @@ pub enum ClientIn {
     },
     /// Whether the page is away: a stream left away past the away delay is closed until the page is back.
     Presence { away: bool },
+    /// The host went to the background: the kernel's clock stops, keeping each tick's phase.
+    Pause,
+    /// The host is back: the clock runs again, and the paused span is never counted.
+    Resume,
+    /// Whether `trait`'s rendered output is on screen, so its `[visible]` ticks run only then (EXEC-TICK-4).
+    OnScreen {
+        #[serde(rename = "trait")]
+        trait_name: String,
+        #[serde(rename = "onScreen")]
+        on_screen: bool,
+    },
 }
 
 /// What the port hands a host.
@@ -87,11 +98,9 @@ pub enum ClientIn {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ClientOut {
-    /// Tell the host the program this client runs, and post its answer as [`ClientIn::Registered`].
-    Register {
-        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject"))]
-        program: Box<OrbitalSchema>,
-    },
+    /// Register the program this client runs with the host (the same resolved program the host started the kernel
+    /// with), and post the answer as [`ClientIn::Registered`].
+    Register,
     /// Post `leg` to `orbital` raw, and post its answer as [`ClientIn::Answer`] `ask`.
     Post { ask: u64, orbital: String, leg: EventRequest },
     /// What input `input` painted before anything was posted, and the traits now awaiting its legs.
@@ -244,8 +253,8 @@ impl ClientPort {
         }
         if !state.asked {
             state.asked = true;
-            if let Some(program) = self.kernel.program.clone() {
-                state.outbox.push_back(ClientOut::Register { program: Box::new(program) });
+            if self.kernel.program.is_some() {
+                state.outbox.push_back(ClientOut::Register);
             }
         }
         None
@@ -264,7 +273,12 @@ impl ClientPort {
         match message {
             ClientIn::Registered { answer } => {
                 let declared = match answer {
-                    LegAnswer::Answered { status, body } => topology_of_register(status, &body),
+                    LegAnswer::Answered { status, body } => {
+                        if matches!(status, 404 | 405) {
+                            tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, status, "the host has no register route and declared no topology: its circuit state is carried on every leg");
+                        }
+                        topology_of_register(status, &body)
+                    }
                     LegAnswer::Unreachable { message } => Err(BridgeError::Network(message)),
                 };
                 match declared {
@@ -306,6 +320,18 @@ impl ClientPort {
                 Ok(None) => self.out(ClientOut::Done { input, responses: Vec::new() }),
                 Err(e) => self.out(ClientOut::Failed { input, message: e.to_string() }),
             },
+            ClientIn::Pause => {
+                self.kernel.embedded.frame_pause();
+                self.out(ClientOut::Done { input, responses: Vec::new() });
+            }
+            ClientIn::Resume => {
+                self.kernel.embedded.frame_resume();
+                self.out(ClientOut::Done { input, responses: Vec::new() });
+            }
+            ClientIn::OnScreen { trait_name, on_screen } => {
+                self.kernel.embedded.set_trait_on_screen(&trait_name, on_screen);
+                self.out(ClientOut::Done { input, responses: Vec::new() });
+            }
             ClientIn::FeedStart => {
                 let mut state = self.state.lock();
                 state.feed.wanted = true;

@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod calendar;
 pub mod client_core;
 pub mod client_kernel;
+pub mod feed;
 pub mod helpers;
 pub mod http;
 pub mod recurse;

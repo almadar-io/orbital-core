@@ -2392,13 +2392,13 @@ fn host_on(port: &ClientPort, server: &dyn ServerBridge) -> Vec<ClientOut> {
     loop {
         port.run(0);
         let outs = taken(port);
-        if !outs.iter().any(|out| matches!(out, ClientOut::Register { .. } | ClientOut::Post { .. })) {
+        if !outs.iter().any(|out| matches!(out, ClientOut::Register | ClientOut::Post { .. })) {
             seen.extend(outs);
             return seen;
         }
         for out in &outs {
             match out {
-                ClientOut::Register { .. } => {
+                ClientOut::Register => {
                     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
                 }
                 ClientOut::Post { ask, orbital, leg } => {
@@ -2426,7 +2426,7 @@ fn a_port_asks_for_the_register_answer_before_any_work_runs() {
     port.post(add_invoice());
     port.run(0);
     let first = taken(&port);
-    assert!(matches!(first.first(), Some(ClientOut::Register { .. })), "{first:?}");
+    assert!(matches!(first.first(), Some(ClientOut::Register)), "{first:?}");
     assert!(!first.iter().any(|out| matches!(out, ClientOut::Local { .. } | ClientOut::Post { .. })), "{first:?}");
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.run(0);
@@ -2602,4 +2602,24 @@ fn a_page_away_past_the_delay_closes_the_stream_and_reopens_it_when_back() {
     port.post(ClientIn::Presence { away: false });
     port.run(95_000);
     assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+/// P-058 W12: the host's background and foreground are inputs, ordered with the rest: a paused clock names no wake for its
+/// ticks, and a resumed one names one again.
+#[test]
+fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
+    let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    let armed = next_wake(&taken(&port)).flatten();
+    assert!(armed.is_some(), "control: a running clock names its next tick");
+    port.post(ClientIn::Pause);
+    port.run(10);
+    assert_eq!(next_wake(&taken(&port)), Some(None));
+    port.post(ClientIn::Resume);
+    port.run(20);
+    assert!(next_wake(&taken(&port)).flatten().is_some());
 }
