@@ -463,7 +463,7 @@ impl RuntimeKernel {
         continuation: DispatchContinuation,
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().resume(continuation, replies)
+        self.turn_of(&continuation.run.context).resume(continuation, replies)
     }
 
     fn resume_uncontained(

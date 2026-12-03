@@ -773,7 +773,7 @@ pub trait OwnerRunner: Send + Sync {
     /// Drive a store driver's pass on its frame's turn and end it (P5-1b): a runner that bounds turns may yield it to the
     /// frame's next turn instead. By default it runs to its end.
     fn drive_store_pass(&self, kernel: &RuntimeKernel, progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, call: PassCall) {
-        kernel.finish_driver_pass(&call.0, self.run_store_pass(kernel, progress));
+        kernel.host_turn(None).finish_driver_pass(&call.0, self.run_store_pass(kernel, progress));
     }
     /// Run the next turn of a cascade a turn of this runner yielded. A runner that never yields gets none; one it gets
     /// anyway is dropped, which ends its dispatch.
@@ -1692,7 +1692,7 @@ impl OwnerPool {
     fn refuse_call_of(&self, key: &str) {
         if let Some(program) = self.program.upgrade() {
             program.store_calls.fail_call(key, &super::call::Down::Refused(refused_text()));
-            program.end_store_frame(key);
+            program.host_turn(None).end_store_frame(key);
         }
     }
 
@@ -1893,7 +1893,7 @@ impl OwnerPool {
             if dropped {
                 tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, message = %point, "owner message: a message of an ended session dropped unrun");
                 match next {
-                    OwnerMessage::Continue(turn) => kernel.end_abandoned(*turn),
+                    OwnerMessage::Continue(turn) => kernel.host_turn(None).end_abandoned(*turn),
                     dropped => drop(dropped),
                 }
                 return;
@@ -1904,7 +1904,7 @@ impl OwnerPool {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, cause = %cause, "crashed: an owner's message panicked; it is dropped and the mailbox goes on");
             // A pass that panicked inside its runner's turn was already failed when the turn's hold dropped.
             if let Some(call) = pass_call.filter(|call| !call.ready()) {
-                kernel.fail_driver_pass(&call, super::call::Down::Crashed(format!("store driver pass for ask {} panicked: {cause}", call.key())));
+                kernel.host_turn(None).fail_driver_pass(&call, super::call::Down::Crashed(format!("store driver pass for ask {} panicked: {cause}", call.key())));
             }
             let sent_again = due.as_ref().map(|(trait_name, tick)| Restarted::Tick(trait_name.clone(), tick.clone())).or(guest_pass);
             if let Some(what) = sent_again.filter(|what| self.due_ticks.crashed(what)) {
@@ -1983,7 +1983,7 @@ impl OwnerPool {
                 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                 kernel.schedule_note(&format!("frame:{}:pass", pass.call.key()));
                 let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
-                kernel.run_driver_pass(*pass, runner);
+                kernel.host_turn(None).run_driver_pass(*pass, runner);
                 return;
             }
             OwnerMessage::GuestTickPass { handle, host } => {
@@ -2000,7 +2000,7 @@ impl OwnerPool {
                 kernel.schedule_note(&format!("message:due-tick:{trait_name}:{tick}"));
                 let _turn = super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN);
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                match kernel.start_dispatch_tick(&trait_name, None, &tick) {
+                match kernel.host_turn(None).start_dispatch_tick(&trait_name, None, &tick) {
                     Ok(progress) => runner.run_owned(kernel, (&trait_name, "", &event), progress),
                     Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start"),
                 }
@@ -2035,7 +2035,7 @@ impl OwnerPool {
                 }
                 if turn.abandoned {
                     tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of an abandoned viewer's dispatch dropped");
-                    kernel.end_abandoned(*turn);
+                    kernel.host_turn(None).end_abandoned(*turn);
                     return;
                 }
                 drop(turn.session_turn.take());
@@ -2051,7 +2051,8 @@ impl OwnerPool {
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             kernel.schedule_note(&next.point_in(id));
             // A completion sets its own scope from who asked; every other message is nobody's answer.
-            let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| kernel.enter_detached());
+            let entered = kernel.host_turn(None);
+            let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
             // parks on a call it must wait for (P-058 L1), a called unit and a host's answer's route too (P-058 L2, L3).
             let _turn = matches!(next, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Continue(_) | OwnerMessage::Call(..) | OwnerMessage::Completion(_)).then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
@@ -2066,7 +2067,7 @@ impl OwnerPool {
                     }
                     if turn.abandoned {
                         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of an abandoned cascade dropped");
-                        kernel.end_abandoned(*turn);
+                        kernel.host_turn(None).end_abandoned(*turn);
                         return;
                     }
                     if !frame {
@@ -2085,12 +2086,12 @@ impl OwnerPool {
                 }
                 OwnerMessage::Deliver(sent) => {
                     let first = (sent.trait_name().to_string(), sent.row().to_string(), sent.event().to_string());
-                    (first, kernel.start_crossing(*sent))
+                    (first, entered.start_crossing(*sent))
                 }
                 OwnerMessage::Tick { trait_name, tick, session, rows } => {
                     let first = (trait_name.clone(), rows.first().map(|r| r.1.clone()).unwrap_or_default(), orbital_core_base::bus_event::tick_event_key(&tick));
-                    let _owner = session.as_deref().map(|session| kernel.enter_session(session));
-                    let started = kernel.start_tick_rows(&trait_name, &tick, &rows);
+                    let _owner = session.as_deref().map(|session| entered.enter_session(session));
+                    let started = entered.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
                 }
                 OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } => return,

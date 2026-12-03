@@ -13,6 +13,9 @@ use crate::kernel::{identity_session::RunIdentity, IoPort, RuntimeKernel};
 use std::cell::RefCell;
 use std::sync::Arc;
 
+/// The contexts a turn entered past its first: inline while the work nests no deeper than a step usually does.
+type Nested = smallvec::SmallVec<[Frame; 3]>;
+
 #[derive(Clone)]
 struct Frame {
     context: Arc<RunContext>,
@@ -25,8 +28,10 @@ struct Frame {
 /// The kernel as one piece of work sees it: every kernel method, and the context that work steps in.
 pub struct Turn<'k> {
     kernel: &'k RuntimeKernel,
-    /// The contexts the work entered, innermost last; never empty.
-    frames: RefCell<Vec<Frame>>,
+    /// The context the turn was born in; `None` only on a bridged turn.
+    first: Option<Frame>,
+    /// The contexts the work entered since, innermost last.
+    frames: RefCell<Nested>,
     /// Migration only (P-058 step 11): this turn's first context on the thread's frames, for code not yet stepping by its
     /// turn.
     _root: Option<ThreadEntry>,
@@ -45,7 +50,7 @@ impl std::ops::Deref for Turn<'_> {
 /// A context entered on a turn until it drops.
 #[must_use = "a turn steps in an entered context only while its guard is held"]
 pub struct TurnFrame<'t> {
-    frames: &'t RefCell<Vec<Frame>>,
+    frames: &'t RefCell<Nested>,
     depth: usize,
     /// Migration only (P-058 step 11): the same context on the thread's frames, for code not yet stepping by its turn.
     _thread: ThreadEntry,
@@ -63,7 +68,7 @@ enum ThreadEntry {
 
 /// A unit entered on a turn until it drops.
 pub(crate) struct TurnUnit<'t> {
-    frames: Option<(&'t RefCell<Vec<Frame>>, usize)>,
+    frames: Option<(&'t RefCell<Nested>, usize)>,
     _thread: UnitGuard<'t>,
 }
 
@@ -86,7 +91,7 @@ impl RuntimeKernel {
     pub(crate) fn turn(&self, context: Arc<RunContext>) -> Turn<'_> {
         let root = ThreadEntry::Frame(self.enter_viewer_context(&context));
         let detached = context.is_detached();
-        Turn { kernel: self, frames: RefCell::new(vec![Frame { context, tick: false, detached }]), _root: Some(root), bridged: false }
+        Turn::born(self, Frame { context, tick: false, detached }, Some(root))
     }
 
     /// The turn of a viewer's dispatch run as `thread`.
@@ -94,7 +99,12 @@ impl RuntimeKernel {
         let root = ThreadEntry::Viewer(self.enter_viewer_thread(thread));
         let context = Arc::clone(&thread.context);
         let detached = context.is_detached();
-        Turn { kernel: self, frames: RefCell::new(vec![Frame { context, tick: false, detached }]), _root: Some(root), bridged: false }
+        Turn::born(self, Frame { context, tick: false, detached }, Some(root))
+    }
+
+    /// A turn stepping in a copy of `context`.
+    pub(crate) fn turn_of(&self, context: &RunContext) -> Turn<'_> {
+        self.turn(Arc::new(context.copied()))
     }
 
     /// A host's turn in `session` (`None`: the program session): the one place a host names a session.
@@ -104,16 +114,22 @@ impl RuntimeKernel {
             None if self.thread_session().is_some() => Some(ThreadEntry::Session(self.enter_program_session())),
             None => None,
         };
-        let (context, scratch) = (self.thread_context(), self.scratch());
-        let context = if Arc::ptr_eq(&context.scratch, &scratch) { context } else { Arc::new(RunContext { scratch, ..context.copied() }) };
-        Turn { kernel: self, frames: RefCell::new(vec![Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }]), _root: root, bridged: false }
+        let context = match self.step.unit.innermost() {
+            Some(context) => context,
+            None => Arc::new(RunContext { session: self.step.unit.session(), ..RunContext::with_scratch(self.scratch()) }),
+        };
+        Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, root)
     }
 }
 
 impl<'k> Turn<'k> {
+    fn born(kernel: &'k RuntimeKernel, first: Frame, root: Option<ThreadEntry>) -> Self {
+        Turn { kernel, first: Some(first), frames: RefCell::new(Nested::new()), _root: root, bridged: false }
+    }
+
     /// Migration only: a turn built from what a thread's installed frames say.
     pub(super) fn of_thread(kernel: &'k RuntimeKernel) -> Self {
-        Turn { kernel, frames: RefCell::new(Vec::new()), _root: None, bridged: true }
+        Turn { kernel, first: None, frames: RefCell::new(Nested::new()), _root: None, bridged: true }
     }
 
     /// The kernel this turn runs on.
@@ -127,8 +143,11 @@ impl<'k> Turn<'k> {
             return other.turn_here();
         }
         let frame = self.innermost(Frame::clone);
+        if std::ptr::eq(other, self.kernel) {
+            return Turn::born(other, frame, None);
+        }
         let root = ThreadEntry::Frame(other.push_context(Arc::clone(&frame.context), frame.tick, frame.detached));
-        Turn { kernel: other, frames: RefCell::new(vec![frame]), _root: Some(root), bridged: false }
+        Turn::born(other, frame, Some(root))
     }
 
     fn innermost<R>(&self, read: impl FnOnce(&Frame) -> R) -> R {
@@ -137,7 +156,7 @@ impl<'k> Turn<'k> {
             return read(&Frame { context: kernel.thread_context(), tick: kernel.step_is_tick(), detached: kernel.thread_detached() });
         }
         let frames = self.frames.borrow();
-        read(frames.last().expect("a turn always holds a context"))
+        read(frames.last().or(self.first.as_ref()).expect("a turn always holds a context"))
     }
 
     fn push(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> TurnFrame<'_> {
