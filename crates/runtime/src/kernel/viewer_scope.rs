@@ -253,7 +253,9 @@ impl RuntimeKernel {
         if let Some(handler) = self.inbound_only_trait(orbital, target, &request.event) {
             return Some(EventResponse::inbound_only(&handler, &request.event));
         }
-        let dispatches = request.mount.as_ref().is_none_or(|seeds| seeds.is_empty())
+        let route_only = request.event.is_empty() && request.route.is_some() && request.mount.as_ref().is_some_and(|seeds| seeds.is_empty());
+        let dispatches = !route_only
+            && request.mount.as_ref().is_none_or(|seeds| seeds.is_empty())
             && request.frames_since.is_none()
             && request.event != orbital_core_base::bus_event::UNMOUNT_EVENT
             && crate::effects::response::LifecycleEvent::parse(&request.event).is_none();

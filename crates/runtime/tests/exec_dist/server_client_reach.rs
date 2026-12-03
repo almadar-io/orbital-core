@@ -294,6 +294,36 @@ fn control_a_mount_is_admitted() {
     assert_eq!(code(&admitted), None, "{admitted:?}");
 }
 
+fn route_only(event: &str, route: Option<&str>) -> EventRequest {
+    let mut leg = request(None, event);
+    leg.mount = Some(Vec::new());
+    leg.route = route.map(str::to_string);
+    leg
+}
+
+// EXEC-SEED-7: a page of only `[client]` traits posts a route-only leg (`mount: []`, the route, no event); it is a mount.
+#[test]
+fn a_route_only_leg_is_admitted() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let admitted = finish(&server, route_only("", Some("/")));
+    assert_eq!(code(&admitted), None, "{admitted:?}");
+}
+
+#[test]
+fn attack_a_route_only_leg_naming_an_internal_step_is_refused() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let refused = finish(&server, route_only("SIGN", Some("/")));
+    assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
+    assert_ne!(field(&refused, "Signer", "signed"), json!("yes"), "nothing ran");
+}
+
+#[test]
+fn control_an_empty_mount_naming_no_route_is_not_a_route_only_leg() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let refused = finish(&server, route_only("", None));
+    assert_eq!(code(&refused).as_deref(), Some("not-client-sendable"), "{refused:?}");
+}
+
 // G-CROSS-979: the browser fires a mounted trait's ticks that are not `[background]`, server-awaited ones included, and
 // posts what they emit; the trait's own arm for that emit is therefore client-sendable (EXEC-TICK-2). A `[background]`
 // tick runs on the host only, so its emit is not.
