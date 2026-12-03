@@ -169,23 +169,15 @@ pub(crate) fn note_message() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 pub(crate) enum BlockKind {
-    /// A session's turn kept by its dispatch while that dispatch waits on a call.
-    SessionTurn,
     /// A call slot's one reply awaited in place: another owner's, a store driver's, a guest's.
     Call,
-    /// A completion waiting for the dispatch that deferred its key.
-    AskingDispatch,
-    /// An orbital another kernel is loading.
-    LazyLoad,
     /// A synchronous host ask answered in place.
     HostAsk,
-    /// A socket's earlier write.
-    SocketWrite,
     /// A controlled schedule's stop point.
     Schedule,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = 3;
 
 #[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 static EVER_BLOCKED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -193,12 +185,8 @@ static EVER_BLOCKED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 #[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 impl BlockKind {
     pub(crate) const ALL: [BlockKind; KINDS] = [
-        BlockKind::SessionTurn,
         BlockKind::Call,
-        BlockKind::AskingDispatch,
-        BlockKind::LazyLoad,
         BlockKind::HostAsk,
-        BlockKind::SocketWrite,
         BlockKind::Schedule,
     ];
 
@@ -208,12 +196,8 @@ impl BlockKind {
 
     pub(crate) fn table(self) -> &'static str {
         match self {
-            BlockKind::SessionTurn => "schedulerBlockedSessionTurn",
             BlockKind::Call => "schedulerBlockedCall",
-            BlockKind::AskingDispatch => "schedulerBlockedAskingDispatch",
-            BlockKind::LazyLoad => "schedulerBlockedLazyLoad",
             BlockKind::HostAsk => "schedulerBlockedHostAsk",
-            BlockKind::SocketWrite => "schedulerBlockedSocketWrite",
             BlockKind::Schedule => "schedulerBlockedSchedule",
         }
     }
@@ -221,12 +205,8 @@ impl BlockKind {
     /// The row counting every wait of this kind a scheduler thread ever entered.
     pub(crate) fn ever_table(self) -> &'static str {
         match self {
-            BlockKind::SessionTurn => "schedulerEverBlockedSessionTurn",
             BlockKind::Call => "schedulerEverBlockedCall",
-            BlockKind::AskingDispatch => "schedulerEverBlockedAskingDispatch",
-            BlockKind::LazyLoad => "schedulerEverBlockedLazyLoad",
             BlockKind::HostAsk => "schedulerEverBlockedHostAsk",
-            BlockKind::SocketWrite => "schedulerEverBlockedSocketWrite",
             BlockKind::Schedule => "schedulerEverBlockedSchedule",
         }
     }
@@ -266,12 +246,22 @@ impl Drop for Blocking {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use threads::{in_host_ask, on_scheduler_thread, run_next_tables, scheduler_tables, Schedulers};
+pub(crate) use threads::{answering_parked_for, holds_a_turn, in_host_ask, on_scheduler_thread, run_next_tables, scheduler_tables, AnsweringParked, Schedulers};
 
 /// Whether the calling thread is one of the process's scheduler threads.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 pub(crate) fn on_scheduler_thread() -> bool {
     false
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn holds_a_turn() -> bool {
+    false
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn answering_parked_for() -> Option<usize> {
+    None
 }
 
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]

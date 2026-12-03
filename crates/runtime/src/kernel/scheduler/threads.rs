@@ -116,6 +116,38 @@ static SHARED: OnceLock<Arc<Schedulers>> = OnceLock::new();
 thread_local! {
     static ON: RefCell<Option<(Arc<Schedulers>, u64)>> = const { RefCell::new(None) };
     static DEPTH: Cell<usize> = const { Cell::new(0) };
+    static ANSWERING_PARKED: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// An I/O pool thread answering the host asks of a turn of the owner pool `pool` parked, until dropped: what it does is
+/// part of that turn.
+pub(crate) struct AnsweringParked(Option<usize>);
+
+impl AnsweringParked {
+    pub(crate) fn enter(pool: usize) -> Self {
+        AnsweringParked(ANSWERING_PARKED.with(|on| on.replace(Some(pool))))
+    }
+}
+
+impl Drop for AnsweringParked {
+    fn drop(&mut self) {
+        ANSWERING_PARKED.with(|on| on.set(self.0));
+    }
+}
+
+/// The owner pool whose parked turn's asks the calling thread answers.
+pub(crate) fn answering_parked_for() -> Option<usize> {
+    ANSWERING_PARKED.with(Cell::get)
+}
+
+fn answering_parked() -> bool {
+    answering_parked_for().is_some()
+}
+
+/// Whether the calling thread runs a turn, on a scheduler thread or answering a parked turn's asks: it never waits
+/// in place on another process.
+pub(crate) fn holds_a_turn() -> bool {
+    on_scheduler_thread() || answering_parked()
 }
 
 /// What an entered [`super::Blocking`] holds: whether it counted a level on this thread, and the scheduler thread
@@ -146,8 +178,12 @@ pub(crate) fn on_scheduler_thread() -> bool {
     ON.with(|on| on.borrow().is_some())
 }
 
-/// Whether the calling scheduler thread is inside a synchronous host ask: what it waits on is the host's answer.
+/// Whether the calling thread is inside a host ask, synchronous on a scheduler thread or a parked turn's on the I/O
+/// pool: what it waits on is the host's answer.
 pub(crate) fn in_host_ask() -> bool {
+    if answering_parked() {
+        return true;
+    }
     let on = ON.with(|on| on.borrow().clone());
     on.is_some_and(|(schedulers, id)| {
         let state = schedulers.state.lock();

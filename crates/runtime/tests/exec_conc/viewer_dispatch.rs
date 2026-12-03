@@ -230,18 +230,21 @@ fn messages(schedule: &Schedule) -> Vec<(String, String)> {
         .collect()
 }
 
-// P5-3: a viewer's dispatch begun off the scheduler threads on a served kernel runs on a scheduler thread, not the
-// thread that began it. Control: a dispatch begun on a scheduler thread that is answering its own process's ask (the
-// probe's ask, answered inside the first) is refused, never queued behind the dispatch it would wait for (EXEC-CALL-1).
+// P5-3, S9: a viewer's dispatch begun off the scheduler threads on a served kernel runs on a scheduler thread, which
+// parks it on its probe ask; the I/O pool answers the ask. Control: a dispatch begun by the thread answering its own
+// process's ask (the probe's ask, answered inside the first) is refused, never queued behind the dispatch it would wait
+// for (EXEC-CALL-1).
 #[test]
-fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread() {
+fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread_and_its_ask_on_the_io_pool() {
     let served = served(viewer_program());
+    let parked = table(&served.kernel, "parksOnHostAsks");
     let begun = begin(&served.kernel, "tab-a", "Probe", "PROBE", serde_json::Value::Null);
     let outcomes = ended(&begun, "the probe");
     assert!(!outcomes.is_empty(), "the probe stepped nothing");
     let probed = served.probed.lock().unwrap().clone();
     assert_eq!(probed.len(), 1, "{probed:?}");
-    assert!(probed[0].starts_with("orb-sched-"), "the viewer's dispatch ran on `{}`", probed[0]);
+    assert_eq!(probed[0], "os-worker", "the viewer's probe ask was answered on `{}`", probed[0]);
+    assert!(table(&served.kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the dispatch on its ask");
     assert_eq!(*served.nested_refused.lock().unwrap(), [true], "a dispatch begun while its thread answered its own process's ask was queued or run instead of refused");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }

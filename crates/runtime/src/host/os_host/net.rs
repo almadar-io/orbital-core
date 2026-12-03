@@ -98,7 +98,6 @@ struct Turn {
 impl Turn {
     fn wait(&self) {
         let mut state = self.state.lock();
-        let mut blocked = None;
         loop {
             match &*state {
                 TurnState::Done => return,
@@ -110,10 +109,7 @@ impl Turn {
                     }
                     return;
                 }
-                TurnState::Pending => {
-                    blocked.get_or_insert_with(|| crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::SocketWrite));
-                    self.ended.wait(&mut state);
-                }
+                TurnState::Pending => self.ended.wait(&mut state),
             }
         }
     }

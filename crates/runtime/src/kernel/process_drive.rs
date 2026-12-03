@@ -5,7 +5,7 @@ use super::completion_route::{RouteEnd, RouteRun};
 use super::owners::{CalledAnswer, HostHandle, OwnerRunner, YieldedTurn};
 use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
 use super::RuntimeKernel;
-use crate::resumable::{Asking, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoRequest, Progress, Turn};
+use crate::resumable::{Asking, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, PendingRequest, Progress, Turn};
 use orbital_core_base::value::Value;
 use std::sync::{Arc, Weak};
 
@@ -95,6 +95,31 @@ impl Held {
             Some(ReplyTo::Completion(end)) => end.frame.clone(),
             _ => None,
         }
+    }
+
+    /// Answer `requests`, the asks the cascade parked on, in its own scope and off any scheduler turn (S9).
+    pub(crate) fn answer_asks(&mut self, kernel: &RuntimeKernel, continuation: &DispatchContinuation, requests: &[PendingRequest]) -> Vec<IoReply> {
+        let program = self.program.upgrade();
+        let on = program.as_deref().unwrap_or(kernel);
+        let _viewer = self.viewer_thread().map(|thread| on.enter_viewer_thread(&thread));
+        let _requester = match &self.reply {
+            Some(ReplyTo::Completion(end)) => Some(kernel.enter_context(&end.context)),
+            _ => None,
+        };
+        self.scope.enter_thread();
+        let replies = {
+            let scope = &self.scope;
+            let _off = super::scheduler::TurnBudget::off();
+            let _context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
+            let answer = |request: &IoRequest| scope.answer(kernel, request);
+            #[cfg(feature = "std")]
+            let replies = crate::resumable::answer_batch(requests, &answer);
+            #[cfg(not(feature = "std"))]
+            let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
+            replies
+        };
+        self.scope.leave_thread();
+        replies
     }
 
     fn viewer_thread(&self) -> Option<ViewerThread> {
@@ -212,7 +237,7 @@ impl RuntimeKernel {
 
     /// The next turn of a cascade a turn yielded or parked: resumed where it stopped, in its own scope and thread state.
     pub(crate) fn continue_held(&self, runner: &Arc<dyn OwnerRunner>, turn: YieldedTurn) {
-        let YieldedTurn { continuation, held, .. } = turn;
+        let YieldedTurn { continuation, held, asked, .. } = turn;
         let Some(mut held) = held else {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a yielded cascade that held nothing was dropped");
             return;
@@ -228,7 +253,12 @@ impl RuntimeKernel {
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
             self.route_resumed(&end.site, &mut end.route);
         }
-        match self.resume(continuation, Vec::new()) {
+        let replies = match asked.map(|asked| asked.replies) {
+            None => Vec::new(),
+            Some(Ok(replies)) => replies,
+            Some(Err(why)) => return self.end_held(runner, held, Err(DispatchError::Down(super::call::Down::Crashed(why)))),
+        };
+        match self.resume(continuation, replies) {
             Err(error) => self.end_held(runner, held, Err(error)),
             Ok(progress) => self.drive_held(runner, progress, held),
         }
@@ -239,8 +269,10 @@ impl RuntimeKernel {
     pub(crate) fn drive_held(&self, runner: &Arc<dyn OwnerRunner>, progress: Progress<DispatchOutcomes>, held: Held) {
         let _now = runner.kernel_answers().then(|| self.answer_kernel_now());
         let flight = held.token.and_then(|token| held.program.upgrade().and_then(|program| program.host_runner()).map(|here| (token, here)));
+        let pooled = flight.is_none() && held.frame().is_none() && runner.threads() && super::scheduler::on_scheduler_thread();
         let driven = match flight {
             Some(_) => crate::resumable::drive_turn_asking(self, progress),
+            None if pooled => crate::resumable::drive_turn_asking(self, progress),
             None => {
                 let scope = &held.scope;
                 let answer = |request: &IoRequest| scope.answer(self, request);
@@ -251,12 +283,62 @@ impl RuntimeKernel {
             Asking::Turn(Turn::Ended(result)) => return self.end_held(runner, held, result),
             Asking::Turn(Turn::Yielded(continuation)) => (continuation, false),
             Asking::Turn(Turn::Parked(continuation)) => (continuation, true),
+            Asking::Asked(continuation, requests) if pooled => return self.park_held_on_host_asks(runner, held, continuation, requests),
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
                 return here.park_asked(token, held, continuation, requests);
             }
         };
         self.yield_held(runner, held, continuation, parked);
+    }
+
+    /// A turn on a scheduler thread stopped on host asks. Asks that never wait on I/O (deferred, a cancel, a draw, the
+    /// clock) are answered here and the turn goes on; any other parks the turn while the I/O pool answers them (S9, one way
+    /// to wait). A kernel with no mailbox to come back to answers them here, as a synchronous host ask.
+    fn park_held_on_host_asks(&self, runner: &Arc<dyn OwnerRunner>, mut held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
+        if requests.iter().all(|pending| pending.request.answers_without_io()) {
+            return self.answer_held_here(runner, held, continuation, &requests);
+        }
+        if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
+            self.route_parked(&end.site, &mut end.route);
+        }
+        held.scope.leave_thread();
+        let what = held.what();
+        let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
+        let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
+        let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let parked = self.park_on_host_asks(turn, requests);
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let parked: Result<(), (YieldedTurn, Vec<PendingRequest>)> = Err((turn, requests));
+        if let Err((mut turn, requests)) = parked {
+            let Some(mut held) = turn.held.take() else { return };
+            if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
+                self.route_resumed(&end.site, &mut end.route);
+            }
+            held.scope.enter_thread();
+            self.answer_held_here(runner, held, turn.continuation, &requests);
+        }
+    }
+
+    /// Answer `requests` on this thread, as a synchronous host ask, and drive the cascade on.
+    fn answer_held_here(&self, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: &[PendingRequest]) {
+        let replies = {
+            let _blocked = super::scheduler::Blocking::enter(super::scheduler::BlockKind::HostAsk);
+            let scope = &held.scope;
+            let _off = super::scheduler::TurnBudget::off();
+            let _context = crate::dispatch_trace::AnswerContext::enter(Some(continuation.dispatch_id()));
+            let answer = |request: &IoRequest| scope.answer(self, request);
+            #[cfg(feature = "std")]
+            let replies = crate::resumable::answer_batch(requests, &answer);
+            #[cfg(not(feature = "std"))]
+            let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
+            replies
+        };
+        match self.resume(continuation, replies) {
+            Err(error) => self.end_held(runner, held, Err(error)),
+            Ok(progress) => self.drive_held(runner, progress, held),
+        }
     }
 
     fn yield_held(&self, runner: &Arc<dyn OwnerRunner>, mut held: Held, continuation: DispatchContinuation, parked: bool) {
@@ -267,7 +349,7 @@ impl RuntimeKernel {
         let (what, frame) = (held.what(), held.frame());
         let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
-        let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0 };
+        let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
         let sent = match (parked, frame) {
             (true, Some(frame)) => self.park_frame_turn(&frame, turn),
             (true, None) => self.park_turn(turn),

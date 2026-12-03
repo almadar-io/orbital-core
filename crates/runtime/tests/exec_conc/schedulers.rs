@@ -121,14 +121,17 @@ fn served_parts() -> (Arc<RuntimeKernel>, Probed, Arc<orbital_core_runtime::os_h
     (kernel, probed, sink, handles)
 }
 
-// P5-1: a row's message runs on one of the process's scheduler threads (before, on an `os-worker` started for its drain).
+// P5-1, S9: a row's message runs on one of the process's scheduler threads, which parks it on its probe ask (only a
+// scheduler thread parks on host asks); the I/O pool answers the ask.
 #[test]
-fn an_owners_message_runs_on_a_scheduler_thread() {
+fn an_owners_message_runs_on_a_scheduler_thread_and_its_ask_on_the_io_pool() {
     let (kernel, probed) = served_probing();
+    let parked = table(&kernel, "parksOnHostAsks");
     detached(&kernel, "SEND_PROBE", "y");
     until("the row's message asked its probe", || !probed.lock().unwrap().is_empty());
     let thread = probed.lock().unwrap()[0].clone();
-    assert!(thread.starts_with("orb-sched-"), "the row's message ran on `{thread}`");
+    assert_eq!(thread, "os-worker", "the row's probe ask was answered on `{thread}`");
+    assert!(table(&kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the row's message on its ask");
 }
 
 // Control: a kernel with no owners served steps the row in place on the dispatching thread; no scheduler is involved.
@@ -243,18 +246,22 @@ fn a_picking_schedule_records_the_same_messages_as_the_shared_scheduler() {
     assert_eq!(on_picker, on_shared);
 }
 
-// Control: the picking schedule's mailboxes run on its own one-slot scheduler, not the process's.
+// Control: the picking schedule's mailboxes run on its own one-slot scheduler, which passes the row's delivery and parks
+// it on its probe ask like the shared one; the I/O pool answers the ask.
 #[test]
-fn control_a_picking_schedules_messages_run_on_its_own_scheduler_thread() {
+fn control_a_picking_schedules_messages_run_on_its_own_scheduler_and_their_asks_on_the_io_pool() {
     let schedule = Schedule::new();
     schedule.pick_runnables();
     let (kernel, probed) = served_probing();
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.run_free();
+    let parked = table(&kernel, "parksOnHostAsks");
     detached(&kernel, "SEND_PROBE", "y");
     until("the row's message asked its probe", || !probed.lock().unwrap().is_empty());
     let thread = probed.lock().unwrap()[0].clone();
-    assert!(thread.starts_with("orb-sched-pick-"), "the row's message ran on `{thread}`");
+    assert_eq!(thread, "os-worker", "the row's probe ask was answered on `{thread}`");
+    assert!(schedule.passed().iter().any(|point| point.contains(":message:deliver:Line:PROBE")), "the picker never passed the row's delivery: {:?}", schedule.passed());
+    assert!(table(&kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the row's message on its ask");
 }
 
 // P5-1 compensation: more owners stopped inside a message at once than the scheduler has slots; each stopped thread is
@@ -319,12 +326,12 @@ fn five_hundred_kernels_made_and_dropped_leave_no_threads_behind() {
     assert!(threads <= slots + 256, "500 kernels left {threads} scheduler threads for {slots} slots");
 }
 
-// S9 ratchet (one way to wait): no wait inside the kernel holds a scheduler thread; only platform I/O (a host ask, a
-// socket write, a controlled schedule's stop) may; a lineage or inbound wait is a call-slot wait. The counts are process-wide and cumulative, so the
-// test reads them before and after its own work.
+// S9 ratchet (one way to wait): no wait inside the kernel holds a scheduler thread; only a host ask answered in place
+// and a controlled schedule's stop may; a lineage or inbound wait is a call-slot wait. The counts are process-wide and
+// cumulative, so the test reads them before and after its own work.
 #[test]
 fn no_in_kernel_wait_blocks_a_scheduler_thread() {
-    const FORBIDDEN: [&str; 4] = ["SessionTurn", "Call", "AskingDispatch", "LazyLoad"];
+    const FORBIDDEN: [&str; 1] = ["Call"];
     let kernel = served_with(rows_program());
     let ever = |kernel: &RuntimeKernel| FORBIDDEN.map(|kind| table(kernel, &format!("schedulerEverBlocked{kind}")));
     let before = ever(&kernel);

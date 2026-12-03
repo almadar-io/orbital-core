@@ -298,6 +298,19 @@ pub enum IoRequest {
     },
 }
 
+impl IoRequest {
+    /// Whether answering this ask never waits on I/O: a keyed ask at a call site completes later (the host books it and
+    /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. Every other ask is synchronous
+    /// host I/O, which a scheduler thread hands to the I/O pool (S9).
+    pub fn answers_without_io(&self) -> bool {
+        match self {
+            IoRequest::CallService { key, site, .. } | IoRequest::Substrate { key, site, .. } | IoRequest::Guest { key, site, .. } | IoRequest::GuestWork { key, site, .. } | IoRequest::Os { key, site, .. } => key.is_some() && site.is_some(),
+            IoRequest::CancelCall { .. } | IoRequest::Random { .. } | IoRequest::Clock => true,
+            _ => false,
+        }
+    }
+}
+
 /// The events a `call-service` call site routes its outcome and live messages to.
 /// Who an ask is made for, carried by the ask (P-058 step 11): the session the asking step runs in, or for a program-session
 /// step the viewer it works for (EXEC-FIELD-3). `None` is the program session.

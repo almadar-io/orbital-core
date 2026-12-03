@@ -368,7 +368,7 @@ fn parked_at_row_probe(served: &Served, n: usize, since: u64) -> Vec<String> {
 const MARK: &str = "Line:MARK";
 
 // Run next: the row's step lands its reply in a turn on scheduler thread T; the caller's rest runs next on T, before T
-// takes anything from its run queue, so the host sees the row and the caller's next step on the same thread. The row is
+// takes anything from its run queue (`resumesRunNext`, `runNextUsed`). The row is
 // new (see [`program`]): its owner creates it and steps its `INIT` and then `MARK` in the one call, so the dispatch makes
 // exactly one call, `Line:MARK`, and parks once.
 #[test]
@@ -391,9 +391,10 @@ fn a_reply_landed_in_a_turn_runs_its_callers_rest_next_on_that_thread() {
     println!("the parks of one GO on a new row: {parks:?}");
     assert_eq!(parks.iter().map(|(_, what)| what.as_str()).collect::<Vec<_>>(), [MARK], "{parks:?}");
     assert!(steps(&outcomes).iter().any(|(t, event, ..)| t == "View" && event == "SAW"), "the row's report back is missing: {:?}", steps(&outcomes));
-    let (row, view) = (thread_of(&served, "row"), thread_of(&served, "view"));
-    assert!(row.starts_with("orb-sched"), "the row stepped on {row}");
-    assert_eq!(view, row, "the caller's rest ran on {view}, not next on {row}, the thread whose turn landed its reply");
+    // S9: the probes are host asks, answered on the I/O pool; where the rest ran is read from the run-next rows below.
+    for probe in ["row", "view"] {
+        assert_eq!(thread_of(&served, probe), "os-worker", "probe/{probe} was answered off the I/O pool");
+    }
     assert!(table(&served.kernel, "runNextUsed") > used, "no turn was taken from a run-next slot");
     let grown = grew(&rows, &park_rows(&served.kernel));
     for (row, count) in [("parksOnOwnerCalls", 1), ("parkResumes", 1), ("viewerDispatchesRun", 1), ("sessionTurnWakes", 0), ("parksOnStoreCalls", 0), ("parkResumesNotReady", 0), ("resumesRunNext", 1)] {
