@@ -234,3 +234,40 @@ fn control_another_key_after_leave_is_a_new_mount_and_so_is_the_old_key_after_an
     let back = k.enter(Some("/"), "home", vec!["A".into(), "B".into()]).unwrap();
     assert_eq!(seeded(&back), ["A", "B"], "revisiting a page seeds it again");
 }
+
+// EXEC-TICK-4: a `[background]` tick runs on the host only, so the browser clock never fires it; every other tick of a
+// mounted trait fires there, a server-awaited trait's included, and the server admits what it emits (G-CROSS-979).
+fn placed() -> EmbeddedKernel {
+    let tick = |trait_name: &str, dispatch: Option<&str>, background: bool| {
+        let mut def = json!({
+            "name": trait_name, "linkedEntity": "E",
+            "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+            "ticks": [{ "name": "beat", "interval": 0, "runsInBackground": background, "effects": [["set", "@entity.n", 1]] }]
+        });
+        if let Some(dispatch) = dispatch {
+            def["dispatch"] = json!(dispatch);
+        }
+        def
+    };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [tick("Awaited", None, false), tick("Server", Some("server"), false), tick("Background", Some("client"), true), tick("Browser", Some("client"), false), tick("Optimistic", Some("optimistic"), false)]
+        }]
+    }))
+    .unwrap();
+    EmbeddedKernel::new(schema, "c").unwrap()
+}
+
+#[test]
+fn the_browser_clock_never_fires_a_background_tick() {
+    let fired = fired(&placed(), 0);
+    assert!(!fired.iter().any(|t| t == "Background"), "{fired:?}");
+}
+
+#[test]
+fn control_the_browser_clock_fires_every_other_mounted_tick_whatever_the_dispatch_mode() {
+    assert_eq!(fired(&placed(), 0), ["Awaited", "Server", "Browser", "Optimistic"]);
+}

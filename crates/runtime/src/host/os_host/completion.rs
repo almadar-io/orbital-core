@@ -293,11 +293,11 @@ impl Completions {
         }
         live.remove(key);
         let mut delivering = self.delivering.lock();
-        let count = delivering.entry(key.to_string()).or_default();
-        if *count > 0 {
-            tracing::debug!(key, delivering = *count, "completion:key-already-delivering");
+        let leases = delivering.entry(key.to_string()).or_default();
+        if !leases.is_empty() {
+            tracing::debug!(key, delivering = leases.len(), "completion:key-already-delivering");
         }
-        *count += 1;
+        leases.push(lease);
         true
     }
 
@@ -1451,7 +1451,7 @@ impl KernelCompletionSink {
         }
         let _session = requester.session().map(|session| kernel.enter_session(session));
         if let Err(error) = kernel.end_keyed_ask(&site.trait_name, &site.entity_id, key) {
-            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "the end of a stream could not settle its row");
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call that ended with no route could not settle its row");
         }
     }
 }

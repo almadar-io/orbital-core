@@ -152,7 +152,8 @@
     "ensures": "ensures",
     "index": "index",
     "derived": "derived",
-    "display": "display"
+    "display": "display",
+    "onDelete": "onDelete"
   },
   "sigils": {
     "entity": "entity",

@@ -245,7 +245,7 @@ impl EmbeddedKernel {
             return Err(EntryError::NoOrbitals);
         }
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
-        let ticks = TickClock::from_schema(&schema);
+        let ticks = TickClock::browser_from_schema(&schema);
         let entities = Arc::new(InMemoryEntityCache::new());
         let collector = Arc::new(ServerLegCollector::new());
         let config = KernelConfig {
@@ -350,7 +350,7 @@ impl EmbeddedKernel {
         if schema.orbitals.iter().all(|o| self.kernel.get_orbital(&o.name).is_some()) {
             return Ok(());
         }
-        let ticks = TickClock::from_schema(&schema);
+        let ticks = TickClock::browser_from_schema(&schema);
         self.kernel.register_schema(schema).map_err(EntryError::Register)?;
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
         self.ticks.lock().extend(ticks);
@@ -1244,7 +1244,7 @@ impl EmbeddedKernel {
                     self.kernel
                         .due_deadline_ticks()
                         .into_iter()
-                        .filter(|(trait_name, _)| mounted.as_ref().is_none_or(|m| m.contains(trait_name))),
+                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name)) && !self.kernel.tick_is_background(trait_name, tick)),
                 );
             }
             due

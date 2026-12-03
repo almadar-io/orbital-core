@@ -5,6 +5,7 @@ use std::prelude::v1::*;
 use super::macros::*;
 use super::*;
 use orbital_core_base::codec;
+use std::borrow::Cow;
 
 fn invalid(op: &str, detail: impl std::fmt::Display) -> OrbitalError {
     OrbitalError::Eval(EvalError::InvalidArgument(format!(
@@ -12,25 +13,25 @@ fn invalid(op: &str, detail: impl std::fmt::Display) -> OrbitalError {
     )))
 }
 
-fn decode_value(value: &Value, op: &str) -> Result<Vec<u8>, OrbitalError> {
+fn decode_value<'a>(value: &'a Value, op: &str) -> Result<Cow<'a, [u8]>, OrbitalError> {
     match value {
-        Value::Bytes(b) => Ok(b.to_vec()),
-        Value::String(s) => {
-            codec::base64_decode(s).map_err(|e| invalid(op, format!("base64 ({e})")))
-        }
+        Value::Bytes(b) => Ok(Cow::Borrowed(b.as_slice())),
+        Value::String(s) => codec::base64_decode(s)
+            .map(Cow::Owned)
+            .map_err(|e| invalid(op, format!("base64 ({e})"))),
         other => Err(other.kind_error("bytes").into()),
     }
 }
 
-fn bytes_arg(arg: &Value, op: &str) -> Result<Vec<u8>, OrbitalError> {
+fn bytes_arg<'a>(arg: &'a Value, op: &str) -> Result<Cow<'a, [u8]>, OrbitalError> {
     decode_value(arg, op)
 }
 
 /// The bytes a bytes argument holds, or `None` when base64 text is not standard base64; any other kind is an error.
-fn bytes_arg_or_none(arg: &Value) -> Result<Option<Vec<u8>>, OrbitalError> {
+fn bytes_arg_or_none(arg: &Value) -> Result<Option<Cow<'_, [u8]>>, OrbitalError> {
     match arg {
-        Value::Bytes(b) => Ok(Some(b.to_vec())),
-        Value::String(s) => Ok(codec::base64_decode(s).ok()),
+        Value::Bytes(b) => Ok(Some(Cow::Borrowed(b.as_slice()))),
+        Value::String(s) => Ok(codec::base64_decode(s).ok().map(Cow::Owned)),
         other => Err(other.kind_error("bytes").into()),
     }
 }
@@ -71,7 +72,7 @@ impl StrictOperator for BytesToStringOp {
         let Some(data) = bytes_arg_or_none(args[0])? else {
             return Ok(Value::Null);
         };
-        Ok(String::from_utf8(data).map_or(Value::Null, Value::string))
+        Ok(std::str::from_utf8(&data).map_or(Value::Null, |text| Value::string(text.to_string())))
     }
 }
 
@@ -159,7 +160,7 @@ impl StrictOperator for BytesConcatOp {
         for part in parts.iter() {
             held.push(match part {
                 Value::Bytes(b) => b.clone(),
-                other => orbital_core_base::value::Shared::new(decode_value(other, "bytes/concat")?),
+                other => orbital_core_base::value::Shared::new(decode_value(other, "bytes/concat")?.into_owned()),
             });
         }
         let mut joined = Vec::with_capacity(held.iter().map(|b| b.len()).sum());
@@ -175,7 +176,7 @@ pub struct BytesXorOp;
 impl StrictOperator for BytesXorOp {
     fn apply(&self, args: &[&Value], _ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "bytes/xor", == 2);
-        let mut data = bytes_arg(args[0], "bytes/xor")?;
+        let mut data = bytes_arg(args[0], "bytes/xor")?.into_owned();
         let key = bytes_arg(args[1], "bytes/xor")?;
         if key.is_empty() {
             return Ok(Value::Null);
@@ -247,7 +248,7 @@ impl StrictOperator for BytesIndexOfOp {
         }
         let found = data.get(from..).and_then(|tail| {
             tail.windows(needle.len())
-                .position(|w| w == needle.as_slice())
+                .position(|w| w == &needle[..])
         });
         Ok(found.map_or(Value::Int(-1), |at| super::util::int_of(from + at)))
     }

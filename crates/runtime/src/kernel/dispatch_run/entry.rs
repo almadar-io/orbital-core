@@ -1461,10 +1461,21 @@ impl crate::kernel::Turn<'_> {
                 log: None,
                 lifecycle_targets: targets.clone(),
                 tick: None,
-                program: false,
+                program: self.program_acting(&seed.r#trait),
             });
         }
         self.run_of(plans)
+    }
+
+    /// EXEC-FIELD-1: the signed-out program session's own dispatch or mount of one of its `boot` traits (a host start,
+    /// EXEC-ENDPOINT-3) is the program acting; a viewer session's, a signed-in program session's, or a program-session
+    /// step a viewer asked for (a completion, EXEC-DIST-9) stays a viewer step (EXEC-FIELD-3).
+    fn program_acting(&self, trait_name: &str) -> bool {
+        !self.effect_executor.environment().is_client()
+            && self.thread_session().is_none()
+            && self.thread_asker().is_none()
+            && self.session_identity().is_none()
+            && self.program_wide(trait_name)
     }
 
     pub(super) fn run_of(&self, plans: Vec<SeedPlan>) -> DispatchRun {

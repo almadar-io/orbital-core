@@ -966,6 +966,39 @@ fn a_schema_driver_is_sent_the_stored_fields_for_an_entity_declaring_no_paths() 
     assert!(results.iter().all(|r| saw(r, "SEEN")), "{results:?}");
 }
 
+// EXEC-STORE-6: a to-one relation whose target the same driver keeps is sent as a reference the driver enforces, with
+// the declared delete rule (undeclared is restrict); a list of ids, or a target the driver does not keep, is not.
+fn related_columns() -> Vec<serde_json::Value> {
+    let mut program = serde_json::to_value(schema_store_program(Some(true), true)).unwrap();
+    let fields = program["orbitals"][0]["entity"]["fields"].as_array_mut().unwrap();
+    fields.push(serde_json::json!({ "name": "parent", "type": "relation", "relation": { "entity": "Ticket", "cardinality": "one", "onDelete": "cascade" } }));
+    fields.push(serde_json::json!({ "name": "holder", "type": "relation", "relation": { "entity": "Ticket", "cardinality": "one" } }));
+    fields.push(serde_json::json!({ "name": "person", "type": "relation", "relation": { "entity": "Person", "cardinality": "one" } }));
+    let (_, asked) = run_events(from_json_value(&program).unwrap(), &["LOOK"]);
+    let sent = ensured(&asked);
+    assert_eq!(sent.len(), 1, "{asked:?}");
+    sent[0]["fields"].as_array().unwrap().clone()
+}
+
+fn column<'a>(columns: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+    columns.iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("{name} not sent: {columns:?}"))
+}
+
+#[test]
+fn a_to_one_relation_the_same_driver_keeps_is_sent_as_a_reference_with_its_delete_rule() {
+    let columns = related_columns();
+    assert_eq!(column(&columns, "parent")["references"]["entityType"], "Ticket");
+    assert_eq!(column(&columns, "parent")["references"]["onDelete"], "cascade");
+    assert_eq!(column(&columns, "holder")["references"]["onDelete"], "restrict", "undeclared is restrict");
+}
+
+#[test]
+fn control_a_list_of_ids_or_a_target_the_driver_does_not_keep_carries_no_reference() {
+    let columns = related_columns();
+    assert!(column(&columns, "watchers").get("references").is_none(), "{columns:?}");
+    assert!(column(&columns, "person").get("references").is_none(), "{columns:?}");
+}
+
 #[test]
 fn control_a_driver_declaring_no_schema_is_sent_paths_without_fields() {
     for schema in [None, Some(false)] {

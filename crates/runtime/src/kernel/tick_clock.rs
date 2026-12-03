@@ -99,20 +99,25 @@ impl TickClock {
     /// name declared by two orbitals is registered once (first wins), as the kernel keys
     /// trait definitions by name.
     pub fn from_schema(schema: &OrbitalSchema) -> Self {
-        Self::from_orbitals(&schema.orbitals)
+        Self::from_orbital_iter(schema.orbitals.iter(), false)
     }
 
     /// [`Self::from_schema`] over a subset of orbitals (a client scoped to its active orbital).
     pub fn from_orbitals(orbitals: &[Orbital]) -> Self {
-        Self::from_orbital_iter(orbitals.iter())
+        Self::from_orbital_iter(orbitals.iter(), false)
     }
 
     /// [`Self::from_schema`] over every program given: the booted one and the lazy ones loaded with it.
     pub fn from_programs(programs: &[Arc<OrbitalSchema>]) -> Self {
-        Self::from_orbital_iter(programs.iter().flat_map(|p| p.orbitals.iter()))
+        Self::from_orbital_iter(programs.iter().flat_map(|p| p.orbitals.iter()), false)
     }
 
-    fn from_orbital_iter<'a>(orbitals: impl Iterator<Item = &'a Orbital>) -> Self {
+    /// A browser's clock: every tick but the `[background]` ones, which run on the host only (EXEC-TICK-4, G-CROSS-979).
+    pub fn browser_from_schema(schema: &OrbitalSchema) -> Self {
+        Self::from_orbital_iter(schema.orbitals.iter(), true)
+    }
+
+    fn from_orbital_iter<'a>(orbitals: impl Iterator<Item = &'a Orbital>, browser: bool) -> Self {
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         let mut entries = Vec::new();
         for orbital in orbitals {
@@ -120,7 +125,7 @@ impl TickClock {
                 let TraitReference::Inline(def) = reference else {
                     continue;
                 };
-                for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline()) {
+                for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline() && !(browser && tick.background)) {
                     if !seen.insert((def.name.clone(), tick.name.clone())) {
                         continue;
                     }

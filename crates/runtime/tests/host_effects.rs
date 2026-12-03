@@ -1552,6 +1552,62 @@ mod os_completion {
         wired_with(supervisor(child_script))
     }
 
+    /// A keyed `os/wait` whose call declares a failure route and, when `success_route`, a success route too.
+    fn failure_routed_waiter(success_route: bool) -> OrbitalSchema {
+        let mut routes = json!({ "failure": "CHILD_WAIT_FAILED" });
+        if success_route {
+            routes["success"] = json!("CHILD_EXITED");
+        }
+        from_json_value(&json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Sup", "linkedEntity": "Job",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "spawning" }, { "name": "waiting" }],
+                        "transitions": [
+                            { "from": "idle", "to": "spawning", "event": "GO", "effects": [
+                                ["os/spawn", "/bin/sh", ["-c", "exit 0"], { "stdin": "null" },
+                                    { "emit": { "success": "SPAWNED", "failure": "SPAWN_BAD" } }]
+                            ] },
+                            { "from": "spawning", "to": "waiting", "event": "SPAWNED", "effects": [
+                                ["os/wait", "@payload.pid", { "key": "child", "emit": routes }]
+                            ] },
+                            { "from": "waiting", "to": "idle", "event": "CHILD_EXITED" },
+                            { "from": "waiting", "to": "idle", "event": "CHILD_WAIT_FAILED" }
+                        ]
+                    } }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn asks_left_after_the_child_exits(success_route: bool) -> Vec<String> {
+        let wired = wired_with(failure_routed_waiter(success_route));
+        go_sup(&wired);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left: Vec<String> = wired.kernel.pending_asks().into_iter().map(|ask| ask.key).collect();
+            if left.is_empty() || std::time::Instant::now() >= deadline {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // EXEC-QUEUE-10 + EXEC-STORE-4: std-row-store-postgres sends each statement with `os/send … { key, emit: { failure } }`;
+    // a send that succeeded fired no event, so its ask stayed pending and the answered ask's frame was never dropped.
+    #[test]
+    fn a_keyed_call_that_succeeds_with_no_success_route_still_ends_its_ask() {
+        assert_eq!(asks_left_after_the_child_exits(false), Vec::<String>::new());
+    }
+
+    #[test]
+    fn control_a_keyed_call_with_a_success_route_ends_its_ask_through_the_route() {
+        assert_eq!(asks_left_after_the_child_exits(true), Vec::<String>::new());
+    }
+
     fn wired_with(schema: OrbitalSchema) -> Wired {
         wired_granted(schema, OsGrants { exec: vec!["/bin/sh".to_string()], ..OsGrants::default() })
     }

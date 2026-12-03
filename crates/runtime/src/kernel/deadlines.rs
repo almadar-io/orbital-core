@@ -210,15 +210,18 @@ impl crate::kernel::Turn<'_> {
     /// that owns the row: the session this dispatch stepped in, or the program session for a program-wide trait.
     pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
         let defs = self.registry.trait_definitions.read();
-        let mut touched: Vec<(Arc<TraitDefinition>, String, String)> = Vec::new();
+        let session = if program { None } else { self.thread_session() };
+        let mut touched: Vec<(Arc<TraitDefinition>, ArmedRow)> = Vec::new();
         for (trait_name, result) in outcomes {
             let Some(def) = defs.get(trait_name) else { continue };
             if !def.ticks.iter().flatten().any(|tick| tick.is_deadline()) {
                 continue;
             }
-            let row = (result.state_entity_id.clone(), result.entity_id.clone());
-            if !touched.iter().any(|(d, s, e)| d.name == def.name && (s, e) == (&row.0, &row.1)) {
-                touched.push((Arc::clone(def), row.0, row.1));
+            // A boot trait's one instance lives in the program session whichever session stepped it (EXEC-DIST-9).
+            let held_in = if self.program_wide(trait_name) { None } else { session.clone() };
+            let row = (held_in, result.state_entity_id.clone(), result.entity_id.clone());
+            if !touched.iter().any(|(d, r)| d.name == def.name && *r == row) {
+                touched.push((Arc::clone(def), row));
             }
         }
         drop(defs);
