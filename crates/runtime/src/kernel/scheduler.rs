@@ -26,6 +26,8 @@ pub(crate) fn clock_ns() -> u64 {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) mod clock;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod threads;
 
 /// Messages a runnable runs per turn before it goes to the back of its queue (owner 2026-11-30 night, R2).

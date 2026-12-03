@@ -77,3 +77,24 @@ fn control_a_route_trait_s_tick_waits_for_a_client_and_a_trait_on_no_page_never_
     server.mount_client("tab", "Main", vec!["Routed".to_string()]);
     assert_eq!(emitted(&server, "Routed"), ["Routed_PULSE"]);
 }
+
+// P-058 step 11 W7, one clock: the server names how long its host may sleep; a pass at that instant fires the tick, and a
+// pass before it fires nothing.
+#[test]
+fn the_server_names_the_instant_its_next_tick_pass_fires() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    assert_eq!(server.next_wake_in_ms(0), Some(0), "an uncaptured tick asks for a pass now");
+    server.tick_pass(0);
+    assert_eq!(server.next_wake_in_ms(4), Some(6));
+    assert!(server.tick_pass(9).is_empty(), "a pass before the named instant fired a tick");
+    let woke: Vec<String> = server.tick_pass(10).into_values().flatten().map(|t| t.trait_name).collect();
+    assert_eq!(woke, ["Booted"]);
+}
+
+// Control: a paused clock with no deadline armed names no instant: the host sleeps until told otherwise.
+#[test]
+fn control_a_paused_server_names_no_wake() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.tick_pause();
+    assert_eq!(server.next_wake_in_ms(0), None);
+}

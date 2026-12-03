@@ -9,14 +9,14 @@
 //! only enqueues; a thread that waits on a reply takes the token and drains, and one that waits while another drains
 //! sleeps until a turn ends. A program's kernel code never runs on two threads at once.
 
-use super::pick::pick;
+use super::pick::{Queued, RunQueue};
 use super::{Ready, TurnEnd};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
 #[derive(Default)]
 struct Queue {
-    ready: Vec<Ready>,
+    ready: RunQueue<Ready>,
     drainer: Option<ThreadId>,
 }
 
@@ -72,7 +72,8 @@ impl HereQueue {
 
     /// `run` has mail: a send only enqueues. A turn runs when a thread that waits picks ([`Self::drain_until`]).
     pub(crate) fn offer(&self, run: Ready) {
-        self.lock().ready.push(run);
+        let rank = run.rank();
+        self.lock().ready.push(Queued::new(run, rank));
         self.turn_ended.notify_all();
     }
 
@@ -110,15 +111,12 @@ impl HereQueue {
 
     /// Run one turn of the picked runnable. The caller holds the drain token.
     fn run_one(&self) -> bool {
-        let picked = {
-            let mut state = self.lock();
-            let at = pick(state.ready.iter().map(|run| run.rank()));
-            at.map(|at| state.ready.remove(at))
-        };
-        let Some(run) = picked else { return false };
+        let picked = self.lock().ready.take();
+        let Some(Queued { item: run, .. }) = picked else { return false };
         let end = run.turn();
         if end == TurnEnd::More {
-            self.lock().ready.push(run);
+            let rank = run.rank();
+            self.lock().ready.push(Queued::new(run, rank));
         }
         self.turn_ended.notify_all();
         true

@@ -1,21 +1,16 @@
-use super::pick::pick;
+use super::pick::{pick_across, RunQueue};
 use super::{BlockKind, Ready, Timing, TurnEnd, KINDS, MESSAGES, RUN_NEXT_STREAK};
 use crate::kernel::scheduler::clock_ns;
 use crate::os_host::supervise::{self, Exit, Supervised};
 use orbital_core_base::logging::ns::RUNTIME_KERNEL;
 use orbital_core_base::sync::{Condvar, Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// A runnable on a queue or in a run-next slot, with when it was put there and its rank (the pick rule's).
-type Queued = (Ready, u64, u8);
-
-fn queued(ready: Ready, rank: u8) -> Queued {
-    (ready, clock_ns(), rank)
-}
+/// A runnable on a queue or in a run-next slot, with its rank, arrival and when it was put there (the pick rule.s keys).
+type Queued = super::pick::Queued<Ready>;
 
 /// The most slots a process starts, however many cores it reports.
 const MAX_SLOTS: usize = 64;
@@ -55,17 +50,11 @@ struct Worker {
 }
 
 struct State {
-    queues: Vec<VecDeque<Queued>>,
+    queues: Vec<RunQueue<Ready>>,
     holders: Vec<Option<u64>>,
     workers: Vec<Worker>,
     next_id: u64,
     stopping: bool,
-}
-
-/// The runnable the pick rule names in `queue`, taken out of it.
-fn take(queue: &mut VecDeque<Queued>) -> Option<Queued> {
-    let at = pick(queue.iter().map(|(_, _, rank)| *rank))?;
-    queue.remove(at)
 }
 
 impl State {
@@ -77,14 +66,11 @@ impl State {
         self.holders.iter().position(Option::is_none)
     }
 
-    /// The runnable the pick rule names in the other queues, the lowest rank first, taken out of its queue.
+    /// The runnable the pick rule names across the other queues (the lowest rank, then the earliest arrival, as within one
+    /// queue), taken out of its queue.
     fn steal(&mut self, home: usize) -> Option<Queued> {
-        let slots = self.queues.len();
-        let (_, from) = (1..slots)
-            .map(|step| (home + step) % slots)
-            .filter_map(|from| pick(self.queues[from].iter().map(|(_, _, rank)| *rank)).map(|at| (self.queues[from][at].2, from)))
-            .min_by_key(|(rank, _)| *rank)?;
-        take(&mut self.queues[from])
+        let from = pick_across(self.queues.iter().enumerate().filter(|(at, _)| *at != home))?;
+        self.queues[from].take()
     }
 }
 
@@ -213,7 +199,7 @@ impl Schedulers {
         let schedulers = Arc::new(Schedulers {
             name: name.to_string(),
             slots,
-            state: Mutex::new(State { queues: (0..slots).map(|_| VecDeque::new()).collect(), holders: vec![None; slots], workers: Vec::new(), next_id: 0, stopping: false }),
+            state: Mutex::new(State { queues: (0..slots).map(|_| RunQueue::default()).collect(), holders: vec![None; slots], workers: Vec::new(), next_id: 0, stopping: false }),
             left: Condvar::new(),
             queued: AtomicUsize::new(0),
             stolen: AtomicU64::new(0),
@@ -247,19 +233,20 @@ impl Schedulers {
             return Err(ready);
         }
         let home = home % self.slots;
-        state.queues[home].push_back(queued(ready, rank));
+        state.queues[home].push(Queued::new(ready, rank));
         self.queued.fetch_add(1, Ordering::AcqRel);
         self.kick(&mut state, home);
         Ok(())
     }
 
     /// Run `ready` on the calling thread as soon as its turn ends, ahead of its queue (Go's `runnext`): for a mailbox a
-    /// reply landed in this turn made ready, the rest of a dispatch after its reply: rank 0. A runnable already in the
-    /// slot goes to the front of this thread's queue, where another thread may steal it. Answered back when the caller
-    /// is not one of these threads holding a slot.
+    /// reply landed in this turn made ready, the rest of a dispatch after its reply. A runnable already in the slot goes
+    /// back on this thread's queue under its own rank and arrival, where another thread may steal it. Answered back when
+    /// the caller is not one of these threads holding a slot.
     pub(crate) fn run_next(self: &Arc<Self>, ready: Ready) -> Result<(), Ready> {
         let on = ON.with(|on| on.borrow().as_ref().filter(|(schedulers, _)| Arc::ptr_eq(schedulers, self)).map(|(_, id)| *id));
         let Some(id) = on else { return Err(ready) };
+        let rank = ready.rank();
         let mut state = self.state.lock();
         if state.stopping {
             return Err(ready);
@@ -269,8 +256,8 @@ impl Schedulers {
             (Some(slot), None) => slot,
             _ => return Err(ready),
         };
-        if let Some((earlier, _, rank)) = state.workers[at].next.replace(queued(ready, 0)) {
-            state.queues[slot].push_front(queued(earlier, rank));
+        if let Some(earlier) = state.workers[at].next.replace(Queued::new(ready, rank)) {
+            state.queues[slot].push(earlier);
             self.queued.fetch_add(1, Ordering::AcqRel);
             self.kick(&mut state, slot);
         }
@@ -374,7 +361,7 @@ impl Schedulers {
                 },
             };
             if state.workers[at].streak < RUN_NEXT_STREAK {
-                if let Some((ready, since, _)) = state.workers[at].next.take() {
+                if let Some(Queued { item: ready, since_ns: since, .. }) = state.workers[at].next.take() {
                     state.workers[at].streak += 1;
                     self.run_next_used.fetch_add(1, Ordering::Relaxed);
                     self.to_run_next.since(since);
@@ -382,9 +369,9 @@ impl Schedulers {
                     return Some((ready, slot));
                 }
             }
-            let mut taken = take(&mut state.queues[slot]).map(|(ready, since, _)| (ready, since, false));
+            let mut taken = state.queues[slot].take().map(|entry| (entry.item, entry.since_ns, false));
             if taken.is_none() {
-                taken = state.steal(slot).map(|(ready, since, _)| (ready, since, true));
+                taken = state.steal(slot).map(|entry| (entry.item, entry.since_ns, true));
                 if taken.is_some() {
                     self.stolen.fetch_add(1, Ordering::Relaxed);
                 }
@@ -398,14 +385,14 @@ impl Schedulers {
                 // here and stealable meanwhile.
                 if let Some(waiting) = state.workers[at].next.take() {
                     self.run_next_bypassed.fetch_add(1, Ordering::Relaxed);
-                    state.queues[slot].push_front(waiting);
+                    state.queues[slot].push(waiting);
                     self.queued.fetch_add(1, Ordering::AcqRel);
                     self.kick(&mut state, slot);
                 }
                 state.workers[at].in_hand = Some(Arc::clone(&ready));
                 return Some((ready, slot));
             }
-            if let Some((ready, since, _)) = state.workers[at].next.take() {
+            if let Some(Queued { item: ready, since_ns: since, .. }) = state.workers[at].next.take() {
                 state.workers[at].streak = 0;
                 self.run_next_used.fetch_add(1, Ordering::Relaxed);
                 self.to_run_next.since(since);
@@ -457,7 +444,7 @@ impl Schedulers {
             None => None,
         };
         if let Some(rank) = rank {
-            state.queues[slot].push_back(queued(ready, rank));
+            state.queues[slot].push(Queued::new(ready, rank));
             self.queued.fetch_add(1, Ordering::AcqRel);
             if holds.is_none() || state.queues[slot].len() > 1 {
                 self.kick(&mut state, slot);
@@ -517,7 +504,7 @@ impl Schedulers {
             state.holders[slot] = None;
             // A runnable waiting to run next on this thread must not wait out its block.
             if let Some(waiting) = state.workers[at].next.take() {
-                state.queues[slot].push_front(waiting);
+                state.queues[slot].push(waiting);
                 self.queued.fetch_add(1, Ordering::AcqRel);
             }
             if self.queued.load(Ordering::Acquire) > 0 {
@@ -542,7 +529,7 @@ impl Schedulers {
         let Some(at) = state.at(id) else { return };
         let worker = state.workers.remove(at);
         if let Some(waiting) = worker.next {
-            state.queues[worker.slot.unwrap_or_default() % self.slots].push_front(waiting);
+            state.queues[worker.slot.unwrap_or_default() % self.slots].push(waiting);
             self.queued.fetch_add(1, Ordering::AcqRel);
         }
         if let Some(slot) = worker.slot {
@@ -650,6 +637,7 @@ pub(crate) fn scheduler_tables() -> Vec<(&'static str, usize)> {
         ("schedulerMessagesRun", count(MESSAGES.load(Ordering::Relaxed))),
         ("schedulerStolen", count(stolen)),
         ("schedulerSpareCapReached", count(capped)),
+        ("schedulerClockTimersArmed", super::clock::Clock::shared().armed()),
     ];
     rows.extend(BlockKind::ALL.iter().map(|kind| (kind.table(), blocked[kind.index()])));
     rows.extend(BlockKind::ALL.iter().map(|kind| (kind.ever_table(), kind.ever_blocked())));

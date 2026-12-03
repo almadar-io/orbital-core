@@ -95,10 +95,10 @@ fn guest_ticks_now_ms() -> u64 {
 }
 
 /// A served program's server ticks with no viewer, so a hosted split guest does too: its host fires every
-/// [`UNWATCHED_TICK_EVERY`] while no viewer's stream has ticked it for [`VIEWER_TICKS_FOR_MS`]. The timer thread only
-/// sends: the pass is a message in the guest kernel's program mailbox, a firing while one is queued or running is
-/// coalesced, and the paints and pushes no viewer is there to take are dropped. The timer ends once the guest is closed;
-/// it is supervised.
+/// [`UNWATCHED_TICK_EVERY`] while no viewer's stream has ticked it for [`VIEWER_TICKS_FOR_MS`]. Each firing is a timer in
+/// the kernel's one clock that only sends: the pass is a message in the guest kernel's program mailbox, a firing while
+/// one is queued or running is coalesced, and the paints and pushes no viewer is there to take are dropped. The timer
+/// is not armed again once the guest is closed.
 fn tick_while_unwatched(
     guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
     handle: String,
@@ -107,32 +107,40 @@ fn tick_while_unwatched(
 ) {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
-        use crate::os_host::supervise::{self, Exit};
         let kernel = host.kernel();
-        let spawned = supervise::spawn(format!("guest-ticks-{handle}"), move || loop {
-            std::thread::sleep(UNWATCHED_TICK_EVERY);
-            let Some(open) = guests.upgrade() else { return Exit::Done };
-            if !open.read().contains_key(&handle) {
-                return Exit::Done;
-            }
-            drop(open);
-            let last = viewer_ticked_ms.load(std::sync::atomic::Ordering::Relaxed);
-            if last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS {
-                continue;
-            }
-            if kernel.send_guest_tick_pass(&handle, &host) == super::owners::GuestTickSent::GivenUp {
-                return Exit::Done;
-            }
-        }, supervise::host_unhealthy);
-        if let Err(error) = spawned {
-            tracing::error!(%error, "the unwatched-guest ticker could not start");
-        }
+        arm_unwatched_tick(UnwatchedTick { guests, handle, host, kernel, viewer_ticked_ms });
     }
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     {
         drop((guests, handle, host, viewer_ticked_ms));
         tracing::error!("the unwatched-guest ticker could not start: this target runs no host threads");
     }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+struct UnwatchedTick {
+    guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    handle: String,
+    host: Arc<dyn super::guest_hosting::GuestHost>,
+    kernel: Arc<RuntimeKernel>,
+    viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn arm_unwatched_tick(tick: UnwatchedTick) {
+    super::scheduler::clock::Clock::shared().after(UNWATCHED_TICK_EVERY, move || {
+        let Some(open) = tick.guests.upgrade() else { return };
+        if !open.read().contains_key(&tick.handle) {
+            return;
+        }
+        drop(open);
+        let last = tick.viewer_ticked_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let watched = last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS;
+        if !watched && tick.kernel.send_guest_tick_pass(&tick.handle, &tick.host) == super::owners::GuestTickSent::GivenUp {
+            return;
+        }
+        arm_unwatched_tick(tick);
+    });
 }
 
 type OpenedProgram = (

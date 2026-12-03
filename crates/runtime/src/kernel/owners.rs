@@ -4072,7 +4072,7 @@ mod store_ask_frame_tests {
         let resume = YieldedTurn { continuation: kernel.host_turn(None).idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0, asked: None };
         pool.procs.lock().map.get_mut(&later).expect("the later mailbox").put(OwnerMessage::Continue(Box::new(resume)), false);
         assert_eq!(ranks(), [1, 0]);
-        assert_eq!(super::super::scheduler::pick::pick(ranks()), Some(1), "the mailbox the resume reached runs before the earlier one");
+        assert_eq!(super::super::scheduler::pick::pick(ranks().into_iter().zip(0u64..)), Some(1), "the mailbox the resume reached runs before the earlier one");
         pool.procs.lock().map.get_mut(&later).expect("the later mailbox").take(1);
         assert_eq!(ranks(), [1, 1]);
         let mut procs = pool.procs.lock();

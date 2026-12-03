@@ -5,7 +5,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::kernel::scheduler::pick::pick;
+use crate::kernel::scheduler::pick::{Queued, RunQueue as PickQueue};
 use super::wire::{CallSiteWire, FiredTick, Settled, IoReplyWire, NextWire, PendingRequestWire, ResolveProgressWire, ServerProgressWire};
 use crate::effects::response::RunTick;
 use crate::effects::executor::{ServiceHandler, SubstrateHandler};
@@ -124,12 +124,13 @@ impl Waiting {
 /// The work that cannot run yet, as processes ready to run, each under the ticket it answers with.
 #[derive(Default)]
 struct RunQueue {
-    ready: Vec<(u64, Waiting)>,
+    ready: PickQueue<(u64, Waiting)>,
 }
 
 impl RunQueue {
     fn push(&mut self, ticket: u64, work: Waiting) {
-        self.ready.push((ticket, work));
+        let rank = work.rank();
+        self.ready.push(Queued::new((ticket, work), rank));
     }
 
     /// Whether work for `process` waits: later work for it queues behind it.
@@ -140,9 +141,7 @@ impl RunQueue {
     /// The next to run by the one pick rule: the lowest rank, then the earliest arrival, among the work whose process is
     /// not `held`.
     fn take_next(&mut self, held: impl Fn(Option<&str>) -> bool) -> Option<(u64, Waiting)> {
-        let free: Vec<usize> = (0..self.ready.len()).filter(|at| !held(self.ready[*at].1.process())).collect();
-        let at = pick(free.iter().map(|at| self.ready[*at].1.rank()))?;
-        Some(self.ready.remove(free[at]))
+        self.ready.take_where(|(_, work)| !held(work.process())).map(|entry| entry.item)
     }
 
     fn retain(&mut self, keep: impl Fn(&Waiting) -> bool) {
@@ -441,6 +440,19 @@ impl EmbeddedServer {
             }
         }
         by_orbital
+    }
+
+    /// The one fact a host's clock needs (P-058 step 11 W7): how many milliseconds after monotonic `now_ms` the next
+    /// [`Self::tick_pass`] can run anything, the declared ticks and the armed deadlines alike; `None` while nothing is
+    /// due ever (no tick declared, or the clock paused with no deadline armed). A host sleeps until then.
+    pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        let clock = self.ticks.lock();
+        let ticks = clock.next_due_in_ms(now_ms);
+        let deadline = (!clock.is_paused())
+            .then(|| self.kernel.next_deadline_ms())
+            .flatten()
+            .map(|due| (due - self.kernel.clock_now()).max(0.0).ceil() as u64);
+        ticks.into_iter().chain(deadline).min()
     }
 
     /// Whether the program declares any tick: a host runs its timer only then.

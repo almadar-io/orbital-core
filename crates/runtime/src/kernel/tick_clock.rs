@@ -215,6 +215,29 @@ impl TickClock {
         }
     }
 
+    /// How many milliseconds after `now_ms` the next pass can fire a tick: 0 when one fires on every pass or has not yet
+    /// been captured by a pass, the rest of its phase for an interval, the rest of its once-a-second check for a cron;
+    /// `None` when paused or nothing is declared. A pass earlier than this fires nothing, so a host need not wake sooner.
+    pub fn next_due_in_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.paused {
+            return None;
+        }
+        self.entries
+            .iter()
+            .map(|entry| {
+                let left = |period: u64, accumulated: u64| match entry.last_ms {
+                    None => 0,
+                    Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
+                };
+                match &entry.schedule {
+                    Schedule::EveryPass => 0,
+                    Schedule::Interval { interval_ms, accumulated_ms } => left(*interval_ms, *accumulated_ms),
+                    Schedule::Cron { accumulated_ms, .. } => left(CRON_CHECK_INTERVAL_MS, *accumulated_ms),
+                }
+            })
+            .min()
+    }
+
     /// The `(trait, tick)` pairs due on this pass, in declaration order. `calendar` is read only
     /// when a cron tick reaches its once-a-second check.
     pub fn due(
@@ -367,6 +390,31 @@ mod tests {
             "phase restarted after the fire"
         );
         assert_eq!(names(c.due(1200, || cal(1, 0))), ["beat"]);
+    }
+
+    // P-058 step 11 W7, one clock: the clock names the next instant a pass can fire, so a host sleeps until then; a pass
+    // at that instant fires, and one before it does not.
+    #[test]
+    fn the_next_due_instant_is_when_the_next_pass_fires() {
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }, { "name": "slow", "interval": 1000, "effects": [] }]));
+        assert_eq!(c.next_due_in_ms(1000), Some(0), "an uncaptured tick asks for a pass now");
+        c.due(1000, || cal(1, 0));
+        assert_eq!(c.next_due_in_ms(1030), Some(70));
+        assert!(c.due(1099, || cal(1, 0)).is_empty(), "a pass before the named instant fires nothing");
+        assert_eq!(c.next_due_in_ms(1099), Some(1));
+        assert_eq!(names(c.due(1100, || cal(1, 0))), ["beat"]);
+        assert_eq!(c.next_due_in_ms(1100), Some(100));
+    }
+
+    // Control: a paused clock and a clock with only a frame tick: no instant, and every pass.
+    #[test]
+    fn control_a_paused_clock_names_no_instant_and_a_frame_tick_every_pass() {
+        let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [] }]));
+        c.pause();
+        assert_eq!(c.next_due_in_ms(0), None);
+        let frame = clock(json!([{ "name": "f", "interval": "frame", "effects": [] }]));
+        assert_eq!(frame.next_due_in_ms(5), Some(0));
+        assert_eq!(clock(json!([])).next_due_in_ms(5), None);
     }
 
     #[test]
