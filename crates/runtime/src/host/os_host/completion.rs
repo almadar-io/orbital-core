@@ -61,7 +61,7 @@ pub struct Completions {
     live: Mutex<HashMap<String, u64>>,
     next: std::sync::atomic::AtomicU64,
     /// Claimed completions still being delivered: open until their dispatch (and any call it starts) has run.
-    delivering: Mutex<HashMap<String, usize>>,
+    delivering: Mutex<HashMap<String, Vec<u64>>>,
 }
 
 impl Completions {
@@ -114,7 +114,8 @@ impl Completions {
 
     pub(crate) fn message(&self, key: &str, lease: u64, site: &CallSite, event: Value) -> bool {
         if !self.is_current(key, lease) { return false; }
-        if let Some(sink) = self.sink() { sink.message(site, key, event); }
+        self.delivering.lock().entry(key.to_string()).or_default().push(lease);
+        self.deliver_with(key, |sink| sink.message(site, key, event));
         true
     }
 
@@ -126,6 +127,17 @@ impl Completions {
         keys.sort();
         keys.dedup();
         keys
+    }
+
+    /// The lease the next call will hold: a call opened from now on holds this lease or a later one.
+    pub fn lease_mark(&self) -> u64 {
+        self.next.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a call opened at or after `mark` ([`Self::lease_mark`]) is still open or being delivered.
+    pub fn opened_since(&self, mark: u64) -> bool {
+        self.live.lock().values().any(|lease| *lease >= mark)
+            || self.delivering.lock().values().flatten().any(|lease| *lease >= mark)
     }
 
     /// The `denied` answers deferred work delivered.
@@ -170,11 +182,11 @@ impl Completions {
         }
         live.remove(key);
         let mut delivering = self.delivering.lock();
-        let count = delivering.entry(key.to_string()).or_default();
-        if *count > 0 {
-            tracing::debug!(key, delivering = *count, "completion:key-already-delivering");
+        let leases = delivering.entry(key.to_string()).or_default();
+        if !leases.is_empty() {
+            tracing::debug!(key, delivering = leases.len(), "completion:key-already-delivering");
         }
-        *count += 1;
+        leases.push(lease);
         true
     }
 
@@ -191,9 +203,11 @@ impl Completions {
             hand(sink.as_ref());
         }
         let mut delivering = self.delivering.lock();
-        if let Some(count) = delivering.get_mut(key) {
-            *count -= 1;
-            if *count == 0 {
+        if let Some(leases) = delivering.get_mut(key) {
+            if !leases.is_empty() {
+                leases.remove(0);
+            }
+            if leases.is_empty() {
                 delivering.remove(key);
             }
         }
@@ -2005,5 +2019,57 @@ mod tests {
         for seen in chain.seen_while_delivering.lock().iter() {
             assert!(!seen.is_empty(), "a completion in delivery is still an open call: {seen:?}");
         }
+    }
+
+    #[test]
+    fn a_stream_message_being_delivered_keeps_its_key_open_after_its_dispatch_closes_the_stream() {
+        // G-ORBITAL-CORE-157: an HTTP client closes its connection inside the read's dispatch, then answers.
+        struct Closer {
+            completions: std::sync::Weak<Completions>,
+            seen_after_close: Mutex<Vec<Vec<String>>>,
+        }
+        impl OsCompletionSink for Closer {
+            fn complete(&self, _: &CallSite, key: &str, _: Result<Value, OsError>) {
+                let completions = self.completions.upgrade().expect("completions");
+                completions.cancel(key);
+                self.seen_after_close.lock().push(completions.live_keys());
+            }
+        }
+        let completions = Arc::new(Completions::default());
+        let closer = Arc::new(Closer { completions: Arc::downgrade(&completions), seen_after_close: Mutex::new(Vec::new()) });
+        completions.set_sink(closer.clone());
+        let lease = completions.begin_lease("read").expect("read opens");
+        assert!(completions.message("read", lease, &site(Some("OK"), None), Value::Null));
+        assert_eq!(*closer.seen_after_close.lock(), vec![vec!["read".to_string()]], "the message's dispatch is still an open call");
+        assert!(completions.live_keys().is_empty(), "once its dispatch has run, the closed stream is no open call");
+        assert!(!completions.message("read", lease, &site(Some("OK"), None), Value::Null), "a closed stream takes no message");
+    }
+
+    #[test]
+    fn opened_since_counts_only_calls_opened_at_or_after_the_mark_until_their_delivery_has_run() {
+        struct Probe {
+            completions: std::sync::Weak<Completions>,
+            mark: u64,
+            seen: Mutex<Vec<bool>>,
+        }
+        impl OsCompletionSink for Probe {
+            fn complete(&self, _: &CallSite, _: &str, _: Result<Value, OsError>) {
+                let completions = self.completions.upgrade().expect("completions");
+                self.seen.lock().push(completions.opened_since(self.mark));
+            }
+        }
+        let completions = Arc::new(Completions::default());
+        assert!(completions.begin("before"));
+        let mark = completions.lease_mark();
+        let probe = Arc::new(Probe { completions: Arc::downgrade(&completions), mark, seen: Mutex::new(Vec::new()) });
+        completions.set_sink(probe.clone());
+        assert!(!completions.opened_since(mark), "a call open before the mark is not counted");
+        let lease = completions.begin_lease("after").expect("after opens");
+        assert!(completions.opened_since(mark), "a call opened after the mark is counted");
+        assert!(completions.claim_current("after", lease));
+        completions.deliver("after", &site(Some("OK"), None), Ok(exited(0.0)));
+        assert_eq!(*probe.seen.lock(), vec![true], "its delivery still counts while its dispatch runs");
+        assert!(!completions.opened_since(mark), "once delivered it is no longer open");
+        assert!(completions.is_live("before"), "the earlier call is untouched");
     }
 }
