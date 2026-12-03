@@ -274,14 +274,6 @@ impl RuntimeKernel {
         self.turn_here().dispatch_envelope(envelope)
     }
 
-    fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
-        self.turn_here().dispatch_envelope_uncontained(envelope)
-    }
-
-    fn envelope_listen_passes(&self, envelope: &Envelope) -> bool {
-        self.turn_here().envelope_listen_passes(envelope)
-    }
-
     fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
         tracing::error!(
             target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
@@ -299,14 +291,6 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_envelope(envelope)
     }
 
-    fn run_of_envelope(
-        &self,
-        event: String,
-        payload: Value,
-        admitted: super::envelope::Admitted,
-    ) -> DispatchRun {
-        self.turn_here().run_of_envelope(event, payload, admitted)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

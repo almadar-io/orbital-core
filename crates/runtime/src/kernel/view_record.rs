@@ -381,9 +381,6 @@ enum Cursor {
 }
 
 impl RuntimeKernel {
-    fn view_cursor(&self) -> Cursor {
-        self.turn_here().view_cursor()
-    }
 
     pub fn seal_frames(&self, response: &mut EventResponse, writes: Vec<(String, FrameWrite)>) {
         self.turn_here().seal_frames(response, writes)
@@ -415,10 +412,6 @@ impl RuntimeKernel {
         *self.view_records.epochs.boot.lock() = Some(boot);
     }
 
-    fn with_record<R>(&self, f: impl FnOnce(&str, &mut ViewRecord) -> R) -> Option<R> {
-        self.turn_here().with_record(f)
-    }
-
     pub fn frame_writes(
         &self,
         outcomes: &[(String, ProcessEventResult)],
@@ -426,14 +419,6 @@ impl RuntimeKernel {
         whole_frames: bool,
     ) -> Vec<(String, FrameWrite)> {
         self.turn_here().frame_writes(outcomes, entity_id, whole_frames)
-    }
-
-    fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, writes: &mut Vec<(String, FrameWrite)>) {
-        self.turn_here().push_state_writes(outcomes, boot, writes)
-    }
-
-    pub(super) fn keyed_row_gone(&self, trait_name: &str, row: &str) -> bool {
-        self.turn_here().keyed_row_gone(trait_name, row)
     }
 
     pub fn seal_outcomes(
@@ -1015,25 +1000,13 @@ impl RuntimeKernel {
         folded
     }
 
-    fn paint_client(&self, paint: &[(String, Paint)], here: &dyn Fn(&str, &str) -> bool) -> Vec<(String, FrameWrite)> {
-        self.turn_here().paint_client(paint, here)
-    }
-
     /// Whether this client owns the state of trait instance `instance`: only a server-run trait's is the host's (EXEC-DIST-4).
     fn state_owned_here(&self, instance: &str) -> bool {
         self.trait_dispatch_mode(state_instance_parts(instance).0) != Some(DispatchMode::PersistedAwaited)
     }
 
-    fn restate_client(&self, states: &[(String, String)]) {
-        self.turn_here().restate_client(states)
-    }
-
     pub fn note_moves(&self, outcomes: &[(String, ProcessEventResult)]) {
         self.turn_here().note_moves(outcomes)
-    }
-
-    pub(super) fn note_moved(&self, moves: Moved) {
-        self.turn_here().note_moved(moves)
     }
 
     /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
@@ -1069,10 +1042,6 @@ impl RuntimeKernel {
 
     pub fn drop_prediction(&self, flight: u64) {
         self.turn_here().drop_prediction(flight)
-    }
-
-    fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) {
-        self.turn_here().fold_predictions(message, flight)
     }
 
     pub fn confirmed_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {

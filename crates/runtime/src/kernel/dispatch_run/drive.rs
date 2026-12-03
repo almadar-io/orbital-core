@@ -10,13 +10,6 @@ impl RuntimeKernel {
         self.here_program()
     }
 
-    pub(in crate::kernel) fn run_here(
-        &self,
-        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
-    ) -> Result<DispatchOutcomes, KernelError> {
-        self.turn_here().run_here(start)
-    }
-
     pub(in crate::kernel) fn run_entry<R: Send + 'static>(
         &self,
         body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
@@ -44,41 +37,10 @@ impl RuntimeKernel {
         error.into_kernel()
     }
 
-    pub(crate) fn drive_resumable(
-        &self,
-        c: DispatchContinuation,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().drive_resumable(c)
-    }
-
-    fn drive_resumable_in(
-        &self,
-        c: DispatchContinuation,
-        child: bool,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().drive_resumable_in(c, child)
-    }
-
-
-    fn start_mount_children(&self, c: &mut DispatchContinuation) {
-        self.turn_here().start_mount_children(c)
-    }
-
-    fn start_seed_children(&self, c: &mut DispatchContinuation) {
-        self.turn_here().start_seed_children(c)
-    }
-
-    fn start_keyed_children(&self, c: &mut DispatchContinuation) -> Result<(), DispatchError> {
-        self.turn_here().start_keyed_children(c)
-    }
 
 
     fn runs_children(c: &DispatchContinuation) -> bool {
         c.store.is_none() && !c.children.is_empty()
-    }
-
-    fn finish_child(&self, c: &mut DispatchContinuation, id: u64, outcomes: DispatchOutcomes) {
-        self.turn_here().finish_child(c, id, outcomes)
     }
 
 
@@ -215,25 +177,8 @@ impl RuntimeKernel {
         }
     }
 
-    pub(crate) fn run_driver_pass(&self, pass: crate::kernel::store_park::DriverPass, runner: &dyn crate::kernel::owners::OwnerRunner) {
-        self.turn_here().run_driver_pass(pass, runner)
-    }
-
     pub(crate) fn finish_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, driven: Result<DispatchOutcomes, DispatchError>) {
         self.turn_here().finish_driver_pass(call, driven)
-    }
-
-    pub(crate) fn fail_driver_pass(&self, call: &crate::kernel::store_park::StoreCall, down: crate::kernel::call::Down) {
-        self.turn_here().fail_driver_pass(call, down)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn idle_continuation(&self) -> DispatchContinuation {
-        self.turn_here().idle_continuation()
-    }
-
-    pub(crate) fn seed_leg_for(&self, origin: String, ask: StoreAsk) -> Option<Box<StoreLeg>> {
-        self.turn_here().seed_leg_for(origin, ask)
     }
 
 
@@ -260,10 +205,6 @@ impl RuntimeKernel {
             .retain(|registered| registered.key != origin);
     }
 
-    pub(crate) fn store_driver_run(&self, ask: &StoreAsk) -> Result<DispatchContinuation, String> {
-        self.turn_here().store_driver_run(ask)
-    }
-
 
     /// A seed row the driver did not create is logged; a row already present (`duplicate-id`) is the seed's no-op.
     pub(super) fn report_seed(ask: &StoreAsk, answer: &IoAnswer) {
@@ -288,18 +229,6 @@ impl RuntimeKernel {
         crate::store_driver::failed_answer(&ask.request, message).unwrap_or_else(|| {
             IoAnswer::Wrote(Err(format!("store driver {}: not a row ask", ask.driver)))
         })
-    }
-
-    pub(crate) fn store_reply(&self, ask: &StoreAsk, outcomes: &DispatchOutcomes) -> IoAnswer {
-        self.turn_here().store_reply(ask, outcomes)
-    }
-
-    pub(crate) fn store_ended(&self, ask: &StoreAsk, ended: String) -> IoAnswer {
-        self.turn_here().store_ended(ask, ended)
-    }
-
-    pub(crate) fn end_store_frame(&self, key: &str) {
-        self.turn_here().end_store_frame(key)
     }
 
 

@@ -1594,9 +1594,6 @@ impl GuestSpec {
 }
 
 impl RuntimeKernel {
-    fn guest(&self, handle: &Value, op: &str) -> Result<GuestSession, AgentPortFailure> {
-        self.turn_here().guest(handle, op)
-    }
 
     fn may_spawn_guest(&self, op: &str) -> Result<OsGrants, AgentPortFailure> {
         self.turn_here().may_spawn_guest(op)
@@ -1633,18 +1630,6 @@ impl RuntimeKernel {
                 .map(Value::object),
             other => Ok(other.clone()),
         }
-    }
-
-    fn stamp_guest(&self, guest: &RuntimeKernel, hosted: bool) -> Option<super::dispatch_scope::DispatchStamp> {
-        self.turn_here().stamp_guest(guest, hosted)
-    }
-
-    pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        self.turn_here().open_guest(args)
-    }
-
-    fn open_client_guest(&self, program: &Value, options: Option<&ValueMap>) -> Result<Value, AgentPortFailure> {
-        self.turn_here().open_client_guest(program, options)
     }
 
     /// `program/dispatch` into a client-role guest: `"Trait.EVENT" payload` runs as the browser host's dispatch and
@@ -1770,14 +1755,6 @@ impl RuntimeKernel {
         Err(failure("program/dispatch: a client-role guest plans legs for a host topology, and this build carries no client host"))
     }
 
-    pub(super) fn lazy_guest_page(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        self.turn_here().lazy_guest_page(args)
-    }
-
-    pub(super) fn navigate_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        self.turn_here().navigate_guest(args)
-    }
-
     /// The kernel the open guest `handle` runs on, for a host or test that sends it messages of its own.
     pub fn guest_kernel(&self, handle: &str) -> Option<Arc<RuntimeKernel>> {
         self.guests.read().get(handle).map(|session| Arc::clone(&session.kernel))
@@ -1785,70 +1762,6 @@ impl RuntimeKernel {
 
     pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
         self.turn_here().guest_tick_pass(handle)
-    }
-
-    pub(super) fn close_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        self.turn_here().close_guest(args)
-    }
-
-    pub(super) fn dispatch_guest(
-        &self,
-        args: &[Value],
-        handle: &Value,
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().dispatch_guest(args, handle)
-    }
-
-    fn plain_leg(&self, session: &GuestSession, args: &[Value], options: &ValueMap) -> Result<Value, AgentPortFailure> {
-        self.turn_here().plain_leg(session, args, options)
-    }
-
-    fn answer_guest_ask(
-        &self,
-        session: &GuestSession,
-        handle: &Value,
-        form: &ValueMap,
-        args: &[Value],
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().answer_guest_ask(session, handle, form, args)
-    }
-
-    fn run_in_guest(
-        &self,
-        session: &GuestSession,
-        handle: &Value,
-        targets: Vec<String>,
-        event: &str,
-        payload: Value,
-        row: Option<String>,
-        leg: Option<Value>,
-        args: &[Value],
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().run_in_guest(session, handle, targets, event, payload, row, leg, args)
-    }
-
-    pub(super) fn tick_guest(&self, args: &[Value], handle: &Value) -> Result<Value, AgentPortFailure> {
-        self.turn_here().tick_guest(args, handle)
-    }
-
-    fn traits_handling(&self, event: &str) -> Vec<String> {
-        self.turn_here().traits_handling(event)
-    }
-
-    pub(super) fn mounted_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
-        self.turn_here().mounted_of_guest(handle)
-    }
-
-    pub(super) fn program_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
-        self.turn_here().program_of_guest(handle)
-    }
-
-    pub(super) fn inputs_of_guest(
-        &self,
-        args: &[Value],
-        handle: &Value,
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().inputs_of_guest(args, handle)
     }
 
     /// The opener may read this guest's declared values, and the guest has a host to read them from.
@@ -1869,31 +1782,6 @@ impl RuntimeKernel {
             .ok_or_else(|| failure("program/inputs: this guest has no host to hold them"))
     }
 
-    fn with_guest_credentials(
-        &self,
-        answer: Value,
-        session: &GuestSession,
-        asked: &Value,
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().with_guest_credentials(answer, session, asked)
-    }
-
-    fn with_guest_denials(
-        &self,
-        answer: Value,
-        session: &GuestSession,
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().with_guest_denials(answer, session)
-    }
-
-    fn with_guest_environment(
-        &self,
-        answer: Value,
-        session: &GuestSession,
-        asked: &Value,
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().with_guest_environment(answer, session, asked)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

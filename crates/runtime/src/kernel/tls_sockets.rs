@@ -657,27 +657,6 @@ fn driver_answer(answer: Option<IoAnswer>) -> DriverAnswer {
 }
 
 impl RuntimeKernel {
-    pub(super) fn tls_os(
-        &self,
-        op: OsOp,
-        args: &[Value],
-        key: Option<&str>,
-        principal: Option<&str>,
-        orbital: Option<&str>,
-    ) -> Option<Result<Value, OsError>> {
-        self.turn_here().tls_os(op, args, key, principal, orbital)
-    }
-
-    fn tls_handshake(
-        &self,
-        op: OsOp,
-        args: &[Value],
-        key: Option<&str>,
-        principal: Option<&str>,
-        orbital: Option<&str>,
-    ) -> Result<Value, OsError> {
-        self.turn_here().tls_handshake(op, args, key, principal, orbital)
-    }
 
     fn handshake_of(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<HandshakeRun, OsError> {
         let (connect, spec) = match op {
@@ -695,17 +674,6 @@ impl RuntimeKernel {
         let (grants, _) = self.grants.os_grants.read().for_orbital(orbital).resolve_anchors(&self.grants.os_anchors.read());
         let spec = parse_spec(op, spec, &grants)?;
         Ok(HandshakeRun { op, connect, spec: Some(spec), stream: None, outcome: None })
-    }
-
-    fn socket_call(
-        &self,
-        op: OsOp,
-        args: &[Value],
-        key: Option<&str>,
-        principal: Option<&str>,
-        orbital: Option<&str>,
-    ) -> Result<Value, OsError> {
-        self.turn_here().socket_call(op, args, key, principal, orbital)
     }
 
     /// The socket leg for the step's one pending request, when it is a socket call.
@@ -962,10 +930,6 @@ impl RuntimeKernel {
             Some(conn) => conn.refusal(traffic, None).map(|error| error.kind),
             None => Some(OsErrorKind::Closed),
         }
-    }
-
-    pub(super) fn end_socket_holder_row(&self, trait_name: &str, row: &str) {
-        self.turn_here().end_socket_holder_row(trait_name, row)
     }
 
     /// The program cancelled `keys` (program keys of this step's owner): a socket operation parked under one ends.

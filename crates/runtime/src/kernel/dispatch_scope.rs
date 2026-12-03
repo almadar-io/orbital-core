@@ -54,17 +54,6 @@ impl RuntimeKernel {
         self.turn_here().session_key()
     }
 
-    pub(super) fn composed_of(&self, trait_name: &str) -> Option<Value> {
-        self.turn_here().composed_of(trait_name)
-    }
-
-    pub(super) fn has_composed(&self, trait_name: &str) -> bool {
-        self.turn_here().has_composed(trait_name)
-    }
-
-    pub(super) fn set_composed(&self, trait_name: &str, payload: Option<Value>) {
-        self.turn_here().set_composed(trait_name, payload)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

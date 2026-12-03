@@ -124,34 +124,10 @@ impl RuntimeKernel {
         }
     }
 
-    pub(super) fn held_dispatch(&self) -> Option<u64> {
-        self.turn_here().held_dispatch()
-    }
-
     /// The origins every unit running on this kernel holds now, whichever thread runs it.
     #[cfg(test)]
     pub(super) fn held_dispatches(&self) -> Vec<u64> {
         self.step.scratches.all().iter().filter_map(|scratch| scratch.held_origin.read().as_ref().map(|origin| origin.seq)).collect()
-    }
-
-    pub(super) fn hold_origin(&self, origin: &mut Origin) {
-        self.turn_here().hold_origin(origin)
-    }
-
-    pub(super) fn release_origin(&self, origin: &mut Origin, committed_from: u32, committed: bool) {
-        self.turn_here().release_origin(origin, committed_from, committed)
-    }
-
-    pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
-        self.turn_here().key_refusal(trait_name, event)
-    }
-
-    pub(super) fn refusal_of(&self, trait_name: &str, event: &str, reason: DeliverRefusalKind) -> DeliveryRefused {
-        self.turn_here().refusal_of(trait_name, event, reason)
-    }
-
-    pub(super) fn queue_refusal(&self, source: &BusEventSource, emitter: &str, refused: &DeliveryRefused, out: &mut Vec<CascadeItem>) {
-        self.turn_here().queue_refusal(source, emitter, refused, out)
     }
 
     /// The last keyed delivery this kernel refused, taken: `{ code, trait, event }`, the refusal's reason and where it was
@@ -165,29 +141,6 @@ impl RuntimeKernel {
         Some(Value::object(issue))
     }
 
-    pub(super) fn deliver_remote_seed(&self, trait_name: &str, event: &str, payload: &Value) -> Option<String> {
-        self.turn_here().deliver_remote_seed(trait_name, event, payload)
-    }
-
-    pub(super) fn deliver_remote_emits(
-        &self,
-        trait_name: &str,
-        follow_on: bool,
-        results: &mut [EffectResult],
-    ) -> Option<String> {
-        self.turn_here().deliver_remote_emits(trait_name, follow_on, results)
-    }
-
-    pub(super) fn refusal_followups(
-        &self,
-        trait_name: &str,
-        source: &BusEventSource,
-        result: &ProcessEventResult,
-        fanned: &mut Vec<CascadeItem>,
-    ) {
-        self.turn_here().refusal_followups(trait_name, source, result, fanned)
-    }
-
     fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
         self.registry.schemas.read().values().find_map(|schema| {
             schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {
@@ -199,9 +152,6 @@ impl RuntimeKernel {
         })
     }
 
-    pub(super) fn admit_envelope(&self, envelope: &Envelope) -> Result<Admitted, EnvelopeVerdict> {
-        self.turn_here().admit_envelope(envelope)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

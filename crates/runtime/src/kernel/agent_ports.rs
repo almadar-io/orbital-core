@@ -97,22 +97,6 @@ impl RuntimeKernel {
         out
     }
 
-    pub(super) fn caller_position(&self) -> (Option<String>, String) {
-        self.turn_here().caller_position()
-    }
-
-    pub(super) fn run_agent_port(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
-        self.turn_here().run_agent_port(effect, ctx)
-    }
-
-    pub(super) fn with_runtime_reads(
-        &self,
-        reflection: Value,
-        args: &[Value],
-    ) -> Result<Value, AgentPortFailure> {
-        self.turn_here().with_runtime_reads(reflection, args)
-    }
-
     /// `program/inputs { stats }`'s `traits`: every trait holding an instance, by name, with its instance count, the
     /// sessions they are held under, the entities they key and how many sit in each state, so a count that keeps climbing
     /// names its trait and where its instances stopped.
@@ -159,10 +143,6 @@ impl RuntimeKernel {
                 Some(Value::object(row))
             })
             .collect()
-    }
-
-    fn running_program(&self) -> Result<Value, String> {
-        self.turn_here().running_program()
     }
 
     fn run_read_named(
@@ -216,9 +196,6 @@ impl RuntimeKernel {
         }
     }
 
-    fn run_dispatch(&self, effect: &Effect, args: &[Value]) -> EffectResult {
-        self.turn_here().run_dispatch(effect, args)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

@@ -439,10 +439,6 @@ impl RuntimeKernel {
         true
     }
 
-    pub(super) fn end_session_by_message(&self, session: &str) -> bool {
-        self.turn_here().end_session_by_message(session)
-    }
-
     pub(super) fn end_session_in_turn(&self, session: &str) {
         self.bind_session_ends();
         let owner = self.viewer_owner(session);

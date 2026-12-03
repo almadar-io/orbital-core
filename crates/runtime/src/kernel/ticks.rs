@@ -79,16 +79,6 @@ impl RuntimeKernel {
         self.turn_here().process_tick(trait_name, entity_id, tick_name)
     }
 
-    pub(super) fn tick_context(
-        &self,
-        trait_def: &TraitDefinition,
-        current_state: &str,
-        entity_id: &str,
-        now: f64,
-    ) -> Result<(orbital_core_eval::evaluator::BindingContext, SharedEntity), Fault> {
-        self.turn_here().tick_context(trait_def, current_state, entity_id, now)
-    }
-
     /// Whether a deadline tick's `at` names an instant at or before `now` (EXEC-TICK-9); null or a value that is no
     /// instant leaves the row unarmed.
     pub(super) fn instant_reached(
@@ -126,39 +116,6 @@ impl RuntimeKernel {
         }
     }
 
-    pub(super) fn process_tick_in_turn(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-    ) -> Result<ProcessEventResult, KernelError> {
-        self.turn_here().process_tick_in_turn(trait_name, entity_id, tick_name)
-    }
-
-    fn process_tick_admitted(&self, trait_name: &str, entity_id: Option<&str>, tick_name: &str) -> Result<ProcessEventResult, KernelError> {
-        self.turn_here().process_tick_admitted(trait_name, entity_id, tick_name)
-    }
-
-    pub(super) fn process_tick_in_dispatch(
-        &self,
-        trait_name: &str,
-        entity_id: &str,
-        state_entity: &str,
-        tick_name: &str,
-    ) -> Result<ProcessEventResult, Fault> {
-        self.turn_here().process_tick_in_dispatch(trait_name, entity_id, state_entity, tick_name)
-    }
-
-    fn process_tick_unmetered(
-        &self,
-        trait_name: &str,
-        entity_id: &str,
-        state_entity: &str,
-        tick_name: &str,
-    ) -> Result<ProcessEventResult, Fault> {
-        self.turn_here().process_tick_unmetered(trait_name, entity_id, state_entity, tick_name)
-    }
-
     pub fn dispatch_tick(
         &self,
         orbital: &str,
@@ -191,26 +148,6 @@ impl RuntimeKernel {
         self.turn_here().dispatch_tick_own(trait_name, entity_id, tick_name, client_id)
     }
 
-    fn dispatch_tick_own_uncontained(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        client_id: Option<&str>,
-    ) -> Result<TickDispatch, KernelError> {
-        self.turn_here().dispatch_tick_own_uncontained(trait_name, entity_id, tick_name, client_id)
-    }
-
-    fn dispatch_tick_own_in_turn(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        client_id: Option<&str>,
-    ) -> Result<TickDispatch, KernelError> {
-        self.turn_here().dispatch_tick_own_in_turn(trait_name, entity_id, tick_name, client_id)
-    }
-
     pub fn dispatch_tick_emits(
         &self,
         orbital: &str,
@@ -223,29 +160,6 @@ impl RuntimeKernel {
         self.turn_here().dispatch_tick_emits(orbital, trait_name, entity_id, tick_name, client_id, outcome)
     }
 
-    fn dispatch_tick_emits_uncontained(
-        &self,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        client_id: Option<&str>,
-        outcome: &ProcessEventResult,
-    ) -> Result<Vec<TickEmit>, KernelError> {
-        self.turn_here().dispatch_tick_emits_uncontained(orbital, trait_name, entity_id, tick_name, client_id, outcome)
-    }
-
-    fn begin_tick_emit(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        new_state: &str,
-        emitted: &str,
-        payload: &Value,
-    ) -> Result<TickEmitBegun, KernelError> {
-        self.turn_here().begin_tick_emit(trait_name, entity_id, tick_name, new_state, emitted, payload)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

@@ -13,56 +13,12 @@ impl RuntimeKernel {
         self.turn_here().mount_traits(traits)
     }
 
-    fn with_session_mount<R>(&self, f: impl FnOnce(&mut SessionMount) -> R) -> R {
-        self.turn_here().with_session_mount(f)
-    }
-
-    pub(super) fn mount_holds(&self, item: &CascadeItem) -> bool {
-        self.turn_here().mount_holds(item)
-    }
-
-    pub(super) fn hold_for_mount(&self, item: CascadeItem) -> Option<CascadeItem> {
-        self.turn_here().hold_for_mount(item)
-    }
-
-    pub(super) fn sync_mount(&self, awaiting: HashSet<String>, lifecycle_targets: &[&str]) -> Vec<CascadeItem> {
-        self.turn_here().sync_mount(awaiting, lifecycle_targets)
-    }
-
-    pub(super) fn release_mount_after(&self, trait_name: &str, row: &str, event: &str) -> Vec<CascadeItem> {
-        self.turn_here().release_mount_after(trait_name, row, event)
-    }
-
-    pub(super) fn mount_awaits(&self, trait_name: &str) -> bool {
-        self.turn_here().mount_awaits(trait_name)
-    }
-
     pub(super) fn mount_awaiting(&self) -> Vec<String> {
         self.turn_here().mount_awaiting()
     }
 
-    pub(super) fn mount_holds_row(&self, trait_name: &str, row: &str) -> bool {
-        self.turn_here().mount_holds_row(trait_name, row)
-    }
-
-    pub(super) fn start_from_initial(&self, traits: &[String]) {
-        self.turn_here().start_from_initial(traits)
-    }
-
-    pub(super) fn with_render_viewer<R: Default>(&self, f: impl FnOnce(&Process) -> R) -> R {
-        self.turn_here().with_render_viewer(f)
-    }
-
     pub fn seeded_past_lifecycle(&self, trait_name: &str) {
         self.turn_here().seeded_past_lifecycle(trait_name)
-    }
-
-    fn awaiting_lifecycle<I, S>(&self, traits: I) -> Vec<String>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.turn_here().awaiting_lifecycle(traits)
     }
 
     pub fn remount_traits<I, S>(&self, traits: I)
@@ -118,10 +74,6 @@ impl RuntimeKernel {
             .cloned()
             .for_each(add);
         Ok(found)
-    }
-
-    pub(super) fn with_declared(&self, op: orbital_core_base::credential_admin::CredentialAdminOp, reply: Value) -> Result<Value, String> {
-        self.turn_here().with_declared(op, reply)
     }
 
     /// Name the program whose credentials this kernel's credential effects manage beside its own (an integrations

@@ -23,24 +23,8 @@ impl RuntimeKernel {
         self.records.locale(&table_key(session.map(|session| &**session))?)
     }
 
-    pub(super) fn mirrored_locale(&self) -> Option<FrameLocale> {
-        self.turn_here().mirrored_locale()
-    }
-
-    pub(super) fn mirror_locale(&self, locale: &FrameLocale) {
-        self.turn_here().mirror_locale(locale)
-    }
-
-    pub(super) fn exec_locale(&self, effect: &Effect, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
-        self.turn_here().exec_locale(effect, ctx, effect_results)
-    }
-
     pub fn seed_cached_locale(&self, code: &str) -> bool {
         self.turn_here().seed_cached_locale(code)
-    }
-
-    pub(super) fn settle_locale(&self, committed: bool) {
-        self.turn_here().settle_locale(committed)
     }
 
     fn locale_set(&self, args: &[Value]) -> Result<String, (&'static str, String)> {

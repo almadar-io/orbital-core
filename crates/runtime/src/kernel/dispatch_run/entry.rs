@@ -154,30 +154,6 @@ impl RuntimeKernel {
         self.turn_here().dispatch_continuing(trait_name, entity_id, event_name, payload, delivery, log)
     }
 
-    pub(super) fn dispatch_entered(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_entered(trait_name, entity_id, event_name, payload, delivery, log)
-    }
-
-    fn dispatch_entered_uncontained(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_entered_uncontained(trait_name, entity_id, event_name, payload, delivery, log)
-    }
-
     pub(crate) fn dispatch_program(
         &self,
         trait_name: &str,
@@ -185,15 +161,6 @@ impl RuntimeKernel {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         self.turn_here().dispatch_program(trait_name, event_name, payload)
-    }
-
-    fn dispatch_program_uncontained(
-        &self,
-        trait_name: &str,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_program_uncontained(trait_name, event_name, payload)
     }
 
     pub(crate) fn start_dispatch_program(
@@ -230,16 +197,6 @@ impl RuntimeKernel {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         self.turn_here().dispatch_each(traits, entity_id, event_name, payload)
-    }
-
-    fn dispatch_each_uncontained(
-        &self,
-        traits: &[String],
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_each_uncontained(traits, entity_id, event_name, payload)
     }
 
     pub fn start_dispatch_each(
@@ -307,33 +264,6 @@ impl RuntimeKernel {
         self.turn_here().dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload)
     }
 
-    fn dispatch_route_mount_uncontained(
-        &self,
-        route: Option<&str>,
-        crumb: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_route_mount_uncontained(route, crumb, seeds, entity_id, payload)
-    }
-
-    pub(crate) fn announce_browser_run_mount(
-        &self,
-        route: &str,
-        crumb: Option<&str>,
-    ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
-        self.turn_here().announce_browser_run_mount(route, crumb)
-    }
-
-    fn announce_browser_run_mount_uncontained(
-        &self,
-        route: &str,
-        crumb: Option<&str>,
-    ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
-        self.turn_here().announce_browser_run_mount_uncontained(route, crumb)
-    }
-
     pub fn start_dispatch(
         &self,
         trait_name: &str,
@@ -344,19 +274,6 @@ impl RuntimeKernel {
         log: Option<&DispatchLog>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.turn_here().start_dispatch(trait_name, entity_id, event_name, payload, delivery, log)
-    }
-
-    pub(crate) fn start_dispatch_as(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-        program_step: bool,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step)
     }
 
     pub fn start_dispatch_mount(
@@ -447,17 +364,6 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_announce(deliveries, entity_id)
     }
 
-    fn run_of_route_mount(
-        &self,
-        route: Option<&str>,
-        crumb: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<DispatchRun, KernelError> {
-        self.turn_here().run_of_route_mount(route, crumb, seeds, entity_id, payload)
-    }
-
     pub fn resume(
         &self,
         continuation: DispatchContinuation,
@@ -466,26 +372,11 @@ impl RuntimeKernel {
         self.turn_of(&continuation.run.context).resume(continuation, replies)
     }
 
-    fn resume_uncontained(
-        &self,
-        continuation: DispatchContinuation,
-        replies: Vec<IoReply>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().resume_uncontained(continuation, replies)
-    }
-
     pub(super) fn drive_entry(
         &self,
         continuation: DispatchContinuation,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.turn_here().drive_entry(continuation)
-    }
-
-    fn drive_entry_uncontained(
-        &self,
-        continuation: DispatchContinuation,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().drive_entry_uncontained(continuation)
     }
 
     /// The run of `parked` that made the store ask it waits on: itself, or the first child that did.
@@ -498,10 +389,6 @@ impl RuntimeKernel {
             }
         }
         asking
-    }
-
-    fn end_asking_frame(&self, parked: &DispatchContinuation) {
-        self.turn_here().end_asking_frame(parked)
     }
 
     /// The edge a dispatch nested in place on the program's kernel would wait on: the asking step and the store call.
@@ -562,28 +449,12 @@ impl RuntimeKernel {
         }
     }
 
-    pub(in crate::kernel) fn program_session_step(&self, trait_name: &str) -> (bool, bool) {
-        self.turn_here().program_session_step(trait_name)
-    }
-
     /// EXEC-FIELD-2: a step of a trait only the server's own request endpoints mount is the program acting, in whatever
     /// session it runs; a `boot` trait keeps EXEC-FIELD-3.
     pub(in crate::kernel) fn endpoint_step(&self, trait_name: &str) -> bool {
         !self.effect_executor.environment().is_client()
             && !self.program_wide(trait_name)
             && self.registry.server_endpoint_traits.read().contains(trait_name)
-    }
-
-    pub(super) fn run_of_dispatch(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> DispatchRun {
-        self.turn_here().run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log)
     }
 
     pub fn start_dispatch_tick(
@@ -593,23 +464,6 @@ impl RuntimeKernel {
         tick_name: &str,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.turn_here().start_dispatch_tick(trait_name, entity_id, tick_name)
-    }
-
-    fn start_dispatch_tick_uncontained(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_tick_uncontained(trait_name, entity_id, tick_name)
-    }
-
-    pub(crate) fn start_crossing(&self, sent: super::owners::SentUnit) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_crossing(sent)
-    }
-
-    pub(crate) fn start_tick_rows(&self, trait_name: &str, tick_name: &str, rows: &[(String, String)]) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_tick_rows(trait_name, tick_name, rows)
     }
 
     /// One step's firing of `tick_name` on `row` (the singleton for none): its state on the row for a keyed trait and
@@ -672,31 +526,6 @@ impl RuntimeKernel {
         self.turn_here().step_self_run(trait_name, row, event_name, payload, tick)
     }
 
-    pub(super) fn run_of_each(
-        &self,
-        traits: &[String],
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> DispatchRun {
-        self.turn_here().run_of_each(traits, entity_id, event_name, payload, delivery, log)
-    }
-
-    fn declare_boot_mount(&self, route: Option<&str>, seeds: &[MountSeed], payload: &Value) {
-        self.turn_here().declare_boot_mount(route, seeds, payload)
-    }
-
-    pub(super) fn run_of_mount(
-        &self,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> DispatchRun {
-        self.turn_here().run_of_mount(seeds, entity_id, payload)
-    }
-
     pub(super) fn run_of(&self, plans: Vec<SeedPlan>) -> DispatchRun {
         self.turn_here().run_of(plans)
     }
@@ -707,9 +536,6 @@ impl RuntimeKernel {
         ((observer.enabled)() && (observer.cost)()).then(crate::kernel::CostScope::enter)
     }
 
-    pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {
-        self.turn_here().observe_dispatch(run, error)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

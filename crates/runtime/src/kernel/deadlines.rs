@@ -21,20 +21,6 @@ impl Deadlines {
 }
 
 impl RuntimeKernel {
-    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
-        self.turn_here().rearm_deadlines(outcomes)
-    }
-
-    fn row_deadline(
-        &self,
-        def: &TraitDefinition,
-        tick: &orbital_core_base::schema::types::TickDefinition,
-        state_entity: &str,
-        entity_id: &str,
-        now: f64,
-    ) -> Option<f64> {
-        self.turn_here().row_deadline(def, tick, state_entity, entity_id, now)
-    }
 
     pub(super) fn fired_rows(&self) -> usize {
         self.records.fired_rows()

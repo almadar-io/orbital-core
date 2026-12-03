@@ -24,21 +24,9 @@ impl RuntimeKernel {
         self.turn_here().session_theme()
     }
 
-    fn run_theme(&self) -> Option<Arc<str>> {
-        self.turn_here().run_theme()
-    }
-
     /// `session`'s bound theme key as the table holds it now; `None` is the program session.
     pub(super) fn live_theme(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
         self.records.theme(&table_key(session.map(|session| &**session))?)
-    }
-
-    pub(super) fn mirrored_theme(&self) -> Option<FrameTheme> {
-        self.turn_here().mirrored_theme()
-    }
-
-    pub(super) fn mirror_theme(&self, theme: &FrameTheme) {
-        self.turn_here().mirror_theme(theme)
     }
 
     /// The theme keys the registered programs declare: each app's `theme` and `themes`, and each orbital's own
@@ -66,25 +54,6 @@ impl RuntimeKernel {
         self.turn_here().session_resolved_theme()
     }
 
-    pub(super) fn exec_theme(&self, effect: &Effect, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
-        self.turn_here().exec_theme(effect, ctx, effect_results)
-    }
-
-    pub(super) fn settle_theme(&self, committed: bool) {
-        self.turn_here().settle_theme(committed)
-    }
-
-    fn stage_theme(&self, key: Option<Arc<str>>) -> Result<(), Refused> {
-        self.turn_here().stage_theme(key)
-    }
-
-    fn theme_set(&self, args: &[Value]) -> Result<String, Refused> {
-        self.turn_here().theme_set(args)
-    }
-
-    fn theme_clear(&self, args: &[Value]) -> Result<String, Refused> {
-        self.turn_here().theme_clear(args)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

@@ -147,28 +147,6 @@ impl RuntimeKernel {
         server
     }
 
-    pub(super) fn mounts_of(
-        &self,
-        keep: impl Fn(&orbital_core_base::schema::types::PageDefinition) -> bool,
-    ) -> Vec<crate::effects::response::MountSeed> {
-        self.turn_here().mounts_of(keep)
-    }
-
-    fn mount_state_of(&self, trait_name: &str) -> Option<String> {
-        self.turn_here().mount_state_of(trait_name)
-    }
-
-    fn awaits_composer(&self, trait_name: &str) -> bool {
-        self.turn_here().awaits_composer(trait_name)
-    }
-
-    pub(super) fn lifecycle_event_of(
-        &self,
-        trait_name: &str,
-    ) -> Option<crate::effects::response::LifecycleEvent> {
-        self.turn_here().lifecycle_event_of(trait_name)
-    }
-
     pub fn boot_mounts(
         &self,
         side: orbital_core_base::protocols::ProtocolSide,
@@ -182,10 +160,6 @@ impl RuntimeKernel {
 
     fn route_mount_targets(&self, route: &str, crumb: Option<&str>) -> Result<(Option<String>, VecDeque<CascadeItem>), KernelError> {
         self.turn_here().route_mount_targets(route, crumb)
-    }
-
-    pub(super) fn route_mount_announcement(&self, route: &str, crumb: Option<&str>) -> Result<Option<(String, Value)>, KernelError> {
-        self.turn_here().route_mount_announcement(route, crumb)
     }
 
     /// The first trait a host runs that listens for `route`'s `$MOUNT` (EXEC-SEED-7): a listener a browser does not run, so
@@ -202,10 +176,6 @@ impl RuntimeKernel {
 
     pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
         self.turn_here().route_mounts(route_path)
-    }
-
-    pub(super) fn mounts_of_pattern(&self, pattern: &str) -> Vec<crate::effects::response::MountSeed> {
-        self.turn_here().mounts_of_pattern(pattern)
     }
 
     /// The entity a registered trait is bound to.

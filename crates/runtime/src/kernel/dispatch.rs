@@ -55,14 +55,6 @@ impl RuntimeKernel {
         Ok((self.machine.clone(), trait_def))
     }
 
-    pub(super) fn step_context(&self, facts: StepFacts) -> BindingContext {
-        self.turn_here().step_context(facts)
-    }
-
-    pub(super) fn step_facts(&self, trait_def: &TraitDefinition, state: &str, payload: Value, user: &Value, now: f64) -> StepFacts {
-        self.turn_here().step_facts(trait_def, state, payload, user, now)
-    }
-
     pub fn process_event(
         &self,
         trait_name: &str,
@@ -71,66 +63,6 @@ impl RuntimeKernel {
         payload: Value,
     ) -> Result<ProcessEventResult, KernelError> {
         self.turn_here().process_event(trait_name, entity_id, event_name, payload)
-    }
-
-    fn process_event_uncontained(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<ProcessEventResult, KernelError> {
-        self.turn_here().process_event_uncontained(trait_name, entity_id, event_name, payload)
-    }
-
-    fn process_event_in_turn(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<ProcessEventResult, KernelError> {
-        self.turn_here().process_event_in_turn(trait_name, entity_id, event_name, payload)
-    }
-
-    pub(super) fn process_event_in_dispatch(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Arc<Value>,
-        view: Option<&DispatchView>,
-        follow_on: bool,
-    ) -> Result<ProcessEventResult, Fault> {
-        self.turn_here().process_event_in_dispatch(trait_name, entity_id, event_name, payload, view, follow_on)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn process_event_composed(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Arc<Value>,
-        view: Option<&DispatchView>,
-        follow_on: bool,
-        callsite: Option<&Value>,
-    ) -> Result<ProcessEventResult, Fault> {
-        self.turn_here().process_event_composed(trait_name, entity_id, event_name, payload, view, follow_on, callsite)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn process_event_unmetered(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Arc<Value>,
-        view: Option<&DispatchView>,
-        follow_on: bool,
-        callsite: Option<&Value>,
-    ) -> Result<ProcessEventResult, Fault> {
-        self.turn_here().process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite)
     }
 
     /// The refusal text when `payload` does not satisfy the `payloadSchema` any of `targets` (trait, the event it

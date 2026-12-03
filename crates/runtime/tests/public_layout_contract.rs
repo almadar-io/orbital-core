@@ -385,7 +385,7 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
                 assert!(awaits < 8, "the resolve does not settle");
                 if requests.is_empty() {
                     let (landed, wait) = std::sync::mpsc::channel();
-                    continuation.when_reply_ready(Box::new(move || drop(landed.send(()))));
+                    continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
                     wait.recv().unwrap();
                 }
                 progress = server

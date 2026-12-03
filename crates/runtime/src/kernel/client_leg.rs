@@ -36,42 +36,6 @@ impl RuntimeKernel {
         self.turn_here().dispatch_with_server_leg(orbital, trait_name, entity_id, event, payload, client_id)
     }
 
-    fn dispatch_with_server_leg_uncontained(
-        &self,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event: &str,
-        payload: Value,
-        client_id: Option<&str>,
-    ) -> Result<ClientDispatch, KernelError> {
-        self.turn_here().dispatch_with_server_leg_uncontained(orbital, trait_name, entity_id, event, payload, client_id)
-    }
-
-    pub(crate) fn run_client_dispatch_through(&self, begun: &ClientDispatchBegun, kernel_trait: &str) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().run_client_dispatch_through(begun, kernel_trait)
-    }
-
-    pub(crate) fn begin_client_dispatch(
-        &self,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event: &str,
-        payload: Value,
-        client_id: Option<&str>,
-    ) -> Result<ClientDispatchBegun, KernelError> {
-        self.turn_here().begin_client_dispatch(orbital, trait_name, entity_id, event, payload, client_id)
-    }
-
-    pub(crate) fn run_client_dispatch(&self, begun: &ClientDispatchBegun) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().run_client_dispatch(begun)
-    }
-
-    pub(crate) fn finish_begun_client_dispatch(&self, begun: ClientDispatchBegun, outcomes: &[(String, ProcessEventResult)]) -> ClientDispatch {
-        self.turn_here().finish_begun_client_dispatch(begun, outcomes)
-    }
-
     pub fn announce_with_server_leg(
         &self,
         route: &str,
@@ -79,10 +43,6 @@ impl RuntimeKernel {
         client_id: Option<&str>,
     ) -> Result<Option<ClientDispatch>, KernelError> {
         self.turn_here().announce_with_server_leg(route, crumb, client_id)
-    }
-
-    pub(super) fn finish_client_dispatch(&self, seed: LegSeed<'_>) -> ClientDispatch {
-        self.turn_here().finish_client_dispatch(seed)
     }
 
     /// The server-backed traits of the client's mount still awaiting their lifecycle event, as the
@@ -123,25 +83,6 @@ impl RuntimeKernel {
             })
     }
 
-    fn unheard_deliveries(
-        &self,
-        trait_name: &str,
-        result: &ProcessEventResult,
-        outcomes: &[(String, ProcessEventResult)],
-    ) -> Vec<UnheardDelivery> {
-        self.turn_here().unheard_deliveries(trait_name, result, outcomes)
-    }
-
-    fn unheard_leg(
-        &self,
-        emitter: &str,
-        unheard: UnheardDelivery,
-        entity_id: Option<&str>,
-        client_id: Option<&str>,
-    ) -> EventRequest {
-        self.turn_here().unheard_leg(emitter, unheard, entity_id, client_id)
-    }
-
     pub fn fold_follow_on_legs(
         &self,
         outcomes: &[(String, ProcessEventResult)],
@@ -150,16 +91,6 @@ impl RuntimeKernel {
         host_left: &[String],
     ) -> Result<Vec<EventRequest>, KernelError> {
         self.turn_here().fold_follow_on_legs(outcomes, client_id, pushed, host_left)
-    }
-
-    fn fold_follow_on_legs_in_turn(
-        &self,
-        outcomes: &[(String, ProcessEventResult)],
-        client_id: Option<&str>,
-        pushed: bool,
-        host_left: &[String],
-    ) -> Result<Vec<EventRequest>, KernelError> {
-        self.turn_here().fold_follow_on_legs_in_turn(outcomes, client_id, pushed, host_left)
     }
 
     /// Whether every effect is a data effect on a browser-stored entity (the host's store holds the data).
@@ -285,14 +216,6 @@ impl RuntimeKernel {
         emitted: &orbital_core_base::bus_event::EmittedEvent,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         self.turn_here().deliver_origin_emit_to_listeners(emitted)
-    }
-
-    fn deliver_to_listeners(
-        &self,
-        emitted: &orbital_core_base::bus_event::EmittedEvent,
-        emitter_ran: bool,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().deliver_to_listeners(emitted, emitter_ran)
     }
 
     pub fn prepare_mount(

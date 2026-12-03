@@ -305,20 +305,12 @@ impl RuntimeKernel {
         self.turn_here().session_identity()
     }
 
-    pub(super) fn mirrored_identity(&self) -> Option<FrameIdentity> {
-        self.turn_here().mirrored_identity()
-    }
-
     pub fn seed_cached_identity(&self, identity: &FrameIdentity) -> bool {
         self.turn_here().seed_cached_identity(identity)
     }
 
     pub fn session_identity_frame(&self) -> Option<FrameIdentity> {
         self.turn_here().session_identity_frame()
-    }
-
-    pub(super) fn mirror_identity(&self, identity: &FrameIdentity) {
-        self.turn_here().mirror_identity(identity)
     }
 
     pub fn identity_pending(&self) -> bool {
@@ -342,17 +334,9 @@ impl RuntimeKernel {
         self.registry.schemas.read().values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
     }
 
-    fn user_key(&self) -> Option<SessionKey> {
-        self.turn_here().user_key()
-    }
-
     /// The identity of the run this thread drives, while it drives one.
     pub(crate) fn run_identity(&self) -> Option<Arc<RunIdentity>> {
         self.step.unit.innermost().and_then(|context| context.identity().cloned())
-    }
-
-    pub(crate) fn hold_ask_context(&self, context: &super::viewer_scope::RunContext, program_step: bool, seam: bool, requests: &[crate::resumable::PendingRequest]) -> Option<AskHold> {
-        self.turn_here().hold_ask_context(context, program_step, seam, requests)
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -364,53 +348,12 @@ impl RuntimeKernel {
         self.turn_here().starting_identity(viewer)
     }
 
-    pub(super) fn session_user(&self) -> Result<Value, Fault> {
-        self.turn_here().session_user()
-    }
-
-    fn stamped_user(&self, user: Value, roster: bool) -> Value {
-        self.turn_here().stamped_user(user, roster)
-    }
-
-    fn session_user_unstamped(&self) -> Result<Value, Fault> {
-        self.turn_here().session_user_unstamped()
-    }
-
     pub fn session_viewer(&self) -> Result<Value, KernelError> {
         self.turn_here().session_viewer()
     }
 
     pub(crate) fn hold_replay_identity(&self, user: Value) -> Result<ReplayIdentity, String> {
         self.turn_here().hold_replay_identity(user)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bind_test_identity(&self, user: Value) {
-        self.turn_here().bind_test_identity(user)
-    }
-
-    pub(super) fn exec_identity(&self, effect: &Effect, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
-        self.turn_here().exec_identity(effect, ctx, effect_results)
-    }
-
-    fn stage_identity(&self, session: &SessionKey, binding: IdentityBinding) {
-        self.turn_here().stage_identity(session, binding)
-    }
-
-    fn bound_session(&self, named: Option<&Value>) -> Result<SessionKey, Refusal> {
-        self.turn_here().bound_session(named)
-    }
-
-    pub(super) fn settle_identity(&self, committed: bool) {
-        self.turn_here().settle_identity(committed)
-    }
-
-    fn sign_in(&self, args: &[Value]) -> Result<(String, SessionKey), Refusal> {
-        self.turn_here().sign_in(args)
-    }
-
-    fn sign_out(&self, args: &[Value]) -> Result<(String, SessionKey), Refusal> {
-        self.turn_here().sign_out(args)
     }
 
     /// The row of a `[runtime]` identity: its declared defaults, `id` the subject, and each declared field a verified

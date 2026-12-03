@@ -11,9 +11,6 @@ use crate::resumable::{
 };
 
 impl RuntimeKernel {
-    fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
-        self.turn_here().resolve_rows_in(reference, io)
-    }
 
     pub fn start_resolve_rows(
         &self,
@@ -31,13 +28,6 @@ impl RuntimeKernel {
         self.turn_here().resume_resolve_rows(continuation, replies)
     }
 
-    fn drive_resolve(&self, c: ResolveContinuation) -> Result<ResolveProgress, DispatchError> {
-        self.turn_here().drive_resolve(c)
-    }
-
-    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, seed: Option<String>, reply: super::store_park::CallReply) {
-        self.turn_here().resolve_answered(c, ask, seed, reply)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

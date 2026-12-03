@@ -2155,10 +2155,6 @@ impl RuntimeKernel {
         self.self_ref.read().clone()?.upgrade()
     }
 
-    pub(super) fn nested_run(&self) -> Result<NestedRun, KernelError> {
-        self.turn_here().nested_run()
-    }
-
     /// The result of a dispatch sent to this kernel's mailbox, drained for on this thread until it lands. Nothing runnable
     /// while the reply is still out is a wait on itself, refused.
     pub(super) fn await_entry(&self, reply: super::viewer_dispatch::ViewerReply) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
@@ -2342,10 +2338,6 @@ impl RuntimeKernel {
         }
     }
 
-    pub(crate) fn send_end_session_waited(&self, session: &str) -> Option<Arc<super::call::CallSlot<()>>> {
-        self.turn_here().send_end_session_waited(session)
-    }
-
     /// The ends of `session` its scheduler's mailbox holds, in mailbox order: `true` for one a host's thread waits on.
     pub fn queued_session_ends(&self, session: &str) -> Vec<bool> {
         let Some(pool) = self.owners.get() else { return Vec::new() };
@@ -2430,10 +2422,6 @@ impl RuntimeKernel {
             return Err(KernelError::Internal("an entry on a thread running a step on this kernel is refused: a dispatch is a message to its process, and only a nested run under a NestedRun token runs in place".to_string()));
         }
         Ok(())
-    }
-
-    pub(crate) fn hold_host_run(&self, trait_name: &str, entity_id: Option<&str>) -> Result<Option<SessionCallTurn>, KernelError> {
-        self.turn_here().hold_host_run(trait_name, entity_id)
     }
 
     /// Whether this thread is running a step on this kernel.
@@ -2640,10 +2628,6 @@ impl RuntimeKernel {
         self.park_turn(turn)
     }
 
-    pub(crate) fn end_abandoned(&self, turn: YieldedTurn) {
-        self.turn_here().end_abandoned(turn)
-    }
-
     /// The dispatches parked on calls, abandoned ones waiting to end their calls' frames included.
     pub fn parked_call_count(&self) -> usize {
         self.owners.get().map_or(0, |pool| pool.parked.lock().turns.len())
@@ -2684,16 +2668,8 @@ impl RuntimeKernel {
         self.turn_here().send_viewer_dispatch(dispatch)
     }
 
-    fn send_viewer_dispatch_in(&self, dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.turn_here().send_viewer_dispatch_in(dispatch, opener_turn)
-    }
-
     pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
         self.turn_here().send_program_dispatch(dispatch)
-    }
-
-    fn send_program_dispatch_in(&self, dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.turn_here().send_program_dispatch_in(dispatch, opener_turn)
     }
 
     pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
@@ -2712,10 +2688,6 @@ impl RuntimeKernel {
             return None;
         }
         Some(opener_turn)
-    }
-
-    fn runs_where_it_is(&self, opener_turn: bool) -> bool {
-        self.turn_here().runs_where_it_is(opener_turn)
     }
 
     /// Answer every open owner call and viewer reply with `down`: the program ended.
@@ -2802,10 +2774,6 @@ impl RuntimeKernel {
         Some(Arc::clone(self.owners.get()?))
     }
 
-    pub(super) fn viewer_waits(&self) -> bool {
-        self.turn_here().viewer_waits()
-    }
-
     /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait mounted on a server endpoint (`boot`,
     /// `http`, `stdio`), so one instance per row for the program's life.
     fn scheduled_rows(&self, trait_name: &str) -> bool {
@@ -2826,15 +2794,6 @@ impl RuntimeKernel {
     }
 
 
-    #[cfg(test)]
-    pub(super) fn unit_owner(&self, trait_name: &str, row: Option<&str>) -> Result<UnitOwner, KernelError> {
-        self.turn_here().unit_owner(trait_name, row)
-    }
-
-    pub(super) fn unit_owner_in(&self, trait_name: &str, row: Option<&str>, parks: bool, in_session: bool) -> Result<UnitOwner, KernelError> {
-        self.turn_here().unit_owner_in(trait_name, row, parks, in_session)
-    }
-
     /// Whether this thread runs a completion's message: the route of a host's answer.
     pub(crate) fn on_completion_turn() -> bool {
         current_turn().is_some_and(|turn| turn.kind == MessageKind::Completion)
@@ -2846,10 +2805,6 @@ impl RuntimeKernel {
             Some(ProcessId::Row(own_owner, own_row)) => *own_owner == pool.row_owner(trait_name) && own_row == row,
             _ => true,
         }
-    }
-
-    fn crossing(&self, pool: &Arc<OwnerPool>, trait_name: &str, row: Option<&str>, owner: Option<usize>, parks: bool, frame_work: bool) -> Result<UnitOwner, KernelError> {
-        self.turn_here().crossing(pool, trait_name, row, owner, parks, frame_work)
     }
 
     /// The refusal of a nested dispatch's unit on `owner`'s state, stepped from `from`; `inside` when the thread runs a
@@ -2937,14 +2892,6 @@ impl RuntimeKernel {
     /// The host scopes open across every thread.
     pub(crate) fn host_scope_count(&self) -> usize {
         self.host_scopes.open.lock().values().map(Vec::len).sum()
-    }
-
-    pub(crate) fn session_owner(&self) -> Option<Arc<RuntimeKernel>> {
-        self.turn_here().session_owner()
-    }
-
-    pub(crate) fn session_entry_owner(&self) -> Option<Arc<RuntimeKernel>> {
-        self.turn_here().session_entry_owner()
     }
 
     /// The scheduler `viewer`'s dispatches run on, once a pool serves this program.

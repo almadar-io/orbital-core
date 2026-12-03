@@ -121,29 +121,6 @@ impl RuntimeKernel {
         )
     }
 
-    pub(super) fn run_random_bytes(&self, effect: &Effect, bytes: &Value) -> EffectResult {
-        self.turn_here().run_random_bytes(effect, bytes)
-    }
-
-    pub(super) fn run_host_effect(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
-        self.turn_here().run_host_effect(effect, ctx)
-    }
-
-    pub(super) fn run_os(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
-        self.turn_here().run_os(effect, ctx)
-    }
-
-    pub(super) fn run_on_device_model(&self, effect: &Effect, key: Option<&str>) -> EffectResult {
-        self.turn_here().run_on_device_model(effect, key)
-    }
-
-    pub(super) fn run_browser_tab(&self, effect: &Effect) -> EffectResult {
-        self.turn_here().run_browser_tab(effect)
-    }
-
-    pub(super) fn run_page_facts(&self, effect: &Effect) -> EffectResult {
-        self.turn_here().run_page_facts(effect)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

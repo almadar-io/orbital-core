@@ -379,19 +379,6 @@ fn with_awaiting_sidecar(payload: Value, awaiting: &HashSet<String>) -> Value {
 }
 
 impl RuntimeKernel {
-    #[allow(clippy::too_many_arguments)]
-    fn listen_guard_passes(
-        &self,
-        guard: &SExpression,
-        trait_name: &str,
-        source_payload: &Value,
-        from: &str,
-        now: f64,
-        user: &Value,
-        view: &DispatchView,
-    ) -> bool {
-        self.turn_here().listen_guard_passes(guard, trait_name, source_payload, from, now, user, view)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

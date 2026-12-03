@@ -7,55 +7,6 @@ use super::*;
 pub(super) type StepRun = (Vec<EffectResult>, Value, Vec<EffectRun>, Option<String>, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>);
 
 impl RuntimeKernel {
-    pub(super) fn execute_effects_with_entity(
-        &self,
-        effects: &[SExpression],
-        ctx: &BindingContext,
-    ) -> Result<(Vec<EffectResult>, Value, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>), KernelError> {
-        self.turn_here().execute_effects_with_entity(effects, ctx)
-    }
-
-    pub(super) fn execute_effects_traced(
-        &self,
-        effects: &[SExpression],
-        ctx: &BindingContext,
-        trait_name: Option<&str>,
-    ) -> Result<StepRun, KernelError> {
-        self.turn_here().execute_effects_traced(effects, ctx, trait_name)
-    }
-
-    pub(super) fn exec_effect_expr(
-        &self,
-        effect_expr: &SExpression,
-        ctx: &BindingContext,
-        evaluator: &Evaluator,
-        effect_results: &mut Vec<EffectResult>,
-        entity_data: &mut PendingSets,
-        nested: &mut Vec<EffectRun>,
-    ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
-        self.turn_here().exec_effect_expr(effect_expr, ctx, evaluator, effect_results, entity_data, nested)
-    }
-
-    fn trace_child(
-        &self,
-        body: &SExpression,
-        ctx: &BindingContext,
-        evaluator: &Evaluator,
-        effect_results: &mut Vec<EffectResult>,
-        entity_data: &mut PendingSets,
-        nested: &mut Vec<EffectRun>,
-    ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
-        self.turn_here().trace_child(body, ctx, evaluator, effect_results, entity_data, nested)
-    }
-
-    pub(super) fn with_operator_credentials(
-        &self,
-        expr: &SExpression,
-        ctx: &BindingContext,
-        evaluator: &Evaluator,
-    ) -> Option<BindingContext> {
-        self.turn_here().with_operator_credentials(expr, ctx, evaluator)
-    }
 
     /// `ctx` as the running step's effects read it: where the step runs, whether its trait is the guest's declared seed
     /// writer, and whether only the server's own endpoints mount it (EXEC-FIELD-2), on top of the program-step flag and run
@@ -84,74 +35,6 @@ impl RuntimeKernel {
         self.turn_here().step_runs_in_client()
     }
 
-    pub(super) fn exec_leaf_effect(
-        &self,
-        effect_expr: &SExpression,
-        ctx: &BindingContext,
-        evaluator: &Evaluator,
-        effect_results: &mut Vec<EffectResult>,
-        entity_data: &mut PendingSets,
-    ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
-        self.turn_here().exec_leaf_effect(effect_expr, ctx, evaluator, effect_results, entity_data)
-    }
-
-    fn exec_call(
-        &self,
-        effect: &Effect,
-        emit: Option<&FetchEmit>,
-        ctx: &BindingContext,
-        effect_results: &mut Vec<EffectResult>,
-        shape: CallShape,
-        run: impl FnOnce(&Effect, Option<&str>) -> EffectResult,
-    ) {
-        self.turn_here().exec_call(effect, emit, ctx, effect_results, shape, run)
-    }
-
-    fn exec_call_service(
-        &self,
-        effect: &Effect,
-        emit: &Option<FetchEmit>,
-        ctx: &BindingContext,
-        effect_results: &mut Vec<EffectResult>,
-    ) {
-        self.turn_here().exec_call_service(effect, emit, ctx, effect_results)
-    }
-
-    fn exec_agent_port(
-        &self,
-        effect: &Effect,
-        emit: &Option<FetchEmit>,
-        ctx: &BindingContext,
-        effect_results: &mut Vec<EffectResult>,
-    ) {
-        self.turn_here().exec_agent_port(effect, emit, ctx, effect_results)
-    }
-
-    fn exec_substrate_op(
-        &self,
-        effect: &Effect,
-        op_emit: &FetchEmit,
-        ctx: &BindingContext,
-        effect_results: &mut Vec<EffectResult>,
-    ) {
-        self.turn_here().exec_substrate_op(effect, op_emit, ctx, effect_results)
-    }
-
-    pub(super) fn inject_relation_options(&self, trait_name: &str, results: &mut [EffectResult]) {
-        self.turn_here().inject_relation_options(trait_name, results)
-    }
-
-    pub(super) fn call_site_of(&self, emit: Option<&FetchEmit>) -> Option<CallSite> {
-        self.turn_here().call_site_of(emit)
-    }
-
-    pub(super) fn prob_entropy(&self) -> EntropySource {
-        self.turn_here().prob_entropy()
-    }
-
-    pub(super) fn sealed_outputs(&self) -> SealedOutputs {
-        self.turn_here().sealed_outputs()
-    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -1058,13 +941,7 @@ impl std::fmt::Display for EffectSite {
 }
 
 impl RuntimeKernel {
-    fn null_refused_by(&self, field: &str) -> Option<String> {
-        self.turn_here().null_refused_by(field)
-    }
 
-    pub(super) fn effect_site(&self) -> EffectSite {
-        self.turn_here().effect_site()
-    }
 }
 
 impl crate::kernel::Turn<'_> {

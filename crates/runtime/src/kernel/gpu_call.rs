@@ -838,17 +838,6 @@ impl RuntimeKernel {
             .ok_or_else(|| refuse(OsErrorKind::Denied, "no gpu grant lists `open`"))
     }
 
-    pub(super) fn gpu_os(
-        &self,
-        op: OsOp,
-        args: &[Value],
-        host_key: Option<&str>,
-        principal: Option<&str>,
-        orbital: Option<&str>,
-    ) -> Option<Result<Value, OsError>> {
-        self.turn_here().gpu_os(op, args, host_key, principal, orbital)
-    }
-
     fn gpu_answered(
         &self,
         op: OsOp,

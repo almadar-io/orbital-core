@@ -30,9 +30,6 @@ fn buffer_bytes(value: &Value) -> Option<Vec<u8>> {
 }
 
 impl RuntimeKernel {
-    pub(super) fn ffi_os(&self, op: OsOp, args: &[Value], host_key: Option<&str>, principal: Option<&str>, orbital: Option<&str>) -> Option<Result<Value, OsError>> {
-        self.turn_here().ffi_os(op, args, host_key, principal, orbital)
-    }
 
     /// The arguments as the host receives them, and the borrows of the `mutptr` parameters in order.
     fn ffi_marshal(&self, signature: &FfiSignature, values: &[Value]) -> Result<(Vec<Value>, Vec<Value>), OsError> {

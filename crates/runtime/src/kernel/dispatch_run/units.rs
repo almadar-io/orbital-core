@@ -13,20 +13,9 @@ impl Drop for CrashNote {
 }
 
 impl RuntimeKernel {
-    pub(super) fn unit(&self, run: &mut DispatchRun, parks: bool, child: bool, io: &crate::resumable::IoPort) -> Result<Flow, Fault> {
-        self.turn_here().unit(run, parks, child, io)
-    }
 
     pub(in crate::kernel) fn hold_stamp(&self, now: f64) -> DispatchStamp {
         self.turn_here().hold_stamp(now)
-    }
-
-    pub(super) fn hold_locale(&self, locale: Option<&str>) -> Option<LocaleGuard> {
-        self.turn_here().hold_locale(locale)
-    }
-
-    pub(in crate::kernel) fn carry_locale(&self, owner: &RuntimeKernel) -> Option<LocaleGuard> {
-        self.turn_here().carry_locale(owner)
     }
 
     /// Replace the front tick plan that runs over every row by one plan per row of its trait's entity.
@@ -76,70 +65,6 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    fn begin_program_deliveries(&self, deliveries: VecDeque<CascadeItem>) -> SeedRun {
-        self.turn_here().begin_program_deliveries(deliveries)
-    }
-
-    fn begin_announce(&self, row: Option<String>, deliveries: VecDeque<CascadeItem>) -> SeedRun {
-        self.turn_here().begin_announce(row, deliveries)
-    }
-
-    pub(super) fn begin_seed(&self, plan: SeedPlan) -> SeedRun {
-        self.turn_here().begin_seed(plan)
-    }
-
-    pub(super) fn step_seed(
-        &self,
-        seed: &mut SeedRun,
-        outcomes: &mut DispatchOutcomes,
-        isolated: bool,
-        parks: bool,
-        child: bool,
-        scope: &UnitScope,
-    ) -> Result<Flow, Fault> {
-        self.turn_here().step_seed(seed, outcomes, isolated, parks, child, scope)
-    }
-
-    pub(in crate::kernel) fn run_cascade(
-        &self,
-        eid: &str,
-        queue: VecDeque<CascadeItem>,
-        visited: &mut DispatchVisits,
-        memory: &mut DispatchMemory,
-        outcomes: &mut Vec<(String, ProcessEventResult)>,
-    ) -> Result<(), KernelError> {
-        self.turn_here().run_cascade(eid, queue, visited, memory, outcomes)
-    }
-
-    pub(super) fn repaint_unit(
-        &self,
-        eid: &str,
-        cascade: &mut Cascade,
-        item: CascadeItem,
-        job: RepaintJob,
-        outcomes: &mut DispatchOutcomes,
-    ) -> Result<(), Fault> {
-        self.turn_here().repaint_unit(eid, cascade, item, job, outcomes)
-    }
-
-    pub(in crate::kernel) fn repaint_walk(&self, eid: &str, trait_name: &str, result: &ProcessEventResult) -> Result<DispatchOutcomes, Fault> {
-        self.turn_here().repaint_walk(eid, trait_name, result)
-    }
-
-    pub(super) fn cascade_unit(
-        &self,
-        eid: &str,
-        cascade: &mut Cascade,
-        visited: &mut DispatchVisits,
-        memory: &mut DispatchMemory,
-        outcomes: &mut Vec<(String, ProcessEventResult)>,
-        parks: bool,
-        child: bool,
-        scope: &UnitScope,
-    ) -> Result<bool, Fault> {
-        self.turn_here().cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)
-    }
-
     /// The `ROW_INIT` delivery a keyed row gets once it is created, ahead of the delivery that created it.
     fn row_init(trait_name: &str, row: String) -> CascadeItem {
         CascadeItem {
@@ -158,36 +83,9 @@ impl RuntimeKernel {
         }
     }
 
-    fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> Result<UnitReply, UnitFailed> {
-        self.turn_here().call_unit(pool, to, unit, creates, visited, scope)
-    }
-
-    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> super::owners::PendingCall {
-        self.turn_here().send_unit_call(pool, to, unit, creates, visited, scope)
-    }
-
-    fn send_unit(
-        &self,
-        pool: &Arc<super::owners::OwnerPool>,
-        to: Option<usize>,
-        item: CascadeItem,
-        at: Option<Box<(String, String)>>,
-        emitter: Option<String>,
-        cascade: &mut Cascade,
-        visited: &DispatchVisits,
-        memory: &DispatchMemory,
-        scope: &UnitScope,
-    ) {
-        self.turn_here().send_unit(pool, to, item, at, emitter, cascade, visited, memory, scope)
-    }
-
     /// The trait whose emit made `item`, named by its delivery record's source: who hears its refusal.
     fn delivery_emitter(item: &CascadeItem) -> Option<String> {
         item.delivery.get_path("source.trait").and_then(Value::as_str).map(str::to_string)
-    }
-
-    pub(super) fn begin_sent(&self, sent: super::owners::SentUnit, run: &mut DispatchRun) -> SeedRun {
-        self.turn_here().begin_sent(sent, run)
     }
 
     /// What a call's reply gives the unit that popped the delivery: the sender's visits come back with it.
@@ -274,20 +172,12 @@ impl RuntimeKernel {
         }
     }
 
-    fn step_called(&self, called: &mut CalledStage) -> Result<Flow, Fault> {
-        self.turn_here().step_called(called)
-    }
-
     /// Whether the delivery a called unit created its row for steps right after the row's `ROW_INIT`, in the same call:
     /// only when nothing its caller does between the two pops can reach it. `init` put nothing at the front of the
     /// worklist and staged no reorder (the delivery is the next popped), settled no row's ask, the row is no answered
     /// store ask's frame (its quiet check finds the delivery queued and keeps it), and the dispatch stays under its caps.
     fn steps_on_after_init(&self, called: &CalledStage, init: &SteppedUnit) -> bool {
         called.room && init.own.is_empty() && init.directives.is_empty() && init.settled.is_empty() && !self.is_retired_store_ask(&called.row)
-    }
-
-    fn step_unit(&self, unit: UnitStep, visited: &mut DispatchVisits, pending: &VecDeque<CascadeItem>) -> Result<UnitReply, UnitFailed> {
-        self.turn_here().step_unit(unit, visited, pending)
     }
 
     /// Whether the unexecuted `item` is a message from another trait to an instance with no transition for its event in
@@ -300,18 +190,6 @@ impl RuntimeKernel {
             && item.event != keyed_rows::ROW_INIT_EVENT
             && !orbital_core_base::events::is_bus_excluded_event(&item.event)
             && Self::delivery_emitter(item).is_some_and(|emitter| emitter != item.trait_name)
-    }
-
-    fn postpone_message(&self, item: CascadeItem) {
-        self.turn_here().postpone_message(item)
-    }
-
-    fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
-        self.turn_here().release_postponed(trait_name, row)
-    }
-
-    pub(in crate::kernel) fn postponed_holds(&self, trait_name: &str, row: &str) -> bool {
-        self.turn_here().postponed_holds(trait_name, row)
     }
 
     /// The instance ended: its postponed deliveries go with it.
@@ -328,17 +206,6 @@ impl RuntimeKernel {
         vec![("messagesPostponed", count(mail.postponed)), ("messagesPostponedDropped", count(mail.dropped))]
     }
 
-    fn apply_unit(
-        &self,
-        outer_eid: &str,
-        cascade: &mut Cascade,
-        visited: &mut DispatchVisits,
-        memory: &mut DispatchMemory,
-        outcomes: &mut Vec<(String, ProcessEventResult)>,
-        reply: Result<UnitReply, UnitFailed>,
-    ) -> Result<bool, Fault> {
-        self.turn_here().apply_unit(outer_eid, cascade, visited, memory, outcomes, reply)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

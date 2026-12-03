@@ -489,13 +489,7 @@ fn asks_in(expr: &SExpression, out: &mut Vec<String>) {
 }
 
 impl RuntimeKernel {
-    pub(super) fn step_isolated(&self, input: IsolatedStep<'_>) -> Result<Value, String> {
-        self.turn_here().step_isolated(input)
-    }
 
-    fn step_repaints(&self, trait_name: &str, row: &str, result: &ProcessEventResult, commit: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
-        self.turn_here().step_repaints(trait_name, row, result, commit)
-    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -1236,22 +1230,6 @@ impl RuntimeKernel {
             position.step = step as u64;
             position.worklist = Some(Arc::new(worklist));
         });
-    }
-
-    pub(super) fn note_frame(&self, trait_name: &str, state: &str, event: &str, entity_id: &str, now: f64) {
-        self.turn_here().note_frame(trait_name, state, event, entity_id, now)
-    }
-
-    pub(super) fn settle_kernel_step(&self) {
-        self.turn_here().settle_kernel_step()
-    }
-
-    pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>, key: Option<&str>) -> Option<Result<Value, OsError>> {
-        self.turn_here().kernel_os(op, args, orbital, key)
-    }
-
-    pub(super) fn take_queue_directives(&self) -> Vec<(String, bool)> {
-        self.turn_here().take_queue_directives()
     }
 
     pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {

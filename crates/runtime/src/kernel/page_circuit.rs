@@ -154,10 +154,6 @@ impl RuntimeKernel {
         self.turn_here().page_circuit(page, route)
     }
 
-    fn page_access(&self, page: &RoutePage, route: Option<&str>) -> PageAccessVerdict {
-        self.turn_here().page_access(page, route)
-    }
-
     fn route_ancestors(&self, route: Option<&str>, pages: &[RoutePage]) -> Vec<PageAncestor> {
         let Some(route) = route else { return Vec::new() };
         let patterns: Vec<&str> = pages.iter().map(|p| p.path.as_str()).collect();

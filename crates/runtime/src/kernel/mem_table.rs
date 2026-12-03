@@ -799,26 +799,6 @@ impl RuntimeKernel {
         })
     }
 
-    pub(super) fn ffi_write_back(&self, borrow: &Value, bytes: &[u8]) -> Result<(), OsError> {
-        self.turn_here().ffi_write_back(borrow, bytes)
-    }
-
-    fn with_staged_mem<R>(&self, f: impl FnOnce(&mut MemTable) -> R) -> R {
-        self.turn_here().with_staged_mem(f)
-    }
-
-    fn take_mem_spare(&self) -> VecDeque<i64> {
-        self.turn_here().take_mem_spare()
-    }
-
-    fn keep_mem_spare(&self, spare: VecDeque<i64>) {
-        self.turn_here().keep_mem_spare(spare)
-    }
-
-    pub(super) fn settle_mem(&self, committed: bool) {
-        self.turn_here().settle_mem(committed)
-    }
-
     fn mem_seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
         self.mem_view.seen(f)
     }
@@ -841,10 +821,6 @@ impl RuntimeKernel {
         if self.mem.read().arenas.values().any(|arena| arena.dispatch == Some(dispatch)) {
             self.mem.write().end_dispatch(dispatch);
         }
-    }
-
-    pub(super) fn mem_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Option<Result<Value, OsError>> {
-        self.turn_here().mem_os(op, args, orbital)
     }
 
     fn mem_granted(&self, orbital: Option<&str>, need: &OsRequirement) -> Result<(), OsError> {
@@ -876,9 +852,6 @@ impl RuntimeKernel {
         decode_atomic(&recorded)
     }
 
-    fn answer_mem(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
-        self.turn_here().answer_mem(op, args, orbital)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

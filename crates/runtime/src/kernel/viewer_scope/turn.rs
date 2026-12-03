@@ -6,7 +6,6 @@ use std::prelude::v1::*;
 use super::{Carried, FrameGuard, RunContext, RunEntry, SessionEntry, UnitGuard};
 use crate::kernel::viewer_dispatch::{ViewerThread, ViewerThreadGuard};
 use crate::kernel::owners::DetachedScope;
-use crate::kernel::owners::HostHandle;
 use crate::kernel::resumable::StepHandle;
 use crate::kernel::run_scratch::RunScratch;
 use crate::kernel::{identity_session::RunIdentity, IoPort, RuntimeKernel};
@@ -254,11 +253,6 @@ impl<'k> Turn<'k> {
             return self.kernel.run_identity();
         }
         self.innermost(|frame| frame.context.identity.clone())
-    }
-
-    /// The host scope the run this turn drives was started in.
-    pub(crate) fn current_host_scope(&self) -> Option<HostHandle> {
-        self.kernel.current_host_scope()
     }
 
     /// The ledger of the step this turn's unit runs in.

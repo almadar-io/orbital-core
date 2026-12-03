@@ -86,9 +86,6 @@ fn machine_entry(def: &TraitDefinition) -> (Value, Value) {
 }
 
 impl RuntimeKernel {
-    pub(super) fn record_session_page(&self, page: &str, route: &str) {
-        self.turn_here().record_session_page(page, route)
-    }
 
     pub fn record_route_page(&self, route: &str) -> Result<(), String> {
         self.turn_here().record_route_page(route)
@@ -104,10 +101,6 @@ impl RuntimeKernel {
 
     pub fn request_payload(&self, request: &EventRequest, payload: Value) -> Value {
         self.turn_here().request_payload(request, payload)
-    }
-
-    fn opened_page_params(&self, request: &EventRequest) -> Value {
-        self.turn_here().opened_page_params(request)
     }
 
     fn boot_traits(&self) -> Vec<String> {
@@ -126,10 +119,6 @@ impl RuntimeKernel {
             }
         });
         out
-    }
-
-    pub(super) fn session_instances(&self, trait_name: &str) -> Value {
-        self.turn_here().session_instances(trait_name)
     }
 
     /// Traits of other orbitals the mounted traits talk to: one wire from a mounted trait into an orbital that owns no
@@ -184,9 +173,6 @@ impl RuntimeKernel {
         linked
     }
 
-    pub(super) fn mounted_tree(&self) -> Result<Value, String> {
-        self.turn_here().mounted_tree()
-    }
 }
 
 impl crate::kernel::Turn<'_> {

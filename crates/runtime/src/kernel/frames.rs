@@ -23,22 +23,6 @@ impl RuntimeKernel {
         }
     }
 
-    pub(super) fn with_frames<R>(&self, f: impl FnOnce(&frame_table::FrameTable) -> R) -> R {
-        self.turn_here().with_frames(f)
-    }
-
-    pub(super) fn with_frames_mut<R>(&self, f: impl FnOnce(&mut frame_table::FrameTable) -> R) -> R {
-        self.turn_here().with_frames_mut(f)
-    }
-
-    pub(super) fn carried_row(&self, key: &str, row: &str) -> Option<String> {
-        self.turn_here().carried_row(key, row)
-    }
-
-    pub(super) fn set_carried_row(&self, slot: (String, String), id: Option<String>) {
-        self.turn_here().set_carried_row(slot, id)
-    }
-
     /// Whether `trait_name` reads its entity's one `[shared]` frame.
     pub fn reads_shared_frame(&self, trait_name: &str) -> bool {
         let entity_type = self
@@ -91,49 +75,6 @@ impl RuntimeKernel {
         Some((shared, own))
     }
 
-    pub(super) fn held_state(&self, trait_name: &str, row: &str) -> Option<TraitState> {
-        self.turn_here().held_state(trait_name, row)
-    }
-
-    pub(super) fn with_held_state<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&TraitState) -> R) -> Option<R> {
-        self.turn_here().with_held_state(trait_name, row, f)
-    }
-
-    pub(super) fn remove_instance(&self, trait_name: &str, row: &str) {
-        self.turn_here().remove_instance(trait_name, row)
-    }
-
-    pub(crate) fn session_instance_id(&self, held_key: Option<&str>) -> Option<Option<String>> {
-        self.turn_here().session_instance_id(held_key)
-    }
-
-    pub(super) fn session_eid(&self, entity_id: &str) -> String {
-        self.turn_here().session_eid(entity_id)
-    }
-
-    pub(super) fn read_trait_entity(
-        &self,
-        trait_name: &str,
-        entity_type: &str,
-        entity_id: &str,
-    ) -> SharedEntity {
-        self.turn_here().read_trait_entity(trait_name, entity_type, entity_id)
-    }
-
-    pub(super) fn read_trait_entity_at(
-        &self,
-        slot: &(String, String),
-        trait_name: &str,
-        entity_type: &str,
-        entity_id: &str,
-    ) -> SharedEntity {
-        self.turn_here().read_trait_entity_at(slot, trait_name, entity_type, entity_id)
-    }
-
-    fn read_entity_under(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
-        self.turn_here().read_entity_under(key, trait_name, entity_type, entity_id)
-    }
-
     /// `entity` as a step in the frame of store ask `entity_id` reads it: with the ask key as its `id` when it has none,
     /// in the step's view only (EXEC-STORE-4).
     pub(super) fn with_store_ask_id(&self, entity: SharedEntity, entity_id: &str) -> SharedEntity {
@@ -146,40 +87,6 @@ impl RuntimeKernel {
         let mut id = SharedEntity::empty_object();
         id.set_field("id".to_string(), Value::string(entity_id));
         entity.merged(&id)
-    }
-
-    pub(super) fn unframed_trait_entity(&self, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
-        self.turn_here().unframed_trait_entity(trait_name, entity_type, entity_id)
-    }
-
-    pub(super) fn instance_row_at(&self, slot: &(String, String), entity_type: &str, entity_id: &str) -> Option<Arc<Value>> {
-        self.turn_here().instance_row_at(slot, entity_type, entity_id)
-    }
-
-    fn unframed_entity_under(&self, key: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
-        self.turn_here().unframed_entity_under(key, entity_type, entity_id)
-    }
-
-    fn stamp_new_instance(&self, key: &str, entity_type: &str, entity_id: &str) {
-        self.turn_here().stamp_new_instance(key, entity_type, entity_id)
-    }
-
-    pub(super) fn step_entity_view(&self, trait_name: &str, entity_id: &str) -> Value {
-        self.turn_here().step_entity_view(trait_name, entity_id)
-    }
-
-    pub(super) fn step_frame(&self, trait_name: &str, entity_id: &str) -> SharedEntity {
-        self.turn_here().step_frame(trait_name, entity_id)
-    }
-
-    pub(super) fn write_trait_frame(
-        &self,
-        trait_name: &str,
-        entity_type: &str,
-        entity_id: &str,
-        writes: &SharedEntity,
-    ) {
-        self.turn_here().write_trait_frame(trait_name, entity_type, entity_id, writes)
     }
 
     pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
@@ -204,14 +111,6 @@ impl RuntimeKernel {
 
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> Option<TraitState> {
         self.turn_here().get_state(trait_name, entity_id)
-    }
-
-    pub(super) fn entry_ms(&self) -> i64 {
-        self.turn_here().entry_ms()
-    }
-
-    pub(super) fn stamp_now(&self) -> f64 {
-        self.turn_here().stamp_now()
     }
 
     pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {

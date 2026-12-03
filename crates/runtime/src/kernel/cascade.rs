@@ -3,17 +3,6 @@
 use super::*;
 
 impl RuntimeKernel {
-    pub(super) fn step_followups(
-        &self,
-        trait_name: &str,
-        event: &str,
-        payload: &Value,
-        result: Option<&ProcessEventResult>,
-        direct_scopes: &[String],
-        fans_out: bool,
-    ) -> StepFollowups {
-        self.turn_here().step_followups(trait_name, event, payload, result, direct_scopes, fans_out)
-    }
 
     /// The re-renders a step's composition calls for: each capture child of `trait_name` that the fired
     /// arm's effects compose, to be re-fired under the step's payload, on either role.
@@ -65,21 +54,6 @@ impl RuntimeKernel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit_followup(
-        &self,
-        trait_name: &str,
-        source: &BusEventSource,
-        handled: bool,
-        completion: bool,
-        emitted: &str,
-        payload: &Value,
-        own: &mut Vec<CascadeItem>,
-        fanned: &mut Vec<CascadeItem>,
-    ) {
-        self.turn_here().emit_followup(trait_name, source, handled, completion, emitted, payload, own, fanned)
-    }
-
     /// Whether an orbital the client program leaves out listens for `event` from `source` (`_metadata.serverListens`,
     /// matched by the delivery's own source rule): only the host can deliver it, so the emitting step is server work.
     pub(super) fn heard_off_client(&self, event: &str, source: &BusEventSource) -> bool {
@@ -123,18 +97,6 @@ impl RuntimeKernel {
                     .iter()
                     .any(|tr| tr.event == event && tr.from.matches(state))
             })
-    }
-
-    pub(super) fn collect_listener_targets(
-        &self,
-        source: &BusEventSource,
-        source_trait: &str,
-        event: &str,
-        source_payload: &Value,
-        direct_scopes: &[String],
-        out: &mut Vec<CascadeItem>,
-    ) {
-        self.turn_here().collect_listener_targets(source, source_trait, event, source_payload, direct_scopes, out)
     }
 
     /// The event names `value`'s pattern props name (registry kind `event`, `event-ref`, `event-listen`,
