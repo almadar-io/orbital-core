@@ -486,11 +486,13 @@ impl EmbeddedKernel {
         event: &str,
         ticket: u64,
     ) -> Result<DispatchWire, String> {
-        let payload = self
-            .gpu
-            .take_payload(ticket)
-            .ok_or_else(|| format!("no completion payload is held as {ticket}"))?;
+        let payload = self.take_held_payload(ticket)?;
         self.dispatch(trait_name, entity_id, event, payload)
+    }
+
+    /// The completion payload held as `ticket`, taken once.
+    pub fn take_held_payload(&self, ticket: u64) -> Result<Value, String> {
+        self.gpu.take_payload(ticket).ok_or_else(|| format!("no completion payload is held as {ticket}"))
     }
 
     /// Drop a held completion payload no dispatch will take; whether one was held.

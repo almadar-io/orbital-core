@@ -803,3 +803,32 @@ fn control_one_viewer_asking_twice_with_one_call_key_steps_one_row() {
     assert_eq!(rig.outcome("SIGN_IN", "tab-a", credential("rs256_valid")), json!("user-1"));
     assert_eq!(asked_row(&rig, "tab-a"), asked_row(&rig, "tab-a"));
 }
+
+/// P-058 W12: the client port tells its host to keep the session's identity when it changes, and to drop the kept one
+/// when the session is anonymous; an unchanged identity asks nothing (the web's `identityKeeper`, now the kernel's).
+#[test]
+fn a_ported_client_asks_its_host_to_keep_the_identity_only_when_it_changes() {
+    use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+    let port = ClientPort::new(header_schema(), "tab").unwrap();
+    let kept = |port: &ClientPort| -> Vec<Option<serde_json::Value>> {
+        port.run(0);
+        std::iter::from_fn(|| port.take())
+            .filter_map(|out| match out {
+                ClientOut::KeepIdentity { identity } => Some(identity.and_then(|i| i.user).map(|u| serde_json::to_value(u).unwrap())),
+                _ => None,
+            })
+            .collect()
+    };
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    assert!(kept(&port).is_empty(), "a pending identity is not kept");
+    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None });
+    let ada = kept(&port);
+    assert_eq!(ada.len(), 1);
+    assert_eq!(ada[0].as_ref().map(|u| u["name"].clone()), Some(json!("Ada")));
+    assert!(kept(&port).is_empty(), "control: an unchanged identity asks nothing");
+    let anonymous: orbital_core_runtime::effects::frame_delta::FrameIdentity = from_json_value(&json!({})).unwrap();
+    let frame = json!({ "type": "dispatch", "orbitalName": "Ui", "request": { "event": "INIT", "targetTrait": "Header" },
+        "response": reply_with_identity(anonymous, 1) });
+    port.post(ClientIn::FeedFrame { id: None, data: frame.to_string() });
+    assert_eq!(kept(&port), vec![None], "the anonymous session drops the kept identity");
+}

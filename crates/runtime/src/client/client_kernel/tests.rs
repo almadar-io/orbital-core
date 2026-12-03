@@ -2774,3 +2774,55 @@ fn a_blocking_dispatch_settles_the_fold_the_port_paints_as_it_folds() {
     let response = kernel.dispatch("InvoiceList", None, "ADD", Value::Null).unwrap();
     assert_eq!(response.states.get("Tally").map(String::as_str), Some("counting"), "{response:?}");
 }
+
+fn enter(key: &str, traits: &[&str]) -> ClientIn {
+    ClientIn::Enter { route: None, mount_key: key.into(), traits: traits.iter().map(|t| t.to_string()).collect() }
+}
+
+fn release_posts(outs: &[ClientOut]) -> Vec<(u64, String)> {
+    outs.iter().filter_map(|out| if let ClientOut::Post { ask, orbital, .. } = out { Some((*ask, orbital.clone())) } else { None }).collect()
+}
+
+/// P-058 W12: a page entered under a new key answers the traits that left, and the port posts the legs that release them
+/// on their hosts; their answers fold nothing, and a failed one fails no input.
+#[test]
+fn a_ported_page_entered_under_a_new_key_releases_the_traits_the_old_page_held() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(enter("a", &["InvoiceList", "Tally"]));
+    port.run(0);
+    assert!(release_posts(&taken(&port)).is_empty(), "a first page releases nothing");
+    let input = port.post(enter("b", &["Tally"]));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Entered { input: i, left, .. } if *i == input && left == &["InvoiceList".to_string()])),
+        "{outs:?}"
+    );
+    let posts = release_posts(&outs);
+    assert_eq!(posts.iter().map(|(_, orbital)| orbital.as_str()).collect::<Vec<_>>(), ["Books"], "{outs:?}");
+    port.post(ClientIn::Answer { ask: posts[0].0, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Failed { .. } | ClientOut::Folded { .. })), "{after:?}");
+}
+
+/// P-058 W12: a page that closes posts the legs that release what it entered; a page closing after another entered
+/// leaves nothing.
+#[test]
+fn a_ported_page_that_closes_releases_its_traits() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(enter("a", &["Tally"]));
+    port.post(enter("b", &["Tally", "InvoiceList"]));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Leave { mount_key: Some("a".into()) });
+    port.run(0);
+    assert!(release_posts(&taken(&port)).is_empty(), "control: the page that entered first already left");
+    port.post(ClientIn::Leave { mount_key: Some("b".into()) });
+    port.run(0);
+    let mut released: Vec<String> = release_posts(&taken(&port)).into_iter().map(|(_, orbital)| orbital).collect();
+    released.sort();
+    assert_eq!(released, ["Books", "Counter"]);
+}

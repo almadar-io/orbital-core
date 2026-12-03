@@ -4376,7 +4376,11 @@ mod gpu_effects {
     }
 
     fn client_with(grants: Json) -> orbital_core_runtime::embed::EmbeddedKernel {
-        let schema: OrbitalSchema = from_json_value(&json!({
+        orbital_core_runtime::embed::EmbeddedKernel::new(client_schema(grants), "c1").unwrap()
+    }
+
+    fn client_schema(grants: Json) -> OrbitalSchema {
+        from_json_value(&json!({
             "name": "App",
             "osGrants": grants,
             "typeContractVersion": 1, "orbitals": [{
@@ -4396,8 +4400,42 @@ mod gpu_effects {
                     ] } }]
             }]
         }))
-        .unwrap();
-        orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap()
+        .unwrap()
+    }
+
+    /// P-058 W12: on the client port a GPU completion is an input like any other: its route event runs with the payload
+    /// the kernel holds, and the payload is taken once.
+    #[test]
+    fn a_ported_client_dispatches_a_held_completion_as_an_input() {
+        use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+        let port = ClientPort::new(client_schema(grants(1 << 20, &["open"])), "c1").unwrap();
+        let embedded = port.kernel().embedded();
+        embedded.hold_gpu();
+        port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+        port.post(ClientIn::Dispatch { trait_name: "Host".into(), entity_id: None, event: "OPEN".into(), payload: Some(j(json!({ "desc": {} }))) });
+        port.run(0);
+        std::iter::from_fn(|| port.take()).for_each(drop);
+        let ask = embedded.take_gpu_ask().expect("held");
+        let opened = embedded.gpu_completion(&ask, Ok(device_answer())).expect("the success route");
+        let held = || ClientIn::DispatchHeld {
+            trait_name: opened.trait_name.clone(),
+            entity_id: opened.entity_id.clone(),
+            event: opened.event.clone(),
+            held: opened.held_payload,
+        };
+        let input = port.post(held());
+        port.run(0);
+        let outs: Vec<ClientOut> = std::iter::from_fn(|| port.take()).collect();
+        assert!(!outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+        let create = embedded.take_gpu_ask().expect("the held payload's device reached GOT, which asks for a buffer");
+        assert_eq!(create.args[0], Value::Int(1), "the device the kernel minted from the held payload");
+        let again = port.post(held());
+        port.run(0);
+        let outs: Vec<ClientOut> = std::iter::from_fn(|| port.take()).collect();
+        assert!(
+            outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, message, .. } if *i == again && message.contains("no completion payload is held"))),
+            "control: a held payload is taken once: {outs:?}"
+        );
     }
 
     fn wire_emit(wire: &impl serde::Serialize, event: &str) -> Option<Json> {

@@ -11,6 +11,7 @@ use super::{ClientKernel, Flight};
 use crate::client::feed::{self, Seen};
 use crate::client::http::{BridgeError, FeedItem};
 use crate::client::refusal::{answer_of_leg, topology_of_register};
+use crate::effects::frame_delta::FrameIdentity;
 use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use crate::kernel::AwaitingTrait;
@@ -51,6 +52,16 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload", optional))]
         payload: Option<Value>,
     },
+    /// A GPU completion's route event, dispatched with the payload the kernel holds as `held` (taken once).
+    DispatchHeld {
+        #[serde(rename = "trait")]
+        trait_name: String,
+        #[serde(rename = "entityId")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        entity_id: Option<String>,
+        event: String,
+        held: u64,
+    },
     /// A page's mount: each seed's lifecycle event, then one mount leg per owning orbital.
     Mount {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
@@ -81,6 +92,30 @@ pub enum ClientIn {
     },
     /// Whether the page is away: a stream left away past the away delay is closed until the page is back.
     Presence { away: bool },
+    /// The page `mountKey` holds `traits`, opened at `route` when it has one: answered with [`ClientOut::Entered`], and the
+    /// legs that release the traits that left are posted. Another key is a new mount.
+    Enter {
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        route: Option<String>,
+        #[serde(rename = "mountKey")]
+        mount_key: String,
+        traits: Vec<String>,
+    },
+    /// The page entered under `mountKey` closes (none: whatever page is entered); the legs that release its traits are
+    /// posted. A page that closes after another page of this kernel entered leaves nothing.
+    Leave {
+        #[serde(rename = "mountKey")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        mount_key: Option<String>,
+    },
+    /// What the host kept from an earlier start ([`ClientOut::KeepIdentity`], [`ClientOut::KeepLocale`]): taken only
+    /// while no server frame set the identity or the locale, and a locale only when the program declares it.
+    Kept {
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        identity: Option<FrameIdentity>,
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        locale: Option<String>,
+    },
     /// The host went to the background: the kernel's clock stops, keeping each tick's phase.
     Pause,
     /// The host is back: the clock runs again, and the paused span is never counted.
@@ -109,6 +144,8 @@ pub enum ClientOut {
     /// What a mount (input `input`) painted before anything was posted: the route's own `$MOUNT` first, then each seed
     /// in order; and the traits now awaiting its legs.
     Mounted { input: u64, seeds: Vec<MountedSeed>, awaiting: Vec<AwaitingTrait> },
+    /// The page input `input` entered: the seeds to mount (post them as [`ClientIn::Mount`]) and the traits that left.
+    Entered { input: u64, seeds: Vec<MountSeed>, left: Vec<String> },
     /// One answer of input `input` was folded: what it added, to paint now.
     Folded { input: u64, response: EventResponse },
     /// Input `input` is settled: what it added past its folds, in order, and the rejections its folds surfaced, in fold
@@ -137,6 +174,27 @@ pub enum ClientOut {
     },
     /// Close the live stream.
     CloseFeed,
+    /// The session's identity changed: keep `identity` where the next start reads it ([`ClientPort`]'s host seeds it
+    /// back), or, absent, drop the kept one (the session signed out).
+    KeepIdentity {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        identity: Option<FrameIdentity>,
+    },
+    /// The session's bound locale changed: keep `locale`, or, absent, drop the kept one.
+    KeepLocale {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        locale: Option<String>,
+    },
+}
+
+/// What the port last told its host to keep.
+#[derive(Default)]
+struct Kept {
+    identity: Option<FrameIdentity>,
+    /// `None` until the session first names a locale; then the locale kept, `None` when dropped.
+    locale: Option<Option<String>>,
 }
 
 /// One lifecycle event a mount ran here, and what it painted.
@@ -199,11 +257,12 @@ impl Posted {
     }
 }
 
-/// A job waiting for the answer to its post.
-struct Parked {
-    input: u64,
-    number: Option<u64>,
-    job: Job,
+/// What waits for the answer to a post.
+enum Parked {
+    /// A job, at its place in the order when it has one.
+    Job { input: u64, number: Option<u64>, job: Job },
+    /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
+    Release { orbital: String, traits: Vec<String> },
 }
 
 #[derive(Default)]
@@ -220,6 +279,7 @@ struct PortState {
     /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock.
     wake: Option<Option<u64>>,
     feed: FeedState,
+    kept: Kept,
 }
 
 pub struct ClientPort {
@@ -271,6 +331,7 @@ impl ClientPort {
             }
             self.pump();
             self.feed_due(now_ms);
+            self.keep();
             self.name_next_wake(now_ms);
             self.draining.store(false, Ordering::Release);
             if !self.has_runnable_input() {
@@ -344,15 +405,12 @@ impl ClientPort {
                 }
             }
             ClientIn::Dispatch { trait_name, entity_id, event, payload } => {
-                match self.kernel.begin(&trait_name, entity_id.as_deref(), &event, payload.unwrap_or(Value::Null)) {
-                    Ok(begun) => {
-                        self.out(ClientOut::Local { input, responses: vec![begun.local.clone()], awaiting: begun.awaiting().to_vec() });
-                        let added = EventResponse { success: true, ..Default::default() };
-                        self.enqueue(input, begun.flight.as_ref(), ClientKernel::dispatch_job(&begun, added));
-                    }
-                    Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() }),
-                }
+                self.dispatch(input, &trait_name, entity_id.as_deref(), &event, payload.unwrap_or(Value::Null));
             }
+            ClientIn::DispatchHeld { trait_name, entity_id, event, held } => match self.kernel.embedded.take_held_payload(held) {
+                Ok(payload) => self.dispatch(input, &trait_name, entity_id.as_deref(), &event, payload),
+                Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e }),
+            },
             ClientIn::Mount { route, crumb, seeds, payload } => {
                 match self.kernel.begin_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)) {
                     Ok(begun) => {
@@ -379,6 +437,31 @@ impl ClientPort {
                 Ok(None) => self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() }),
                 Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() }),
             },
+            ClientIn::Enter { route, mount_key, traits } => match self.kernel.embedded.enter(route.as_deref(), &mount_key, traits) {
+                Ok(entered) => {
+                    let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
+                    self.out(ClientOut::Entered { input, seeds: entered.seeds, left });
+                    self.release(entered.left);
+                }
+                Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e }),
+            },
+            ClientIn::Leave { mount_key } => {
+                let left = match mount_key {
+                    Some(key) => self.kernel.embedded.leave_mount(&key),
+                    None => self.kernel.embedded.leave(),
+                };
+                self.release(left);
+                self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
+            }
+            ClientIn::Kept { identity, locale } => {
+                if let Some(identity) = identity {
+                    self.kernel.embedded.seed_cached_identity(&identity);
+                }
+                if let Some(locale) = locale {
+                    self.kernel.embedded.seed_cached_locale(&locale);
+                }
+                self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
+            }
             ClientIn::Pause => {
                 self.kernel.embedded.frame_pause();
                 self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
@@ -471,9 +554,44 @@ impl ClientPort {
             self.out(ClientOut::Failed { input, orbital: None, message: format!("an answer came for ask {ask}, which nothing is waiting on") });
             return;
         };
-        let Parked { input: owner, number, mut job } = parked;
-        let advance = job.answered(&self.kernel, answer);
-        self.stepped(owner, number, job, advance);
+        match parked {
+            Parked::Job { input: owner, number, mut job } => {
+                let advance = job.answered(&self.kernel, answer);
+                self.stepped(owner, number, job, advance);
+            }
+            Parked::Release { orbital, traits } => {
+                let refused = match answer {
+                    Ok(response) if response.success => None,
+                    Ok(response) => Some(response.error.unwrap_or_default()),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(error) = refused {
+                    tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, %orbital, ?traits, %error, "a page's release leg failed");
+                }
+            }
+        }
+    }
+
+    /// Post the legs that release the traits a page left; their answers fold nothing.
+    fn release(&self, left: Vec<crate::embed::wire::Left>) {
+        let mut state = self.state.lock();
+        for crate::embed::wire::Left { orbital, traits, leg } in left {
+            let ask = state.next_ask;
+            state.next_ask += 1;
+            state.parked.insert(ask, Parked::Release { orbital: orbital.clone(), traits });
+            state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
+        }
+    }
+
+    fn dispatch(&self, input: u64, trait_name: &str, entity_id: Option<&str>, event: &str, payload: Value) {
+        match self.kernel.begin(trait_name, entity_id, event, payload) {
+            Ok(begun) => {
+                self.out(ClientOut::Local { input, responses: vec![begun.local.clone()], awaiting: begun.awaiting().to_vec() });
+                let added = EventResponse { success: true, ..Default::default() };
+                self.enqueue(input, begun.flight.as_ref(), ClientKernel::dispatch_job(&begun, added));
+            }
+            Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() }),
+        }
     }
 
     /// Put `input`'s job in its flight's place, or run it now when it waits for no flight.
@@ -516,7 +634,7 @@ impl ClientPort {
                 let mut state = self.state.lock();
                 let ask = state.next_ask;
                 state.next_ask += 1;
-                state.parked.insert(ask, Parked { input, number, job });
+                state.parked.insert(ask, Parked::Job { input, number, job });
                 state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
             }
             Advance::Done(done) => {
@@ -528,6 +646,28 @@ impl ClientPort {
                     Err(e) => ClientOut::Failed { input, orbital: job.failed_on().map(str::to_string), message: e.to_string() },
                 });
             }
+        }
+    }
+
+    /// Tell the host to keep the session's identity and locale when they changed since it was last told.
+    fn keep(&self) {
+        let identity = self.kernel.embedded.session_identity_frame();
+        let locale = self.kernel.embedded.kernel().session_locale().map(|code| code.to_string());
+        let mut state = self.state.lock();
+        if let Some(identity) = identity {
+            if state.kept.identity.as_ref() != Some(&identity) {
+                state.kept.identity = Some(identity.clone());
+                let identity = identity.user.is_some().then_some(identity);
+                state.outbox.push_back(ClientOut::KeepIdentity { identity });
+            }
+        }
+        let changed = match &state.kept.locale {
+            None => locale.is_some(),
+            Some(kept) => *kept != locale,
+        };
+        if changed {
+            state.kept.locale = Some(locale.clone());
+            state.outbox.push_back(ClientOut::KeepLocale { locale });
         }
     }
 

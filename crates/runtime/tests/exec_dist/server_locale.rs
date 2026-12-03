@@ -232,3 +232,22 @@ fn a_page_entered_again_after_the_session_locale_changed_is_a_new_mount() {
     assert_eq!(seeded(&client.enter(Some("/"), "home", page()).unwrap()), ["Header", "Shower"], "entered again under the newly bound locale, every trait runs from the top");
     assert!(client.enter(Some("/"), "home", page()).unwrap().seeds.is_empty(), "and then it is the same mount again");
 }
+
+/// P-058 W12: the client port tells its host to keep the session's locale when it first names one and whenever it
+/// changes; an unchanged locale asks nothing (the web's `localeKeeper`, now the kernel's).
+#[test]
+fn a_ported_client_asks_its_host_to_keep_the_locale_only_when_it_changes() {
+    use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+    let port = ClientPort::new(schema(), "tab-a").unwrap();
+    let kept = |port: &ClientPort| -> Vec<Option<String>> {
+        port.run(0);
+        std::iter::from_fn(|| port.take())
+            .filter_map(|out| if let ClientOut::KeepLocale { locale } = out { Some(locale) } else { None })
+            .collect()
+    };
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    assert!(kept(&port).is_empty(), "a session naming no locale keeps nothing");
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()) });
+    assert_eq!(kept(&port), vec![Some("sl".to_string())]);
+    assert!(kept(&port).is_empty(), "control: an unchanged locale asks nothing");
+}
