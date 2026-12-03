@@ -368,8 +368,7 @@ impl SecretSource for PerUser {
 
 #[test]
 fn a_blocking_host_answers_credential_asks_per_principal() {
-    let on_event = |_: Option<&CallSite>, _: Value| {};
-    let host = PortHost { secrets: &PerUser, on_event: &on_event, os: None };
+    let host = PortHost { secrets: &PerUser, os: None };
     let status = |principal: Option<&str>| {
         answer_ports(
             Some(&host),

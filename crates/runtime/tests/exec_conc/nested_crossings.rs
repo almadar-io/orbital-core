@@ -56,7 +56,6 @@ fn served() -> (Arc<RuntimeKernel>, Arc<CompletionAnswerer>, Arc<KernelCompletio
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
     let sink = Arc::new(KernelCompletionSink::new(
@@ -78,7 +77,6 @@ fn unserved() -> (Arc<RuntimeKernel>, Arc<orbital_core_runtime::native_host::Nat
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         Arc::new(orbital_core_runtime::os_host::OsHandles::default()),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     (kernel, native)
 }

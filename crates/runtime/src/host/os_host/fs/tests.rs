@@ -63,11 +63,9 @@ impl Fx {
     }
 
     fn call(&self, op: OsOp, args: Vec<Value>) -> Result<Value, OsError> {
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         let host = OsHost {
             grants: &self.grants,
             handles: &self.handles,
-            on_event: &on_event,
             secrets: None,
         };
         answer(op, &args, None, None, &host)
@@ -1202,7 +1200,6 @@ use orbital_core_base::secret::Secret;
             Arc::new(InMemoryEntityCache::new()),
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             fx.grants.clone(), handles,
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
     }
 

@@ -282,8 +282,6 @@ impl BlockingHost<'_> {
 /// What a blocking host holds to answer the kernel's secret, random, clock, credential and `os/` asks.
 pub struct PortHost<'a> {
     pub secrets: &'a dyn SecretSource,
-    /// Receives each event of a stream, with the call site whose `onMessage` route it belongs to.
-    pub on_event: &'a dyn Fn(Option<&CallSite>, Value),
     /// The native `os/` answerer's grants and handles; `None` denies every `os/` ask.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub os: Option<&'a crate::os_host::OsHost<'a>>,

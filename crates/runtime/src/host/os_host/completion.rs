@@ -1532,7 +1532,6 @@ mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         ));
         let sink = Arc::new(KernelCompletionSink::new(
             kernel.clone(),
@@ -1870,16 +1869,13 @@ mod tests {
         }
         let grants = OsGrants::default();
         let handles = OsHandles::default();
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         let os = OsHost {
             grants: &grants,
             handles: &handles,
-            on_event: &on_event,
             secrets: None,
         };
         let host = PortHost {
             secrets: &NoSecrets,
-            on_event: &on_event,
             os: Some(&os),
         };
         assert!(handles.completions.begin("w1"));
@@ -2187,7 +2183,6 @@ mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles,
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         ));
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
         let (told, ran) = std::sync::mpsc::channel();

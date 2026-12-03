@@ -108,7 +108,6 @@ fn served_parts() -> (Arc<RuntimeKernel>, Probed, Arc<orbital_core_runtime::os_h
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     let probed: Probed = Arc::default();
     let answer = {

@@ -232,7 +232,6 @@ fn served_keyed_kernel() -> Arc<RuntimeKernel> {
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     let sink = Arc::new(orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),

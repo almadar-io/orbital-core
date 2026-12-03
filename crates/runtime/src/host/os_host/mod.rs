@@ -149,11 +149,10 @@ impl OsHandles {
     }
 }
 
-/// What a native host hands the answerer: the program's grants, its handles, and where stream events go.
+/// What a native host hands the answerer: the program's grants and its handles.
 pub struct OsHost<'a> {
     pub grants: &'a OsGrants,
     pub handles: &'a OsHandles,
-    pub on_event: &'a dyn Fn(Option<&CallSite>, Value),
     /// Where an `os/send` credential segment's value is read, at the boundary; `None` holds no credential.
     pub secrets: Option<&'a dyn crate::secret_source::SecretSource>,
 }
@@ -287,11 +286,9 @@ mod tests {
     fn with_host<R>(check: impl FnOnce(&OsHost<'_>) -> R) -> R {
         let grants = OsGrants::default();
         let handles = OsHandles::default();
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         check(&OsHost {
             grants: &grants,
             handles: &handles,
-            on_event: &on_event,
             secrets: None,
         })
     }
@@ -301,9 +298,8 @@ mod tests {
     }
 
     fn os_answer(op: OsOp, args: Vec<Value>, grants: &OsGrants, handles: &OsHandles) -> Result<Value, OsError> {
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         let request = IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None };
-        match answer_os(Some(&OsHost { grants, handles, on_event: &on_event, secrets: None }), &request) {
+        match answer_os(Some(&OsHost { grants, handles, secrets: None }), &request) {
             IoAnswer::Os(answer) => answer.map(Secret::into_inner),
             other => panic!("{other:?}"),
         }

@@ -616,7 +616,6 @@ pub fn step_answer(
         .answer_with_ports(
             &PortHost {
                 secrets: credentials,
-                on_event: &|_, _| {},
                 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                 os: None,
             },

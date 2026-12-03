@@ -197,7 +197,6 @@ fn served_with(schema: OrbitalSchema) -> Served {
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     let (rows, rows_asked, probes) = (Arc::new(Turnstile::default()), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
     let (inits, inits_asked) = (Arc::new(Turnstile::default()), Arc::new(AtomicUsize::new(0)));
@@ -303,7 +302,6 @@ fn unserved(schema: OrbitalSchema, session: &str, event: &str, body: serde_json:
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         Arc::new(orbital_core_runtime::os_host::OsHandles::default()),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     );
     let answer = |request: &IoRequest| match request {
         IoRequest::CallService { key: None, .. } => IoAnswer::Service(Ok(Value::Null)),

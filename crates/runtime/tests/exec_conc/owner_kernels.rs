@@ -122,7 +122,6 @@ fn served_on(schema: OrbitalSchema, calling_thread: bool) -> Arc<RuntimeKernel> 
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
-        Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: orbital_core_base::value::Value| {}),
     ));
     let sink = orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),

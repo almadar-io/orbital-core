@@ -791,8 +791,7 @@ mod accept_tests {
         let (tx, rx) = mpsc::channel();
         handles.completions.set_sink(Arc::new(Accepted(std::sync::Mutex::new(tx))));
         let grants = OsGrants { net: vec![NetGrant { target: "127.0.0.1:0".to_string(), kinds: vec![NetKind::Listen] }], ..OsGrants::default() };
-        let on_event = |_: Option<&CallSite>, _: Value| {};
-        let host = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &grants, handles: &handles, secrets: None };
         let site = CallSite {
             orbital: None,
             trait_name: "T".to_string(),

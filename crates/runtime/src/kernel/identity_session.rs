@@ -980,7 +980,6 @@ mod run_identity_tests {
                 Arc::new(crate::credentials::Credentials::from_env(Default::default())),
                 crate::os_host::OsGrants::default(),
                 handles.clone(),
-                Arc::new(|_: Option<&CallSite>, _: Value| {}),
             ));
             let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
             let answer: Arc<CompletionAnswerer> = {

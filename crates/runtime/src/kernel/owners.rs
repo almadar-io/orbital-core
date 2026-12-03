@@ -3463,7 +3463,6 @@ mod store_ask_frame_tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&crate::resumable::CallSite>, _: Value| {}),
         ));
         let sink = crate::os_host::completion::KernelCompletionSink::new(
             kernel.clone(),
@@ -4402,7 +4401,6 @@ mod store_ask_frame_tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&crate::resumable::CallSite>, _: Value| {}),
         ));
         let asked: Arc<orbital_core_base::sync::Mutex<Vec<(String, crate::resumable::CallSite)>>> = Arc::default();
         let recorded = Arc::clone(&asked);

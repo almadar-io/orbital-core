@@ -20,11 +20,9 @@ fn grants() -> OsGrants {
 }
 
 fn call(g: &OsGrants, h: &OsHandles, op: OsOp, args: Vec<Value>) -> Result<Value, OsError> {
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let host = OsHost {
         grants: g,
         handles: h,
-        on_event: &on_event,
         secrets: None,
     };
     answer(op, &args, None, None, &host).expect("process op")
@@ -579,11 +577,9 @@ fn ask_wait(
     key: Option<&str>,
     site: Option<CallSite>,
 ) -> IoAnswer {
-    let on_event = |_: Option<&CallSite>, _: Value| {};
     let host = OsHost {
         grants: g,
         handles: h,
-        on_event: &on_event,
         secrets: None,
     };
     answer_os(

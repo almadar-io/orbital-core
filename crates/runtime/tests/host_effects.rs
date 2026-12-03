@@ -669,8 +669,7 @@ mod credential_admin_effects {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
         );
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
-        answer_ports(Some(&PortHost { secrets: &creds, on_event: &on_event, os: None }), request)
+        answer_ports(Some(&PortHost { secrets: &creds, os: None }), request)
     }
 
     #[test]
@@ -1140,9 +1139,8 @@ mod os_effects {
         let server = ffi_server();
         let grants = server.kernel().os_grants();
         let handles = OsHandles::default();
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
         let (response, _) = run_on(server, ffi_go(json!([0.0])), |request| {
-            answer_os(Some(&OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None }), request)
+            answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
         });
         assert_eq!(payload_of(&response, "OK")["value"]["value"], json!(1.0));
     }
@@ -1568,8 +1566,7 @@ mod os_completion {
             let (handles, grants) = (handles.clone(), grants.clone());
             Arc::new(move |request: &IoRequest| match request {
                 IoRequest::Os { .. } => {
-                    let on_event = |_: Option<&CallSite>, _: Value| {};
-                    answer_os(Some(&OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None }), request)
+                    answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
                 }
                 other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
             })
@@ -1615,8 +1612,7 @@ mod os_completion {
         let grants = Arc::new(OsGrants { env: vec!["HOME".to_string()], ..OsGrants::default() });
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
             IoRequest::Os { .. } => {
-                let on_event = |_: Option<&CallSite>, _: Value| {};
-                answer_os(Some(&OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None }), request)
+                answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
             }
             other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
         });
@@ -1706,8 +1702,7 @@ mod os_completion {
     fn control_an_unkeyed_read_still_answers_in_place() {
         let handles = OsHandles::default();
         let grants = OsGrants { exec: vec!["/bin/sh".to_string()], ..OsGrants::default() };
-        let on_event = |_: Option<&CallSite>, _: Value| {};
-        let host = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &grants, handles: &handles, secrets: None };
         let spawn = IoRequest::Os {
             op: OsOp::Spawn,
             args: vec![
@@ -2164,7 +2159,6 @@ mod os_twin {
             Shared::new(NoSecrets),
             OsGrants::default(),
             Shared::new(OsHandles::default()),
-            Shared::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
     }
 
@@ -2234,14 +2228,12 @@ mod os_twin {
         let (told, rx) = channel();
         handles.completions.set_sink(Shared::new(Collect(StdMutex::new(told))));
         let mut arrived: HashMap<String, Json> = HashMap::new();
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
-        let host = OsHost { grants: &grants, handles: &handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants: &grants, handles: &handles, secrets: None };
         let native = orbital_core_runtime::native_host::NativeHost::new(
             Shared::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
             Shared::new(NoSecrets),
             grants.clone(),
             handles.clone(),
-            Shared::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         );
 
         let steps = fixture["steps"].as_array().unwrap();
@@ -2346,7 +2338,7 @@ fn a_seeded_prob_draw_makes_no_ask() {
 mod kv_asks {
     use orbital_core_runtime::kv_host::{json_text, KvStores};
     use orbital_core_runtime::os_host::{answer_os, KvMode, OsGrants, OsHandles, OsHost};
-    use orbital_core_runtime::resumable::{CallSite, IoAnswer, IoRequest};
+    use orbital_core_runtime::resumable::{IoAnswer, IoRequest};
     use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
     use orbital_core_base::value::Value;
     use serde_json::{json, Value as Json};
@@ -2357,8 +2349,7 @@ mod kv_asks {
     }
 
     fn ask(handles: &OsHandles, grants: &OsGrants, op: &str, args: Vec<Value>) -> Result<Value, OsError> {
-        let on_event = |_: Option<&CallSite>, _: Value| {};
-        let host = OsHost { grants, handles, on_event: &on_event, secrets: None };
+        let host = OsHost { grants, handles, secrets: None };
         let op = OsOp::from_name(op).unwrap_or_else(|| panic!("{op} is not an op"));
         match answer_os(Some(&host), &IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None }) {
             IoAnswer::Os(answer) => answer.map(orbital_core_base::secret::Secret::into_inner),
@@ -2710,7 +2701,6 @@ mod os_grants_per_orbital {
             Arc::new(Credentials::from_env(Default::default())),
             kernel.os_grant_table(),
             Arc::new(OsHandles::default()),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         );
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| host.answer(request));
         let on_done: Arc<CompletionDone> =
@@ -3313,7 +3303,6 @@ mod kernel_effects {
                 Arc::new(NoSecrets),
                 OsGrantTable::default(),
                 handles,
-                Arc::new(|_: Option<&CallSite>, _: Value| {}),
             );
             (host, rx)
         }
@@ -3954,7 +3943,6 @@ mod gpu_effects {
             }
             fn close_all(&self) {}
         }
-        let on_event = |_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {};
         let attempt = |handles: &OsHandles| {
             let server = server_with(grants(64, &["open"]), false);
             let os_grants = server.kernel().os_grants();
@@ -3967,7 +3955,7 @@ mod gpu_effects {
                 ..Default::default()
             };
             let (response, _) = drive(&session.server, request, |request| {
-                answer_os(Some(&OsHost { grants: &os_grants, handles, on_event: &on_event, secrets: None }), request)
+                answer_os(Some(&OsHost { grants: &os_grants, handles, secrets: None }), request)
             });
             response
         };

@@ -167,7 +167,6 @@ fn go_following(
             )),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate_later(Some({
             let gate = gate.clone();

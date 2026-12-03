@@ -2018,7 +2018,6 @@ mod dispatch_peak_tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             crate::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&crate::resumable::CallSite>, _: Value| {}),
         ));
         let answer: Arc<crate::os_host::completion::CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
         let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(

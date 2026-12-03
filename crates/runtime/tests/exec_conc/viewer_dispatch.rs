@@ -132,7 +132,6 @@ fn served(program: OrbitalSchema) -> Served {
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     let (probed, nested_refused, asked): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<bool>>>, Arc<Mutex<Vec<(String, CallSite)>>>) = Default::default();
     let answer: Arc<CompletionAnswerer> = {

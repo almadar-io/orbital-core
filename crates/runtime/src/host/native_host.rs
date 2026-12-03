@@ -9,14 +9,11 @@ use crate::effects::executor::{SubstrateFailure, SubstrateHandler};
 use crate::entity_source::EntitySource;
 use crate::secret_source::SecretSource;
 use crate::os_host::{OsGrantTable, OsHandles, OsHost};
-use crate::resumable::{BlockingHost, CallSite, PortHost, IoAnswer, IoRequest};
+use crate::resumable::{BlockingHost, PortHost, IoAnswer, IoRequest};
 use crate::agent_ports::guest_failure;
 use orbital_core_base::os::OsErrorKind;
 use orbital_core_base::value::Value;
 use std::sync::Arc;
-
-/// Receives each event of a stream, with the call site whose `onMessage` route it belongs to.
-pub type StreamEvents = dyn Fn(Option<&CallSite>, Value) + Send + Sync;
 
 /// The work of one keyed substrate op answered as a dispatch of its own (R-a), built on the asking thread and run off
 /// it; a host that serves the op as the asking viewer captures that viewer when it builds the work.
@@ -56,7 +53,7 @@ fn run_guest(request: &IoRequest) -> Result<Value, SubstrateFailure> {
         Some(source) => {
             let handles = Arc::new(OsHandles::default());
             session.kernel.set_os_anchors(handles.anchors.clone());
-            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), (**grants).clone(), handles, Arc::new(|_: Option<&CallSite>, _: Value| {}));
+            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), (**grants).clone(), handles);
             crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|request: &IoRequest| host.answer(request))
         }
         None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, &|_: &IoRequest| {
@@ -71,7 +68,6 @@ pub struct NativeHost {
     secrets: Arc<dyn SecretSource>,
     grants: OsGrantTable,
     handles: Arc<OsHandles>,
-    on_event: Arc<StreamEvents>,
     substrate: Option<Arc<dyn SubstrateHandler>>,
     substrate_later: Option<Arc<SubstrateLater>>,
     substrate_streams: Option<Arc<SubstrateStreams>>,
@@ -83,7 +79,6 @@ impl NativeHost {
         secrets: Arc<dyn SecretSource>,
         grants: impl Into<OsGrantTable>,
         handles: Arc<OsHandles>,
-        on_event: Arc<StreamEvents>,
     ) -> Self {
         let (grants, problems) = grants.into().resolve_anchors(&handles.anchors);
         for problem in problems {
@@ -94,7 +89,6 @@ impl NativeHost {
             secrets,
             grants,
             handles,
-            on_event,
             substrate: None,
             substrate_later: None,
             substrate_streams: None,
@@ -175,7 +169,6 @@ impl NativeHost {
         if let Some(deferred) = self.defer_substrate(request).or_else(|| self.answer_guest(request)) {
             return deferred;
         }
-        let on_event = |site: Option<&CallSite>, event: Value| (self.on_event)(site, event);
         let asking = match request {
             IoRequest::Os { orbital, .. } => orbital.as_deref(),
             _ => None,
@@ -183,12 +176,10 @@ impl NativeHost {
         let os = OsHost {
             grants: self.grants.for_orbital(asking),
             handles: &self.handles,
-            on_event: &on_event,
             secrets: Some(self.secrets.as_ref()),
         };
         let ports = PortHost {
             secrets: self.secrets.as_ref(),
-            on_event: &on_event,
             os: Some(&os),
         };
         BlockingHost {
@@ -203,6 +194,7 @@ impl NativeHost {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::resumable::CallSite;
     use orbital_core_base::json_value::from_json_value;
     use crate::effects::executor::SubstrateFailure;
     use crate::entity_source::InMemoryEntityCache;
@@ -224,7 +216,6 @@ pub(crate) mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             OsGrantTable::default(),
             Arc::new(OsHandles::default()),
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
     }
 
@@ -282,7 +273,6 @@ pub(crate) mod tests {
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             OsGrantTable::default(),
             handles,
-            Arc::new(|_: Option<&CallSite>, _: Value| {}),
         )
         .with_substrate(Some(Arc::new(Echo)));
         (host, rx)

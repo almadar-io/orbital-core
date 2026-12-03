@@ -311,10 +311,9 @@ mod tests {
 
     fn call(grants: &OsGrants, library: &str, symbol: &str, signature: &str, args: Vec<Value>) -> Result<Value, OsError> {
         let handles = OsHandles::default();
-        let on_event = |_: Option<&CallSite>, _: Value| {};
         let ask = vec![Value::string(library.to_string()), Value::string(symbol.to_string()), Value::string(signature.to_string()), Value::array(args)];
         let request = IoRequest::Os { op: OsOp::FfiCall, args: ask, key: None, site: None, principal: None, orbital: None };
-        match answer_os(Some(&OsHost { grants, handles: &handles, on_event: &on_event, secrets: None }), &request) {
+        match answer_os(Some(&OsHost { grants, handles: &handles, secrets: None }), &request) {
             IoAnswer::Os(answer) => answer.map(Secret::into_inner),
             other => panic!("{other:?}"),
         }

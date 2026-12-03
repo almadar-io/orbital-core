@@ -56,7 +56,6 @@ fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSi
         Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
-        Arc::new(|_: Option<&CallSite>, _: Value| {}),
     ));
     let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
     let sink = Arc::new(KernelCompletionSink::new(

@@ -712,7 +712,6 @@ fn asking_kernel(keyed: bool) -> Asking {
             Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate(Some(nested.clone() as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
         .with_substrate_later(Some({
@@ -856,7 +855,6 @@ fn live_kernel() -> Live {
             Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate(Some(Arc::new(Streams) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
         .with_substrate_streams(Some(Arc::new(move |op: &str, _: &[Value]| {
@@ -1036,7 +1034,6 @@ fn reading_kernel() -> Reading {
             Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-            Arc::new(|_: Option<&orbital_core_runtime::resumable::CallSite>, _: Value| {}),
         )
         .with_substrate(Some(Arc::new(Gated { entered: std::sync::Mutex::new(entered_tx), release: std::sync::Mutex::new(release_rx) }) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>)),
     );

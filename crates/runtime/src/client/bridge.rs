@@ -492,7 +492,6 @@ impl KernelBridge {
         mut self,
         secrets: std::sync::Arc<dyn crate::secret_source::SecretSource>,
         handles: std::sync::Arc<crate::os_host::OsHandles>,
-        on_event: std::sync::Arc<crate::native_host::StreamEvents>,
     ) -> Self {
         self.kernel.set_os_anchors(handles.anchors.clone());
         let host = crate::native_host::NativeHost::new(
@@ -500,7 +499,6 @@ impl KernelBridge {
             secrets,
             self.kernel.os_grant_table(),
             handles,
-            on_event,
         );
         self.host = Some(std::sync::Arc::new(host));
         self
@@ -720,7 +718,6 @@ mod tests {
         b.host_natively(
             Arc::new(crate::credentials::Credentials::from_env(Default::default())),
             Arc::new(crate::os_host::OsHandles::default()),
-            Arc::new(|_: Option<&crate::resumable::CallSite>, _: Value| {}),
         )
     }
 
