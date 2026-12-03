@@ -841,6 +841,13 @@ struct MailboxTurn {
     row_dispatch: bool,
 }
 
+/// Why a message ends without running ([`OwnerPool::end_unrun`]).
+#[derive(Clone, Copy)]
+enum Unrun {
+    Refused,
+    SessionEnded,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MessageKind {
     Completion,
@@ -1305,7 +1312,7 @@ impl OwnerPool {
                 true
             }
             Err(message) => {
-                self.refuse(to, &id, message);
+                self.end_unrun(None, to, &id, message, Unrun::Refused);
                 false
             }
         }
@@ -1450,24 +1457,34 @@ impl OwnerPool {
         drop(dropped);
     }
 
-    /// A message `to`'s full mailbox refuses: reported, a call answered with the refusal, a sent delivery or tick counted
-    /// (`sendsRefused`); the sender of a delivery hears it from [`Self::send`]'s answer. Any message of a store frame
-    /// refused fails the ask's call, as a pass that failed does, so its asker never waits on a message that will not run.
-    fn refuse(&self, to: Option<usize>, id: &ProcessId, message: OwnerMessage) {
-        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %message.point(), bound = MAILBOX_BOUND, "an owner's mailbox is full: the message is refused");
-        if let ProcessId::Frame(frame) = id {
-            drop(message);
-            self.refuse_call_of(frame);
-            return;
+    /// The one place a message that will not run ends (EXEC-CONC-11), whatever its kind: whoever waits on it hears why and
+    /// what it held is let go. `Refused`: `to`'s full mailbox refused it; a call is answered with the refusal, a viewer's
+    /// dispatch with a refused call, a sent delivery or tick counted (`sendsRefused`, its sender hears it from
+    /// [`Self::send`]'s answer), and any message of a store frame, or a completion, fails its ask's call as a pass that
+    /// failed does. `SessionEnded`: the session it steps ended before it began; the rest of a dispatch that was parked is
+    /// abandoned (it only ends the frames of its open store calls), and every other kind is dropped, its waiter answered
+    /// `Down::Ended` by what it carries.
+    fn end_unrun(&self, kernel: Option<&RuntimeKernel>, to: Option<usize>, id: &ProcessId, message: OwnerMessage, why: Unrun) {
+        match why {
+            Unrun::Refused => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %message.point_in(id), bound = MAILBOX_BOUND, "an owner's mailbox is full: the message is refused"),
+            Unrun::SessionEnded => tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, message = %message.point_in(id), "owner message: a message of an ended session dropped unrun"),
         }
-        match message {
-            OwnerMessage::Call(_, call) => call.end(super::call::Down::Refused(refused_text())),
-            OwnerMessage::Dispatch(message) => message.reply.send(Err(crate::resumable::DispatchError::Kernel(refused_call()))),
-            OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } => {
+        match (why, id, message) {
+            (Unrun::Refused, ProcessId::Frame(frame), message) => {
+                drop(message);
+                self.refuse_call_of(frame);
+            }
+            (Unrun::Refused, _, OwnerMessage::Call(_, call)) => call.end(super::call::Down::Refused(refused_text())),
+            (Unrun::Refused, _, OwnerMessage::Dispatch(message)) => message.reply.send(Err(crate::resumable::DispatchError::Kernel(refused_call()))),
+            (Unrun::Refused, _, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. }) => {
                 self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            OwnerMessage::Completion(completion) => self.refuse_call_of(&completion.key),
-            OwnerMessage::DueTick { .. } | OwnerMessage::GuestTickPass { .. } | OwnerMessage::Continue(_) | OwnerMessage::EndSession { .. } | OwnerMessage::Pass(_) => {}
+            (Unrun::Refused, _, OwnerMessage::Completion(completion)) => self.refuse_call_of(&completion.key),
+            (Unrun::SessionEnded, _, OwnerMessage::Continue(turn)) => match kernel {
+                Some(kernel) => kernel.host_turn(None).end_abandoned(*turn),
+                None => drop(turn),
+            },
+            (_, _, message) => drop(message),
         }
     }
 
@@ -1878,11 +1895,7 @@ impl OwnerPool {
                 _ => next.session().is_some_and(|session| kernel.session_ended(session)),
             };
             if dropped {
-                tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, message = %point, "owner message: a message of an ended session dropped unrun");
-                match next {
-                    OwnerMessage::Continue(turn) => kernel.host_turn(None).end_abandoned(*turn),
-                    dropped => drop(dropped),
-                }
+                self.end_unrun(Some(&kernel), to, id, next, Unrun::SessionEnded);
                 return;
             }
             Self::run_message(&kernel, &runner, next, self, id);
