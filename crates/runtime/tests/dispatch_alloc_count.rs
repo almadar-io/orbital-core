@@ -113,16 +113,19 @@ fn search_dispatch_allocation_count_is_pinned() {
         KernelConfig::for_environment(RuntimeEnvironment::Client),
     );
     k.register_schema(schema()).unwrap();
-    k.dispatch_with_server_leg("Main", "Finder", None, "INIT", Value::Null, None)
+    let turn = k.host_turn(None);
+    turn.dispatch_with_server_leg("Main", "Finder", None, "INIT", Value::Null, None)
         .unwrap();
     let payload = || from_json_value::<Value>(&json!({ "q": "kernel" })).unwrap();
     for _ in 0..3 {
-        k.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", payload(), None)
+        let turn = k.host_turn(None);
+        turn.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", payload(), None)
             .unwrap();
     }
     let p = payload();
     let (n, r) = count(|| {
-        k.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", p, None)
+        let turn = k.host_turn(None);
+        turn.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", p, None)
             .unwrap()
     });
     assert!(r.response.success, "{:?}", r.response.error);
@@ -183,8 +186,10 @@ fn fetch_dispatch_allocation_count_is_pinned() {
         .unwrap();
         cache.write("Ticket", &format!("t{i}"), &row).unwrap();
     }
-    k.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
-    let (n, out) = count(|| k.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
+    let turn = k.host_turn(None);
+    turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    let turn = k.host_turn(None);
+    let (n, out) = count(|| turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
     let rows: usize = out
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -230,9 +235,11 @@ fn engine_pair(workload: &str, kernel: impl Fn() -> (RuntimeKernel, Arc<dyn Enti
     use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoRequest};
     let payload = || from_json_value::<Value>(&body).unwrap();
     let (straight_kernel, _) = kernel();
-    straight_kernel.dispatch(trait_name, None, event, payload()).unwrap();
+    let turn = straight_kernel.host_turn(None);
+    turn.dispatch(trait_name, None, event, payload()).unwrap();
     let p = payload();
-    let (allocs, bytes, straight) = count_bytes(|| straight_kernel.dispatch(trait_name, None, event, p).unwrap());
+    let turn = straight_kernel.host_turn(None);
+    let (allocs, bytes, straight) = count_bytes(|| turn.dispatch(trait_name, None, event, p).unwrap());
     println!("ENGINE_PAIR_STRAIGHT {workload} allocs={allocs} bytes={bytes}");
     let (resumable_kernel, store) = kernel();
     let asks = std::cell::Cell::new(0usize);
@@ -241,7 +248,8 @@ fn engine_pair(workload: &str, kernel: impl Fn() -> (RuntimeKernel, Arc<dyn Enti
         BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
     };
     let resumed = |p: Value| {
-        let started = resumable_kernel.start_dispatch(trait_name, None, event, p, None, None).unwrap();
+        let turn = resumable_kernel.host_turn(None);
+        let started = turn.start_dispatch(trait_name, None, event, p, None, None).unwrap();
         drive_blocking(&resumable_kernel, started, &answer).unwrap()
     };
     resumed(payload());
@@ -285,8 +293,10 @@ const STRAIGHT_THROUGH_FETCH_BYTES: usize = 12_238;
 fn the_resumable_engine_costs_no_more_than_straight_through_did() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (kernel, _store) = fetch_kernel();
-    kernel.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
-    let (allocs, bytes, _) = count_bytes(|| kernel.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
+    let turn = kernel.host_turn(None);
+    turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    let turn = kernel.host_turn(None);
+    let (allocs, bytes, _) = count_bytes(|| turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
     println!("ENGINE_RESUMABLE_ANSWER_NOW fetch allocs={allocs} bytes={bytes}");
     assert!(allocs <= STRAIGHT_THROUGH_FETCH_ALLOCATIONS, "allocations rose: {allocs} > {STRAIGHT_THROUGH_FETCH_ALLOCATIONS}");
     assert!(bytes <= STRAIGHT_THROUGH_FETCH_BYTES, "bytes rose: {bytes} > {STRAIGHT_THROUGH_FETCH_BYTES}");
@@ -418,8 +428,9 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected {other:?}"),
     };
+    let turn = k.host_turn(None);
     let (n, outcomes): (usize, DispatchOutcomes) = count(|| {
-        let progress: Progress<DispatchOutcomes> = k
+        let progress: Progress<DispatchOutcomes> = turn
             .start_dispatch("Browse", None, "GO", Value::Null, None, None)
             .unwrap();
         drive_blocking(&k, progress, &answer).unwrap()
@@ -502,8 +513,9 @@ fn retained_by_loop(blob: &str, steps: usize) -> isize {
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().live;
-    let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     let executed = out.iter().filter(|(_, r)| r.executed).count();
     assert_eq!(executed, steps);
@@ -564,8 +576,9 @@ fn retained_by_counter(steps: usize) -> isize {
     );
     k.register_schema(counter_schema()).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().live;
-    let out = k.dispatch("Counter", None, "TICK", payload).unwrap();
+    let out = turn.dispatch("Counter", None, "TICK", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     held
@@ -595,8 +608,9 @@ fn allocated_by_loop(blob: &str, steps: usize) -> usize {
     );
     k.register_schema(scanner_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     spent
@@ -650,8 +664,9 @@ fn control_a_large_field_read_each_step_is_still_paid_for() {
     );
     k.register_schema(rewriter_schema(&"x".repeat(BLOB))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 10 })).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
+    let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 10);
     assert!(spent > 10 * BLOB, "a field each step rewrites is built each step: {spent} bytes");
@@ -667,7 +682,8 @@ fn control_a_large_field_rewritten_each_step_is_still_a_new_frame() {
     );
     k.register_schema(scanner_schema(&"x".repeat(1024))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 5 })).unwrap();
-    let out = k.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let turn = k.host_turn(None);
+    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 5, "each step's frame differs, so none is a repeat");
 }
 
@@ -707,8 +723,9 @@ fn retained_by_rewrites(blob: &str, steps: usize) -> isize {
     );
     k.register_schema(rewriter_schema(blob)).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": steps })).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().live;
-    let out = k.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
+    let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     held
@@ -766,8 +783,9 @@ fn allocated_by_reads(big: &serde_json::Value, through_let: bool) -> usize {
         Default::default(),
     );
     k.register_schema(reader_schema(big, through_let)).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Read", None, "READ", Value::Null).unwrap();
+    let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     spent
@@ -833,8 +851,9 @@ fn allocated_by_part_reads(list: &serde_json::Value, big: &serde_json::Value, re
         Default::default(),
     );
     k.register_schema(part_reader_schema(list, big, read.clone())).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Read", None, "READ", Value::Null).unwrap();
+    let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1, "{read}");
     spent
@@ -909,8 +928,9 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
             Default::default(),
         );
         k.register_schema(schema(big)).unwrap();
+        let turn = k.host_turn(None);
         let before = alloc_meter::totals().bytes;
-        let out = k.dispatch("Fold", None, "FOLD", Value::Null).unwrap();
+        let out = turn.dispatch("Fold", None, "FOLD", Value::Null).unwrap();
         let spent = alloc_meter::totals().bytes - before;
         assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
         spent
@@ -957,8 +977,9 @@ fn allocated_by_map(list: &serde_json::Value, read: &serde_json::Value) -> usize
         Default::default(),
     );
     k.register_schema(mapper_schema(list, read.clone(), "number")).unwrap();
+    let turn = k.host_turn(None);
     let before = alloc_meter::totals().bytes;
-    let out = k.dispatch("Map", None, "MAP", Value::Null).unwrap();
+    let out = turn.dispatch("Map", None, "MAP", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     spent
@@ -1016,7 +1037,8 @@ fn control_a_callback_sees_its_declared_parameters_under_any_name() {
             other => panic!("no declared result type for {other:?}"),
         };
         k.register_schema(mapper_schema(&json!(["a", "b"]), json!(["array/map", "@entity.list", body]), out_type)).unwrap();
-        let out = k.dispatch("Map", None, "MAP", Value::Null).unwrap();
+        let turn = k.host_turn(None);
+        let out = turn.dispatch("Map", None, "MAP", Value::Null).unwrap();
         serde_json::to_value(&out.last().unwrap().1.entity_data).unwrap()["out"].clone()
     };
     assert_eq!(mapped(json!(["fn", ["x", "i"], ["str/concat", "@x", "@x"]])), json!(["aa", "bb"]));
@@ -1071,7 +1093,8 @@ fn fanout_peak_ratio(listeners: usize) -> f64 {
     let size = (alloc_meter::totals().live - before) as f64;
     let base = alloc_meter::totals().live;
     alloc_meter::reset_peak(base);
-    k.dispatch("Source", None, "GO", payload).unwrap();
+    let turn = k.host_turn(None);
+    turn.dispatch("Source", None, "GO", payload).unwrap();
     (alloc_meter::totals().peak - base) as f64 / size
 }
 
@@ -1093,7 +1116,8 @@ fn fanout_allocs(listeners: usize, rows: usize) -> usize {
     k.register_schema(fanout_schema(listeners)).unwrap();
     let rows: Vec<serde_json::Value> = (0..rows).map(|i| json!({ "label": "x", "n": i })).collect();
     let payload = from_json_value::<Value>(&json!({ "rows": rows })).unwrap();
-    count(|| k.dispatch("Source", None, "GO", payload).unwrap()).0
+    let turn = k.host_turn(None);
+    count(|| turn.dispatch("Source", None, "GO", payload).unwrap()).0
 }
 
 /// The cycle check digests a fan-out's shared payload once, not once per listener: the allocations one more listener
@@ -1133,7 +1157,8 @@ fn a_reduce_that_appends_to_its_accumulator_allocates_linearly() {
 
 /// Live bytes one dispatch of `trait.event` leaves behind, averaged over `runs` after a warm-up.
 fn retained_per_dispatch(k: &RuntimeKernel, trait_name: &str, event: &str, runs: usize) -> f64 {
-    let dispatch = || k.dispatch(trait_name, None, event, from_json_value(&json!({ "id": "c-1" })).unwrap()).unwrap();
+    let turn = k.host_turn(None);
+    let dispatch = || turn.dispatch(trait_name, None, event, from_json_value(&json!({ "id": "c-1" })).unwrap()).unwrap();
     for _ in 0..50 {
         dispatch();
     }
@@ -1380,7 +1405,8 @@ fn projection_allocations(fillers: usize) -> usize {
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     k.register_schema(projection_schema(fillers, false)).unwrap();
-    let outcomes = k.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let turn = k.host_turn(None);
+    let outcomes = turn.dispatch("Notice", None, "GO", Value::Null).unwrap();
     let response = || EventResponse::from_process_results(&outcomes, "Notice", "GO");
     k.client_view(response());
     let full = response();
@@ -1408,7 +1434,8 @@ fn control_an_emit_a_render_pattern_names_still_reaches_the_browser() {
         KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
     );
     k.register_schema(projection_schema(2, true)).unwrap();
-    let outcomes = k.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let turn = k.host_turn(None);
+    let outcomes = turn.dispatch("Notice", None, "GO", Value::Null).unwrap();
     let view = k.client_view(EventResponse::from_process_results(&outcomes, "Notice", "GO"));
     assert!(view.emitted_events.iter().any(|e| e.event == "NOTED"), "a pattern prop names NOTED, so it stays: {view:?}");
 }
@@ -1500,7 +1527,8 @@ fn retained_by_render(k: &RuntimeKernel, session: &str, tag: &str) -> isize {
     let _in_session = k.enter_session(session);
     let payload = from_json_value::<Value>(&json!({ "tag": tag })).unwrap();
     let before = alloc_meter::thread_held().live;
-    let out = k.dispatch("Page", None, "SHOW", payload).unwrap();
+    let turn = k.host_turn(None);
+    let out = turn.dispatch("Page", None, "SHOW", payload).unwrap();
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     drop(out);
     alloc_meter::thread_held().live - before
@@ -1539,3 +1567,30 @@ fn control_a_fresh_kernels_first_render_shares_nothing() {
     println!("RETAINED_RENDER cold={cold} repeat={repeat}");
     assert!(cold > repeat + 16 * 1024, "the render is too small for sharing to show: cold {cold} bytes, repeat {repeat}");
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

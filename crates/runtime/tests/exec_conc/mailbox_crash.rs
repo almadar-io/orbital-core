@@ -99,7 +99,7 @@ fn wait(served: &Served, trait_name: &str) -> (String, CallSite) {
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
         served
             .kernel
-            .start_dispatch(trait_name, None, "WAIT", Value::Null, None, None)
+            .host_turn(None).start_dispatch(trait_name, None, "WAIT", Value::Null, None, None)
             .and_then(|progress| drive_blocking(&served.kernel, progress, &ask))
             .expect("WAIT ran to its end");
     }
@@ -113,7 +113,7 @@ fn complete(served: &Served, (key, site): (String, CallSite)) {
 }
 
 fn state(served: &Served, trait_name: &str) -> String {
-    served.kernel.get_state(trait_name, None).map(|s| s.current_state).unwrap_or_default()
+    served.kernel.host_turn(None).get_state(trait_name, None).map(|s| s.current_state).unwrap_or_default()
 }
 
 #[test]

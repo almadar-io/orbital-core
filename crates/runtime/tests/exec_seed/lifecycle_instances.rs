@@ -32,18 +32,18 @@ fn keyed_kernel() -> RuntimeKernel {
 }
 
 fn row_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.get_state("Row", Some(row)).map_or_else(|| "none".to_string(), |s| s.current_state)
+    kernel.host_turn(None).get_state("Row", Some(row)).map_or_else(|| "none".to_string(), |s| s.current_state)
 }
 
 /// EXEC-SEED-2: what is held for a trait's mount step leaves with that step, not with a keyed row's own `INIT`.
 #[test]
 fn exec_seed_2_a_keyed_rows_init_does_not_release_the_deliveries_held_for_the_traits_mount_step() {
     let kernel = keyed_kernel();
-    kernel.mount_traits(["Source", "Row"]);
-    kernel.dispatch("Source", None, "PING", from_json_value(&json!({ "key": "a" })).unwrap()).unwrap();
-    kernel.dispatch("Row", Some("a"), "INIT", Value::Null).unwrap();
+    kernel.host_turn(None).mount_traits(["Source", "Row"]);
+    kernel.host_turn(None).dispatch("Source", None, "PING", from_json_value(&json!({ "key": "a" })).unwrap()).unwrap();
+    kernel.host_turn(None).dispatch("Row", Some("a"), "INIT", Value::Null).unwrap();
     assert_eq!(row_state(&kernel, "a"), "ready", "row a's own INIT does not release the SEED held for Row's mount step");
-    kernel.dispatch("Row", None, "INIT", Value::Null).unwrap();
+    kernel.host_turn(None).dispatch("Row", None, "INIT", Value::Null).unwrap();
     assert_eq!(row_state(&kernel, "a"), "seeded", "control: the trait's own INIT releases the held SEED to row a");
 }
 
@@ -74,9 +74,9 @@ fn timer_kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
 fn exec_seed_8_remounting_a_trait_forgets_the_deadlines_its_old_state_armed() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = timer_kernel(Arc::clone(&clock));
-    kernel.dispatch("Timer", None, "ARM", Value::Null).unwrap();
+    kernel.host_turn(None).dispatch("Timer", None, "ARM", Value::Null).unwrap();
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: the armed row is due 500 ms on");
-    kernel.remount_traits(["Timer"]);
+    kernel.host_turn(None).remount_traits(["Timer"]);
     clock.store(1_800_000_009_000, Ordering::SeqCst);
     assert!(kernel.due_deadline_ticks().is_empty(), "the reset row has no deadline to fire");
     assert_eq!(kernel.next_deadline_ms(), None);

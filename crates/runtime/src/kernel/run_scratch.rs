@@ -101,11 +101,11 @@ mod tests {
     #[test]
     fn one_thread_reads_back_the_stamp_and_origin_it_set() {
         let kernel = kernel();
-        let _stamp = kernel.hold_stamp(11.0);
+        let _stamp = kernel.host_turn(None).hold_stamp(11.0);
         let mut origin = envelope::Origin { seq: 7, ..Default::default() };
-        kernel.hold_origin(&mut origin);
+        kernel.host_turn(None).hold_origin(&mut origin);
         assert_eq!(kernel.scratch().dispatch_now.read().unwrap(), 11.0);
-        assert_eq!(kernel.held_dispatch(), Some(7));
+        assert_eq!(kernel.host_turn(None).held_dispatch(), Some(7));
     }
 
     #[test]
@@ -116,11 +116,11 @@ mod tests {
             let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
             std::thread::spawn(move || {
                 let _run = kernel.enter_context(&viewer_scope::RunContext::default());
-                let stamp = kernel.hold_stamp(now);
+                let stamp = kernel.host_turn(None).hold_stamp(now);
                 let mut origin = envelope::Origin { seq, ..Default::default() };
-                kernel.hold_origin(&mut origin);
+                kernel.host_turn(None).hold_origin(&mut origin);
                 barrier.wait();
-                let seen = (stamp.now, kernel.scratch().dispatch_now.read().unwrap(), kernel.held_dispatch());
+                let seen = (stamp.now, kernel.scratch().dispatch_now.read().unwrap(), kernel.host_turn(None).held_dispatch());
                 barrier.wait();
                 seen
             })
@@ -137,16 +137,16 @@ mod tests {
         let context = Arc::new(viewer_scope::RunContext::default());
         let (stamp, origin) = {
             let _run = kernel.enter_context(&context);
-            let stamp = kernel.hold_stamp(5.0);
+            let stamp = kernel.host_turn(None).hold_stamp(5.0);
             let mut origin = envelope::Origin { seq: 9, ..Default::default() };
-            kernel.hold_origin(&mut origin);
+            kernel.host_turn(None).hold_origin(&mut origin);
             (stamp, origin)
         };
         let resumed = {
             let kernel = Arc::clone(&kernel);
             std::thread::spawn(move || {
                 let _run = kernel.enter_context(&context);
-                (kernel.scratch().dispatch_now.read().unwrap(), kernel.held_dispatch())
+                (kernel.scratch().dispatch_now.read().unwrap(), kernel.host_turn(None).held_dispatch())
             })
             .join()
             .unwrap()

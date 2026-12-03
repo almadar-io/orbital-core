@@ -1622,9 +1622,9 @@ mod os_completion {
         });
         let on_done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
         let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, on_done));
-        let progress = kernel.start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
+        let progress = kernel.host_turn(None).start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
         sink.drive(progress).unwrap();
-        let held = kernel.snapshot_trait("Sup", None);
+        let held = kernel.host_turn(None).snapshot_trait("Sup", None);
         (held.state, serde_json::to_value(&held.entity).unwrap()["got"].clone())
     }
 
@@ -1645,7 +1645,7 @@ mod os_completion {
     }
 
     fn go_sup(wired: &Wired) {
-        let progress = wired.kernel.start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
         wired.sink.drive(progress).unwrap();
     }
 
@@ -1692,12 +1692,12 @@ mod os_completion {
         let started = std::time::Instant::now();
         go_sup(&wired);
         assert!(started.elapsed() < Duration::from_millis(700), "the dispatch blocked on a pipe read: {:?}", started.elapsed());
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "reading");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "reading");
         let (first, _) = wired.done.recv_timeout(Duration::from_secs(10)).expect("the stderr read completes while stdout is still empty");
         assert_eq!(first, "ERR_DONE");
         let (second, _) = wired.done.recv_timeout(Duration::from_secs(10)).expect("the stdout read completes later");
         assert_eq!(second, "OUT_DONE");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert!(held.entity.get_path("err").is_some_and(|v| !v.is_null()), "{:?}", held.entity);
         assert!(held.entity.get_path("out").is_some_and(|v| !v.is_null()), "{:?}", held.entity);
     }
@@ -1795,11 +1795,11 @@ mod os_completion {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
         go_sup(&wired);
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "reading", "the GO dispatch does not take the read in place");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "reading", "the GO dispatch does not take the read in place");
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "READ_DONE");
         assert!(summary.is_ok(), "{summary:?}");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "read");
         assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
         assert_eq!(held.entity.get_path("eof"), Some(&Value::Bool(false)));
@@ -1811,9 +1811,9 @@ mod os_completion {
     fn control_an_unkeyed_read_file_is_answered_inline() {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
-        let progress = wired.kernel.start_dispatch("Sup", None, "SLURP_NOW", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "SLURP_NOW", Value::Null, None, None).unwrap();
         wired.sink.drive(progress).unwrap();
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "slurped", "answered within the SLURP_NOW dispatch");
         assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
         assert!(wired.done.recv_timeout(Duration::from_millis(300)).is_err(), "no completion dispatch without a key");
@@ -1823,13 +1823,13 @@ mod os_completion {
     fn a_keyed_routed_read_file_is_delivered_as_its_own_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
-        let progress = wired.kernel.start_dispatch("Sup", None, "SLURP", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "SLURP", Value::Null, None, None).unwrap();
         wired.sink.drive(progress).unwrap();
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "slurping", "the SLURP dispatch does not take the read in place");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "slurping", "the SLURP dispatch does not take the read in place");
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "SLURPED");
         assert!(summary.is_ok(), "{summary:?}");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "slurped");
         assert_eq!(held.entity.get_path("data"), Some(&Value::bytes(b"hello".to_vec())));
         assert_eq!(held.entity.get_path("key"), Some(&Value::string("f2")));
@@ -1843,7 +1843,7 @@ mod os_completion {
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "CHILD_EXITED");
         assert!(summary.is_ok(), "{summary:?}");
-        let held = wired.kernel.snapshot_trait("Sup", None);
+        let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
         assert_eq!(held.state, "recorded");
         assert_eq!(held.entity.get_path("code"), Some(&Value::Number(3.0)));
         assert_eq!(held.entity.get_path("key"), Some(&Value::string("child")));
@@ -1854,7 +1854,7 @@ mod os_completion {
     fn cancelling_the_key_before_the_child_ends_dispatches_no_completion_and_the_trait_keeps_waiting() {
         let wired = wired("sleep 30");
         go_sup(&wired);
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "waiting");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "waiting");
         assert!(wired
             .handles
             .cancel_completion(&orbital_core_runtime::resumable::host_call_key(
@@ -1862,7 +1862,7 @@ mod os_completion {
             )));
         wired.handles.close_all();
         assert!(wired.done.recv_timeout(Duration::from_millis(500)).is_err(), "a cancelled key completed");
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "waiting");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "waiting");
     }
 
     const CHAIN_LIMIT: usize = 2100;
@@ -1914,7 +1914,7 @@ mod os_completion {
     }
 
     fn number_of(wired: &Wired, field: &str) -> f64 {
-        match wired.kernel.snapshot_trait("Sup", None).entity.get_path(field) {
+        match wired.kernel.host_turn(None).snapshot_trait("Sup", None).entity.get_path(field) {
             Some(read) if read.is_numeric() => read.as_number().expect("an exact number"),
             other => panic!("{field}: {other:?}"),
         }
@@ -1926,7 +1926,7 @@ mod os_completion {
         let wired = chain_wired(dir.path(), Some("k"), CHAIN_LIMIT);
         go_sup(&wired);
         let mut completions = 0usize;
-        while wired.kernel.snapshot_trait("Sup", None).state != "done" {
+        while wired.kernel.host_turn(None).snapshot_trait("Sup", None).state != "done" {
             let (event, summary) = wired.done.recv_timeout(Duration::from_secs(20)).expect("the chain stalled");
             assert!(summary.is_ok(), "{event}: {summary:?}");
             completions += 1;
@@ -1940,10 +1940,10 @@ mod os_completion {
     fn control_the_same_chain_answered_inline_is_still_cut_at_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let wired = chain_wired(dir.path(), None, CHAIN_LIMIT);
-        let progress = wired.kernel.start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
+        let progress = wired.kernel.host_turn(None).start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
         let outcomes = wired.sink.drive(progress).unwrap();
         assert!(outcomes.iter().any(|(_, result)| result.cascade_cut.is_some()), "an inline chain must hit CROSS_TRAIT_CASCADE_CAP");
-        assert_ne!(wired.kernel.snapshot_trait("Sup", None).state, "done");
+        assert_ne!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "done");
         assert!(number_of(&wired, "n") < CHAIN_LIMIT as f64);
     }
 
@@ -1958,7 +1958,7 @@ mod os_completion {
                 let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("deferred refusal");
                 assert_eq!((event.as_str(), summary.is_ok()), ("BAD", true));
             }
-            let held = wired.kernel.snapshot_trait("Sup", None);
+            let held = wired.kernel.host_turn(None).snapshot_trait("Sup", None);
             assert_eq!(held.state, "bad");
             let mut got = serde_json::to_value(&held.entity).unwrap()["got"].clone();
             got.as_object_mut().unwrap().remove("key");
@@ -2011,7 +2011,7 @@ mod os_completion {
             assert_eq!(event, expected);
             assert!(summary.is_ok(), "{event}: {summary:?}");
         }
-        assert_eq!(wired.kernel.snapshot_trait("Sup", None).state, "done");
+        assert_eq!(wired.kernel.host_turn(None).snapshot_trait("Sup", None).state, "done");
         assert_eq!(std::fs::read(&out).unwrap(), b"data");
         assert!(!tmp.exists());
     }
@@ -2716,9 +2716,9 @@ mod os_grants_per_orbital {
         let on_done: Arc<CompletionDone> =
             Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
         let sink = KernelCompletionSink::new(kernel.clone(), answer, on_done);
-        let progress = kernel.start_dispatch(trait_name, None, "GO", Value::Null, None, None).unwrap();
+        let progress = kernel.host_turn(None).start_dispatch(trait_name, None, "GO", Value::Null, None, None).unwrap();
         sink.drive(progress).unwrap();
-        kernel.snapshot_trait(trait_name, None).state
+        kernel.host_turn(None).snapshot_trait(trait_name, None).state
     }
 
     fn home() -> Json {

@@ -760,7 +760,7 @@ fn fly(
 ) -> (Vec<IoRequest>, Result<DispatchOutcomes, String>) {
     let mut log = Vec::new();
     let mut progress = kernel
-        .start_dispatch("Tickets", None, event, Value::Null, None, None)
+        .host_turn(None).start_dispatch("Tickets", None, event, Value::Null, None, None)
         .unwrap();
     loop {
         match progress {
@@ -1541,7 +1541,7 @@ fn a_batch_on_a_store_without_atomic_writes_restores_what_it_applied() {
         KernelConfig::default(),
     );
     k.register_schema(schema).unwrap();
-    let out = k.dispatch("Tickets", None, "GO", Value::Null).unwrap();
+    let out = k.host_turn(None).dispatch("Tickets", None, "GO", Value::Null).unwrap();
     assert!(out
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

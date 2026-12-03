@@ -199,16 +199,16 @@ fn go(served: &Served, viewer: &str, message: bool) -> Receiver<Result<DispatchO
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, viewer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), viewer.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&viewer);
+        let turn = kernel.host_turn(Some(&viewer));
         let result = if message {
             let program = Arc::clone(&kernel);
             let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Desk", None, "GO", Value::Null, None, None));
-            match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+            match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
                 Ok(reply) => reply.wait().map_err(|e| e.to_string()),
                 Err(_) => Err("answered back to run in place".to_string()),
             }
         } else {
-            kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).and_then(|progress| sink.drive(progress)).map_err(|e| e.to_string())
+            turn.start_dispatch("Desk", None, "GO", Value::Null, None, None).and_then(|progress| sink.drive(progress)).map_err(|e| e.to_string())
         };
         let _ = tx.send(result);
     });
@@ -285,7 +285,7 @@ fn complete(served: &Served, key: String, site: CallSite) {
 }
 
 fn state(kernel: &RuntimeKernel, trait_name: &str, row: &str) -> String {
-    kernel.get_state(trait_name, Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state(trait_name, Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// `GO` of [`ordered_program`] run as `message` or on a host's thread, the second child's read answered and its row done
@@ -311,8 +311,8 @@ fn unserved() -> DispatchOutcomes {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(ordered_program(true)).unwrap();
     let rows = InMemoryEntityCache::new();
-    let _viewer = kernel.enter_session("order-alone");
-    let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
+    let turn = kernel.host_turn(Some("order-alone"));
+    let progress = turn.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
     orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(request)).unwrap()
 }
 

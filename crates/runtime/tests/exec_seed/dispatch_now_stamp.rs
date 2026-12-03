@@ -81,6 +81,7 @@ fn field(
 
 fn go(kernel: &RuntimeKernel) -> Vec<(String, orbital_core_runtime::process_result::ProcessEventResult)> {
     kernel
+        .host_turn(None)
         .dispatch("Source", None, "GO", Value::Object(Default::default()))
         .unwrap()
 }
@@ -109,9 +110,9 @@ fn each_dispatch_gets_its_own_later_stamp() {
 #[test]
 fn each_tick_firing_is_stamped_on_its_own() {
     let kernel = kernel();
-    let first = kernel.process_tick("Source", None, "beat").unwrap();
+    let first = kernel.host_turn(None).process_tick("Source", None, "beat").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let second = kernel.process_tick("Source", None, "beat").unwrap();
+    let second = kernel.host_turn(None).process_tick("Source", None, "beat").unwrap();
     let at = |r: &orbital_core_runtime::process_result::ProcessEventResult| {
         r.entity_data
             .to_value()

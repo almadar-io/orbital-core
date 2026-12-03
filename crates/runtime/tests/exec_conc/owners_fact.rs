@@ -91,8 +91,8 @@ fn cascade_program() -> OrbitalSchema {
 #[test]
 fn each_outcome_reports_its_owner_and_whether_it_crossed() {
     let kernel = crate::support::TestKernel::server().register(cascade_program());
-    let _viewer = kernel.enter_session("s1");
-    let outcomes = kernel.dispatch("View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+    let turn = kernel.host_turn(Some("s1"));
+    let outcomes = turn.dispatch("View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
     let owners = kernel.outcome_owners(&outcomes);
     let seen: Vec<(String, String, &str, bool)> = outcomes
         .iter()
@@ -128,8 +128,8 @@ fn table_entries(tables: &Json, table: &str) -> u64 {
 fn a_painted_page_shows_in_the_render_and_frame_tables() {
     let kernel = crate::support::TestKernel::server().register(painting_program());
     {
-        let _session = kernel.enter_session("ana");
-        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        let turn = kernel.host_turn(Some("ana"));
+        turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     }
     let tables = value_to_json(&kernel.tables_fact());
     assert!(table_entries(&tables, "renders") > 0, "the painted instance is not counted: {tables}");
@@ -160,7 +160,7 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
 #[test]
 fn a_dispatch_on_a_thread_that_never_entered_a_session_leaves_no_thread_table() {
     let kernel = crate::support::TestKernel::server().register(painting_program());
-    kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    kernel.host_turn(None).dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     let tables = value_to_json(&kernel.tables_fact());
     for gone in ["sessionThreads", "askerThreads", "seamThreads", "runIdentities"] {
         assert!(tables.as_array().unwrap().iter().all(|t| t["table"] != gone), "{gone} is still a table: {tables}");

@@ -3374,7 +3374,7 @@ mod store_ask_frame_tests {
         let owner = kernel.viewer_owner("viewer").expect("a served program has schedulers");
         owner.open_store_ask_frame_for_test("store-9");
         let _detached = kernel.enter_detached();
-        assert!(matches!(owner.unit_owner("Driver", Some("store-9")).unwrap(), UnitOwner::Here));
+        assert!(matches!(owner.host_turn(None).unit_owner("Driver", Some("store-9")).unwrap(), UnitOwner::Here));
     }
 
     #[test]
@@ -3383,7 +3383,7 @@ mod store_ask_frame_tests {
         let owner = kernel.viewer_owner("viewer").expect("a served program has schedulers");
         owner.open_store_ask_frame_for_test("store-9");
         let _detached = kernel.enter_detached();
-        assert!(matches!(owner.unit_owner("Driver", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Send(..)));
+        assert!(matches!(owner.host_turn(None).unit_owner("Driver", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Send(..)));
     }
 
     // EXEC-CONC-13 (step 4c): a viewer's unit on a keyed row, stepped in its session kernel's outermost turn, is a call
@@ -3393,7 +3393,7 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _unit = stepping(&owner);
-        assert!(matches!(owner.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+        assert!(matches!(owner.host_turn(None).unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
     }
 
     // A called unit runs detached: its own crossing to another owner is sent, never called, so a callee never waits
@@ -3404,10 +3404,10 @@ mod store_ask_frame_tests {
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _unit = stepping(&owner);
         let _detached = kernel.enter_detached();
-        assert!(matches!(owner.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Send(..)));
+        assert!(matches!(owner.host_turn(None).unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Send(..)));
         let row_kernel = kernel.owner_of_site("Line", "k1");
         let elsewhere = (0..512).map(|i| format!("r{i}")).find(|row| !Arc::ptr_eq(&kernel.owner_of_site("Line", row), &row_kernel)).expect("a row on another row kernel");
-        assert!(matches!(row_kernel.unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Send(..)));
+        assert!(matches!(row_kernel.host_turn(None).unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Send(..)));
     }
 
     // Owner 2026-11-30 night, Q2 (step 4e, replacing `a_dispatch_nested_in_place_steps_the_row_here`): a viewer's
@@ -3417,9 +3417,9 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _unit = stepping(&owner);
-        let run = owner.nested_run().expect("a scheduler kernel's run may nest");
+        let run = owner.host_turn(None).nested_run().expect("a scheduler kernel's run may nest");
         let _token = owner.nest(&run);
-        let refused = match owner.unit_owner("Line", Some("k1")) {
+        let refused = match owner.host_turn(None).unit_owner("Line", Some("k1")) {
             Err(KernelError::NestedCrossing(edge)) => {
                 assert_eq!((edge.trait_name.as_str(), edge.row.as_deref()), ("Line", Some("k1")));
                 edge.to_string()
@@ -3428,7 +3428,7 @@ mod store_ask_frame_tests {
             Ok(_) => panic!("a nested dispatch reached another owner's row"),
         };
         assert!(refused.contains("nested in place") && refused.contains("Line") && refused.contains("k1") && refused.contains("scheduler-"), "{refused}");
-        assert!(matches!(owner.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)), Err(KernelError::NestedCrossing(edge)) if edge.to == "program"));
+        assert!(matches!(owner.host_turn(None).unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)), Err(KernelError::NestedCrossing(edge)) if edge.to == "program"));
     }
 
     // Control: the same nested dispatch steps its own state (a store ask frame it runs), while a child run inside it
@@ -3438,12 +3438,12 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _unit = stepping(&owner);
-        let run = owner.nested_run().expect("a scheduler kernel's run may nest");
+        let run = owner.host_turn(None).nested_run().expect("a scheduler kernel's run may nest");
         let _token = owner.nest(&run);
         let store_frame = "store-own";
         owner.open_store_ask_frame_for_test(store_frame);
-        assert!(matches!(owner.unit_owner("Desk", Some(store_frame)).unwrap(), UnitOwner::Here));
-        assert!(matches!(owner.unit_owner("Line", Some("k1")), Err(KernelError::NestedCrossing(edge)) if edge.trait_name == "Line" && edge.row.as_deref() == Some("k1")));
+        assert!(matches!(owner.host_turn(None).unit_owner("Desk", Some(store_frame)).unwrap(), UnitOwner::Here));
+        assert!(matches!(owner.host_turn(None).unit_owner("Line", Some("k1")), Err(KernelError::NestedCrossing(edge)) if edge.trait_name == "Line" && edge.row.as_deref() == Some("k1")));
     }
 
     // Step 4d: a viewer's unit on the program's own state (a `boot` singleton) is a call to the program's kernel.
@@ -3452,7 +3452,7 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _unit = stepping(&owner);
-        assert!(matches!(owner.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)));
+        assert!(matches!(owner.host_turn(None).unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)));
     }
 
     // A store ask frame's messages step on a row kernel, never a session kernel or the program's, and one key always
@@ -3527,7 +3527,7 @@ mod store_ask_frame_tests {
     fn a_host_entry_on_a_shared_kernel_is_a_program_mailbox_message_with_no_nested_proof() {
         let kernel = bare_shared();
         assert!(kernel.here_program().is_some(), "a shared kernel is served from the start");
-        assert!(kernel.nested_run().is_err(), "a host entry holds no running unit, so it cannot run in place");
+        assert!(kernel.host_turn(None).nested_run().is_err(), "a host entry holds no running unit, so it cannot run in place");
     }
 
     struct Lands(Arc<std::sync::atomic::AtomicBool>);
@@ -3607,7 +3607,7 @@ mod store_ask_frame_tests {
     fn a_unit_of_a_running_turn_mints_the_nested_proof_and_runs_in_place() {
         let kernel = bare_shared();
         let _turn = InMailboxTurn::enter(MailboxTurn { pool: 0, to: None, kind: MessageKind::Other, process: None, row_dispatch: false });
-        let run = kernel.nested_run().expect("a unit of a running turn may nest");
+        let run = kernel.host_turn(None).nested_run().expect("a unit of a running turn may nest");
         assert_eq!(run.proof(), NestedProof::Unit);
         let outcomes = kernel.run_nested(run, || Ok(crate::resumable::Progress::Done(Vec::new()))).expect("the nested run ends where it is");
         assert!(outcomes.is_empty());
@@ -3693,14 +3693,14 @@ mod store_ask_frame_tests {
         let row_kernel = kernel.owner_of_site("Line", "k1");
         let sibling = sibling_of(&kernel, &row_kernel, "k1");
         let _turn = row_turn(&pool, row_kernel.owner_index, "k1");
-        assert!(matches!(row_kernel.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Here));
+        assert!(matches!(row_kernel.host_turn(None).unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Here));
         {
             let _detached = kernel.enter_detached();
-            assert!(matches!(row_kernel.unit_owner("Line", Some(&sibling)).unwrap(), UnitOwner::Send(..)));
+            assert!(matches!(row_kernel.host_turn(None).unit_owner("Line", Some(&sibling)).unwrap(), UnitOwner::Send(..)));
         }
         let _unit = stepping(&row_kernel);
-        assert!(matches!(row_kernel.unit_owner("Line", Some(&sibling)), Err(KernelError::NestedCrossing(edge)) if edge.row.as_deref() == Some(sibling.as_str())), "a caller running a step on the callee's kernel without parking waits on itself");
-        assert!(matches!(row_kernel.unit_owner_in("Line", Some(&sibling), true, false).unwrap(), UnitOwner::Call(..)), "a caller that parks gives its thread up");
+        assert!(matches!(row_kernel.host_turn(None).unit_owner("Line", Some(&sibling)), Err(KernelError::NestedCrossing(edge)) if edge.row.as_deref() == Some(sibling.as_str())), "a caller running a step on the callee's kernel without parking waits on itself");
+        assert!(matches!(row_kernel.host_turn(None).unit_owner_in("Line", Some(&sibling), true, false).unwrap(), UnitOwner::Call(..)), "a caller that parks gives its thread up");
     }
 
     // A row kernel's turn reaches another row kernel's row by a call, a store frame's work reaches the program's state by a
@@ -3713,21 +3713,21 @@ mod store_ask_frame_tests {
         let elsewhere = row_elsewhere(&kernel, &row_kernel);
         {
             let _unit = stepping(&row_kernel);
-            assert!(matches!(row_kernel.unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Call(..)));
+            assert!(matches!(row_kernel.host_turn(None).unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Call(..)));
         }
         let frame_kernel = Arc::clone(&pool.schedulers[pool.frame_scheduler("store-1")]);
         {
             let _unit = stepping(&frame_kernel);
             let _frame = InMailboxTurn::enter(MailboxTurn { pool: Arc::as_ptr(&pool) as usize, to: frame_kernel.owner_index, kind: MessageKind::Other, process: Some(frame("store-1")), row_dispatch: false });
-            assert!(matches!(frame_kernel.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)));
-            assert!(matches!(frame_kernel.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+            assert!(matches!(frame_kernel.host_turn(None).unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)));
+            assert!(matches!(frame_kernel.host_turn(None).unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
             let _detached = kernel.enter_detached();
-            assert!(matches!(frame_kernel.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)), "a frame's pass parks on its reply even when nobody waits on the frame");
+            assert!(matches!(frame_kernel.host_turn(None).unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, None)), "a frame's pass parks on its reply even when nobody waits on the frame");
         }
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _unit = stepping(&owner);
         let _seam = owner.enter_store_seam();
-        assert!(matches!(owner.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+        assert!(matches!(owner.host_turn(None).unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
     }
 
     // P-058 L1: a turn of the program's mailbox parked on a store call holds that mailbox: its other messages wait; the rest
@@ -3743,7 +3743,7 @@ mod store_ask_frame_tests {
         let hold = kernel.hold_parked_owner(None);
         assert!(hold.as_ref().is_some_and(|hold| hold.process == ProcessId::Program));
         assert_eq!(kernel.owner_hold_count(), 1);
-        let turn = YieldedTurn { continuation: kernel.idle_continuation(), held: Box::new(()), what: "held".into(), viewer: false, completion: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0 };
+        let turn = YieldedTurn { continuation: kernel.host_turn(None).idle_continuation(), held: Box::new(()), what: "held".into(), viewer: false, completion: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0 };
         pool.park(None, ProcessId::Program, turn, &call);
         let runner = pool.runner.upgrade();
         let runnable = |pool: &OwnerPool| {
@@ -3893,7 +3893,7 @@ mod store_ask_frame_tests {
     }
 
     fn desk_state(kernel: &RuntimeKernel) -> String {
-        kernel.get_state("Desk", None).map(|state| state.current_state).unwrap_or_default()
+        kernel.host_turn(None).get_state("Desk", None).map(|state| state.current_state).unwrap_or_default()
     }
 
     /// EXEC-QUEUE-9 / EXEC-CONC-11 (messages survey D3): a delivery a full row mailbox refuses reaches its emitter as
@@ -3907,7 +3907,7 @@ mod store_ask_frame_tests {
         fill_mailbox(&pool, &line("k1"), to);
         let sent = {
             let _detached = kernel.enter_detached();
-            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap())
+            kernel.host_turn(None).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap())
         };
         let refused = queue_len(&pool, &line("k1")) == MAILBOX_BOUND;
         empty_mailbox(&pool, &line("k1"));
@@ -3925,8 +3925,8 @@ mod store_ask_frame_tests {
         let to = kernel.owner_of_site("Line", "k1").owner_index;
         fill_mailbox(&pool, &line("k1"), to);
         let called = {
-            let _viewer = kernel.enter_session("viewer");
-            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap())
+            let turn = kernel.host_turn(Some("viewer"));
+            turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap())
         };
         empty_mailbox(&pool, &line("k1"));
         let error = match called {
@@ -3942,7 +3942,7 @@ mod store_ask_frame_tests {
     fn control_a_refusal_the_sender_makes_itself_reaches_the_emitter() {
         let kernel = rejecting_rows();
         let _detached = kernel.enter_detached();
-        kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "" })).unwrap()).unwrap();
+        kernel.host_turn(None).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "" })).unwrap()).unwrap();
         assert_eq!(desk_state(&kernel), "invalid");
     }
 
@@ -3956,7 +3956,7 @@ mod store_ask_frame_tests {
         {
             let _hold = pool.hold_frame("store-full");
             fill_frame(&pool, MAILBOX_BOUND);
-            let driver = kernel.idle_continuation();
+            let driver = kernel.host_turn(None).idle_continuation();
             pool.send(Some(pool.frame_scheduler("store-full")), OwnerMessage::Pass(Box::new(super::super::store_park::DriverPass { driver, call: call.clone() })));
             clear_frame(&pool);
         }
@@ -4019,7 +4019,7 @@ mod store_ask_frame_tests {
         let runs = [pool.proc_run(None, earlier.clone()), pool.proc_run(None, later.clone())];
         let ranks = || runs.iter().map(|run| run.rank()).collect::<Vec<u8>>();
         assert_eq!(ranks(), [1, 1]);
-        let resume = YieldedTurn { continuation: kernel.idle_continuation(), held: Box::new(()), what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0 };
+        let resume = YieldedTurn { continuation: kernel.host_turn(None).idle_continuation(), held: Box::new(()), what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0 };
         pool.procs.lock().map.get_mut(&later).expect("the later mailbox").put(OwnerMessage::Continue(Box::new(resume)), false);
         assert_eq!(ranks(), [1, 0]);
         assert_eq!(super::super::scheduler::pick::pick(ranks()), Some(1), "the mailbox the resume reached runs before the earlier one");
@@ -4163,7 +4163,7 @@ mod store_ask_frame_tests {
         assert!(owner.admit_entry().is_err(), "an untokened entry on a stepping thread was admitted");
         assert!(!owner.nested_here());
         {
-            let run = owner.nested_run().expect("a scheduler kernel's run may nest");
+            let run = owner.host_turn(None).nested_run().expect("a scheduler kernel's run may nest");
             let _token = owner.nest(&run);
             assert!(owner.admit_entry().is_ok(), "a tokened nested run was refused");
             assert!(owner.nested_here());
@@ -4182,7 +4182,7 @@ mod store_ask_frame_tests {
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _program = stepping(&kernel);
         let _session = stepping(&owner);
-        match owner.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)) {
+        match owner.host_turn(None).unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)) {
             Err(KernelError::NestedCrossing(edge)) => {
                 assert_eq!(edge.trait_name, "Desk");
                 assert_eq!(edge.to, "program");
@@ -4337,15 +4337,15 @@ mod store_ask_frame_tests {
     }
 
     fn beat_n(kernel: &RuntimeKernel, session: &str) -> Option<f64> {
-        let _session = kernel.enter_session(session);
-        kernel.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
+        let turn = kernel.host_turn(Some(session));
+        turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
     }
 
     /// `session`'s `Beat` asked, then its `pulse` sent to its session kernel as a tick message, parked on its store call.
     fn tick_parked(served: &Deferring, session: &str) -> usize {
         {
-            let _session = served.kernel.enter_session(session);
-            served.kernel.dispatch("Beat", None, "ASK", Value::Null).unwrap();
+            let turn = served.kernel.host_turn(Some(session));
+            turn.dispatch("Beat", None, "ASK", Value::Null).unwrap();
         }
         let parks = park_row(&served.kernel, "parksOnStoreCalls");
         let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();

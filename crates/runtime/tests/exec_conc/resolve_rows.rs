@@ -70,8 +70,8 @@ fn resolved_from_a_host(kernel: &Arc<RuntimeKernel>, session: Option<&str>) -> R
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, session) = (Arc::clone(kernel), session.map(str::to_string));
     std::thread::spawn(move || {
-        let _viewer = session.as_deref().map(|session| kernel.enter_session(session));
-        let _ = tx.send(kernel.resolve_rows(&reference()));
+        let turn = kernel.host_turn(session.as_deref());
+        let _ = tx.send(turn.resolve_rows(&reference()));
     });
     rx.recv_timeout(Duration::from_secs(30)).expect("the resolve ended").expect("the resolve answered")
 }
@@ -97,7 +97,7 @@ fn a_host_threads_resolve_on_a_served_program_steps_no_owners_state_and_answers_
     let alone = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
     alone.register_schema(program()).unwrap();
     with_rows(&alone);
-    let unserved = alone.resolve_rows(&reference()).unwrap();
+    let unserved = alone.host_turn(None).resolve_rows(&reference()).unwrap();
     assert_eq!(signed_out, unserved);
     assert_eq!(in_session, unserved);
     assert_eq!(unserved.rows.len(), 2, "the gone row is omitted: {unserved:?}");

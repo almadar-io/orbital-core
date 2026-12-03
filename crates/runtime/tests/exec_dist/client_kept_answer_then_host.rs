@@ -79,30 +79,30 @@ fn host_answer() -> EventResponse {
 }
 
 fn n(k: &RuntimeKernel) -> Value {
-    let row = k.snapshot_trait("Body", None).entity;
+    let row = k.host_turn(None).snapshot_trait("Body", None).entity;
     row.as_object().and_then(|o| o.get("n").cloned()).unwrap_or(Value::Null)
 }
 
 fn state(k: &RuntimeKernel) -> String {
-    k.get_state("Body", None).map(|s| s.current_state).unwrap_or_default()
+    k.host_turn(None).get_state("Body", None).map(|s| s.current_state).unwrap_or_default()
 }
 
 #[test]
 fn the_hosts_answer_folded_after_a_kept_answer_painted_reaches_the_client_page() {
     let k = client();
-    let d = k.dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
-    k.dispatch_with_server_leg("Store", "Bridge", None, "KEPT_READ", Value::Null, Some("c1")).unwrap();
+    k.host_turn(None).dispatch_with_server_leg("Store", "Bridge", None, "KEPT_READ", Value::Null, Some("c1")).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(1.0)), "the kept answer paints first");
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
+    k.host_turn(None).apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(11.0)));
 }
 
 #[test]
 fn control_the_hosts_answer_alone_reaches_the_client_page() {
     let k = client();
-    let d = k.dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
-    k.apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("PathPage", "Body", None, "INIT", Value::Null, Some("c1")).unwrap();
+    k.host_turn(None).apply_server_response(&host_answer(), &already_delivered_from(&d)).unwrap();
     assert_eq!((state(&k), n(&k)), ("ready".to_string(), Value::from(11.0)));
 }
 
@@ -186,7 +186,7 @@ fn browser_schema() -> OrbitalSchema {
 }
 
 fn embedded_n(k: &orbital_core_runtime::embed::EmbeddedKernel) -> Value {
-    let row = k.kernel().snapshot_trait("Body", None).entity;
+    let row = k.kernel().host_turn(None).snapshot_trait("Body", None).entity;
     row.as_object().and_then(|o| o.get("n").cloned()).unwrap_or(Value::Null)
 }
 

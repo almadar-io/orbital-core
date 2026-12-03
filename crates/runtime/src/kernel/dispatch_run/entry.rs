@@ -1764,16 +1764,16 @@ mod dispatch_context_tests {
     }
 
     fn page_state(kernel: &RuntimeKernel, session: &str) -> String {
-        let _session = kernel.enter_session(session);
-        kernel.get_state("Page", None).map(|state| state.current_state).unwrap_or_default()
+        let turn = kernel.host_turn(Some(session));
+        turn.get_state("Page", None).map(|state| state.current_state).unwrap_or_default()
     }
 
     type Parked = (crate::resumable::DispatchContinuation, Vec<PendingRequest>);
 
     /// `GO` started in `ana`'s session and parked on its first ask.
     fn parked_go(kernel: &RuntimeKernel) -> Parked {
-        let _session = kernel.enter_session("ana");
-        match kernel.start_dispatch("Page", None, "GO", Value::Null, None, None).unwrap() {
+        let turn = kernel.host_turn(Some("ana"));
+        match turn.start_dispatch("Page", None, "GO", Value::Null, None, None).unwrap() {
             Progress::Await { continuation, requests } => (continuation, requests),
             Progress::Done(_) => panic!("GO parks on its ask"),
         }
@@ -1845,23 +1845,23 @@ mod dispatch_context_tests {
 
     /// Start `pulse` on the singleton from inside `session`, as an owner's tick message does, and drive it to its end.
     fn pulse_in(kernel: &RuntimeKernel, store: &Store, session: &str) -> DispatchOutcomes {
-        let _session = kernel.enter_session(session);
+        let turn = kernel.host_turn(Some(session));
         let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
-        let progress = kernel.start_tick_rows("Beat", "pulse", &[(singleton.clone(), singleton)]).unwrap();
+        let progress = turn.start_tick_rows("Beat", "pulse", &[(singleton.clone(), singleton)]).unwrap();
         let answer = |request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request);
         crate::resumable::drive_blocking(kernel, progress, &answer).unwrap()
     }
 
     fn beat_in(kernel: &RuntimeKernel, session: &str) -> (Option<String>, Option<f64>) {
-        let _session = kernel.enter_session(session);
-        let state = kernel.get_state("Beat", None).map(|state| state.current_state);
-        let n = kernel.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number);
+        let turn = kernel.host_turn(Some(session));
+        let state = turn.get_state("Beat", None).map(|state| state.current_state);
+        let n = turn.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number);
         (state, n)
     }
 
     fn ask_in(kernel: &RuntimeKernel, session: &str) {
-        let _session = kernel.enter_session(session);
-        kernel.dispatch("Beat", None, "ASK", Value::Null).unwrap();
+        let turn = kernel.host_turn(Some(session));
+        turn.dispatch("Beat", None, "ASK", Value::Null).unwrap();
     }
 
     /// EXEC-DIST-9: a tick that takes its turn after its session ended (the free landed between the owner's check and
@@ -1904,14 +1904,14 @@ mod dispatch_context_tests {
     /// `pulse` started in the program session, parked on its ask.
     fn parked_pulse(kernel: &RuntimeKernel) -> Parked {
         let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
-        match kernel.start_tick_rows("Beat", "pulse", &[(singleton.clone(), singleton)]).unwrap() {
+        match kernel.host_turn(None).start_tick_rows("Beat", "pulse", &[(singleton.clone(), singleton)]).unwrap() {
             Progress::Await { continuation, requests } => (continuation, requests),
             Progress::Done(_) => panic!("pulse parks on its ask"),
         }
     }
 
     fn program_beat_n(kernel: &RuntimeKernel) -> Option<f64> {
-        kernel.step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
+        kernel.host_turn(None).step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
     }
 
     /// A viewerless tick and the seed it begins step the unit's own context, whichever session the thread that drives
@@ -2052,8 +2052,8 @@ mod dispatch_context_tests {
     /// `ana` is signed in as `user` and bound to `locale` and `theme`, as committed `identity/sign-in`, `locale/set` and
     /// `theme/set` steps of another of her dispatches leave her session.
     fn bind_ana(kernel: &RuntimeKernel, user: &str, locale: &str, theme: &str) {
-        let _session = kernel.enter_session("ana");
-        kernel.bind_test_identity(from_json_value(&json!({ "id": user })).unwrap());
+        let turn = kernel.host_turn(Some("ana"));
+        turn.bind_test_identity(from_json_value(&json!({ "id": user })).unwrap());
         kernel.records.set_locale(&orbital_core_base::session_key::SessionKey::viewer("ana").unwrap(), Some(Arc::from(locale)));
         kernel.records.set_theme(&orbital_core_base::session_key::SessionKey::viewer("ana").unwrap(), Some(Arc::from(theme)));
     }
@@ -2088,8 +2088,8 @@ mod dispatch_context_tests {
     }
 
     fn look(kernel: &RuntimeKernel) -> [Option<String>; 3] {
-        let _session = kernel.enter_session("ana");
-        read_as(&kernel.dispatch("Page", None, "LOOK", Value::Null).unwrap(), "Page", "seen")
+        let turn = kernel.host_turn(Some("ana"));
+        read_as(&turn.dispatch("Page", None, "LOOK", Value::Null).unwrap(), "Page", "seen")
     }
 
     fn reading(user: &str, locale: &str, theme: &str) -> [Option<String>; 3] {
@@ -2208,8 +2208,8 @@ mod dispatch_peak_tests {
     }
 
     fn desk_state(kernel: &RuntimeKernel, session: &str) -> String {
-        let _session = kernel.enter_session(session);
-        kernel.get_state("Desk", None).map(|state| state.current_state).unwrap_or_default()
+        let turn = kernel.host_turn(Some(session));
+        turn.get_state("Desk", None).map(|state| state.current_state).unwrap_or_default()
     }
 
     // P-049: a viewer's store ask on a served kernel runs its driver's pass on the frame's worker, on another kernel than
@@ -2218,9 +2218,9 @@ mod dispatch_peak_tests {
     fn a_viewers_store_ask_on_a_served_kernel_leaves_no_peak_window_open() {
         let (kernel, sink, answer) = served();
         {
-            let _session = kernel.enter_session("tab-a");
+            let turn = kernel.host_turn(Some("tab-a"));
             let scope = sink.begin_dispatch_for(Some("tab-a"));
-            let progress = kernel.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
+            let progress = turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
             drive_blocking(&kernel, progress, &|request: &IoRequest| scope.answer(&*answer, request)).unwrap();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -2235,10 +2235,10 @@ mod dispatch_peak_tests {
     #[test]
     fn control_a_store_ask_on_an_unserved_kernel_leaves_no_peak_window_open() {
         let (kernel, store) = kernel();
-        let _session = kernel.enter_session("tab-a");
-        let progress = kernel.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
+        let turn = kernel.host_turn(Some("tab-a"));
+        let progress = turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
         drive_blocking(&kernel, progress, &|request: &IoRequest| crate::resumable::BlockingHost { source: &*store, service: None, substrate: None }.answer(request)).unwrap();
-        assert_eq!(kernel.get_state("Desk", None).map(|state| state.current_state).as_deref(), Some("seen"));
+        assert_eq!(turn.get_state("Desk", None).map(|state| state.current_state).as_deref(), Some("seen"));
         assert_eq!(open_peaks(&kernel), 0);
     }
 }

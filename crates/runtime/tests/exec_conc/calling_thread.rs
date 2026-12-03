@@ -37,15 +37,15 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 }
 
 fn state(kernel: &RuntimeKernel, trait_name: &str, row: Option<&str>) -> String {
-    kernel.get_state(trait_name, row).map(|state| state.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state(trait_name, row).map(|state| state.current_state).unwrap_or_default()
 }
 
 /// A viewer's dispatch whose unit reaches a keyed row: a message to the row's process, then the dispatch ends. The
 /// viewer's own `Desk` is its session process's state, read in that session.
 fn viewer_reaches_a_row(kernel: &Arc<RuntimeKernel>) -> (String, String) {
     {
-        let _viewer = kernel.enter_session("viewer");
-        kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
+        let turn = kernel.host_turn(Some("viewer"));
+        turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
     }
     until("the row stepped", || state(kernel, "Line", Some("k1")) == "done" && !kernel.owner_work_in_flight());
     let desk = {
@@ -77,7 +77,7 @@ fn the_calling_thread_kernel_runs_its_row_processes_on_the_calling_thread() {
 /// A thread that waits on a reply of its own drains what is runnable on a kernel no scheduler thread serves, so the
 /// messages sent before it (a detached delivery) have run when it returns: a send only enqueues.
 fn settle(kernel: &RuntimeKernel) {
-    kernel.dispatch("Line", Some("settle"), "WORK", from_json_value(&json!({ "key": "settle" })).unwrap()).unwrap();
+    kernel.host_turn(None).dispatch("Line", Some("settle"), "WORK", from_json_value(&json!({ "key": "settle" })).unwrap()).unwrap();
 }
 
 // A detached delivery is a message to the row's process, the same on both: the row steps once the sender's turn has ended
@@ -87,7 +87,7 @@ fn a_detached_delivery_is_a_message_on_both() {
     for kernel in [served_with(program()), served_here_with(program())] {
         {
             let _detached = kernel.enter_detached();
-            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k2" })).unwrap()).unwrap();
+            kernel.host_turn(None).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k2" })).unwrap()).unwrap();
         }
         settle(&kernel);
         until("the row stepped", || state(&kernel, "Line", Some("k2")) == "done" && !kernel.owner_work_in_flight());
@@ -105,8 +105,8 @@ fn two_host_threads_on_a_calling_thread_kernel_run_every_row_once() {
             let kernel = Arc::clone(&kernel);
             std::thread::spawn(move || {
                 for at in 0..25 {
-                    let _viewer = kernel.enter_session(&format!("viewer-{thread}-{at}"));
-                    kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": format!("k{thread}-{at}") })).unwrap()).unwrap();
+                    let turn = kernel.host_turn(Some(&format!("viewer-{thread}-{at}")));
+                    turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": format!("k{thread}-{at}") })).unwrap()).unwrap();
                 }
             })
         })
@@ -129,8 +129,8 @@ fn one_host_thread_on_a_calling_thread_kernel_reaches_its_rows_in_order() {
     let kernel = served_here_with(program());
     for at in 0..6 {
         {
-            let _viewer = kernel.enter_session(&format!("viewer-{at}"));
-            kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": format!("k{at}") })).unwrap()).unwrap();
+            let turn = kernel.host_turn(Some(&format!("viewer-{at}")));
+            turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": format!("k{at}") })).unwrap()).unwrap();
         }
         // The row is the program's: read outside the viewer's session, as the viewer's own reads would not find it.
         if at > 0 {
@@ -160,8 +160,8 @@ fn chains() -> OrbitalSchema {
 }
 
 fn chain_state(kernel: &RuntimeKernel, session: &str) -> Option<String> {
-    let _viewer = kernel.enter_session(session);
-    kernel.get_state("Chain", None).map(|state| state.current_state)
+    let turn = kernel.host_turn(Some(session));
+    turn.get_state("Chain", None).map(|state| state.current_state)
 }
 
 /// A session other than `of` that runs on another session kernel. A kernel no host serves has none, so every session is
@@ -180,19 +180,19 @@ fn apart_from(kernel: &RuntimeKernel, of: &str) -> String {
 type Entry = fn(&RuntimeKernel) -> Result<(), String>;
 
 fn go(n: usize) -> impl FnOnce(&RuntimeKernel) -> Result<(), String> + Send + 'static {
-    move |kernel| kernel.dispatch("Chain", None, "GO", from_json_value(&json!({ "n": n })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
+    move |kernel| kernel.host_turn(None).dispatch("Chain", None, "GO", from_json_value(&json!({ "n": n })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn tick(name: &'static str) -> impl FnOnce(&RuntimeKernel) -> Result<(), String> + Send + 'static {
-    move |kernel| kernel.dispatch_tick("Ui", "Chain", None, name, None).map(|_| ()).map_err(|e| e.to_string())
+    move |kernel| kernel.host_turn(None).dispatch_tick("Ui", "Chain", None, name, None).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn poke_by_dispatch(kernel: &RuntimeKernel) -> Result<(), String> {
-    kernel.dispatch("Chain", None, "POKE", orbital_core_base::value::Value::Null).map(|_| ()).map_err(|e| e.to_string())
+    kernel.host_turn(None).dispatch("Chain", None, "POKE", orbital_core_base::value::Value::Null).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn poke_by_process_event(kernel: &RuntimeKernel) -> Result<(), String> {
-    kernel.process_event("Chain", None, "POKE", orbital_core_base::value::Value::Null).map(|_| ()).map_err(|e| e.to_string())
+    kernel.host_turn(None).process_event("Chain", None, "POKE", orbital_core_base::value::Value::Null).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// The state of tab-a's chain when `other`'s `poke`, sent while tab-a's chain `start` is held inside its first unit, has
@@ -286,7 +286,7 @@ fn dispatches_under_a_schedule(kernel: &Arc<RuntimeKernel>) -> Vec<String> {
     let schedule = Schedule::new();
     schedule.run_free();
     kernel.follow_schedule(schedule.clone(), "program");
-    kernel.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k9" })).unwrap()).unwrap();
+    kernel.host_turn(None).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k9" })).unwrap()).unwrap();
     schedule.passed().into_iter().filter(|point| point.contains(":message:dispatch")).collect()
 }
 

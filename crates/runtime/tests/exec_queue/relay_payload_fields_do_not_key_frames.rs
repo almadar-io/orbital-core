@@ -41,12 +41,12 @@ fn kernel(field: &str) -> RuntimeKernel {
 
 fn next_delivery_sees_the_relayed_state(field: &str) -> bool {
     let k = kernel(field);
-    let go = k.dispatch("Starter", None, "GO", Value::Null).unwrap();
+    let go = k.host_turn(None).dispatch("Starter", None, "GO", Value::Null).unwrap();
     assert!(
         go.iter().any(|(t, r)| t == "Asker" && r.executed),
         "the relay reached the listener"
     );
-    k.dispatch("Asker", None, "PING", Value::Null)
+    k.host_turn(None).dispatch("Asker", None, "PING", Value::Null)
         .unwrap()
         .iter()
         .any(|(t, r)| t == "Asker" && r.executed)

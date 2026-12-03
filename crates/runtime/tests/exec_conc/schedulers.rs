@@ -28,11 +28,11 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 
 fn detached(kernel: &RuntimeKernel, event: &str, key: &str) {
     let _detached = kernel.enter_detached();
-    kernel.dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
+    kernel.host_turn(None).dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 fn label_of(point: &str) -> String {
@@ -140,7 +140,7 @@ fn control_a_kernel_with_no_owners_steps_the_row_on_the_dispatching_thread() {
     let answer = |request: &IoRequest| {
         probe_answer(&probed, request).unwrap_or_else(|| orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request))
     };
-    let started = kernel.start_dispatch("Desk", None, "SEND_PROBE", payload(json!({ "key": "y" })), None, None).expect("SEND_PROBE started");
+    let started = kernel.host_turn(None).start_dispatch("Desk", None, "SEND_PROBE", payload(json!({ "key": "y" })), None, None).expect("SEND_PROBE started");
     drive_blocking(&kernel, started, &answer).expect("SEND_PROBE ran to its end");
     let here = std::thread::current().name().unwrap_or("unnamed").to_string();
     assert_eq!(*probed.lock().unwrap(), [here]);

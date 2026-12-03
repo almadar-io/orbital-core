@@ -548,7 +548,7 @@ mod tests {
             "control: a route no lazy page declares loads nothing"
         );
         assert!(
-            kernel.route_mounts("/late").is_empty(),
+            kernel.host_turn(None).route_mounts("/late").is_empty(),
             "before the load the route lists nothing"
         );
         kernel.ensure_route_loaded("/late").unwrap();
@@ -556,11 +556,11 @@ mod tests {
         assert_eq!(source.reads.load(Ordering::SeqCst), 1, "loaded once");
         assert!(kernel.lazy_pending().is_empty());
         assert_eq!(
-            kernel.route_mounts("/late").len(),
+            kernel.host_turn(None).route_mounts("/late").len(),
             0,
             "Hear handles no lifecycle event, so it is not seeded"
         );
-        assert!(kernel.trait_snapshot(None).contains_key("Hear"));
+        assert!(kernel.host_turn(None).trait_snapshot(None).contains_key("Hear"));
     }
 
     #[test]
@@ -594,9 +594,9 @@ mod tests {
     fn an_event_a_lazy_orbital_listens_to_loads_it_and_is_delivered_like_an_eager_one() {
         let source = files(false, false);
         let lazy = kernel_with(Some(source.clone()), false);
-        let delivered = lazy.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        let delivered = lazy.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 1);
-        assert_eq!(lazy.get_state("Hear", None).unwrap().current_state, "heard");
+        assert_eq!(lazy.host_turn(None).get_state("Hear", None).unwrap().current_state, "heard");
 
         let eager = RuntimeKernel::new(
             RuntimeEnvironment::Server,
@@ -613,9 +613,9 @@ mod tests {
         eager
             .register_schema(program(vec![main, late], serde_json::json!([])))
             .unwrap();
-        let expected = eager.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        let expected = eager.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(
-            eager.get_state("Hear", None).unwrap().current_state,
+            eager.host_turn(None).get_state("Hear", None).unwrap().current_state,
             "heard"
         );
         let names = |outcomes: &[(String, ProcessEventResult)]| {
@@ -670,12 +670,12 @@ mod tests {
     fn a_direct_dispatch_to_a_lazy_trait_loads_it() {
         let source = files(false, false);
         let kernel = kernel_with(Some(source.clone()), false);
-        kernel.dispatch("Hear", None, "HEARD", Value::Null).unwrap();
+        kernel.host_turn(None).dispatch("Hear", None, "HEARD", Value::Null).unwrap();
         assert_eq!(
-            kernel.get_state("Hear", None).unwrap().current_state,
+            kernel.host_turn(None).get_state("Hear", None).unwrap().current_state,
             "heard"
         );
-        let nobody = kernel.dispatch("Nobody", None, "HEARD", Value::Null);
+        let nobody = kernel.host_turn(None).dispatch("Nobody", None, "HEARD", Value::Null);
         assert!(
             !matches!(nobody, Err(KernelError::LazyLoad { .. })),
             "control: a trait no stub owns loads nothing"
@@ -702,6 +702,7 @@ mod tests {
     fn a_lazy_file_that_cannot_be_read_fails_naming_the_orbital() {
         let kernel = kernel_with(Some(files(false, true)), false);
         let error = kernel
+            .host_turn(None)
             .dispatch("Hear", None, "HEARD", Value::Null)
             .unwrap_err();
         match error {
@@ -717,7 +718,7 @@ mod tests {
             "a failed load leaves the stub in place"
         );
         assert!(
-            kernel.dispatch("Emitter", None, "GO", Value::Null).is_err(),
+            kernel.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).is_err(),
             "the delivery to the lazy listener fails, it is not dropped"
         );
     }
@@ -733,8 +734,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fork.lazy_pending(), ["Late"]);
-        fork.dispatch("Emitter", None, "GO", Value::Null).unwrap();
-        assert_eq!(fork.get_state("Hear", None).unwrap().current_state, "heard");
+        fork.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        assert_eq!(fork.host_turn(None).get_state("Hear", None).unwrap().current_state, "heard");
         assert_eq!(
             kernel.lazy_pending(),
             ["Late"],
@@ -749,7 +750,7 @@ mod tests {
     }
 
     fn fan_out(kernel: &RuntimeKernel) -> Vec<String> {
-        let outcomes = kernel.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        let outcomes = kernel.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).unwrap();
         outcomes.into_iter().map(|(trait_name, _)| trait_name).collect()
     }
 
@@ -814,7 +815,7 @@ mod tests {
         );
         fresh.set_lazy_source(source.clone());
         fresh.register_schema(program(vec![main], client)).unwrap();
-        fresh.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        fresh.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 0, "a [client] trait on a route is the browser's, not the server's");
         assert_eq!(fresh.lazy_pending(), ["Late"]);
 
@@ -828,10 +829,10 @@ mod tests {
         );
         boot.set_lazy_source(source.clone());
         boot.register_schema(program(vec![main], unrouted)).unwrap();
-        boot.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        boot.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 1, "control: a [client] trait no route places is the host's, so it loads");
 
-        kernel.dispatch("Emitter", None, "GO", Value::Null).unwrap();
+        kernel.host_turn(None).dispatch("Emitter", None, "GO", Value::Null).unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 2, "control: a server trait loads");
     }
 

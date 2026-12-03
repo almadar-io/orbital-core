@@ -194,12 +194,11 @@ fn step_others_until(schedule: &Schedule, frames: &[String], done: impl Fn() -> 
 
 /// `Desk`'s `event` driven to its end on this thread in `session` (`None`: the program session).
 fn dispatch_desk(served: &Served, session: Option<&str>, event: &str) -> Result<DispatchOutcomes, String> {
-    let _viewer = session.map(|session| served.kernel.enter_session(session));
+    let turn = served.kernel.host_turn(session);
     let scope = served.sink.begin_dispatch();
     let answer = Arc::clone(&served.answer);
     let ask = |request: &IoRequest| scope.answer(&*answer, request);
-    served
-        .kernel
+    turn
         .start_dispatch("Desk", None, event, Value::Null, None, None)
         .and_then(|progress| drive_blocking(&served.kernel, progress, &ask))
         .map_err(|e| e.to_string())
@@ -216,10 +215,10 @@ fn desk_on_a_thread(served: &Served, session: &'static str, event: &'static str)
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(session);
+        let turn = kernel.host_turn(Some(session));
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = kernel
+        let result = turn
             .start_dispatch("Desk", None, event, Value::Null, None, None)
             .and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
@@ -363,7 +362,7 @@ fn control_a_store_asks_frame_is_open_and_holds_its_drivers_instance_while_the_d
     let asker = look_on_a_thread(&served, "tab-a");
     let asked = deferred_for(&served, &frame(0));
     assert_eq!(table(&served, "storeAskFrames"), 1);
-    assert!(served.kernel.get_state("RowsDriver", Some(&frame(0))).is_some(), "the driver's instance is not held under the frame");
+    assert!(served.kernel.host_turn(None).get_state("RowsDriver", Some(&frame(0))).is_some(), "the driver's instance is not held under the frame");
     complete_on_a_thread(&served, asked).join().unwrap();
     assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
 }
@@ -379,7 +378,7 @@ fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
     until("the frame's record and its asks are gone", || {
         table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0 && served.kernel.pending_asks().is_empty()
     });
-    assert!(served.kernel.get_state("RowsDriver", Some(&frame(0))).is_none(), "the driver's instance outlived the frame");
+    assert!(served.kernel.host_turn(None).get_state("RowsDriver", Some(&frame(0))).is_none(), "the driver's instance outlived the frame");
 }
 
 // One process owns its state: an instance a tick creates under an open frame's key is held by the frame's record and
@@ -389,12 +388,12 @@ fn a_frame_exit_drops_an_instance_a_tick_created_under_its_key() {
     let served = served();
     let asker = look_on_a_thread(&served, "tab-a");
     let asked = deferred_for(&served, &frame(0));
-    served.kernel.process_tick("Beat", Some(&frame(0)), "beat").expect("the tick ran");
-    served.kernel.process_tick("Beat", Some("other"), "beat").expect("the control tick ran");
-    assert!(served.kernel.get_state("Beat", Some(&frame(0))).is_some(), "control: the tick created its instance under the frame key");
+    served.kernel.host_turn(None).process_tick("Beat", Some(&frame(0)), "beat").expect("the tick ran");
+    served.kernel.host_turn(None).process_tick("Beat", Some("other"), "beat").expect("the control tick ran");
+    assert!(served.kernel.host_turn(None).get_state("Beat", Some(&frame(0))).is_some(), "control: the tick created its instance under the frame key");
     complete_on_a_thread(&served, asked).join().unwrap();
     assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
     until("the frame's record is gone", || table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0);
-    assert!(served.kernel.get_state("Beat", Some(&frame(0))).is_none(), "the tick's instance outlived the frame");
-    assert!(served.kernel.get_state("Beat", Some("other")).is_some(), "an instance under another key went with the frame");
+    assert!(served.kernel.host_turn(None).get_state("Beat", Some(&frame(0))).is_none(), "the tick's instance outlived the frame");
+    assert!(served.kernel.host_turn(None).get_state("Beat", Some("other")).is_some(), "an instance under another key went with the frame");
 }

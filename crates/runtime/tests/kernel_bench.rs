@@ -116,7 +116,8 @@ fn kernel_over(source: Arc<dyn EntitySource>, schema: OrbitalSchema) -> RuntimeK
 /// Start `trait_name.event` with `body` and drive it to its end, its asks answered from `store`.
 fn step_on(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, trait_name: &str, event: &str, body: &Value) {
     let answer = |request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request);
-    let started = kernel.start_dispatch(trait_name, None, event, body.clone(), None, None).unwrap();
+    let turn = kernel.host_turn(None);
+    let started = turn.start_dispatch(trait_name, None, event, body.clone(), None, None).unwrap();
     drive_blocking(kernel, started, &answer).unwrap();
 }
 
@@ -139,7 +140,8 @@ fn bare_step_straight() {
     let kernel = kernel_over(store, step_program());
     let body = payload(json!({ "q": "kernel" }));
     bench("bare_step_straight", |_| {
-        kernel.dispatch("Step", None, "STEP", body.clone()).unwrap();
+        let turn = kernel.host_turn(None);
+        turn.dispatch("Step", None, "STEP", body.clone()).unwrap();
     });
 }
 
@@ -214,7 +216,8 @@ fn store_step() {
     };
     let body = payload(json!({ "q": "kernel" }));
     bench("store_step", |_| {
-        let started = kernel.start_dispatch("Save", None, "SAVE", body.clone(), None, None).unwrap();
+        let turn = kernel.host_turn(None);
+        let started = turn.start_dispatch("Save", None, "SAVE", body.clone(), None, None).unwrap();
         drive_blocking(&kernel, started, &answer).unwrap();
     });
 }
@@ -253,7 +256,8 @@ fn served_keyed() {
     }
     let bodies: Vec<Value> = ROWS.iter().map(|row| payload(json!({ "key": row }))).collect();
     bench("served_keyed", |i| {
-        kernel.dispatch("Desk", None, "SEND", bodies[i % ROWS.len()].clone()).unwrap();
+        let turn = kernel.host_turn(None);
+        turn.dispatch("Desk", None, "SEND", bodies[i % ROWS.len()].clone()).unwrap();
     });
 }
 
@@ -272,7 +276,8 @@ fn served_two_owners() {
                 let kernel = &kernel;
                 scope.spawn(move || {
                     for _ in 0..count {
-                        kernel.dispatch("Desk", None, "SEND", body.clone()).unwrap();
+                        let turn = kernel.host_turn(None);
+                        turn.dispatch("Desk", None, "SEND", body.clone()).unwrap();
                     }
                 });
             }
@@ -364,3 +369,8 @@ fn load_check_register() {
     time("load_check_register_report", &register(LoadCheck::Report));
     time("load_check_walk", &|| assert!(orbital_core_runtime::kernel::load_check::check(&program).is_empty()));
 }
+
+
+
+
+

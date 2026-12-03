@@ -57,8 +57,8 @@ fn opener() -> RuntimeKernel {
 }
 
 fn send(kernel: &RuntimeKernel, event: &str, payload: Json) -> Json {
-    kernel.dispatch("Opener", None, event, from_json_value::<Value>(&payload).unwrap()).unwrap();
-    serde_json::to_value(&kernel.snapshot_trait("Opener", None).entity).unwrap()
+    kernel.host_turn(None).dispatch("Opener", None, event, from_json_value::<Value>(&payload).unwrap()).unwrap();
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Opener", None).entity).unwrap()
 }
 
 fn opened(program: &Json, options: Json) -> RuntimeKernel {
@@ -147,7 +147,7 @@ fn a_client_role_guest_plans_the_legs_the_embedded_kernel_plans_for_the_client_l
                 for (name, state) in guest["got"]["states"].as_object().unwrap() {
                     assert_eq!(
                         state.as_str(),
-                        Some(embedded.kernel().snapshot_trait(name, None).state.as_str()).filter(|s| !s.is_empty()).or(state.as_str()),
+                        Some(embedded.kernel().host_turn(None).snapshot_trait(name, None).state.as_str()).filter(|s| !s.is_empty()).or(state.as_str()),
                         "{} step {at} on {word}: the guest reports {name} where the embedded kernel holds it",
                         case["name"]
                     );

@@ -92,7 +92,7 @@ fn persist_of(results: &[EffectResult]) -> EffectResult {
 }
 
 fn step(kernel: &RuntimeKernel, event: &str, payload: serde_json::Value) -> EffectResult {
-    persist_of(&kernel.process_event("Composer", None, event, v(payload)).unwrap().effect_results)
+    persist_of(&kernel.host_turn(None).process_event("Composer", None, event, v(payload)).unwrap().effect_results)
 }
 
 fn refused(persist: &EffectResult, line: &str) {
@@ -166,7 +166,7 @@ fn control_a_signed_in_viewer_is_unchanged() {
 fn control_a_program_session_step_is_not_the_anonymous_viewer() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
-    let ran = kernel.dispatch("Writer", None, "ADD_Message", v(json!({ "data": row("m1", "anonymous") }))).unwrap();
+    let ran = kernel.host_turn(None).dispatch("Writer", None, "ADD_Message", v(json!({ "data": row("m1", "anonymous") }))).unwrap();
     let persist = ran.iter().flat_map(|(_, r)| r.effect_results.iter()).find(|r| matches!(r.effect, Effect::Persist { .. })).cloned();
     executed(&persist.expect("the program step persisted"));
     assert!(cache.find("Message", "m1").unwrap().is_some());

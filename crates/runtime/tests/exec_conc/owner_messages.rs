@@ -32,11 +32,11 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 
 fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
     let _detached = kernel.enter_detached();
-    kernel.dispatch(trait_name, None, event, payload(body)).unwrap();
+    kernel.host_turn(None).dispatch(trait_name, None, event, payload(body)).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 fn label_of(point: &str) -> String {
@@ -368,19 +368,19 @@ fn session_asking_program() -> OrbitalSchema {
 
 /// `session`'s viewer sends `ASK` as a host serves it: the deferred key and its call site.
 fn asked_in_session(served: &Served, session: &str) -> (String, CallSite) {
-    let _viewer = served.kernel.enter_session(session);
+    let turn = served.kernel.host_turn(Some(session));
     let scope = served.sink.begin_dispatch_for(Some(session));
     let inner = Arc::clone(&served.answer);
     let answer = |request: &IoRequest| scope.answer(&*inner, request);
-    let started = served.kernel.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
+    let started = turn.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
     drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
     drop(scope);
     served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")
 }
 
 fn view_state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
-    let _viewer = kernel.enter_session(session);
-    kernel.get_state("View", None).map(|s| s.current_state)
+    let turn = kernel.host_turn(Some(session));
+    turn.get_state("View", None).map(|s| s.current_state)
 }
 
 fn completion_stepped_view(served: &Served) -> bool {
@@ -417,8 +417,8 @@ fn a_completion_waiting_on_a_busy_session_process_when_the_session_is_freed_leav
     let busy = {
         let kernel = Arc::clone(&served.kernel);
         std::thread::spawn(move || {
-            let _viewer = kernel.enter_session("s1");
-            kernel.dispatch("View", None, "TOUCH", payload(json!({}))).unwrap();
+            let turn = kernel.host_turn(Some("s1"));
+            turn.dispatch("View", None, "TOUCH", payload(json!({}))).unwrap();
         })
     };
     only_parked(&schedule);
@@ -454,7 +454,7 @@ fn row_asked_held_open(served: &Served) -> ((String, CallSite), DispatchScope) {
     {
         let inner = Arc::clone(&served.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = served.kernel.start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
+        let started = served.kernel.host_turn(None).start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
         drive_blocking(&served.kernel, started, &answer).expect("SEND_ASK ran to its end");
     }
     assert_eq!(line_state(&served.kernel, "y"), "asked");
@@ -536,12 +536,12 @@ fn a_woken_completion_runs_ahead_of_a_message_that_arrived_after_it() {
 fn a_postponed_completion_for_a_session_freed_meanwhile_creates_nothing() {
     let served = served_deferring(session_asking_program());
     let (asked, scope) = {
-        let _viewer = served.kernel.enter_session("s1");
+        let turn = served.kernel.host_turn(Some("s1"));
         let scope = served.sink.begin_dispatch_for(Some("s1"));
         {
             let inner = Arc::clone(&served.answer);
             let answer = |request: &IoRequest| scope.answer(&*inner, request);
-            let started = served.kernel.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
+            let started = turn.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
             drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
         }
         (served.asked.lock().unwrap().last().cloned().expect("the viewer deferred its ask"), scope)
@@ -623,7 +623,7 @@ fn stamped_row(sent: bool) -> String {
     if sent {
         detached(&served.kernel, "Desk", "STAMP", json!({ "key": "y" }));
     } else {
-        served.kernel.dispatch("Desk", None, "STAMP", payload(json!({ "key": "y" }))).unwrap();
+        served.kernel.host_turn(None).dispatch("Desk", None, "STAMP", payload(json!({ "key": "y" }))).unwrap();
     }
     until("the row stepped the stamped delivery", || matches!(line_state(&served.kernel, "y").as_str(), "same" | "split") && !served.kernel.owner_work_in_flight());
     line_state(&served.kernel, "y")
@@ -671,11 +671,11 @@ fn asked_row(sent: bool) -> String {
         identity::sign_in_as(kernel, "s1", "alice", json!({}));
     });
     {
-        let _viewer = served.kernel.enter_session("s1");
+        let turn = served.kernel.host_turn(Some("s1"));
         let _detached = sent.then(|| served.kernel.enter_detached());
-        served.kernel.dispatch("View", None, "PUSH", payload(json!({ "key": "a" }))).unwrap();
+        turn.dispatch("View", None, "PUSH", payload(json!({ "key": "a" }))).unwrap();
     }
-    let state = || served.kernel.get_state("Line", Some("a")).map(|s| s.current_state).unwrap_or_default();
+    let state = || served.kernel.host_turn(None).get_state("Line", Some("a")).map(|s| s.current_state).unwrap_or_default();
     until("the row stepped the viewer's delivery", || matches!(state().as_str(), "alice" | "other") && !served.kernel.owner_work_in_flight());
     state()
 }
@@ -736,7 +736,7 @@ fn rally_served() -> Option<(Arc<RuntimeKernel>, serde_json::Value)> {
 }
 
 fn ping_state(kernel: &RuntimeKernel) -> String {
-    kernel.get_state("Ping", Some("p")).map(|s| s.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state("Ping", Some("p")).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// EXEC-QUEUE-4 (survey D2, D9): a cycle A→B→A of deliveries sent between two owners is one dispatch's cascade, so the
@@ -759,7 +759,7 @@ fn control_a_cycle_stepped_in_place_is_cut_at_the_cap() {
         eprintln!("skipped: one row kernel cannot hold the two rows apart");
         return;
     };
-    let outcomes = kernel.dispatch("Desk", None, "SERVE_BALL", payload(serve)).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Desk", None, "SERVE_BALL", payload(serve)).unwrap();
     assert!(outcomes.iter().any(|(_, step)| step.cascade_cut.is_some()), "the in-place rally was not cut");
     assert_ne!(ping_state(&kernel), "ran_out");
 }
@@ -781,11 +781,11 @@ fn sent_then_stepped_in_place(run_sent_first: bool) -> String {
         schedule.allow(&pick);
         until("the sent ONE stepped the row", || line_state(&kernel, "y") == "one");
         schedule.run_free();
-        kernel.dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap();
+        kernel.host_turn(None).dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap();
     } else {
         let two = {
             let kernel = Arc::clone(&kernel);
-            std::thread::spawn(move || kernel.dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap())
+            std::thread::spawn(move || kernel.host_turn(None).dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap())
         };
         until("the dispatch's call to the row is parked behind the waiting send", || kernel.parked_call_count() >= 1);
         schedule.run_free();
@@ -866,7 +866,7 @@ fn control_a_delivery_the_receiver_handles_steps_at_once() {
 #[test]
 fn a_direct_dispatch_with_no_transition_is_answered_not_processed_and_never_postponed() {
     let kernel = served_with(postponing_program());
-    let outcomes = kernel.dispatch("Line", Some("y"), "WORK", payload(json!({ "key": "y" }))).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Line", Some("y"), "WORK", payload(json!({ "key": "y" }))).unwrap();
     assert!(outcomes.iter().all(|(_, step)| !step.executed), "the direct dispatch was processed");
     settled(&kernel);
     assert_eq!(table(&kernel, "messagesPostponed"), 0);

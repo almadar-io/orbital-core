@@ -44,7 +44,7 @@ fn key(k: &str) -> Value {
 #[test]
 fn a_fired_dispatch_reports_its_arm_its_guards_and_one_status_per_authored_effect() {
     let result = kernel()
-        .process_event("Modes", None, "KEY", key("v"))
+        .host_turn(None).process_event("Modes", None, "KEY", key("v"))
         .unwrap();
     assert!(result.executed);
     assert_eq!(result.fired_arm, Some(1));
@@ -70,7 +70,7 @@ fn a_fired_dispatch_reports_its_arm_its_guards_and_one_status_per_authored_effec
 #[test]
 fn control_a_blocked_dispatch_has_no_arm_and_no_effect_runs_but_keeps_its_guards() {
     let result = kernel()
-        .process_event("Modes", None, "KEY", key("x"))
+        .host_turn(None).process_event("Modes", None, "KEY", key("x"))
         .unwrap();
     assert!(!result.executed);
     assert_eq!(result.fired_arm, None);
@@ -114,7 +114,7 @@ fn failing_os_kernel() -> RuntimeKernel {
 
 fn played_first(event: &str) -> crate::program_machine::PlayedEffect {
     let result = failing_os_kernel()
-        .process_event("Opener", None, event, Value::Null)
+        .host_turn(None).process_event("Opener", None, event, Value::Null)
         .unwrap();
     assert_eq!(result.effect_runs[0].status, EffectRunStatus::Failed, "{result:?}");
     crate::program_machine::played_effect(&result.effect_runs[0])
@@ -169,7 +169,7 @@ fn nested_kernel() -> RuntimeKernel {
 }
 
 fn played_nested(event: &str) -> crate::program_machine::PlayedEffect {
-    let result = nested_kernel().process_event("Runner", None, event, Value::Null).unwrap();
+    let result = nested_kernel().host_turn(None).process_event("Runner", None, event, Value::Null).unwrap();
     assert_eq!(result.effect_runs.len(), 1, "{result:?}");
     crate::program_machine::played_effect(&result.effect_runs[0])
 }

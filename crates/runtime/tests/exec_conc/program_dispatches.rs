@@ -75,7 +75,7 @@ fn touch_from_a_host(kernel: &Arc<RuntimeKernel>, key: &str) -> (bool, DispatchO
         let program = Arc::clone(&kernel);
         let payload: Value = from_json_value(&json!({ "key": key })).unwrap();
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
-        let ran = match kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start)) {
+        let ran = match kernel.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -90,14 +90,14 @@ fn steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// The same `SEND_TOUCH`s on a kernel no host serves owners for: each run in place.
 fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(program()).unwrap();
-    keys.iter().map(|key| steps(&kernel.dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
+    keys.iter().map(|key| steps(&kernel.host_turn(None).dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
 }
 
 const LOCK_PATH: [&str; 5] = ["lockPathForeignProgramHost", "lockPathForeignHeldLane", "lockPathHostEntries", "lockPathForeignSteps", "lockPathHeldLaneFallbacks"];
@@ -135,10 +135,10 @@ fn control_a_viewers_thread_and_an_unserved_kernel_are_answered_back() {
         Box::new(move |_: &orbital_core_runtime::kernel::Turn<'_>| program.start_dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "c1" })).unwrap(), None, None)) as orbital_core_runtime::kernel::viewer_dispatch::DispatchStart
     };
     {
-        let _viewer = kernel.enter_session("viewer-c");
-        assert!(kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start(&kernel))).is_err());
+        let turn = kernel.host_turn(Some("viewer-c"));
+        assert!(turn.send_program_dispatch(ViewerDispatch::new(None, None, None, start(&kernel))).is_err());
     }
     let alone = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
     alone.register_schema(program()).unwrap();
-    assert!(alone.send_program_dispatch(ViewerDispatch::new(None, None, None, start(&alone))).is_err());
+    assert!(alone.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start(&alone))).is_err());
 }

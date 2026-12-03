@@ -1011,10 +1011,10 @@ mod session_end_tests {
 
     /// Binds a theme, a locale, a page and an identity to the session this thread is in; answers that session.
     fn bind_viewer(kernel: &RuntimeKernel) -> SessionKey {
-        let session = kernel.session_key().expect("a viewer session is entered");
+        let session = kernel.turn_here().session_key().expect("a viewer session is entered");
         kernel.records.set_theme(&session, Some(Arc::from("dark")));
         kernel.records.set_locale(&session, Some(Arc::from("ar")));
-        kernel.record_session_page("Home", "/");
+        kernel.turn_here().record_session_page("Home", "/");
         kernel.records.set_identity(&session, super::super::identity_session::IdentityBinding::Anonymous);
         session
     }
@@ -1164,8 +1164,8 @@ mod session_end_tests {
         let kernel = viewing_kernel();
         hold_view(&kernel, "ana");
         hold_view(&kernel, "ben");
-        let _ana = kernel.enter_session("ana");
-        let Value::Array(rows) = kernel.session_instances("View") else { panic!("the instances are an array") };
+        let turn = kernel.host_turn(Some("ana"));
+        let Value::Array(rows) = turn.session_instances("View") else { panic!("the instances are an array") };
         assert_eq!(rows.len(), 1, "a second session's instance is listed in ana's");
         let by_trait = orbital_core_base::json_value::value_to_json(&Value::array(kernel.instances_by_trait()));
         assert_eq!((by_trait[0]["instances"].as_f64(), by_trait[0]["sessions"].as_f64()), (Some(2.0), Some(2.0)), "control: the program-wide count sees both sessions");
@@ -1290,14 +1290,14 @@ mod session_end_tests {
 
     fn open_row(kernel: &RuntimeKernel, session: &str, key: &str) {
         use orbital_core_base::json_value::from_json_value;
-        let _session = kernel.enter_session(session);
-        kernel.dispatch("Src", None, "GO", from_json_value(&serde_json::json!({ "key": key })).unwrap()).unwrap();
+        let turn = kernel.host_turn(Some(session));
+        turn.dispatch("Src", None, "GO", from_json_value(&serde_json::json!({ "key": key })).unwrap()).unwrap();
     }
 
     /// Whether `session` (`None`: the program session) holds `trait_name`'s row `row` open.
     fn holds_open(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, row: &str) -> bool {
-        let _session = session.map(|session| kernel.enter_session(session));
-        kernel.get_state(trait_name, Some(row)).is_some_and(|state| state.current_state == "open")
+        let turn = kernel.host_turn(session);
+        turn.get_state(trait_name, Some(row)).is_some_and(|state| state.current_state == "open")
     }
 
     fn entity_row(kernel: &RuntimeKernel, id: &str) -> bool {

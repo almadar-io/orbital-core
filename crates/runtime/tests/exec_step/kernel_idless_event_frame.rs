@@ -70,7 +70,7 @@ fn idless_event_emits_the_value_set_earlier_in_the_same_transition() {
 
     // No entity id at all — this is the per-trait "singleton" frame path.
     let result = kernel
-        .process_event(
+        .host_turn(None).process_event(
             "WidgetShow",
             None,
             "INIT",

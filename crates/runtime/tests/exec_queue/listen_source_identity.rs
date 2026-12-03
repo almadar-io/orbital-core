@@ -45,7 +45,7 @@ fn orbital(name: &str, traits: Vec<Json>) -> Json {
 
 fn heard(orbitals: Vec<Json>, seed: &str) -> bool {
     let k = kernel(json!({ "name": "App", "typeContractVersion": 1, "orbitals": orbitals }));
-    k.dispatch(seed, None, "UP", Value::Null)
+    k.host_turn(None).dispatch(seed, None, "UP", Value::Null)
         .unwrap()
         .iter()
         .any(|(t, r)| t == "Mechanic" && r.executed)

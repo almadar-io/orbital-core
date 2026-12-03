@@ -112,9 +112,9 @@ fn opened(server: &EmbeddedServer) -> EventResponse {
 fn control_g_orb_668_a_route_mount_runs_init_with_its_route_params_and_the_session_keeps_the_route() {
     let server = EmbeddedServer::new(schema()).unwrap();
     opened(&server);
-    let _session = server.kernel().enter_session("tab-a");
-    assert_eq!(server.kernel().session_page().as_deref(), Some("Item"));
-    assert_eq!(server.kernel().session_route().as_deref(), Some("/items/7"));
+    let turn = server.kernel().host_turn(Some("tab-a"));
+    assert_eq!(turn.session_page().as_deref(), Some("Item"));
+    assert_eq!(turn.session_route().as_deref(), Some("/items/7"));
 }
 
 #[test]

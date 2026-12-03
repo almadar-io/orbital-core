@@ -1955,7 +1955,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let now = (*self.scratch().dispatch_now.read())?;
-        Some(self.on(&guest).hold_stamp(now))
+        Some(guest.host_turn(None).hold_stamp(now))
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
@@ -2537,7 +2537,7 @@ impl crate::kernel::Turn<'_> {
         if remount {
             // A remount enters the page afresh: each of its mounted traits starts again from its initial state with no
             // frame, so its lifecycle event is the one it handles there.
-            let traits = self.on(&guest)
+            let traits = guest.host_turn(None)
                 .page_circuit(None, Some(route.as_str()))
                 .map_err(|e| failure(format!("program/navigate: {e}")))?
                 .traits;
@@ -2557,7 +2557,7 @@ impl crate::kernel::Turn<'_> {
                             .map(|s| s.name.clone())
                     });
                 if let Some(state) = initial {
-                    self.on(&guest).restore_trait(
+                    guest.host_turn(None).restore_trait(
                         name,
                         None,
                         super::TraitSnapshot {
@@ -2680,7 +2680,7 @@ impl crate::kernel::Turn<'_> {
         let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
         // A tick that changed a field an earlier paint reads repaints it: the guest stands in for the browser
         // (EXEC-ENDPOINT-3a), so its kernel resolves those paints (owner 2026-11-12, G-ORBITAL-CORE-148).
-        let rerenders = self.on(&session.kernel).rerender_stale();
+        let rerenders = session.kernel.host_turn(None).rerender_stale();
         let mut answer = guest_answer(
             &session.kernel,
             &orbitals,
@@ -2798,7 +2798,7 @@ impl crate::kernel::Turn<'_> {
         let (targets, event): (Vec<String>, &str) = match parts.as_slice() {
             [_, trait_name, event] | [trait_name, event] => (vec![trait_name.to_string()], *event),
             // A bare event goes to every guest trait whose current state handles it, as a bridged event did.
-            [event] => (self.on(&guest).traits_handling(event), *event),
+            [event] => (guest.host_turn(None).traits_handling(event), *event),
             _ => {
                 return Err(failure(format!(
                     "program/dispatch: '{}' is not `Orbital.Trait.EVENT`, `Trait.EVENT` or `EVENT`",
@@ -2836,7 +2836,7 @@ impl crate::kernel::Turn<'_> {
                 let parts: Vec<&str> = address.as_str().split('.').collect();
                 let (targets, event): (Vec<String>, &str) = match parts.as_slice() {
                     [_, trait_name, event] | [trait_name, event] => (vec![trait_name.to_string()], *event),
-                    [event] => (self.on(&session.kernel).traits_handling(event), *event),
+                    [event] => (session.kernel.host_turn(None).traits_handling(event), *event),
                     _ => return Err(failure(format!("program/dispatch: '{}' is not `Orbital.Trait.EVENT`, `Trait.EVENT` or `EVENT`", address.as_str()))),
                 };
                 let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
@@ -3011,7 +3011,7 @@ impl crate::kernel::Turn<'_> {
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
                 None => {
                     guest.take_key_refusal();
-                    self.on(&guest).dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
+                    guest.host_turn(None).dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
                         error: format!("program/dispatch: {e}"),
                         errors: guest.take_key_refusal().into_iter().collect(),
                     })?
@@ -3081,7 +3081,7 @@ impl crate::kernel::Turn<'_> {
                 .into_iter()
                 .map(|row| Value::string(row.entity_id.unwrap_or_default()))
                 .collect::<Vec<_>>();
-            let done = ticked(self.on(&guest).start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
+            let done = ticked(guest.host_turn(None).start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -3105,7 +3105,7 @@ impl crate::kernel::Turn<'_> {
                         Some(armed) => guest.enter_session(armed),
                         None => guest.enter_program_session(),
                     };
-                    ticked(self.on(&guest).start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
+                    ticked(guest.host_turn(None).start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));
@@ -3162,7 +3162,7 @@ impl crate::kernel::Turn<'_> {
     /// page its route mount opened (EXEC-DIST-15).
     pub(super) fn mounted_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
         let guest = self.guest(handle, "program/self")?.kernel;
-        self.on(&guest).mounted_tree().map_err(AgentPortFailure::plain)
+        guest.host_turn(None).mounted_tree().map_err(AgentPortFailure::plain)
     }
 
     /// `program/self { guest }`: the program the guest was opened from, as its kernel registered it, so an opener reads
@@ -3221,7 +3221,7 @@ impl crate::kernel::Turn<'_> {
         )?;
         let mut answer = {
             let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
-            self.on(&guest).with_runtime_reads(reflection, &own)?
+            guest.host_turn(None).with_runtime_reads(reflection, &own)?
         };
         if let Some(asked) = environment {
             answer = self.with_guest_environment(answer, &session, &asked)?;

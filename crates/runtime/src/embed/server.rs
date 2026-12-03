@@ -504,7 +504,8 @@ impl EmbeddedServer {
 
     /// The kernel's mounts for a host start on `side` (EXEC-ENDPOINT-3).
     pub fn boot_mounts(&self, side: orbital_core_base::protocols::ProtocolSide) -> Vec<crate::effects::response::MountSeed> {
-        self.kernel.boot_mounts(side)
+        let turn = self.kernel.host_turn(None);
+        turn.boot_mounts(side)
     }
 
     /// The answer to one [`crate::kernel::contract_query::ContractQuery`] about the registered program, as JSON.
@@ -514,28 +515,33 @@ impl EmbeddedServer {
 
     /// The kernel's mounts for a client opening `route_path` (EXEC-ENDPOINT-3).
     pub fn page_circuit(&self, page: Option<&str>, route: Option<&str>) -> Result<crate::kernel::page_circuit::PageCircuit, String> {
-        self.kernel.page_circuit(page, route)
+        let turn = self.kernel.host_turn(None);
+        turn.page_circuit(page, route)
     }
 
     pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
-        self.kernel.route_mounts(route_path)
+        let turn = self.kernel.host_turn(None);
+        turn.route_mounts(route_path)
     }
 
     /// Add traits to the current mount without dropping those already mounted.
     pub fn mount(&self, traits: Vec<String>) {
-        self.kernel.mount_traits(traits);
+        let turn = self.kernel.host_turn(None);
+        turn.mount_traits(traits);
     }
 
     /// A new mount replacing the previous one.
     pub fn remount(&self, traits: Vec<String>) {
-        self.kernel.remount_traits(traits);
+        let turn = self.kernel.host_turn(None);
+        turn.remount_traits(traits);
     }
 
     /// The state a trait instance holds: its current one, or its initial one while nothing has touched it (a trait that has
     /// not mounted yet is at its initial state, as the whole-orbital `states` of a response says); `""` for a trait the
     /// program does not declare.
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> String {
-        self.kernel
+        let turn = self.kernel.host_turn(None);
+        turn
             .held_states(&[trait_name.to_string()], entity_id)
             .remove(trait_name)
             .unwrap_or_default()
@@ -604,9 +610,9 @@ impl EmbeddedServer {
         reference: &RowSetRef,
         client_id: Option<&str>,
     ) -> Result<ServerResolve, ServerRefusal> {
-        let _admitted = self.kernel.admit_or_refuse(client_id, false, false).map_err(Self::refused)?;
-        let progress = self
-            .kernel
+        let turn = self.kernel.host_turn(None);
+        let _admitted = turn.admit_or_refuse(client_id, false, false).map_err(Self::refused)?;
+        let progress = turn
             .start_resolve_rows(reference, client_id)
             .map_err(dispatch_error)?;
         Ok(self.settle_resolve(progress))
@@ -618,13 +624,13 @@ impl EmbeddedServer {
         flight: u64,
         replies: Vec<IoReply>,
     ) -> Result<ServerResolve, ServerRefusal> {
+        let turn = self.kernel.host_turn(None);
         let continuation = self
             .resolves
             .lock()
             .remove(&flight)
             .ok_or_else(|| ServerRefusal::of(Refusal::RESUME_REFUSED, format!("no resolve is waiting as flight {flight}")))?;
-        let progress = self
-            .kernel
+        let progress = turn
             .resume_resolve_rows(continuation, replies)
             .map_err(dispatch_error)?;
         Ok(self.settle_resolve(progress))
@@ -695,6 +701,7 @@ impl EmbeddedServer {
     /// [`Self::start`] for a caller the request does not describe: `input` admits only a declared external input of the
     /// request's trait, `wire` is a browser's request (EXEC-DIST). The kernel's `open_request` refuses what it refuses.
     pub fn start_as(&self, orbital: &str, mut request: EventRequest, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
+        let turn = self.kernel.host_turn(None);
         if let Some(ticket) = request.held_payload.take() {
             let payload = self.held.lock().payloads.remove(&ticket);
             request.payload = Some(payload.ok_or_else(|| ServerRefusal::of(Refusal::INVALID_REQUEST, format!("no completion payload is held as {ticket}")))?);
@@ -708,7 +715,7 @@ impl EmbeddedServer {
         }
         let mut queued = self.queued.lock();
         if self.process_held(process.as_deref()) || queued.waits_for(process.as_deref()) {
-            let held = self.kernel.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Self::refused)?;
+            let held = turn.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Self::refused)?;
             let ticket = self.next_id();
             queued.push(ticket, Waiting::Start { orbital: orbital.to_string(), request: Box::new(request), caller, held });
             return Ok(ServerProgress::Queued { ticket });
@@ -768,12 +775,13 @@ impl EmbeddedServer {
     /// Open `request` through the kernel's one request lifecycle and run its plan; the answer is the kernel's, from
     /// [`RuntimeKernel::finish_request`]. A tick firing (`runTick`) is the one request the plan has no case for.
     fn start_now(&self, orbital: &str, request: EventRequest, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
+        let turn = self.kernel.host_turn(None);
         self.dispatch_stream.lock().clear();
-        let run = match self.kernel.open_request(orbital, &request, caller).map_err(Self::refused)? {
+        let run = match turn.open_request(orbital, &request, caller).map_err(Self::refused)? {
             Opened::Answered(answer) => return Ok(ServerProgress::Done(answer)),
             Opened::Run(run) => run,
         };
-        let _in_session = run.session().map(|session| self.kernel.enter_session(session));
+        let turn_a = self.kernel.host_turn(run.session());
         let _locale = self.kernel.enter_locale(request.locale.as_deref()).map_err(|e| e.to_string())?;
         if let Some(tick) = request.run_tick.as_ref() {
             return self.start_tick(tick, run);
@@ -782,20 +790,20 @@ impl EmbeddedServer {
         let event = request.event.as_str();
         let payload = run.payload.clone();
         let progress = match &run.plan {
-            RequestPlan::Input { trait_name } => self.kernel.start_dispatch(trait_name, entity_id, event, payload, None, None),
+            RequestPlan::Input { trait_name } => turn_a.start_dispatch(trait_name, entity_id, event, payload, None, None),
             RequestPlan::Targeted { trait_name, delivery, log } => {
-                self.kernel.start_dispatch(trait_name, entity_id, event, payload, delivery.as_ref(), log.as_ref())
+                turn_a.start_dispatch(trait_name, entity_id, event, payload, delivery.as_ref(), log.as_ref())
             }
             RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => {
-                self.kernel.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload)
+                turn_a.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload)
             }
             RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => Ok(Progress::Done(Vec::new())),
             RequestPlan::Mount { unseeded, .. } => {
-                self.kernel.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload)
+                turn_a.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload)
             }
             RequestPlan::Discover { handlers, .. } if handlers.is_empty() => Ok(Progress::Done(Vec::new())),
             RequestPlan::Discover { handlers, .. } => {
-                self.kernel.start_dispatch_each(handlers, entity_id, event, payload, request.delivery.as_ref(), request.dispatch_log.as_ref())
+                turn_a.start_dispatch_each(handlers, entity_id, event, payload, request.delivery.as_ref(), request.dispatch_log.as_ref())
             }
         }
         .map_err(dispatch_error)?;
@@ -803,6 +811,7 @@ impl EmbeddedServer {
     }
 
     fn start_tick(&self, tick: &RunTick, run: Box<RequestRun>) -> Result<ServerProgress, ServerRefusal> {
+        let turn = self.kernel.host_turn(None);
         let event = run.request.event.as_str();
         if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() {
             return Ok(ServerProgress::Done(EventResponse::from_discovery(&[], &[], event, HashMap::new())));
@@ -810,8 +819,7 @@ impl EmbeddedServer {
         if !self.kernel.tick_runs(&tick.trait_name, &tick.tick) {
             return Ok(ServerProgress::Done(EventResponse::success("")));
         }
-        let progress = self
-            .kernel
+        let progress = turn
             .start_dispatch_tick(&tick.trait_name, run.request.entity_id.as_deref(), &tick.tick)
             .map_err(dispatch_error)?;
         self.settle(progress, run, Some(tick.trait_name.clone()))
@@ -964,8 +972,8 @@ impl EmbeddedServer {
     /// identity bound to that client's session.
     pub fn live_item_delivered(&self, item_json: &str, client_id: Option<&str>) -> Result<bool, String> {
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
-        let _in_session = client_id.map(|client| self.kernel.enter_session(client));
-        let viewer = self.kernel.session_viewer().map_err(|e| e.to_string())?;
+        let turn = self.kernel.host_turn(client_id);
+        let viewer = turn.session_viewer().map_err(|e| e.to_string())?;
         Ok(item.delivered_to(client_id, |item| self.kernel.live_item_visible_to(item, &viewer)))
     }
 
@@ -1080,21 +1088,23 @@ impl EmbeddedServer {
     /// A tick firing's answer: the plan has no case for it, so its response is the tick's own (it never reports a
     /// rejected seed) under the same seal, echo, hops and stamp as a request's.
     fn finish_tick(&self, run: &RequestRun, trait_name: &str, outcomes: &DispatchOutcomes) -> EventResponse {
+        let turn = self.kernel.host_turn(None);
         let entity_id = run.request.entity_id.as_deref();
         let mut response = EventResponse::from_process_results(outcomes, "", &run.request.event);
-        self.kernel.seal_outcomes(&mut response, outcomes, entity_id, false);
-        self.kernel.echo_held_states(&mut response, trait_name, entity_id);
+        turn.seal_outcomes(&mut response, outcomes, entity_id, false);
+        turn.echo_held_states(&mut response, trait_name, entity_id);
         response.stamp_hops(outcomes);
         self.kernel.stamp_emitted_sources(&mut response);
         response
     }
 
     fn settle(&self, progress: Progress<DispatchOutcomes>, run: Box<RequestRun>, tick: Option<String>) -> Result<ServerProgress, ServerRefusal> {
+        let turn = self.kernel.host_turn(None);
         match progress {
             Progress::Done(outcomes) => {
                 let response = match &tick {
                     Some(trait_name) => self.finish_tick(&run, trait_name, &outcomes),
-                    None => self.kernel.finish_request(&run, &outcomes),
+                    None => turn.finish_request(&run, &outcomes),
                 };
                 let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
                 self.kernel.redact_stream_items(&mut stream);

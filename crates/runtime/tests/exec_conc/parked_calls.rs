@@ -196,7 +196,7 @@ fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Ser
                 if let Some(kernel) = program.upgrade() {
                     let inner = |inner: &IoRequest| native.answer(inner);
                     let result = kernel
-                        .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
+                        .host_turn(None).start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
                         .and_then(|progress| drive_blocking(&kernel, progress, &inner));
                     nested.lock().unwrap().push(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
                 }
@@ -236,10 +236,10 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&viewer);
+        let turn = kernel.host_turn(Some(&viewer));
         let program = Arc::clone(&kernel);
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch(trait_name, None, event, Value::Null, None, None));
-        let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -260,10 +260,10 @@ fn look_in_place(served: &Served, session: &str) -> Receiver<Result<DispatchOutc
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&session);
+        let turn = kernel.host_turn(Some(&session));
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = kernel
+        let result = turn
             .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
             .and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
@@ -450,10 +450,10 @@ fn control_a_dispatch_a_hosts_thread_drives_waits_on_its_store_call_in_place() {
 #[test]
 fn control_an_unserved_kernel_answers_a_viewers_dispatch_back_and_parks_nothing() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(store_program()));
-    let _viewer = kernel.enter_session("tab-u");
+    let turn = kernel.host_turn(Some("tab-u"));
     let program = Arc::clone(&kernel);
     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
-    assert!(kernel.send_viewer_dispatch(ViewerDispatch::new(Some("tab-u".to_string()), None, None, start)).is_err(), "an unserved kernel sent a viewer's dispatch to an owner");
+    assert!(turn.send_viewer_dispatch(ViewerDispatch::new(Some("tab-u".to_string()), None, None, start)).is_err(), "an unserved kernel sent a viewer's dispatch to an owner");
     assert_eq!(table(&kernel, "parkedCalls"), 0);
 }
 
@@ -585,10 +585,10 @@ fn begin_call(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, bo
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&viewer);
+        let turn = kernel.host_turn(Some(&viewer));
         let program = Arc::clone(&kernel);
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("View", None, event, payload(body), None, None));
-        let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -602,10 +602,10 @@ fn call_in_place(served: &CallServed, session: &str, event: &'static str, body: 
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&session);
+        let turn = kernel.host_turn(Some(&session));
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = kernel.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        let result = turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
     });
@@ -702,8 +702,8 @@ fn on_one_picking_thread_two_viewers_calling_rows_and_a_light_request_all_run() 
         let outcomes = outcomes.unwrap_or_else(|error| panic!("the call to {key} failed: {error}"));
         let unserved = crate::support::TestKernel::server().register(call_program());
         let in_place = {
-            let _viewer = unserved.enter_session("twin");
-            unserved.dispatch("View", None, "HIT", payload(json!({ "key": key, "n": n }))).expect("the twin ran")
+            let turn = unserved.host_turn(Some("twin"));
+            turn.dispatch("View", None, "HIT", payload(json!({ "key": key, "n": n }))).expect("the twin ran")
         };
         assert_eq!(call_steps(&outcomes), call_steps(&in_place), "the parked call to {key} differs from one kernel stepping the row in place");
         assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "View" && event == "SAW"), "the row's report back to its caller is missing: {:?}", call_steps(&outcomes));
@@ -782,8 +782,8 @@ fn a_call_queued_when_its_session_is_freed_steps_nothing_and_leaves_no_state() {
 
 /// Whether `session` still holds its `View` state on the kernel.
 fn session_holds_state(kernel: &RuntimeKernel, session: &str) -> bool {
-    let _viewer = kernel.enter_session(session);
-    kernel.get_state("View", None).is_some()
+    let turn = kernel.host_turn(Some(session));
+    turn.get_state("View", None).is_some()
 }
 
 // Control: the same queued call of a live session steps once its owner is free.
@@ -917,15 +917,15 @@ fn owner_store_program() -> OrbitalSchema {
 
 fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
     let _detached = kernel.enter_detached();
-    kernel.dispatch(trait_name, None, event, payload(body)).unwrap();
+    kernel.host_turn(None).dispatch(trait_name, None, event, payload(body)).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 fn counter(kernel: &RuntimeKernel) -> serde_json::Value {
-    serde_json::to_value(&kernel.snapshot_trait("Counter", None).entity).unwrap()["count"].clone()
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Counter", None).entity).unwrap()["count"].clone()
 }
 
 /// The report of the owner message whose cascade began with `event`, once there is one.
@@ -965,7 +965,7 @@ fn a_program_mailbox_delivery_that_reads_a_store_parks_and_a_viewers_call_to_the
         std::thread::spawn(move || {
             let scope = sink.begin_dispatch();
             let ask = |request: &IoRequest| scope.answer(&*answer, request);
-            let result = kernel.start_dispatch("Reader", None, "BACK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+            let result = kernel.host_turn(None).start_dispatch("Reader", None, "BACK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
             drop(scope);
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
@@ -1172,10 +1172,10 @@ fn call_in_place_on(served: &Served, session: &str, event: &'static str) -> Disp
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&session);
+        let turn = kernel.host_turn(Some(&session));
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = kernel.start_dispatch("View", None, event, Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        let result = turn.start_dispatch("View", None, event, Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
     });
@@ -1599,7 +1599,7 @@ fn kick_and_answer(served: &Served) {
     {
         let scope = served.sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*served.answer, request);
-        let started = served.kernel.start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
+        let started = served.kernel.host_turn(None).start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
         drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
     }
     let (key, site) = served.asked.lock().unwrap().first().cloned().expect("KICK deferred its ask");
@@ -1627,7 +1627,7 @@ fn complete_driver_asks(served: &Served, what: &str, done: impl Fn() -> bool) {
 }
 
 fn keeper(served: &Served) -> (String, serde_json::Value, serde_json::Value) {
-    let snapshot = served.kernel.snapshot_trait("Keeper", None);
+    let snapshot = served.kernel.host_turn(None).snapshot_trait("Keeper", None);
     let entity = serde_json::to_value(&snapshot.entity).unwrap();
     (snapshot.state, entity["n"].clone(), entity["pokes"].clone())
 }
@@ -1745,7 +1745,7 @@ fn a_parked_answers_route_whose_instance_a_call_would_move_ends_on_its_route_and
     poke_waits_for_the_route(&served, &schedule);
     assert!(report_of(&served, "KW").is_none(), "the parked route's replay diverged: {:?}", report_of(&served, "KW"));
     assert!(report_of(&served, "KF").is_some_and(|result| result.is_ok()), "the route did not end on its failure route: {:?}", report_of(&served, "KF"));
-    let snapshot = served.kernel.snapshot_trait("Keeper", None);
+    let snapshot = served.kernel.host_turn(None).snapshot_trait("Keeper", None);
     let entity = serde_json::to_value(&snapshot.entity).unwrap();
     assert_eq!((snapshot.state.as_str(), entity["pokes"].clone(), entity["tag"].clone()), ("failed", json!(1.0), json!("t2")), "the call did not run after the route");
     nothing_left(&served.kernel, "the route and the call ended");
@@ -1767,7 +1767,7 @@ fn a_store_frame_that_reaches_the_instance_its_parked_route_holds_is_refused_nam
     {
         let scope = served.sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*served.answer, request);
-        let started = served.kernel.start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
+        let started = served.kernel.host_turn(None).start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
         drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
     }
     let (key, site) = served.asked.lock().unwrap().first().cloned().expect("KICK deferred its ask");
@@ -1862,7 +1862,7 @@ fn audited_program(peeker_hears_hops: bool) -> OrbitalSchema {
 }
 
 fn hops(kernel: &RuntimeKernel) -> serde_json::Value {
-    serde_json::to_value(&kernel.snapshot_trait("Audit", None).entity).unwrap()["hops"].clone()
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Audit", None).entity).unwrap()["hops"].clone()
 }
 
 /// One picking thread runs every mailbox, left to run freely: its points record the order.
@@ -2000,7 +2000,7 @@ fn begin_on_row(kernel: &Arc<RuntimeKernel>, row: &str, event: &'static str) -> 
     std::thread::spawn(move || {
         let (program, target) = (Arc::clone(&kernel), row.clone());
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Line", Some(&target), event, payload(json!({ "key": target })), None, None));
-        let begun = match kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", &row)) {
+        let begun = match kernel.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", &row)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -2016,7 +2016,7 @@ fn row_in_place(served: &Served, row: &str, event: &'static str) -> DispatchOutc
     std::thread::spawn(move || {
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = kernel.start_dispatch("Line", Some(&row), event, payload(json!({ "key": row })), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        let result = kernel.host_turn(None).start_dispatch("Line", Some(&row), event, payload(json!({ "key": row })), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
     });
@@ -2083,7 +2083,7 @@ fn control_an_unserved_kernel_answers_a_keyed_dispatch_back() {
     kernel.register_schema(owner_store_program()).unwrap();
     let program = Arc::clone(&kernel);
     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Line", Some("u"), "TOUCH", payload(json!({ "key": "u" })), None, None));
-    assert!(kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", "u")).is_err());
+    assert!(kernel.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", "u")).is_err());
 }
 
 // A host's answerer for an UNKEYED ask that itself dispatches to the very trait and session that is waiting on the ask
@@ -2109,10 +2109,10 @@ fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_befo
         Arc::new(move |request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => {
                 if let Some(kernel) = program.upgrade() {
-                    let _viewer = kernel.enter_session("dl");
+                    let turn = kernel.host_turn(Some("dl"));
                     let touch = Arc::clone(&kernel);
                     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| touch.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
-                    let ran = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some("dl".to_string()), None, None, start)) {
+                    let ran = match turn.send_viewer_dispatch(ViewerDispatch::new(Some("dl".to_string()), None, None, start)) {
                         Ok(reply) => reply.wait().map(|_| ()).map_err(|error| error.to_string()),
                         Err(_) => Err("answered back to run in place".to_string()),
                     };

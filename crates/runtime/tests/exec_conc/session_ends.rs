@@ -47,8 +47,8 @@ fn within_bound(ready: impl Fn() -> bool) -> bool {
 
 /// `View`'s `TOUCH` in `session`: its row's mark once stepped, `None` when it did not step.
 fn touch(kernel: &RuntimeKernel, session: &str) -> Option<String> {
-    let _viewer = kernel.enter_session(session);
-    let outcomes = kernel.dispatch("View", None, "TOUCH", Value::Null).ok()?;
+    let turn = kernel.host_turn(Some(session));
+    let outcomes = turn.dispatch("View", None, "TOUCH", Value::Null).ok()?;
     let (_, result) = outcomes.iter().find(|(name, result)| name == "View" && result.executed)?;
     let entity: serde_json::Value = serde_json::to_value(result.entity_data.to_value()).ok()?;
     entity["mark"].as_str().map(str::to_string)
@@ -65,8 +65,8 @@ fn free_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::
 }
 
 fn view_state(kernel: &RuntimeKernel, session: &str) -> Option<String> {
-    let _viewer = kernel.enter_session(session);
-    kernel.get_state("View", None).map(|state| state.current_state)
+    let turn = kernel.host_turn(Some(session));
+    turn.get_state("View", None).map(|state| state.current_state)
 }
 
 fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
@@ -97,7 +97,7 @@ fn ended_whole(kernel: &RuntimeKernel, session: &str) {
     until(&format!("{session}'s end ran"), || !kernel.owner_work_in_flight() && view_state(kernel, session).is_none());
     assert!(kernel.session_ended(session), "{session} is not marked ended");
     assert!(!kernel.frame_sessions().contains(&session.to_string()), "{session}'s frames outlived its end");
-    assert!(kernel.admit_request(Some(session), false, true).is_err(), "a request to the ended {session} was admitted");
+    assert!(kernel.host_turn(None).admit_request(Some(session), false, true).is_err(), "a request to the ended {session} was admitted");
 }
 
 // G-CROSS-686: ending a session never waits on another session's dispatch on their shared scheduler: the caller returns
@@ -111,7 +111,7 @@ fn ending_a_session_whose_scheduler_another_sessions_dispatch_is_inside_returns_
     let (schedule, holder) = held_in_its_unit(&kernel, "tab-a");
     let freeing = free_on_a_thread(&kernel, &neighbour);
     let returned = within_bound(|| freeing.is_finished());
-    let refused = returned && kernel.admit_request(Some(neighbour.as_str()), false, true).is_err();
+    let refused = returned && kernel.host_turn(None).admit_request(Some(neighbour.as_str()), false, true).is_err();
     let ended_beside = within_bound(|| kernel.queued_session_ends(&neighbour).is_empty() && view_state(&kernel, &neighbour).is_none());
     schedule.run_free();
     assert!(returned, "free_session({neighbour}) waited {BOUND:?} on tab-a's unit on their shared scheduler");
@@ -188,7 +188,7 @@ fn a_mount_arriving_while_the_sessions_end_waits_runs_after_the_end_and_revives_
     let returned = within_bound(|| freeing.is_finished());
     let mount = {
         let (kernel, session) = (Arc::clone(&kernel), neighbour.clone());
-        std::thread::spawn(move || match kernel.admit_request(Some(session.as_str()), true, true) {
+        std::thread::spawn(move || match kernel.host_turn(None).admit_request(Some(session.as_str()), true, true) {
             Ok(RequestSession::Client { restored, .. }) => Ok(restored.into_iter().collect::<Vec<String>>()),
             Ok(_) => Err("the mount was not admitted into its client's session".to_string()),
             Err(ended) => Err(ended.to_string()),
@@ -216,7 +216,7 @@ fn control_an_unserved_kernels_mount_ends_and_revives_the_session_in_place() {
     assert_eq!(touch(&kernel, "tab-c").as_deref(), Some("touched"));
     kernel.free_session("tab-c");
     assert!(kernel.queued_session_ends("tab-c").is_empty(), "an unserved kernel queued an end");
-    match kernel.admit_request(Some("tab-c"), true, true) {
+    match kernel.host_turn(None).admit_request(Some("tab-c"), true, true) {
         Ok(RequestSession::Client { restored, .. }) => assert_eq!(restored.into_iter().collect::<Vec<String>>(), vec!["View".to_string()]),
         Ok(_) => panic!("the mount was not admitted into its client's session"),
         Err(ended) => panic!("{ended}"),
@@ -242,8 +242,8 @@ fn chains() -> OrbitalSchema {
 }
 
 fn chain_state(kernel: &RuntimeKernel, session: &str) -> Option<String> {
-    let _viewer = kernel.enter_session(session);
-    kernel.get_state("Chain", None).map(|state| state.current_state)
+    let turn = kernel.host_turn(Some(session));
+    turn.get_state("Chain", None).map(|state| state.current_state)
 }
 
 // EXEC-DIST-9 / P5-1b: a session's end asked for while another session's long chain on the same scheduler is between
@@ -255,14 +255,14 @@ fn an_end_asked_while_another_sessions_chain_is_between_yielded_turns_never_bloc
     let kernel = served_with(chains());
     let neighbour = neighbour_of(&kernel, "tab-a");
     {
-        let _viewer = kernel.enter_session(&neighbour);
-        kernel.dispatch("Chain", None, "POKE", Value::Null).expect("the neighbour's session is set up");
+        let turn = kernel.host_turn(Some(&neighbour));
+        turn.dispatch("Chain", None, "POKE", Value::Null).expect("the neighbour's session is set up");
     }
     let chain = {
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || {
-            let _viewer = kernel.enter_session("tab-a");
-            kernel.dispatch("Chain", None, "GO", from_json_value(&json!({ "n": 20 * UNITS_PER_TURN })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
+            let turn = kernel.host_turn(Some("tab-a"));
+            turn.dispatch("Chain", None, "GO", from_json_value(&json!({ "n": 20 * UNITS_PER_TURN })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
         })
     };
     until("tab-a's chain is running", || chain_state(&kernel, "tab-a").as_deref() == Some("running"));
@@ -281,7 +281,7 @@ fn an_end_asked_while_another_sessions_chain_is_between_yielded_turns_never_bloc
 /// A mount of `session` admitted on a thread of its own: the traits it restored, or why it was refused.
 fn mount_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<Result<Vec<String>, String>> {
     let (kernel, session) = (Arc::clone(kernel), session.to_string());
-    std::thread::spawn(move || match kernel.admit_request(Some(session.as_str()), true, true) {
+    std::thread::spawn(move || match kernel.host_turn(None).admit_request(Some(session.as_str()), true, true) {
         Ok(RequestSession::Client { restored, .. }) => Ok(restored.into_iter().collect()),
         Ok(_) => Err("the mount was not admitted into its client's session".to_string()),
         Err(ended) => Err(ended.to_string()),
@@ -291,7 +291,7 @@ fn mount_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread:
 /// Whether a request but a mount to `session`, admitted on a thread of its own, was refused.
 fn refused_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<bool> {
     let (kernel, session) = (Arc::clone(kernel), session.to_string());
-    std::thread::spawn(move || kernel.admit_request(Some(session.as_str()), false, true).is_err())
+    std::thread::spawn(move || kernel.host_turn(None).admit_request(Some(session.as_str()), false, true).is_err())
 }
 
 /// The G-CROSS-686 sequence on a served kernel: `neighbour` touched, `tab-a`'s dispatch held in its unit on their shared

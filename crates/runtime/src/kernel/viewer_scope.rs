@@ -1069,7 +1069,7 @@ mod program_step_tests {
         let kernel = kernel();
         let _parent = kernel.enter_program_step(true);
         assert!(!kernel.starting_context().program_step(), "a fresh nested dispatch is a viewer's step");
-        let recorded = kernel.ask_context("k");
+        let recorded = kernel.host_turn(None).ask_context("k");
         assert!(recorded.program_step(), "control: the context recorded for a completion of this step is the program's");
     }
 

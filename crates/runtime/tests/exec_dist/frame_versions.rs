@@ -194,7 +194,7 @@ fn answer(frames: FrameDelta) -> EventResponse {
 }
 
 fn frame_of(k: &EmbeddedKernel) -> serde_json::Value {
-    serde_json::to_value(k.kernel().snapshot_trait("Writer", None).entity).unwrap()
+    serde_json::to_value(k.kernel().host_turn(None).snapshot_trait("Writer", None).entity).unwrap()
 }
 
 fn versioned(from: u64, to: u64, ops: Vec<FrameOp>) -> FrameDelta {
@@ -408,17 +408,17 @@ fn a_server_tick_writes_the_program_sessions_frame_and_no_clients_view() {
         &server,
         EventRequest { event: "TOUCH".into(), target_trait: Some("Ticker".into()), client_id: Some("tab".into()), ..Default::default() },
     );
-    server.kernel().process_tick("Ticker", None, "beat").unwrap();
+    server.kernel().host_turn(None).process_tick("Ticker", None, "beat").unwrap();
     let tab = send(&server, EventRequest { client_id: Some("tab".into()), frames_since: Some(0), ..Default::default() });
     let mut frames = BTreeMap::new();
     tab.frames.expect("snapshot").fold_into(&mut frames);
     assert_eq!(held(&frames)["Ticker"]["n"], json!(1.0), "the tab keeps its own frame; the tick did not reach it");
-    let program = server.kernel().frames_since(0);
+    let program = server.kernel().host_turn(None).frames_since(0);
     assert!(program.is_some(), "the program session has its own record");
 }
 
 fn viewer_of(k: &EmbeddedKernel) -> serde_json::Value {
-    serde_json::to_value(k.kernel().session_viewer().unwrap()).unwrap()
+    serde_json::to_value(k.kernel().host_turn(None).session_viewer().unwrap()).unwrap()
 }
 
 fn identity_client() -> EmbeddedKernel {
@@ -445,11 +445,11 @@ fn the_viewer_says_whether_the_program_keeps_an_identity_roster() {
 fn a_client_reads_the_servers_bound_identity_from_the_frame_that_carries_it() {
     let server = identity_server();
     let k = identity_client();
-    assert!(k.kernel().identity_pending(), "before any frame the client has not been told its identity");
+    assert!(k.kernel().host_turn(None).identity_pending(), "before any frame the client has not been told its identity");
     assert_eq!(viewer_of(&k)["id"], json!("anonymous"));
     let signed_in = identity::sign_in_server(&server, "tab", "u1", json!({ "role": "admin" }));
     k.apply_server_response(&signed_in, &HashSet::new()).unwrap();
-    assert!(!k.kernel().identity_pending());
+    assert!(!k.kernel().host_turn(None).identity_pending());
     let user = viewer_of(&k);
     assert_eq!((user["id"].clone(), user["role"].clone()), (json!("u1"), json!("admin")));
 }
@@ -463,7 +463,7 @@ fn a_sign_out_frame_returns_the_client_to_the_anonymous_viewer() {
     assert_eq!(out.frames.as_ref().and_then(|d| d.identity.clone()), Some(Default::default()), "{:?}", out.frames);
     k.apply_server_response(&out, &HashSet::new()).unwrap();
     assert_eq!(viewer_of(&k)["id"], json!("anonymous"));
-    assert!(!k.kernel().identity_pending(), "anonymous is a told identity, not a pending one");
+    assert!(!k.kernel().host_turn(None).identity_pending(), "anonymous is a told identity, not a pending one");
 }
 
 #[test]
@@ -473,9 +473,9 @@ fn an_unchanged_identity_is_not_resent_and_a_snapshot_carries_it() {
     assert!(signed_in.frames.as_ref().is_some_and(|d| d.identity.is_some()));
     let write = send(&server, request("SET_V", "tab", "v", "one"));
     assert!(delta(&write).identity.is_none(), "{:?}", write.frames);
-    let in_session = server.kernel().enter_session("tab");
-    let snap = server.kernel().frames_since(0).expect("a record");
-    drop(in_session);
+    let turn = server.kernel().host_turn(Some("tab"));
+    let snap = turn.frames_since(0).expect("a record");
+    drop(turn);
     assert!(snap.is_snapshot() && snap.identity.clone().is_some_and(|i| i.user.is_some()), "{snap:?}");
 }
 
@@ -533,9 +533,9 @@ fn a_host_endpoint_orbitals_write_never_enters_the_clients_view_record() {
     hosted_send(&server, "Host", "Binder", "BIND", "u1");
     let next = hosted_send(&server, "Main", "Writer", "SET_V", "two");
     assert_eq!(delta(&next).from, first_to, "the host's write left no gap in the client's versions: {:?}", next.frames);
-    let in_session = server.kernel().enter_session("tab");
-    let snapshot = server.kernel().frames_since(0).expect("a record");
-    drop(in_session);
+    let turn = server.kernel().host_turn(Some("tab"));
+    let snapshot = turn.frames_since(0).expect("a record");
+    drop(turn);
     let mut frames = BTreeMap::new();
     snapshot.fold_into(&mut frames);
     assert!(!frames.contains_key("Binder"), "the host's frame is not the client's: {frames:?}");
@@ -604,13 +604,13 @@ fn control_a_frame_without_an_id_is_the_frame_the_traits_own_step_reads() {
 fn a_client_named_for_the_program_session_is_refused_and_leaves_its_records_alone() {
     for reserved in ["$program", ""] {
         let server = EmbeddedServer::new(schema()).unwrap();
-        let program_before = server.kernel().frames_since(0);
+        let program_before = server.kernel().host_turn(None).frames_since(0);
         let mount = EventRequest { client_id: Some(reserved.to_string()), mount: Some(Vec::new()), ..Default::default() };
         let refused = server.start("Main", mount).err().unwrap_or_else(|| panic!("a client named {reserved:?} was admitted"));
         assert!(refused.message.contains("reserved"), "{reserved:?}: {refused}");
         let write = server.start("Main", request("SET_V", reserved, "v", "stolen")).err();
         assert!(write.is_some(), "{reserved:?}: a write under the reserved id was admitted");
-        assert_eq!(server.kernel().frames_since(0), program_before, "{reserved:?}: the program session's frames moved");
+        assert_eq!(server.kernel().host_turn(None).frames_since(0), program_before, "{reserved:?}: the program session's frames moved");
     }
 }
 
@@ -620,5 +620,5 @@ fn control_an_ordinary_client_id_is_admitted_and_its_frames_are_its_own() {
     crate::support::mount_session(&server, "Main", "tab");
     let wrote = send(&server, request("SET_V", "tab", "v", "mine"));
     assert_eq!(delta(&wrote).session.as_deref(), Some("tab"));
-    assert!(server.kernel().frames_since(0).is_none_or(|program| program.ops.iter().all(|op| !format!("{op:?}").contains("mine"))), "the tab's write reached the program session");
+    assert!(server.kernel().host_turn(None).frames_since(0).is_none_or(|program| program.ops.iter().all(|op| !format!("{op:?}").contains("mine"))), "the tab's write reached the program session");
 }

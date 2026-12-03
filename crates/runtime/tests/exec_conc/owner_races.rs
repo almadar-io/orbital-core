@@ -22,8 +22,8 @@ fn payload(value: serde_json::Value) -> Value {
 
 /// What `trait_name`'s instance holds in the session `session` (`None`: the program session), read by a no-op `READ`.
 fn field(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, name: &str) -> serde_json::Value {
-    let _viewer = session.map(|session| kernel.enter_session(session));
-    let outcomes = kernel.dispatch(trait_name, None, "READ", payload(json!({}))).unwrap();
+    let turn = kernel.host_turn(session);
+    let outcomes = turn.dispatch(trait_name, None, "READ", payload(json!({}))).unwrap();
     let (_, result) = outcomes.iter().find(|(t, _)| t == trait_name).unwrap_or_else(|| panic!("{trait_name} did not read"));
     let entity: serde_json::Value = serde_json::to_value(result.entity_data.to_value()).unwrap();
     entity[name].clone()
@@ -66,9 +66,9 @@ fn bump_from_sessions(kernel: &Arc<RuntimeKernel>, sessions: usize, hits: usize)
         .map(|s| {
             let kernel = Arc::clone(kernel);
             std::thread::spawn(move || {
-                let _viewer = kernel.enter_session(&format!("s{s}"));
+                let turn = kernel.host_turn(Some(&format!("s{s}")));
                 for _ in 0..hits {
-                    kernel.dispatch("View", None, "HIT", payload(json!({}))).unwrap();
+                    turn.dispatch("View", None, "HIT", payload(json!({}))).unwrap();
                 }
             })
         })
@@ -99,9 +99,9 @@ fn a_session_to_shared_to_session_reply_returns_to_the_asking_session_only() {
                 let kernel = Arc::clone(&kernel);
                 std::thread::spawn(move || {
                     let session = format!("s{s}");
-                    let _viewer = kernel.enter_session(&session);
+                    let turn = kernel.host_turn(Some(&session));
                     for round in 0..20 {
-                        kernel.dispatch("View", None, "ASK", payload(json!({ "who": format!("{session}-{round}") }))).unwrap();
+                        turn.dispatch("View", None, "ASK", payload(json!({ "who": format!("{session}-{round}") }))).unwrap();
                     }
                 })
             })
@@ -138,8 +138,8 @@ fn race_for_the_ticket(kernel: &Arc<RuntimeKernel>, sessions: usize) -> usize {
         .map(|s| {
             let kernel = Arc::clone(kernel);
             std::thread::spawn(move || {
-                let _viewer = kernel.enter_session(&format!("s{s}"));
-                let outcomes = kernel.dispatch("Desk", None, "TAKE", payload(json!({ "id": "t1" }))).unwrap();
+                let turn = kernel.host_turn(Some(&format!("s{s}")));
+                let outcomes = turn.dispatch("Desk", None, "TAKE", payload(json!({ "id": "t1" }))).unwrap();
                 outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).filter(|r| matches!(r.effect, orbital_core_base::effect_types::Effect::Persist { .. }) && !r.is_failed()).count()
             })
         })
@@ -184,7 +184,7 @@ fn ordered_rows() -> OrbitalSchema {
 }
 
 fn line_state(kernel: &RuntimeKernel, row: Option<&str>) -> String {
-    kernel.get_state("Line", row).map(|s| s.current_state).unwrap_or_default()
+    kernel.host_turn(None).get_state("Line", row).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
@@ -213,7 +213,7 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     schedule.let_pass("program");
     {
         let _detached = kernel.enter_detached();
-        kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
+        kernel.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
     }
     let held = schedule.await_parked(1);
     let work = held[0].clone();
@@ -221,15 +221,15 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     {
         // NEXT is sent while WORK is held inside its unit on the row's owner.
         let _detached = kernel.enter_detached();
-        kernel.dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
+        kernel.host_turn(None).dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     }
     schedule.allow(&work);
     schedule.await_at(&format!("{}:unit-end", work.strip_suffix(":unit-begin").unwrap()));
     schedule.run_free();
     wait_for(&kernel, "x", "second");
     let single = unserved(ordered_rows());
-    single.dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
-    single.dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
+    single.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
+    single.host_turn(None).dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     assert_eq!(line_state(&single, Some("x")), "second", "twin: one kernel's schedule ends the same");
 }
 
@@ -238,17 +238,17 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
 #[test]
 fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
     let single = unserved(ordered_rows());
-    single.dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+    single.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     assert_eq!(line_state(&single, Some("f")), "done", "twin: one kernel's schedule");
     assert!(matches!(line_state(&single, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&single, None));
     let hosted = served_with(ordered_rows());
-    hosted.dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+    hosted.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     assert_eq!(line_state(&hosted, Some("f")), "done", "a host's awaited dispatch steps it in place on the row's turn");
     assert!(matches!(line_state(&hosted, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&hosted, None));
     let kernel = served_with(ordered_rows());
     {
         let _detached = kernel.enter_detached();
-        kernel.dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+        kernel.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     }
     wait_for(&kernel, "f", "done");
     assert!(matches!(line_state(&kernel, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&kernel, None));
@@ -279,7 +279,7 @@ fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on
         std::thread::spawn(move || kernel.free_session("doomed"))
     };
     until("the free returns without waiting for the session owner's turn", || freeing.is_finished());
-    assert!({ let _viewer = kernel.enter_session("doomed"); kernel.get_state("View", None).is_some() }, "the session was freed while its dispatch was inside a unit");
+    assert!({ let turn = kernel.host_turn(Some("doomed")); turn.get_state("View", None).is_some() }, "the session was freed while its dispatch was inside a unit");
     schedule.run_free();
     freeing.join().unwrap();
     let ran = running.join().unwrap();
@@ -329,9 +329,9 @@ fn viewers_stepping_rows_on_each_others_schedulers_never_deadlock() {
     for s in 0..16 {
         let (kernel, done) = (Arc::clone(&kernel), done.clone());
         std::thread::spawn(move || {
-            let _viewer = kernel.enter_session(&format!("v{s}"));
+            let turn = kernel.host_turn(Some(&format!("v{s}")));
             for round in 0..20 {
-                kernel.dispatch("View", None, "HIT", payload(json!({ "key": format!("k{}", (s * 7 + round * 3) % 23), "n": 2_000 }))).unwrap();
+                turn.dispatch("View", None, "HIT", payload(json!({ "key": format!("k{}", (s * 7 + round * 3) % 23), "n": 2_000 }))).unwrap();
             }
             done.send(()).unwrap();
         });

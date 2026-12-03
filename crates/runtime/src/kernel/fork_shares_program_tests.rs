@@ -76,11 +76,11 @@ fn registering_a_trait_makes_no_instance_in_any_record() {
     let kernel = kernel_with_program();
     assert!(kernel.registry.trait_definitions.read().contains_key("NoteView"));
     assert_eq!(kernel.records.state_count(), 0, "registering a trait makes no instance");
-    assert!(kernel.get_state("NoteView", None).is_none());
+    assert!(kernel.host_turn(None).get_state("NoteView", None).is_none());
 }
 
 fn held_id(kernel: &RuntimeKernel) -> String {
-    kernel.get_state("NoteView", None).expect("the instance is held").entity_id.expect("an instance is held by its row")
+    kernel.host_turn(None).get_state("NoteView", None).expect("the instance is held").entity_id.expect("an instance is held by its row")
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn a_fork_holds_its_own_records_and_none_of_the_templates_instances() {
     assert_eq!(template.records.state_count(), 1, "control: the template holds an instance");
     let fork = fork_of(&template);
     assert_eq!(fork.records.state_count(), 0, "the fork starts with the template's instances");
-    assert!(fork.get_state("NoteView", None).is_none());
+    assert!(fork.host_turn(None).get_state("NoteView", None).is_none());
     fork.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the fork's instance is made");
     assert_eq!(template.records.state_count(), 1, "the fork's instance went into the template's records");
 }

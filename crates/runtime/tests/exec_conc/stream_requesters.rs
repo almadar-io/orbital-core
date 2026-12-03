@@ -112,13 +112,13 @@ fn push_item(queue: &Mutex<VecDeque<Value>>) {
 }
 
 fn touch(kernel: &RuntimeKernel, session: &str) {
-    let _viewer = kernel.enter_session(session);
-    kernel.dispatch("View", None, "TOUCH", Value::Null).unwrap();
+    let turn = kernel.host_turn(Some(session));
+    turn.dispatch("View", None, "TOUCH", Value::Null).unwrap();
 }
 
 fn view_state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
-    let _viewer = kernel.enter_session(session);
-    kernel.get_state("View", None).map(|s| s.current_state)
+    let turn = kernel.host_turn(Some(session));
+    turn.get_state("View", None).map(|s| s.current_state)
 }
 
 /// `View` in `session` (the program session when `None`) opens the keyed stream `key` routed `onMessage: ITEM`, served by
@@ -200,7 +200,7 @@ fn control_a_live_sessions_stream_keeps_its_requester_and_its_items_run_as_that_
     push_item(&queue);
     until("the second item drained", || queue.lock().unwrap().is_empty() && !served.kernel.owner_work_in_flight());
     assert_eq!(stream_requesters(&served), before + 1, "a live session's stream requester was dropped");
-    assert_ne!(served.kernel.get_state("View", None).map(|s| s.current_state).as_deref(), Some("streamed"), "the item ran in the program session");
+    assert_ne!(served.kernel.host_turn(None).get_state("View", None).map(|s| s.current_state).as_deref(), Some("streamed"), "the item ran in the program session");
 }
 
 // Control: one session's end leaves another session's stream requester and its items alone.

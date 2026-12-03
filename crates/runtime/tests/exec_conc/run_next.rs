@@ -234,10 +234,10 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: s
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&viewer);
+        let turn = kernel.host_turn(Some(&viewer));
         let program = Arc::clone(&kernel);
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("View", None, event, payload(body), None, None));
-        let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -260,10 +260,10 @@ fn in_place(served: &Served, session: &str, event: &'static str, body: serde_jso
 fn in_place_result(served: &Served, session: &str, event: &'static str, body: serde_json::Value) -> Result<DispatchOutcomes, String> {
     let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&session);
+        let turn = kernel.host_turn(Some(&session));
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = kernel.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
+        let result = turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         result.map_err(|e| e.to_string())
     })
@@ -309,8 +309,8 @@ fn unserved(schema: OrbitalSchema, session: &str, event: &str, body: serde_json:
         IoRequest::CallService { key: None, .. } => IoAnswer::Service(Ok(Value::Null)),
         other => native.answer(other),
     };
-    let _viewer = kernel.enter_session(session);
-    kernel.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &answer)).map_err(|e| e.to_string())
+    let turn = kernel.host_turn(Some(session));
+    turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &answer)).map_err(|e| e.to_string())
 }
 
 /// The calls each park numbered after `since` waited on.
@@ -320,8 +320,8 @@ fn parked_on(served: &Served, since: u64) -> Vec<String> {
 
 /// The row `Line` of `key` in `session`: its state, `None` when the session holds no row of that key.
 fn line_state(served: &Served, session: &str, key: &str) -> Option<String> {
-    let _viewer = served.kernel.enter_session(session);
-    served.kernel.get_state("Line", Some(key)).map(|state| state.current_state)
+    let turn = served.kernel.host_turn(Some(session));
+    turn.get_state("Line", Some(key)).map(|state| state.current_state)
 }
 
 /// The thread that answered the last `probe/<method>`.

@@ -383,6 +383,7 @@ impl ClientKernel {
         &self,
         emitted: &orbital_core_base::bus_event::EmittedEvent,
     ) -> Result<EventResponse, BridgeError> {
+        let turn = self.embedded.kernel().host_turn(None);
         let Some(bridge) = &self.bridge else {
             return Err(BridgeError::InvalidRequest("a peer's emit needs the bridge it came through".into()));
         };
@@ -391,7 +392,7 @@ impl ClientKernel {
         settled.append_fold(applied.response);
         let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
         let mut settled = self.send_legs(bridge.as_ref(), owed, OnRefusal::Fold, settled, None)?.response();
-        settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
+        settled.fold_rerenders(&turn.rerender_stale());
         Ok(settled)
     }
 
@@ -405,6 +406,7 @@ impl ClientKernel {
         &self,
         pushed: &crate::client::http::PushedDispatch,
     ) -> Result<EventResponse, BridgeError> {
+        let turn = self.embedded.kernel().host_turn(None);
         let response = &pushed.response;
         if !response.success {
             return Ok(EventResponse { client_effects_by_trait: Some(Vec::new()), ..response.clone() });
@@ -432,9 +434,9 @@ impl ClientKernel {
         if let Some(resync) = resync {
             settled = self.resync_frames(bridge.as_ref(), &pushed.orbital_name, Some(resync.session), resync.since, settled)?;
         }
-        settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
+        settled.fold_rerenders(&turn.rerender_stale());
         for trait_name in answer.states.keys().filter(|t| self.declares_trait(t)) {
-            let held = self.embedded.kernel().snapshot_trait(trait_name, None);
+            let held = turn.snapshot_trait(trait_name, None);
             if !held.state.is_empty() {
                 settled.states.insert(trait_name.clone(), held.state);
             }
@@ -498,11 +500,10 @@ impl ClientKernel {
         tick_name: &str,
         entity_id: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
+        let turn = self.embedded.kernel().host_turn(None);
         let _ordered = self.begin_order.lock();
         let orbital = &self.owning_orbital(trait_name)?;
-        let ticked = self
-            .embedded
-            .kernel()
+        let ticked = turn
             .dispatch_tick(
                 orbital,
                 trait_name,
@@ -531,7 +532,7 @@ impl ClientKernel {
         let flight = planned.iter().any(|p| !p.legs.is_empty()).then(|| self.flights.open());
         drop(_ordered);
         let _flight = flight.as_ref().map(Flight::claim).transpose()?;
-        let mut settled = self.embedded.kernel().response_for(&outcomes, "", "");
+        let mut settled = turn.response_for(&outcomes, "", "");
         settled.fold_rerenders(&ticked.rerenders);
         settled.emitted_events.clear();
         for (emit, planned) in ticked.emits.iter().zip(&planned) {
@@ -660,7 +661,8 @@ impl ClientKernel {
     /// exposed for a caller that needs to snapshot outside a dispatch, e.g. before
     /// a batch of local-only edits).
     pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
-        self.embedded.kernel().snapshot_trait(trait_name, entity_id)
+        let turn = self.embedded.kernel().host_turn(None);
+        turn.snapshot_trait(trait_name, entity_id)
     }
 
     /// Roll a trait instance back to a prior [`TraitSnapshot`]. Bound traits still painting the
@@ -672,8 +674,8 @@ impl ClientKernel {
         entity_id: Option<&str>,
         snapshot: TraitSnapshot,
     ) {
-        self.embedded
-            .kernel()
+        let turn = self.embedded.kernel().host_turn(None);
+        turn
             .restore_trait(trait_name, entity_id, snapshot)
     }
 
@@ -744,15 +746,16 @@ impl ClientKernel {
         event: &str,
         payload: Value,
     ) -> Result<BegunDispatch, BridgeError> {
+        let turn = self.embedded.kernel().host_turn(None);
         let _ordered = self.begin_order.lock();
         self.embedded.kernel().begin_prediction();
         let begun = self.begin_untracked(trait_name, entity_id, event, payload);
         if let Ok(begun) = &begun {
-            self.embedded.kernel().note_moves(&begun.dispatch.outcomes);
+            turn.note_moves(&begun.dispatch.outcomes);
         }
         let layer = begun.as_ref().ok().filter(|begun| begun.has_legs()).map(|_| self.embedded.open_flight());
         let optimistic = begun.as_ref().is_ok_and(|begun| matches!(begun.dispatch.mode, DispatchMode::RuntimeOptimistic));
-        self.embedded.kernel().end_prediction(layer, optimistic);
+        turn.end_prediction(layer, optimistic);
         let mut begun = begun?;
         begun.planned.layer = layer;
         if begun.has_legs() {
@@ -768,10 +771,9 @@ impl ClientKernel {
         event: &str,
         payload: Value,
     ) -> Result<BegunDispatch, BridgeError> {
+        let turn = self.embedded.kernel().host_turn(None);
         let orbital = &self.owning_orbital(trait_name)?;
-        let dispatch = self
-            .embedded
-            .kernel()
+        let dispatch = turn
             .dispatch_with_server_leg(
                 orbital,
                 trait_name,
@@ -901,9 +903,8 @@ impl ClientKernel {
     }
 
     fn begin_announce(&self, route: &str, crumb: Option<&str>) -> Result<Option<BegunDispatch>, BridgeError> {
-        let Some(dispatch) = self
-            .embedded
-            .kernel()
+        let turn = self.embedded.kernel().host_turn(None);
+        let Some(dispatch) = turn
             .announce_with_server_leg(route, crumb, Some(self.embedded.client_id()))
             .map_err(|e| BridgeError::Server(e.to_string()))?
         else {
@@ -956,7 +957,7 @@ impl ClientKernel {
                 for seed in &group.seeds {
                     let Some((_, b)) = begun.seeds.iter().find(|(s, _)| s.r#trait == seed.trait_name) else { continue };
                     if let Some(snapshot) = b.dispatch.snapshot.clone() {
-                        self.embedded.kernel().restore_trait(&seed.trait_name, None, snapshot);
+                        self.embedded.kernel().host_turn(None).restore_trait(&seed.trait_name, None, snapshot);
                     }
                 }
             };
@@ -1087,6 +1088,7 @@ impl ClientKernel {
         mut settled: EventResponse,
         layer: Option<u64>,
     ) -> Result<Sent, BridgeError> {
+        let turn = self.embedded.kernel().host_turn(None);
         let mut queue: std::collections::VecDeque<(PlannedLeg, bool)> = legs.into_iter().map(|leg| (leg, true)).collect();
         while let Some((planned, owned)) = queue.pop_front() {
             let on_refusal = if owned { on_refusal } else { OnRefusal::Fold };
@@ -1105,7 +1107,7 @@ impl ClientKernel {
                     OnRefusal::RollBack(undo) => {
                         undo();
                         let mut refused = answer;
-                        refused.fold_rerenders(&self.embedded.kernel().rerender_stale());
+                        refused.fold_rerenders(&turn.rerender_stale());
                         return Ok(Sent::Refused(refused));
                     }
                     OnRefusal::RollBackAndFold(undo) => {
@@ -1124,7 +1126,7 @@ impl ClientKernel {
             if let Some(resync) = resync {
                 settled = self.resync_frames(bridge, &planned.orbital, sent.client_id.clone(), resync.since, settled)?;
             }
-            settled.fold_rerenders(&self.embedded.kernel().rerender_stale());
+            settled.fold_rerenders(&turn.rerender_stale());
         }
         Ok(Sent::Folded(settled))
     }
@@ -1163,7 +1165,7 @@ impl ClientKernel {
         // The rollback is the flight's predictions dropping: every frame its cascade wrote and every state it moved (EXEC-DIST-3).
         let roll_back = || {
             if let Some(layer) = layer {
-                self.embedded.kernel().drop_prediction(layer);
+                self.embedded.kernel().host_turn(None).drop_prediction(layer);
             }
         };
         let on_refusal = match dispatch.mode {

@@ -80,7 +80,7 @@ fn registering_a_program_runs_none_of_its_boot() {
     let asked = Arc::new(Asked::default());
     let kernel = registered(&asked);
     let _ = value_to_json(&kernel.owners_fact());
-    assert_ne!(kernel.snapshot_trait("Desk", None).state, "booted", "the boot trait's INIT did not run");
+    assert_ne!(kernel.host_turn(None).snapshot_trait("Desk", None).state, "booted", "the boot trait's INIT did not run");
     assert!(asked.0.lock().is_empty(), "nothing asked the host: {:?}", asked.0.lock());
 }
 
@@ -88,8 +88,8 @@ fn registering_a_program_runs_none_of_its_boot() {
 fn control_program_inputs_owners_on_the_registered_program_gives_the_same_fact() {
     let kernel = registered(&Arc::default());
     let read = value_to_json(&kernel.owners_fact());
-    kernel.dispatch("Probe", None, "GO", Value::Null).expect("the probe runs");
-    let snapshot = kernel.snapshot_trait("Probe", None);
+    kernel.host_turn(None).dispatch("Probe", None, "GO", Value::Null).expect("the probe runs");
+    let snapshot = kernel.host_turn(None).snapshot_trait("Probe", None);
     let got = serde_json::to_value(&snapshot.entity).unwrap()["got"].clone();
     assert_eq!(snapshot.state, "done", "{got}");
     assert_eq!(got["value"]["owners"], read);

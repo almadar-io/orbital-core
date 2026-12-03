@@ -107,18 +107,18 @@ impl RuntimeKernel {
         self.turn(Arc::new(context.copied()))
     }
 
-    /// A host's turn in `session` (`None`: the program session): the one place a host names a session.
+    /// A host's turn in `session`: the one place a host names a session. `None` steps where its thread already is, which is
+    /// the program session once the thread table is gone (P-058 step 11 W2).
     pub fn host_turn(&self, session: Option<&str>) -> Turn<'_> {
-        let root = match session {
-            Some(session) => Some(ThreadEntry::Session(self.enter_session(session))),
-            None if self.thread_session().is_some() => Some(ThreadEntry::Session(self.enter_program_session())),
-            None => None,
+        let Some(session) = session else {
+            return Turn::of_thread(self);
         };
+        let root = ThreadEntry::Session(self.enter_session(session));
         let context = match self.step.unit.innermost() {
             Some(context) => context,
             None => Arc::new(RunContext { session: self.step.unit.session(), ..RunContext::with_scratch(self.scratch()) }),
         };
-        Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, root)
+        Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, Some(root))
     }
 }
 
@@ -385,15 +385,14 @@ mod tests {
         RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
     }
 
-    // P-058 step 11, one identity: a turn steps in the context it was given, whatever session the thread entered, and two
+    // P-058 step 11, one identity: a turn steps in the context it was given, whatever its thread entered after, and two
     // turns on one thread keep their own.
     #[test]
     fn a_turn_reads_its_own_context_whatever_its_thread_entered() {
         let kernel = kernel();
+        let (a, b) = (kernel.host_turn(Some("a")), kernel.host_turn(Some("b")));
         let _host = kernel.enter_session("entered-on-the-thread");
-        let (a, b) = (kernel.host_turn(Some("a")), kernel.host_turn(None));
-        assert_eq!(a.thread_session().as_deref(), Some("a"));
-        assert_eq!(b.thread_session(), None, "a program-session turn read the session its thread entered");
+        assert_eq!(b.thread_session().as_deref(), Some("b"), "a turn read a session its thread entered after its birth");
         assert_eq!(a.thread_session().as_deref(), Some("a"), "one turn read another's session");
     }
 

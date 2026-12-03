@@ -321,7 +321,7 @@ mod tests {
 
     fn work(kernel: Arc<RuntimeKernel>, row: &'static str) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            kernel.dispatch("Line", Some(row), "WORK", from_json_value(&json!({})).unwrap()).unwrap();
+            kernel.host_turn(None).dispatch("Line", Some(row), "WORK", from_json_value(&json!({})).unwrap()).unwrap();
         })
     }
 
@@ -370,7 +370,7 @@ mod tests {
         kernel.follow_schedule(schedule.clone(), "k");
         let ran = work(kernel.clone(), "row");
         schedule.await_at("k:unit-begin");
-        assert_eq!(kernel.get_state("Line", Some("row")).map(|s| s.current_state), None, "the step has not run while its unit is held");
+        assert_eq!(kernel.host_turn(None).get_state("Line", Some("row")).map(|s| s.current_state), None, "the step has not run while its unit is held");
         schedule.allow("k:unit-begin");
         schedule.await_at("k:guard-begin");
         schedule.allow("k:guard-begin");
@@ -380,6 +380,6 @@ mod tests {
         schedule.run_free();
         ran.join().unwrap();
         assert_eq!(schedule.passed()[..4], ["k:unit-begin", "k:guard-begin", "k:guard-end", "k:unit-end"].map(str::to_string));
-        assert_eq!(kernel.get_state("Line", Some("row")).map(|s| s.current_state).as_deref(), Some("done"));
+        assert_eq!(kernel.host_turn(None).get_state("Line", Some("row")).map(|s| s.current_state).as_deref(), Some("done"));
     }
 }

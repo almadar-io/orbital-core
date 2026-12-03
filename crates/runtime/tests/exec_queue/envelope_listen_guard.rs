@@ -47,13 +47,13 @@ fn envelope(id: &str, heard: Option<Json>) -> Envelope {
 #[test]
 fn a_listener_whose_guard_fails_on_the_heard_emit_takes_the_envelope_and_runs_nothing() {
     let kernel = kernel();
-    assert_eq!(kernel.dispatch_envelope(envelope("e1", Some(json!({ "n": 2 })))), EnvelopeVerdict::Accepted);
-    assert_ne!(kernel.snapshot_trait("Receiver", None).state, "heard", "the receiver never ran");
+    assert_eq!(kernel.host_turn(None).dispatch_envelope(envelope("e1", Some(json!({ "n": 2 })))), EnvelopeVerdict::Accepted);
+    assert_ne!(kernel.host_turn(None).snapshot_trait("Receiver", None).state, "heard", "the receiver never ran");
 }
 
 #[test]
 fn control_a_listener_whose_guard_passes_runs_its_trigger() {
     let kernel = kernel();
-    assert_eq!(kernel.dispatch_envelope(envelope("e1", Some(json!({ "n": 1 })))), EnvelopeVerdict::Accepted);
-    assert_eq!(kernel.snapshot_trait("Receiver", None).state, "heard");
+    assert_eq!(kernel.host_turn(None).dispatch_envelope(envelope("e1", Some(json!({ "n": 1 })))), EnvelopeVerdict::Accepted);
+    assert_eq!(kernel.host_turn(None).snapshot_trait("Receiver", None).state, "heard");
 }

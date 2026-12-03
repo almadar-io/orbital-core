@@ -92,13 +92,13 @@ fn folded(deltas: &[&FrameDelta]) -> Json {
 
 /// What the client's kernel shows of `trait_name`'s frame.
 fn shown(client: &EmbeddedKernel, trait_name: &str) -> Json {
-    serde_json::to_value(client.kernel().snapshot_trait(trait_name, None).entity).unwrap()
+    serde_json::to_value(client.kernel().host_turn(None).snapshot_trait(trait_name, None).entity).unwrap()
 }
 
 /// What the host's session `client` holds of `trait_name`: its state and frame.
 fn held(host: &EmbeddedServer, client: &str, trait_name: &str) -> (String, Json) {
-    let _in_session = host.kernel().enter_session(client);
-    let snapshot = host.kernel().snapshot_trait(trait_name, None);
+    let turn = host.kernel().host_turn(Some(client));
+    let snapshot = turn.snapshot_trait(trait_name, None);
     (snapshot.state, serde_json::to_value(snapshot.entity).unwrap())
 }
 
@@ -320,10 +320,10 @@ fn a_client_naming_another_epoch_is_sent_a_snapshot() {
     write(&host, "v", "two");
     let mine = epoch_of(delta(&one));
     let other = FrameEpoch { boot: mine.boot.wrapping_add(1), life: mine.life };
-    let _in_session = host.kernel().enter_session("tab");
-    let theirs = host.kernel().frames_since_at(1, Some(other)).expect("a record");
+    let turn = host.kernel().host_turn(Some("tab"));
+    let theirs = turn.frames_since_at(1, Some(other)).expect("a record");
     assert!(theirs.is_snapshot(), "{theirs:?}");
-    let ours = host.kernel().frames_since_at(1, Some(mine)).expect("a record");
+    let ours = turn.frames_since_at(1, Some(mine)).expect("a record");
     assert!(!ours.is_snapshot() && ours.from == 1, "control: {ours:?}");
 }
 

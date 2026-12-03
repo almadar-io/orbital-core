@@ -39,13 +39,13 @@ fn program() -> OrbitalSchema {
 }
 
 fn field(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, name: &str) -> serde_json::Value {
-    let _viewer = session.map(|session| kernel.enter_session(session));
-    serde_json::to_value(&kernel.snapshot_trait(trait_name, None).entity).unwrap()[name].clone()
+    let turn = kernel.host_turn(session);
+    serde_json::to_value(&turn.snapshot_trait(trait_name, None).entity).unwrap()[name].clone()
 }
 
 fn hit(kernel: &RuntimeKernel, session: &str) {
-    let _viewer = kernel.enter_session(session);
-    kernel.dispatch("View", None, "HIT", Value::Null).expect("HIT ran");
+    let turn = kernel.host_turn(Some(session));
+    turn.dispatch("View", None, "HIT", Value::Null).expect("HIT ran");
 }
 
 // The unit of a viewer's dispatch that steps the program's singleton runs on the program's kernel; the viewer's own

@@ -48,8 +48,8 @@ type Outcomes = Vec<(String, orbital_core_runtime::process_result::ProcessEventR
 
 /// `session`'s leg: `trait_name` steps `event` with the client's mount `awaiting`.
 fn post(kernel: &RuntimeKernel, session: &str, trait_name: &str, event: &str, awaiting: &[&str]) -> Outcomes {
-    let _viewer = kernel.enter_session(session);
-    kernel.dispatch_continuing(trait_name, None, event, leg(awaiting), None, None).unwrap()
+    let turn = kernel.host_turn(Some(session));
+    turn.dispatch_continuing(trait_name, None, event, leg(awaiting), None, None).unwrap()
 }
 
 fn sets(outcomes: &Outcomes) -> usize {
@@ -57,8 +57,8 @@ fn sets(outcomes: &Outcomes) -> usize {
 }
 
 fn body_in(kernel: &RuntimeKernel, session: &str) -> String {
-    let _viewer = kernel.enter_session(session);
-    kernel.get_state("Body", None).map_or_else(|| "idle".to_string(), |state| state.current_state)
+    let turn = kernel.host_turn(Some(session));
+    turn.get_state("Body", None).map_or_else(|| "idle".to_string(), |state| state.current_state)
 }
 
 fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
@@ -188,11 +188,11 @@ fn control_one_session_alone_holds_then_delivers_once_after_the_receivers_init()
 #[test]
 fn control_the_program_session_holds_then_delivers_as_before() {
     let kernel = TestKernel::server().build(level());
-    kernel.mount_traits(["Seeder", "Body"]);
-    kernel.dispatch("Seeder", None, "INIT", Value::Null).unwrap();
-    assert_eq!(kernel.get_state("Body", None).map(|s| s.current_state), None, "held, not delivered before Body's INIT");
+    kernel.host_turn(None).mount_traits(["Seeder", "Body"]);
+    kernel.host_turn(None).dispatch("Seeder", None, "INIT", Value::Null).unwrap();
+    assert_eq!(kernel.host_turn(None).get_state("Body", None).map(|s| s.current_state), None, "held, not delivered before Body's INIT");
     assert_eq!(held(&kernel), (1, 1));
-    let init = kernel.dispatch("Body", None, "INIT", Value::Null).unwrap();
+    let init = kernel.host_turn(None).dispatch("Body", None, "INIT", Value::Null).unwrap();
     assert_eq!(sets(&init), 1);
     assert_eq!(held(&kernel), (0, 0));
 }
@@ -218,9 +218,9 @@ fn held_client_ask() -> serde_json::Value {
 #[test]
 fn control_a_client_role_kernel_plans_its_legs_from_its_mount_as_before() {
     let kernel = TestKernel::client().build(held_client_ask());
-    kernel.mount_traits(["Picker", "Asker"]);
-    kernel.dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
-    let asker = kernel.dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
+    kernel.host_turn(None).mount_traits(["Picker", "Asker"]);
+    kernel.host_turn(None).dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
+    let asker = kernel.host_turn(None).dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
     let events: Vec<&str> = asker.server_legs.iter().map(|l| l.event.as_str()).collect();
     assert_eq!(events, vec!["INIT", "ASKED"], "the seed's own replay, then the held ask once");
 }

@@ -150,11 +150,11 @@ fn host(serves: bool) -> Host {
 fn ask(host: &Host, event: &str, body: serde_json::Value) -> (String, CallSite) {
     let before = host.asked.lock().unwrap().len();
     {
-        let _viewer = host.kernel.enter_session("s1");
+        let turn = host.kernel.host_turn(Some("s1"));
         let scope = host.sink.begin_dispatch_for(Some("tab-1"));
         let inner = Arc::clone(&host.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = host.kernel.start_dispatch("View", None, event, payload(body), None, None).expect("the asking dispatch started");
+        let started = turn.start_dispatch("View", None, event, payload(body), None, None).expect("the asking dispatch started");
         drive_blocking(&host.kernel, started, &answer).expect("the asking dispatch ran to its end");
     }
     until("the row's ask was deferred", || host.asked.lock().unwrap().len() > before);
@@ -179,7 +179,7 @@ fn foreign(kernel: &RuntimeKernel) -> Vec<u64> {
 }
 
 fn field(kernel: &RuntimeKernel, trait_name: &str, row: Option<&str>, name: &str) -> serde_json::Value {
-    serde_json::to_value(&kernel.snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
 }
 
 /// Nothing is open, waiting, parked or held.

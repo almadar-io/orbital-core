@@ -20,7 +20,7 @@ fn render_outcome(config: Json, slot: &str) -> EffectOutcome {
                         "effects": [["render-ui", slot, { "type": "typography", "content": "x" }]] }] } }]
         }]
     }));
-    let outcomes = kernel.dispatch("T", None, "INIT", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("T", None, "INIT", Value::Null).unwrap();
     outcomes
         .iter()
         .filter(|(t, _)| t == "T")
@@ -66,7 +66,7 @@ fn nav_schema(pages: Json) -> OrbitalSchema {
 
 fn layout_response(schema: OrbitalSchema) -> EventResponse {
     let kernel = TestKernel::server().register(schema);
-    let outcomes = kernel.dispatch("Layout", None, "INIT", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Layout", None, "INIT", Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "Layout", "INIT")
 }
 
@@ -114,7 +114,7 @@ fn render_effect_wire(extra: Json) -> Vec<Json> {
     }))
     .unwrap();
     let kernel = TestKernel::server().register(schema);
-    let outcomes = kernel.dispatch("T", None, "INIT", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("T", None, "INIT", Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "T", "INIT")
         .client_effects()
         .iter()

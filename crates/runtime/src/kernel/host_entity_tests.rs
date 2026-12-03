@@ -38,7 +38,7 @@ fn kernel_with(entity_persistence: &str, linked: Option<&str>) -> RuntimeKernel 
 }
 
 fn mode(kernel: &RuntimeKernel) -> DispatchMode {
-    kernel.trait_snapshot(None)["Pure"].1
+    kernel.host_turn(None).trait_snapshot(None)["Pure"].1
 }
 
 #[test]

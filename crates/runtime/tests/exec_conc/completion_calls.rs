@@ -166,14 +166,14 @@ fn host(serves: bool) -> Host {
 fn ask(host: &Host, session: Option<&str>, trait_name: &str, event: &str, body: serde_json::Value) -> (String, CallSite) {
     let before = host.asked.lock().unwrap().len();
     {
-        let _viewer = session.map(|session| host.kernel.enter_session(session));
+        let turn = host.kernel.host_turn(session);
         let scope = match session {
             Some(_) => host.sink.begin_dispatch_for(Some("tab-1")),
             None => host.sink.begin_dispatch(),
         };
         let inner = Arc::clone(&host.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = host.kernel.start_dispatch(trait_name, None, event, payload(body), None, None).expect("the asking dispatch started");
+        let started = turn.start_dispatch(trait_name, None, event, payload(body), None, None).expect("the asking dispatch started");
         drive_blocking(&host.kernel, started, &answer).expect("the asking dispatch ran to its end");
     }
     until("the ask was deferred", || host.asked.lock().unwrap().len() > before);
@@ -190,8 +190,8 @@ fn answer_and_wait(host: &Host, (key, site): (String, CallSite)) -> (String, Res
 }
 
 fn field(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, row: Option<&str>, name: &str) -> serde_json::Value {
-    let _viewer = session.map(|session| kernel.enter_session(session));
-    serde_json::to_value(&kernel.snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
+    let turn = kernel.host_turn(session);
+    serde_json::to_value(&turn.snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
 }
 
 fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
@@ -314,8 +314,8 @@ fn an_answer_whose_callee_crashes_ends_with_the_crash_and_the_owners_go_on() {
 }
 
 fn state_of(kernel: &RuntimeKernel, session: &str, trait_name: &str) -> String {
-    let _viewer = kernel.enter_session(session);
-    kernel.snapshot_trait(trait_name, None).state.to_string()
+    let turn = kernel.host_turn(Some(session));
+    turn.snapshot_trait(trait_name, None).state.to_string()
 }
 
 // EXEC-CALL-1: a success route whose run ends in a crash, not a refused payload, still reaches the asker's declared failure
@@ -374,8 +374,8 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
     let entered = {
         let kernel = Arc::clone(&session_kernel);
         std::thread::spawn(move || {
-            let _viewer = kernel.enter_session(&neighbour);
-            kernel.start_dispatch("View", None, "READ", Value::Null, None, None).map(|_| ()).map_err(|error| error.to_string())
+            let turn = kernel.host_turn(Some(&neighbour));
+            turn.start_dispatch("View", None, "READ", Value::Null, None, None).map(|_| ()).map_err(|error| error.to_string())
         })
     };
     until("a host thread's step on the session kernel ran while the answer waits", || entered.is_finished());

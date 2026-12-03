@@ -287,7 +287,7 @@ fn exec_identity_4_a_client_kernel_never_binds_an_identity_it_hands_the_sign_in_
     let client = crate::support::TestKernel::client().register(schema("persistent"));
     let payload: Value = from_json_value(&credential("rs256_valid")).unwrap();
     let dispatch = client
-        .dispatch_with_server_leg("Main", "Gate", None, "SIGN_IN", payload, Some("c1"))
+        .host_turn(None).dispatch_with_server_leg("Main", "Gate", None, "SIGN_IN", payload, Some("c1"))
         .unwrap();
     assert_eq!(
         dispatch.server_legs.len(),
@@ -296,9 +296,9 @@ fn exec_identity_4_a_client_kernel_never_binds_an_identity_it_hands_the_sign_in_
         dispatch.server_legs
     );
     assert_eq!(dispatch.server_legs[0].event, "SIGN_IN");
-    assert_eq!(client.session_identity(), None, "the client kernel holds no identity of its own");
+    assert_eq!(client.host_turn(None).session_identity(), None, "the client kernel holds no identity of its own");
     let read = client
-        .dispatch_with_server_leg("Main", "Gate", None, "READ", Value::Null, Some("c1"))
+        .host_turn(None).dispatch_with_server_leg("Main", "Gate", None, "READ", Value::Null, Some("c1"))
         .unwrap();
     assert!(
         read.server_legs.is_empty(),
@@ -496,7 +496,7 @@ impl Counted {
 
     fn run(&self, event: &str, payload: serde_json::Value) {
         let target = if event == "LOOK" { "Probe" } else { "Gate" };
-        let progress = self.kernel.start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
+        let progress = self.kernel.host_turn(None).start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
             if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Person") {
                 self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -507,7 +507,7 @@ impl Counted {
     }
 
     fn tick(&self) {
-        let progress = self.kernel.start_dispatch_tick("Probe", None, "beat").unwrap();
+        let progress = self.kernel.host_turn(None).start_dispatch_tick("Probe", None, "beat").unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
             orbital_core_runtime::resumable::BlockingHost { source: &self.rows, service: None, substrate: None }.answer(request)
         })
@@ -519,7 +519,7 @@ impl Counted {
     }
 
     fn gate(&self) -> serde_json::Value {
-        serde_json::to_value(&self.kernel.snapshot_trait("Probe", None).entity).unwrap()
+        serde_json::to_value(&self.kernel.host_turn(None).snapshot_trait("Probe", None).entity).unwrap()
     }
 }
 
@@ -618,20 +618,20 @@ fn boot_signer() -> orbital_core_runtime::kernel::RuntimeKernel {
 }
 
 fn ask_in(kernel: &orbital_core_runtime::kernel::RuntimeKernel, from: &str, event: &str, session: &str) {
-    let _session = kernel.enter_session(from);
+    let turn = kernel.host_turn(Some(from));
     let payload: Value = from_json_value(&json!({ "token": crate::support::identity::token("ada", json!({})), "session": session })).unwrap();
-    kernel.dispatch("Viewer", None, event, payload).unwrap();
+    turn.dispatch("Viewer", None, event, payload).unwrap();
 }
 
 fn who(kernel: &orbital_core_runtime::kernel::RuntimeKernel, session: Option<&str>) -> serde_json::Value {
-    let _session = session.map(|s| kernel.enter_session(s));
-    kernel.dispatch("Viewer", None, "WHO", Value::Null).unwrap();
-    serde_json::to_value(&kernel.snapshot_trait("Viewer", None).entity).unwrap()["who"].clone()
+    let turn = kernel.host_turn(session);
+    turn.dispatch("Viewer", None, "WHO", Value::Null).unwrap();
+    serde_json::to_value(&turn.snapshot_trait("Viewer", None).entity).unwrap()["who"].clone()
 }
 
 fn refusal(kernel: &orbital_core_runtime::kernel::RuntimeKernel, trait_name: &str, session: Option<&str>) -> serde_json::Value {
-    let _session = session.map(|s| kernel.enter_session(s));
-    serde_json::to_value(&kernel.snapshot_trait(trait_name, None).entity).unwrap()["kind"].clone()
+    let turn = kernel.host_turn(session);
+    serde_json::to_value(&turn.snapshot_trait(trait_name, None).entity).unwrap()["kind"].clone()
 }
 
 #[test]

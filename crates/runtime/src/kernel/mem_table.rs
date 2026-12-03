@@ -1194,7 +1194,7 @@ mod tests {
     }
 
     fn arena_made_in_a_step(kernel: &RuntimeKernel) -> i64 {
-        kernel.with_staged_mem(|table| handle(table.arena_new(ArenaKind::Bump, 64, None).unwrap().get("arena"), ARENA).unwrap())
+        kernel.host_turn(None).with_staged_mem(|table| handle(table.arena_new(ArenaKind::Bump, 64, None).unwrap().get("arena"), ARENA).unwrap())
     }
 
     #[test]
@@ -1202,8 +1202,8 @@ mod tests {
         let program = program();
         let (a, b) = (program.owner_kernel(), program.owner_kernel());
         let (made_a, made_b) = (arena_made_in_a_step(&a), arena_made_in_a_step(&b));
-        a.settle_mem(true);
-        b.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
+        b.host_turn(None).settle_mem(true);
         assert_ne!(made_a, made_b, "two owners minted the same arena handle");
         let held = program.mem.read();
         assert!(held.arenas.contains_key(&made_a) && held.arenas.contains_key(&made_b), "one owner's committed step erased the other's arena");
@@ -1214,9 +1214,9 @@ mod tests {
         let program = program();
         let (a, b) = (program.owner_kernel(), program.owner_kernel());
         let made_a = arena_made_in_a_step(&a);
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         let made_b = arena_made_in_a_step(&b);
-        b.settle_mem(true);
+        b.host_turn(None).settle_mem(true);
         assert_ne!(made_a, made_b);
         let held = program.mem.read();
         assert!(held.arenas.contains_key(&made_a) && held.arenas.contains_key(&made_b));
@@ -1227,14 +1227,14 @@ mod tests {
         let program = program();
         let (a, b) = (program.owner_kernel(), program.owner_kernel());
         let before = arena_made_in_a_step(&a);
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         let made = arena_made_in_a_step(&a);
         if !overlap {
-            a.settle_mem(true);
+            a.host_turn(None).settle_mem(true);
         }
-        b.with_staged_mem(|table| table.arena_drop(before).unwrap());
-        a.settle_mem(true);
-        b.settle_mem(true);
+        b.host_turn(None).with_staged_mem(|table| table.arena_drop(before).unwrap());
+        a.host_turn(None).settle_mem(true);
+        b.host_turn(None).settle_mem(true);
         let held = program.mem.read();
         (held.arenas.contains_key(&made), held.arenas.contains_key(&before))
     }
@@ -1257,7 +1257,7 @@ mod tests {
         }
         let adopted = b.adopt_shared_arena(Arc::new(SharedArena::new(64))).unwrap();
         let adopted = handle(Some(&adopted), ARENA).unwrap();
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         let held = program.mem.read();
         held.arenas.contains_key(&adopted)
     }
@@ -1281,17 +1281,17 @@ mod tests {
         let program = program();
         let (a, b) = (program.owner_kernel(), program.owner_kernel());
         let before = arena_made_in_a_step(&a);
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         let made = arena_made_in_a_step(&a);
-        b.with_staged_mem(|table| {
+        b.host_turn(None).with_staged_mem(|table| {
             let arena = handle(table.arena_new(ArenaKind::Bump, 64, None).unwrap().get("arena"), ARENA).unwrap();
             table.alloc(arena, 8, 8).unwrap();
             table.arena_drop(before).unwrap();
         });
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         let left = ids(&program.mem.read());
         assert_eq!(left, (vec![before, made], vec![], vec![]), "the committed step's arena is held beside the older one");
-        b.settle_mem(false);
+        b.host_turn(None).settle_mem(false);
         assert_eq!(ids(&program.mem.read()), left, "the failed step changed the committed table");
     }
 
@@ -1301,10 +1301,10 @@ mod tests {
         let (a, b) = (program.owner_kernel(), program.owner_kernel());
         let first = arena_made_in_a_step(&a);
         let other = arena_made_in_a_step(&b);
-        b.settle_mem(true);
-        a.settle_mem(false);
+        b.host_turn(None).settle_mem(true);
+        a.host_turn(None).settle_mem(false);
         let replayed = arena_made_in_a_step(&a);
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         assert_eq!(replayed, first, "the replay minted a different handle");
         assert_ne!(other, first, "control: the other owner minted its own id");
         let held = program.mem.read();
@@ -1312,16 +1312,16 @@ mod tests {
     }
 
     fn made_failed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
-        let _session = kernel.enter_session(session);
+        let turn = kernel.host_turn(Some(session));
         let made = arena_made_in_a_step(kernel);
-        kernel.settle_mem(false);
+        turn.settle_mem(false);
         made
     }
 
     fn replayed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
-        let _session = kernel.enter_session(session);
+        let turn = kernel.host_turn(Some(session));
         let made = arena_made_in_a_step(kernel);
-        kernel.settle_mem(true);
+        turn.settle_mem(true);
         made
     }
 
@@ -1343,7 +1343,7 @@ mod tests {
     }
 
     fn allocated(kernel: &RuntimeKernel, arena: i64, length: u64) -> Result<i64, OsError> {
-        kernel.with_staged_mem(|table| table.alloc(arena, length, 8).and_then(|block| handle(block.get("block"), BLOCK)))
+        kernel.host_turn(None).with_staged_mem(|table| table.alloc(arena, length, 8).and_then(|block| handle(block.get("block"), BLOCK)))
     }
 
     /// A committed 64-byte bump arena two owner kernels share.
@@ -1351,7 +1351,7 @@ mod tests {
         let program = program();
         let (a, b) = (program.owner_kernel(), program.owner_kernel());
         let arena = arena_made_in_a_step(&a);
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         (program, a, b, arena)
     }
 
@@ -1363,11 +1363,11 @@ mod tests {
         let (program, a, b, arena) = shared_by_two();
         let first = allocated(&a, arena, 16).unwrap();
         if !overlap {
-            a.settle_mem(true);
+            a.host_turn(None).settle_mem(true);
         }
         let second = allocated(&b, arena, 8).unwrap();
-        a.settle_mem(true);
-        b.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
+        b.host_turn(None).settle_mem(true);
         let used = used(&program, arena);
         let held = program.mem.read();
         (used, held.held_bytes(), held.blocks.contains_key(&first) && held.blocks.contains_key(&second))
@@ -1391,8 +1391,8 @@ mod tests {
         assert_eq!(refused.kind, OsErrorKind::Invalid);
         assert!(refused.message.contains("no room"), "{}", refused.message);
         allocated(&b, arena, 24).expect("control: what is left of the capacity is still allocated");
-        a.settle_mem(true);
-        b.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
+        b.host_turn(None).settle_mem(true);
         assert_eq!(used(&program, arena), 64);
     }
 
@@ -1400,11 +1400,11 @@ mod tests {
     fn an_owner_allocating_while_another_frees_in_one_arena_keeps_both_changes() {
         let (program, a, b, arena) = shared_by_two();
         let old = allocated(&a, arena, 8).unwrap();
-        a.settle_mem(true);
+        a.host_turn(None).settle_mem(true);
         let new = allocated(&a, arena, 16).unwrap();
-        b.with_staged_mem(|table| table.free(old).unwrap());
-        a.settle_mem(true);
-        b.settle_mem(true);
+        b.host_turn(None).with_staged_mem(|table| table.free(old).unwrap());
+        a.host_turn(None).settle_mem(true);
+        b.host_turn(None).settle_mem(true);
         assert_eq!(used(&program, arena), 24, "a bump arena's bytes come back only when it is dropped");
         let held = program.mem.read();
         assert!(!held.blocks.contains_key(&old) && held.blocks.contains_key(&new), "(freed gone, allocated kept)");
@@ -1415,12 +1415,12 @@ mod tests {
         let (program, a, b, arena) = shared_by_two();
         allocated(&a, arena, 16).unwrap();
         let lost = allocated(&b, arena, 40).unwrap();
-        a.settle_mem(true);
-        b.settle_mem(false);
+        a.host_turn(None).settle_mem(true);
+        b.host_turn(None).settle_mem(false);
         assert_eq!(used(&program, arena), 16, "the failed step changed the committed count");
         assert!(!program.mem.read().blocks.contains_key(&lost));
         let replayed = allocated(&b, arena, 48).expect("the failed step's reservation was not given back");
-        b.settle_mem(true);
+        b.host_turn(None).settle_mem(true);
         assert_eq!(replayed, lost, "the replay mints the id it minted before");
         assert_eq!(used(&program, arena), 64);
     }

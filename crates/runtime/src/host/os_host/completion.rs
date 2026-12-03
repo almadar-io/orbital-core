@@ -2128,9 +2128,9 @@ mod tests {
         at_row.entity_id = "row-7".to_string();
         sink.complete(&at_row, "k", Ok(exited(0.0)));
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
-        assert_eq!(kernel.snapshot_trait("Host", Some("row-7")).state, "done");
+        assert_eq!(kernel.host_turn(None).snapshot_trait("Host", Some("row-7")).state, "done");
         assert_ne!(
-            kernel.snapshot_trait("Host", None).state,
+            kernel.host_turn(None).snapshot_trait("Host", None).state,
             "done",
             "control: the singleton frame is untouched"
         );
@@ -2139,7 +2139,7 @@ mod tests {
         sink.complete(&at_singleton, "k2", Ok(exited(0.0)));
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the singleton completion ran");
         assert_eq!(
-            kernel.snapshot_trait("Host", None).state,
+            kernel.host_turn(None).snapshot_trait("Host", None).state,
             "done",
             "control: an id-less call addresses the singleton"
         );
@@ -2299,8 +2299,8 @@ mod tests {
     fn a_completion_runs_in_the_session_and_for_the_client_whose_dispatch_deferred_its_key() {
         let (sink, kernel, asked) = requester_sink();
         let asking = {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
             scope
@@ -2337,8 +2337,8 @@ mod tests {
         let (sink, kernel, asked) = requester_sink();
         kernel.register_schema(boot_only_program()).expect("registered");
         {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         }
@@ -2399,8 +2399,8 @@ mod tests {
         });
         let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
         {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         }
@@ -2506,13 +2506,13 @@ mod tests {
     /// `kind` set on the viewer's `Panel`, then `GO` sent from `client` (its asks deferred), parking `Bg` on its keyed ask;
     /// the deferred key.
     fn upload_asked_by(sink: &KernelCompletionSink, kernel: &RuntimeKernel, deferred: &DeferredKeys, client: Option<&str>) -> String {
-        let _session = kernel.enter_session("tab-1");
-        kernel.bind_test_identity(viewer("ada"));
+        let turn = kernel.host_turn(Some("tab-1"));
+        turn.bind_test_identity(viewer("ada"));
         let kind = Value::object(ValueMap::from_iter([("kind".into(), Value::string("image".to_string()))]));
-        kernel.dispatch("Panel", None, "SET", kind).expect("the viewer set its kind");
+        turn.dispatch("Panel", None, "SET", kind).expect("the viewer set its kind");
         let scope = sink.begin_dispatch_for(client);
         let answer = |request: &IoRequest| scope.answer(&*sink.answer, request);
-        let started = kernel.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
+        let started = turn.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
         crate::resumable::drive_blocking(kernel, started, &answer).expect("GO ran to its end");
         deferred.first()
     }
@@ -2541,7 +2541,7 @@ mod tests {
         let key = upload_asked_by(&sink, &kernel, &deferred, Some("tab-1"));
         complete_bg(&sink, key);
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
-        let program_panel = kernel.snapshot_trait("Panel", None);
+        let program_panel = kernel.host_turn(None).snapshot_trait("Panel", None);
         let entity = serde_json::to_value(&program_panel.entity).expect("an entity");
         assert_ne!(entity["seen"], serde_json::json!("image"), "the program session's Panel was not the one stepped: {entity}");
     }
@@ -2621,11 +2621,11 @@ mod tests {
 
     /// `GO` sent by the viewer of `tab-1`: what `Bg` was refused in that dispatch, and the keys it deferred.
     fn go_as_a_viewer(sink: &KernelCompletionSink, kernel: &RuntimeKernel) -> Vec<String> {
-        let _session = kernel.enter_session("tab-1");
-        kernel.bind_test_identity(viewer("ada"));
+        let turn = kernel.host_turn(Some("tab-1"));
+        turn.bind_test_identity(viewer("ada"));
         let scope = sink.begin_dispatch_for(Some("tab-1"));
         let answer = |request: &IoRequest| scope.answer(&*sink.answer, request);
-        let started = kernel.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
+        let started = turn.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
         let outcomes = crate::resumable::drive_blocking(kernel, started, &answer).expect("GO ran to its end");
         bg_refusals(&outcomes)
     }
@@ -2768,8 +2768,8 @@ mod tests {
     fn a_stream_keeps_its_requester_for_every_item() {
         let (sink, kernel, asked) = requester_sink();
         {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("ada"));
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("ada"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&|_| IoAnswer::Os(Ok(Value::Null.into())), &listens("s1")), IoAnswer::Os(Ok(_))));
         }
@@ -3426,8 +3426,8 @@ mod tests {
     #[test]
     fn a_completion_of_a_keyed_ask_a_program_session_tick_made_reads_no_viewer_when_the_program_session_is_signed_in() {
         let (sink, kernel, marks) = marking_sink();
-        kernel.bind_test_identity(viewer("ada"));
-        let started = kernel.start_dispatch_tick("Clock", None, "beat").expect("the tick started");
+        kernel.host_turn(None).bind_test_identity(viewer("ada"));
+        let started = kernel.host_turn(None).start_dispatch_tick("Clock", None, "beat").expect("the tick started");
         let (asked, ticked_as) = drive_marking(&sink, &kernel, None, started, "Clock");
         assert_eq!(ticked_as.as_deref(), Some("anonymous"), "control: the tick itself read no viewer");
         complete_asked(&sink, asked);
@@ -3439,9 +3439,9 @@ mod tests {
     fn control_a_completion_of_a_viewers_keyed_ask_reads_that_viewer() {
         let (sink, kernel, marks) = marking_sink();
         let asked = {
-            let _session = kernel.enter_session("tab-1");
-            kernel.bind_test_identity(viewer("bea"));
-            let started = kernel.start_dispatch("View", None, "ASK", Value::Null, None, None).expect("ASK started");
+            let turn = kernel.host_turn(Some("tab-1"));
+            turn.bind_test_identity(viewer("bea"));
+            let started = turn.start_dispatch("View", None, "ASK", Value::Null, None, None).expect("ASK started");
             let (asked, asked_as) = drive_marking(&sink, &kernel, Some("tab-1"), started, "View");
             assert_eq!(asked_as.as_deref(), Some("bea"));
             asked
@@ -3502,7 +3502,7 @@ mod tests {
             program.start_dispatch_program("Hook", "LATER", Value::Null)
         });
         let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, delivery.lock().clone(), None, start);
-        match kernel.send_program_dispatch(dispatch) {
+        match kernel.host_turn(None).send_program_dispatch(dispatch) {
             Ok(reply) => (reply, open),
             Err(_) => panic!("the program's mailbox did not take the dispatch"),
         }

@@ -22,11 +22,11 @@ fn exec_data_4_a_create_never_re_addresses_the_trait_that_ran_it() {
                     ] } }]
         }]
     }));
-    kernel.dispatch("Composer", None, "DRAFT", Value::Null).unwrap();
-    let outcomes = kernel.dispatch("Composer", None, "SAVE", Value::Null).unwrap();
+    kernel.host_turn(None).dispatch("Composer", None, "DRAFT", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Composer", None, "SAVE", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Composer" && r.executed), "control: the create ran");
 
-    let frame = kernel.snapshot_trait("Composer", None).entity;
+    let frame = kernel.host_turn(None).snapshot_trait("Composer", None).entity;
     assert_eq!(frame.get_path("scratch"), Some(&Value::from("kept")), "the frame's scratch field survives the create");
     assert_ne!(frame.get_path("title"), Some(&Value::from("created")), "the created row is not adopted into the frame");
 }
@@ -120,10 +120,10 @@ fn carried_kernel(shared: bool) -> orbital_core_runtime::kernel::RuntimeKernel {
 fn read_with_carried(kernel: &orbital_core_runtime::kernel::RuntimeKernel, carried: serde_json::Value) -> (Option<String>, Option<String>) {
     let mut by_trait = orbital_core_base::value::ValueMap::default();
     by_trait.insert("Reader".into(), from_json_value(&carried).unwrap());
-    kernel.seed_leg(&[], Some(&by_trait), Some("a"));
-    let outcomes = kernel.dispatch("Reader", Some("a"), "READ", Value::Null).unwrap();
+    kernel.host_turn(None).seed_leg(&[], Some(&by_trait), Some("a"));
+    let outcomes = kernel.host_turn(None).dispatch("Reader", Some("a"), "READ", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Reader" && r.executed), "the read ran");
-    let frame = kernel.snapshot_trait("Reader", Some("a")).entity;
+    let frame = kernel.host_turn(None).snapshot_trait("Reader", Some("a")).entity;
     let seen = |field: &str| frame.get_path(field).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     (seen("seenA"), seen("seenB"))
 }
@@ -180,7 +180,7 @@ fn server_read_errors_on(effect: serde_json::Value, waivers: serde_json::Value, 
         program["orbitals"][0]["pages"] = pages;
     }
     let kernel = crate::support::TestKernel::server().build(program);
-    let outcomes = kernel.dispatch("Desk", None, "LOOK", orbital_core_base::value::Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Desk", None, "LOOK", orbital_core_base::value::Value::Null).unwrap();
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -265,7 +265,7 @@ fn now_defaulted_kernel() -> (std::sync::Arc<orbital_core_runtime::entity_source
 fn exec_data_a_now_default_is_the_creating_steps_instant_for_any_field_name() {
     use orbital_core_runtime::entity_source::EntitySource;
     let (cache, kernel) = now_defaulted_kernel();
-    let outcomes = kernel.dispatch("Writer", None, "SAVE", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Writer", None, "SAVE", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Writer" && r.executed), "control: the creates ran");
     let a = cache.read("Note", "a").expect("row a created");
     let b = cache.read("Note", "b").expect("row b created");
@@ -364,9 +364,9 @@ fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::Atom
 }
 
 fn pulse_step(kernel: &orbital_core_runtime::kernel::RuntimeKernel, id: &str, event: &str) -> Value {
-    let outcomes = kernel.dispatch("Watcher", Some(id), event, Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Watcher", Some(id), event, Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Watcher" && r.executed), "{event} on {id} ran");
-    kernel.snapshot_trait("Watcher", Some(id)).entity
+    kernel.host_turn(None).snapshot_trait("Watcher", Some(id)).entity
 }
 
 /// Owner ruling 2026-12-01: a `[runtime]` instance's `@now` default is resolved once, on the step that first shows it.

@@ -60,7 +60,7 @@ fn run(events: &[&str]) -> Vec<Value> {
     );
     kernel.register_schema(schema()).unwrap();
     for event in events {
-        kernel
+        kernel.host_turn(None)
             .process_event(
                 "Composer",
                 Some("singleton"),

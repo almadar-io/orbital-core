@@ -906,8 +906,8 @@ mod run_identity_tests {
     }
 
     fn sign_in_as(kernel: &RuntimeKernel, session: &str, id: &str) {
-        let _session = kernel.enter_session(session);
-        kernel.bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
+        let turn = kernel.host_turn(Some(session));
+        turn.bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
     }
 
     fn field(outcomes: &DispatchOutcomes, trait_name: &str, name: &str) -> Option<String> {
@@ -919,8 +919,8 @@ mod run_identity_tests {
     type Parked = (crate::resumable::DispatchContinuation, Vec<PendingRequest>);
 
     fn parked_go(kernel: &RuntimeKernel) -> Parked {
-        let _session = kernel.enter_session("ana");
-        match kernel.start_dispatch("Page", None, "GO", Value::Null, None, None).unwrap() {
+        let turn = kernel.host_turn(Some("ana"));
+        match turn.start_dispatch("Page", None, "GO", Value::Null, None, None).unwrap() {
             Progress::Await { continuation, requests } => (continuation, requests),
             Progress::Done(_) => panic!("GO parks on its ask"),
         }
@@ -969,8 +969,8 @@ mod run_identity_tests {
     }
 
     fn look(kernel: &RuntimeKernel) -> Option<String> {
-        let _session = kernel.enter_session("ana");
-        field(&kernel.dispatch("Page", None, "LOOK", Value::Null).unwrap(), "Page", "seen")
+        let turn = kernel.host_turn(Some("ana"));
+        field(&turn.dispatch("Page", None, "LOOK", Value::Null).unwrap(), "Page", "seen")
     }
 
     // EXEC-FIELD-3: a dispatch parked on an ask is resumed as who it started as, though the session signed in as someone
@@ -1067,11 +1067,11 @@ mod run_identity_tests {
         }
 
         fn ask_in(served: &Served, session: &str) -> (String, CallSite) {
-            let _viewer = served.kernel.enter_session(session);
+            let turn = served.kernel.host_turn(Some(session));
             let scope = served.sink.begin_dispatch_for(Some(session));
             let inner = Arc::clone(&served.answer);
             let answer = |request: &IoRequest| scope.answer(&*inner, request);
-            let started = served.kernel.start_dispatch("View", None, "ASK", Value::Null, None, None).expect("ASK started");
+            let started = turn.start_dispatch("View", None, "ASK", Value::Null, None, None).expect("ASK started");
             drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
             drop(scope);
             served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")
@@ -1142,8 +1142,8 @@ mod run_identity_tests {
 
         /// `GO` started in `session`, driven to its keyed call and dropped there: the ask's key.
         fn dropped_in(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, session: &str) -> String {
-            let _session = kernel.enter_session(session);
-            let mut progress = kernel.start_dispatch("Keyed", None, "GO", Value::Null, None, None).unwrap();
+            let turn = kernel.host_turn(Some(session));
+            let mut progress = turn.start_dispatch("Keyed", None, "GO", Value::Null, None, None).unwrap();
             loop {
                 let Progress::Await { continuation, requests } = progress else { panic!("GO ended before its call") };
                 let key = requests.iter().find_map(|pending| match &pending.request {
@@ -1234,10 +1234,10 @@ mod unbound_viewer_tests {
 
     /// Whether a run started now in `session` steps unbound, and the `@user` it reads.
     fn stepping(kernel: &RuntimeKernel, session: &str) -> (bool, Value) {
-        let _session = kernel.enter_session(session);
-        let run = kernel.starting_identity(Some(&Arc::from(session)));
+        let turn = kernel.host_turn(Some(session));
+        let run = turn.starting_identity(Some(&Arc::from(session)));
         let _entered = kernel.enter_run_identity(run.clone());
-        (run.unbound(), kernel.session_viewer().expect("a user"))
+        (run.unbound(), turn.session_viewer().expect("a user"))
     }
 
     /// EXEC-FIELD-4: the signed-out viewer is the run's declared fact; the `@user` value it reads is a copy (stamped with
@@ -1257,8 +1257,8 @@ mod unbound_viewer_tests {
     fn control_a_bound_subject_whose_id_is_anonymous_is_not_unbound() {
         let kernel = kernel();
         {
-            let _session = kernel.enter_session("s1");
-            kernel.bind_test_identity(from_json_value(&json!({ "id": "anonymous", "role": "anonymous" })).unwrap());
+            let turn = kernel.host_turn(Some("s1"));
+            turn.bind_test_identity(from_json_value(&json!({ "id": "anonymous", "role": "anonymous" })).unwrap());
         }
         let (unbound, user) = stepping(&kernel, "s1");
         assert!(!unbound, "s1 is bound to a subject, whatever its id: {user:?}");
@@ -1277,13 +1277,13 @@ mod unbound_viewer_tests {
     fn steps_of_a_bound_run_read_one_shared_stamped_user() {
         let kernel = kernel();
         {
-            let _session = kernel.enter_session("s1");
-            kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+            let turn = kernel.host_turn(Some("s1"));
+            turn.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
         }
-        let _session = kernel.enter_session("s1");
-        let _entered = kernel.enter_run_identity(kernel.starting_identity(Some(&Arc::from("s1"))));
-        let first = kernel.session_viewer().expect("a user");
-        let second = kernel.session_viewer().expect("a user");
+        let turn = kernel.host_turn(Some("s1"));
+        let _entered = turn.enter_run_identity(turn.starting_identity(Some(&Arc::from("s1"))));
+        let first = turn.session_viewer().expect("a user");
+        let second = turn.session_viewer().expect("a user");
         assert_eq!(first.get("id"), Some(&Value::string("u1")));
         assert_eq!(first.get("roster"), Some(&Value::Bool(true)));
         assert!(super::same_object(&first, &second), "each step stamped its own copy: {first:?}");

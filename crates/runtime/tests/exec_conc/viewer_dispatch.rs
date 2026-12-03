@@ -141,7 +141,7 @@ fn served(program: OrbitalSchema) -> Served {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
                     let nested = ViewerDispatch::new(None, None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
-                    let refused = match program.send_viewer_dispatch(nested) {
+                    let refused = match program.host_turn(None).send_viewer_dispatch(nested) {
                         Ok(reply) => reply.wait().is_err(),
                         Err(_) => false,
                     };
@@ -173,10 +173,10 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&viewer);
+        let turn = kernel.host_turn(Some(viewer.as_str()));
         let program = Arc::clone(&kernel);
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch(trait_name, None, event, payload(body), None, None));
-        let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -250,10 +250,10 @@ fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread() {
 #[test]
 fn control_an_unserved_kernel_runs_a_viewers_dispatch_on_the_calling_thread() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(viewer_program()));
-    let _viewer = kernel.enter_session("tab-a");
+    let turn = kernel.host_turn(Some("tab-a"));
     let program = Arc::clone(&kernel);
     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Probe", None, "PROBE", Value::Null, None, None));
-    let dispatch = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some("tab-a".to_string()), None, None, start)) {
+    let dispatch = match turn.send_viewer_dispatch(ViewerDispatch::new(Some("tab-a".to_string()), None, None, start)) {
         Ok(_) => panic!("an unserved kernel sent a viewer's dispatch to an owner"),
         Err(dispatch) => dispatch,
     };
@@ -321,8 +321,8 @@ fn a_viewers_two_dispatches_run_in_order_and_the_first_yields_to_another_owner()
     assert_eq!(new_state(&ended(&other, "the stranger's"), "Chain"), "early");
     let twin = crate::support::TestKernel::server().register(viewer_program());
     let twin_outcomes = {
-        let _viewer = twin.enter_session("tab-a");
-        twin.dispatch("Chain", None, "GO", payload(json!({ "n": LONG }))).unwrap()
+        let turn = twin.host_turn(Some("tab-a"));
+        turn.dispatch("Chain", None, "GO", payload(json!({ "n": LONG }))).unwrap()
     };
     assert_eq!(steps_of(&chained), steps_of(&twin_outcomes), "the sent chain's outcomes differ from the in-place twin's");
     let ran = messages(&schedule);

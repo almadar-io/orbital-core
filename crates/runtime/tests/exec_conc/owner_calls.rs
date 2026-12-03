@@ -126,8 +126,8 @@ fn unserved() -> Arc<RuntimeKernel> {
 }
 
 fn in_session(kernel: &RuntimeKernel, session: &str, event: &str, body: serde_json::Value) -> Result<DispatchOutcomes, String> {
-    let _viewer = kernel.enter_session(session);
-    kernel.dispatch("View", None, event, payload(body)).map_err(|e| e.to_string())
+    let turn = kernel.host_turn(Some(session));
+    turn.dispatch("View", None, event, payload(body)).map_err(|e| e.to_string())
 }
 
 fn hit(kernel: &RuntimeKernel, session: &str, key: &str, n: u64) -> DispatchOutcomes {
@@ -217,11 +217,11 @@ fn the_viewers_response_carries_the_rows_outcomes_renders_and_emits() {
 fn a_called_unit_that_asks_the_host_runs_in_a_resumable_dispatch() {
     let served = served();
     {
-        let _viewer = served.kernel.enter_session("s1");
+        let turn = served.kernel.host_turn(Some("s1"));
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
         let inner = Arc::clone(&served.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = served.kernel.start_dispatch("View", None, "HIT", payload(json!({ "key": "k4", "n": 5 })), None, None).expect("HIT started");
+        let started = turn.start_dispatch("View", None, "HIT", payload(json!({ "key": "k4", "n": 5 })), None, None).expect("HIT started");
         drive_blocking(&served.kernel, started, &answer).expect("HIT ran to its end");
     }
     assert_eq!(view_field(&served.kernel, "s1", "seen"), json!(10.0), "the viewer saw what the called row wrote");
@@ -293,7 +293,7 @@ fn control_detached_work_on_a_keyed_row_is_still_sent() {
         hit(&served.kernel, "s1", "k9", 2)
     };
     assert!(!outcomes.iter().any(|(t, _)| t == "Line"), "a detached dispatch stepped the row itself");
-    until("the row's owner stepped the message", || served.kernel.get_state("Line", Some("k9")).is_some_and(|s| s.current_state == "idle") && !served.kernel.owner_work_in_flight());
+    until("the row's owner stepped the message", || served.kernel.host_turn(None).get_state("Line", Some("k9")).is_some_and(|s| s.current_state == "idle") && !served.kernel.owner_work_in_flight());
     assert!(calls_closed(&served.kernel), "a detached dispatch made a call");
 }
 
@@ -313,11 +313,11 @@ fn a_called_step_that_fails_ends_the_callers_dispatch_and_leaves_no_call_open() 
 fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
     let served = served();
     let scope = {
-        let _viewer = served.kernel.enter_session("s1");
+        let turn = served.kernel.host_turn(Some("s1"));
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
         let inner = Arc::clone(&served.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = served.kernel.start_dispatch("View", None, "ASKROW", payload(json!({ "key": "k3" })), None, None).expect("ASKROW started");
+        let started = turn.start_dispatch("View", None, "ASKROW", payload(json!({ "key": "k3" })), None, None).expect("ASKROW started");
         drive_blocking(&served.kernel, started, &answer).expect("ASKROW ran to its end");
         scope
     };
@@ -333,6 +333,6 @@ fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
     until("the completion ran once the caller's dispatch ended", || !served.ran.lock().unwrap().is_empty() && !served.kernel.owner_work_in_flight());
     assert_eq!(served.ran.lock().unwrap()[0], ("WAITED".to_string(), Some("tab-1".to_string())), "the completion reached the caller's client");
     // Back in `idle` with every field at its default and no ask open, the row is quiet and is dropped.
-    assert_eq!(served.kernel.get_state("Line", Some("k3")).map(|s| s.current_state), None);
+    assert_eq!(served.kernel.host_turn(None).get_state("Line", Some("k3")).map(|s| s.current_state), None);
     until("no call or host scope is left open", || calls_closed(&served.kernel) && table(&served.kernel, "hostScopes") == 0);
 }

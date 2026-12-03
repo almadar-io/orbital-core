@@ -79,7 +79,7 @@ fn payload(id: &str) -> Value {
 
 fn dispatch(schema: OrbitalSchema, trait_name: &str, event: &str) -> ClientDispatch {
     client(schema)
-        .dispatch_with_server_leg("App", trait_name, None, event, payload("n1"), None)
+        .host_turn(None).dispatch_with_server_leg("App", trait_name, None, event, payload("n1"), None)
         .unwrap()
 }
 
@@ -506,7 +506,7 @@ fn form_trait(node: Json) -> Json {
 
 fn open_form(schema: OrbitalSchema) -> ClientDispatch {
     client(schema)
-        .dispatch_with_server_leg("App", "Form", None, "OPEN", Value::Null, None)
+        .host_turn(None).dispatch_with_server_leg("App", "Form", None, "OPEN", Value::Null, None)
         .unwrap()
 }
 
@@ -580,8 +580,8 @@ fn carried_title(d: &ClientDispatch, name: &str) -> Option<String> {
 #[test]
 fn a_seed_leg_carries_the_row_of_a_listener_the_host_runs_in_its_cascade() {
     let k = client(schema(vec![browse(json!([])), stashing_listener()]));
-    k.dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
-    let d = k.dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
+    k.host_turn(None).dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Browse"));
     assert_eq!(carried_title(&d, "NoteEdit").as_deref(), Some("kept"));
@@ -600,8 +600,8 @@ fn a_delivery_leg_carries_the_row_of_a_listener_the_host_runs_below_its_target()
     let mut sink = stashing_listener();
     sink["listens"] = json!([{ "event": "RELAYED", "triggers": "NOTE_EDIT", "source": { "kind": "trait", "trait": "Relay" } }]);
     let k = client(schema(vec![client_browse(), relay, sink]));
-    k.dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
-    let d = k.dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
+    k.host_turn(None).dispatch_with_server_leg("App", "NoteEdit", None, "STASH", Value::Null, None).unwrap();
+    let d = k.host_turn(None).dispatch_with_server_leg("App", "Browse", None, "EDIT_ROW", payload("n1"), None).unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     assert_eq!(d.server_legs[0].target_trait.as_deref(), Some("Relay"));
     assert_eq!(carried_title(&d, "NoteEdit").as_deref(), Some("kept"));
@@ -646,7 +646,7 @@ fn client_with_collector(schema: OrbitalSchema) -> (RuntimeKernel, Arc<ServerLeg
 fn save_from_thread(kernel: RuntimeKernel, collector: Arc<ServerLegCollector>, trait_name: &'static str, times: usize) -> std::thread::JoinHandle<Vec<String>> {
     std::thread::spawn(move || {
         for _ in 0..times {
-            kernel.dispatch(trait_name, None, "SAVE", payload("n1")).unwrap();
+            kernel.host_turn(None).dispatch(trait_name, None, "SAVE", payload("n1")).unwrap();
         }
         collector.drain_attributed().1.into_iter().collect()
     })

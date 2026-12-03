@@ -1439,8 +1439,8 @@ mod tests {
             wire.secrets.push((format!("TOKEN@{viewer}"), format!("tok-{viewer}")));
             wire.viewer = Some(json!({ "id": viewer }));
             {
-                let _session = server.kernel().enter_session(viewer);
-                server.kernel().bind_test_identity(from_json_value(&json!({ "id": viewer })).expect("viewer"));
+                let turn = server.kernel().host_turn(Some(viewer));
+                turn.bind_test_identity(from_json_value(&json!({ "id": viewer })).expect("viewer"));
             }
             let response = run(&server, &mut wire);
             assert!(payload(&response, "BAD").is_none(), "{viewer}");
@@ -2423,7 +2423,7 @@ mod tests {
         wire.defer_recv = true;
         let _ = run(&server, &mut wire);
         assert!(server.kernel().tls_pending(&host_key("r1")));
-        let _ = server.kernel().drop_keyed_row("Host", crate::process_result::RUNTIME_SINGLETON);
+        let _ = server.kernel().host_turn(None).drop_keyed_row("Host", crate::process_result::RUNTIME_SINGLETON);
         assert_eq!(*host.closes.lock(), vec![5], "the kernel closed the raw socket of the row that was dropped");
         assert_eq!(server.kernel().tls.open_count(), 0);
         assert!(server.kernel().tls_pending(&host_key("r1")), "the parked receive waits for the completion the close brings");

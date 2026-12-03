@@ -161,18 +161,18 @@ fn set_kernel(call: Json) -> RuntimeKernel {
 #[test]
 fn exec_eval_8_a_failing_call_in_an_effect_argument_fails_the_effect_and_the_raw_expression_never_lands() {
     let kernel = set_kernel(mistyped());
-    let outcomes = kernel.dispatch("Maker", None, "MAKE", Value::Null).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Maker", None, "MAKE", Value::Null).unwrap();
     let (_, result) = outcomes.iter().find(|(t, _)| t == "Maker").expect("the trait ran");
     assert!(result.failure.as_deref().is_some_and(|e| e.contains("Type mismatch")), "the effect failed: {:?}", result.failure);
-    let frame = kernel.snapshot_trait("Maker", None).entity;
+    let frame = kernel.host_turn(None).snapshot_trait("Maker", None).entity;
     assert_ne!(frame.get_path("list"), Some(&value(mistyped())), "the raw expression is not stored");
-    assert_eq!(kernel.snapshot_trait("Maker", None).state, "made", "the new state stands (EXEC-STEP-7)");
+    assert_eq!(kernel.host_turn(None).snapshot_trait("Maker", None).state, "made", "the new state stands (EXEC-STEP-7)");
 
     let control = set_kernel(json!(["array/filter", ["a", "b"], ["fn", "x", true]]));
-    let outcomes = control.dispatch("Maker", None, "MAKE", Value::Null).unwrap();
+    let outcomes = control.host_turn(None).dispatch("Maker", None, "MAKE", Value::Null).unwrap();
     let (_, result) = outcomes.iter().find(|(t, _)| t == "Maker").expect("the trait ran");
     assert_eq!(result.failure, None, "control: a well-typed call does not fail the effect");
-    assert_eq!(control.snapshot_trait("Maker", None).entity.get_path("list"), Some(&value(json!(["a", "b"]))), "control: the call's result lands");
+    assert_eq!(control.host_turn(None).snapshot_trait("Maker", None).entity.get_path("list"), Some(&value(json!(["a", "b"]))), "control: the call's result lands");
 }
 
 /// EXEC-LANG-2: a type variable is bound by the validator, not per call at run time, so `array/append : [T], T`

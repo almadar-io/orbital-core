@@ -271,17 +271,17 @@ mod session_render_tests {
     }
 
     fn painted(kernel: &RuntimeKernel, session: &str) -> usize {
-        let _session = kernel.enter_session(session);
+        let turn = kernel.host_turn(Some(session));
         let session = kernel.thread_session();
-        kernel.renders.read().shown(session.as_deref(), "Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
+        kernel.renders.read().shown(session.as_deref(), "Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
     }
 
     #[test]
     fn a_session_that_painted_nothing_holds_no_render_of_another_sessions_trait() {
         let kernel = page();
         {
-            let _session = kernel.enter_session("ana");
-            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+            let turn = kernel.host_turn(Some("ana"));
+            turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
         }
         assert_eq!(painted(&kernel, "ana"), 1, "the session that mounted the page holds its render");
         assert_eq!(painted(&kernel, "ben"), 0, "a session that never mounted the page reads another session's render as its own");
@@ -291,8 +291,8 @@ mod session_render_tests {
     fn a_freed_session_leaves_no_render_behind() {
         let kernel = page();
         {
-            let _session = kernel.enter_session("ana");
-            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+            let turn = kernel.host_turn(Some("ana"));
+            turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
         }
         kernel.free_session("ana");
         assert_eq!(painted(&kernel, "ana"), 0, "a freed session's renders are still held");
@@ -304,12 +304,12 @@ mod session_render_tests {
     }
 
     fn hold_everything(kernel: &RuntimeKernel, session: &str) {
-        let _session = kernel.enter_session(session);
-        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
-        let process = kernel.session_key().unwrap();
+        let turn = kernel.host_turn(Some(session));
+        turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        let process = turn.session_key().unwrap();
         let guest = from_json_value(&json!({ "type": "guest-view" })).unwrap();
         kernel.renders.write().host_painted(&process, "Page", "side", Some(&guest));
-        kernel.declare_frames_protocol(2);
+        turn.declare_frames_protocol(2);
         kernel.mount_client(session, "Home", ["Page"]);
     }
 
@@ -326,16 +326,16 @@ mod session_render_tests {
     }
 
     fn kept(kernel: &RuntimeKernel, session: &str) -> (Value, Value) {
-        let _session = kernel.enter_session(session);
-        kernel.renders.read().kept("Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the session painted the page")
+        let turn = kernel.host_turn(Some(session));
+        kernel.renders.read().kept("Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the session painted the page")
     }
 
     #[test]
     fn two_sessions_that_painted_the_same_page_hold_one_copy_of_it() {
         let kernel = page();
         for session in ["ana", "ben"] {
-            let _session = kernel.enter_session(session);
-            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+            let turn = kernel.host_turn(Some(session));
+            turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
         }
         let (ana, ben) = (kept(&kernel, "ana"), kept(&kernel, "ben"));
         assert!(ana.0.shares_allocation(&ben.0), "each session holds its own copy of the page's source");
@@ -361,13 +361,13 @@ mod session_render_tests {
     }
 
     fn mount(kernel: &RuntimeKernel, session: &str) {
-        let _session = kernel.enter_session(session);
-        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        let turn = kernel.host_turn(Some(session));
+        turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     }
 
     fn repaint(kernel: &RuntimeKernel, session: &str) -> Vec<Rerender> {
-        let _session = kernel.enter_session(session);
-        kernel.rerender_stale()
+        let turn = kernel.host_turn(Some(session));
+        turn.rerender_stale()
     }
 
     fn kernel_writes_n(kernel: &RuntimeKernel, n: i64) {
@@ -444,8 +444,8 @@ mod session_render_tests {
     fn control_a_session_holds_the_render_it_painted() {
         let kernel = page();
         {
-            let _session = kernel.enter_session("ana");
-            kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+            let turn = kernel.host_turn(Some("ana"));
+            turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
         }
         assert_eq!(painted(&kernel, "ana"), 1);
     }
@@ -457,8 +457,8 @@ mod session_render_tests {
         mount(&kernel, "ana");
         assert_eq!(painted(&kernel, "ana"), 1, "control: ana painted the page");
         {
-            let _session = kernel.enter_session("ben");
-            kernel.mount_traits(["Page"]);
+            let turn = kernel.host_turn(Some("ben"));
+            turn.mount_traits(["Page"]);
         }
         assert_eq!(painted(&kernel, "ana"), 1, "ben's mount of the page forgot ana's render of it");
     }
@@ -470,8 +470,8 @@ mod session_render_tests {
         mount(&kernel, "ana");
         assert_eq!(painted(&kernel, "ana"), 1, "control: ana painted the page");
         {
-            let _session = kernel.enter_session("ben");
-            kernel.remount_traits(["Page"]);
+            let turn = kernel.host_turn(Some("ben"));
+            turn.remount_traits(["Page"]);
         }
         assert_eq!(painted(&kernel, "ana"), 1, "ben's remount forgot ana's render");
     }
@@ -485,8 +485,8 @@ mod session_render_tests {
         assert_eq!(painted(&kernel, "ana"), 1, "control: ana painted the page");
         assert_eq!(painted(&kernel, "ben"), 1, "control: ben painted the page");
         {
-            let _session = kernel.enter_session("ben");
-            kernel.unmount_traits(["Page"]);
+            let turn = kernel.host_turn(Some("ben"));
+            turn.unmount_traits(["Page"]);
         }
         assert_eq!(painted(&kernel, "ben"), 0, "control: ben's unmount forgot ben's own render");
         assert_eq!(painted(&kernel, "ana"), 1, "ben's unmount forgot ana's render");

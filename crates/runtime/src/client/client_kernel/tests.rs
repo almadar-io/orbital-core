@@ -340,7 +340,7 @@ fn client_kernel_persisted_awaited_posts_leg_and_folds() {
     // The echoed CREATED was already locally delivered (it cascaded to Watcher
     // as part of the SAME local dispatch that built the leg) — the fold must
     // not re-fire Watcher's listener a second time.
-    let watcher_state = kernel.embedded.kernel().get_state("Watcher", None).unwrap();
+    let watcher_state = kernel.embedded.kernel().host_turn(None).get_state("Watcher", None).unwrap();
     assert_eq!(
         watcher_state.current_state, "watched",
         "an echoed already-delivered event must not re-dispatch and advance Watcher again"
@@ -515,7 +515,7 @@ fn client_kernel_runtime_optimistic_restores_on_error() {
         kernel
             .embedded
             .kernel()
-            .get_state("Move", None)
+            .host_turn(None).get_state("Move", None)
             .unwrap()
             .current_state,
         "idle",
@@ -605,7 +605,7 @@ fn a_transport_failure_leaves_the_restored_repaint_for_the_next_response() {
     let kernel = mounted_optimistic(Err("down".into()));
     assert!(kernel.dispatch("Move", None, "MOVE", Value::Null).is_err());
     let mut next = EventResponse::default();
-    next.fold_rerenders(&kernel.embedded.kernel().rerender_stale());
+    next.fold_rerenders(&kernel.embedded.kernel().host_turn(None).rerender_stale());
     assert_eq!(
         hud_paints(&next),
         vec![0.0],
@@ -626,7 +626,7 @@ fn control_a_successful_optimistic_leg_adds_no_repaint_beyond_the_commit() {
         vec![5.0],
         "one repaint, the committed value"
     );
-    assert!(kernel.embedded.kernel().rerender_stale().is_empty());
+    assert!(kernel.embedded.kernel().host_turn(None).rerender_stale().is_empty());
 }
 
 #[test]
@@ -763,7 +763,7 @@ fn a_tick_emit_fans_out_to_its_listener() {
         kernel
             .embedded
             .kernel()
-            .get_state("Listener", None)
+            .host_turn(None).get_state("Listener", None)
             .unwrap()
             .current_state,
         "heard"
@@ -783,7 +783,7 @@ fn control_a_tick_without_an_emit_leaves_the_listener_idle() {
     assert!(kernel
         .embedded
         .kernel()
-        .get_state("Listener", None)
+        .host_turn(None).get_state("Listener", None)
         .is_none_or(|s| s.current_state == "idle"));
 }
 

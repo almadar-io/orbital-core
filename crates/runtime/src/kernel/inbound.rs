@@ -371,9 +371,9 @@ mod tests {
     #[test]
     fn control_a_sessions_dispatch_of_the_hooks_event_cannot() {
         let (cache, kernel) = ledger_kernel();
-        let _session = kernel.enter_session("s1");
+        let turn = kernel.host_turn(Some("s1"));
         let payload: Value = from_json_value(&json!({ "headers": {}, "rawBody": "{}" })).unwrap();
-        let _ = kernel.dispatch("Hook", None, "CALLED", payload);
+        let _ = turn.dispatch("Hook", None, "CALLED", payload);
         assert!(cache.find("Plan", "p1").unwrap().is_none());
     }
 
@@ -444,7 +444,7 @@ mod tests {
     fn delivered_unanswered(kernel: &RuntimeKernel) -> (InboundRoute, DispatchOutcomes) {
         let route = kernel.inbound_route("late").unwrap();
         let payload = inbound_payload(&route, [], "", None);
-        let outcomes = kernel.dispatch_program(&route.trait_name, &route.event, payload).unwrap();
+        let outcomes = kernel.host_turn(None).dispatch_program(&route.trait_name, &route.event, payload).unwrap();
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes));
         (route, outcomes)
     }
@@ -455,8 +455,8 @@ mod tests {
         let route = kernel.inbound_route("late").unwrap();
         let wait = kernel.await_inbound(&route);
         let payload = inbound_payload(&route, [], "", None);
-        let outcomes = kernel.dispatch_program(&route.trait_name, &route.event, payload).unwrap();
-        kernel.dispatch_program(&route.trait_name, "LATER", Value::Null).unwrap();
+        let outcomes = kernel.host_turn(None).dispatch_program(&route.trait_name, &route.event, payload).unwrap();
+        kernel.host_turn(None).dispatch_program(&route.trait_name, "LATER", Value::Null).unwrap();
         let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
         assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"late":true}"#));
     }
@@ -467,7 +467,7 @@ mod tests {
         let route = kernel.inbound_route("late").unwrap();
         let wait = kernel.await_inbound(&route);
         let payload = inbound_payload(&route, [], "", None);
-        let outcomes = kernel.dispatch_program(&route.trait_name, &route.event, payload).unwrap();
+        let outcomes = kernel.host_turn(None).dispatch_program(&route.trait_name, &route.event, payload).unwrap();
         let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
         assert_eq!(answer.status, 500);
         assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
@@ -482,7 +482,7 @@ mod tests {
         let later = Arc::clone(&kernel);
         let worker = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            later.dispatch_program("Hook", "LATER", Value::Null).unwrap();
+            later.host_turn(None).dispatch_program("Hook", "LATER", Value::Null).unwrap();
             drop(ticket);
         });
         let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
@@ -590,7 +590,7 @@ mod tests {
         let kernel = kernel(json!(["google-calendar"]));
         let route = kernel.inbound_route("google-calendar").unwrap();
         let answered = kernel
-            .dispatch(
+            .host_turn(None).dispatch(
                 &route.trait_name,
                 None,
                 "PUSH",
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(late.status, 200);
         assert!(RuntimeKernel::inbound_answered(&route, &answered));
         let silent = kernel
-            .dispatch(
+            .host_turn(None).dispatch(
                 &route.trait_name,
                 None,
                 "PUSH",
@@ -633,7 +633,7 @@ mod tests {
         let payload = from_json_value(&json!({ "headers": { "x-goog-resource-state": "gone" }, "verified": true }))
         .unwrap();
         let outcomes = kernel
-            .dispatch(&route.trait_name, None, "PUSH", payload)
+            .host_turn(None).dispatch(&route.trait_name, None, "PUSH", payload)
             .unwrap();
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes));
         (kernel, route, wait, outcomes)
@@ -662,7 +662,7 @@ mod tests {
 
     fn later_answering_dispatch(kernel: &RuntimeKernel) {
         let payload = from_json_value(&json!({ "headers": { "x-goog-resource-state": "exists" }, "verified": true })).unwrap();
-        kernel.dispatch("Push", None, "PUSH", payload).unwrap();
+        kernel.host_turn(None).dispatch("Push", None, "PUSH", payload).unwrap();
     }
 
     const LATE_BODY: &str = r#"{"ok":true,"dispatched":true}"#;
@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(body["event"], "STEP");
         let route = k.inbound_route("cli-loop").unwrap();
         let payload = from_json_value(&json!({ "body": { "n": steps } })).unwrap();
-        let outcomes = k.dispatch("Loop", None, "LOOP", payload).unwrap();
+        let outcomes = k.host_turn(None).dispatch("Loop", None, "LOOP", payload).unwrap();
         assert!(
             RuntimeKernel::inbound_answered(&route, &outcomes),
             "the cut settles the delivery"
@@ -900,7 +900,7 @@ mod tests {
         );
         let route = k.inbound_route("cli-loop").unwrap();
         let payload = from_json_value(&json!({ "body": { "n": 10 } })).unwrap();
-        let outcomes = k.dispatch("Loop", None, "LOOP", payload).unwrap();
+        let outcomes = k.host_turn(None).dispatch("Loop", None, "LOOP", payload).unwrap();
         assert!(outcomes.iter().all(|(_, r)| r.cascade_cut.is_none()));
         assert_eq!(
             RuntimeKernel::inbound_late_answer(&route, &outcomes).map(|a| a.status),

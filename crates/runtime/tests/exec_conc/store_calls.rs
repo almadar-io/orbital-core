@@ -208,10 +208,10 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
     std::thread::spawn(move || {
-        let _viewer = session.map(|session| kernel.enter_session(session));
+        let turn = kernel.host_turn(session);
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = kernel
+        let result = turn
             .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
             .and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
@@ -231,11 +231,11 @@ fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &Co
                 (true, Some(session)) => {
                     let program = Arc::clone(kernel);
                     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
-                    kernel.send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start)).ok()
+                    kernel.host_turn(None).send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start)).ok()
                 }
                 _ => None,
             };
-            let result = kernel
+            let result = kernel.host_turn(None)
                 .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
                 .and_then(|progress| drive_blocking(kernel, progress, &|inner| serve_nesting(kernel, scope, answer, nested, held, inner)));
             if let Some(reply) = own_next {
@@ -260,11 +260,11 @@ fn nested_look_on_a_thread(served: &Served, session: &'static str) -> Receiver<(
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(session);
+        let turn = kernel.host_turn(Some(session));
         let scope = sink.begin_dispatch();
         let nested = RefCell::new(None);
         let held = std::cell::Cell::new(None);
-        let outer = kernel
+        let outer = turn
             .start_dispatch("Outer", None, "ASK", Value::Null, None, None)
             .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, request)));
         drop(scope);
@@ -302,7 +302,7 @@ fn nested_program_look_on_a_thread(served: &Served) -> Receiver<(Result<(), Stri
         let scope = sink.begin_dispatch();
         let nested = RefCell::new(None);
         let held = std::cell::Cell::new(None);
-        let outer = kernel
+        let outer = kernel.host_turn(None)
             .start_dispatch("Outer", None, "ASK", Value::Null, None, None)
             .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, request)));
         drop(scope);
@@ -548,8 +548,8 @@ fn touch_on_a_thread(served: &Served, session: String) -> Receiver<Result<(), St
     let (tx, rx) = std::sync::mpsc::channel();
     let kernel = Arc::clone(&served.kernel);
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&session);
-        let _ = tx.send(kernel.dispatch("Outer", None, "TOUCH", Value::Null).map(|_| ()).map_err(|e| e.to_string()));
+        let turn = kernel.host_turn(Some(&session));
+        let _ = tx.send(turn.dispatch("Outer", None, "TOUCH", Value::Null).map(|_| ()).map_err(|e| e.to_string()));
     });
     rx
 }

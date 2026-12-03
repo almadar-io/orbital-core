@@ -104,7 +104,7 @@ fn nested_go(kernel: &RuntimeKernel, other: &dyn Fn(&IoRequest) -> IoAnswer) -> 
     let nested = RefCell::new(None);
     let answer = |request: &IoRequest| match request {
         IoRequest::CallService { key: None, .. } => {
-            let go = kernel
+            let go = kernel.host_turn(None)
                 .start_dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap(), None, None)
                 .and_then(|progress| drive_blocking(kernel, progress, other));
             *nested.borrow_mut() = Some(go.map(|outcomes| steps(&outcomes)).map_err(|e| e.to_string()));
@@ -112,12 +112,12 @@ fn nested_go(kernel: &RuntimeKernel, other: &dyn Fn(&IoRequest) -> IoAnswer) -> 
         }
         request => other(request),
     };
-    let outer = kernel.start_dispatch("Outer", None, "ASK", Value::Null, None, None).and_then(|progress| drive_blocking(kernel, progress, &answer));
+    let outer = kernel.host_turn(None).start_dispatch("Outer", None, "ASK", Value::Null, None, None).and_then(|progress| drive_blocking(kernel, progress, &answer));
     (outer.map(|_| ()).map_err(|e| e.to_string()), nested.into_inner())
 }
 
 fn line_state(kernel: &RuntimeKernel) -> Option<String> {
-    kernel.get_state("Line", Some("k1")).map(|state| state.current_state)
+    kernel.host_turn(None).get_state("Line", Some("k1")).map(|state| state.current_state)
 }
 
 // A dispatch a host starts into the program's process while it answers that process's own parked dispatch in place
@@ -165,7 +165,7 @@ fn control_an_outermost_program_dispatch_reaching_the_row_is_not_refused() {
     let _ = kernel.viewer_owner("warm");
     let scope = sink.begin_dispatch();
     let other = |request: &IoRequest| scope.answer(&*answer, request);
-    let go = kernel
+    let go = kernel.host_turn(None)
         .start_dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap(), None, None)
         .and_then(|progress| drive_blocking(&kernel, progress, &other));
     assert!(go.is_ok(), "an outermost dispatch was refused: {go:?}");

@@ -45,6 +45,7 @@ fn items(n: i64) -> Value {
 
 fn step(kernel: &RuntimeKernel, event: &str, payload: Value) -> ProcessEventResult {
     kernel
+        .host_turn(None)
         .dispatch("Counter", None, event, payload)
         .unwrap()
         .into_iter()
@@ -58,7 +59,7 @@ fn row(result: &ProcessEventResult) -> ValueMap {
 }
 
 fn state(kernel: &RuntimeKernel) -> String {
-    kernel.current_state_name("Counter", Some(crate::process_result::RUNTIME_SINGLETON))
+    kernel.host_turn(None).current_state_name("Counter", Some(crate::process_result::RUNTIME_SINGLETON))
 }
 
 fn peak(kernel: &RuntimeKernel) -> f64 {
@@ -160,7 +161,7 @@ fn delivered(budget: u64, n: i64, guard: Option<serde_json::Value>, key: Option<
         KernelConfig { step_budget: budget, ..KernelConfig::default() },
     );
     kernel.register_schema(schema).unwrap();
-    kernel.dispatch("Sender", None, "GO", items(n)).unwrap()
+    kernel.host_turn(None).dispatch("Sender", None, "GO", items(n)).unwrap()
 }
 
 fn heard(outcomes: &[(String, ProcessEventResult)]) -> bool {
@@ -199,7 +200,7 @@ fn control_the_same_per_key_within_the_budget_delivers() {
 #[test]
 fn the_budget_is_per_unit_so_a_cascade_far_past_it_in_total_succeeds() {
     let kernel = counter(20);
-    let outcomes = kernel.dispatch("Counter", None, "TICK", from_json_value(&json!({ "n": 0 })).unwrap()).unwrap();
+    let outcomes = kernel.host_turn(None).dispatch("Counter", None, "TICK", from_json_value(&json!({ "n": 0 })).unwrap()).unwrap();
     let ran = outcomes.iter().filter(|(t, r)| t == "Counter" && r.executed).count();
     assert_eq!(ran, 40, "forty units of at least one step each, against a budget of 20");
     assert!(outcomes.iter().all(|(_, r)| r.failure.is_none()));
@@ -230,6 +231,7 @@ fn spender(config: KernelConfig) -> RuntimeKernel {
 
 fn spend(config: KernelConfig, n: i64) -> Option<String> {
     spender(config)
+        .host_turn(None)
         .dispatch("Spender", None, "SPEND", from_json_value(&json!({ "n": n })).unwrap())
         .unwrap()
         .into_iter()
@@ -285,20 +287,20 @@ fn write_items(kernel: &RuntimeKernel, n: i64) {
 }
 
 fn painted(kernel: &RuntimeKernel) -> Value {
-    let _session = kernel.enter_session("ana");
-    kernel.renders.read().kept("Page", &kernel.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the page is painted").1
+    let turn = kernel.host_turn(Some("ana"));
+    kernel.renders.read().kept("Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON), "main").expect("the page is painted").1
 }
 
 fn repaint(kernel: &RuntimeKernel) -> Vec<Rerender> {
-    let _session = kernel.enter_session("ana");
-    kernel.rerender_stale()
+    let turn = kernel.host_turn(Some("ana"));
+    turn.rerender_stale()
 }
 
 fn mounted(budget: u64) -> RuntimeKernel {
     let kernel = tally_page(budget);
     {
-        let _session = kernel.enter_session("ana");
-        kernel.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        let turn = kernel.host_turn(Some("ana"));
+        turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     }
     kernel.set_runs_client_traits(true);
     assert!(repaint(&kernel).is_empty(), "control: nothing changed since the page painted");

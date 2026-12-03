@@ -80,7 +80,7 @@ fn record_frames(server: &EmbeddedServer) -> u64 {
 }
 
 fn held_row_frames(server: &EmbeddedServer) -> Vec<String> {
-    let snapshot = server.kernel().frames_since(0).expect("the program session keeps a record");
+    let snapshot = server.kernel().host_turn(None).frames_since(0).expect("the program session keeps a record");
     snapshot
         .ops
         .iter()
@@ -98,11 +98,11 @@ fn a_row_dropped_before_its_dispatch_seals_leaves_no_frame_in_the_program_record
         let key = format!("conn-{n}");
         send(&server, request("GO", &key, None));
         let payload: Value = from_json_value(&json!({ "key": key.as_str() })).unwrap();
-        let outcomes = server.kernel().dispatch("Caller", None, "BACK", payload).unwrap();
-        assert!(server.kernel().get_state("PerKey", Some(key.as_str())).is_none(), "control: the quiet row was dropped");
+        let outcomes = server.kernel().host_turn(None).dispatch("Caller", None, "BACK", payload).unwrap();
+        assert!(server.kernel().host_turn(None).get_state("PerKey", Some(key.as_str())).is_none(), "control: the quiet row was dropped");
         // Another program-session dispatch seals first and takes the drop's removal.
-        let _ = server.kernel().response_for(&[], "", "");
-        let _ = server.kernel().response_for(&outcomes, "Caller", "BACK");
+        let _ = server.kernel().host_turn(None).response_for(&[], "", "");
+        let _ = server.kernel().host_turn(None).response_for(&outcomes, "Caller", "BACK");
     }
     assert_eq!(held_row_frames(&server), Vec::<String>::new(), "the program record holds frames of dropped rows");
     assert!(record_frames(&server) < ROWS as u64, "viewRecordFrames grew with every ended row: {}", record_frames(&server));

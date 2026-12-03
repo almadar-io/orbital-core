@@ -102,8 +102,8 @@ fn served() -> Served {
 /// `viewer`'s `PROBE` started on this thread as a host's thread starts a dispatch in place: it stops at its unkeyed ask,
 /// its session held for it until [`release`].
 fn hold(kernel: &Arc<RuntimeKernel>, viewer: &str) -> Progress<DispatchOutcomes> {
-    let _viewer = kernel.enter_session(viewer);
-    let held = kernel.start_dispatch("Probe", None, "PROBE", Value::Null, None, None).expect("PROBE started");
+    let turn = kernel.host_turn(Some(viewer));
+    let held = turn.start_dispatch("Probe", None, "PROBE", Value::Null, None, None).expect("PROBE started");
     assert!(matches!(&held, Progress::Await { requests, .. } if !requests.is_empty()), "PROBE did not stop at its ask");
     held
 }
@@ -129,14 +129,14 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: s
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, viewer, started) = (Arc::clone(kernel), viewer.to_string(), Arc::clone(started));
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session(&viewer);
+        let turn = kernel.host_turn(Some(&viewer));
         let program = Arc::clone(&kernel);
         let who = viewer.clone();
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| {
             started.lock().unwrap().push(who);
-            program.start_dispatch("Chain", None, event, payload(body), None, None)
+            program.host_turn(None).start_dispatch("Chain", None, event, payload(body), None, None)
         });
-        let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -168,8 +168,8 @@ fn steps_of(outcomes: &DispatchOutcomes) -> Vec<Step> {
 /// The same dispatch in `viewer`'s session on a kernel with no owners, run by the calling thread: the twin.
 fn twin(viewer: &str, event: &str, body: serde_json::Value) -> Vec<Step> {
     let twin = crate::support::TestKernel::server().register(program());
-    let _viewer = twin.enter_session(viewer);
-    steps_of(&twin.dispatch("Chain", None, event, payload(body)).unwrap())
+    let turn = twin.host_turn(Some(viewer));
+    steps_of(&turn.dispatch("Chain", None, event, payload(body)).unwrap())
 }
 
 /// Viewers whose dispatches run on the same session kernel as `first`, `first` included.

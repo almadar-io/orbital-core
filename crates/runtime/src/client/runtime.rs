@@ -107,7 +107,8 @@ impl OrbitalClientRuntime {
 
     /// Process an orbital event
     pub fn process_event(&self, event: &OrbitalEvent) -> Result<ProcessEventResult, String> {
-        self.kernel
+        let turn = self.kernel.host_turn(None);
+        turn
             .process_event(
                 &event.trait_name,
                 event.entity_id.as_deref(),
@@ -119,7 +120,8 @@ impl OrbitalClientRuntime {
 
     /// Get the current state for an entity
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> Option<TraitState> {
-        self.kernel.get_state(trait_name, entity_id)
+        let turn = self.kernel.host_turn(None);
+        turn.get_state(trait_name, entity_id)
     }
 
     /// Cache entity data
