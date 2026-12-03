@@ -153,7 +153,8 @@ impl RuntimeKernel {
     pub fn await_inbound(&self, route: &InboundRoute) -> InboundWait {
         let (waiter, enrolled) = self.await_inbound_reply(route);
         let lineage = Arc::new(super::mount_barrier::MountLineage::default());
-        InboundWait { waiter, lineage, _enrolled: enrolled }
+        let pool = self.owners.get().map(Arc::downgrade).unwrap_or_default();
+        InboundWait { waiter, lineage, pool, _enrolled: enrolled }
     }
 
     /// The answer a finished delivery produced: the first emit (one that did not fail; a kernel with no event bus reports it `NoOp`) of the route's answer event
@@ -199,6 +200,7 @@ impl RuntimeKernel {
 pub struct InboundWait {
     waiter: Arc<super::reply_wait::InboundWaiter>,
     lineage: Arc<super::mount_barrier::MountLineage>,
+    pool: std::sync::Weak<super::owners::OwnerPool>,
     _enrolled: super::reply_wait::Enrolled,
 }
 
@@ -220,10 +222,9 @@ impl InboundWait {
         let (slot, route) = (&self.waiter.slot, &self.waiter.route);
         let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
         self.settle_without_reply(Arc::new(ticks_wanted));
-        let gate = Arc::new(super::mount_barrier::Gate::default());
-        slot.when_ready(gate.waker());
-        if !gate.wait_before(super::scheduler::BlockKind::InboundAnswer, deadline) {
-            slot.fill(Err(Down::Timeout));
+        let pool = self.pool.upgrade();
+        if let Err(refused) = super::owners::OwnerPool::wait_on_host(pool.as_deref(), "an inbound delivery's late answer", || slot.ready(), || slot.wait_landed_before(deadline)) {
+            slot.fill(Err(Down::Refused(refused.to_string())));
         }
         match slot.reply() {
             Some(Ok(answer)) => answer,

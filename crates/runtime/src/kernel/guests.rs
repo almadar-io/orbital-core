@@ -778,7 +778,7 @@ fn dispatch_served(
         dispatch = dispatch.addressed_to(trait_name, row);
     }
     let ran = match guest.send_guest_dispatch(dispatch, false) {
-        Ok(reply) => reply.wait(),
+        Ok(reply) => guest.await_served_entry(reply),
         Err(_) => Err(super::KernelError::Internal("a served guest's dispatch was answered back to run in place".to_string()).into()),
     };
     ran.map_err(|e| AgentPortFailure {
@@ -2208,9 +2208,25 @@ impl crate::kernel::Turn<'_> {
             Ok(answer)
         };
         match path {
-            None => {
+            None if self.guest_hosting().is_none() => {
                 let (schema, carried, lazy_behavior) = parse_open_program(program)?;
                 finish(schema, carried, lazy_behavior)
+            }
+            None => {
+                let (schema, carried, lazy_behavior) = parse_open_program(program)?;
+                let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
+                    finish(schema, carried, lazy_behavior).map_err(|refused| crate::effects::executor::SubstrateFailure {
+                        message: refused.error,
+                        errors: refused.errors,
+                    })
+                }));
+                self.step_io()
+                    .guest_work("program/open", work, args.to_vec())
+                    .map(|answer| answer.unwrap_or(Value::Null))
+                    .map_err(|refused| AgentPortFailure {
+                        error: refused.message,
+                        errors: refused.errors,
+                    })
             }
             Some(path) => {
                 let hosting = self.guest_hosting().ok_or_else(|| guest_refusal(

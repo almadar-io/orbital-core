@@ -1652,6 +1652,28 @@ impl OwnerPool {
         }
     }
 
+    /// [`Self::wait_in_place`] for a reply a host's own thread may still land (a deferred ask's completion closing a
+    /// lineage ticket): the calling-thread scheduler runs what is runnable, then the host's thread blocks for the rest. A
+    /// scheduler thread inside a synchronous host ask is answering that ask, and its wait is part of the host's answer.
+    #[cfg(feature = "std")]
+    pub(crate) fn wait_on_host(pool: Option<&OwnerPool>, what: &str, ready: impl Fn() -> bool, block: impl FnOnce()) -> Result<(), KernelError> {
+        if ready() {
+            return Ok(());
+        }
+        match pool {
+            Some(pool) if !pool.threads => {
+                let _ = pool.with_here_queue(|queue| queue.drain_until(&ready));
+            }
+            Some(_) if super::scheduler::in_host_ask() => {}
+            Some(pool) => pool.refuse_hold_of_a_scheduler_thread(what)?,
+            None => {}
+        }
+        if !ready() {
+            block();
+        }
+        Ok(())
+    }
+
     /// A scheduler thread never waits in place: the turn that would is refused before it sends what it would wait for. The
     /// callers that cannot park, because a synchronous stack frame is waiting on the reply, are a dispatch nested in place
     /// under a `NestedRun`, a dispatch a host's in-place answer starts (`served` arms no park), a resolve's store read

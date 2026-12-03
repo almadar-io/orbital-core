@@ -231,6 +231,27 @@ impl<T> CallSlot<T> {
         }
     }
 
+    /// As [`Self::wait_landed`], ending the call with [`Down::Timeout`] once `deadline` has passed with no reply.
+    #[cfg(feature = "std")]
+    pub(crate) fn wait_landed_before(&self, deadline: Option<std::time::Instant>) {
+        let Some(deadline) = deadline else {
+            return self.wait_landed();
+        };
+        {
+            let mut state = self.state.lock();
+            let mut blocked = None;
+            while !state.filled {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
+                self.ready.wait_for(&mut state, deadline - now);
+            }
+        }
+        self.fill(Err(Down::Timeout));
+    }
+
     /// Wait in place for the reply and take it: for the one caller that owns the answer.
     pub(crate) fn wait(&self) -> Result<T, Down> {
         let mut state = self.state.lock();

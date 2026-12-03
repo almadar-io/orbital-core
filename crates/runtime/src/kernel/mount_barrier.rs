@@ -4,8 +4,8 @@
 //! ticket until its completion has run, and the completion, and any work the deferred ask runs, is begun in the same
 //! lineage, so an ask either of them defers holds a ticket of its own before the first one is returned.
 
-use super::call::Wake;
-use orbital_core_base::sync::{Condvar, Mutex};
+use super::call::{CallSlot, Wake};
+use orbital_core_base::sync::Mutex;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -27,46 +27,6 @@ impl std::fmt::Debug for MountLineage {
     }
 }
 
-/// One thread's single wait: a wake sets it, the thread that waits on it takes the signal. The wait is on this gate
-/// alone, never on the lineage's state.
-#[derive(Default)]
-pub(super) struct Gate {
-    signalled: Mutex<bool>,
-    raised: Condvar,
-}
-
-impl Gate {
-    pub(super) fn waker(self: &Arc<Self>) -> Wake {
-        let gate = Arc::clone(self);
-        Box::new(move || {
-            *gate.signalled.lock() = true;
-            gate.raised.notify_all();
-        })
-    }
-
-    /// Wait for the next signal and take it, or until `deadline`: false when the deadline came first.
-    #[cfg(feature = "std")]
-    pub(super) fn wait_before(&self, kind: super::scheduler::BlockKind, deadline: Option<std::time::Instant>) -> bool {
-        let mut signalled = self.signalled.lock();
-        let mut blocked = None;
-        while !*signalled {
-            blocked.get_or_insert_with(|| super::scheduler::Blocking::enter(kind));
-            match deadline {
-                None => self.raised.wait(&mut signalled),
-                Some(deadline) => {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        return false;
-                    }
-                    self.raised.wait_for(&mut signalled, deadline - now);
-                }
-            }
-        }
-        *signalled = false;
-        true
-    }
-}
-
 fn run(wakes: Vec<Wake>) {
     for wake in wakes {
         wake();
@@ -78,12 +38,6 @@ impl MountLineage {
     pub fn ticket(self: &Arc<Self>) -> LineageTicket {
         self.state.lock().open += 1;
         LineageTicket(Arc::clone(self))
-    }
-
-    /// Block until no ticket of the lineage is open.
-    #[cfg(feature = "std")]
-    pub fn wait_settled(&self) {
-        self.wait_until(|open| open == 0);
     }
 
     pub fn open_tickets(&self) -> usize {
@@ -117,21 +71,32 @@ impl MountLineage {
         let wakes = std::mem::take(&mut self.state.lock().watchers);
         run(wakes);
     }
+}
 
-    /// Block until `done` holds for the open ticket count; it is looked at again on every ticket closed and every notify.
-    #[cfg(feature = "std")]
-    pub fn wait_until(&self, mut done: impl FnMut(usize) -> bool) {
-        let gate = Arc::new(Gate::default());
-        loop {
-            {
-                let mut state = self.state.lock();
-                if done(state.open) {
-                    return;
-                }
-                state.watchers.push(gate.waker());
-            }
-            gate.wait_before(super::scheduler::BlockKind::MountLineage, None);
-        }
+type Done = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
+/// Fill `slot` once `done` holds for the open ticket count, looked at again on every ticket closed and every notify.
+fn fill_when(lineage: Arc<MountLineage>, slot: Arc<CallSlot<()>>, done: Done) {
+    let mut state = lineage.state.lock();
+    if done(state.open) {
+        drop(state);
+        slot.fill(Ok(()));
+        return;
+    }
+    let (next_lineage, next_slot) = (Arc::clone(&lineage), Arc::clone(&slot));
+    state.watchers.push(Box::new(move || fill_when(next_lineage, next_slot, done)));
+}
+
+#[cfg(feature = "std")]
+impl super::RuntimeKernel {
+    /// Wait until `done` holds for `lineage`'s open ticket count: the one call-slot wait (EXEC-CONC-2). A scheduler
+    /// thread is refused by name; the calling-thread scheduler runs what is runnable first; a host's thread blocks for
+    /// the completions its own threads still land.
+    pub fn await_lineage(&self, lineage: &Arc<MountLineage>, done: impl Fn(usize) -> bool + Send + Sync + 'static) -> Result<(), super::KernelError> {
+        let slot = Arc::new(CallSlot::<()>::new("a mount lineage settling".to_string(), None));
+        fill_when(Arc::clone(lineage), Arc::clone(&slot), Arc::new(done));
+        let pool = self.owners.get().cloned();
+        super::owners::OwnerPool::wait_on_host(pool.as_deref(), slot.what(), || slot.ready(), || slot.wait_landed())
     }
 }
 
@@ -148,7 +113,6 @@ impl Drop for LineageTicket {
         run(wakes);
     }
 }
-
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -187,18 +151,18 @@ mod tests {
         assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (1, 0));
     }
 
-    // A waiter on another thread returns once its ticket closes, with its wait on its own gate.
+    // A host's thread waiting on the lineage returns once its ticket closes, through the one call-slot wait.
     #[test]
-    fn a_waiter_returns_when_the_lineage_settles() {
+    fn a_host_thread_awaiting_the_lineage_returns_when_it_settles() {
         let lineage = Arc::new(MountLineage::default());
         let ticket = lineage.ticket();
         let waiting = Arc::clone(&lineage);
-        let waiter = std::thread::spawn(move || waiting.wait_settled());
+        let waiter = std::thread::spawn(move || super::super::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default()).await_lineage(&waiting, |open| open == 0));
         while lineage.watching() == 0 {
             std::thread::yield_now();
         }
         drop(ticket);
-        waiter.join().unwrap();
+        waiter.join().unwrap().unwrap();
         assert_eq!(lineage.watching(), 0);
     }
 }

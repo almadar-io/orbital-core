@@ -173,8 +173,6 @@ pub(crate) enum BlockKind {
     SessionTurn,
     /// A call slot's one reply awaited in place: another owner's, a store driver's, a guest's.
     Call,
-    /// A mount's lineage settling.
-    MountLineage,
     /// A completion waiting for the dispatch that deferred its key.
     AskingDispatch,
     /// An orbital another kernel is loading.
@@ -183,13 +181,11 @@ pub(crate) enum BlockKind {
     HostAsk,
     /// A socket's earlier write.
     SocketWrite,
-    /// An inbound request waiting for its late answer.
-    InboundAnswer,
     /// A controlled schedule's stop point.
     Schedule,
 }
 
-const KINDS: usize = 9;
+const KINDS: usize = 7;
 
 #[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 static EVER_BLOCKED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -199,12 +195,10 @@ impl BlockKind {
     pub(crate) const ALL: [BlockKind; KINDS] = [
         BlockKind::SessionTurn,
         BlockKind::Call,
-        BlockKind::MountLineage,
         BlockKind::AskingDispatch,
         BlockKind::LazyLoad,
         BlockKind::HostAsk,
         BlockKind::SocketWrite,
-        BlockKind::InboundAnswer,
         BlockKind::Schedule,
     ];
 
@@ -216,12 +210,10 @@ impl BlockKind {
         match self {
             BlockKind::SessionTurn => "schedulerBlockedSessionTurn",
             BlockKind::Call => "schedulerBlockedCall",
-            BlockKind::MountLineage => "schedulerBlockedMountLineage",
             BlockKind::AskingDispatch => "schedulerBlockedAskingDispatch",
             BlockKind::LazyLoad => "schedulerBlockedLazyLoad",
             BlockKind::HostAsk => "schedulerBlockedHostAsk",
             BlockKind::SocketWrite => "schedulerBlockedSocketWrite",
-            BlockKind::InboundAnswer => "schedulerBlockedInboundAnswer",
             BlockKind::Schedule => "schedulerBlockedSchedule",
         }
     }
@@ -231,12 +223,10 @@ impl BlockKind {
         match self {
             BlockKind::SessionTurn => "schedulerEverBlockedSessionTurn",
             BlockKind::Call => "schedulerEverBlockedCall",
-            BlockKind::MountLineage => "schedulerEverBlockedMountLineage",
             BlockKind::AskingDispatch => "schedulerEverBlockedAskingDispatch",
             BlockKind::LazyLoad => "schedulerEverBlockedLazyLoad",
             BlockKind::HostAsk => "schedulerEverBlockedHostAsk",
             BlockKind::SocketWrite => "schedulerEverBlockedSocketWrite",
-            BlockKind::InboundAnswer => "schedulerEverBlockedInboundAnswer",
             BlockKind::Schedule => "schedulerEverBlockedSchedule",
         }
     }
@@ -258,12 +248,7 @@ impl Blocking {
     #[allow(clippy::let_and_return)]
     pub(crate) fn enter(kind: BlockKind) -> Self {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        let entered = {
-            if threads::on_scheduler_thread() {
-                EVER_BLOCKED[kind.index()].fetch_add(1, Ordering::Relaxed);
-            }
-            Blocking { held: threads::block(kind) }
-        };
+        let entered = Blocking { held: threads::block(kind) };
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         let entered = {
             let _ = kind;
@@ -281,11 +266,16 @@ impl Drop for Blocking {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use threads::{on_scheduler_thread, run_next_tables, scheduler_tables, Schedulers};
+pub(crate) use threads::{in_host_ask, on_scheduler_thread, run_next_tables, scheduler_tables, Schedulers};
 
 /// Whether the calling thread is one of the process's scheduler threads.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 pub(crate) fn on_scheduler_thread() -> bool {
+    false
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn in_host_ask() -> bool {
     false
 }
 

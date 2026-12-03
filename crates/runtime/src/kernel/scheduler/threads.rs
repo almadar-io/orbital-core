@@ -136,6 +136,7 @@ pub(super) fn block(kind: BlockKind) -> Held {
     if !outermost {
         return Held { counted: true, released: None };
     }
+    super::EVER_BLOCKED[kind.index()].fetch_add(1, Ordering::Relaxed);
     schedulers.block(id, kind);
     Held { counted: true, released: Some((schedulers, id)) }
 }
@@ -143,6 +144,15 @@ pub(super) fn block(kind: BlockKind) -> Held {
 /// Whether the calling thread is one of the process's scheduler threads.
 pub(crate) fn on_scheduler_thread() -> bool {
     ON.with(|on| on.borrow().is_some())
+}
+
+/// Whether the calling scheduler thread is inside a synchronous host ask: what it waits on is the host's answer.
+pub(crate) fn in_host_ask() -> bool {
+    let on = ON.with(|on| on.borrow().clone());
+    on.is_some_and(|(schedulers, id)| {
+        let state = schedulers.state.lock();
+        state.at(id).is_some_and(|at| state.workers[at].blocked == Some(BlockKind::HostAsk))
+    })
 }
 
 pub(super) fn unblock(held: &mut Held) {

@@ -320,11 +320,11 @@ fn five_hundred_kernels_made_and_dropped_leave_no_threads_behind() {
 }
 
 // S9 ratchet (one way to wait): no wait inside the kernel holds a scheduler thread; only platform I/O (a host ask, a
-// socket write, an inbound answer, a controlled schedule's stop) may. The counts are process-wide and cumulative, so the
+// socket write, a controlled schedule's stop) may; a lineage or inbound wait is a call-slot wait. The counts are process-wide and cumulative, so the
 // test reads them before and after its own work.
 #[test]
 fn no_in_kernel_wait_blocks_a_scheduler_thread() {
-    const FORBIDDEN: [&str; 5] = ["SessionTurn", "Call", "MountLineage", "AskingDispatch", "LazyLoad"];
+    const FORBIDDEN: [&str; 4] = ["SessionTurn", "Call", "AskingDispatch", "LazyLoad"];
     let kernel = served_with(rows_program());
     let ever = |kernel: &RuntimeKernel| FORBIDDEN.map(|kind| table(kernel, &format!("schedulerEverBlocked{kind}")));
     let before = ever(&kernel);

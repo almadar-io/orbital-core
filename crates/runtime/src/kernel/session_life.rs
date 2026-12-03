@@ -480,7 +480,9 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn end_session_by_message(&self, session: &str) -> bool {
         match self.send_end_session_waited(session) {
             Some(ended) => {
-                if let Err(down) = ended.wait() {
+                let pool = self.owners.get().cloned();
+                let waited = super::owners::OwnerPool::wait_in_place(pool.as_deref(), "a session's asked-for end", || ended.ready(), || ended.wait_landed());
+                if let Err(down) = waited.map_err(|refused| super::call::Down::Refused(refused.to_string())).and_then(|()| ended.wait()) {
                     tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, session, down = %down, "a session's asked-for end did not run");
                 }
             }

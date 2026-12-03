@@ -348,7 +348,9 @@ impl RuntimeKernel {
             let _announcing = Announcing::enter(&self.mount);
             let (kernel, row) = (Arc::clone(self), entity_id.clone());
             let announced = drive(Box::new(move |_| kernel.start_dispatch_announce(announced, row.as_deref())), Some(&lineage))?;
-            lineage.wait_settled();
+            if let Err(error) = self.await_lineage(&lineage, |open| open == 0) {
+                return drive(Box::new(move |_| -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None);
+            }
             announced
         };
         let kernel = Arc::clone(self);
