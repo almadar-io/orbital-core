@@ -124,15 +124,90 @@ impl RuntimeKernel {
         }
     }
 
-    /// The sequence number of the dispatch whose unit is running, `None` outside one.
     pub(super) fn held_dispatch(&self) -> Option<u64> {
-        self.scratch().held_origin.read().as_ref().map(|origin| origin.seq)
+        self.turn_here().held_dispatch()
     }
 
     /// The origins every unit running on this kernel holds now, whichever thread runs it.
     #[cfg(test)]
     pub(super) fn held_dispatches(&self) -> Vec<u64> {
         self.step.scratches.all().iter().filter_map(|scratch| scratch.held_origin.read().as_ref().map(|origin| origin.seq)).collect()
+    }
+
+    pub(super) fn hold_origin(&self, origin: &mut Origin) {
+        self.turn_here().hold_origin(origin)
+    }
+
+    pub(super) fn release_origin(&self, origin: &mut Origin, committed_from: u32, committed: bool) {
+        self.turn_here().release_origin(origin, committed_from, committed)
+    }
+
+    pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
+        self.turn_here().key_refusal(trait_name, event)
+    }
+
+    pub(super) fn refusal_of(&self, trait_name: &str, event: &str, reason: DeliverRefusalKind) -> DeliveryRefused {
+        self.turn_here().refusal_of(trait_name, event, reason)
+    }
+
+    pub(super) fn queue_refusal(&self, source: &BusEventSource, emitter: &str, refused: &DeliveryRefused, out: &mut Vec<CascadeItem>) {
+        self.turn_here().queue_refusal(source, emitter, refused, out)
+    }
+
+    /// The last keyed delivery this kernel refused, taken: `{ code, trait, event }`, the refusal's reason and where it was
+    /// going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
+    pub(super) fn take_key_refusal(&self) -> Option<Value> {
+        let refused = self.deliveries.write().key_refused.take()?;
+        let mut issue = ValueMap::default();
+        issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
+        issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
+        issue.insert("event".into(), Value::string(refused.event));
+        Some(Value::object(issue))
+    }
+
+    pub(super) fn deliver_remote_seed(&self, trait_name: &str, event: &str, payload: &Value) -> Option<String> {
+        self.turn_here().deliver_remote_seed(trait_name, event, payload)
+    }
+
+    pub(super) fn deliver_remote_emits(
+        &self,
+        trait_name: &str,
+        follow_on: bool,
+        results: &mut [EffectResult],
+    ) -> Option<String> {
+        self.turn_here().deliver_remote_emits(trait_name, follow_on, results)
+    }
+
+    pub(super) fn refusal_followups(
+        &self,
+        trait_name: &str,
+        source: &BusEventSource,
+        result: &ProcessEventResult,
+        fanned: &mut Vec<CascadeItem>,
+    ) {
+        self.turn_here().refusal_followups(trait_name, source, result, fanned)
+    }
+
+    fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
+        self.registry.schemas.read().values().find_map(|schema| {
+            schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {
+                o.traits
+                    .iter()
+                    .filter_map(|reference| reference.trait_name().map(str::to_string))
+                    .collect()
+            })
+        })
+    }
+
+    pub(super) fn admit_envelope(&self, envelope: &Envelope) -> Result<Admitted, EnvelopeVerdict> {
+        self.turn_here().admit_envelope(envelope)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The sequence number of the dispatch whose unit is running, `None` outside one.
+    pub(super) fn held_dispatch(&self) -> Option<u64> {
+        self.scratch().held_origin.read().as_ref().map(|origin| origin.seq)
     }
 
     pub(super) fn hold_origin(&self, origin: &mut Origin) {
@@ -185,17 +260,6 @@ impl RuntimeKernel {
     /// Queue the `DELIVERY_REJECTED` of `refused` for the declared listeners of `emitter`, whose emit `source` names.
     pub(super) fn queue_refusal(&self, source: &BusEventSource, emitter: &str, refused: &DeliveryRefused, out: &mut Vec<CascadeItem>) {
         self.collect_listener_targets(source, emitter, DELIVERY_REJECTED, &refused.payload(), &[], out);
-    }
-
-    /// The last keyed delivery this kernel refused, taken: `{ code, trait, event }`, the refusal's reason and where it was
-    /// going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
-    pub(super) fn take_key_refusal(&self) -> Option<Value> {
-        let refused = self.deliveries.write().key_refused.take()?;
-        let mut issue = ValueMap::default();
-        issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
-        issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
-        issue.insert("event".into(), Value::string(refused.event));
-        Some(Value::object(issue))
     }
 
     /// Ask the host to deliver each `emit` of the step whose declared listener is placed in another unit, in
@@ -363,17 +427,6 @@ impl RuntimeKernel {
                 self.queue_refusal(source, trait_name, refused, fanned);
             }
         }
-    }
-
-    fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
-        self.registry.schemas.read().values().find_map(|schema| {
-            schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {
-                o.traits
-                    .iter()
-                    .filter_map(|reference| reference.trait_name().map(str::to_string))
-                    .collect()
-            })
-        })
     }
 
     /// Judge an inbound envelope: `hop-cap` past [`HOP_CAP`]; `unknown-instance` when its orbital (or trait) is not

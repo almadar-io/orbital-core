@@ -30,6 +30,44 @@ fn buffer_bytes(value: &Value) -> Option<Vec<u8>> {
 }
 
 impl RuntimeKernel {
+    pub(super) fn ffi_os(&self, op: OsOp, args: &[Value], host_key: Option<&str>, principal: Option<&str>, orbital: Option<&str>) -> Option<Result<Value, OsError>> {
+        self.turn_here().ffi_os(op, args, host_key, principal, orbital)
+    }
+
+    /// The arguments as the host receives them, and the borrows of the `mutptr` parameters in order.
+    fn ffi_marshal(&self, signature: &FfiSignature, values: &[Value]) -> Result<(Vec<Value>, Vec<Value>), OsError> {
+        if values.len() != signature.params.len() {
+            return Err(invalid(format!("the signature takes {} arguments, got {}", signature.params.len(), values.len())));
+        }
+        let mut marshalled = Vec::with_capacity(values.len());
+        let mut mutptrs = Vec::new();
+        for (index, (ty, value)) in signature.params.iter().zip(values).enumerate() {
+            let place = index + 1;
+            match ty {
+                FfiType::Num(width) => {
+                    if !width.fits(value) {
+                        return Err(invalid(format!("argument {place} does not fit {width}")));
+                    }
+                    marshalled.push(match (width.is_float(), value.as_int()) {
+                        (false, Some(number)) => Value::Int(number),
+                        _ => Value::Number(value.as_number().unwrap_or_default()),
+                    });
+                }
+                FfiType::Ptr | FfiType::MutPtr => {
+                    let exclusive = matches!(ty, FfiType::MutPtr);
+                    let bytes = self.borrow_bytes(value, exclusive).map_err(|error| invalid(format!("argument {place}: {}", error.message)))?;
+                    if exclusive {
+                        mutptrs.push(value.clone());
+                    }
+                    marshalled.push(Value::bytes(bytes));
+                }
+            }
+        }
+        Ok((marshalled, mutptrs))
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Answer an `ffi/call`: validate it against the granted signature, ask the host with plain values and bytes, and
     /// write each `mutptr` buffer back. `None` for an op outside the family. The ask is the journaled host ask, so a
     /// replayed step takes the recorded answer and never calls C again. A keyed call the host defers answers later as
@@ -76,37 +114,5 @@ impl RuntimeKernel {
             Ok(answer)
         };
         Some(run().map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
-    }
-
-    /// The arguments as the host receives them, and the borrows of the `mutptr` parameters in order.
-    fn ffi_marshal(&self, signature: &FfiSignature, values: &[Value]) -> Result<(Vec<Value>, Vec<Value>), OsError> {
-        if values.len() != signature.params.len() {
-            return Err(invalid(format!("the signature takes {} arguments, got {}", signature.params.len(), values.len())));
-        }
-        let mut marshalled = Vec::with_capacity(values.len());
-        let mut mutptrs = Vec::new();
-        for (index, (ty, value)) in signature.params.iter().zip(values).enumerate() {
-            let place = index + 1;
-            match ty {
-                FfiType::Num(width) => {
-                    if !width.fits(value) {
-                        return Err(invalid(format!("argument {place} does not fit {width}")));
-                    }
-                    marshalled.push(match (width.is_float(), value.as_int()) {
-                        (false, Some(number)) => Value::Int(number),
-                        _ => Value::Number(value.as_number().unwrap_or_default()),
-                    });
-                }
-                FfiType::Ptr | FfiType::MutPtr => {
-                    let exclusive = matches!(ty, FfiType::MutPtr);
-                    let bytes = self.borrow_bytes(value, exclusive).map_err(|error| invalid(format!("argument {place}: {}", error.message)))?;
-                    if exclusive {
-                        mutptrs.push(value.clone());
-                    }
-                    marshalled.push(Value::bytes(bytes));
-                }
-            }
-        }
-        Ok((marshalled, mutptrs))
     }
 }

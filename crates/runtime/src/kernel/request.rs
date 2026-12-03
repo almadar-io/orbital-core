@@ -102,6 +102,28 @@ pub enum Opened {
 }
 
 impl RuntimeKernel {
+    pub fn admit_or_refuse(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, RequestFailure> {
+        self.turn_here().admit_or_refuse(client, mounting, wire)
+    }
+
+    pub fn answer_frames_since(&self, request: &EventRequest) -> Option<EventResponse> {
+        self.turn_here().answer_frames_since(request)
+    }
+
+    pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
+        self.turn_here().open_request(orbital, request, caller)
+    }
+
+    pub fn finish_request(&self, run: &RequestRun, outcomes: &[(String, ProcessEventResult)]) -> EventResponse {
+        self.turn_here().finish_request(run, outcomes)
+    }
+
+    pub fn echo_held_states(&self, response: &mut EventResponse, seed_trait: &str, entity_id: Option<&str>) {
+        self.turn_here().echo_held_states(response, seed_trait, entity_id)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Admit `request` into its session (EXEC-DIST-19), refused as every host names it.
     pub fn admit_or_refuse(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, RequestFailure> {
         self.admit_request(client, mounting, wire).map_err(RequestFailure::from)
@@ -140,7 +162,7 @@ impl RuntimeKernel {
         let Some(detail) = self.get_orbital(orbital) else {
             return Err(RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")));
         };
-        let admitted = self.admit_or_refuse(request.client_id.as_deref(), Self::request_mounts(request), caller.wire)?;
+        let admitted = self.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), caller.wire)?;
         self.record_request_mount(orbital, request);
         let (restored, session) = match &admitted {
             RequestSession::Client { restored, active } => (restored.clone(), Some(active.session().to_string())),

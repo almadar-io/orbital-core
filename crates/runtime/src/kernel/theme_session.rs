@@ -20,6 +20,74 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refused {
 }
 
 impl RuntimeKernel {
+    pub fn session_theme(&self) -> Option<Arc<str>> {
+        self.turn_here().session_theme()
+    }
+
+    fn run_theme(&self) -> Option<Arc<str>> {
+        self.turn_here().run_theme()
+    }
+
+    /// `session`'s bound theme key as the table holds it now; `None` is the program session.
+    pub(super) fn live_theme(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
+        self.records.theme(&table_key(session.map(|session| &**session))?)
+    }
+
+    pub(super) fn mirrored_theme(&self) -> Option<FrameTheme> {
+        self.turn_here().mirrored_theme()
+    }
+
+    pub(super) fn mirror_theme(&self, theme: &FrameTheme) {
+        self.turn_here().mirror_theme(theme)
+    }
+
+    /// The theme keys the registered programs declare: each app's `theme` and `themes`, and each orbital's own
+    /// `theme`, a registry key as written and each mode of a theme defined inline. Only these ship a stylesheet
+    /// (ORB_THEME_UNDECLARED), so only these may be bound.
+    fn declared_theme_keys(&self) -> Vec<String> {
+        self.registry.schemas.read().values().flat_map(|schema| declared_theme_keys(schema)).collect()
+    }
+
+    /// The app-level theme a session with no bound key reads.
+    fn declared_app_theme(&self) -> String {
+        let mode = *self.presentation.theme_mode.read();
+        let presets = self.presentation.theme_presets.read();
+        match self.registry.schemas.read().values().next() {
+            Some(schema) => resolve_theme(schema, None, &presets, mode).key,
+            None => resolve_theme_default(&presets, mode.unwrap_or_default()).key,
+        }
+    }
+
+    pub(super) fn session_theme_key(&self) -> Option<String> {
+        self.turn_here().session_theme_key()
+    }
+
+    pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
+        self.turn_here().session_resolved_theme()
+    }
+
+    pub(super) fn exec_theme(&self, effect: &Effect, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
+        self.turn_here().exec_theme(effect, ctx, effect_results)
+    }
+
+    pub(super) fn settle_theme(&self, committed: bool) {
+        self.turn_here().settle_theme(committed)
+    }
+
+    fn stage_theme(&self, key: Option<Arc<str>>) -> Result<(), Refused> {
+        self.turn_here().stage_theme(key)
+    }
+
+    fn theme_set(&self, args: &[Value]) -> Result<String, Refused> {
+        self.turn_here().theme_set(args)
+    }
+
+    fn theme_clear(&self, args: &[Value]) -> Result<String, Refused> {
+        self.turn_here().theme_clear(args)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The theme key this thread's session is bound to; `None` when none is bound and the declared themes apply.
     pub fn session_theme(&self) -> Option<Arc<str>> {
         self.records.theme(&self.session_key()?)
@@ -31,11 +99,6 @@ impl RuntimeKernel {
         let Some(run) = self.run_identity() else { return self.session_theme() };
         let session = self.thread_session();
         run.fixed_theme(session.as_ref(), || self.live_theme(session.as_ref()))
-    }
-
-    /// `session`'s bound theme key as the table holds it now; `None` is the program session.
-    pub(super) fn live_theme(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
-        self.records.theme(&table_key(session.map(|session| &**session))?)
     }
 
     /// The theme a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
@@ -55,23 +118,6 @@ impl RuntimeKernel {
             run.commit_theme(&session, theme.key.as_deref().map(Arc::from));
         }
         self.records.set_theme(&session, theme.key.as_deref().map(Arc::from));
-    }
-
-    /// The theme keys the registered programs declare: each app's `theme` and `themes`, and each orbital's own
-    /// `theme`, a registry key as written and each mode of a theme defined inline. Only these ship a stylesheet
-    /// (ORB_THEME_UNDECLARED), so only these may be bound.
-    fn declared_theme_keys(&self) -> Vec<String> {
-        self.registry.schemas.read().values().flat_map(|schema| declared_theme_keys(schema)).collect()
-    }
-
-    /// The app-level theme a session with no bound key reads.
-    fn declared_app_theme(&self) -> String {
-        let mode = *self.presentation.theme_mode.read();
-        let presets = self.presentation.theme_presets.read();
-        match self.registry.schemas.read().values().next() {
-            Some(schema) => resolve_theme(schema, None, &presets, mode).key,
-            None => resolve_theme_default(&presets, mode.unwrap_or_default()).key,
-        }
     }
 
     /// The key of [`Self::session_resolved_theme`], without building the theme.

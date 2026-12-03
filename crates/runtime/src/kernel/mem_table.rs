@@ -799,6 +799,89 @@ impl RuntimeKernel {
         })
     }
 
+    pub(super) fn ffi_write_back(&self, borrow: &Value, bytes: &[u8]) -> Result<(), OsError> {
+        self.turn_here().ffi_write_back(borrow, bytes)
+    }
+
+    fn with_staged_mem<R>(&self, f: impl FnOnce(&mut MemTable) -> R) -> R {
+        self.turn_here().with_staged_mem(f)
+    }
+
+    fn take_mem_spare(&self) -> VecDeque<i64> {
+        self.turn_here().take_mem_spare()
+    }
+
+    fn keep_mem_spare(&self, spare: VecDeque<i64>) {
+        self.turn_here().keep_mem_spare(spare)
+    }
+
+    pub(super) fn settle_mem(&self, committed: bool) {
+        self.turn_here().settle_mem(committed)
+    }
+
+    fn mem_seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
+        self.mem_view.seen(f)
+    }
+
+    /// The storage of the `shared` arena a live Arena handle names, as the running step sees it: the one `Arc` a kernel
+    /// handed to a guest holds.
+    pub fn shared_arena_for(&self, arena: &Value) -> Option<Arc<SharedArena>> {
+        let id = handle(Some(arena), ARENA).ok()?;
+        self.mem_seen(|table| table.arenas.get(&id).and_then(|arena| arena.shared.clone()))
+    }
+
+    /// Hold a shared arena another kernel made: the Arena handle of this kernel's table for it, carrying the handles of
+    /// its frozen blocks in a `blocks` field.
+    pub fn adopt_shared_arena(&self, arena: Arc<SharedArena>) -> Result<Value, OsError> {
+        self.mem.write().adopt(arena)
+    }
+
+    /// A dispatch ended: every `stack` arena it created, with its blocks and borrows, is freed.
+    pub(super) fn end_dispatch_mem(&self, dispatch: u64) {
+        if self.mem.read().arenas.values().any(|arena| arena.dispatch == Some(dispatch)) {
+            self.mem.write().end_dispatch(dispatch);
+        }
+    }
+
+    pub(super) fn mem_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Option<Result<Value, OsError>> {
+        self.turn_here().mem_os(op, args, orbital)
+    }
+
+    fn mem_granted(&self, orbital: Option<&str>, need: &OsRequirement) -> Result<(), OsError> {
+        if self.grants.os_grants.read().allows(orbital, need) {
+            return Ok(());
+        }
+        Err(refuse(OsErrorKind::Denied, "no mem grant covers it"))
+    }
+
+    /// Atomics act at once on committed shared blocks only; a block the step made or touched is refused (`invalid`).
+    /// An atomic cell op acts on shared memory at once, so it is a journaled kernel answer: a replayed step returns the
+    /// recorded answer and never runs the op again.
+    fn answer_atomic(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        let block = handle(args.first(), BLOCK)?;
+        let offset = non_negative(args.get(1), "the offset")?;
+        let action = match op {
+            OsOp::AtomicLoad => Atomic::Load,
+            OsOp::AtomicStore => Atomic::Store(int(args.get(2), "the value")?),
+            OsOp::AtomicAdd => Atomic::Add(int(args.get(2), "the delta")?),
+            OsOp::AtomicCas => Atomic::Cas { expected: int(args.get(2), "expected")?, new: int(args.get(3), "new")? },
+            _ => return Err(refuse(OsErrorKind::Unsupported, "not an atomic op")),
+        };
+        self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
+        let shared = self.mem_seen(|table| table.shared_block(block))?;
+        let recorded = self
+            .step_io()
+            .sealed(op.name(), args, &mut |_| encode_atomic(shared.atomic(offset, action)))
+            .map_err(|message| OsError::new(OsErrorKind::Io, message))?;
+        decode_atomic(&recorded)
+    }
+
+    fn answer_mem(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
+        self.turn_here().answer_mem(op, args, orbital)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Write the whole block a `mutptr` borrow lends, staged with the step exactly as `mem/write` stages it.
     pub(super) fn ffi_write_back(&self, borrow: &Value, bytes: &[u8]) -> Result<(), OsError> {
         let id = handle(Some(borrow), BORROW)?;
@@ -850,30 +933,6 @@ impl RuntimeKernel {
         self.mem.write().apply(table, &staging);
     }
 
-    fn mem_seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
-        self.mem_view.seen(f)
-    }
-
-    /// The storage of the `shared` arena a live Arena handle names, as the running step sees it: the one `Arc` a kernel
-    /// handed to a guest holds.
-    pub fn shared_arena_for(&self, arena: &Value) -> Option<Arc<SharedArena>> {
-        let id = handle(Some(arena), ARENA).ok()?;
-        self.mem_seen(|table| table.arenas.get(&id).and_then(|arena| arena.shared.clone()))
-    }
-
-    /// Hold a shared arena another kernel made: the Arena handle of this kernel's table for it, carrying the handles of
-    /// its frozen blocks in a `blocks` field.
-    pub fn adopt_shared_arena(&self, arena: Arc<SharedArena>) -> Result<Value, OsError> {
-        self.mem.write().adopt(arena)
-    }
-
-    /// A dispatch ended: every `stack` arena it created, with its blocks and borrows, is freed.
-    pub(super) fn end_dispatch_mem(&self, dispatch: u64) {
-        if self.mem.read().arenas.values().any(|arena| arena.dispatch == Some(dispatch)) {
-            self.mem.write().end_dispatch(dispatch);
-        }
-    }
-
     /// Answer a `mem/*` op (EXEC-METAL-1): the kernel's own table answers it in every build, never a host. `None` for an
     /// op outside the family.
     pub(super) fn mem_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Option<Result<Value, OsError>> {
@@ -897,35 +956,6 @@ impl RuntimeKernel {
         }
         let answer = self.answer_mem(op, args, orbital);
         Some(answer.map_err(|error| OsError::new(error.kind, format!("{}: {}", op.name(), error.message))))
-    }
-
-    fn mem_granted(&self, orbital: Option<&str>, need: &OsRequirement) -> Result<(), OsError> {
-        if self.grants.os_grants.read().allows(orbital, need) {
-            return Ok(());
-        }
-        Err(refuse(OsErrorKind::Denied, "no mem grant covers it"))
-    }
-
-    /// Atomics act at once on committed shared blocks only; a block the step made or touched is refused (`invalid`).
-    /// An atomic cell op acts on shared memory at once, so it is a journaled kernel answer: a replayed step returns the
-    /// recorded answer and never runs the op again.
-    fn answer_atomic(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {
-        let block = handle(args.first(), BLOCK)?;
-        let offset = non_negative(args.get(1), "the offset")?;
-        let action = match op {
-            OsOp::AtomicLoad => Atomic::Load,
-            OsOp::AtomicStore => Atomic::Store(int(args.get(2), "the value")?),
-            OsOp::AtomicAdd => Atomic::Add(int(args.get(2), "the delta")?),
-            OsOp::AtomicCas => Atomic::Cas { expected: int(args.get(2), "expected")?, new: int(args.get(3), "new")? },
-            _ => return Err(refuse(OsErrorKind::Unsupported, "not an atomic op")),
-        };
-        self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
-        let shared = self.mem_seen(|table| table.shared_block(block))?;
-        let recorded = self
-            .step_io()
-            .sealed(op.name(), args, &mut |_| encode_atomic(shared.atomic(offset, action)))
-            .map_err(|message| OsError::new(OsErrorKind::Io, message))?;
-        decode_atomic(&recorded)
     }
 
     fn answer_mem(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<Value, OsError> {

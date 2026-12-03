@@ -301,6 +301,139 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refusal {
 }
 
 impl RuntimeKernel {
+    pub fn session_identity(&self) -> Option<Arc<str>> {
+        self.turn_here().session_identity()
+    }
+
+    pub(super) fn mirrored_identity(&self) -> Option<FrameIdentity> {
+        self.turn_here().mirrored_identity()
+    }
+
+    pub fn seed_cached_identity(&self, identity: &FrameIdentity) -> bool {
+        self.turn_here().seed_cached_identity(identity)
+    }
+
+    pub fn session_identity_frame(&self) -> Option<FrameIdentity> {
+        self.turn_here().session_identity_frame()
+    }
+
+    pub(super) fn mirror_identity(&self, identity: &FrameIdentity) {
+        self.turn_here().mirror_identity(identity)
+    }
+
+    pub fn identity_pending(&self) -> bool {
+        self.turn_here().identity_pending()
+    }
+
+    fn identity_decl(&self) -> Option<IdentityDecl> {
+        let schemas = self.registry.schemas.read();
+        schemas.values().find_map(|schema| {
+            let def = orbital_core_base::policy::identity_entity_def(schema)?;
+            Some(IdentityDecl {
+                name: def.name.clone(),
+                runtime: def.persistence == Some(Persistence::Runtime),
+                fields: def.fields.iter().filter_map(|f| f.name.clone()).collect(),
+            })
+        })
+    }
+
+    /// The `@user.roster` fact [`Self::session_user`] stamps: the program keeps an `[identity]` roster.
+    pub(super) fn keeps_roster(&self) -> bool {
+        self.registry.schemas.read().values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
+    }
+
+    fn user_key(&self) -> Option<SessionKey> {
+        self.turn_here().user_key()
+    }
+
+    /// The identity of the run this thread drives, while it drives one.
+    pub(crate) fn run_identity(&self) -> Option<Arc<RunIdentity>> {
+        self.step.unit.innermost().and_then(|context| context.identity().cloned())
+    }
+
+    pub(crate) fn hold_ask_context(&self, context: &super::viewer_scope::RunContext, program_step: bool, seam: bool, requests: &[crate::resumable::PendingRequest]) -> Option<AskHold> {
+        self.turn_here().hold_ask_context(context, program_step, seam, requests)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn ask_context(&self, key: &str) -> Arc<super::viewer_scope::RunContext> {
+        self.turn_here().ask_context(key)
+    }
+
+    pub(super) fn starting_identity(&self, viewer: Option<&Arc<str>>) -> Arc<RunIdentity> {
+        self.turn_here().starting_identity(viewer)
+    }
+
+    pub(super) fn session_user(&self) -> Result<Value, Fault> {
+        self.turn_here().session_user()
+    }
+
+    fn stamped_user(&self, user: Value, roster: bool) -> Value {
+        self.turn_here().stamped_user(user, roster)
+    }
+
+    fn session_user_unstamped(&self) -> Result<Value, Fault> {
+        self.turn_here().session_user_unstamped()
+    }
+
+    pub fn session_viewer(&self) -> Result<Value, KernelError> {
+        self.turn_here().session_viewer()
+    }
+
+    pub(crate) fn hold_replay_identity(&self, user: Value) -> Result<ReplayIdentity, String> {
+        self.turn_here().hold_replay_identity(user)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_test_identity(&self, user: Value) {
+        self.turn_here().bind_test_identity(user)
+    }
+
+    pub(super) fn exec_identity(&self, effect: &Effect, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
+        self.turn_here().exec_identity(effect, ctx, effect_results)
+    }
+
+    fn stage_identity(&self, session: &SessionKey, binding: IdentityBinding) {
+        self.turn_here().stage_identity(session, binding)
+    }
+
+    fn bound_session(&self, named: Option<&Value>) -> Result<SessionKey, Refusal> {
+        self.turn_here().bound_session(named)
+    }
+
+    pub(super) fn settle_identity(&self, committed: bool) {
+        self.turn_here().settle_identity(committed)
+    }
+
+    fn sign_in(&self, args: &[Value]) -> Result<(String, SessionKey), Refusal> {
+        self.turn_here().sign_in(args)
+    }
+
+    fn sign_out(&self, args: &[Value]) -> Result<(String, SessionKey), Refusal> {
+        self.turn_here().sign_out(args)
+    }
+
+    /// The row of a `[runtime]` identity: its declared defaults, `id` the subject, and each declared field a verified
+    /// claim of the same name carries. It lives in the session's binding.
+    fn runtime_identity_row(&self, decl: &IdentityDecl, subject: &str, verified: &Value) -> Value {
+        let mut row = ValueMap::default();
+        if let Some(Value::Array(claims)) = verified.get("claims") {
+            for claim in claims.iter() {
+                let (Some(Value::String(claim_name)), Some(value)) = (claim.get("name"), claim.get("value")) else {
+                    continue;
+                };
+                if claim_name.as_str() != "id" && decl.fields.iter().any(|f| f == claim_name.as_str()) && !value.is_null() {
+                    row.insert(claim_name.to_string().into(), value.clone());
+                }
+            }
+        }
+        row.insert("id".into(), Value::string(subject));
+        let defaults = self.registry.entity_defaults.read().get(&decl.name).cloned().unwrap_or_default();
+        defaults.merged(&SharedEntity::from_value_ref(&Value::object(row))).to_value()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The subject this thread's session is signed in as; `None` when it is signed out or never signed in.
     pub fn session_identity(&self) -> Option<Arc<str>> {
         self.records
@@ -379,23 +512,6 @@ impl RuntimeKernel {
         self.effect_executor.environment().is_client() && self.session_key().is_none_or(|session| self.records.identity_with(&session, |_| ()).is_none())
     }
 
-    fn identity_decl(&self) -> Option<IdentityDecl> {
-        let schemas = self.registry.schemas.read();
-        schemas.values().find_map(|schema| {
-            let def = orbital_core_base::policy::identity_entity_def(schema)?;
-            Some(IdentityDecl {
-                name: def.name.clone(),
-                runtime: def.persistence == Some(Persistence::Runtime),
-                fields: def.fields.iter().filter_map(|f| f.name.clone()).collect(),
-            })
-        })
-    }
-
-    /// The `@user.roster` fact [`Self::session_user`] stamps: the program keeps an `[identity]` roster.
-    pub(super) fn keeps_roster(&self) -> bool {
-        self.registry.schemas.read().values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
-    }
-
     /// The session whose identity `@user` reads for a host that reads on this thread with no run entered: who it asks
     /// for, else its own session. A run reads the viewer its identity was fixed for instead (EXEC-FIELD-3).
     fn user_key(&self) -> Option<SessionKey> {
@@ -403,11 +519,6 @@ impl RuntimeKernel {
             Some(asker) => table_key(Some(&asker)),
             None => self.session_key(),
         }
-    }
-
-    /// The identity of the run this thread drives, while it drives one.
-    pub(crate) fn run_identity(&self) -> Option<Arc<RunIdentity>> {
-        self.step.unit.innermost().and_then(|context| context.identity().cloned())
     }
 
     /// A dispatch parked on `requests`, stepping as `context`: each keyed ask is held as made in it until the hold
@@ -710,25 +821,6 @@ impl RuntimeKernel {
             .flatten();
         self.stage_identity(&session, IdentityBinding::Anonymous);
         Ok((previous.map_or_else(|| orbital_core_base::viewer::ANONYMOUS.to_string(), |subject| subject.to_string()), session))
-    }
-
-    /// The row of a `[runtime]` identity: its declared defaults, `id` the subject, and each declared field a verified
-    /// claim of the same name carries. It lives in the session's binding.
-    fn runtime_identity_row(&self, decl: &IdentityDecl, subject: &str, verified: &Value) -> Value {
-        let mut row = ValueMap::default();
-        if let Some(Value::Array(claims)) = verified.get("claims") {
-            for claim in claims.iter() {
-                let (Some(Value::String(claim_name)), Some(value)) = (claim.get("name"), claim.get("value")) else {
-                    continue;
-                };
-                if claim_name.as_str() != "id" && decl.fields.iter().any(|f| f == claim_name.as_str()) && !value.is_null() {
-                    row.insert(claim_name.to_string().into(), value.clone());
-                }
-            }
-        }
-        row.insert("id".into(), Value::string(subject));
-        let defaults = self.registry.entity_defaults.read().get(&decl.name).cloned().unwrap_or_default();
-        defaults.merged(&SharedEntity::from_value_ref(&Value::object(row))).to_value()
     }
 }
 

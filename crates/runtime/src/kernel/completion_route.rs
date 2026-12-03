@@ -32,10 +32,6 @@ impl RuntimeKernel {
         completion_event(site, key, outcome).map(|(event, payload)| (event, payload, failed))
     }
 
-    /// Dispatch a completion's route event on its row, `answer` answering the asks it makes, each run driven whole. A
-    /// success payload that breaks its route's declared contract is refused at entry (G-CROSS-335) and the ask still
-    /// ends: the failure route fires as `{ error, kind: invalid, key }`, never nothing. A refusal raised by an emit further
-    /// down the cascade is that cascade's error, not the completion's: the route event stands.
     pub fn dispatch_route(
         &self,
         site: &CallSite,
@@ -45,17 +41,7 @@ impl RuntimeKernel {
         failed: bool,
         answer: &dyn Fn(&IoRequest) -> IoAnswer,
     ) -> DeliveredCompletion {
-        if let Some(refused) = self.refused_route(site, key, &event) {
-            return DeliveredCompletion { event, payload, failed, result: Err(refused) };
-        }
-        let mut route = self.begin_route(site, event, payload, failed);
-        loop {
-            let result = self.start_route(site, &route).and_then(|progress| drive_blocking(self, progress, answer));
-            if let RouteEnd::Done(result) = self.finish_route(site, key, &mut route, result) {
-                let RouteRun { event, payload, failed, .. } = route;
-                return DeliveredCompletion { event, payload, failed, result };
-            }
-        }
+        self.turn_here().dispatch_route(site, key, event, payload, failed, answer)
     }
 
     /// The refusal of a late answer to an ask a dropped parked dispatch ended: it steps nothing.
@@ -93,6 +79,64 @@ impl RuntimeKernel {
     /// The asks a dropped parked dispatch ended whose late answers are refused.
     pub(crate) fn dropped_ask_count(&self) -> usize {
         self.session_lives.ask_calls.closed_count()
+    }
+
+    pub(crate) fn begin_route(&self, site: &CallSite, event: String, payload: Value, failed: bool) -> RouteRun {
+        self.turn_here().begin_route(site, event, payload, failed)
+    }
+
+    pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_route(site, route)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn route_parked(&self, site: &CallSite, route: &mut RouteRun) {
+        self.turn_here().route_parked(site, route)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn route_resumed(&self, site: &CallSite, route: &mut RouteRun) {
+        self.turn_here().route_resumed(site, route)
+    }
+
+    pub(crate) fn finish_route(&self, site: &CallSite, key: &str, route: &mut RouteRun, result: Result<DispatchOutcomes, DispatchError>) -> RouteEnd {
+        self.turn_here().finish_route(site, key, route, result)
+    }
+
+    fn to_failure_route(route: &mut RouteRun, key: &str, failure: String, error: String, kind: FailureKind) {
+        let mut fields = ValueMap::default();
+        fields.insert("error".into(), Value::string(error));
+        fields.insert("kind".into(), Value::string(kind.as_str().to_string()));
+        fields.insert("key".into(), Value::string(program_call_key(key).to_string()));
+        (route.event, route.payload, route.failed) = (failure, Value::object(fields), true);
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Dispatch a completion's route event on its row, `answer` answering the asks it makes, each run driven whole. A
+    /// success payload that breaks its route's declared contract is refused at entry (G-CROSS-335) and the ask still
+    /// ends: the failure route fires as `{ error, kind: invalid, key }`, never nothing. A refusal raised by an emit further
+    /// down the cascade is that cascade's error, not the completion's: the route event stands.
+    pub fn dispatch_route(
+        &self,
+        site: &CallSite,
+        key: &str,
+        event: String,
+        payload: Value,
+        failed: bool,
+        answer: &dyn Fn(&IoRequest) -> IoAnswer,
+    ) -> DeliveredCompletion {
+        if let Some(refused) = self.refused_route(site, key, &event) {
+            return DeliveredCompletion { event, payload, failed, result: Err(refused) };
+        }
+        let mut route = self.begin_route(site, event, payload, failed);
+        loop {
+            let result = self.start_route(site, &route).and_then(|progress| drive_blocking(self.kernel(), progress, answer));
+            if let RouteEnd::Done(result) = self.finish_route(site, key, &mut route, result) {
+                let RouteRun { event, payload, failed, .. } = route;
+                return DeliveredCompletion { event, payload, failed, result };
+            }
+        }
     }
 
     /// A completion's route about to run `event` (P-058 L3): the site instance is kept first when a failure route may undo
@@ -157,7 +201,7 @@ impl RuntimeKernel {
             );
             let Some(failure) = failure else { return RouteEnd::Done(result) };
             let error = format!("{} was refused: {refusal}", route.event);
-            Self::to_failure_route(route, key, failure, error, FailureKind::Invalid);
+            RuntimeKernel::to_failure_route(route, key, failure, error, FailureKind::Invalid);
             return RouteEnd::Again;
         }
         if let Err(error) = &result {
@@ -174,7 +218,7 @@ impl RuntimeKernel {
             if let (Some(before), false) = (before, superseded) {
                 self.restore_trait(&site.trait_name, Some(site.entity_id.as_str()), before);
             }
-            Self::to_failure_route(route, key, failure, text, kind);
+            RuntimeKernel::to_failure_route(route, key, failure, text, kind);
             return RouteEnd::Again;
         }
         if let (Ok(outcomes), Some(failure), Some(before)) = (&result, failure, before) {
@@ -203,19 +247,11 @@ impl RuntimeKernel {
                     self.restore_trait(&site.trait_name, Some(site.entity_id.as_str()), before);
                 }
                 let error = format!("{} failed: {error}", route.event);
-                Self::to_failure_route(route, key, failure, error, FailureKind::Invalid);
+                RuntimeKernel::to_failure_route(route, key, failure, error, FailureKind::Invalid);
                 return RouteEnd::Again;
             }
         }
         RouteEnd::Done(result)
-    }
-
-    fn to_failure_route(route: &mut RouteRun, key: &str, failure: String, error: String, kind: FailureKind) {
-        let mut fields = ValueMap::default();
-        fields.insert("error".into(), Value::string(error));
-        fields.insert("kind".into(), Value::string(kind.as_str().to_string()));
-        fields.insert("key".into(), Value::string(program_call_key(key).to_string()));
-        (route.event, route.payload, route.failed) = (failure, Value::object(fields), true);
     }
 }
 

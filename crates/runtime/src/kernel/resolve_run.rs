@@ -11,6 +11,36 @@ use crate::resumable::{
 };
 
 impl RuntimeKernel {
+    fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
+        self.turn_here().resolve_rows_in(reference, io)
+    }
+
+    pub fn start_resolve_rows(
+        &self,
+        reference: &RowSetRef,
+        session: Option<&str>,
+    ) -> Result<ResolveProgress, DispatchError> {
+        self.turn_here().start_resolve_rows(reference, session)
+    }
+
+    pub fn resume_resolve_rows(
+        &self,
+        continuation: ResolveContinuation,
+        replies: Vec<IoReply>,
+    ) -> Result<ResolveProgress, DispatchError> {
+        self.turn_here().resume_resolve_rows(continuation, replies)
+    }
+
+    fn drive_resolve(&self, c: ResolveContinuation) -> Result<ResolveProgress, DispatchError> {
+        self.turn_here().drive_resolve(c)
+    }
+
+    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, seed: Option<String>, reply: super::store_park::CallReply) {
+        self.turn_here().resolve_answered(c, ask, seed, reply)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// [`Self::resolve_rows`] with the reads it makes asked for the step `io` views: the store's handler asks through `io`.
     fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
         let viewer = self.session_viewer().map_err(|e| e.to_string())?;
@@ -145,7 +175,7 @@ impl RuntimeKernel {
                     Some(Box::new(self.store_leg(ask, driver, None, call)))
                 }
                 Err(message) => {
-                    let answer = Self::store_failed(&ask, message);
+                    let answer = RuntimeKernel::store_failed(&ask, message);
                     c.journal.push(Exchange::new(ask.request, answer));
                     None
                 }

@@ -838,9 +838,6 @@ impl RuntimeKernel {
             .ok_or_else(|| refuse(OsErrorKind::Denied, "no gpu grant lists `open`"))
     }
 
-    /// Answer a `gpu/*` op: validate it against the table and the grants, unwrap its handles to ids, ask the host, and
-    /// mint the sealed handles of its answer. `None` for an op outside the family. A keyed `gpu/device-open` the host
-    /// defers answers later as a completion; [`Self::gpu_complete`] mints its device.
     pub(super) fn gpu_os(
         &self,
         op: OsOp,
@@ -849,24 +846,7 @@ impl RuntimeKernel {
         principal: Option<&str>,
         orbital: Option<&str>,
     ) -> Option<Result<Value, OsError>> {
-        if family_of(op) != OsFamily::Gpu {
-            return None;
-        }
-        let run = || -> Result<Value, OsError> {
-            let plan = self
-                .gpu
-                .seen(self.stage_key(), |table| self.gpu_plan(table, op, args, orbital))?;
-            let io = self.step_io();
-            let answer = io.os(op, &plan.ask, host_key, principal, orbital)?;
-            let deferred =
-                answer.is_null() && io.peek_call_verdict() == Some(CallVerdict::Deferred);
-            self.gpu_answered(op, plan.after, answer, deferred, host_key)
-        };
-        Some(
-            run().map_err(|error| {
-                OsError::new(error.kind, format!("{}: {}", op.name(), error.message))
-            }),
-        )
+        self.turn_here().gpu_os(op, args, host_key, principal, orbital)
     }
 
     fn gpu_answered(
@@ -1256,6 +1236,39 @@ impl RuntimeKernel {
             }
             _ => Err(refuse(OsErrorKind::Unsupported, "not a gpu op")),
         }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Answer a `gpu/*` op: validate it against the table and the grants, unwrap its handles to ids, ask the host, and
+    /// mint the sealed handles of its answer. `None` for an op outside the family. A keyed `gpu/device-open` the host
+    /// defers answers later as a completion; [`Self::gpu_complete`] mints its device.
+    pub(super) fn gpu_os(
+        &self,
+        op: OsOp,
+        args: &[Value],
+        host_key: Option<&str>,
+        principal: Option<&str>,
+        orbital: Option<&str>,
+    ) -> Option<Result<Value, OsError>> {
+        if family_of(op) != OsFamily::Gpu {
+            return None;
+        }
+        let run = || -> Result<Value, OsError> {
+            let plan = self
+                .gpu
+                .seen(self.stage_key(), |table| self.gpu_plan(table, op, args, orbital))?;
+            let io = self.step_io();
+            let answer = io.os(op, &plan.ask, host_key, principal, orbital)?;
+            let deferred =
+                answer.is_null() && io.peek_call_verdict() == Some(CallVerdict::Deferred);
+            self.gpu_answered(op, plan.after, answer, deferred, host_key)
+        };
+        Some(
+            run().map_err(|error| {
+                OsError::new(error.kind, format!("{}: {}", op.name(), error.message))
+            }),
+        )
     }
 }
 

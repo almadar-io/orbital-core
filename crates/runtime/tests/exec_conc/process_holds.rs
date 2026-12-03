@@ -132,7 +132,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: s
         let _viewer = kernel.enter_session(&viewer);
         let program = Arc::clone(&kernel);
         let who = viewer.clone();
-        let start = Box::new(move || {
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| {
             started.lock().unwrap().push(who);
             program.start_dispatch("Chain", None, event, payload(body), None, None)
         });

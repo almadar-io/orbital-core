@@ -403,26 +403,8 @@ impl RuntimeKernel {
         SessionStream { lives: Arc::clone(&self.session_lives), session: session.to_string() }
     }
 
-    /// Admit a request into its session (EXEC-DIST-19): a request naming `client` runs in that client's session, held
-    /// active until the returned hold drops. `mounting` is [`Self::request_mounts`]: a mount sets the session up and
-    /// revives an ended one; any other request to an ended session, or to one this kernel never set up, is refused.
-    /// A request from a client (`wire`) naming none gets a scratch session; any other runs in the program session.
     pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
-        self.bind_session_ends();
-        let Some(client) = client else {
-            return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session()) } else { RequestSession::Program });
-        };
-        if let Err(reserved) = SessionKey::viewer(client) {
-            return Err(SessionEnded::reserved(&reserved));
-        }
-        if mounting && self.session_lives.end_asked(client) && !self.end_session_by_message(client) {
-            return Err(SessionEnded::ended(client));
-        }
-        let restored = self.session_lives.admit(client, mounting)?;
-        Ok(RequestSession::Client {
-            active: SessionActive { lives: Arc::clone(&self.session_lives), session: client.to_string() },
-            restored,
-        })
+        self.turn_here().admit_request(client, mounting, wire)
     }
 
     /// How long a session whose live stream never opened may stay quiet before it is freed (EXEC-DIST-9). The host
@@ -457,6 +439,44 @@ impl RuntimeKernel {
         true
     }
 
+    pub(super) fn end_session_by_message(&self, session: &str) -> bool {
+        self.turn_here().end_session_by_message(session)
+    }
+
+    pub(super) fn end_session_in_turn(&self, session: &str) {
+        self.bind_session_ends();
+        let owner = self.viewer_owner(session);
+        let kernel = owner.as_deref().unwrap_or(self);
+        if kernel.admit_entry().is_err() {
+            return;
+        }
+        self.session_lives.end_asked_for(session);
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Admit a request into its session (EXEC-DIST-19): a request naming `client` runs in that client's session, held
+    /// active until the returned hold drops. `mounting` is [`Self::request_mounts`]: a mount sets the session up and
+    /// revives an ended one; any other request to an ended session, or to one this kernel never set up, is refused.
+    /// A request from a client (`wire`) naming none gets a scratch session; any other runs in the program session.
+    pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
+        self.bind_session_ends();
+        let Some(client) = client else {
+            return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session()) } else { RequestSession::Program });
+        };
+        if let Err(reserved) = SessionKey::viewer(client) {
+            return Err(SessionEnded::reserved(&reserved));
+        }
+        if mounting && self.session_lives.end_asked(client) && !self.end_session_by_message(client) {
+            return Err(SessionEnded::ended(client));
+        }
+        let restored = self.session_lives.admit(client, mounting)?;
+        Ok(RequestSession::Client {
+            active: SessionActive { lives: Arc::clone(&self.session_lives), session: client.to_string() },
+            restored,
+        })
+    }
+
     /// A host's thread waits for `session`'s asked-for end (P-058 L8, owner 2026-12-01): on a served kernel it is a message
     /// to the session's scheduler run after the end already queued, the caller waiting on its reply. Where no owners are
     /// served it ends in place. Answers whether the end has run: a thread running a step on the session's kernel cannot wait
@@ -472,16 +492,6 @@ impl RuntimeKernel {
             None => {}
         }
         !self.session_lives.end_asked(session)
-    }
-
-    pub(super) fn end_session_in_turn(&self, session: &str) {
-        self.bind_session_ends();
-        let owner = self.viewer_owner(session);
-        let kernel = owner.as_deref().unwrap_or(self);
-        if kernel.admit_entry().is_err() {
-            return;
-        }
-        self.session_lives.end_asked_for(session);
     }
 }
 
@@ -564,10 +574,10 @@ mod tests {
 
     /// Run a viewer's dispatch message to its end, answering its row asks from `store`.
     fn run_viewer(kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo, store: &dyn EntitySource) {
-        let _viewer = kernel.enter_viewer_thread(&thread);
+        let entered = kernel.viewer_turn(&thread);
         let crate::kernel::viewer_dispatch::ViewerDispatch { start, _ticket, .. } = dispatch;
         let answer = |request: &crate::resumable::IoRequest| crate::resumable::BlockingHost { source: store, service: None, substrate: None }.answer(request);
-        reply.send(start().and_then(|progress| crate::resumable::drive_blocking(kernel, progress, &answer)));
+        reply.send(start(&entered).and_then(|progress| crate::resumable::drive_blocking(kernel, progress, &answer)));
     }
 
     fn ask_in(kernel: &RuntimeKernel, session: &str) {

@@ -379,6 +379,22 @@ fn with_awaiting_sidecar(payload: Value, awaiting: &HashSet<String>) -> Value {
 }
 
 impl RuntimeKernel {
+    #[allow(clippy::too_many_arguments)]
+    fn listen_guard_passes(
+        &self,
+        guard: &SExpression,
+        trait_name: &str,
+        source_payload: &Value,
+        from: &str,
+        now: f64,
+        user: &Value,
+        view: &DispatchView,
+    ) -> bool {
+        self.turn_here().listen_guard_passes(guard, trait_name, source_payload, from, now, user, view)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Whether a listener's `when` guard passes: it reads the context every guard reads (EXEC-STEP-1a), with `source_payload`
     /// as `@payload`, `from` as `@state`, the dispatch stamp `now` and the viewer `user`. A trait the program does not
     /// register has no guard to pass.
@@ -1051,17 +1067,8 @@ impl RuntimeKernel {
         }
     }
 
-    /// `reference` resolved against the rows as they are now for the viewer of this thread's session: the ids that still match the
-    /// reference's query and the viewer's `@read`, in the reference's order, a missing or hidden row omitted and
-    /// `total` re-counted (Q6). The one resolver every renderer and the embedded API reach, so `@read` is applied
-    /// here and nowhere else. A store that answers through the host (the server role) is reached in a dispatch.
     pub fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, String> {
-        // It reads only the store and the session's identity, no owner's state: a plain store read on the caller's thread,
-        // holding no owner's turn (P-058 L8).
-        let viewer = self.session_viewer().map_err(|e| e.to_string())?;
-        let mut ctx = BindingContext::new();
-        ctx.set_user(viewer);
-        self.rows.resolve_rows(reference, &ctx)
+        self.turn_here().resolve_rows(reference)
     }
 
     /// Set the current user.
@@ -1232,6 +1239,21 @@ impl RuntimeKernel {
     /// Access the config.
     pub fn config(&self) -> &KernelConfig {
         &self.config
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// `reference` resolved against the rows as they are now for the viewer of this thread's session: the ids that still match the
+    /// reference's query and the viewer's `@read`, in the reference's order, a missing or hidden row omitted and
+    /// `total` re-counted (Q6). The one resolver every renderer and the embedded API reach, so `@read` is applied
+    /// here and nowhere else. A store that answers through the host (the server role) is reached in a dispatch.
+    pub fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, String> {
+        // It reads only the store and the session's identity, no owner's state: a plain store read on the caller's thread,
+        // holding no owner's turn (P-058 L8).
+        let viewer = self.session_viewer().map_err(|e| e.to_string())?;
+        let mut ctx = BindingContext::new();
+        ctx.set_user(viewer);
+        self.rows.resolve_rows(reference, &ctx)
     }
 }
 
@@ -1519,7 +1541,7 @@ use config_forward::*;
 use effect_bindings::*;
 use completion::*;
 pub use dispatch_scope::LocaleGuard;
-pub use viewer_scope::SessionEntry;
+pub use viewer_scope::{SessionEntry, Turn, TurnFrame};
 pub use values::already_delivered_from;
 pub(crate) use values::sexpr_to_value;
 

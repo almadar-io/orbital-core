@@ -293,23 +293,23 @@ impl OwnerRunner for HereRunner {
             return;
         };
         let held = *held;
-        let _viewer = match &held.end {
-            Some(End::Viewer { thread, .. }) => Some(kernel.enter_viewer_thread(thread)),
-            _ => None,
+        let turn = match &held.end {
+            Some(End::Viewer { thread, .. }) => kernel.viewer_turn(thread),
+            _ => kernel.turn_here(),
         };
-        match kernel.resume(continuation, Vec::new()) {
+        match turn.resume(continuation, Vec::new()) {
             Err(error) => held.finish(Err(error)),
             Ok(progress) => self.turn(kernel, progress, held),
         }
     }
 
     fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: ViewerDispatch, thread: ViewerThread, reply: ViewerReplyTo) {
-        let _viewer = kernel.enter_viewer_thread(&thread);
+        let entered = kernel.viewer_turn(&thread);
         let ViewerDispatch { start, _ticket, .. } = dispatch;
         let held = Held { end: Some(End::Viewer { reply, thread, _ticket }), token: None };
         let started = {
             let _now = kernel.answer_kernel_now();
-            start()
+            start(&entered)
         };
         match started {
             Err(error) => held.finish(Err(error)),

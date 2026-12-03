@@ -489,6 +489,16 @@ fn asks_in(expr: &SExpression, out: &mut Vec<String>) {
 }
 
 impl RuntimeKernel {
+    pub(super) fn step_isolated(&self, input: IsolatedStep<'_>) -> Result<Value, String> {
+        self.turn_here().step_isolated(input)
+    }
+
+    fn step_repaints(&self, trait_name: &str, row: &str, result: &ProcessEventResult, commit: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
+        self.turn_here().step_repaints(trait_name, row, result, commit)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// `kernel/step` on this (guest) kernel: the trait set to `from` and `entity`, one `event` processed with no cascade,
     /// then the trait restored and its renders dropped, so the guest holds nothing a step left. A transition whose
     /// `from --event-->` arms hold an ask is refused before anything runs.
@@ -751,7 +761,7 @@ impl RuntimeKernel {
         }
         let ran: Vec<(String, ProcessEventResult)> = std::iter::once((input.trait_name.to_string(), result.clone())).chain(repainted).collect();
         let response = crate::effects::response::EventResponse::from_process_results(&ran, input.trait_name, event);
-        let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self, &ran), &input.embedded);
+        let (rendered, navigations) = super::guests::paints_of(&response, &super::guests::painter_orbitals(self.kernel(), &ran), &input.embedded);
         if let Value::Object(fields) = &mut answer {
             let seen = |emit: &Value| -> Value {
                 let Value::Object(emit) = emit else { return emit.clone() };
@@ -1228,6 +1238,30 @@ impl RuntimeKernel {
         });
     }
 
+    pub(super) fn note_frame(&self, trait_name: &str, state: &str, event: &str, entity_id: &str, now: f64) {
+        self.turn_here().note_frame(trait_name, state, event, entity_id, now)
+    }
+
+    pub(super) fn settle_kernel_step(&self) {
+        self.turn_here().settle_kernel_step()
+    }
+
+    pub(super) fn kernel_os(&self, op: OsOp, args: &[Value], orbital: Option<&str>, key: Option<&str>) -> Option<Result<Value, OsError>> {
+        self.turn_here().kernel_os(op, args, orbital, key)
+    }
+
+    pub(super) fn take_queue_directives(&self) -> Vec<(String, bool)> {
+        self.turn_here().take_queue_directives()
+    }
+
+    pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {
+        for (event, front) in &directives {
+            *queue = moved(std::mem::take(queue), event, *front);
+        }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The frame the step about to run stands on.
     pub(super) fn note_frame(&self, trait_name: &str, state: &str, event: &str, entity_id: &str, now: f64) {
         if !self.introspect.enabled() {
@@ -1304,12 +1338,6 @@ impl RuntimeKernel {
 
     pub(super) fn take_queue_directives(&self) -> Vec<(String, bool)> {
         std::mem::take(&mut *self.scratch().queue_directives.write())
-    }
-
-    pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {
-        for (event, front) in &directives {
-            *queue = moved(std::mem::take(queue), event, *front);
-        }
     }
 }
 

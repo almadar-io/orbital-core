@@ -128,6 +128,591 @@ impl RuntimeKernel {
         RestoreOnCrash((!self.nested_here()).then_some(self))
     }
 
+    fn restore_after_crash(&self) {
+        self.turn_here().restore_after_crash()
+    }
+
+    pub fn dispatch(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch(trait_name, entity_id, event_name, payload)
+    }
+
+    pub fn dispatch_continuing(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_continuing(trait_name, entity_id, event_name, payload, delivery, log)
+    }
+
+    pub(super) fn dispatch_entered(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_entered(trait_name, entity_id, event_name, payload, delivery, log)
+    }
+
+    fn dispatch_entered_uncontained(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_entered_uncontained(trait_name, entity_id, event_name, payload, delivery, log)
+    }
+
+    pub(crate) fn dispatch_program(
+        &self,
+        trait_name: &str,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_program(trait_name, event_name, payload)
+    }
+
+    fn dispatch_program_uncontained(
+        &self,
+        trait_name: &str,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_program_uncontained(trait_name, event_name, payload)
+    }
+
+    pub(crate) fn start_dispatch_program(
+        &self,
+        trait_name: &str,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_program(trait_name, event_name, payload)
+    }
+
+    pub fn discover_handlers(
+        &self,
+        candidates: &[String],
+        entity_id: Option<&str>,
+        event_name: &str,
+    ) -> Vec<String> {
+        self.turn_here().discover_handlers(candidates, entity_id, event_name)
+    }
+
+    pub fn held_states(
+        &self,
+        traits: &[String],
+        entity_id: Option<&str>,
+    ) -> HashMap<String, String> {
+        self.turn_here().held_states(traits, entity_id)
+    }
+
+    pub fn dispatch_each(
+        &self,
+        traits: &[String],
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_each(traits, entity_id, event_name, payload)
+    }
+
+    fn dispatch_each_uncontained(
+        &self,
+        traits: &[String],
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_each_uncontained(traits, entity_id, event_name, payload)
+    }
+
+    pub fn start_dispatch_each(
+        &self,
+        traits: &[String],
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_each(traits, entity_id, event_name, payload, delivery, log)
+    }
+
+    pub fn dispatch_mount(
+        &self,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_mount(seeds, entity_id, payload)
+    }
+
+    /// A route mount's payload with the params of the route it opens: a leg's payload may lack them (a browser posts
+    /// the mount with a carried leg's), and every seed of a route mount runs with them (EXEC-ENDPOINT-3); a key the
+    /// payload carries wins.
+    pub(crate) fn with_route_params(&self, route: Option<&str>, payload: Value) -> Value {
+        Self::merge_route_params(route.map_or(Value::Null, |route| self.route_mount_payload(route)), payload)
+    }
+
+    /// `payload` with each of `params` it does not carry itself: the one merge every route-param read goes through.
+    pub(crate) fn merge_route_params(params: Value, payload: Value) -> Value {
+        match (params, payload) {
+            (Value::Object(params), Value::Object(mut own)) => {
+                for (key, value) in params.iter() {
+                    if !own.contains_key(key) {
+                        own.insert(key.clone(), value.clone());
+                    }
+                }
+                Value::Object(own)
+            }
+            (params @ Value::Object(_), Value::Null) => params,
+            (_, payload) => payload,
+        }
+    }
+
+    pub fn dispatch_route_mount(
+        &self,
+        route: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_route_mount(route, seeds, entity_id, payload)
+    }
+
+    pub fn dispatch_route_mount_crumbed(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload)
+    }
+
+    fn dispatch_route_mount_uncontained(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.turn_here().dispatch_route_mount_uncontained(route, crumb, seeds, entity_id, payload)
+    }
+
+    pub(crate) fn announce_browser_run_mount(
+        &self,
+        route: &str,
+        crumb: Option<&str>,
+    ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
+        self.turn_here().announce_browser_run_mount(route, crumb)
+    }
+
+    fn announce_browser_run_mount_uncontained(
+        &self,
+        route: &str,
+        crumb: Option<&str>,
+    ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
+        self.turn_here().announce_browser_run_mount_uncontained(route, crumb)
+    }
+
+    pub fn start_dispatch(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch(trait_name, entity_id, event_name, payload, delivery, log)
+    }
+
+    pub(crate) fn start_dispatch_as(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+        program_step: bool,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step)
+    }
+
+    pub fn start_dispatch_mount(
+        &self,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_mount(seeds, entity_id, payload)
+    }
+
+    pub fn start_dispatch_route_mount(
+        &self,
+        route: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_route_mount(route, seeds, entity_id, payload)
+    }
+
+    pub fn start_dispatch_route_mount_crumbed(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload)
+    }
+
+    /// EXEC-SEED-7 for a host that settles deferred asks on threads of its own: the `$MOUNT` deliveries run as a
+    /// dispatch of their own, the kernel waits until every ask they deferred, and every ask those asks' completions
+    /// and dispatches deferred, has settled, and only then the seeds run. `drive` starts one dispatch and runs it to its
+    /// end, begun in the lineage it is given (`None`: the one the caller runs in), so the host's scope for it is open
+    /// before the dispatch steps. Each start owns what it reads, so the host may run it on another thread (P5-3).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn run_route_mount<E>(
+        self: &Arc<Self>,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+        mut drive: impl for<'s> FnMut(
+            crate::kernel::viewer_dispatch::DispatchStart,
+            Option<&'s std::sync::Arc<super::mount_barrier::MountLineage>>,
+        ) -> Result<DispatchOutcomes, E>,
+    ) -> Result<DispatchOutcomes, E> {
+        let payload = self.with_route_params(route, payload);
+        let announced = match self.require_payload(
+            seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
+            &payload,
+        ) {
+            Err(error) => return drive(Box::new(move |_| -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
+            Ok(()) => match route
+                .map(|route| self.route_mount_deliveries(route, crumb))
+                .transpose()
+            {
+                Err(error) => return drive(Box::new(move |_| -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
+                Ok(deliveries) => deliveries.unwrap_or_default(),
+            },
+        };
+        let (seeds, entity_id) = (seeds.to_vec(), entity_id.map(str::to_string));
+        if announced.is_empty() {
+            let kernel = Arc::clone(self);
+            return drive(Box::new(move |_| kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None);
+        }
+        let lineage = std::sync::Arc::new(super::mount_barrier::MountLineage::default());
+        let mut outcomes = {
+            let _announcing = Announcing::enter(&self.mount);
+            let (kernel, row) = (Arc::clone(self), entity_id.clone());
+            let announced = drive(Box::new(move |_| kernel.start_dispatch_announce(announced, row.as_deref())), Some(&lineage))?;
+            lineage.wait_settled();
+            announced
+        };
+        let kernel = Arc::clone(self);
+        outcomes.extend(drive(Box::new(move |_| kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None)?);
+        Ok(outcomes)
+    }
+
+    pub(in crate::kernel) fn start_dispatch_announce(
+        &self,
+        deliveries: VecDeque<CascadeItem>,
+        entity_id: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_announce(deliveries, entity_id)
+    }
+
+    fn run_of_route_mount(
+        &self,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<DispatchRun, KernelError> {
+        self.turn_here().run_of_route_mount(route, crumb, seeds, entity_id, payload)
+    }
+
+    pub fn resume(
+        &self,
+        continuation: DispatchContinuation,
+        replies: Vec<IoReply>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().resume(continuation, replies)
+    }
+
+    fn resume_uncontained(
+        &self,
+        continuation: DispatchContinuation,
+        replies: Vec<IoReply>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().resume_uncontained(continuation, replies)
+    }
+
+    pub(super) fn drive_entry(
+        &self,
+        continuation: DispatchContinuation,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().drive_entry(continuation)
+    }
+
+    fn drive_entry_uncontained(
+        &self,
+        continuation: DispatchContinuation,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().drive_entry_uncontained(continuation)
+    }
+
+    /// The run of `parked` that made the store ask it waits on: itself, or the first child that did.
+    fn asking_run(parked: &DispatchContinuation) -> &DispatchContinuation {
+        let mut asking = parked;
+        while asking.store.is_none() {
+            match asking.children.front() {
+                Some(child) => asking = child,
+                None => break,
+            }
+        }
+        asking
+    }
+
+    fn end_asking_frame(&self, parked: &DispatchContinuation) {
+        self.turn_here().end_asking_frame(parked)
+    }
+
+    /// The edge a dispatch nested in place on the program's kernel would wait on: the asking step and the store call.
+    fn nested_store_crossing(parked: &DispatchContinuation, key: &str) -> crate::kernel::owners::NestedCrossing {
+        let asking = Self::asking_run(parked);
+        let (trait_name, row) = match (asking.run.provisional.as_deref().and_then(super::ParkedCommit::commit), asking.run.trace_seeds.first()) {
+            (Some(step), _) => (step.trait_name.clone(), Some(step.entity_id.clone())),
+            (None, Some(seed)) => (seed.trait_name.clone(), seed.entity_id.clone()),
+            (None, None) => (String::new(), None),
+        };
+        let driver = asking.store.as_ref().map_or("", |leg| leg.ask.driver.as_str());
+        crate::kernel::owners::NestedCrossing { trait_name, row, to: format!("store driver {driver} (ask {key})"), from: "program".to_string() }
+    }
+
+    /// A dispatch parked only on keyed, routed `call-service` asks has reached the declared async boundary: it
+    /// commits, and its answer is handled as a message to its process (EXEC-CONC-0). Any other unkeyed ask holds only the
+    /// process (EXEC-CONC-1).
+    pub(super) fn parked_on_keyed_calls_only(
+        continuation: &DispatchContinuation,
+        requests: &[PendingRequest],
+    ) -> bool {
+        continuation.store.is_none()
+            && !requests.is_empty()
+            && requests.iter().all(|pending| match &pending.request {
+                IoRequest::CallService {
+                    key: Some(_),
+                    site: Some(site),
+                    ..
+                } => {
+                    let routes = &site.emit;
+                    routes.success.is_some()
+                        || routes.failure.is_some()
+                        || routes.cancelled.is_some()
+                        || routes.on_message.is_some()
+                }
+                _ => false,
+            })
+    }
+
+    pub(super) fn continuation_of(run: DispatchRun) -> DispatchContinuation {
+        DispatchContinuation {
+            run,
+            journal: Vec::new(),
+            pending: Vec::new(),
+            next_id: 0,
+            reads: Default::default(),
+            store: None,
+            seeds: None,
+            running: false,
+            asks_open: false,
+            held: None,
+            host_hold: None,
+            keyed: None,
+            children: Default::default(),
+            owner: None,
+            #[cfg(feature = "wire-drivers")]
+            socket: None,
+        }
+    }
+
+    pub(in crate::kernel) fn program_session_step(&self, trait_name: &str) -> (bool, bool) {
+        self.turn_here().program_session_step(trait_name)
+    }
+
+    /// EXEC-FIELD-2: a step of a trait only the server's own request endpoints mount is the program acting, in whatever
+    /// session it runs; a `boot` trait keeps EXEC-FIELD-3.
+    pub(in crate::kernel) fn endpoint_step(&self, trait_name: &str) -> bool {
+        !self.effect_executor.environment().is_client()
+            && !self.program_wide(trait_name)
+            && self.registry.server_endpoint_traits.read().contains(trait_name)
+    }
+
+    pub(super) fn run_of_dispatch(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> DispatchRun {
+        self.turn_here().run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log)
+    }
+
+    pub fn start_dispatch_tick(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_tick(trait_name, entity_id, tick_name)
+    }
+
+    fn start_dispatch_tick_uncontained(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_dispatch_tick_uncontained(trait_name, entity_id, tick_name)
+    }
+
+    pub(crate) fn start_crossing(&self, sent: super::owners::SentUnit) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_crossing(sent)
+    }
+
+    pub(crate) fn start_tick_rows(&self, trait_name: &str, tick_name: &str, rows: &[(String, String)]) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_tick_rows(trait_name, tick_name, rows)
+    }
+
+    /// One step's firing of `tick_name` on `row` (the singleton for none): its state on the row for a keyed trait and
+    /// on the singleton otherwise, as the row it covers in a tick's run (EXEC-TICK-5, [`RuntimeKernel::tick_rows`]).
+    fn step_tick_plan(&self, trait_name: &str, row: Option<&str>, tick_name: &str) -> SeedPlan {
+        let mut plan = Self::tick_plan(trait_name, Some(row.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), tick_name);
+        if let (false, Some(seed)) = (self.listener_manager.is_keyed(trait_name), plan.tick.as_mut()) {
+            seed.state_entity = crate::process_result::RUNTIME_SINGLETON.to_string();
+        }
+        plan
+    }
+
+    /// The firing of a deadline tick on one row it took off the table: the row as the tick's run over every row would
+    /// have stepped it (EXEC-TICK-5), its state held under `state_entity`.
+    fn due_tick_plan(trait_name: &str, state_entity: &str, row: &str, tick_name: &str) -> SeedPlan {
+        let mut plan = Self::tick_plan(trait_name, Some(state_entity), tick_name);
+        plan.entity_id = (!row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON).then(|| row.to_string());
+        plan
+    }
+
+    fn tick_plan(trait_name: &str, entity_id: Option<&str>, tick_name: &str) -> SeedPlan {
+        SeedPlan {
+            trait_name: trait_name.to_string(),
+            entity_id: entity_id.map(str::to_string),
+            event_name: orbital_core_base::bus_event::tick_event_key(tick_name),
+            payload: Value::Null,
+            delivery: None,
+            log: None,
+            lifecycle_targets: Vec::new(),
+            tick: Some(TickSeed {
+                name: tick_name.to_string(),
+                state_entity: entity_id
+                    .unwrap_or(crate::process_result::RUNTIME_SINGLETON)
+                    .to_string(),
+                all_rows: entity_id.is_none(),
+            }),
+            program: false,
+        }
+    }
+
+    pub fn start_isolated_step(
+        &self,
+        trait_name: &str,
+        row: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        tick: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.turn_here().start_isolated_step(trait_name, row, event_name, payload, tick)
+    }
+
+    pub(crate) fn step_self_run(
+        &self,
+        trait_name: &str,
+        row: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        tick: Option<&str>,
+    ) -> Result<DispatchOutcomes, String> {
+        self.turn_here().step_self_run(trait_name, row, event_name, payload, tick)
+    }
+
+    pub(super) fn run_of_each(
+        &self,
+        traits: &[String],
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+        delivery: Option<&DeliveryRecord>,
+        log: Option<&DispatchLog>,
+    ) -> DispatchRun {
+        self.turn_here().run_of_each(traits, entity_id, event_name, payload, delivery, log)
+    }
+
+    fn declare_boot_mount(&self, route: Option<&str>, seeds: &[MountSeed], payload: &Value) {
+        self.turn_here().declare_boot_mount(route, seeds, payload)
+    }
+
+    pub(super) fn run_of_mount(
+        &self,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> DispatchRun {
+        self.turn_here().run_of_mount(seeds, entity_id, payload)
+    }
+
+    pub(super) fn run_of(&self, plans: Vec<SeedPlan>) -> DispatchRun {
+        self.turn_here().run_of(plans)
+    }
+
+    /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).
+    pub(super) fn observed_cost_scope(&self) -> Option<crate::kernel::CostScope> {
+        let observer = self.dispatch_observer.read().clone()?;
+        ((observer.enabled)() && (observer.cost)()).then(crate::kernel::CostScope::enter)
+    }
+
+    pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {
+        self.turn_here().observe_dispatch(run, error)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Put back what the step a panic unwound through set and never unset: its call site, its staged identity, theme,
     /// `mem/*`, gpu and worklist changes are dropped as an uncommitted step's are, the deliveries it held for later are
     /// dropped, and a provisional transition it had not reached goes back to the state it left.
@@ -214,7 +799,7 @@ impl RuntimeKernel {
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_entry_owner() {
-            return owner.dispatch_entered(trait_name, entity_id, event_name, payload, delivery, log);
+            return self.on(&owner).dispatch_entered(trait_name, entity_id, event_name, payload, delivery, log);
         }
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let (delivery, log) = (delivery.cloned(), log.cloned());
@@ -254,7 +839,7 @@ impl RuntimeKernel {
         self.require_payload([(trait_name, event_name)], &payload)?;
         let mut run = self.run_of_dispatch(trait_name, None, event_name, payload, None, None);
         run.program = true;
-        let mut continuation = Self::continuation_of(run);
+        let mut continuation = RuntimeKernel::continuation_of(run);
         continuation.host_hold = hold;
         self.drive_entry(continuation)
     }
@@ -308,7 +893,7 @@ impl RuntimeKernel {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_entry_owner() {
-            return owner.dispatch_each(traits, entity_id, event_name, payload);
+            return self.on(&owner).dispatch_each(traits, entity_id, event_name, payload);
         }
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.map(str::to_string), event_name.to_string());
         self.run_here(move |kernel| kernel.start_dispatch_each(&traits, entity_id.as_deref(), &event_name, payload, None, None))
@@ -326,12 +911,12 @@ impl RuntimeKernel {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.start_dispatch_each(traits, entity_id, event_name, payload, delivery, log).map(|progress| Self::owned_by(progress, &owner));
+            return self.on(&owner).start_dispatch_each(traits, entity_id, event_name, payload, delivery, log).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.admit_entry()?;
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log);
-        self.drive_entry(Self::continuation_of(run))
+        self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
     /// A mount batch (`EventRequest.mount`): each seed runs its own lifecycle event, in
@@ -347,32 +932,9 @@ impl RuntimeKernel {
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.dispatch_mount(seeds, entity_id, payload);
+            return self.on(&owner).dispatch_mount(seeds, entity_id, payload);
         }
         self.dispatch_route_mount(None, seeds, entity_id, payload)
-    }
-
-    /// A route mount's payload with the params of the route it opens: a leg's payload may lack them (a browser posts
-    /// the mount with a carried leg's), and every seed of a route mount runs with them (EXEC-ENDPOINT-3); a key the
-    /// payload carries wins.
-    pub(crate) fn with_route_params(&self, route: Option<&str>, payload: Value) -> Value {
-        Self::merge_route_params(route.map_or(Value::Null, |route| self.route_mount_payload(route)), payload)
-    }
-
-    /// `payload` with each of `params` it does not carry itself: the one merge every route-param read goes through.
-    pub(crate) fn merge_route_params(params: Value, payload: Value) -> Value {
-        match (params, payload) {
-            (Value::Object(params), Value::Object(mut own)) => {
-                for (key, value) in params.iter() {
-                    if !own.contains_key(key) {
-                        own.insert(key.clone(), value.clone());
-                    }
-                }
-                Value::Object(own)
-            }
-            (params @ Value::Object(_), Value::Null) => params,
-            (_, payload) => payload,
-        }
     }
 
     /// [`Self::dispatch_mount`] for a batch that opens `route`: the traits that listen for `$MOUNT` are delivered it, with the
@@ -386,7 +948,7 @@ impl RuntimeKernel {
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.dispatch_route_mount(route, seeds, entity_id, payload);
+            return self.on(&owner).dispatch_route_mount(route, seeds, entity_id, payload);
         }
         self.dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
@@ -413,7 +975,7 @@ impl RuntimeKernel {
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
+            return self.on(&owner).dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
         }
         let payload = self.with_route_params(route, payload);
         self.require_payload(
@@ -497,14 +1059,14 @@ impl RuntimeKernel {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner().or_else(|| self.row_dispatch_owner(trait_name, entity_id)) {
             let _locale = self.carry_locale(&owner);
-            return owner.start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step).map(|progress| Self::owned_by(progress, &owner));
+            return self.on(&owner).start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
         let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
         run.continues_program_step |= program_step;
-        let mut continuation = Self::continuation_of(run);
+        let mut continuation = RuntimeKernel::continuation_of(run);
         continuation.host_hold = hold;
         self.drive_entry(continuation)
     }
@@ -518,7 +1080,7 @@ impl RuntimeKernel {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.start_dispatch_mount(seeds, entity_id, payload).map(|progress| Self::owned_by(progress, &owner));
+            return self.on(&owner).start_dispatch_mount(seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.start_dispatch_route_mount(None, seeds, entity_id, payload)
     }
@@ -533,7 +1095,7 @@ impl RuntimeKernel {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.start_dispatch_route_mount(route, seeds, entity_id, payload).map(|progress| Self::owned_by(progress, &owner));
+            return self.on(&owner).start_dispatch_route_mount(route, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.start_dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
@@ -549,7 +1111,7 @@ impl RuntimeKernel {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload).map(|progress| Self::owned_by(progress, &owner));
+            return self.on(&owner).start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         let payload = self.with_route_params(route, payload);
         self.admit_entry()?;
@@ -558,57 +1120,7 @@ impl RuntimeKernel {
             &payload,
         )?;
         let run = self.run_of_route_mount(route, crumb, seeds, entity_id, payload)?;
-        self.drive_entry(Self::continuation_of(run))
-    }
-
-    /// EXEC-SEED-7 for a host that settles deferred asks on threads of its own: the `$MOUNT` deliveries run as a
-    /// dispatch of their own, the kernel waits until every ask they deferred, and every ask those asks' completions
-    /// and dispatches deferred, has settled, and only then the seeds run. `drive` starts one dispatch and runs it to its
-    /// end, begun in the lineage it is given (`None`: the one the caller runs in), so the host's scope for it is open
-    /// before the dispatch steps. Each start owns what it reads, so the host may run it on another thread (P5-3).
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub fn run_route_mount<E>(
-        self: &Arc<Self>,
-        route: Option<&str>,
-        crumb: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-        mut drive: impl for<'s> FnMut(
-            crate::kernel::viewer_dispatch::DispatchStart,
-            Option<&'s std::sync::Arc<super::mount_barrier::MountLineage>>,
-        ) -> Result<DispatchOutcomes, E>,
-    ) -> Result<DispatchOutcomes, E> {
-        let payload = self.with_route_params(route, payload);
-        let announced = match self.require_payload(
-            seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
-            &payload,
-        ) {
-            Err(error) => return drive(Box::new(move || -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
-            Ok(()) => match route
-                .map(|route| self.route_mount_deliveries(route, crumb))
-                .transpose()
-            {
-                Err(error) => return drive(Box::new(move || -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
-                Ok(deliveries) => deliveries.unwrap_or_default(),
-            },
-        };
-        let (seeds, entity_id) = (seeds.to_vec(), entity_id.map(str::to_string));
-        if announced.is_empty() {
-            let kernel = Arc::clone(self);
-            return drive(Box::new(move || kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None);
-        }
-        let lineage = std::sync::Arc::new(super::mount_barrier::MountLineage::default());
-        let mut outcomes = {
-            let _announcing = Announcing::enter(&self.mount);
-            let (kernel, row) = (Arc::clone(self), entity_id.clone());
-            let announced = drive(Box::new(move || kernel.start_dispatch_announce(announced, row.as_deref())), Some(&lineage))?;
-            lineage.wait_settled();
-            announced
-        };
-        let kernel = Arc::clone(self);
-        outcomes.extend(drive(Box::new(move || kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None)?);
-        Ok(outcomes)
+        self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
     pub(in crate::kernel) fn start_dispatch_announce(
@@ -618,7 +1130,7 @@ impl RuntimeKernel {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return owner.start_dispatch_announce(deliveries, entity_id).map(|progress| Self::owned_by(progress, &owner));
+            return self.on(&owner).start_dispatch_announce(deliveries, entity_id).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.admit_entry()?;
         let mut run = self.run_of_mount(&[], entity_id, Value::Null);
@@ -626,7 +1138,7 @@ impl RuntimeKernel {
             row: entity_id.map(str::to_string),
             deliveries,
         }));
-        self.drive_entry(Self::continuation_of(run))
+        self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
     fn run_of_route_mount(
@@ -665,8 +1177,8 @@ impl RuntimeKernel {
         mut continuation: DispatchContinuation,
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = continuation.owner.clone().filter(|owner| !std::ptr::eq(Arc::as_ptr(owner), self)) {
-            return owner.resume(continuation, replies).map(|progress| Self::owned_by(progress, &owner));
+        if let Some(owner) = continuation.owner.clone().filter(|owner| !std::ptr::eq(Arc::as_ptr(owner), self.kernel())) {
+            return self.on(&owner).resume(continuation, replies).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         if let Some(asks) = continuation.run.context.take_asks() {
             asks.resumed();
@@ -704,7 +1216,7 @@ impl RuntimeKernel {
                 Progress::Await { continuation: parked, requests } if requests.is_empty() && parked.parked_on_owner_call().is_some() => {
                     let waits = parked.parked_on_owner_call().is_some_and(|slot| !slot.ready());
                     if waits && outermost && self.parks_here() {
-                        let session = self.hold_parked_turn(parked.run.context.session(), Self::called_instance(&parked.run), None);
+                        let session = self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::called_instance(&parked.run), None);
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                         self.schedule_point("reply-wait");
                         crate::kernel::owners::stash_parked_session_turn(session);
@@ -715,13 +1227,13 @@ impl RuntimeKernel {
                 // A run whose children (EXEC-CONC-1a) are all parked, each on its store call or its call to another owner,
                 // parks on all of them with one wake, or its outermost drive waits in place for the first reply (P-058 L7).
                 Progress::Await { continuation: parked, requests }
-                    if requests.is_empty() && outermost && self.owners.get().is_some() && Self::parked_on_children(&parked) =>
+                    if requests.is_empty() && outermost && self.owners.get().is_some() && RuntimeKernel::parked_on_children(&parked) =>
                 {
-                    let waits = Self::child_waits(&parked);
-                    if !Self::parked_reply_ready(&parked) {
+                    let waits = RuntimeKernel::child_waits(&parked);
+                    if !RuntimeKernel::parked_reply_ready(&parked) {
                         let parks = self.parks_here();
                         let session = if parks {
-                            self.hold_parked_turn(parked.run.context.session(), Self::called_instance(&parked.run), None)
+                            self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::called_instance(&parked.run), None)
                         } else {
                             self.hold_session_turn(parked.run.context.session())
                         };
@@ -750,7 +1262,7 @@ impl RuntimeKernel {
                             let parks = !call.ready() && self.parks_here();
                             // The session keeps its turn while it waits (owner 2026-11-30, Q1).
                             let session = if parks {
-                                self.hold_parked_turn(parked.run.context.session(), Self::called_instance(&parked.run).or_else(|| Self::route_instance(&parked.run)), Some(call.key()))
+                                self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::called_instance(&parked.run).or_else(|| RuntimeKernel::route_instance(&parked.run)), Some(call.key()))
                             } else {
                                 self.hold_session_turn(parked.run.context.session())
                             };
@@ -771,7 +1283,7 @@ impl RuntimeKernel {
                             }
                         } else {
                             // A nested crossing holds the thread the reply needs, whatever kernel it runs on (owner 2026-12-02).
-                            let edge = Self::nested_store_crossing(&parked, call.key());
+                            let edge = RuntimeKernel::nested_store_crossing(&parked, call.key());
                             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
                             call.give_up();
                             self.end_asking_frame(&parked);
@@ -789,7 +1301,7 @@ impl RuntimeKernel {
                 mut continuation,
                 requests,
             } => {
-                if Self::parked_on_keyed_calls_only(&continuation, &requests) {
+                if RuntimeKernel::parked_on_keyed_calls_only(&continuation, &requests) {
                     let keys = requests
                         .iter()
                         .filter_map(|pending| match &pending.request {
@@ -826,81 +1338,11 @@ impl RuntimeKernel {
         }
     }
 
-    /// The run of `parked` that made the store ask it waits on: itself, or the first child that did.
-    fn asking_run(parked: &DispatchContinuation) -> &DispatchContinuation {
-        let mut asking = parked;
-        while asking.store.is_none() {
-            match asking.children.front() {
-                Some(child) => asking = child,
-                None => break,
-            }
-        }
-        asking
-    }
-
     /// A dispatch that gives up its wait on a store call never reads the driver's answer: the ask's frame ends here as an
     /// answered ask's does ([`Self::store_reply`]), what the driver deferred going when that settles (EXEC-STORE-4).
     fn end_asking_frame(&self, parked: &DispatchContinuation) {
-        if let Some(leg) = Self::asking_run(parked).store.as_ref() {
+        if let Some(leg) = RuntimeKernel::asking_run(parked).store.as_ref() {
             self.end_store_frame(&leg.ask.key);
-        }
-    }
-
-    /// The edge a dispatch nested in place on the program's kernel would wait on: the asking step and the store call.
-    fn nested_store_crossing(parked: &DispatchContinuation, key: &str) -> crate::kernel::owners::NestedCrossing {
-        let asking = Self::asking_run(parked);
-        let (trait_name, row) = match (asking.run.provisional.as_deref().and_then(super::ParkedCommit::commit), asking.run.trace_seeds.first()) {
-            (Some(step), _) => (step.trait_name.clone(), Some(step.entity_id.clone())),
-            (None, Some(seed)) => (seed.trait_name.clone(), seed.entity_id.clone()),
-            (None, None) => (String::new(), None),
-        };
-        let driver = asking.store.as_ref().map_or("", |leg| leg.ask.driver.as_str());
-        crate::kernel::owners::NestedCrossing { trait_name, row, to: format!("store driver {driver} (ask {key})"), from: "program".to_string() }
-    }
-
-    /// A dispatch parked only on keyed, routed `call-service` asks has reached the declared async boundary: it
-    /// commits, and its answer is handled as a message to its process (EXEC-CONC-0). Any other unkeyed ask holds only the
-    /// process (EXEC-CONC-1).
-    pub(super) fn parked_on_keyed_calls_only(
-        continuation: &DispatchContinuation,
-        requests: &[PendingRequest],
-    ) -> bool {
-        continuation.store.is_none()
-            && !requests.is_empty()
-            && requests.iter().all(|pending| match &pending.request {
-                IoRequest::CallService {
-                    key: Some(_),
-                    site: Some(site),
-                    ..
-                } => {
-                    let routes = &site.emit;
-                    routes.success.is_some()
-                        || routes.failure.is_some()
-                        || routes.cancelled.is_some()
-                        || routes.on_message.is_some()
-                }
-                _ => false,
-            })
-    }
-
-    pub(super) fn continuation_of(run: DispatchRun) -> DispatchContinuation {
-        DispatchContinuation {
-            run,
-            journal: Vec::new(),
-            pending: Vec::new(),
-            next_id: 0,
-            reads: Default::default(),
-            store: None,
-            seeds: None,
-            running: false,
-            asks_open: false,
-            held: None,
-            host_hold: None,
-            keyed: None,
-            children: Default::default(),
-            owner: None,
-            #[cfg(feature = "wire-drivers")]
-            socket: None,
         }
     }
 
@@ -916,14 +1358,6 @@ impl RuntimeKernel {
         // host, never from a client, and steps as the step that asked did, for the same asker.
         let continues_program_step = in_program_session && self.thread_asker().is_some();
         (program_acting, continues_program_step)
-    }
-
-    /// EXEC-FIELD-2: a step of a trait only the server's own request endpoints mount is the program acting, in whatever
-    /// session it runs; a `boot` trait keeps EXEC-FIELD-3.
-    pub(in crate::kernel) fn endpoint_step(&self, trait_name: &str) -> bool {
-        !self.effect_executor.environment().is_client()
-            && !self.program_wide(trait_name)
-            && self.registry.server_endpoint_traits.read().contains(trait_name)
     }
 
     pub(super) fn run_of_dispatch(
@@ -993,8 +1427,8 @@ impl RuntimeKernel {
         // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
         // each in the session that armed it; a row a scheduler owns fires there (EXEC-CONC-10).
         if !(deadline && entity_id.is_none()) {
-            let run = self.run_of(vec![Self::tick_plan(trait_name, entity_id, tick_name)]);
-            return self.drive_entry(Self::continuation_of(run));
+            let run = self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name)]);
+            return self.drive_entry(RuntimeKernel::continuation_of(run));
         }
         let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
         for (session, state_entity, row) in due {
@@ -1013,14 +1447,14 @@ impl RuntimeKernel {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };
-            runs.push(self.run_of(kept.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect()));
+            runs.push(self.run_of(kept.iter().map(|(state_entity, row)| RuntimeKernel::due_tick_plan(trait_name, state_entity, row, tick_name)).collect()));
         }
         if runs.len() == 1 {
             let run = runs.remove(0);
-            return self.drive_entry(Self::continuation_of(run));
+            return self.drive_entry(RuntimeKernel::continuation_of(run));
         }
-        let mut continuation = Self::continuation_of(self.run_of(Vec::new()));
-        continuation.children.extend(runs.into_iter().map(Self::continuation_of));
+        let mut continuation = RuntimeKernel::continuation_of(self.run_of(Vec::new()));
+        continuation.children.extend(runs.into_iter().map(RuntimeKernel::continuation_of));
         self.drive_entry(continuation)
     }
 
@@ -1030,7 +1464,7 @@ impl RuntimeKernel {
         self.admit_entry()?;
         let mut run = self.run_of(Vec::new());
         run.seed = Some(self.begin_sent(sent, &mut run));
-        self.drive_entry(Self::continuation_of(run))
+        self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
     /// Fire `tick_name` on the rows of `trait_name` another kernel handed this one, each `(state entity, row)`.
@@ -1041,47 +1475,9 @@ impl RuntimeKernel {
             return Ok(Progress::Done(Vec::new()));
         }
         self.ensure_trait_loaded(trait_name)?;
-        let plans = rows.iter().map(|(state_entity, row)| Self::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
+        let plans = rows.iter().map(|(state_entity, row)| RuntimeKernel::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
         let run = self.run_of(plans);
-        self.drive_entry(Self::continuation_of(run))
-    }
-
-    /// One step's firing of `tick_name` on `row` (the singleton for none): its state on the row for a keyed trait and
-    /// on the singleton otherwise, as the row it covers in a tick's run (EXEC-TICK-5, [`RuntimeKernel::tick_rows`]).
-    fn step_tick_plan(&self, trait_name: &str, row: Option<&str>, tick_name: &str) -> SeedPlan {
-        let mut plan = Self::tick_plan(trait_name, Some(row.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), tick_name);
-        if let (false, Some(seed)) = (self.listener_manager.is_keyed(trait_name), plan.tick.as_mut()) {
-            seed.state_entity = crate::process_result::RUNTIME_SINGLETON.to_string();
-        }
-        plan
-    }
-
-    /// The firing of a deadline tick on one row it took off the table: the row as the tick's run over every row would
-    /// have stepped it (EXEC-TICK-5), its state held under `state_entity`.
-    fn due_tick_plan(trait_name: &str, state_entity: &str, row: &str, tick_name: &str) -> SeedPlan {
-        let mut plan = Self::tick_plan(trait_name, Some(state_entity), tick_name);
-        plan.entity_id = (!row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON).then(|| row.to_string());
-        plan
-    }
-
-    fn tick_plan(trait_name: &str, entity_id: Option<&str>, tick_name: &str) -> SeedPlan {
-        SeedPlan {
-            trait_name: trait_name.to_string(),
-            entity_id: entity_id.map(str::to_string),
-            event_name: orbital_core_base::bus_event::tick_event_key(tick_name),
-            payload: Value::Null,
-            delivery: None,
-            log: None,
-            lifecycle_targets: Vec::new(),
-            tick: Some(TickSeed {
-                name: tick_name.to_string(),
-                state_entity: entity_id
-                    .unwrap_or(crate::process_result::RUNTIME_SINGLETON)
-                    .to_string(),
-                all_rows: entity_id.is_none(),
-            }),
-            program: false,
-        }
+        self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
     /// One step of `trait_name` on `row`, and no cascade: `event` with `payload`, or the tick `tick`. Its own effects run,
@@ -1102,7 +1498,7 @@ impl RuntimeKernel {
             None => self.run_of_dispatch(trait_name, row, event_name, payload, None, None),
         };
         run.isolated = true;
-        self.drive_entry(Self::continuation_of(run))
+        self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
     /// A step of this kernel's own `trait_name` that its `.lolo` kernel takes (`kernel/step "self"`) inside the client
@@ -1255,17 +1651,11 @@ impl RuntimeKernel {
             context: self.starting_context(),
         };
         if peaks_tracked() {
-            let key = (self as *const Self as usize, run.dispatch_id());
+            let key = (self.kernel() as *const RuntimeKernel as usize, run.dispatch_id());
             DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, (orbital_core_base::alloc_meter::PeakWindow::open(), std::thread::current().id()));
             run.context.hold_peak(DispatchPeak(key));
         }
         run
-    }
-
-    /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).
-    pub(super) fn observed_cost_scope(&self) -> Option<crate::kernel::CostScope> {
-        let observer = self.dispatch_observer.read().clone()?;
-        ((observer.enabled)() && (observer.cost)()).then(crate::kernel::CostScope::enter)
     }
 
     pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {

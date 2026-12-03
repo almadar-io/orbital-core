@@ -657,7 +657,6 @@ fn driver_answer(answer: Option<IoAnswer>) -> DriverAnswer {
 }
 
 impl RuntimeKernel {
-    /// The kernel's answer to an `os/` ask it owns or that rides a TLS socket; `None` when the host answers it.
     pub(super) fn tls_os(
         &self,
         op: OsOp,
@@ -666,25 +665,9 @@ impl RuntimeKernel {
         principal: Option<&str>,
         orbital: Option<&str>,
     ) -> Option<Result<Value, OsError>> {
-        match op {
-            OsOp::Fetch => self.fetch_refusal(op, args, orbital).map(Err),
-            OsOp::TlsUpgrade => Some(self.tls_handshake(op, args, key, principal, orbital)),
-            OsOp::TcpConnect if args.len() > 2 => Some(self.tls_handshake(op, args, key, principal, orbital)),
-            OsOp::Send | OsOp::Recv | OsOp::Close => {
-                let sock = sock_id(args.first())?;
-                if self.step_io().in_step() || self.tls.contains(sock) {
-                    return Some(self.socket_call(op, args, key, principal, orbital));
-                }
-                if self.tls.tombstoned(sock, op) {
-                    return Some(Err(fail(op, OsErrorKind::Closed, "not an open socket")));
-                }
-                None
-            }
-            _ => None,
-        }
+        self.turn_here().tls_os(op, args, key, principal, orbital)
     }
 
-    /// The handshake's arguments are checked here, before any raw ask; the handshake itself is a socket call.
     fn tls_handshake(
         &self,
         op: OsOp,
@@ -693,8 +676,7 @@ impl RuntimeKernel {
         principal: Option<&str>,
         orbital: Option<&str>,
     ) -> Result<Value, OsError> {
-        self.handshake_of(op, args, orbital)?;
-        self.socket_call(op, args, key, principal, orbital)
+        self.turn_here().tls_handshake(op, args, key, principal, orbital)
     }
 
     fn handshake_of(&self, op: OsOp, args: &[Value], orbital: Option<&str>) -> Result<HandshakeRun, OsError> {
@@ -723,11 +705,7 @@ impl RuntimeKernel {
         principal: Option<&str>,
         orbital: Option<&str>,
     ) -> Result<Value, OsError> {
-        let io = self.step_io();
-        if !io.in_step() {
-            return Err(fail(op, OsErrorKind::Unsupported, "a TLS socket is the kernel's, reached only from a resumable dispatch"));
-        }
-        io.socket_os(op, args, key, principal, orbital, io.step_owner())
+        self.turn_here().socket_call(op, args, key, principal, orbital)
     }
 
     /// The socket leg for the step's one pending request, when it is a socket call.
@@ -986,10 +964,8 @@ impl RuntimeKernel {
         }
     }
 
-    /// A keyed row dropped (EXEC-HTTP-7): an operation in flight its row holds on a socket closes that socket.
     pub(super) fn end_socket_holder_row(&self, trait_name: &str, row: &str) {
-        let session = self.thread_session();
-        self.tls.end_holders(&HolderEnd::Row { session: session.as_deref(), trait_name, row }, false);
+        self.turn_here().end_socket_holder_row(trait_name, row)
     }
 
     /// The program cancelled `keys` (program keys of this step's owner): a socket operation parked under one ends.
@@ -1034,6 +1010,69 @@ impl RuntimeKernel {
                 Some(TlsCompletion::Done(outcome))
             }
         }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The kernel's answer to an `os/` ask it owns or that rides a TLS socket; `None` when the host answers it.
+    pub(super) fn tls_os(
+        &self,
+        op: OsOp,
+        args: &[Value],
+        key: Option<&str>,
+        principal: Option<&str>,
+        orbital: Option<&str>,
+    ) -> Option<Result<Value, OsError>> {
+        match op {
+            OsOp::Fetch => self.fetch_refusal(op, args, orbital).map(Err),
+            OsOp::TlsUpgrade => Some(self.tls_handshake(op, args, key, principal, orbital)),
+            OsOp::TcpConnect if args.len() > 2 => Some(self.tls_handshake(op, args, key, principal, orbital)),
+            OsOp::Send | OsOp::Recv | OsOp::Close => {
+                let sock = sock_id(args.first())?;
+                if self.step_io().in_step() || self.tls.contains(sock) {
+                    return Some(self.socket_call(op, args, key, principal, orbital));
+                }
+                if self.tls.tombstoned(sock, op) {
+                    return Some(Err(fail(op, OsErrorKind::Closed, "not an open socket")));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The handshake's arguments are checked here, before any raw ask; the handshake itself is a socket call.
+    fn tls_handshake(
+        &self,
+        op: OsOp,
+        args: &[Value],
+        key: Option<&str>,
+        principal: Option<&str>,
+        orbital: Option<&str>,
+    ) -> Result<Value, OsError> {
+        self.handshake_of(op, args, orbital)?;
+        self.socket_call(op, args, key, principal, orbital)
+    }
+
+    fn socket_call(
+        &self,
+        op: OsOp,
+        args: &[Value],
+        key: Option<&str>,
+        principal: Option<&str>,
+        orbital: Option<&str>,
+    ) -> Result<Value, OsError> {
+        let io = self.step_io();
+        if !io.in_step() {
+            return Err(fail(op, OsErrorKind::Unsupported, "a TLS socket is the kernel's, reached only from a resumable dispatch"));
+        }
+        io.socket_os(op, args, key, principal, orbital, io.step_owner())
+    }
+
+    /// A keyed row dropped (EXEC-HTTP-7): an operation in flight its row holds on a socket closes that socket.
+    pub(super) fn end_socket_holder_row(&self, trait_name: &str, row: &str) {
+        let session = self.thread_session();
+        self.tls.end_holders(&HolderEnd::Row { session: session.as_deref(), trait_name, row }, false);
     }
 }
 

@@ -97,6 +97,131 @@ impl RuntimeKernel {
         out
     }
 
+    pub(super) fn caller_position(&self) -> (Option<String>, String) {
+        self.turn_here().caller_position()
+    }
+
+    pub(super) fn run_agent_port(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
+        self.turn_here().run_agent_port(effect, ctx)
+    }
+
+    pub(super) fn with_runtime_reads(
+        &self,
+        reflection: Value,
+        args: &[Value],
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().with_runtime_reads(reflection, args)
+    }
+
+    /// `program/inputs { stats }`'s `traits`: every trait holding an instance, by name, with its instance count, the
+    /// sessions they are held under, the entities they key and how many sit in each state, so a count that keeps climbing
+    /// names its trait and where its instances stopped.
+    pub(super) fn instances_by_trait(&self) -> Vec<Value> {
+        let mut names: Vec<String> = self.registry.trait_definitions.read().keys().cloned().collect();
+        names.sort();
+        #[derive(Default)]
+        struct Held {
+            instances: usize,
+            sessions: std::collections::BTreeSet<String>,
+            entities: std::collections::BTreeSet<String>,
+            in_state: std::collections::BTreeMap<String, usize>,
+        }
+        let mut held: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
+        self.records.each(|process, record| {
+            for state in record.states.instances() {
+                let at = held.entry(state.trait_name.clone()).or_default();
+                at.instances += 1;
+                *at.in_state.entry(state.current_state.clone()).or_default() += 1;
+                at.sessions.insert(process.viewer_id().unwrap_or_default().to_string());
+                at.entities.insert(state.entity_id.clone().unwrap_or_default());
+            }
+        });
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let held = held.remove(&name)?;
+                let mut row = ValueMap::default();
+                row.insert("trait".into(), Value::string(name));
+                row.insert("instances".into(), Value::Number(held.instances as f64));
+                row.insert("sessions".into(), Value::Number(held.sessions.len() as f64));
+                row.insert("entities".into(), Value::Number(held.entities.len() as f64));
+                let states: Vec<Value> = held
+                    .in_state
+                    .into_iter()
+                    .map(|(name, count)| {
+                        let mut at = ValueMap::default();
+                        at.insert("state".into(), Value::string(name));
+                        at.insert("instances".into(), Value::Number(count as f64));
+                        Value::object(at)
+                    })
+                    .collect();
+                row.insert("states".into(), Value::array(states));
+                Some(Value::object(row))
+            })
+            .collect()
+    }
+
+    fn running_program(&self) -> Result<Value, String> {
+        self.turn_here().running_program()
+    }
+
+    fn run_read_named(
+        &self,
+        effect: &Effect,
+        args: &[Value],
+        ctx: &BindingContext,
+    ) -> EffectResult {
+        let entity = match read_named_target(args, &self.readable_entities()) {
+            Ok(entity) => entity,
+            Err(failure) => return failure_result(effect, failure),
+        };
+        let fetch = Effect::Fetch {
+            entity_type: entity.clone(),
+            id: None,
+            filter: None,
+            limit: None,
+            offset: None,
+            order_by: None,
+            include: None,
+            deliver: FetchDeliver::Rows,
+            total: None,
+            nearest: None,
+            key: None,
+            emit: None,
+        };
+        let fetched = self.effect_executor.execute(&fetch, ctx);
+        match (&fetched.outcome, fetched.return_value) {
+            (EffectOutcome::Executed, Some(Value::Array(rows))) => {
+                EffectResult::executed_with_value(
+                    effect.clone(),
+                    read_named_result(&entity, rows.into_inner()),
+                )
+            }
+            (EffectOutcome::Executed, _) => EffectResult::failed(
+                effect.clone(),
+                &format!("persist/read-named: reading '{entity}' returned no rows"),
+            ),
+            (EffectOutcome::Failed, _) => EffectResult::failed(
+                effect.clone(),
+                &fetched
+                    .error
+                    .unwrap_or_else(|| format!("persist/read-named: reading '{entity}' failed")),
+            ),
+            (_, _) => EffectResult::failed(
+                effect.clone(),
+                &format!(
+                    "persist/read-named: '{entity}' cannot be read here: no store is configured"
+                ),
+            ),
+        }
+    }
+
+    fn run_dispatch(&self, effect: &Effect, args: &[Value]) -> EffectResult {
+        self.turn_here().run_dispatch(effect, args)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The orbital and trait whose step is running: the position a relative address resolves from.
     pub(super) fn caller_position(&self) -> (Option<String>, String) {
         let (caller_trait, _) = self.scratch().step_site.read().clone().unwrap_or_default();
@@ -343,54 +468,6 @@ impl RuntimeKernel {
         Ok(Value::Object(answer))
     }
 
-    /// `program/inputs { stats }`'s `traits`: every trait holding an instance, by name, with its instance count, the
-    /// sessions they are held under, the entities they key and how many sit in each state, so a count that keeps climbing
-    /// names its trait and where its instances stopped.
-    pub(super) fn instances_by_trait(&self) -> Vec<Value> {
-        let mut names: Vec<String> = self.registry.trait_definitions.read().keys().cloned().collect();
-        names.sort();
-        #[derive(Default)]
-        struct Held {
-            instances: usize,
-            sessions: std::collections::BTreeSet<String>,
-            entities: std::collections::BTreeSet<String>,
-            in_state: std::collections::BTreeMap<String, usize>,
-        }
-        let mut held: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
-        self.records.each(|process, record| {
-            for state in record.states.instances() {
-                let at = held.entry(state.trait_name.clone()).or_default();
-                at.instances += 1;
-                *at.in_state.entry(state.current_state.clone()).or_default() += 1;
-                at.sessions.insert(process.viewer_id().unwrap_or_default().to_string());
-                at.entities.insert(state.entity_id.clone().unwrap_or_default());
-            }
-        });
-        names
-            .into_iter()
-            .filter_map(|name| {
-                let held = held.remove(&name)?;
-                let mut row = ValueMap::default();
-                row.insert("trait".into(), Value::string(name));
-                row.insert("instances".into(), Value::Number(held.instances as f64));
-                row.insert("sessions".into(), Value::Number(held.sessions.len() as f64));
-                row.insert("entities".into(), Value::Number(held.entities.len() as f64));
-                let states: Vec<Value> = held
-                    .in_state
-                    .into_iter()
-                    .map(|(name, count)| {
-                        let mut at = ValueMap::default();
-                        at.insert("state".into(), Value::string(name));
-                        at.insert("instances".into(), Value::Number(count as f64));
-                        Value::object(at)
-                    })
-                    .collect();
-                row.insert("states".into(), Value::array(states));
-                Some(Value::object(row))
-            })
-            .collect()
-    }
-
     /// `program/self`: the resolved program the calling orbital belongs to, as a value.
     fn running_program(&self) -> Result<Value, String> {
         let (caller_orbital, _) = self.caller_position();
@@ -412,57 +489,6 @@ impl RuntimeKernel {
             .map_err(|e| format!("program/self: the program does not serialize: {e}"))?;
         self.registry.program_values.write().insert(key, (schema, value.clone()));
         Ok(value)
-    }
-
-    fn run_read_named(
-        &self,
-        effect: &Effect,
-        args: &[Value],
-        ctx: &BindingContext,
-    ) -> EffectResult {
-        let entity = match read_named_target(args, &self.readable_entities()) {
-            Ok(entity) => entity,
-            Err(failure) => return failure_result(effect, failure),
-        };
-        let fetch = Effect::Fetch {
-            entity_type: entity.clone(),
-            id: None,
-            filter: None,
-            limit: None,
-            offset: None,
-            order_by: None,
-            include: None,
-            deliver: FetchDeliver::Rows,
-            total: None,
-            nearest: None,
-            key: None,
-            emit: None,
-        };
-        let fetched = self.effect_executor.execute(&fetch, ctx);
-        match (&fetched.outcome, fetched.return_value) {
-            (EffectOutcome::Executed, Some(Value::Array(rows))) => {
-                EffectResult::executed_with_value(
-                    effect.clone(),
-                    read_named_result(&entity, rows.into_inner()),
-                )
-            }
-            (EffectOutcome::Executed, _) => EffectResult::failed(
-                effect.clone(),
-                &format!("persist/read-named: reading '{entity}' returned no rows"),
-            ),
-            (EffectOutcome::Failed, _) => EffectResult::failed(
-                effect.clone(),
-                &fetched
-                    .error
-                    .unwrap_or_else(|| format!("persist/read-named: reading '{entity}' failed")),
-            ),
-            (_, _) => EffectResult::failed(
-                effect.clone(),
-                &format!(
-                    "persist/read-named: '{entity}' cannot be read here: no store is configured"
-                ),
-            ),
-        }
     }
 
     fn run_dispatch(&self, effect: &Effect, args: &[Value]) -> EffectResult {

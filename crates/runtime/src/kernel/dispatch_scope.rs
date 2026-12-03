@@ -50,6 +50,24 @@ pub(super) fn table_key(session: Option<&str>) -> Option<SessionKey> {
 }
 
 impl RuntimeKernel {
+    pub(super) fn session_key(&self) -> Option<SessionKey> {
+        self.turn_here().session_key()
+    }
+
+    pub(super) fn composed_of(&self, trait_name: &str) -> Option<Value> {
+        self.turn_here().composed_of(trait_name)
+    }
+
+    pub(super) fn has_composed(&self, trait_name: &str) -> bool {
+        self.turn_here().has_composed(trait_name)
+    }
+
+    pub(super) fn set_composed(&self, trait_name: &str, payload: Option<Value>) {
+        self.turn_here().set_composed(trait_name, payload)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// This thread's session as the tables key it.
     pub(super) fn session_key(&self) -> Option<SessionKey> {
         table_key(self.thread_session().as_deref())

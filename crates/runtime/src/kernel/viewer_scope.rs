@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod turn;
+pub use turn::{Turn, TurnFrame};
+
 const SCRATCH_PREFIX: &str = "scratch-";
 
 /// Who a dispatch runs for: the session it was started in and the viewer that asked for it. The run carries it from
@@ -460,6 +463,12 @@ impl RuntimeKernel {
             identity.fixed_locale(session, || self.live_locale(session));
             identity.fixed_theme(session, || self.live_theme(session));
         }
+    }
+
+    /// The turn of the work this thread steps, read from the thread's installed frames. Migration only (P-058 step 11,
+    /// W1 and W2): deleted with the thread table.
+    pub fn turn_here(&self) -> Turn<'_> {
+        Turn::of_thread(self)
     }
 
     /// The context this thread steps in: the innermost one installed on it, else a bare one holding the session a host

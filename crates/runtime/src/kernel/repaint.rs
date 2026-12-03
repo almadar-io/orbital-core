@@ -24,6 +24,33 @@ impl RuntimeKernel {
             .collect())
     }
 
+    pub(super) fn resolve_render_result(
+        &self,
+        trait_name: &str,
+        entity_id: &str,
+        result: EffectResult,
+        ctx: &BindingContext,
+    ) -> EffectResult {
+        self.turn_here().resolve_render_result(trait_name, entity_id, result, ctx)
+    }
+
+    pub(super) fn record_renders(
+        &self,
+        trait_name: &str,
+        entity_id: &str,
+        sources: Vec<RenderSource>,
+        resolved: &mut [EffectResult],
+        ctx: &BindingContext,
+    ) {
+        self.turn_here().record_renders(trait_name, entity_id, sources, resolved, ctx)
+    }
+
+    pub fn rerender_stale(&self) -> Vec<Rerender> {
+        self.turn_here().rerender_stale()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// `result` with its bindings resolved; a `render-ui` resolves under what its slot kept from its last render's
     /// maps (EXEC-RENDER-9).
     pub(super) fn resolve_render_result(

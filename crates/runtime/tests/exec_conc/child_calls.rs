@@ -202,7 +202,7 @@ fn go(served: &Served, viewer: &str, message: bool) -> Receiver<Result<DispatchO
         let _viewer = kernel.enter_session(&viewer);
         let result = if message {
             let program = Arc::clone(&kernel);
-            let start = Box::new(move || program.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+            let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Desk", None, "GO", Value::Null, None, None));
             match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
                 Ok(reply) => reply.wait().map_err(|e| e.to_string()),
                 Err(_) => Err("answered back to run in place".to_string()),

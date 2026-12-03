@@ -140,7 +140,7 @@ fn served(program: OrbitalSchema) -> Served {
         Arc::new(move |request: &IoRequest| {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
-                    let nested = ViewerDispatch::new(None, None, None, Box::new(|| Ok(Progress::Done(Default::default()))));
+                    let nested = ViewerDispatch::new(None, None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
                     let refused = match program.send_viewer_dispatch(nested) {
                         Ok(reply) => reply.wait().is_err(),
                         Err(_) => false,
@@ -175,7 +175,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     std::thread::spawn(move || {
         let _viewer = kernel.enter_session(&viewer);
         let program = Arc::clone(&kernel);
-        let start = Box::new(move || program.start_dispatch(trait_name, None, event, payload(body), None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch(trait_name, None, event, payload(body), None, None));
         let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -252,7 +252,7 @@ fn control_an_unserved_kernel_runs_a_viewers_dispatch_on_the_calling_thread() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(viewer_program()));
     let _viewer = kernel.enter_session("tab-a");
     let program = Arc::clone(&kernel);
-    let start = Box::new(move || program.start_dispatch("Probe", None, "PROBE", Value::Null, None, None));
+    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Probe", None, "PROBE", Value::Null, None, None));
     let dispatch = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some("tab-a".to_string()), None, None, start)) {
         Ok(_) => panic!("an unserved kernel sent a viewer's dispatch to an owner"),
         Err(dispatch) => dispatch,
@@ -266,7 +266,7 @@ fn control_an_unserved_kernel_runs_a_viewers_dispatch_on_the_calling_thread() {
         }
         orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
     };
-    let started = (dispatch.into_start())().expect("PROBE started");
+    let started = (dispatch.into_start())(&kernel.host_turn(Some("tab-a"))).expect("PROBE started");
     drive_blocking(&kernel, started, &answer).expect("PROBE ran to its end");
     let here = std::thread::current().name().unwrap_or("unnamed").to_string();
     assert_eq!(*probed.lock().unwrap(), [here]);

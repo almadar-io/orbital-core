@@ -2154,24 +2154,8 @@ impl RuntimeKernel {
         self.self_ref.read().clone()?.upgrade()
     }
 
-    /// The proof an entry on this thread runs where it is: a unit of a run is on this thread, or the kernel has no
-    /// Program mailbox to send it to. A host's entry on a kernel with a mailbox has none and is refused.
     pub(super) fn nested_run(&self) -> Result<NestedRun, KernelError> {
-        let in_unit = self.owner_index.is_some()
-            || self.on_seam()
-            || self.inside_unit()
-            || super::scheduler::on_scheduler_thread()
-            || current_turn().is_some()
-            || self.thread_session().is_some()
-            || self.thread_asker().is_some()
-            || self.owner_pool().is_none_or(|pool| pool.inside_unit_of_a_scheduler());
-        if in_unit {
-            return Ok(NestedRun(NestedProof::Unit));
-        }
-        if self.self_ref.read().is_none() {
-            return Ok(NestedRun(NestedProof::Unserved));
-        }
-        Err(KernelError::Internal("a host entry ran in place on a kernel that has a Program mailbox to send it to".to_string()))
+        self.turn_here().nested_run()
     }
 
     /// The result of a dispatch sent to this kernel's mailbox, drained for on this thread until it lands. Nothing runnable
@@ -2357,26 +2341,8 @@ impl RuntimeKernel {
         }
     }
 
-    /// A host's thread asks for `session`'s end and waits for it (P-058 L8, owner 2026-12-01): a message to the session's
-    /// scheduler's mailbox, behind any end already queued there. `None` where
-    /// [`Self::send_viewer_dispatch`] runs in place, or with no owners served: it ends here.
     pub(crate) fn send_end_session_waited(&self, session: &str) -> Option<Arc<super::call::CallSlot<()>>> {
-        if self.owner_index.is_some()
-            || super::scheduler::on_scheduler_thread()
-            || current_turn().is_some()
-            || on_frame_turn()
-            || self.on_seam()
-            || self.inside_unit()
-        {
-            return None;
-        }
-        let pool = self.owner_pool()?;
-        if pool.inside_unit_of(Some(pool.session_scheduler(session))) {
-            return None;
-        }
-        let slot = Arc::new(super::call::CallSlot::new(format!("end of session {session}"), None));
-        let callee = super::call::Callee::new(Arc::clone(&slot), format!("session {session}'s end never ran: its owner ended first"), format!("session {session}'s end crashed"));
-        self.send_end_session_with(session, Some(callee)).then_some(slot)
+        self.turn_here().send_end_session_waited(session)
     }
 
     /// The ends of `session` its scheduler's mailbox holds, in mailbox order: `true` for one a host's thread waits on.
@@ -2465,38 +2431,8 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    /// A host-driven run (a raw `start_dispatch`) takes its process's hold when it starts and keeps it, in its
-    /// continuation, until the run ends or is dropped: a second raw start into the process is refused busy, and its
-    /// mailbox runs nothing else meanwhile (EXEC-CONC-1, a process runs one message at a time). A mailbox turn, a nested
-    /// run and a kernel without owners take none.
     pub(crate) fn hold_host_run(&self, trait_name: &str, entity_id: Option<&str>) -> Result<Option<SessionCallTurn>, KernelError> {
-        if current_turn().is_some() || self.inside_unit() || self.nested_here() {
-            return Ok(None);
-        }
-        let Some(pool) = self.owner_pool() else { return Ok(None) };
-        let process = match self.owner_index {
-            None => ProcessId::Program,
-            Some(index) if index < pool.sessions => match self.thread_session().or_else(|| self.thread_asker()) {
-                Some(session) => ProcessId::Session(session.to_string()),
-                None => return Ok(None),
-            },
-            Some(_) => match entity_id {
-                Some(row) => pool.row_id(trait_name, row),
-                None => return Ok(None),
-            },
-        };
-        {
-            let mut procs = pool.procs.lock();
-            let proc = procs.proc_mut(&process, self.owner_index);
-            if proc.held > 0 || proc.in_place {
-                if self.running_nested_place() {
-                    return Ok(None);
-                }
-                return Err(KernelError::ProcessBusy { process: format!("{process:?}") });
-            }
-            proc.held += 1;
-        }
-        Ok(Some(SessionCallTurn { pool: Arc::clone(&pool), process, to: self.owner_index, instance: None }))
+        self.turn_here().hold_host_run(trait_name, entity_id)
     }
 
     /// Whether this thread is running a step on this kernel.
@@ -2703,30 +2639,8 @@ impl RuntimeKernel {
         self.park_turn(turn)
     }
 
-    /// The rest of a dispatch dropped while parked (its session ended): its waiter is answered with the error now, and the
-    /// frame of each store call it had open ends once that call has its reply, as the dispatch would have ended it; a
-    /// call whose driver ran nested in the dispatch ends with it.
-    pub(crate) fn end_abandoned(&self, mut turn: YieldedTurn) {
-        let held: Box<dyn std::any::Any + Send> = Box::new(());
-        drop(std::mem::replace(&mut turn.held, held));
-        drop(turn.session_turn.take());
-        turn.abandoned = true;
-        let mut waiting = None;
-        for (call, in_place) in turn.continuation.open_store_calls() {
-            if in_place && !call.ready() {
-                self.store_calls.land(call.key(), &crate::resumable::DispatchOutcomes::default());
-            }
-            if call.ready() {
-                self.end_store_frame(call.key());
-            } else if waiting.is_none() {
-                waiting = Some(call);
-            }
-        }
-        let who = self.running_process(turn.continuation.run.session()).or_else(|| turn.continuation.run.session().map(|session| ProcessId::Session(session.to_string())));
-        match (waiting, self.owners.get(), who) {
-            (Some(call), Some(pool), Some(who)) => pool.park(self.owner_index, who, turn, &call),
-            _ => drop(turn),
-        }
+    pub(crate) fn end_abandoned(&self, turn: YieldedTurn) {
+        self.turn_here().end_abandoned(turn)
     }
 
     /// The dispatches parked on calls, abandoned ones waiting to end their calls' frames included.
@@ -2765,93 +2679,28 @@ impl RuntimeKernel {
         })
     }
 
-    /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3, owner 2026-11-30 night, R1): sent to the mailbox
-    /// of the session kernel the viewer's dispatches run on, and run there by a scheduler thread in the viewer's session,
-    /// asker and detachment and in the host's per-thread state; the caller waits on the reply. Answered back to run where
-    /// it is on a kernel no host serves owners for, on a scheduler thread or inside any owner's message, inside a store
-    /// frame's work or a store driver's run, for a thread with no viewer, and for one running a step on the viewer's
-    /// kernel (a dispatch nested in place).
     pub fn send_viewer_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.send_viewer_dispatch_in(dispatch, false)
+        self.turn_here().send_viewer_dispatch(dispatch)
     }
 
-    fn send_viewer_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        let (session, asker) = (self.thread_session(), self.thread_asker());
-        if let (Some(viewer), Some(pool)) = (session.clone().or_else(|| asker.clone()), self.owners.get()) {
-            if let Some(refused) = self.refuse_wait_on_answering(pool, &ProcessId::Session(viewer.to_string())) {
-                return Ok(refused);
-            }
-        }
-        if self.runs_where_it_is(opener_turn) {
-            return Err(dispatch);
-        }
-        let Some(viewer) = session.clone().or_else(|| asker.clone()) else { return Err(dispatch) };
-        let Some(pool) = self.owner_pool() else { return Err(dispatch) };
-        let to = pool.session_scheduler(&viewer);
-        if pool.inside_unit_of(Some(to)) {
-            return Err(dispatch);
-        }
-        let thread = super::viewer_dispatch::ViewerThread::of_thread(self, dispatch.host.take());
-        let (reply, waiting) = pool.viewer_dispatches.reply_to();
-        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %owner_label(Some(to)), "owner:viewer-dispatch");
-        pool.send(Some(to), OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: viewer.to_string(), reply })));
-        Ok(waiting)
+    fn send_viewer_dispatch_in(&self, dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        self.turn_here().send_viewer_dispatch_in(dispatch, opener_turn)
     }
 
-    /// A dispatch a host's thread begins on the program's own state with no viewer (P-058 L8): an inbound delivery, a
-    /// program-session dispatch, a mount the host runs for itself. Sent to the program's mailbox and run there by a
-    /// scheduler thread in the program session and the host's per-thread state, so its crossings into keyed rows are
-    /// calls that park; the caller waits on the reply. Program dispatches start in the order they arrive in the mailbox,
-    /// one at a time: the next waits while one runs or is parked. Answered back to run where it is where
-    /// [`Self::send_viewer_dispatch`] answers back, and for a thread with a viewer, whose dispatch is that one's.
     pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.send_program_dispatch_in(dispatch, false)
+        self.turn_here().send_program_dispatch(dispatch)
     }
 
-    fn send_program_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        if self.runs_where_it_is(opener_turn) || self.thread_session().is_some() || self.thread_asker().is_some() {
-            return Err(dispatch);
-        }
-        let Some(pool) = self.owner_pool() else { return Err(dispatch) };
-        if pool.inside_unit_of_a_scheduler() {
-            return Err(dispatch);
-        }
-        let thread = super::viewer_dispatch::ViewerThread::of_thread(self, dispatch.host.take());
-        // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
-        // the program's.
-        let row = dispatch.target.take().filter(|(trait_name, row)| row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name));
-        let (to, viewer) = match &row {
-            Some((trait_name, row)) => (Some(pool.scheduler_of(trait_name, row)), format!("row {trait_name}#{row}")),
-            None => (None, PROGRAM_DISPATCHES.to_string()),
-        };
-        if row.is_none() {
-            if let Some(refused) = self.refuse_wait_on_answering(&pool, &ProcessId::Program) {
-                return Ok(refused);
-            }
-        }
-        dispatch.target = row;
-        let (reply, waiting) = pool.viewer_dispatches.reply_to();
-        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, to = %owner_label(to), "owner:program-dispatch");
-        pool.send(to, OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer, reply })));
-        Ok(waiting)
+    fn send_program_dispatch_in(&self, dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        self.turn_here().send_program_dispatch_in(dispatch, opener_turn)
     }
 
-    /// A dispatch or mount a guest's host begins on this, the guest's, program (P-058): sent as
-    /// [`Self::send_viewer_dispatch`] sends it, else as [`Self::send_program_dispatch`], with "inside a run" judged by this
-    /// program's owners alone. A thread running another program's owner's turn (the guest's opener's) that holds none of
-    /// this program's kernels sends it and waits, the wait compensated. A guest that `calls_back` into its opener (opened
-    /// with `program: true`) runs where it is from such a turn instead: the opener's turn would wait holding the owners
-    /// the guest's call back needs.
     pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        let Some(opener_turn) = self.guest_opener_turn(calls_back) else { return Err(dispatch) };
-        self.send_viewer_dispatch_in(dispatch, opener_turn).or_else(|dispatch| self.send_program_dispatch_in(dispatch, opener_turn))
+        self.turn_here().send_guest_dispatch(dispatch, calls_back)
     }
 
-    /// [`Self::send_guest_dispatch`] for a start that never looks for its viewer's owner (a guest's isolated step): only
-    /// ever the program's mailbox's message, else run where it is.
     pub fn send_guest_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        let Some(opener_turn) = self.guest_opener_turn(calls_back) else { return Err(dispatch) };
-        self.send_program_dispatch_in(dispatch, opener_turn)
+        self.turn_here().send_guest_program_dispatch(dispatch, calls_back)
     }
 
     /// Whether this thread runs another program's owner's turn; `None` when a guest that calls back must run here.
@@ -2864,18 +2713,8 @@ impl RuntimeKernel {
         Some(opener_turn)
     }
 
-    /// Whether a dispatch begun on this thread runs where it is: on an owner kernel, on the store seam, running a step on
-    /// this kernel, or, judged by `opener_turn`, inside a run. A thread running another program's owner's turn is inside
-    /// this program's run only when it runs a step on one of this pool's kernels; any other thread is inside one on a
-    /// scheduler thread, in an owner's message, a store frame's work or what steps in place.
     fn runs_where_it_is(&self, opener_turn: bool) -> bool {
-        if self.owner_index.is_some() || self.on_seam() || self.inside_unit() {
-            return true;
-        }
-        if opener_turn {
-            return self.owners.get().is_some_and(|pool| pool.inside_unit_of_a_scheduler());
-        }
-        super::scheduler::on_scheduler_thread() || current_turn().is_some()
+        self.turn_here().runs_where_it_is(opener_turn)
     }
 
     /// Answer every open owner call and viewer reply with `down`: the program ended.
@@ -2962,11 +2801,8 @@ impl RuntimeKernel {
         Some(Arc::clone(self.owners.get()?))
     }
 
-    /// Whether someone waits on the cascade this thread runs, so a delivery to another owner in it steps here under that
-    /// owner's turn instead of being sent: everything but detached work (an owner's message, a completion no viewer and
-    /// no awaiting dispatch asked for), whose cascade nobody reads.
     pub(super) fn viewer_waits(&self) -> bool {
-        !self.thread_detached()
+        self.turn_here().viewer_waits()
     }
 
     /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait mounted on a server endpoint (`boot`,
@@ -2989,48 +2825,13 @@ impl RuntimeKernel {
     }
 
 
-    /// Where a delivery to `trait_name` on `row` steps (EXEC-CONC-11, EXEC-CONC-14): sent to another process when nobody waits on this
-    /// cascade, called there from a unit a viewer waits on, refused from a dispatch nested in place or a caller that runs
-    /// a step on the callee's kernel and does not park, else here, in the process that owns the state. A crossing between processes is
-    /// a message, never a step of another process's state in place.
     #[cfg(test)]
     pub(super) fn unit_owner(&self, trait_name: &str, row: Option<&str>) -> Result<UnitOwner, KernelError> {
-        self.unit_owner_in(trait_name, row, false, self.thread_session().is_some())
+        self.turn_here().unit_owner(trait_name, row)
     }
 
-    /// Where a unit's delivery steps, for a unit of a drive that parks on a call it makes (`parks`): a call parks its caller,
-    /// so the callee may need the thread the caller holds. `in_session`: the unit steps in a viewer's session, as its run's
-    /// context fixed it.
     pub(super) fn unit_owner_in(&self, trait_name: &str, row: Option<&str>, parks: bool, in_session: bool) -> Result<UnitOwner, KernelError> {
-        let Some(pool) = self.owner_pool() else { return Ok(UnitOwner::Here) };
-        // A store ask's frame steps wherever its work runs (EXEC-STORE-4): its mailbox's worker, or the thread holding it.
-        if row.is_some_and(|row| self.is_store_ask_frame(row)) {
-            return Ok(UnitOwner::Here);
-        }
-        // A frame's message on its row kernel is the program's own work: it reaches other owners as the program would.
-        let frame_work = self.owner_index.is_some() && on_frame_turn();
-        let here = if frame_work { None } else { self.owner_index };
-        let owner = self.owner_of(&pool, trait_name, row, in_session);
-        let row_name = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
-        // A store frame's work that reaches the instance a called unit parked on that very store call holds would wait on
-        // its own waiter, or step the state that unit replays (P-058 L2, cycle 4): refused, naming the store edge.
-        if frame_work {
-            if let Some(frame) = pool.instance_waits_on_this_frame(owner, trait_name, row_name) {
-                let edge = NestedCrossing { trait_name: trait_name.to_string(), row: row.map(str::to_string), to: format!("{} (a unit parked on store ask {frame} holds it)", owner_label(owner)), from: format!("store ask {frame}'s frame") };
-                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
-                return Err(KernelError::NestedCrossing(edge));
-            }
-            return self.crossing(&pool, trait_name, row, owner, parks, true);
-        }
-        if owner != here {
-            return self.crossing(&pool, trait_name, row, owner, parks, false);
-        }
-        // A row is a process of its own (P-058 L6): its message's other rows, siblings on the same kernel, are other
-        // processes, reached by a message.
-        if row.is_some_and(|row| row != crate::process_result::RUNTIME_SINGLETON) && self.scheduled_rows(trait_name) && !Self::runs_row(&pool, self.owner_index, trait_name, row_name) {
-            return self.crossing(&pool, trait_name, row, owner, parks, false);
-        }
-        Ok(UnitOwner::Here)
+        self.turn_here().unit_owner_in(trait_name, row, parks, in_session)
     }
 
     /// Whether this thread runs a completion's message: the route of a host's answer.
@@ -3046,20 +2847,8 @@ impl RuntimeKernel {
         }
     }
 
-    /// A unit on another process's state: sent when nobody waits on this cascade, else called. A dispatch nested in place
-    /// holds its outer dispatch's turn and may not call; a caller that runs a step on the callee's kernel and does not park
-    /// would wait on itself: each is refused, naming the edge (owner 2026-12-01).
     fn crossing(&self, pool: &Arc<OwnerPool>, trait_name: &str, row: Option<&str>, owner: Option<usize>, parks: bool, frame_work: bool) -> Result<UnitOwner, KernelError> {
-        if !frame_work && !self.viewer_waits() {
-            return Ok(UnitOwner::Send(Arc::clone(pool), owner));
-        }
-        if self.nested_here() {
-            return Err(Self::refused_nested(trait_name, row, owner, self.owner_index, false));
-        }
-        if pool.inside_unit_of(owner) && !parks {
-            return Err(Self::refused_nested(trait_name, row, owner, self.owner_index, true));
-        }
-        Ok(UnitOwner::Call(Arc::clone(pool), owner))
+        self.turn_here().crossing(pool, trait_name, row, owner, parks, frame_work)
     }
 
     /// The refusal of a nested dispatch's unit on `owner`'s state, stepped from `from`; `inside` when the thread runs a
@@ -3149,24 +2938,12 @@ impl RuntimeKernel {
         self.host_scopes.open.lock().values().map(Vec::len).sum()
     }
 
-    /// The scheduler a dispatch with a viewer runs on, when this is the program's kernel and a pool serves it
-    /// (EXEC-CONC-10): the session this thread entered, else the viewer that asked for the program-session step it
-    /// runs. A viewer's whole dispatch runs there, its program-wide units holding the program's turn, so the program's
-    /// kernel never steps a session's instances and never waits on a session.
     pub(crate) fn session_owner(&self) -> Option<Arc<RuntimeKernel>> {
-        if self.owner_index.is_some() {
-            return None;
-        }
-        let viewer = self.thread_session().or_else(|| self.thread_asker())?;
-        self.viewer_owner(&viewer)
+        self.turn_here().session_owner()
     }
 
-    /// The session kernel an entry of this thread's viewer runs on in place. A host's entry on a kernel with a Program
-    /// mailbox is that message's send; only an entry made while this thread answers a host ask runs in place.
     pub(crate) fn session_entry_owner(&self) -> Option<Arc<RuntimeKernel>> {
-        let owner = self.session_owner()?;
-        let sent = self.entry_program().is_some() || (self.host_served_program().is_some() && crate::dispatch_trace::answer_dispatch_id().is_none());
-        (!sent).then_some(owner)
+        self.turn_here().session_entry_owner()
     }
 
     /// The scheduler `viewer`'s dispatches run on, once a pool serves this program.
@@ -3229,6 +3006,300 @@ impl RuntimeKernel {
             }
         }
         kept
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The proof an entry on this thread runs where it is: a unit of a run is on this thread, or the kernel has no
+    /// Program mailbox to send it to. A host's entry on a kernel with a mailbox has none and is refused.
+    pub(super) fn nested_run(&self) -> Result<NestedRun, KernelError> {
+        let in_unit = self.owner_index.is_some()
+            || self.on_seam()
+            || self.inside_unit()
+            || super::scheduler::on_scheduler_thread()
+            || current_turn().is_some()
+            || self.thread_session().is_some()
+            || self.thread_asker().is_some()
+            || self.owner_pool().is_none_or(|pool| pool.inside_unit_of_a_scheduler());
+        if in_unit {
+            return Ok(NestedRun(NestedProof::Unit));
+        }
+        if self.self_ref.read().is_none() {
+            return Ok(NestedRun(NestedProof::Unserved));
+        }
+        Err(KernelError::Internal("a host entry ran in place on a kernel that has a Program mailbox to send it to".to_string()))
+    }
+
+    /// A host's thread asks for `session`'s end and waits for it (P-058 L8, owner 2026-12-01): a message to the session's
+    /// scheduler's mailbox, behind any end already queued there. `None` where
+    /// [`Self::send_viewer_dispatch`] runs in place, or with no owners served: it ends here.
+    pub(crate) fn send_end_session_waited(&self, session: &str) -> Option<Arc<super::call::CallSlot<()>>> {
+        if self.owner_index.is_some()
+            || super::scheduler::on_scheduler_thread()
+            || current_turn().is_some()
+            || on_frame_turn()
+            || self.on_seam()
+            || self.inside_unit()
+        {
+            return None;
+        }
+        let pool = self.owner_pool()?;
+        if pool.inside_unit_of(Some(pool.session_scheduler(session))) {
+            return None;
+        }
+        let slot = Arc::new(super::call::CallSlot::new(format!("end of session {session}"), None));
+        let callee = super::call::Callee::new(Arc::clone(&slot), format!("session {session}'s end never ran: its owner ended first"), format!("session {session}'s end crashed"));
+        self.send_end_session_with(session, Some(callee)).then_some(slot)
+    }
+
+    /// A host-driven run (a raw `start_dispatch`) takes its process's hold when it starts and keeps it, in its
+    /// continuation, until the run ends or is dropped: a second raw start into the process is refused busy, and its
+    /// mailbox runs nothing else meanwhile (EXEC-CONC-1, a process runs one message at a time). A mailbox turn, a nested
+    /// run and a kernel without owners take none.
+    pub(crate) fn hold_host_run(&self, trait_name: &str, entity_id: Option<&str>) -> Result<Option<SessionCallTurn>, KernelError> {
+        if current_turn().is_some() || self.inside_unit() || self.nested_here() {
+            return Ok(None);
+        }
+        let Some(pool) = self.owner_pool() else { return Ok(None) };
+        let process = match self.owner_index {
+            None => ProcessId::Program,
+            Some(index) if index < pool.sessions => match self.thread_session().or_else(|| self.thread_asker()) {
+                Some(session) => ProcessId::Session(session.to_string()),
+                None => return Ok(None),
+            },
+            Some(_) => match entity_id {
+                Some(row) => pool.row_id(trait_name, row),
+                None => return Ok(None),
+            },
+        };
+        {
+            let mut procs = pool.procs.lock();
+            let proc = procs.proc_mut(&process, self.owner_index);
+            if proc.held > 0 || proc.in_place {
+                if self.running_nested_place() {
+                    return Ok(None);
+                }
+                return Err(KernelError::ProcessBusy { process: format!("{process:?}") });
+            }
+            proc.held += 1;
+        }
+        Ok(Some(SessionCallTurn { pool: Arc::clone(&pool), process, to: self.owner_index, instance: None }))
+    }
+
+    /// The rest of a dispatch dropped while parked (its session ended): its waiter is answered with the error now, and the
+    /// frame of each store call it had open ends once that call has its reply, as the dispatch would have ended it; a
+    /// call whose driver ran nested in the dispatch ends with it.
+    pub(crate) fn end_abandoned(&self, mut turn: YieldedTurn) {
+        let held: Box<dyn std::any::Any + Send> = Box::new(());
+        drop(std::mem::replace(&mut turn.held, held));
+        drop(turn.session_turn.take());
+        turn.abandoned = true;
+        let mut waiting = None;
+        for (call, in_place) in turn.continuation.open_store_calls() {
+            if in_place && !call.ready() {
+                self.store_calls.land(call.key(), &crate::resumable::DispatchOutcomes::default());
+            }
+            if call.ready() {
+                self.end_store_frame(call.key());
+            } else if waiting.is_none() {
+                waiting = Some(call);
+            }
+        }
+        let who = self.running_process(turn.continuation.run.session()).or_else(|| turn.continuation.run.session().map(|session| ProcessId::Session(session.to_string())));
+        match (waiting, self.owners.get(), who) {
+            (Some(call), Some(pool), Some(who)) => pool.park(self.owner_index, who, turn, &call),
+            _ => drop(turn),
+        }
+    }
+
+    /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3, owner 2026-11-30 night, R1): sent to the mailbox
+    /// of the session kernel the viewer's dispatches run on, and run there by a scheduler thread in the viewer's session,
+    /// asker and detachment and in the host's per-thread state; the caller waits on the reply. Answered back to run where
+    /// it is on a kernel no host serves owners for, on a scheduler thread or inside any owner's message, inside a store
+    /// frame's work or a store driver's run, for a thread with no viewer, and for one running a step on the viewer's
+    /// kernel (a dispatch nested in place).
+    pub fn send_viewer_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        self.send_viewer_dispatch_in(dispatch, false)
+    }
+
+    fn send_viewer_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        let (session, asker) = (self.thread_session(), self.thread_asker());
+        if let (Some(viewer), Some(pool)) = (session.clone().or_else(|| asker.clone()), self.owners.get()) {
+            if let Some(refused) = self.refuse_wait_on_answering(pool, &ProcessId::Session(viewer.to_string())) {
+                return Ok(refused);
+            }
+        }
+        if self.runs_where_it_is(opener_turn) {
+            return Err(dispatch);
+        }
+        let Some(viewer) = session.clone().or_else(|| asker.clone()) else { return Err(dispatch) };
+        let Some(pool) = self.owner_pool() else { return Err(dispatch) };
+        let to = pool.session_scheduler(&viewer);
+        if pool.inside_unit_of(Some(to)) {
+            return Err(dispatch);
+        }
+        let thread = super::viewer_dispatch::ViewerThread::of_thread(self.kernel(), dispatch.host.take());
+        let (reply, waiting) = pool.viewer_dispatches.reply_to();
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %owner_label(Some(to)), "owner:viewer-dispatch");
+        pool.send(Some(to), OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: viewer.to_string(), reply })));
+        Ok(waiting)
+    }
+
+    /// A dispatch a host's thread begins on the program's own state with no viewer (P-058 L8): an inbound delivery, a
+    /// program-session dispatch, a mount the host runs for itself. Sent to the program's mailbox and run there by a
+    /// scheduler thread in the program session and the host's per-thread state, so its crossings into keyed rows are
+    /// calls that park; the caller waits on the reply. Program dispatches start in the order they arrive in the mailbox,
+    /// one at a time: the next waits while one runs or is parked. Answered back to run where it is where
+    /// [`Self::send_viewer_dispatch`] answers back, and for a thread with a viewer, whose dispatch is that one's.
+    pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        self.send_program_dispatch_in(dispatch, false)
+    }
+
+    fn send_program_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        if self.runs_where_it_is(opener_turn) || self.thread_session().is_some() || self.thread_asker().is_some() {
+            return Err(dispatch);
+        }
+        let Some(pool) = self.owner_pool() else { return Err(dispatch) };
+        if pool.inside_unit_of_a_scheduler() {
+            return Err(dispatch);
+        }
+        let thread = super::viewer_dispatch::ViewerThread::of_thread(self.kernel(), dispatch.host.take());
+        // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
+        // the program's.
+        let row = dispatch.target.take().filter(|(trait_name, row)| row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name));
+        let (to, viewer) = match &row {
+            Some((trait_name, row)) => (Some(pool.scheduler_of(trait_name, row)), format!("row {trait_name}#{row}")),
+            None => (None, PROGRAM_DISPATCHES.to_string()),
+        };
+        if row.is_none() {
+            if let Some(refused) = self.refuse_wait_on_answering(&pool, &ProcessId::Program) {
+                return Ok(refused);
+            }
+        }
+        dispatch.target = row;
+        let (reply, waiting) = pool.viewer_dispatches.reply_to();
+        tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, to = %owner_label(to), "owner:program-dispatch");
+        pool.send(to, OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer, reply })));
+        Ok(waiting)
+    }
+
+    /// A dispatch or mount a guest's host begins on this, the guest's, program (P-058): sent as
+    /// [`Self::send_viewer_dispatch`] sends it, else as [`Self::send_program_dispatch`], with "inside a run" judged by this
+    /// program's owners alone. A thread running another program's owner's turn (the guest's opener's) that holds none of
+    /// this program's kernels sends it and waits, the wait compensated. A guest that `calls_back` into its opener (opened
+    /// with `program: true`) runs where it is from such a turn instead: the opener's turn would wait holding the owners
+    /// the guest's call back needs.
+    pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        let Some(opener_turn) = self.guest_opener_turn(calls_back) else { return Err(dispatch) };
+        self.send_viewer_dispatch_in(dispatch, opener_turn).or_else(|dispatch| self.send_program_dispatch_in(dispatch, opener_turn))
+    }
+
+    /// [`Self::send_guest_dispatch`] for a start that never looks for its viewer's owner (a guest's isolated step): only
+    /// ever the program's mailbox's message, else run where it is.
+    pub fn send_guest_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+        let Some(opener_turn) = self.guest_opener_turn(calls_back) else { return Err(dispatch) };
+        self.send_program_dispatch_in(dispatch, opener_turn)
+    }
+
+    /// Whether a dispatch begun on this thread runs where it is: on an owner kernel, on the store seam, running a step on
+    /// this kernel, or, judged by `opener_turn`, inside a run. A thread running another program's owner's turn is inside
+    /// this program's run only when it runs a step on one of this pool's kernels; any other thread is inside one on a
+    /// scheduler thread, in an owner's message, a store frame's work or what steps in place.
+    fn runs_where_it_is(&self, opener_turn: bool) -> bool {
+        if self.owner_index.is_some() || self.on_seam() || self.inside_unit() {
+            return true;
+        }
+        if opener_turn {
+            return self.owners.get().is_some_and(|pool| pool.inside_unit_of_a_scheduler());
+        }
+        super::scheduler::on_scheduler_thread() || current_turn().is_some()
+    }
+
+    /// Whether someone waits on the cascade this thread runs, so a delivery to another owner in it steps here under that
+    /// owner's turn instead of being sent: everything but detached work (an owner's message, a completion no viewer and
+    /// no awaiting dispatch asked for), whose cascade nobody reads.
+    pub(super) fn viewer_waits(&self) -> bool {
+        !self.thread_detached()
+    }
+
+    /// Where a delivery to `trait_name` on `row` steps (EXEC-CONC-11, EXEC-CONC-14): sent to another process when nobody waits on this
+    /// cascade, called there from a unit a viewer waits on, refused from a dispatch nested in place or a caller that runs
+    /// a step on the callee's kernel and does not park, else here, in the process that owns the state. A crossing between processes is
+    /// a message, never a step of another process's state in place.
+    #[cfg(test)]
+    pub(super) fn unit_owner(&self, trait_name: &str, row: Option<&str>) -> Result<UnitOwner, KernelError> {
+        self.unit_owner_in(trait_name, row, false, self.thread_session().is_some())
+    }
+
+    /// Where a unit's delivery steps, for a unit of a drive that parks on a call it makes (`parks`): a call parks its caller,
+    /// so the callee may need the thread the caller holds. `in_session`: the unit steps in a viewer's session, as its run's
+    /// context fixed it.
+    pub(super) fn unit_owner_in(&self, trait_name: &str, row: Option<&str>, parks: bool, in_session: bool) -> Result<UnitOwner, KernelError> {
+        let Some(pool) = self.owner_pool() else { return Ok(UnitOwner::Here) };
+        // A store ask's frame steps wherever its work runs (EXEC-STORE-4): its mailbox's worker, or the thread holding it.
+        if row.is_some_and(|row| self.is_store_ask_frame(row)) {
+            return Ok(UnitOwner::Here);
+        }
+        // A frame's message on its row kernel is the program's own work: it reaches other owners as the program would.
+        let frame_work = self.owner_index.is_some() && on_frame_turn();
+        let here = if frame_work { None } else { self.owner_index };
+        let owner = self.owner_of(&pool, trait_name, row, in_session);
+        let row_name = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
+        // A store frame's work that reaches the instance a called unit parked on that very store call holds would wait on
+        // its own waiter, or step the state that unit replays (P-058 L2, cycle 4): refused, naming the store edge.
+        if frame_work {
+            if let Some(frame) = pool.instance_waits_on_this_frame(owner, trait_name, row_name) {
+                let edge = NestedCrossing { trait_name: trait_name.to_string(), row: row.map(str::to_string), to: format!("{} (a unit parked on store ask {frame} holds it)", owner_label(owner)), from: format!("store ask {frame}'s frame") };
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
+                return Err(KernelError::NestedCrossing(edge));
+            }
+            return self.crossing(&pool, trait_name, row, owner, parks, true);
+        }
+        if owner != here {
+            return self.crossing(&pool, trait_name, row, owner, parks, false);
+        }
+        // A row is a process of its own (P-058 L6): its message's other rows, siblings on the same kernel, are other
+        // processes, reached by a message.
+        if row.is_some_and(|row| row != crate::process_result::RUNTIME_SINGLETON) && self.scheduled_rows(trait_name) && !RuntimeKernel::runs_row(&pool, self.owner_index, trait_name, row_name) {
+            return self.crossing(&pool, trait_name, row, owner, parks, false);
+        }
+        Ok(UnitOwner::Here)
+    }
+
+    /// A unit on another process's state: sent when nobody waits on this cascade, else called. A dispatch nested in place
+    /// holds its outer dispatch's turn and may not call; a caller that runs a step on the callee's kernel and does not park
+    /// would wait on itself: each is refused, naming the edge (owner 2026-12-01).
+    fn crossing(&self, pool: &Arc<OwnerPool>, trait_name: &str, row: Option<&str>, owner: Option<usize>, parks: bool, frame_work: bool) -> Result<UnitOwner, KernelError> {
+        if !frame_work && !self.viewer_waits() {
+            return Ok(UnitOwner::Send(Arc::clone(pool), owner));
+        }
+        if self.nested_here() {
+            return Err(RuntimeKernel::refused_nested(trait_name, row, owner, self.owner_index, false));
+        }
+        if pool.inside_unit_of(owner) && !parks {
+            return Err(RuntimeKernel::refused_nested(trait_name, row, owner, self.owner_index, true));
+        }
+        Ok(UnitOwner::Call(Arc::clone(pool), owner))
+    }
+
+    /// The scheduler a dispatch with a viewer runs on, when this is the program's kernel and a pool serves it
+    /// (EXEC-CONC-10): the session this thread entered, else the viewer that asked for the program-session step it
+    /// runs. A viewer's whole dispatch runs there, its program-wide units holding the program's turn, so the program's
+    /// kernel never steps a session's instances and never waits on a session.
+    pub(crate) fn session_owner(&self) -> Option<Arc<RuntimeKernel>> {
+        if self.owner_index.is_some() {
+            return None;
+        }
+        let viewer = self.thread_session().or_else(|| self.thread_asker())?;
+        self.viewer_owner(&viewer)
+    }
+
+    /// The session kernel an entry of this thread's viewer runs on in place. A host's entry on a kernel with a Program
+    /// mailbox is that message's send; only an entry made while this thread answers a host ask runs in place.
+    pub(crate) fn session_entry_owner(&self) -> Option<Arc<RuntimeKernel>> {
+        let owner = self.session_owner()?;
+        let sent = self.entry_program().is_some() || (self.host_served_program().is_some() && crate::dispatch_trace::answer_dispatch_id().is_none());
+        (!sent).then_some(owner)
     }
 }
 

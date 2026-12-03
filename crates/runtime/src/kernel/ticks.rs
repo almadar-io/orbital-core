@@ -66,6 +66,189 @@ impl RuntimeKernel {
         covered
     }
 
+    pub fn pending_background_ticks(&self) -> Vec<(String, String)> {
+        self.turn_here().pending_background_ticks()
+    }
+
+    pub fn process_tick(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+    ) -> Result<ProcessEventResult, KernelError> {
+        self.turn_here().process_tick(trait_name, entity_id, tick_name)
+    }
+
+    pub(super) fn tick_context(
+        &self,
+        trait_def: &TraitDefinition,
+        current_state: &str,
+        entity_id: &str,
+        now: f64,
+    ) -> Result<(orbital_core_eval::evaluator::BindingContext, SharedEntity), Fault> {
+        self.turn_here().tick_context(trait_def, current_state, entity_id, now)
+    }
+
+    /// Whether a deadline tick's `at` names an instant at or before `now` (EXEC-TICK-9); null or a value that is no
+    /// instant leaves the row unarmed.
+    pub(super) fn instant_reached(
+        &self,
+        trait_name: &str,
+        tick_name: &str,
+        at: &SExpression,
+        ctx: &orbital_core_eval::evaluator::BindingContext,
+        now: f64,
+    ) -> bool {
+        self.instant_of(trait_name, tick_name, at, ctx).is_some_and(|due| due <= now)
+    }
+
+    /// The epoch milliseconds `at` names on this row, or `None` when it names no instant. An `at` that fails to
+    /// evaluate is reported and counted, never read as naming no instant.
+    pub(super) fn instant_of(
+        &self,
+        trait_name: &str,
+        tick_name: &str,
+        at: &SExpression,
+        ctx: &orbital_core_eval::evaluator::BindingContext,
+    ) -> Option<f64> {
+        match Evaluator::new().evaluate(at, ctx) {
+            Ok(Value::String(text)) => orbital_core_eval::evaluator::parse_iso(&text).map(|(ms, _)| ms as f64),
+            Ok(_) => None,
+            Err(error) => {
+                self.deadlines.note_instant_failed();
+                tracing::error!(
+                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                    trait_name = %trait_name, tick = %tick_name, error = %error,
+                    "a deadline tick's `at` failed to evaluate, so its row is not armed",
+                );
+                None
+            }
+        }
+    }
+
+    pub(super) fn process_tick_in_turn(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+    ) -> Result<ProcessEventResult, KernelError> {
+        self.turn_here().process_tick_in_turn(trait_name, entity_id, tick_name)
+    }
+
+    fn process_tick_admitted(&self, trait_name: &str, entity_id: Option<&str>, tick_name: &str) -> Result<ProcessEventResult, KernelError> {
+        self.turn_here().process_tick_admitted(trait_name, entity_id, tick_name)
+    }
+
+    pub(super) fn process_tick_in_dispatch(
+        &self,
+        trait_name: &str,
+        entity_id: &str,
+        state_entity: &str,
+        tick_name: &str,
+    ) -> Result<ProcessEventResult, Fault> {
+        self.turn_here().process_tick_in_dispatch(trait_name, entity_id, state_entity, tick_name)
+    }
+
+    fn process_tick_unmetered(
+        &self,
+        trait_name: &str,
+        entity_id: &str,
+        state_entity: &str,
+        tick_name: &str,
+    ) -> Result<ProcessEventResult, Fault> {
+        self.turn_here().process_tick_unmetered(trait_name, entity_id, state_entity, tick_name)
+    }
+
+    pub fn dispatch_tick(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<TickDispatch, KernelError> {
+        self.turn_here().dispatch_tick(orbital, trait_name, entity_id, tick_name, client_id)
+    }
+
+    pub fn dispatch_tick_unrepainted(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<TickDispatch, KernelError> {
+        self.turn_here().dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)
+    }
+
+    pub fn dispatch_tick_own(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<TickDispatch, KernelError> {
+        self.turn_here().dispatch_tick_own(trait_name, entity_id, tick_name, client_id)
+    }
+
+    fn dispatch_tick_own_uncontained(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<TickDispatch, KernelError> {
+        self.turn_here().dispatch_tick_own_uncontained(trait_name, entity_id, tick_name, client_id)
+    }
+
+    fn dispatch_tick_own_in_turn(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+    ) -> Result<TickDispatch, KernelError> {
+        self.turn_here().dispatch_tick_own_in_turn(trait_name, entity_id, tick_name, client_id)
+    }
+
+    pub fn dispatch_tick_emits(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+        outcome: &ProcessEventResult,
+    ) -> Result<Vec<TickEmit>, KernelError> {
+        self.turn_here().dispatch_tick_emits(orbital, trait_name, entity_id, tick_name, client_id, outcome)
+    }
+
+    fn dispatch_tick_emits_uncontained(
+        &self,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        client_id: Option<&str>,
+        outcome: &ProcessEventResult,
+    ) -> Result<Vec<TickEmit>, KernelError> {
+        self.turn_here().dispatch_tick_emits_uncontained(orbital, trait_name, entity_id, tick_name, client_id, outcome)
+    }
+
+    fn begin_tick_emit(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        tick_name: &str,
+        new_state: &str,
+        emitted: &str,
+        payload: &Value,
+    ) -> Result<TickEmitBegun, KernelError> {
+        self.turn_here().begin_tick_emit(trait_name, entity_id, tick_name, new_state, emitted, payload)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The `(trait, tick)` pairs a `[background]` tick that names its states (`appliesTo`) is waiting on: the
     /// trait's singleton instance is in one of them, so the tick will fire. A tick naming no state runs in every
     /// state and is never pending (EXEC-INBOUND awaited answer).
@@ -130,43 +313,6 @@ impl RuntimeKernel {
             ctx.set_entity_shared(entity_data.clone());
         }
         Ok((ctx, entity_data))
-    }
-
-    /// Whether a deadline tick's `at` names an instant at or before `now` (EXEC-TICK-9); null or a value that is no
-    /// instant leaves the row unarmed.
-    pub(super) fn instant_reached(
-        &self,
-        trait_name: &str,
-        tick_name: &str,
-        at: &SExpression,
-        ctx: &orbital_core_eval::evaluator::BindingContext,
-        now: f64,
-    ) -> bool {
-        self.instant_of(trait_name, tick_name, at, ctx).is_some_and(|due| due <= now)
-    }
-
-    /// The epoch milliseconds `at` names on this row, or `None` when it names no instant. An `at` that fails to
-    /// evaluate is reported and counted, never read as naming no instant.
-    pub(super) fn instant_of(
-        &self,
-        trait_name: &str,
-        tick_name: &str,
-        at: &SExpression,
-        ctx: &orbital_core_eval::evaluator::BindingContext,
-    ) -> Option<f64> {
-        match Evaluator::new().evaluate(at, ctx) {
-            Ok(Value::String(text)) => orbital_core_eval::evaluator::parse_iso(&text).map(|(ms, _)| ms as f64),
-            Ok(_) => None,
-            Err(error) => {
-                self.deadlines.note_instant_failed();
-                tracing::error!(
-                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-                    trait_name = %trait_name, tick = %tick_name, error = %error,
-                    "a deadline tick's `at` failed to evaluate, so its row is not armed",
-                );
-                None
-            }
-        }
     }
 
     pub(super) fn process_tick_in_turn(

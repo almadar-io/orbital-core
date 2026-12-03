@@ -16,7 +16,7 @@ pub(crate) use super::viewer_scope::RunContext;
 pub type ThreadEntry = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
 
 /// What starts a dispatch: everything it reads is its own, so any thread may run it.
-pub type DispatchStart = Box<dyn FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
+pub type DispatchStart = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
 
 /// A dispatch a host begins for a viewer, as a message carries it.
 pub struct ViewerDispatch {

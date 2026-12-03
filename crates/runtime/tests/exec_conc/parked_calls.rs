@@ -238,7 +238,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     std::thread::spawn(move || {
         let _viewer = kernel.enter_session(&viewer);
         let program = Arc::clone(&kernel);
-        let start = Box::new(move || program.start_dispatch(trait_name, None, event, Value::Null, None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch(trait_name, None, event, Value::Null, None, None));
         let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -452,7 +452,7 @@ fn control_an_unserved_kernel_answers_a_viewers_dispatch_back_and_parks_nothing(
     let kernel = Arc::new(crate::support::TestKernel::server().register(store_program()));
     let _viewer = kernel.enter_session("tab-u");
     let program = Arc::clone(&kernel);
-    let start = Box::new(move || program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
+    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
     assert!(kernel.send_viewer_dispatch(ViewerDispatch::new(Some("tab-u".to_string()), None, None, start)).is_err(), "an unserved kernel sent a viewer's dispatch to an owner");
     assert_eq!(table(&kernel, "parkedCalls"), 0);
 }
@@ -587,7 +587,7 @@ fn begin_call(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, bo
     std::thread::spawn(move || {
         let _viewer = kernel.enter_session(&viewer);
         let program = Arc::clone(&kernel);
-        let start = Box::new(move || program.start_dispatch("View", None, event, payload(body), None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("View", None, event, payload(body), None, None));
         let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -1999,7 +1999,7 @@ fn begin_on_row(kernel: &Arc<RuntimeKernel>, row: &str, event: &'static str) -> 
     let (kernel, row) = (Arc::clone(kernel), row.to_string());
     std::thread::spawn(move || {
         let (program, target) = (Arc::clone(&kernel), row.clone());
-        let start = Box::new(move || program.start_dispatch("Line", Some(&target), event, payload(json!({ "key": target })), None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Line", Some(&target), event, payload(json!({ "key": target })), None, None));
         let begun = match kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", &row)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -2082,7 +2082,7 @@ fn control_an_unserved_kernel_answers_a_keyed_dispatch_back() {
     let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
     kernel.register_schema(owner_store_program()).unwrap();
     let program = Arc::clone(&kernel);
-    let start = Box::new(move || program.start_dispatch("Line", Some("u"), "TOUCH", payload(json!({ "key": "u" })), None, None));
+    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Line", Some("u"), "TOUCH", payload(json!({ "key": "u" })), None, None));
     assert!(kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", "u")).is_err());
 }
 
@@ -2111,7 +2111,7 @@ fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_befo
                 if let Some(kernel) = program.upgrade() {
                     let _viewer = kernel.enter_session("dl");
                     let touch = Arc::clone(&kernel);
-                    let start = Box::new(move || touch.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
+                    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| touch.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
                     let ran = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some("dl".to_string()), None, None, start)) {
                         Ok(reply) => reply.wait().map(|_| ()).map_err(|error| error.to_string()),
                         Err(_) => Err("answered back to run in place".to_string()),

@@ -21,6 +21,60 @@ impl Deadlines {
 }
 
 impl RuntimeKernel {
+    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
+        self.turn_here().rearm_deadlines(outcomes)
+    }
+
+    fn row_deadline(
+        &self,
+        def: &TraitDefinition,
+        tick: &orbital_core_base::schema::types::TickDefinition,
+        state_entity: &str,
+        entity_id: &str,
+        now: f64,
+    ) -> Option<f64> {
+        self.turn_here().row_deadline(def, tick, state_entity, entity_id, now)
+    }
+
+    pub(super) fn fired_rows(&self) -> usize {
+        self.records.fired_rows()
+    }
+
+    pub(super) fn failed_instants(&self) -> usize {
+        self.deadlines.instants_failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn armed_rows(&self) -> usize {
+        self.records.armed_rows()
+    }
+
+    /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
+    /// instant, and a step re-arms it only for another instant.
+    /// Answers the rows taken, each with the session that owns it, in row order.
+    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> Vec<ArmedRow> {
+        let mut taken: Vec<ArmedRow> = self
+            .records
+            .take_due_deadlines(trait_name, tick_name, self.clock_now())
+            .into_iter()
+            .map(|(session, (state_entity, entity_id))| (session.viewer_arc().cloned(), state_entity, entity_id))
+            .collect();
+        taken.sort();
+        taken
+    }
+
+    /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it
+    /// runs an interval tick that is due, and the tick steps only its due rows.
+    pub fn due_deadline_ticks(&self) -> Vec<(String, String)> {
+        self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
+    }
+
+    /// The earliest instant any armed row is due, epoch milliseconds: how long a host's tick driver may sleep.
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        self.records.next_deadline()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait, each in the session
     /// that owns the row: the session this dispatch stepped in, or the program session for a program-wide trait.
     pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
@@ -86,42 +140,5 @@ impl RuntimeKernel {
             (Some(entered), Some(at)) => Some(entered.max(at)),
             (one, other) => one.or(other),
         }
-    }
-
-    pub(super) fn fired_rows(&self) -> usize {
-        self.records.fired_rows()
-    }
-
-    pub(super) fn failed_instants(&self) -> usize {
-        self.deadlines.instants_failed.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(super) fn armed_rows(&self) -> usize {
-        self.records.armed_rows()
-    }
-
-    /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
-    /// instant, and a step re-arms it only for another instant.
-    /// Answers the rows taken, each with the session that owns it, in row order.
-    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str) -> Vec<ArmedRow> {
-        let mut taken: Vec<ArmedRow> = self
-            .records
-            .take_due_deadlines(trait_name, tick_name, self.clock_now())
-            .into_iter()
-            .map(|(session, (state_entity, entity_id))| (session.viewer_arc().cloned(), state_entity, entity_id))
-            .collect();
-        taken.sort();
-        taken
-    }
-
-    /// The deadline ticks with a row whose instant has come, by the kernel's clock: a host's tick pass runs each as it
-    /// runs an interval tick that is due, and the tick steps only its due rows.
-    pub fn due_deadline_ticks(&self) -> Vec<(String, String)> {
-        self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
-    }
-
-    /// The earliest instant any armed row is due, epoch milliseconds: how long a host's tick driver may sleep.
-    pub fn next_deadline_ms(&self) -> Option<f64> {
-        self.records.next_deadline()
     }
 }

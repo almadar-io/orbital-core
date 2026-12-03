@@ -236,7 +236,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: s
     std::thread::spawn(move || {
         let _viewer = kernel.enter_session(&viewer);
         let program = Arc::clone(&kernel);
-        let start = Box::new(move || program.start_dispatch("View", None, event, payload(body), None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("View", None, event, payload(body), None, None));
         let begun = match kernel.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),

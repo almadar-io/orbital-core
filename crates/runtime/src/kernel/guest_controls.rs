@@ -36,6 +36,18 @@ fn guest_view_painting(value: &Value, painter: &str) -> Option<(String, String)>
 }
 
 impl RuntimeKernel {
+    pub(super) fn guest_control_delivery(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event: &str,
+        payload: &Value,
+    ) -> Option<(String, Value)> {
+        self.turn_here().guest_control_delivery(trait_name, entity_id, event, payload)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The `deliver` event and payload a guest click `<Painter>.<EVENT>` becomes on `trait_name`, when a `guest-view`
     /// the trait shows holds a paint of `Painter`. An event naming no painter is the trait's own.
     pub(super) fn guest_control_delivery(

@@ -772,7 +772,7 @@ fn dispatch_served(
     let program = Arc::clone(guest);
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
-        Box::new(move || program.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+        Box::new(move |_| program.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
     let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, None, start);
     if let Some(row) = row {
         dispatch = dispatch.addressed_to(trait_name, row);
@@ -1594,6 +1594,309 @@ impl GuestSpec {
 }
 
 impl RuntimeKernel {
+    fn guest(&self, handle: &Value, op: &str) -> Result<GuestSession, AgentPortFailure> {
+        self.turn_here().guest(handle, op)
+    }
+
+    fn may_spawn_guest(&self, op: &str) -> Result<OsGrants, AgentPortFailure> {
+        self.turn_here().may_spawn_guest(op)
+    }
+
+    /// A copy of `value` for the guest `session`: data is rebuilt, an Arena handed over at `program/open` becomes the
+    /// guest's handle for it, and any other sealed value (or a lambda) is refused.
+    fn copy_into(&self, session: &GuestSession, value: &Value) -> Result<Value, AgentPortFailure> {
+        match value {
+            Value::Sealed(_) if value.is_sealed_as("Arena") => value
+                .get("id")
+                .and_then(Value::as_int)
+                .and_then(|id| session.arenas.iter().find(|(held, _)| *held == id))
+                .map(|(_, handle)| handle.clone())
+                .ok_or_else(|| {
+                    guest_refusal(
+                        orbital_core_base::os::OsErrorKind::Invalid,
+                        "program/dispatch: an Arena crosses to a guest only when program/open handed it over in `arenas`",
+                    )
+                }),
+            Value::Sealed(_) | Value::Lambda(_) => Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Invalid,
+                format!("program/dispatch: a {} cannot cross to a guest; only data and handed-over arenas can", value.type_name()),
+            )),
+            Value::Array(items) => items
+                .iter()
+                .map(|item| self.copy_into(session, item))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::array),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(key, item)| Ok((key.clone(), self.copy_into(session, item)?)))
+                .collect::<Result<ValueMap, AgentPortFailure>>()
+                .map(Value::object),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn stamp_guest(&self, guest: &RuntimeKernel, hosted: bool) -> Option<super::dispatch_scope::DispatchStamp> {
+        self.turn_here().stamp_guest(guest, hosted)
+    }
+
+    pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        self.turn_here().open_guest(args)
+    }
+
+    fn open_client_guest(&self, program: &Value, options: Option<&ValueMap>) -> Result<Value, AgentPortFailure> {
+        self.turn_here().open_client_guest(program, options)
+    }
+
+    /// `program/dispatch` into a client-role guest: `"Trait.EVENT" payload` runs as the browser host's dispatch and
+    /// `"" payload { mount, route? }` as its mount batch. Either answers `{ states, outcomes, legs, awaiting }`: every
+    /// trait's state, the steps that ran, and each request the host is posted, in order, as `{ kind, orbital, request }`:
+    /// `leg` or the `stateful` leg as `HostTopology::dispatch_legs` selects them (a leg the topology does not keep shaped
+    /// by `EmbeddedKernel::stateful_leg`), a mount's legs as `HostTopology::mount_legs` selects them after the legs of the
+    /// browser's own route `$MOUNT`, then each `hop` (EXEC-DIST-2, EXEC-SEED-7). `awaitingInit` is the `_awaitingInit` the
+    /// legs carry, and a dispatch's `seedRow` the row its seed held before it ran.
+    #[cfg(feature = "std")]
+    fn dispatch_client_guest(&self, session: &GuestSession, client: &ClientGuest, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        use crate::client::bridge::HostTopology;
+        let topology = if client.holds { HostTopology::HoldsCircuitState } else { HostTopology::CarriesCircuitState };
+        let embedded = &client.embedded;
+        let option = |name: &str| match args.get(2) {
+            Some(Value::Object(options)) => options.get(name).filter(|v| !matches!(v, Value::Null)).cloned(),
+            _ => None,
+        };
+        let leg = |kind: &str, orbital: &str, request: &crate::effects::response::EventRequest| {
+            Value::object(ValueMap::from_iter([
+                ("kind".into(), Value::string(kind)),
+                ("orbital".into(), Value::string(orbital)),
+                ("request".into(), serde_json::to_value(request).map(json_value).unwrap_or(Value::Null)),
+            ]))
+        };
+        let planned = |wire: &crate::embed::wire::DispatchWire| -> (Vec<Value>, Vec<Value>) {
+            let kind = if wire.server_legs.is_empty() { "stateful" } else { "leg" };
+            let plan = topology.dispatch_legs(wire);
+            let legs = plan
+                .legs
+                .into_iter()
+                .map(|posted| {
+                    let request = if posted.keeps_state { posted.leg } else { embedded.stateful_leg(posted.leg) };
+                    leg(kind, &posted.orbital, &request)
+                })
+                .collect();
+            let awaiting = plan.awaiting.iter().map(|a| serde_json::to_value(a).map(json_value).unwrap_or(Value::Null)).collect();
+            (legs, awaiting)
+        };
+        let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
+        let payload = self.copy_into(session, &given)?;
+        let kernel = embedded.kernel();
+        let (mut answer, legs, awaiting) = match args.first() {
+            Some(Value::String(address)) if address.is_empty() => {
+                let mount = option("mount").ok_or_else(|| failure("program/dispatch: a client-role guest's \"\" dispatch is a mount: name `mount`, a list of { trait, event }"))?;
+                let seeds: Vec<MountSeed> = from_json_value(&value_to_json(&mount))
+                    .map_err(|e| failure(format!("program/dispatch: `mount` is a list of {{ trait, event }}: {e}")))?;
+                let route = match option("route") {
+                    None => None,
+                    Some(Value::String(route)) => Some(route.to_string()),
+                    Some(_) => return Err(failure("program/dispatch: `route` is a path string")),
+                };
+                let wire = embedded
+                    .dispatch_route_mount(route.as_deref(), &seeds, None, payload)
+                    .map_err(|e| failure(format!("program/dispatch: {e}")))?;
+                if let Some(failed) = &wire.failed {
+                    return Err(failure(format!("program/dispatch: the mount's seed {}.{} failed: {}", failed.trait_name, failed.event, failed.message)));
+                }
+                let outcomes = wire
+                    .announced
+                    .iter()
+                    .chain(wire.seeds.iter())
+                    .flat_map(|dispatched| dispatched.response.transitions.iter().flatten())
+                    .map(|hop| {
+                        Value::object(ValueMap::from_iter([
+                            ("trait".into(), Value::string(hop.trait_name.as_str())),
+                            ("event".into(), Value::string(hop.event.as_str())),
+                            ("from".into(), Value::string(hop.from.as_str())),
+                            ("to".into(), Value::string(hop.to.as_str())),
+                            ("fired".into(), Value::Bool(true)),
+                        ]))
+                    })
+                    .collect::<Vec<Value>>();
+                let (mut legs, mut awaiting) = match &wire.announced {
+                    Some(announced) => planned(announced),
+                    None => (Vec::new(), Vec::new()),
+                };
+                for group in topology.mount_legs(wire.legs.clone(), wire.stateful_legs.clone()) {
+                    awaiting.extend(group.awaiting.iter().map(|a| serde_json::to_value(a).map(json_value).unwrap_or(Value::Null)));
+                    legs.push(leg("leg", &group.orbital, &group.leg));
+                }
+                for hop in &wire.hops {
+                    legs.push(leg("hop", &hop.orbital, &hop.leg));
+                }
+                let answer = Value::object(ValueMap::from_iter([("outcomes".into(), Value::array(outcomes))]));
+                (answer, legs, awaiting)
+            }
+            Some(Value::String(address)) => {
+                let parts: Vec<&str> = address.as_str().split('.').collect();
+                let (trait_name, event) = match parts.as_slice() {
+                    [_, trait_name, event] | [trait_name, event] => (trait_name.to_string(), event.to_string()),
+                    _ => return Err(failure(format!("program/dispatch: a client-role guest's address is `Trait.EVENT`, not '{}'", address.as_str()))),
+                };
+                let orbital = embedded.owning_orbital(&trait_name).map_err(|e| failure(format!("program/dispatch: {e}")))?;
+                let seed_row = kernel.snapshot_trait(&trait_name, None).entity;
+                let dispatch = kernel
+                    .dispatch_with_server_leg(&orbital, &trait_name, None, &event, payload, Some(embedded.client_id()))
+                    .map_err(|e| failure(format!("program/dispatch: {e}")))?;
+                let ran = dispatch.outcomes.clone();
+                let wire = embedded.unflown_wire(&orbital, dispatch).map_err(|e| failure(format!("program/dispatch: {e}")))?;
+                let (legs, awaiting) = planned(&wire);
+                let orbitals = painter_orbitals(kernel, &ran);
+                let embeds = session.route.read().embedded.clone();
+                let mut answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &trait_name, &event, None, &[]);
+                if let Value::Object(fields) = &mut answer {
+                    fields.insert("seedRow".into(), seed_row);
+                }
+                (answer, legs, awaiting)
+            }
+            _ => return Err(failure("program/dispatch: a client-role guest's address is `Trait.EVENT`, or \"\" for a mount")),
+        };
+        if let Value::Object(fields) = &mut answer {
+            fields.insert("states".into(), client_states(kernel));
+            fields.insert("legs".into(), Value::array(legs));
+            fields.insert("awaiting".into(), Value::array(awaiting));
+            fields.insert("awaitingInit".into(), kernel.awaiting_init_value());
+        }
+        Ok(answer)
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn dispatch_client_guest(&self, _: &GuestSession, _: &ClientGuest, _: &[Value]) -> Result<Value, AgentPortFailure> {
+        Err(failure("program/dispatch: a client-role guest plans legs for a host topology, and this build carries no client host"))
+    }
+
+    pub(super) fn lazy_guest_page(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        self.turn_here().lazy_guest_page(args)
+    }
+
+    pub(super) fn navigate_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        self.turn_here().navigate_guest(args)
+    }
+
+    /// The kernel the open guest `handle` runs on, for a host or test that sends it messages of its own.
+    pub fn guest_kernel(&self, handle: &str) -> Option<Arc<RuntimeKernel>> {
+        self.guests.read().get(handle).map(|session| Arc::clone(&session.kernel))
+    }
+
+    pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
+        self.turn_here().guest_tick_pass(handle)
+    }
+
+    pub(super) fn close_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        self.turn_here().close_guest(args)
+    }
+
+    pub(super) fn dispatch_guest(
+        &self,
+        args: &[Value],
+        handle: &Value,
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().dispatch_guest(args, handle)
+    }
+
+    fn plain_leg(&self, session: &GuestSession, args: &[Value], options: &ValueMap) -> Result<Value, AgentPortFailure> {
+        self.turn_here().plain_leg(session, args, options)
+    }
+
+    fn answer_guest_ask(
+        &self,
+        session: &GuestSession,
+        handle: &Value,
+        form: &ValueMap,
+        args: &[Value],
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().answer_guest_ask(session, handle, form, args)
+    }
+
+    fn run_in_guest(
+        &self,
+        session: &GuestSession,
+        handle: &Value,
+        targets: Vec<String>,
+        event: &str,
+        payload: Value,
+        row: Option<String>,
+        leg: Option<Value>,
+        args: &[Value],
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().run_in_guest(session, handle, targets, event, payload, row, leg, args)
+    }
+
+    pub(super) fn tick_guest(&self, args: &[Value], handle: &Value) -> Result<Value, AgentPortFailure> {
+        self.turn_here().tick_guest(args, handle)
+    }
+
+    fn traits_handling(&self, event: &str) -> Vec<String> {
+        self.turn_here().traits_handling(event)
+    }
+
+    pub(super) fn mounted_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
+        self.turn_here().mounted_of_guest(handle)
+    }
+
+    pub(super) fn program_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
+        self.turn_here().program_of_guest(handle)
+    }
+
+    pub(super) fn inputs_of_guest(
+        &self,
+        args: &[Value],
+        handle: &Value,
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().inputs_of_guest(args, handle)
+    }
+
+    /// The opener may read this guest's declared values, and the guest has a host to read them from.
+    fn declared_reader<'a>(
+        &self,
+        session: &'a GuestSession,
+    ) -> Result<&'a Arc<dyn super::guest_hosting::GuestHost>, AgentPortFailure> {
+        let held = self.may_spawn_guest("program/inputs")?;
+        if !held.kernel_allows(KernelKind::Declared, None) {
+            return Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Denied,
+                "program/inputs: reading a guest's environment, credentials or denials needs the grant kernel: { guest: [declared] }".to_string(),
+            ));
+        }
+        session
+            .host
+            .as_ref()
+            .ok_or_else(|| failure("program/inputs: this guest has no host to hold them"))
+    }
+
+    fn with_guest_credentials(
+        &self,
+        answer: Value,
+        session: &GuestSession,
+        asked: &Value,
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().with_guest_credentials(answer, session, asked)
+    }
+
+    fn with_guest_denials(
+        &self,
+        answer: Value,
+        session: &GuestSession,
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().with_guest_denials(answer, session)
+    }
+
+    fn with_guest_environment(
+        &self,
+        answer: Value,
+        session: &GuestSession,
+        asked: &Value,
+    ) -> Result<Value, AgentPortFailure> {
+        self.turn_here().with_guest_environment(answer, session, asked)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The guest `handle` names, or the failure naming it.
     fn guest(&self, handle: &Value, op: &str) -> Result<GuestSession, AgentPortFailure> {
         let Value::String(name) = handle else {
@@ -1644,39 +1947,6 @@ impl RuntimeKernel {
         Ok(held)
     }
 
-    /// A copy of `value` for the guest `session`: data is rebuilt, an Arena handed over at `program/open` becomes the
-    /// guest's handle for it, and any other sealed value (or a lambda) is refused.
-    fn copy_into(&self, session: &GuestSession, value: &Value) -> Result<Value, AgentPortFailure> {
-        match value {
-            Value::Sealed(_) if value.is_sealed_as("Arena") => value
-                .get("id")
-                .and_then(Value::as_int)
-                .and_then(|id| session.arenas.iter().find(|(held, _)| *held == id))
-                .map(|(_, handle)| handle.clone())
-                .ok_or_else(|| {
-                    guest_refusal(
-                        orbital_core_base::os::OsErrorKind::Invalid,
-                        "program/dispatch: an Arena crosses to a guest only when program/open handed it over in `arenas`",
-                    )
-                }),
-            Value::Sealed(_) | Value::Lambda(_) => Err(guest_refusal(
-                orbital_core_base::os::OsErrorKind::Invalid,
-                format!("program/dispatch: a {} cannot cross to a guest; only data and handed-over arenas can", value.type_name()),
-            )),
-            Value::Array(items) => items
-                .iter()
-                .map(|item| self.copy_into(session, item))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::array),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(key, item)| Ok((key.clone(), self.copy_into(session, item)?)))
-                .collect::<Result<ValueMap, AgentPortFailure>>()
-                .map(Value::object),
-            other => Ok(other.clone()),
-        }
-    }
-
     /// `program/open program options`: register the program in a guest kernel, mount its boot traits and its routed page and answer
     /// `{ guest, states, rendered, emitted, outcomes }`.
     /// A guest with no host of its own has no clock of its own: its work runs on the asking step's stamp (EXEC-CONC-7).
@@ -1685,7 +1955,7 @@ impl RuntimeKernel {
             return None;
         }
         let now = (*self.scratch().dispatch_now.read())?;
-        Some(guest.hold_stamp(now))
+        Some(self.on(&guest).hold_stamp(now))
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
@@ -2200,129 +2470,6 @@ impl RuntimeKernel {
         Ok(answer)
     }
 
-    /// `program/dispatch` into a client-role guest: `"Trait.EVENT" payload` runs as the browser host's dispatch and
-    /// `"" payload { mount, route? }` as its mount batch. Either answers `{ states, outcomes, legs, awaiting }`: every
-    /// trait's state, the steps that ran, and each request the host is posted, in order, as `{ kind, orbital, request }`:
-    /// `leg` or the `stateful` leg as `HostTopology::dispatch_legs` selects them (a leg the topology does not keep shaped
-    /// by `EmbeddedKernel::stateful_leg`), a mount's legs as `HostTopology::mount_legs` selects them after the legs of the
-    /// browser's own route `$MOUNT`, then each `hop` (EXEC-DIST-2, EXEC-SEED-7). `awaitingInit` is the `_awaitingInit` the
-    /// legs carry, and a dispatch's `seedRow` the row its seed held before it ran.
-    #[cfg(feature = "std")]
-    fn dispatch_client_guest(&self, session: &GuestSession, client: &ClientGuest, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        use crate::client::bridge::HostTopology;
-        let topology = if client.holds { HostTopology::HoldsCircuitState } else { HostTopology::CarriesCircuitState };
-        let embedded = &client.embedded;
-        let option = |name: &str| match args.get(2) {
-            Some(Value::Object(options)) => options.get(name).filter(|v| !matches!(v, Value::Null)).cloned(),
-            _ => None,
-        };
-        let leg = |kind: &str, orbital: &str, request: &crate::effects::response::EventRequest| {
-            Value::object(ValueMap::from_iter([
-                ("kind".into(), Value::string(kind)),
-                ("orbital".into(), Value::string(orbital)),
-                ("request".into(), serde_json::to_value(request).map(json_value).unwrap_or(Value::Null)),
-            ]))
-        };
-        let planned = |wire: &crate::embed::wire::DispatchWire| -> (Vec<Value>, Vec<Value>) {
-            let kind = if wire.server_legs.is_empty() { "stateful" } else { "leg" };
-            let plan = topology.dispatch_legs(wire);
-            let legs = plan
-                .legs
-                .into_iter()
-                .map(|posted| {
-                    let request = if posted.keeps_state { posted.leg } else { embedded.stateful_leg(posted.leg) };
-                    leg(kind, &posted.orbital, &request)
-                })
-                .collect();
-            let awaiting = plan.awaiting.iter().map(|a| serde_json::to_value(a).map(json_value).unwrap_or(Value::Null)).collect();
-            (legs, awaiting)
-        };
-        let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
-        let payload = self.copy_into(session, &given)?;
-        let kernel = embedded.kernel();
-        let (mut answer, legs, awaiting) = match args.first() {
-            Some(Value::String(address)) if address.is_empty() => {
-                let mount = option("mount").ok_or_else(|| failure("program/dispatch: a client-role guest's \"\" dispatch is a mount: name `mount`, a list of { trait, event }"))?;
-                let seeds: Vec<MountSeed> = from_json_value(&value_to_json(&mount))
-                    .map_err(|e| failure(format!("program/dispatch: `mount` is a list of {{ trait, event }}: {e}")))?;
-                let route = match option("route") {
-                    None => None,
-                    Some(Value::String(route)) => Some(route.to_string()),
-                    Some(_) => return Err(failure("program/dispatch: `route` is a path string")),
-                };
-                let wire = embedded
-                    .dispatch_route_mount(route.as_deref(), &seeds, None, payload)
-                    .map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                if let Some(failed) = &wire.failed {
-                    return Err(failure(format!("program/dispatch: the mount's seed {}.{} failed: {}", failed.trait_name, failed.event, failed.message)));
-                }
-                let outcomes = wire
-                    .announced
-                    .iter()
-                    .chain(wire.seeds.iter())
-                    .flat_map(|dispatched| dispatched.response.transitions.iter().flatten())
-                    .map(|hop| {
-                        Value::object(ValueMap::from_iter([
-                            ("trait".into(), Value::string(hop.trait_name.as_str())),
-                            ("event".into(), Value::string(hop.event.as_str())),
-                            ("from".into(), Value::string(hop.from.as_str())),
-                            ("to".into(), Value::string(hop.to.as_str())),
-                            ("fired".into(), Value::Bool(true)),
-                        ]))
-                    })
-                    .collect::<Vec<Value>>();
-                let (mut legs, mut awaiting) = match &wire.announced {
-                    Some(announced) => planned(announced),
-                    None => (Vec::new(), Vec::new()),
-                };
-                for group in topology.mount_legs(wire.legs.clone(), wire.stateful_legs.clone()) {
-                    awaiting.extend(group.awaiting.iter().map(|a| serde_json::to_value(a).map(json_value).unwrap_or(Value::Null)));
-                    legs.push(leg("leg", &group.orbital, &group.leg));
-                }
-                for hop in &wire.hops {
-                    legs.push(leg("hop", &hop.orbital, &hop.leg));
-                }
-                let answer = Value::object(ValueMap::from_iter([("outcomes".into(), Value::array(outcomes))]));
-                (answer, legs, awaiting)
-            }
-            Some(Value::String(address)) => {
-                let parts: Vec<&str> = address.as_str().split('.').collect();
-                let (trait_name, event) = match parts.as_slice() {
-                    [_, trait_name, event] | [trait_name, event] => (trait_name.to_string(), event.to_string()),
-                    _ => return Err(failure(format!("program/dispatch: a client-role guest's address is `Trait.EVENT`, not '{}'", address.as_str()))),
-                };
-                let orbital = embedded.owning_orbital(&trait_name).map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                let seed_row = kernel.snapshot_trait(&trait_name, None).entity;
-                let dispatch = kernel
-                    .dispatch_with_server_leg(&orbital, &trait_name, None, &event, payload, Some(embedded.client_id()))
-                    .map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                let ran = dispatch.outcomes.clone();
-                let wire = embedded.unflown_wire(&orbital, dispatch).map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                let (legs, awaiting) = planned(&wire);
-                let orbitals = painter_orbitals(kernel, &ran);
-                let embeds = session.route.read().embedded.clone();
-                let mut answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &trait_name, &event, None, &[]);
-                if let Value::Object(fields) = &mut answer {
-                    fields.insert("seedRow".into(), seed_row);
-                }
-                (answer, legs, awaiting)
-            }
-            _ => return Err(failure("program/dispatch: a client-role guest's address is `Trait.EVENT`, or \"\" for a mount")),
-        };
-        if let Value::Object(fields) = &mut answer {
-            fields.insert("states".into(), client_states(kernel));
-            fields.insert("legs".into(), Value::array(legs));
-            fields.insert("awaiting".into(), Value::array(awaiting));
-            fields.insert("awaitingInit".into(), kernel.awaiting_init_value());
-        }
-        Ok(answer)
-    }
-
-    #[cfg(not(feature = "std"))]
-    fn dispatch_client_guest(&self, _: &GuestSession, _: &ClientGuest, _: &[Value]) -> Result<Value, AgentPortFailure> {
-        Err(failure("program/dispatch: a client-role guest plans legs for a host topology, and this build carries no client host"))
-    }
-
     /// `program/lazy { guest, file }`: the client program of the lazy program the split guest carries under `file`, for
     /// its viewer's kernel to load when a route first needs it (EXEC-CONC-7, EXEC-LOAD-2).
     pub(super) fn lazy_guest_page(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
@@ -2390,7 +2537,7 @@ impl RuntimeKernel {
         if remount {
             // A remount enters the page afresh: each of its mounted traits starts again from its initial state with no
             // frame, so its lifecycle event is the one it handles there.
-            let traits = guest
+            let traits = self.on(&guest)
                 .page_circuit(None, Some(route.as_str()))
                 .map_err(|e| failure(format!("program/navigate: {e}")))?
                 .traits;
@@ -2410,7 +2557,7 @@ impl RuntimeKernel {
                             .map(|s| s.name.clone())
                     });
                 if let Some(state) = initial {
-                    guest.restore_trait(
+                    self.on(&guest).restore_trait(
                         name,
                         None,
                         super::TraitSnapshot {
@@ -2501,11 +2648,6 @@ impl RuntimeKernel {
         Ok(answer)
     }
 
-    /// The kernel the open guest `handle` runs on, for a host or test that sends it messages of its own.
-    pub fn guest_kernel(&self, handle: &str) -> Option<Arc<RuntimeKernel>> {
-        self.guests.read().get(handle).map(|session| Arc::clone(&session.kernel))
-    }
-
     /// `program/live { kind: "guest", guest }`, polled by the host's stream: one tick pass of the hosted guest `handle`,
     /// with what its deferred completions moved, painted and emitted since the last pass (EXEC-DIST-14, EXEC-CONC-7). A guest without a host of its own has no clock to tick on and is refused.
     pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
@@ -2538,7 +2680,7 @@ impl RuntimeKernel {
         let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
         // A tick that changed a field an earlier paint reads repaints it: the guest stands in for the browser
         // (EXEC-ENDPOINT-3a), so its kernel resolves those paints (owner 2026-11-12, G-ORBITAL-CORE-148).
-        let rerenders = session.kernel.rerender_stale();
+        let rerenders = self.on(&session.kernel).rerender_stale();
         let mut answer = guest_answer(
             &session.kernel,
             &orbitals,
@@ -2656,7 +2798,7 @@ impl RuntimeKernel {
         let (targets, event): (Vec<String>, &str) = match parts.as_slice() {
             [_, trait_name, event] | [trait_name, event] => (vec![trait_name.to_string()], *event),
             // A bare event goes to every guest trait whose current state handles it, as a bridged event did.
-            [event] => (guest.traits_handling(event), *event),
+            [event] => (self.on(&guest).traits_handling(event), *event),
             _ => {
                 return Err(failure(format!(
                     "program/dispatch: '{}' is not `Orbital.Trait.EVENT`, `Trait.EVENT` or `EVENT`",
@@ -2694,7 +2836,7 @@ impl RuntimeKernel {
                 let parts: Vec<&str> = address.as_str().split('.').collect();
                 let (targets, event): (Vec<String>, &str) = match parts.as_slice() {
                     [_, trait_name, event] | [trait_name, event] => (vec![trait_name.to_string()], *event),
-                    [event] => (session.kernel.traits_handling(event), *event),
+                    [event] => (self.on(&session.kernel).traits_handling(event), *event),
                     _ => return Err(failure(format!("program/dispatch: '{}' is not `Orbital.Trait.EVENT`, `Trait.EVENT` or `EVENT`", address.as_str()))),
                 };
                 let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
@@ -2869,7 +3011,7 @@ impl RuntimeKernel {
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
                 None => {
                     guest.take_key_refusal();
-                    guest.dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
+                    self.on(&guest).dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
                         error: format!("program/dispatch: {e}"),
                         errors: guest.take_key_refusal().into_iter().collect(),
                     })?
@@ -2939,7 +3081,7 @@ impl RuntimeKernel {
                 .into_iter()
                 .map(|row| Value::string(row.entity_id.unwrap_or_default()))
                 .collect::<Vec<_>>();
-            let done = ticked(guest.start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
+            let done = ticked(self.on(&guest).start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -2963,7 +3105,7 @@ impl RuntimeKernel {
                         Some(armed) => guest.enter_session(armed),
                         None => guest.enter_program_session(),
                     };
-                    ticked(guest.start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
+                    ticked(self.on(&guest).start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));
@@ -3020,7 +3162,7 @@ impl RuntimeKernel {
     /// page its route mount opened (EXEC-DIST-15).
     pub(super) fn mounted_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
         let guest = self.guest(handle, "program/self")?.kernel;
-        guest.mounted_tree().map_err(AgentPortFailure::plain)
+        self.on(&guest).mounted_tree().map_err(AgentPortFailure::plain)
     }
 
     /// `program/self { guest }`: the program the guest was opened from, as its kernel registered it, so an opener reads
@@ -3079,7 +3221,7 @@ impl RuntimeKernel {
         )?;
         let mut answer = {
             let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
-            guest.with_runtime_reads(reflection, &own)?
+            self.on(&guest).with_runtime_reads(reflection, &own)?
         };
         if let Some(asked) = environment {
             answer = self.with_guest_environment(answer, &session, &asked)?;
@@ -3098,24 +3240,6 @@ impl RuntimeKernel {
             Some(_) => return Err(failure("program/inputs: `schedule` is true or false")),
         }
         Ok(answer)
-    }
-
-    /// The opener may read this guest's declared values, and the guest has a host to read them from.
-    fn declared_reader<'a>(
-        &self,
-        session: &'a GuestSession,
-    ) -> Result<&'a Arc<dyn super::guest_hosting::GuestHost>, AgentPortFailure> {
-        let held = self.may_spawn_guest("program/inputs")?;
-        if !held.kernel_allows(KernelKind::Declared, None) {
-            return Err(guest_refusal(
-                orbital_core_base::os::OsErrorKind::Denied,
-                "program/inputs: reading a guest's environment, credentials or denials needs the grant kernel: { guest: [declared] }".to_string(),
-            ));
-        }
-        session
-            .host
-            .as_ref()
-            .ok_or_else(|| failure("program/inputs: this guest has no host to hold them"))
     }
 
     /// `answer` with the credentials the guest's program names: each masked, or the value of the one named.

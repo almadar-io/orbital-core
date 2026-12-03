@@ -146,6 +146,62 @@ impl RuntimeKernel {
             .map_or(Value::Null, Value::object)
     }
 
+    pub fn page_circuit(
+        &self,
+        page: Option<&str>,
+        route: Option<&str>,
+    ) -> Result<PageCircuit, String> {
+        self.turn_here().page_circuit(page, route)
+    }
+
+    fn page_access(&self, page: &RoutePage, route: Option<&str>) -> PageAccessVerdict {
+        self.turn_here().page_access(page, route)
+    }
+
+    fn route_ancestors(&self, route: Option<&str>, pages: &[RoutePage]) -> Vec<PageAncestor> {
+        let Some(route) = route else { return Vec::new() };
+        let patterns: Vec<&str> = pages.iter().map(|p| p.path.as_str()).collect();
+        orbital_core_base::route::ancestor_matches(route, &patterns)
+            .into_iter()
+            .filter_map(|(path, pattern)| {
+                pages.iter().find(|p| p.path == pattern).map(|p| PageAncestor { path, page: p.name.clone(), label: p.label.clone() })
+            })
+            .collect()
+    }
+
+    /// The declared entities `trait_name`'s transitions fetch by name, compound effects included.
+    fn fetched_entities_of(&self, trait_name: &str, defs: &crate::kernel::relations::EntityDefinitions) -> Vec<String> {
+        let traits = self.registry.trait_definitions.read();
+        let Some(definition) = traits.get(trait_name) else { return Vec::new() };
+        let mut uses = Vec::new();
+        for effect in definition.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
+            effect.collect_effect_uses(EffectSite::Transition, &mut uses);
+        }
+        uses.into_iter()
+            .filter(|used| used.kind == "fetch" && used.resolved)
+            .filter_map(|used| used.resource)
+            .filter(|entity| defs.contains_key(entity))
+            .collect()
+    }
+
+    /// The entities `traits` need: each one's linked entity, each entity they fetch by name, and every entity reached
+    /// through the declared relation fields of those, transitively (a cycle ends where it closes), sorted.
+    pub(super) fn entities_of(&self, traits: &[String]) -> Vec<String> {
+        let defs = self.registry.entity_definitions.read();
+        let mut pending: Vec<String> = traits.iter().filter_map(|t| self.linked_entity_of(t)).collect();
+        pending.extend(traits.iter().flat_map(|t| self.fetched_entities_of(t, &defs)));
+        let mut reached: BTreeSet<String> = BTreeSet::new();
+        while let Some(entity) = pending.pop() {
+            if !reached.insert(entity.clone()) {
+                continue;
+            }
+            pending.extend(crate::relations::relation_target_entities(&defs, &entity));
+        }
+        reached.into_iter().collect()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Which page a client shows and what mounts for it: the named page, else the most specific page a route matches,
     /// else the `[initial]` page, else the first route page in declaration order; an unmatched route resolves to the `[notFound]` page.
     pub fn page_circuit(
@@ -190,7 +246,7 @@ impl RuntimeKernel {
                 access: PageAccessVerdict::Admitted { viewer: None },
             });
         };
-        let owners = TraitOwners::from_kernel(self);
+        let owners = TraitOwners::from_kernel(self.kernel());
         let embedded_by = self.trait_refs_from(&resolved.traits);
         let embedded: Vec<String> = embedded_by
             .iter()
@@ -241,47 +297,5 @@ impl RuntimeKernel {
         }
         let sign_in = self.registry.schemas.read().values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
         PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }
-    }
-
-    fn route_ancestors(&self, route: Option<&str>, pages: &[RoutePage]) -> Vec<PageAncestor> {
-        let Some(route) = route else { return Vec::new() };
-        let patterns: Vec<&str> = pages.iter().map(|p| p.path.as_str()).collect();
-        orbital_core_base::route::ancestor_matches(route, &patterns)
-            .into_iter()
-            .filter_map(|(path, pattern)| {
-                pages.iter().find(|p| p.path == pattern).map(|p| PageAncestor { path, page: p.name.clone(), label: p.label.clone() })
-            })
-            .collect()
-    }
-
-    /// The declared entities `trait_name`'s transitions fetch by name, compound effects included.
-    fn fetched_entities_of(&self, trait_name: &str, defs: &crate::kernel::relations::EntityDefinitions) -> Vec<String> {
-        let traits = self.registry.trait_definitions.read();
-        let Some(definition) = traits.get(trait_name) else { return Vec::new() };
-        let mut uses = Vec::new();
-        for effect in definition.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
-            effect.collect_effect_uses(EffectSite::Transition, &mut uses);
-        }
-        uses.into_iter()
-            .filter(|used| used.kind == "fetch" && used.resolved)
-            .filter_map(|used| used.resource)
-            .filter(|entity| defs.contains_key(entity))
-            .collect()
-    }
-
-    /// The entities `traits` need: each one's linked entity, each entity they fetch by name, and every entity reached
-    /// through the declared relation fields of those, transitively (a cycle ends where it closes), sorted.
-    pub(super) fn entities_of(&self, traits: &[String]) -> Vec<String> {
-        let defs = self.registry.entity_definitions.read();
-        let mut pending: Vec<String> = traits.iter().filter_map(|t| self.linked_entity_of(t)).collect();
-        pending.extend(traits.iter().flat_map(|t| self.fetched_entities_of(t, &defs)));
-        let mut reached: BTreeSet<String> = BTreeSet::new();
-        while let Some(entity) = pending.pop() {
-            if !reached.insert(entity.clone()) {
-                continue;
-            }
-            pending.extend(crate::relations::relation_target_entities(&defs, &entity));
-        }
-        reached.into_iter().collect()
     }
 }

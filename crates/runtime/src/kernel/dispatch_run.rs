@@ -270,13 +270,53 @@ pub enum InboundStart {
 }
 
 impl RuntimeKernel {
+    pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
+        self.turn_here().dispatch_envelope(envelope)
+    }
+
+    fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
+        self.turn_here().dispatch_envelope_uncontained(envelope)
+    }
+
+    fn envelope_listen_passes(&self, envelope: &Envelope) -> bool {
+        self.turn_here().envelope_listen_passes(envelope)
+    }
+
+    fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
+        tracing::error!(
+            target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+            envelope = %envelope.id,
+            error = %error,
+            "envelope:dispatch-failed",
+        );
+        EnvelopeVerdict::Rejected(DeliverRefusal {
+            kind: DeliverRefusalKind::Down,
+            id: envelope.id.clone(),
+        })
+    }
+
+    pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
+        self.turn_here().start_dispatch_envelope(envelope)
+    }
+
+    fn run_of_envelope(
+        &self,
+        event: String,
+        payload: Value,
+        admitted: super::envelope::Admitted,
+    ) -> DispatchRun {
+        self.turn_here().run_of_envelope(event, payload, admitted)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// Run an inbound [`Envelope`] as a fresh dispatch of `envelope.event` with `envelope.payload` at its target,
     /// carrying the envelope's hop and causal id so the emits it makes continue the chain (EXEC-QUEUE-9). The
     /// verdict is `Accepted` once the dispatch has run, `Duplicate` for an id already accepted from the sender,
     /// `Rejected` for `hop-cap`, `unknown-instance`, or `down` when the dispatch itself failed.
     pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
         self.contain_dispatch(|| Ok::<_, KernelError>(self.dispatch_envelope_uncontained(&envelope)))
-            .unwrap_or_else(|error| Self::envelope_down(&envelope, &error))
+            .unwrap_or_else(|error| RuntimeKernel::envelope_down(&envelope, &error))
     }
 
     fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
@@ -307,7 +347,7 @@ impl RuntimeKernel {
         }
         match ran {
             Ok(_) => EnvelopeVerdict::Accepted,
-            Err(error) => Self::envelope_down(envelope, &error),
+            Err(error) => RuntimeKernel::envelope_down(envelope, &error),
         }
     }
 
@@ -336,19 +376,6 @@ impl RuntimeKernel {
         self.listen_guard_passes(&guard, target, &listen.payload, &from, self.stamp_now(), &viewer, &crate::kernel::DispatchView::default())
     }
 
-    fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
-        tracing::error!(
-            target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-            envelope = %envelope.id,
-            error = %error,
-            "envelope:dispatch-failed",
-        );
-        EnvelopeVerdict::Rejected(DeliverRefusal {
-            kind: DeliverRefusalKind::Down,
-            id: envelope.id.clone(),
-        })
-    }
-
     /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
     pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
@@ -360,7 +387,7 @@ impl RuntimeKernel {
             Err(verdict) => return InboundStart::Declined(verdict),
         };
         let run = self.run_of_envelope(envelope.event, envelope.payload, admitted);
-        InboundStart::Admitted(Box::new(self.drive_entry(Self::continuation_of(run))))
+        InboundStart::Admitted(Box::new(self.drive_entry(RuntimeKernel::continuation_of(run))))
     }
 
     fn run_of_envelope(

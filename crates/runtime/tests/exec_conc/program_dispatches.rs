@@ -74,7 +74,7 @@ fn touch_from_a_host(kernel: &Arc<RuntimeKernel>, key: &str) -> (bool, DispatchO
     std::thread::spawn(move || {
         let program = Arc::clone(&kernel);
         let payload: Value = from_json_value(&json!({ "key": key })).unwrap();
-        let start = Box::new(move || program.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
         let ran = match kernel.send_program_dispatch(ViewerDispatch::new(None, None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -132,7 +132,7 @@ fn control_a_viewers_thread_and_an_unserved_kernel_are_answered_back() {
     let (kernel, _sink, _handles) = served();
     let start = |kernel: &Arc<RuntimeKernel>| {
         let program = Arc::clone(kernel);
-        Box::new(move || program.start_dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "c1" })).unwrap(), None, None)) as orbital_core_runtime::kernel::viewer_dispatch::DispatchStart
+        Box::new(move |_: &orbital_core_runtime::kernel::Turn<'_>| program.start_dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "c1" })).unwrap(), None, None)) as orbital_core_runtime::kernel::viewer_dispatch::DispatchStart
     };
     {
         let _viewer = kernel.enter_session("viewer-c");

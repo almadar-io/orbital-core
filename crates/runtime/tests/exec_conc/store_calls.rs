@@ -230,7 +230,7 @@ fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &Co
             let own_next = match (held.get().is_none(), kernel.thread_session()) {
                 (true, Some(session)) => {
                     let program = Arc::clone(kernel);
-                    let start = Box::new(move || program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
+                    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
                     kernel.send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start)).ok()
                 }
                 _ => None,

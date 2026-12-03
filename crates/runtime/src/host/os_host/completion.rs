@@ -1308,12 +1308,16 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
     /// in the viewer's thread state, in a scope for the viewer's tab and route mount, its asks answered with this sink's
     /// answerer, one bounded turn at a time.
     fn run_viewer_dispatch(&self, kernel: &RuntimeKernel, dispatch: crate::kernel::viewer_dispatch::ViewerDispatch, thread: crate::kernel::viewer_dispatch::ViewerThread, reply: crate::kernel::viewer_dispatch::ViewerReplyTo) {
-        let _viewer = self.kernel.upgrade().map(|program| program.enter_viewer_thread(&thread));
+        let program = self.kernel.upgrade();
+        let entered = match &program {
+            Some(program) => program.viewer_turn(&thread),
+            None => kernel.turn_here(),
+        };
         let crate::kernel::viewer_dispatch::ViewerDispatch { client_id, lineage, start, .. } = dispatch;
         let ticket = lineage.as_ref().map(|lineage| lineage.ticket());
         let scope = self.begin_dispatch_in(client_id.as_deref(), lineage);
         let held = HeldTurn { scope, end: Some(TurnReport::Viewer(Box::new(ViewerTurn { reply, thread, _ticket: ticket }))), kernel: self.kernel.clone(), done: Arc::clone(&self.done) };
-        match start() {
+        match start(&entered) {
             Err(error) => held.finish(kernel, Err(error)),
             Ok(progress) => self.turn(kernel, progress, held),
         }
@@ -3493,7 +3497,7 @@ mod tests {
     fn queue_later(kernel: &Arc<RuntimeKernel>, delivery: &Delivery) -> (crate::kernel::viewer_dispatch::ViewerReply, std::sync::mpsc::Sender<()>) {
         let program = Arc::clone(kernel);
         let (open, gate) = std::sync::mpsc::channel::<()>();
-        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move || {
+        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| {
             let _ = gate.recv();
             program.start_dispatch_program("Hook", "LATER", Value::Null)
         });

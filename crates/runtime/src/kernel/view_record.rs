@@ -382,6 +382,87 @@ enum Cursor {
 
 impl RuntimeKernel {
     fn view_cursor(&self) -> Cursor {
+        self.turn_here().view_cursor()
+    }
+
+    pub fn seal_frames(&self, response: &mut EventResponse, writes: Vec<(String, FrameWrite)>) {
+        self.turn_here().seal_frames(response, writes)
+    }
+
+    pub fn diff_frames(&self, writes: Vec<(String, FrameWrite)>) -> Option<FrameDelta> {
+        self.turn_here().diff_frames(writes)
+    }
+
+    pub fn frames_since(&self, since: u64) -> Option<FrameDelta> {
+        self.turn_here().frames_since(since)
+    }
+
+    pub fn frames_since_at(&self, since: u64, epoch: Option<FrameEpoch>) -> Option<FrameDelta> {
+        self.turn_here().frames_since_at(since, epoch)
+    }
+
+    pub fn frames_since_for(&self, since: u64, protocol: u8) -> Option<FrameDelta> {
+        self.turn_here().frames_since_for(since, protocol)
+    }
+
+    pub fn declare_frames_protocol(&self, protocol: u8) {
+        self.turn_here().declare_frames_protocol(protocol)
+    }
+
+    /// The boot id every record this kernel makes from now on counts its epochs under; a host declares one so its
+    /// restarts are told apart by something other than its clock.
+    pub fn set_frames_boot(&self, boot: u64) {
+        *self.view_records.epochs.boot.lock() = Some(boot);
+    }
+
+    fn with_record<R>(&self, f: impl FnOnce(&str, &mut ViewRecord) -> R) -> Option<R> {
+        self.turn_here().with_record(f)
+    }
+
+    pub fn frame_writes(
+        &self,
+        outcomes: &[(String, ProcessEventResult)],
+        entity_id: Option<&str>,
+        whole_frames: bool,
+    ) -> Vec<(String, FrameWrite)> {
+        self.turn_here().frame_writes(outcomes, entity_id, whole_frames)
+    }
+
+    fn push_state_writes(&self, outcomes: &[(String, ProcessEventResult)], boot: &dyn Fn(&str) -> bool, writes: &mut Vec<(String, FrameWrite)>) {
+        self.turn_here().push_state_writes(outcomes, boot, writes)
+    }
+
+    pub(super) fn keyed_row_gone(&self, trait_name: &str, row: &str) -> bool {
+        self.turn_here().keyed_row_gone(trait_name, row)
+    }
+
+    pub fn seal_outcomes(
+        &self,
+        response: &mut EventResponse,
+        outcomes: &[(String, ProcessEventResult)],
+        entity_id: Option<&str>,
+        whole_frames: bool,
+    ) {
+        self.turn_here().seal_outcomes(response, outcomes, entity_id, whole_frames)
+    }
+
+    pub fn response_for(
+        &self,
+        outcomes: &[(String, ProcessEventResult)],
+        seed_trait: &str,
+        event: &str,
+    ) -> EventResponse {
+        self.turn_here().response_for(outcomes, seed_trait, event)
+    }
+
+    /// Sessions that keep a view record now.
+    pub fn view_records_held(&self) -> usize {
+        self.view_records.retained()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    fn view_cursor(&self) -> Cursor {
         if self
             .view_records
             .unversioned
@@ -527,12 +608,6 @@ impl RuntimeKernel {
     /// log and names its epoch on every delta.
     pub fn declare_frames_protocol(&self, protocol: u8) {
         self.with_record(|_, record| record.declare(protocol));
-    }
-
-    /// The boot id every record this kernel makes from now on counts its epochs under; a host declares one so its
-    /// restarts are told apart by something other than its clock.
-    pub fn set_frames_boot(&self, boot: u64) {
-        *self.view_records.epochs.boot.lock() = Some(boot);
     }
 
     fn with_record<R>(&self, f: impl FnOnce(&str, &mut ViewRecord) -> R) -> Option<R> {
@@ -716,11 +791,6 @@ impl RuntimeKernel {
         self.seal_outcomes(&mut response, outcomes, None, false);
         response
     }
-
-    /// Sessions that keep a view record now.
-    pub fn view_records_held(&self) -> usize {
-        self.view_records.retained()
-    }
 }
 
 /// What a client acknowledged of the server sessions' records, and its own predictions (EXEC-DIST-7a): the confirmed
@@ -873,43 +943,13 @@ impl RuntimeKernel {
         client && !host
     }
 
-    /// Fold a server's frame delta (or an answer that carried none) into this kernel's frames through the one client fold
-    /// (EXEC-DIST-7, EXEC-DIST-7a), closing the layer of the flight it answers, then adopt the `state` ops, identity,
-    /// theme and locale of every delta it applied in version order. A frame only traits the client keeps its own copy of read, and
-    /// a field only `[client]` traits set, keep the client's value (EXEC-DIST-4).
     pub fn apply_server_frames(
         &self,
         delta: Option<&FrameDelta>,
         kept_here: &dyn Fn(&str) -> bool,
         flight: FoldFlight,
     ) -> Result<FramesApplied, KernelError> {
-        if let Some(delta) = delta {
-            self.check_server_delta(delta, kept_here)?;
-        }
-        let key = delta.and_then(|delta| delta.session.clone()).unwrap_or_default();
-        let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, kept_here) || self.field_owned_here(frame, field);
-        let state_here = |instance: &str| self.state_owned_here(instance);
-        let owners = Owners { here: &here, state_here: &state_here };
-        let folded = self.fold_client(&key, delta.is_some(), Message::Delta(delta), flight, &owners);
-        let writes = self.paint_client(&folded.paint, &here);
-        self.restate_client(&folded.states);
-        for applied in &folded.applied {
-            if let Some(identity) = &applied.identity {
-                self.mirror_identity(identity);
-            }
-            if let Some(theme) = &applied.theme {
-                self.mirror_theme(theme);
-            }
-            if let Some(locale) = &applied.locale {
-                self.mirror_locale(locale);
-            }
-        }
-        Ok(FramesApplied {
-            writes,
-            resync: folded.resync.map(|since| FramesResync { session: key, since }),
-            ids: HashMap::new(),
-            host_left: Vec::new(),
-        })
+        self.turn_here().apply_server_frames(delta, kept_here, flight)
     }
 
     /// A delta that writes a frame this program does not declare, a row its entity refuses, or the state of a trait it
@@ -973,6 +1013,111 @@ impl RuntimeKernel {
             views.insert(key.to_string(), folded.confirmed.clone());
         }
         folded
+    }
+
+    fn paint_client(&self, paint: &[(String, Paint)], here: &dyn Fn(&str, &str) -> bool) -> Vec<(String, FrameWrite)> {
+        self.turn_here().paint_client(paint, here)
+    }
+
+    /// Whether this client owns the state of trait instance `instance`: only a server-run trait's is the host's (EXEC-DIST-4).
+    fn state_owned_here(&self, instance: &str) -> bool {
+        self.trait_dispatch_mode(state_instance_parts(instance).0) != Some(DispatchMode::PersistedAwaited)
+    }
+
+    fn restate_client(&self, states: &[(String, String)]) {
+        self.turn_here().restate_client(states)
+    }
+
+    pub fn note_moves(&self, outcomes: &[(String, ProcessEventResult)]) {
+        self.turn_here().note_moves(outcomes)
+    }
+
+    pub(super) fn note_moved(&self, moves: Moved) {
+        self.turn_here().note_moved(moves)
+    }
+
+    /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
+    pub(super) fn client_frame_key(&self, slot: &(String, String)) -> String {
+        if slot.1 == RUNTIME_SINGLETON {
+            slot.0.clone()
+        } else {
+            format!("{}{}{}", slot.0, super::keyed_rows::ROW_FRAME_SEPARATOR, slot.1)
+        }
+    }
+
+    /// The resync a held delta still waits on, if one does and none was handed out for it yet.
+    pub fn frames_gap(&self) -> Option<FramesResync> {
+        self.inbound_views.gap()
+    }
+
+    /// A fold's own resync, handed out once (EXEC-DIST-7): `None` when this client already asks for it.
+    pub fn claim_resync(&self, resync: FramesResync) -> Option<FramesResync> {
+        self.inbound_views.claim(resync)
+    }
+
+    /// The writes of the dispatch about to run are its predictions (EXEC-DIST-7a): held until [`Self::end_prediction`].
+    pub fn begin_prediction(&self) {
+        let mut predictions = self.inbound_views.predictions.lock();
+        predictions.pending = Some(Predicted::new());
+        predictions.moved.clear();
+        self.inbound_views.track(&predictions);
+    }
+
+    pub fn end_prediction(&self, flight: Option<u64>, rolls_back: bool) {
+        self.turn_here().end_prediction(flight, rolls_back)
+    }
+
+    pub fn drop_prediction(&self, flight: u64) {
+        self.turn_here().drop_prediction(flight)
+    }
+
+    fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) {
+        self.turn_here().fold_predictions(message, flight)
+    }
+
+    pub fn confirmed_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
+        self.turn_here().confirmed_trait(trait_name, entity_id)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Fold a server's frame delta (or an answer that carried none) into this kernel's frames through the one client fold
+    /// (EXEC-DIST-7, EXEC-DIST-7a), closing the layer of the flight it answers, then adopt the `state` ops, identity,
+    /// theme and locale of every delta it applied in version order. A frame only traits the client keeps its own copy of read, and
+    /// a field only `[client]` traits set, keep the client's value (EXEC-DIST-4).
+    pub fn apply_server_frames(
+        &self,
+        delta: Option<&FrameDelta>,
+        kept_here: &dyn Fn(&str) -> bool,
+        flight: FoldFlight,
+    ) -> Result<FramesApplied, KernelError> {
+        if let Some(delta) = delta {
+            self.check_server_delta(delta, kept_here)?;
+        }
+        let key = delta.and_then(|delta| delta.session.clone()).unwrap_or_default();
+        let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, kept_here) || self.field_owned_here(frame, field);
+        let state_here = |instance: &str| self.state_owned_here(instance);
+        let owners = Owners { here: &here, state_here: &state_here };
+        let folded = self.fold_client(&key, delta.is_some(), Message::Delta(delta), flight, &owners);
+        let writes = self.paint_client(&folded.paint, &here);
+        self.restate_client(&folded.states);
+        for applied in &folded.applied {
+            if let Some(identity) = &applied.identity {
+                self.mirror_identity(identity);
+            }
+            if let Some(theme) = &applied.theme {
+                self.mirror_theme(theme);
+            }
+            if let Some(locale) = &applied.locale {
+                self.mirror_locale(locale);
+            }
+        }
+        Ok(FramesApplied {
+            writes,
+            resync: folded.resync.map(|since| FramesResync { session: key, since }),
+            ids: HashMap::new(),
+            host_left: Vec::new(),
+        })
     }
 
     /// Paint what a fold answers onto this kernel's frames; the writes a painter of them is owed.
@@ -1046,11 +1191,6 @@ impl RuntimeKernel {
         writes
     }
 
-    /// Whether this client owns the state of trait instance `instance`: only a server-run trait's is the host's (EXEC-DIST-4).
-    fn state_owned_here(&self, instance: &str) -> bool {
-        self.trait_dispatch_mode(state_instance_parts(instance).0) != Some(DispatchMode::PersistedAwaited)
-    }
-
     /// Show each trait instance in the state a fold answers.
     fn restate_client(&self, states: &[(String, String)]) {
         if states.is_empty() {
@@ -1106,33 +1246,6 @@ impl RuntimeKernel {
         if !acknowledged.is_empty() {
             self.fold_predictions(Message::Moved(&acknowledged), FoldFlight::None);
         }
-    }
-
-    /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
-    pub(super) fn client_frame_key(&self, slot: &(String, String)) -> String {
-        if slot.1 == RUNTIME_SINGLETON {
-            slot.0.clone()
-        } else {
-            format!("{}{}{}", slot.0, super::keyed_rows::ROW_FRAME_SEPARATOR, slot.1)
-        }
-    }
-
-    /// The resync a held delta still waits on, if one does and none was handed out for it yet.
-    pub fn frames_gap(&self) -> Option<FramesResync> {
-        self.inbound_views.gap()
-    }
-
-    /// A fold's own resync, handed out once (EXEC-DIST-7): `None` when this client already asks for it.
-    pub fn claim_resync(&self, resync: FramesResync) -> Option<FramesResync> {
-        self.inbound_views.claim(resync)
-    }
-
-    /// The writes of the dispatch about to run are its predictions (EXEC-DIST-7a): held until [`Self::end_prediction`].
-    pub fn begin_prediction(&self) {
-        let mut predictions = self.inbound_views.predictions.lock();
-        predictions.pending = Some(Predicted::new());
-        predictions.moved.clear();
-        self.inbound_views.track(&predictions);
     }
 
     /// The dispatch begun with [`Self::begin_prediction`] ran: its writes and the states it moved (noted with

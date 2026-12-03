@@ -37,10 +37,8 @@ impl RuntimeKernel {
         Ok(applied)
     }
 
-    /// `f` over the states of the record that owns `trait_name`'s instance `row`, made when it has none.
     pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
-        let process = self.row_process(trait_name, row)?;
-        Some(self.records.write_key(&process, |record| f(&mut record.states)))
+        self.turn_here().write_states(trait_name, row, f)
     }
 
     /// What evaluating `trait_name`'s guards and transitions needs, held apart from the states: the step evaluates with
@@ -55,6 +53,206 @@ impl RuntimeKernel {
             .cloned()
             .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
         Ok((self.machine.clone(), trait_def))
+    }
+
+    pub(super) fn step_context(&self, facts: StepFacts) -> BindingContext {
+        self.turn_here().step_context(facts)
+    }
+
+    pub(super) fn step_facts(&self, trait_def: &TraitDefinition, state: &str, payload: Value, user: &Value, now: f64) -> StepFacts {
+        self.turn_here().step_facts(trait_def, state, payload, user, now)
+    }
+
+    pub fn process_event(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<ProcessEventResult, KernelError> {
+        self.turn_here().process_event(trait_name, entity_id, event_name, payload)
+    }
+
+    fn process_event_uncontained(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<ProcessEventResult, KernelError> {
+        self.turn_here().process_event_uncontained(trait_name, entity_id, event_name, payload)
+    }
+
+    fn process_event_in_turn(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Value,
+    ) -> Result<ProcessEventResult, KernelError> {
+        self.turn_here().process_event_in_turn(trait_name, entity_id, event_name, payload)
+    }
+
+    pub(super) fn process_event_in_dispatch(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Arc<Value>,
+        view: Option<&DispatchView>,
+        follow_on: bool,
+    ) -> Result<ProcessEventResult, Fault> {
+        self.turn_here().process_event_in_dispatch(trait_name, entity_id, event_name, payload, view, follow_on)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn process_event_composed(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Arc<Value>,
+        view: Option<&DispatchView>,
+        follow_on: bool,
+        callsite: Option<&Value>,
+    ) -> Result<ProcessEventResult, Fault> {
+        self.turn_here().process_event_composed(trait_name, entity_id, event_name, payload, view, follow_on, callsite)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_event_unmetered(
+        &self,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event_name: &str,
+        payload: Arc<Value>,
+        view: Option<&DispatchView>,
+        follow_on: bool,
+        callsite: Option<&Value>,
+    ) -> Result<ProcessEventResult, Fault> {
+        self.turn_here().process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite)
+    }
+
+    /// The refusal text when `payload` does not satisfy the `payloadSchema` any of `targets` (trait, the event it
+    /// receives) declares, including nested fields and program-defined types. `None` when it does.
+    pub fn payload_rejection<'a>(
+        &self,
+        targets: impl IntoIterator<Item = (&'a str, &'a str)>,
+        payload: &Value,
+    ) -> Option<String> {
+        let mut failures = Vec::new();
+        let definitions = self.registry.trait_definitions.read();
+        for (trait_name, event) in targets {
+            let Some(schema) = definitions
+                .get(trait_name)
+                .and_then(|definition| definition.state_machine.events.as_ref())
+                .and_then(|events| events.iter().find(|declared| declared.key == event))
+                .and_then(|declared| declared.payload_schema.as_deref())
+            else {
+                continue;
+            };
+            failures.extend(self.payload_failures(trait_name, event, schema, payload));
+        }
+        drop(definitions);
+        (!failures.is_empty())
+            .then(|| crate::payload_validation::format_payload_failures(&failures))
+    }
+
+    /// The refusal text when an emit `result` made contradicts the emitting trait's declaration of that emit: each emit
+    /// is checked once, where it is emitted, against its emitter's type; a listener's declared payload is a view it
+    /// reads through (EXEC-EVAL-10).
+    pub(crate) fn emit_rejection(&self, trait_name: &str, result: Option<&ProcessEventResult>) -> Option<String> {
+        let result = result?;
+        let definition = self.registry.trait_definitions.read().get(trait_name).cloned()?;
+        let declared = definition.emits.as_deref()?;
+        result.effect_results.iter().find_map(|er| {
+            let Effect::Emit { event, payload } = &er.effect else {
+                return None;
+            };
+            if matches!(er.outcome, orbital_core_base::effect_types::EffectOutcome::Failed) {
+                return None;
+            }
+            let schema = declared.iter().find(|emit| &emit.event == event)?.payload_schema.as_deref()?;
+            let failures = self.payload_failures(trait_name, event, schema, payload);
+            (!failures.is_empty()).then(|| {
+                format!("{trait_name} emitted {}", crate::payload_validation::format_payload_failures(&failures))
+            })
+        })
+    }
+
+    /// The fields of `payload` that break `schema`, `trait_name`'s declaration of `event`, read with the types of
+    /// the trait's program: an orbital's own type shadows the program's, which shadows an entity of the same name.
+    fn payload_failures(
+        &self,
+        trait_name: &str,
+        event: &str,
+        schema: &[orbital_core_base::schema::types::PayloadField],
+        payload: &Value,
+    ) -> Vec<crate::payload_validation::PayloadFailure> {
+        use orbital_core_base::ir::types::declared_alias_shape;
+        let entities = self.registry.entity_definitions.read();
+        let schemas = self.registry.schemas.read();
+        let homes = self.registry.trait_homes.read();
+        let home = homes.get(trait_name).and_then(|(name, index)| schemas.get(name).map(|program| (program, *index)));
+        let resolve = |name: &str| {
+            let alias = home.and_then(|(program, index)| {
+                program
+                    .orbitals
+                    .get(index)
+                    .and_then(|orbital| orbital.types.as_ref())
+                    .and_then(|aliases| aliases.get(name))
+                    .or_else(|| program.types.as_ref().and_then(|aliases| aliases.get(name)))
+            });
+            match alias {
+                Some(members) => declared_alias_shape(members).map(Some),
+                None => entities.get(name).map(|def| super::row_intake::entity_struct(def)).transpose(),
+            }
+        };
+        let entity_row = |name: &str| entities.get(name).map(|def| super::row_intake::entity_struct(def));
+        crate::payload_validation::validate_event_payload_with_context(event, payload, schema, &resolve, &entity_row)
+    }
+
+    /// The entry check of an external event, a client's UI event included: a payload that does not satisfy its
+    /// declared event is refused before any transition runs (G-CROSS-335).
+    pub(crate) fn require_payload<'a>(
+        &self,
+        targets: impl IntoIterator<Item = (&'a str, &'a str)>,
+        payload: &Value,
+    ) -> Result<(), KernelError> {
+        let targets: Vec<(&'a str, &'a str)> = targets.into_iter().collect();
+        for (trait_name, _) in &targets {
+            self.ensure_trait_loaded(trait_name)?;
+        }
+        match self.payload_rejection(targets, payload) {
+            Some(message) => Err(KernelError::PayloadInvalid(message)),
+            None => Ok(()),
+        }
+    }
+
+    /// The payload `payloadSchema` `trait_name` declares for `event`, when it declares one.
+    pub fn event_payload_schema(
+        &self,
+        trait_name: &str,
+        event: &str,
+    ) -> Option<orbital_core_base::value::Shared<Vec<orbital_core_base::schema::types::PayloadField>>> {
+        self.registry.trait_definitions
+            .read()
+            .get(trait_name)?
+            .state_machine
+            .events
+            .as_ref()?
+            .iter()
+            .find(|e| e.key == event)?
+            .payload_schema
+            .clone()
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// `f` over the states of the record that owns `trait_name`'s instance `row`, made when it has none.
+    pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
+        let process = self.row_process(trait_name, row)?;
+        Some(self.records.write_key(&process, |record| f(&mut record.states)))
     }
 
     /// The one context every step reads (EXEC-STEP-1a): the dispatch stamp, the viewer, locale, theme, pages and the
@@ -102,7 +300,7 @@ impl RuntimeKernel {
         payload: Value,
     ) -> Result<ProcessEventResult, KernelError> {
         if let Some(owner) = self.session_entry_owner() {
-            return owner.process_event(trait_name, entity_id, event_name, payload);
+            return self.on(&owner).process_event(trait_name, entity_id, event_name, payload);
         }
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         self.run_entry(move |kernel| kernel.process_event_in_turn(&trait_name, entity_id.as_deref(), &event_name, payload))
@@ -220,7 +418,7 @@ impl RuntimeKernel {
                 None
             }
         };
-        let mut replay = handed.map(|commit| Replay { kernel: self, commit: Some(commit) });
+        let mut replay = handed.map(|commit| Replay { kernel: self.kernel(), commit: Some(commit) });
         let current_state = match replay.as_ref().and_then(|r| r.commit.as_ref()) {
             Some(commit) => commit.from.clone(),
             None => {
@@ -535,120 +733,6 @@ impl RuntimeKernel {
                 callsite_payload: None,
             })
         }
-    }
-
-    /// The refusal text when `payload` does not satisfy the `payloadSchema` any of `targets` (trait, the event it
-    /// receives) declares, including nested fields and program-defined types. `None` when it does.
-    pub fn payload_rejection<'a>(
-        &self,
-        targets: impl IntoIterator<Item = (&'a str, &'a str)>,
-        payload: &Value,
-    ) -> Option<String> {
-        let mut failures = Vec::new();
-        let definitions = self.registry.trait_definitions.read();
-        for (trait_name, event) in targets {
-            let Some(schema) = definitions
-                .get(trait_name)
-                .and_then(|definition| definition.state_machine.events.as_ref())
-                .and_then(|events| events.iter().find(|declared| declared.key == event))
-                .and_then(|declared| declared.payload_schema.as_deref())
-            else {
-                continue;
-            };
-            failures.extend(self.payload_failures(trait_name, event, schema, payload));
-        }
-        drop(definitions);
-        (!failures.is_empty())
-            .then(|| crate::payload_validation::format_payload_failures(&failures))
-    }
-
-    /// The refusal text when an emit `result` made contradicts the emitting trait's declaration of that emit: each emit
-    /// is checked once, where it is emitted, against its emitter's type; a listener's declared payload is a view it
-    /// reads through (EXEC-EVAL-10).
-    pub(crate) fn emit_rejection(&self, trait_name: &str, result: Option<&ProcessEventResult>) -> Option<String> {
-        let result = result?;
-        let definition = self.registry.trait_definitions.read().get(trait_name).cloned()?;
-        let declared = definition.emits.as_deref()?;
-        result.effect_results.iter().find_map(|er| {
-            let Effect::Emit { event, payload } = &er.effect else {
-                return None;
-            };
-            if matches!(er.outcome, orbital_core_base::effect_types::EffectOutcome::Failed) {
-                return None;
-            }
-            let schema = declared.iter().find(|emit| &emit.event == event)?.payload_schema.as_deref()?;
-            let failures = self.payload_failures(trait_name, event, schema, payload);
-            (!failures.is_empty()).then(|| {
-                format!("{trait_name} emitted {}", crate::payload_validation::format_payload_failures(&failures))
-            })
-        })
-    }
-
-    /// The fields of `payload` that break `schema`, `trait_name`'s declaration of `event`, read with the types of
-    /// the trait's program: an orbital's own type shadows the program's, which shadows an entity of the same name.
-    fn payload_failures(
-        &self,
-        trait_name: &str,
-        event: &str,
-        schema: &[orbital_core_base::schema::types::PayloadField],
-        payload: &Value,
-    ) -> Vec<crate::payload_validation::PayloadFailure> {
-        use orbital_core_base::ir::types::declared_alias_shape;
-        let entities = self.registry.entity_definitions.read();
-        let schemas = self.registry.schemas.read();
-        let homes = self.registry.trait_homes.read();
-        let home = homes.get(trait_name).and_then(|(name, index)| schemas.get(name).map(|program| (program, *index)));
-        let resolve = |name: &str| {
-            let alias = home.and_then(|(program, index)| {
-                program
-                    .orbitals
-                    .get(index)
-                    .and_then(|orbital| orbital.types.as_ref())
-                    .and_then(|aliases| aliases.get(name))
-                    .or_else(|| program.types.as_ref().and_then(|aliases| aliases.get(name)))
-            });
-            match alias {
-                Some(members) => declared_alias_shape(members).map(Some),
-                None => entities.get(name).map(|def| super::row_intake::entity_struct(def)).transpose(),
-            }
-        };
-        let entity_row = |name: &str| entities.get(name).map(|def| super::row_intake::entity_struct(def));
-        crate::payload_validation::validate_event_payload_with_context(event, payload, schema, &resolve, &entity_row)
-    }
-
-    /// The entry check of an external event, a client's UI event included: a payload that does not satisfy its
-    /// declared event is refused before any transition runs (G-CROSS-335).
-    pub(crate) fn require_payload<'a>(
-        &self,
-        targets: impl IntoIterator<Item = (&'a str, &'a str)>,
-        payload: &Value,
-    ) -> Result<(), KernelError> {
-        let targets: Vec<(&'a str, &'a str)> = targets.into_iter().collect();
-        for (trait_name, _) in &targets {
-            self.ensure_trait_loaded(trait_name)?;
-        }
-        match self.payload_rejection(targets, payload) {
-            Some(message) => Err(KernelError::PayloadInvalid(message)),
-            None => Ok(()),
-        }
-    }
-
-    /// The payload `payloadSchema` `trait_name` declares for `event`, when it declares one.
-    pub fn event_payload_schema(
-        &self,
-        trait_name: &str,
-        event: &str,
-    ) -> Option<orbital_core_base::value::Shared<Vec<orbital_core_base::schema::types::PayloadField>>> {
-        self.registry.trait_definitions
-            .read()
-            .get(trait_name)?
-            .state_machine
-            .events
-            .as_ref()?
-            .iter()
-            .find(|e| e.key == event)?
-            .payload_schema
-            .clone()
     }
 }
 

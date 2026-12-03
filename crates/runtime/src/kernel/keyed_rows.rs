@@ -60,6 +60,271 @@ impl RuntimeKernel {
             .unwrap_or_else(|| trait_name.to_string())
     }
 
+    pub(super) fn resolve_listen_key(
+        &self,
+        key: &ListenKey,
+        trait_name: &str,
+        source_payload: &Value,
+        user: Value,
+    ) -> Result<String, String> {
+        self.turn_here().resolve_listen_key(key, trait_name, source_payload, user)
+    }
+
+    pub(super) fn keyed_instance_missing(&self, trait_name: &str, row: &str) -> bool {
+        self.turn_here().keyed_instance_missing(trait_name, row)
+    }
+
+    pub(super) fn create_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
+        self.turn_here().create_keyed_row(trait_name, row)
+    }
+
+    pub(super) fn refuse_key(
+        &self,
+        item: &CascadeItem,
+        key: &ListenKey,
+        reason: &str,
+        out: &mut Vec<CascadeItem>,
+    ) -> Result<(), KernelError> {
+        self.turn_here().refuse_key(item, key, reason, out)
+    }
+
+    pub(super) fn refuse_key_of(
+        &self,
+        trait_name: &str,
+        event: &str,
+        emitter: &str,
+        reason: &str,
+        out: &mut Vec<CascadeItem>,
+    ) -> Result<Value, KernelError> {
+        self.turn_here().refuse_key_of(trait_name, event, emitter, reason, out)
+    }
+
+    fn non_default_fields(entity: &SharedEntity) -> BTreeMap<String, Value> {
+        entity
+            .fields()
+            .into_iter()
+            .flat_map(|fields| fields.iter())
+            .filter(|(name, value)| name.as_str() != "id" && !value.is_null())
+            .map(|(name, value)| (name.to_string(), (**value).clone()))
+            .collect()
+    }
+
+    pub(super) fn keyed_row_is_quiet(&self, trait_name: &str, row: &str) -> bool {
+        self.turn_here().keyed_row_is_quiet(trait_name, row)
+    }
+
+    pub(super) fn row_quiet(&self, def: &TraitDefinition, entity_type: &str, row: &str, state: &str, entity: &SharedEntity) -> bool {
+        self.turn_here().row_quiet(def, entity_type, row, state, entity)
+    }
+
+    /// The envelope `trait_name` stamps on the emits of its step on `row`: the trait's own, plus the row when it is keyed.
+    pub(super) fn emit_source_on(&self, trait_name: &str, row: &str) -> BusEventSource {
+        let mut source = self.emit_source(trait_name);
+        if self.is_keyed_row(trait_name, row) {
+            source.instance_key = Some(row.to_string());
+        }
+        source
+    }
+
+    /// Whether `row` of `trait_name` is addressed by key: its trait has a `per` listener and `row` is not the singleton.
+    pub(super) fn is_keyed_row(&self, trait_name: &str, row: &str) -> bool {
+        row != RUNTIME_SINGLETON && self.listener_manager.is_keyed(trait_name)
+    }
+
+    pub(super) fn drop_quiet_row(
+        &self,
+        queued_in: &[&[CascadeItem]],
+        queue: &VecDeque<CascadeItem>,
+        default_row: &str,
+        trait_name: &str,
+        row: &str,
+    ) -> Result<(), Fault> {
+        self.turn_here().drop_quiet_row(queued_in, queue, default_row, trait_name, row)
+    }
+
+    pub(super) fn exit_store_frame(&self, key: &str) {
+        self.turn_here().exit_store_frame(key)
+    }
+
+    fn drop_held_frame_instance(&self, key: &str, trait_name: &str) {
+        self.turn_here().drop_held_frame_instance(key, trait_name)
+    }
+
+    pub(super) fn row_process(&self, trait_name: &str, row: &str) -> Option<ProcessKey> {
+        self.turn_here().row_process(trait_name, row)
+    }
+
+    pub(super) fn with_row_process<R>(&self, trait_name: &str, row: &str, read: impl FnOnce(KeyRef<'_>) -> R) -> Option<R> {
+        self.turn_here().with_row_process(trait_name, row, read)
+    }
+
+    /// What names the process of a keyed row of `trait_name`: its entity when that is `[shared]`, else the trait.
+    pub(super) fn row_owner(&self, trait_name: &str) -> String {
+        let entity = self.entity_type_of(trait_name);
+        if self.entity_is_shared(&entity) {
+            entity
+        } else {
+            trait_name.to_string()
+        }
+    }
+
+    fn has_deferred_asks(&self, trait_name: &str, row: &str) -> bool {
+        self.turn_here().has_deferred_asks(trait_name, row)
+    }
+
+    fn drop_retired_ask_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
+        self.turn_here().drop_retired_ask_row(trait_name, row)
+    }
+
+    fn drop_frame_instance(&self, key: &str, trait_name: &str) -> Result<(), Fault> {
+        self.turn_here().drop_frame_instance(key, trait_name)
+    }
+
+    /// Forget the frames and the carried row of `trait_name`'s instance `row` in the record of `session`.
+    fn forget_row_frames(&self, session: &SessionKey, trait_name: &str, entity_type: &str, row: &str) {
+        let key = self.frame_key_for(trait_name, entity_type).into_owned();
+        let own = self.shared_intrinsic_fields(entity_type).is_some();
+        self.records.write(session, |record| {
+            record.frames.remove_at(&key, row);
+            if own {
+                record.frames.remove_at(trait_name, row);
+            }
+            record.carried_rows.remove(&(key, row.to_string()));
+        });
+    }
+
+    fn forget_row_deadlines(&self, trait_name: &str, row: &str) {
+        self.turn_here().forget_row_deadlines(trait_name, row)
+    }
+
+    pub(super) fn drop_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
+        self.turn_here().drop_keyed_row(trait_name, row)
+    }
+
+    /// The frame a step of `trait_name` on `row` writes: the trait's own, or for a keyed row the trait's qualified by it.
+    pub(super) fn row_frame_key(&self, trait_name: &str, row: &str) -> String {
+        let frame = self.trait_frame_key(trait_name);
+        if self.is_keyed_row(trait_name, row) {
+            format!("{frame}{ROW_FRAME_SEPARATOR}{row}")
+        } else {
+            frame
+        }
+    }
+
+    /// The frame a step of `trait_name` on `row` writes its `@intrinsic` fields of a `[shared]` entity to: the trait's own.
+    pub(super) fn own_row_frame_key(&self, trait_name: &str, row: &str) -> String {
+        if self.is_keyed_row(trait_name, row) {
+            format!("{trait_name}{ROW_FRAME_SEPARATOR}{row}")
+        } else {
+            trait_name.to_string()
+        }
+    }
+
+    /// The `@intrinsic` field names of the `[shared]` entity `trait_name` is bound to, when it has any.
+    pub(super) fn trait_shared_intrinsic(&self, trait_name: &str) -> Option<Vec<String>> {
+        let defs = self.registry.trait_definitions.read();
+        let entity_type = defs
+            .get(trait_name)
+            .and_then(|d| d.linked_entity.as_deref())
+            .unwrap_or(trait_name);
+        self.shared_intrinsic_fields(entity_type)
+    }
+
+    pub(super) fn take_removed_rows(&self) -> Vec<String> {
+        self.turn_here().take_removed_rows()
+    }
+
+    pub(super) fn note_deferred_ask(&self, key: Option<&str>, routes: Vec<String>) {
+        self.turn_here().note_deferred_ask(key, routes)
+    }
+
+    /// The keyed asks the host deferred and no event has ended yet, in the order they were recorded.
+    pub fn pending_asks(&self) -> Vec<PendingAsk> {
+        self.pending_asks_since(0)
+    }
+
+    /// The position the next deferred ask will take; asks recorded from here on are [`Self::pending_asks_since`] it.
+    pub fn deferred_asks_mark(&self) -> u64 {
+        self.deferred_seq.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The pending asks recorded at or after `mark`, in the order they were recorded.
+    pub fn pending_asks_since(&self, mark: u64) -> Vec<PendingAsk> {
+        let mut pending: Vec<(u64, PendingAsk)> = self
+            .records
+            .all_deferred()
+            .into_iter()
+            .filter(|(_, ask)| ask.seq >= mark)
+            .map(|(trait_name, ask)| (ask.seq, PendingAsk { trait_name, operator: ask.call.operator, args: ask.call.args, key: ask.key }))
+            .collect();
+        pending.sort_by_key(|(seq, _)| *seq);
+        pending.into_iter().map(|(_, ask)| ask).collect()
+    }
+
+    pub(super) fn end_asks_of_keys(&self, keys: &[&str]) {
+        self.turn_here().end_asks_of_keys(keys)
+    }
+
+    pub fn end_keyed_ask(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {
+        self.turn_here().end_keyed_ask(trait_name, row, key)
+    }
+
+    pub(super) fn end_asks_of_row_key(&self, trait_name: &str, row: &str, key: &str) {
+        self.turn_here().end_asks_of_row_key(trait_name, row, key)
+    }
+
+    fn queue_quiet_checks(&self, slots: Vec<(ProcessKey, String, String)>) {
+        self.turn_here().queue_quiet_checks(slots)
+    }
+
+    pub(super) fn drop_settled_rows(
+        &self,
+        queued_in: &[&[CascadeItem]],
+        queue: &VecDeque<CascadeItem>,
+        default_row: &str,
+    ) -> Result<(), Fault> {
+        self.turn_here().drop_settled_rows(queued_in, queue, default_row)
+    }
+
+    pub(super) fn row_drops_after(&self, quiet: Option<(&str, &str)>, default_row: &str) -> VecDeque<RowDrop> {
+        self.turn_here().row_drops_after(quiet, default_row)
+    }
+
+    pub(super) fn take_settled_rows(&self) -> Vec<(String, String)> {
+        self.turn_here().take_settled_rows()
+    }
+
+    /// [`Self::row_drops_after`] with the `settled` rows the step's kernel gave up.
+    pub(super) fn row_drops_of(quiet: Option<(&str, &str)>, settled: Vec<(String, String)>, default_row: &str) -> VecDeque<RowDrop> {
+        quiet
+            .map(|(trait_name, row)| (trait_name.to_string(), row.to_string(), false))
+            .into_iter()
+            .chain(settled.into_iter().map(|(trait_name, row)| (trait_name, row, true)))
+            .map(|(trait_name, row, settled)| RowDrop { default_row: default_row.to_string(), trait_name, row, settled })
+            .collect()
+    }
+
+    pub(super) fn run_row_drop(
+        &self,
+        queued_in: &[&[CascadeItem]],
+        queue: &VecDeque<CascadeItem>,
+        drop: &RowDrop,
+    ) -> Result<(), Fault> {
+        self.turn_here().run_row_drop(queued_in, queue, drop)
+    }
+
+    pub(super) fn settle_deferred_asks(
+        &self,
+        trait_name: &str,
+        row: &str,
+        event: &str,
+        payload: &Value,
+    ) {
+        self.turn_here().settle_deferred_asks(trait_name, row, event, payload)
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The row a `per` clause names: its expression over the raw source payload, read in the one step context a `when`
     /// guard reads (EXEC-STEP-1a) for the listener `trait_name` in its initial state, so `@user` is the dispatching
     /// session's viewer (EXEC-IDENTITY-1); a non-empty string.
@@ -151,16 +416,6 @@ impl RuntimeKernel {
         Ok(payload)
     }
 
-    fn non_default_fields(entity: &SharedEntity) -> BTreeMap<String, Value> {
-        entity
-            .fields()
-            .into_iter()
-            .flat_map(|fields| fields.iter())
-            .filter(|(name, value)| name.as_str() != "id" && !value.is_null())
-            .map(|(name, value)| (name.to_string(), (**value).clone()))
-            .collect()
-    }
-
     /// Whether the row of `trait_name` named `row` is quiet (EXEC-STEP-1b): its trait is in `initial`, its fields
     /// are the declared defaults, and it has no held delivery and no deferred ask. A tick never keeps a row: ticks run over the rows that exist
     /// (EXEC-TICK-5), so dropping the row ends its ticks.
@@ -193,21 +448,7 @@ impl RuntimeKernel {
             return false;
         }
         let defaults = self.registry.entity_defaults.read().get(entity_type).cloned().unwrap_or_default();
-        Self::non_default_fields(entity) == Self::non_default_fields(&defaults)
-    }
-
-    /// The envelope `trait_name` stamps on the emits of its step on `row`: the trait's own, plus the row when it is keyed.
-    pub(super) fn emit_source_on(&self, trait_name: &str, row: &str) -> BusEventSource {
-        let mut source = self.emit_source(trait_name);
-        if self.is_keyed_row(trait_name, row) {
-            source.instance_key = Some(row.to_string());
-        }
-        source
-    }
-
-    /// Whether `row` of `trait_name` is addressed by key: its trait has a `per` listener and `row` is not the singleton.
-    pub(super) fn is_keyed_row(&self, trait_name: &str, row: &str) -> bool {
-        row != RUNTIME_SINGLETON && self.listener_manager.is_keyed(trait_name)
+        RuntimeKernel::non_default_fields(entity) == RuntimeKernel::non_default_fields(&defaults)
     }
 
     /// Drop the row once the dispatch has nothing more queued for it and it is quiet (EXEC-STEP-1b).
@@ -285,16 +526,6 @@ impl RuntimeKernel {
         Some(read(KeyRef::of(&key)))
     }
 
-    /// What names the process of a keyed row of `trait_name`: its entity when that is `[shared]`, else the trait.
-    pub(super) fn row_owner(&self, trait_name: &str) -> String {
-        let entity = self.entity_type_of(trait_name);
-        if self.entity_is_shared(&entity) {
-            entity
-        } else {
-            trait_name.to_string()
-        }
-    }
-
     fn has_deferred_asks(&self, trait_name: &str, row: &str) -> bool {
         self.with_row_process(trait_name, row, |process| self.records.has_deferred(process, trait_name, row)).unwrap_or(false)
     }
@@ -327,19 +558,6 @@ impl RuntimeKernel {
         self.tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
         deleted.map_err(KernelError::Internal)?;
         Ok(())
-    }
-
-    /// Forget the frames and the carried row of `trait_name`'s instance `row` in the record of `session`.
-    fn forget_row_frames(&self, session: &SessionKey, trait_name: &str, entity_type: &str, row: &str) {
-        let key = self.frame_key_for(trait_name, entity_type).into_owned();
-        let own = self.shared_intrinsic_fields(entity_type).is_some();
-        self.records.write(session, |record| {
-            record.frames.remove_at(&key, row);
-            if own {
-                record.frames.remove_at(trait_name, row);
-            }
-            record.carried_rows.remove(&(key, row.to_string()));
-        });
     }
 
     /// Row exit: the armed instants of `trait_name`'s `row` go with it, in every record one could have been armed in
@@ -391,35 +609,6 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    /// The frame a step of `trait_name` on `row` writes: the trait's own, or for a keyed row the trait's qualified by it.
-    pub(super) fn row_frame_key(&self, trait_name: &str, row: &str) -> String {
-        let frame = self.trait_frame_key(trait_name);
-        if self.is_keyed_row(trait_name, row) {
-            format!("{frame}{ROW_FRAME_SEPARATOR}{row}")
-        } else {
-            frame
-        }
-    }
-
-    /// The frame a step of `trait_name` on `row` writes its `@intrinsic` fields of a `[shared]` entity to: the trait's own.
-    pub(super) fn own_row_frame_key(&self, trait_name: &str, row: &str) -> String {
-        if self.is_keyed_row(trait_name, row) {
-            format!("{trait_name}{ROW_FRAME_SEPARATOR}{row}")
-        } else {
-            trait_name.to_string()
-        }
-    }
-
-    /// The `@intrinsic` field names of the `[shared]` entity `trait_name` is bound to, when it has any.
-    pub(super) fn trait_shared_intrinsic(&self, trait_name: &str) -> Option<Vec<String>> {
-        let defs = self.registry.trait_definitions.read();
-        let entity_type = defs
-            .get(trait_name)
-            .and_then(|d| d.linked_entity.as_deref())
-            .unwrap_or(trait_name);
-        self.shared_intrinsic_fields(entity_type)
-    }
-
     /// The keyed rows the current session dropped since its client was last told, as frames to remove (EXEC-DIST-7).
     pub(super) fn take_removed_rows(&self) -> Vec<String> {
         self.session_key().map(|session| self.records.take_removed_rows(&session)).unwrap_or_default()
@@ -457,29 +646,6 @@ impl RuntimeKernel {
             key,
             &held,
         );
-    }
-
-    /// The keyed asks the host deferred and no event has ended yet, in the order they were recorded.
-    pub fn pending_asks(&self) -> Vec<PendingAsk> {
-        self.pending_asks_since(0)
-    }
-
-    /// The position the next deferred ask will take; asks recorded from here on are [`Self::pending_asks_since`] it.
-    pub fn deferred_asks_mark(&self) -> u64 {
-        self.deferred_seq.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// The pending asks recorded at or after `mark`, in the order they were recorded.
-    pub fn pending_asks_since(&self, mark: u64) -> Vec<PendingAsk> {
-        let mut pending: Vec<(u64, PendingAsk)> = self
-            .records
-            .all_deferred()
-            .into_iter()
-            .filter(|(_, ask)| ask.seq >= mark)
-            .map(|(trait_name, ask)| (ask.seq, PendingAsk { trait_name, operator: ask.call.operator, args: ask.call.args, key: ask.key }))
-            .collect();
-        pending.sort_by_key(|(seq, _)| *seq);
-        pending.into_iter().map(|(_, ask)| ask).collect()
     }
 
     /// The deferred asks named by `keys` end, as `cancel-call` of those keys ends them on the host: a row left with
@@ -549,22 +715,12 @@ impl RuntimeKernel {
     /// (`quiet`), then each row whose pending ask the step ended. Each is its own unit of the dispatch, so one that
     /// parks on the host replays alone (EXEC-STEP-7).
     pub(super) fn row_drops_after(&self, quiet: Option<(&str, &str)>, default_row: &str) -> VecDeque<RowDrop> {
-        Self::row_drops_of(quiet, self.take_settled_rows(), default_row)
+        RuntimeKernel::row_drops_of(quiet, self.take_settled_rows(), default_row)
     }
 
     /// The rows whose pending ask the step that just ran ended, taken from the run that ran it.
     pub(super) fn take_settled_rows(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.scratch().settled_rows.write())
-    }
-
-    /// [`Self::row_drops_after`] with the `settled` rows the step's kernel gave up.
-    pub(super) fn row_drops_of(quiet: Option<(&str, &str)>, settled: Vec<(String, String)>, default_row: &str) -> VecDeque<RowDrop> {
-        quiet
-            .map(|(trait_name, row)| (trait_name.to_string(), row.to_string(), false))
-            .into_iter()
-            .chain(settled.into_iter().map(|(trait_name, row)| (trait_name, row, true)))
-            .map(|(trait_name, row, settled)| RowDrop { default_row: default_row.to_string(), trait_name, row, settled })
-            .collect()
     }
 
     /// Run one owed drop: the row goes when nothing more is queued for it and it is quiet.
