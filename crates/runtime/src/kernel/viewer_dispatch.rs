@@ -137,7 +137,27 @@ pub struct ViewerReply {
     times: Arc<ViewerTimes>,
 }
 
+/// Where a host posts a dispatch it begins (P-058 step 11 W9): the kernel sends it there, or runs it where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostTo {
+    /// The viewer's session owner, else the program's mailbox (a keyed row's owner when addressed to one).
+    Viewer,
+    /// The program's mailbox, or a keyed row's owner when addressed to one.
+    Program,
+    /// A guest's host posting on the guest's program, judged by the guest's own owners: `calls_back` for a guest that calls
+    /// back into its opener, `program_only` for a start that never looks for its viewer's owner.
+    Guest { calls_back: bool, program_only: bool },
+}
+
 impl ViewerReply {
+    /// A reply whose result is already in: the dispatch ran where it was posted.
+    pub(crate) fn answered(result: Reply) -> Self {
+        let slot = Arc::new(CallSlot::new("a dispatch run where it was posted".to_string(), None));
+        let now = super::scheduler::clock_ns();
+        slot.fill(Ok((now, result)));
+        ViewerReply { slot, sent_ns: now, times: Arc::default() }
+    }
+
     /// Whether the dispatch's result has landed.
     pub(crate) fn ready(&self) -> bool {
         self.slot.ready()

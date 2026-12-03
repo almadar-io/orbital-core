@@ -2786,7 +2786,9 @@ impl RuntimeKernel {
     fn guest_opener_turn(&self, calls_back: bool) -> Option<bool> {
         let pool = self.owner_pool();
         let other = |at: usize| pool.as_ref().is_none_or(|pool| at != Arc::as_ptr(pool) as usize);
-        let opener_turn = current_turn().is_some_and(|turn| other(turn.pool)) || super::scheduler::answering_parked_for().is_some_and(other);
+        let opener_turn = current_turn().is_some_and(|turn| other(turn.pool))
+            || super::scheduler::answering_parked_for().is_some_and(other)
+            || super::scheduler::driving_here_for().is_some_and(other);
         if opener_turn && calls_back {
             return None;
         }
@@ -3251,6 +3253,39 @@ impl crate::kernel::Turn<'_> {
         self.send_program_dispatch_in(dispatch, opener_turn)
     }
 
+    /// The one door a host begins a dispatch through (P-058 step 11 W9): sent to its owner as `to` names, else, where the
+    /// kernel rules it runs where it is, run here to its end with the asks answered by the runner's scope for the
+    /// dispatch's own tab and route mount. Either way the host only waits on the reply.
+    pub fn post_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, to: super::viewer_dispatch::PostTo) -> super::viewer_dispatch::ViewerReply {
+        use super::viewer_dispatch::{PostTo, ViewerReply};
+        let sent = match to {
+            PostTo::Viewer => self.send_viewer_dispatch(dispatch).or_else(|dispatch| self.send_program_dispatch(dispatch)),
+            PostTo::Program => self.send_program_dispatch(dispatch),
+            PostTo::Guest { calls_back, program_only: false } => self.send_guest_dispatch(dispatch, calls_back),
+            PostTo::Guest { calls_back, program_only: true } => self.send_guest_program_dispatch(dispatch, calls_back),
+        };
+        match sent {
+            Ok(reply) => reply,
+            Err(dispatch) => ViewerReply::answered(self.run_posted_here(dispatch)),
+        }
+    }
+
+    fn run_posted_here(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+        let super::viewer_dispatch::ViewerDispatch { client_id, lineage, host, start, _ticket, .. } = dispatch;
+        let Some(pool) = self.owners.get() else {
+            return Err(KernelError::Internal("a dispatch was posted to a kernel no host serves: its asks have no one to answer them".to_string()).into());
+        };
+        let Some(runner) = pool.runner.upgrade() else {
+            return Err(KernelError::Internal("a dispatch was posted after its host stopped serving the kernel".to_string()).into());
+        };
+        let _host = host.as_ref().map(|enter| enter());
+        let _driving = super::scheduler::DrivingHere::enter(Arc::as_ptr(pool) as usize);
+        let scope = runner.scope(super::process_drive::AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage });
+        let kernel = self.kernel();
+        let answer = |request: &crate::resumable::IoRequest| scope.answer(kernel, request);
+        start(&kernel.turn_here()).and_then(|progress| crate::resumable::drive_concurrent(kernel, progress, &answer))
+    }
+
     /// Whether a dispatch begun on this thread runs where it is: on an owner kernel, on the store seam, running a step on
     /// this kernel, or, judged by `opener_turn`, inside a run. A thread running another program's owner's turn is inside
     /// this program's run only when it runs a step on one of this pool's kernels; any other thread is inside one on a
@@ -3351,6 +3386,30 @@ impl crate::kernel::Turn<'_> {
         let owner = self.session_owner()?;
         let sent = self.entry_program().is_some() || (self.host_served_program().is_some() && crate::dispatch_trace::answer_dispatch_id().is_none());
         (!sent).then_some(owner)
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod posted_dispatch_tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    // P-058 step 11 W9: a host's thread running another program's posted dispatch in place is that program's turn, so a
+    // guest that calls back into its opener runs where it is rather than waiting on its own mailbox.
+    #[test]
+    fn a_thread_running_another_programs_posted_dispatch_in_place_is_its_opener_turn() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default()).shared();
+        let _driving = super::super::scheduler::DrivingHere::enter(1);
+        assert_eq!(kernel.guest_opener_turn(false), Some(true), "a guest that does not call back is sent and waited on");
+        assert_eq!(kernel.guest_opener_turn(true), None, "a guest that calls back runs where it is");
+    }
+
+    // Control: a host's thread running nothing in place is no opener's turn.
+    #[test]
+    fn control_a_thread_running_nothing_in_place_is_no_openers_turn() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default()).shared();
+        assert_eq!((kernel.guest_opener_turn(false), kernel.guest_opener_turn(true)), (Some(false), Some(false)));
     }
 }
 

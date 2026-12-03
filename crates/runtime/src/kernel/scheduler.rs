@@ -248,7 +248,7 @@ impl Drop for Blocking {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use threads::{answering_parked_for, holds_a_turn, in_host_ask, on_scheduler_thread, run_next_tables, scheduler_tables, AnsweringParked, Schedulers};
+pub(crate) use threads::{answering_parked_for, driving_here_for, holds_a_turn, in_host_ask, on_scheduler_thread, run_next_tables, scheduler_tables, AnsweringParked, DrivingHere, Schedulers};
 
 /// Whether the calling thread is one of the process's scheduler threads.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -269,6 +269,22 @@ pub(crate) fn answering_parked_for() -> Option<usize> {
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 pub(crate) fn in_host_ask() -> bool {
     false
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) fn driving_here_for() -> Option<usize> {
+    None
+}
+
+/// A calling-thread kernel starts no threads, so no host's thread runs a posted dispatch in place beside it.
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+pub(crate) struct DrivingHere;
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+impl DrivingHere {
+    pub(crate) fn enter(_pool: usize) -> Self {
+        DrivingHere
+    }
 }
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]

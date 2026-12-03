@@ -103,6 +103,28 @@ thread_local! {
     static ON: RefCell<Option<(Arc<Schedulers>, u64)>> = const { RefCell::new(None) };
     static DEPTH: Cell<usize> = const { Cell::new(0) };
     static ANSWERING_PARKED: Cell<Option<usize>> = const { Cell::new(None) };
+    static DRIVING_HERE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// A host's thread running a dispatch it posted to the owner pool `pool` in place, because the kernel ruled it runs
+/// where it is (P-058 step 11 W9), until dropped.
+pub(crate) struct DrivingHere(Option<usize>);
+
+impl DrivingHere {
+    pub(crate) fn enter(pool: usize) -> Self {
+        DrivingHere(DRIVING_HERE.with(|on| on.replace(Some(pool))))
+    }
+}
+
+impl Drop for DrivingHere {
+    fn drop(&mut self) {
+        DRIVING_HERE.with(|on| on.set(self.0));
+    }
+}
+
+/// The owner pool whose posted dispatch the calling thread runs in place.
+pub(crate) fn driving_here_for() -> Option<usize> {
+    DRIVING_HERE.with(Cell::get)
 }
 
 /// An I/O pool thread answering the host asks of a turn of the owner pool `pool` parked, until dropped: what it does is
