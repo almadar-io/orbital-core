@@ -16,7 +16,7 @@ use orbital_core_base::row_set::RowSetRef;
 use crate::config::KernelConfig;
 use crate::tick_clock::Calendar;
 use crate::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
-use crate::kernel::{EntryError, KernelError, RequestSession, RuntimeKernel, SessionStream};
+use crate::kernel::{EntryError, KernelError, LiveStream, RequestSession, RuntimeKernel, SessionStream};
 use crate::entity_source::EntitySource;
 use crate::effects::response::{EventRequest, EventResponse};
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -160,6 +160,8 @@ pub struct EmbeddedServer {
     ended_flights: Mutex<HashMap<u64, String>>,
     /// The live streams the host reported open, by the id it closes them with: while one is open its session lives.
     streams: Mutex<HashMap<u64, SessionStream>>,
+    /// The client live streams the host opened, by the id it reads and closes them with.
+    live_streams: Mutex<HashMap<u64, LiveStream>>,
     /// The run queue: what waits for its process. The kernel, not the host, picks what runs next (a resume before a later start).
     queued: Mutex<RunQueue>,
     /// Row-set resolves waiting on the host; they share `next_flight`'s ids with the dispatches.
@@ -301,6 +303,7 @@ impl EmbeddedServer {
             tick_relay: Mutex::new(Default::default()),
             flights: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            live_streams: Mutex::new(HashMap::new()),
             queued: Mutex::new(RunQueue::default()),
             resolves: Mutex::new(HashMap::new()),
             ended_flights: Mutex::new(HashMap::new()),
@@ -321,6 +324,7 @@ impl EmbeddedServer {
             tick_relay: Mutex::new(Default::default()),
             flights: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            live_streams: Mutex::new(HashMap::new()),
             queued: Mutex::new(RunQueue::default()),
             resolves: Mutex::new(HashMap::new()),
             ended_flights: Mutex::new(HashMap::new()),
@@ -346,6 +350,7 @@ impl EmbeddedServer {
             tick_relay: Mutex::new(Default::default()),
             flights: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            live_streams: Mutex::new(HashMap::new()),
             queued: Mutex::new(RunQueue::default()),
             resolves: Mutex::new(HashMap::new()),
             ended_flights: Mutex::new(HashMap::new()),
@@ -743,6 +748,39 @@ impl EmbeddedServer {
     pub fn close_session_stream(&self, id: u64) -> bool {
         let stream = self.streams.lock().remove(&id);
         stream.is_some()
+    }
+
+    /// A live stream of `client` opened, resumed after the frame `since` names (EXEC-DIST-9). Answers the id the host
+    /// reads it and closes it with.
+    pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Result<u64, String> {
+        let stream = self.kernel.open_live_stream(client, since).ok_or_else(|| format!("{client}: not a session id"))?;
+        let id = self.next_id();
+        self.live_streams.lock().insert(id, stream);
+        Ok(id)
+    }
+
+    /// The next frame live stream `id` sends, as JSON with its `id`; `null` when it has none now or is closed.
+    pub fn live_stream_next(&self, id: u64) -> Result<String, String> {
+        let frame = self.live_streams.lock().get_mut(&id).and_then(|stream| stream.next(&self.kernel));
+        match frame {
+            Some(frame) => to_js_readable_json(&frame.value()),
+            None => Ok("null".to_string()),
+        }
+    }
+
+    /// The live stream `id` closed; the client's frames stay with its session for the next stream it opens.
+    pub fn close_live_stream(&self, id: u64) -> bool {
+        let stream = self.live_streams.lock().remove(&id);
+        stream.is_some()
+    }
+
+    /// Publish `item` to the clients' live windows (EXEC-DIST-9); answers the open live streams that have a frame to
+    /// read, as a JSON array of ids.
+    pub fn live_publish(&self, item_json: &str) -> Result<String, String> {
+        let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
+        let clients = self.kernel.live_publish(&item);
+        let ready: Vec<u64> = self.live_streams.lock().iter().filter(|(_, stream)| clients.iter().any(|client| client == stream.client())).map(|(id, _)| *id).collect();
+        serde_json::to_string(&ready).map_err(|e| e.to_string())
     }
 
     /// Whether `flight` is a dispatch parked on host asks: it holds its process, so a request for that process queues

@@ -1481,7 +1481,7 @@ mod host_effects;
 mod repaint;
 mod viewer_scope;
 mod live;
-pub use live::{live_boot_id, HostRan, LiveFrames, SENT_KEPT};
+pub use live::{live_boot_id, HostRan, LiveFrame, LiveFrames, LiveStream, SENT_KEPT};
 mod session_life;
 mod identity_session;
 mod theme_session;
