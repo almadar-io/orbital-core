@@ -217,14 +217,19 @@ impl RuntimeKernel {
             source.orbital = identity.orbital;
             source.orbital_id = identity.orbital_id;
             source.trait_id = identity.trait_id;
-            source.event_id = self
-                .registry.trait_definitions
-                .read()
-                .get(&trait_name)
-                .and_then(|def| def.emits.as_ref())
-                .and_then(|emits| emits.iter().find(|e| e.event == emitted.event))
-                .and_then(|contract| contract.event_id.clone());
+            source.event_id = self.emit_event_id(&trait_name, &emitted.event);
         }
+    }
+
+    /// The id of `trait_name`'s emit contract for `event`, when the schema carries one.
+    pub(super) fn emit_event_id(&self, trait_name: &str, event: &str) -> Option<String> {
+        self.registry
+            .trait_definitions
+            .read()
+            .get(trait_name)
+            .and_then(|def| def.emits.as_ref())
+            .and_then(|emits| emits.iter().find(|e| e.event == event))
+            .and_then(|contract| contract.event_id.clone())
     }
 
     /// The envelope this trait stamps on its emits: `{ orbital, trait }` plus the ids the schema carries.

@@ -47,6 +47,28 @@ impl RuntimeKernel {
         items
     }
 
+    /// One live message of a running `call-service` (its site's `emit.onMessage`): `event` stamped as the calling trait
+    /// `trait_name`, for the tab that asked only.
+    pub fn live_message_item(&self, trait_name: &str, event: &str, payload: Value, client_id: Option<&str>) -> LiveBroadcastItem {
+        let mut source = self.emit_source(trait_name);
+        source.event_id = self.emit_event_id(trait_name, event);
+        source.origin_client_id = client_id.map(str::to_string);
+        LiveBroadcastItem {
+            event: event.to_string(),
+            payload: Some(payload),
+            source,
+            origin_client_id: client_id.map(str::to_string),
+            target: crate::effects::LiveTarget::Origin,
+            dispatch: None,
+        }
+    }
+
+    /// [`Self::live_message_item`] across the JSON boundary: the payload JSON in, the `LiveBroadcastItem` JSON out.
+    pub fn live_message_item_json(&self, trait_name: &str, event: &str, payload_json: &str, client_id: Option<&str>) -> Result<String, String> {
+        let payload: Value = orbital_core_base::json_value::parse_deep_json(payload_json, "payload_json")?;
+        serde_json::to_string(&self.live_message_item(trait_name, event, payload, client_id)).map_err(|e| e.to_string())
+    }
+
     /// The dispatch a completion sends the tab that asked: with no asking tab, a trait of no orbital, or a completion
     /// that stepped nothing a browser runs, none.
     pub fn host_dispatch_item(&self, ran: &HostRan<'_>, response: EventResponse, client_id: Option<&str>) -> Option<LiveBroadcastItem> {
