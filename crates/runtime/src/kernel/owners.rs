@@ -1335,6 +1335,25 @@ impl OwnerPool {
         self.mail(to, id, message)
     }
 
+    /// A reply for work a host waits on that the kernel answers itself, ended with the viewers' dispatches when the program ends.
+    /// On the calling-thread scheduler a send only enqueues, so its reply's waiter runs what is runnable until it lands.
+    pub(crate) fn viewer_dispatches_reply_to(self: &Arc<Self>) -> (super::viewer_dispatch::ViewerReplyTo, super::viewer_dispatch::ViewerReply) {
+        let (reply, mut waiting) = self.viewer_dispatches.reply_to();
+        if !self.threads {
+            waiting.here = Some(Arc::downgrade(self));
+        }
+        (reply, waiting)
+    }
+
+    /// Send `dispatch` to the mailbox `to` names, run as `to`'s context says: no thread is read, so any thread may send it.
+    pub(crate) fn resend(self: &Arc<Self>, to: &super::viewer_dispatch::Resend, dispatch: super::viewer_dispatch::ViewerDispatch) -> super::viewer_dispatch::ViewerReply {
+        let (reply, mut waiting) = self.viewer_dispatches_reply_to();
+        waiting.resend = Some(to.clone());
+        let message = super::viewer_dispatch::ViewerMessage { dispatch, thread: to.thread.clone(), viewer: to.viewer.clone(), reply };
+        self.send(to.to, OwnerMessage::Dispatch(Box::new(message)));
+        waiting
+    }
+
     /// [`Self::send`] to the process `id` names, where the message alone does not: a store frame's completion.
     pub(crate) fn mail(self: &Arc<Self>, to: Option<usize>, id: ProcessId, message: OwnerMessage) -> bool {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, to = ?to, "owner message");
@@ -1655,7 +1674,7 @@ impl OwnerPool {
 
     /// On the calling-thread scheduler a send runs nothing: the sender that waits for its message to have run drains until
     /// `ran` holds (EXEC-CONC-2).
-    fn drain_here_until(&self, ran: impl Fn() -> bool) {
+    pub(crate) fn drain_here_until(&self, ran: impl Fn() -> bool) {
         if !self.threads {
             let _ = self.with_here_queue(|queue| queue.drain_until(ran));
         }
@@ -3191,10 +3210,8 @@ impl crate::kernel::Turn<'_> {
             return Err(dispatch);
         }
         let thread = super::viewer_dispatch::ViewerThread::of_thread(self.kernel(), dispatch.host.take());
-        let (reply, waiting) = pool.viewer_dispatches.reply_to();
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %owner_label(Some(to)), "owner:viewer-dispatch");
-        pool.send(Some(to), OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: viewer.to_string(), reply })));
-        Ok(waiting)
+        Ok(pool.resend(&super::viewer_dispatch::Resend { to: Some(to), viewer: viewer.to_string(), thread }, dispatch))
     }
 
     /// A dispatch a host's thread begins on the program's own state with no viewer (P-058 L8): an inbound delivery, a
@@ -3229,10 +3246,8 @@ impl crate::kernel::Turn<'_> {
             }
         }
         dispatch.target = row;
-        let (reply, waiting) = pool.viewer_dispatches.reply_to();
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, to = %owner_label(to), "owner:program-dispatch");
-        pool.send(to, OwnerMessage::Dispatch(Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread, viewer, reply })));
-        Ok(waiting)
+        Ok(pool.resend(&super::viewer_dispatch::Resend { to, viewer, thread }, dispatch))
     }
 
     /// A dispatch or mount a guest's host begins on this, the guest's, program (P-058): sent as
@@ -3411,6 +3426,62 @@ mod posted_dispatch_tests {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default()).shared();
         assert_eq!((kernel.guest_opener_turn(false), kernel.guest_opener_turn(true)), (Some(false), Some(false)));
     }
+
+    /// `Page` seeds on `/desk`; `Seeder` hears the route's `$MOUNT`.
+    fn mounting_desk() -> Arc<RuntimeKernel> {
+        mounting_desk_on(false)
+    }
+
+    fn mounting_desk_on(calling_thread: bool) -> Arc<RuntimeKernel> {
+        super::store_ask_frame_tests::served_on(calling_thread, serde_json::json!({ "name": "desk", "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "string", "default": "" }] },
+            "traits": [
+                { "name": "Page", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } },
+                { "name": "Seeder", "linkedEntity": "Note", "listens": [{ "event": "$MOUNT", "triggers": "SEED_PAGE" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "SEED_PAGE", "name": "Seed page", "payloadSchema": [{ "name": "route", "type": "string", "required": true }] }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "SEED_PAGE", "effects": [["set", "@entity.got", "@payload.route"]] }] } }],
+            "pages": [{ "name": "DeskPage", "path": "/desk", "traits": [{ "ref": "Page" }] }] }] }))
+    }
+
+    fn desk_mount(route: Option<&str>) -> super::super::viewer_dispatch::RouteMount {
+        let seed = crate::effects::MountSeed { r#trait: "Page".to_string(), event: crate::effects::LifecycleEvent::Init };
+        super::super::viewer_dispatch::RouteMount { route: route.map(str::to_string), crumb: None, seeds: vec![seed], entity_id: None, payload: Value::Null }
+    }
+
+    // P-058 step 11 W9: a route mount is posted once and is the kernel's to sequence: its `$MOUNT` deliveries are sent to
+    // the program's mailbox, the seeds follow as the next message once their lineage settles, and the one reply carries
+    // the deliveries' outcomes then the seeds'.
+    #[test]
+    fn a_posted_route_mount_is_sent_and_its_one_reply_answers_the_mount_deliveries_then_the_seeds() {
+        let kernel = mounting_desk();
+        let reply = kernel.post_route_mount(desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program);
+        assert!(reply.resend.is_some(), "the mount was sent to an owner, not run on the host's thread");
+        let outcomes = reply.wait().expect("the mount runs");
+        let traits: Vec<&str> = outcomes.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!((traits.first(), traits.last()), (Some(&"Seeder"), Some(&"Page")), "{traits:?}");
+    }
+
+    // Twin on the calling-thread scheduler: the same mount answers the deliveries then the seeds.
+    #[test]
+    fn a_posted_route_mount_on_the_calling_thread_answers_the_mount_deliveries_then_the_seeds() {
+        let kernel = mounting_desk_on(true);
+        let outcomes = kernel.post_route_mount(desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program).wait().expect("the mount runs");
+        let traits: Vec<&str> = outcomes.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!((traits.first(), traits.last()), (Some(&"Seeder"), Some(&"Page")), "{traits:?}");
+    }
+
+    // Control: a mount whose route announces nothing is one dispatch, still sent, with only the seeds' outcomes.
+    #[test]
+    fn control_a_route_less_posted_mount_answers_only_its_seeds() {
+        let kernel = mounting_desk();
+        let reply = kernel.post_route_mount(desk_mount(None), None, None, super::super::viewer_dispatch::PostTo::Program);
+        assert!(reply.resend.is_some());
+        let outcomes = reply.wait().expect("the mount runs");
+        assert!(outcomes.iter().all(|(name, _)| name == "Page"), "{outcomes:?}");
+    }
 }
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
@@ -3452,7 +3523,7 @@ mod store_ask_frame_tests {
     }
 
     /// A served kernel whose owners' mailboxes run on the scheduler threads, or, `calling_thread`, on the calling thread.
-    fn served_on(calling_thread: bool, program: serde_json::Value) -> Arc<RuntimeKernel> {
+    pub(super) fn served_on(calling_thread: bool, program: serde_json::Value) -> Arc<RuntimeKernel> {
         let schema = from_json_value(&program).unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));

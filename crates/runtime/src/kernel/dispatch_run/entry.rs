@@ -306,56 +306,80 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload)
     }
 
-    /// EXEC-SEED-7 for a host that settles deferred asks on threads of its own: the `$MOUNT` deliveries run as a
-    /// dispatch of their own, the kernel waits until every ask they deferred, and every ask those asks' completions
-    /// and dispatches deferred, has settled, and only then the seeds run. `drive` starts one dispatch and runs it to its
-    /// end, begun in the lineage it is given (`None`: the one the caller runs in), so the host's scope for it is open
-    /// before the dispatch steps. Each start owns what it reads, so the host may run it on another thread (P5-3).
+    /// EXEC-SEED-7, posted by a host for the tab `client_id` in the route mount `lineage` as `to` names (P-058 step 11 W9):
+    /// the `$MOUNT` deliveries run as a dispatch of their own in a lineage of their own, and once every ask they
+    /// deferred, and every ask those asks' completions and dispatches deferred, has settled, the seeds run as the next
+    /// dispatch, sent to the same mailbox as the same viewer. Nothing waits in between: the settle wakes the seeds. The
+    /// host waits on the one reply, the deliveries' outcomes then the seeds'. A mount the kernel runs where it was posted
+    /// (no scheduler owns it) runs both steps here.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub fn run_route_mount<E>(
+    pub fn post_route_mount(
         self: &Arc<Self>,
-        route: Option<&str>,
-        crumb: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-        mut drive: impl for<'s> FnMut(
-            crate::kernel::viewer_dispatch::DispatchStart,
-            Option<&'s std::sync::Arc<super::mount_barrier::MountLineage>>,
-        ) -> Result<DispatchOutcomes, E>,
-    ) -> Result<DispatchOutcomes, E> {
-        let payload = self.with_route_params(route, payload);
-        let announced = match self.require_payload(
-            seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
-            &payload,
-        ) {
-            Err(error) => return drive(Box::new(move |_| -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
-            Ok(()) => match route
-                .map(|route| self.route_mount_deliveries(route, crumb))
-                .transpose()
-            {
-                Err(error) => return drive(Box::new(move |_| -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None),
-                Ok(deliveries) => deliveries.unwrap_or_default(),
-            },
-        };
-        let (seeds, entity_id) = (seeds.to_vec(), entity_id.map(str::to_string));
-        if announced.is_empty() {
-            let kernel = Arc::clone(self);
-            return drive(Box::new(move |_| kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None);
+        mount: crate::kernel::viewer_dispatch::RouteMount,
+        client_id: Option<String>,
+        lineage: Option<Arc<super::mount_barrier::MountLineage>>,
+        to: crate::kernel::viewer_dispatch::PostTo,
+    ) -> crate::kernel::viewer_dispatch::ViewerReply {
+        use crate::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch, ViewerReply};
+        let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload } = mount;
+        let payload = self.with_route_params(route.as_deref(), payload);
+        if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload) {
+            return ViewerReply::answered(Err(error.into()));
         }
-        let lineage = std::sync::Arc::new(super::mount_barrier::MountLineage::default());
-        let mut outcomes = {
-            let _announcing = Announcing::enter(&self.mount);
-            let (kernel, row) = (Arc::clone(self), entity_id.clone());
-            let announced = drive(Box::new(move |_| kernel.start_dispatch_announce(announced, row.as_deref())), Some(&lineage))?;
-            if let Err(error) = self.await_lineage(&lineage, |open| open == 0) {
-                return drive(Box::new(move |_| -> Result<Progress<DispatchOutcomes>, DispatchError> { Err(error.into()) }), None);
-            }
-            announced
+        let announced = match route.as_deref().map(|route| self.route_mount_deliveries(route, crumb.as_deref())).transpose() {
+            Err(error) => return ViewerReply::answered(Err(error.into())),
+            Ok(deliveries) => deliveries.unwrap_or_default(),
         };
-        let kernel = Arc::clone(self);
-        outcomes.extend(drive(Box::new(move |_| kernel.start_dispatch_mount(&seeds, entity_id.as_deref(), payload)), None)?);
-        Ok(outcomes)
+        let seeding: DispatchStart = {
+            let (kernel, row) = (Arc::clone(self), entity_id.clone());
+            Box::new(move |_| kernel.start_dispatch_mount(&seeds, row.as_deref(), payload))
+        };
+        let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>| {
+            self.host_turn(None).post_dispatch(ViewerDispatch::new(client_id.clone(), lineage, None, start), to)
+        };
+        if announced.is_empty() {
+            return post(seeding, lineage);
+        }
+        let announce_lineage = Arc::new(super::mount_barrier::MountLineage::default());
+        let announcing = AnnouncingHeld::enter(Arc::clone(self));
+        let announcing_start: DispatchStart = {
+            let (kernel, row) = (Arc::clone(self), entity_id);
+            Box::new(move |_| kernel.start_dispatch_announce(announced, row.as_deref()))
+        };
+        let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)));
+        match (announce.resend.clone(), self.owners.get().cloned()) {
+            (Some(resend), Some(pool)) => {
+                let (outer, mut waiting) = pool.viewer_dispatches_reply_to();
+                waiting.resend = Some(resend.clone());
+                announce.when_ready(move |announced| {
+                    let announced = match announced {
+                        Err(error) => return outer.send(Err(error)),
+                        Ok(announced) => announced,
+                    };
+                    announce_lineage.when_settled(Box::new(move || {
+                        drop(announcing);
+                        pool.resend(&resend, ViewerDispatch::new(client_id, lineage, None, seeding)).when_ready(move |seeded| {
+                            outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
+                        });
+                    }));
+                });
+                waiting
+            }
+            _ => {
+                let mut outcomes = match announce.wait() {
+                    Err(error) => return ViewerReply::answered(Err(error)),
+                    Ok(announced) => announced,
+                };
+                if let Err(error) = self.await_lineage(&announce_lineage, |open| open == 0) {
+                    return ViewerReply::answered(Err(error.into()));
+                }
+                drop(announcing);
+                ViewerReply::answered(post(seeding, lineage).wait().map(|seeded| {
+                    outcomes.extend(seeded);
+                    outcomes
+                }))
+            }
+        }
     }
 
     pub(in crate::kernel) fn start_dispatch_announce(
@@ -1557,6 +1581,25 @@ impl<'a> Announcing<'a> {
 impl Drop for Announcing<'_> {
     fn drop(&mut self) {
         self.0.write().announcing = false;
+    }
+}
+
+/// [`Announcing`] held by a route mount posted to its owners, across the messages it runs as, until its lineage settles.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+struct AnnouncingHeld(Arc<RuntimeKernel>);
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl AnnouncingHeld {
+    fn enter(kernel: Arc<RuntimeKernel>) -> Self {
+        kernel.mount.write().announcing = true;
+        Self(kernel)
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Drop for AnnouncingHeld {
+    fn drop(&mut self) {
+        self.0.mount.write().announcing = false;
     }
 }
 

@@ -252,6 +252,11 @@ impl<T> CallSlot<T> {
         self.fill(Err(Down::Timeout));
     }
 
+    /// Take the reply once it has landed, never waiting: for a caller woken by [`Self::when_ready`].
+    pub(crate) fn take(&self) -> Option<Result<T, Down>> {
+        self.state.lock().reply.take()
+    }
+
     /// Wait in place for the reply and take it: for the one caller that owns the answer.
     pub(crate) fn wait(&self) -> Result<T, Down> {
         let mut state = self.state.lock();

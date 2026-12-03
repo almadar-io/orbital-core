@@ -135,6 +135,29 @@ pub struct ViewerReply {
     slot: Arc<CallSlot<Sent>>,
     sent_ns: u64,
     times: Arc<ViewerTimes>,
+    /// Where the dispatch was sent and who it runs as, for a later dispatch of the same work sent there with no thread to
+    /// read (a route mount's seeds); `None` for one run where it was posted.
+    pub(crate) resend: Option<Resend>,
+    /// The calling-thread pool it was sent to, whose queued turns its waiter runs until it lands.
+    pub(crate) here: Option<std::sync::Weak<super::owners::OwnerPool>>,
+}
+
+/// The mailbox a viewer's dispatch was sent to and the context it runs in, taken by value when it was sent.
+#[derive(Clone)]
+pub(crate) struct Resend {
+    pub(crate) to: Option<usize>,
+    pub(crate) viewer: String,
+    pub(crate) thread: ViewerThread,
+}
+
+/// A route mount a host posts (EXEC-SEED-7): the route's `$MOUNT` deliveries, then, once the work they started has
+/// settled, the page's seeds.
+pub struct RouteMount {
+    pub route: Option<String>,
+    pub crumb: Option<String>,
+    pub seeds: Vec<crate::effects::MountSeed>,
+    pub entity_id: Option<String>,
+    pub payload: orbital_core_base::value::Value,
 }
 
 /// Where a host posts a dispatch it begins (P-058 step 11 W9): the kernel sends it there, or runs it where it is.
@@ -155,17 +178,20 @@ impl ViewerReply {
         let slot = Arc::new(CallSlot::new("a dispatch run where it was posted".to_string(), None));
         let now = super::scheduler::clock_ns();
         slot.fill(Ok((now, result)));
-        ViewerReply { slot, sent_ns: now, times: Arc::default() }
+        ViewerReply { slot, sent_ns: now, times: Arc::default(), resend: None, here: None }
     }
 
-    /// Whether the dispatch's result has landed.
-    pub(crate) fn ready(&self) -> bool {
-        self.slot.ready()
+    /// Run `then` with the result once it lands, on the thread that lands it, at once when it has.
+    pub(crate) fn when_ready(self, then: impl FnOnce(Reply) + Send + 'static) {
+        let slot = Arc::clone(&self.slot);
+        slot.when_ready(Box::new(move || {
+            let landed = self.slot.take().unwrap_or(Err(Down::NoReply));
+            then(self.landed(landed));
+        }));
     }
 
-    /// Wait for the dispatch's result.
-    pub fn wait(self) -> Reply {
-        match self.slot.wait() {
+    fn landed(&self, landed: Result<Sent, Down>) -> Reply {
+        match landed {
             Ok((replied_ns, result)) => {
                 self.times.reply.since(replied_ns);
                 self.times.total.since(self.sent_ns);
@@ -176,6 +202,20 @@ impl ViewerReply {
                 Err(DispatchError::Down(down))
             }
         }
+    }
+
+    /// Whether the dispatch's result has landed.
+    pub(crate) fn ready(&self) -> bool {
+        self.slot.ready()
+    }
+
+    /// Wait for the dispatch's result.
+    pub fn wait(self) -> Reply {
+        if let Some(pool) = self.here.as_ref().and_then(std::sync::Weak::upgrade) {
+            pool.drain_here_until(|| self.slot.ready());
+        }
+        let landed = self.slot.wait();
+        self.landed(landed)
     }
 }
 
@@ -224,7 +264,7 @@ impl ViewerBook {
             "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended",
             "a turn of the viewer's dispatch panicked; the message was dropped",
         );
-        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times) })
+        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None })
     }
 
     /// End every dispatch sent and not answered with `down`.
