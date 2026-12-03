@@ -1,0 +1,144 @@
+//! The one host port (P-058 step 11 W8): everything a host does with a served kernel is post a message in and take what
+//! comes out. A host posts a request, the answers to an ask, a wake at the instant the kernel named, or a stream opened or
+//! closed; it takes asks to answer with raw I/O, replies, and the next instant to wake the kernel. Queued work, tick
+//! firing and the order replies come out in are the kernel's, so a host neither sequences nor retries anything.
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use super::server::{EmbeddedServer, ServerProgress, ServerRefusal};
+use crate::effects::response::{EventRequest, EventResponse, RunTick};
+use crate::kernel::request::RequestCaller;
+use crate::resumable::{IoReply, PendingRequest};
+use orbital_core_base::bus_event::tick_event_key;
+use orbital_core_base::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+
+/// A message a host posts to the kernel.
+pub enum PortIn {
+    Request { orbital: String, request: Box<EventRequest>, caller: RequestCaller },
+    Answer { flight: u64, replies: Vec<IoReply> },
+    /// The instant the last [`PortOut::NextWake`] named has come.
+    Wake,
+    StreamOpened { client: String },
+    StreamClosed { stream: u64 },
+}
+
+/// What a reply answers: a request the host posted, or a tick the kernel fired on a wake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Request,
+    Tick { orbital: String, trait_name: String, tick: String },
+}
+
+/// What the kernel hands its host.
+#[derive(Debug)]
+pub enum PortOut {
+    /// Raw I/O to answer with [`PortIn::Answer`] under `flight`.
+    Asks { ticket: u64, flight: u64, requests: Vec<PendingRequest> },
+    Reply { ticket: u64, origin: Origin, result: Result<EventResponse, ServerRefusal> },
+    /// How long after the post's `now_ms` to post [`PortIn::Wake`]; `None`: no wake until the host posts again.
+    NextWake { in_ms: Option<u64> },
+}
+
+#[derive(Default)]
+struct Tickets {
+    next: u64,
+    by_flight: HashMap<u64, (u64, Origin)>,
+    by_queued: HashMap<u64, (u64, Origin)>,
+    out: VecDeque<PortOut>,
+}
+
+impl Tickets {
+    fn mint(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+}
+
+pub struct HostPort {
+    server: EmbeddedServer,
+    tickets: Mutex<Tickets>,
+}
+
+impl HostPort {
+    pub fn new(server: EmbeddedServer) -> Self {
+        Self { server, tickets: Mutex::new(Tickets::default()) }
+    }
+
+    pub fn server(&self) -> &EmbeddedServer {
+        &self.server
+    }
+
+    /// Post `input` at monotonic `now_ms`. Answers the ticket the input is known by: a request's own (an answer carries
+    /// on its request's), a wake's pass, a stream's id.
+    pub fn post(&self, input: PortIn, now_ms: u64) -> u64 {
+        let ticket = match input {
+            PortIn::Request { orbital, request, caller } => {
+                let ticket = self.tickets.lock().mint();
+                let progress = self.server.start_as(&orbital, *request, caller);
+                self.settle(ticket, Origin::Request, progress);
+                ticket
+            }
+            PortIn::Answer { flight, replies } => {
+                let owner = self.tickets.lock().by_flight.remove(&flight);
+                let (ticket, origin) = owner.unwrap_or_else(|| (self.tickets.lock().mint(), Origin::Request));
+                let progress = self.server.resume(flight, replies);
+                self.settle(ticket, origin, progress);
+                ticket
+            }
+            PortIn::Wake => {
+                let pass = self.tickets.lock().mint();
+                for (orbital, fired) in self.server.tick_pass(now_ms) {
+                    for fired in fired {
+                        let ticket = self.tickets.lock().mint();
+                        let request = EventRequest {
+                            event: tick_event_key(&fired.tick),
+                            run_tick: Some(RunTick { trait_name: fired.trait_name.clone(), tick: fired.tick.clone() }),
+                            target_trait: Some(fired.trait_name.clone()),
+                            ..Default::default()
+                        };
+                        let progress = self.server.start(&orbital, request);
+                        let origin = Origin::Tick { orbital: orbital.clone(), trait_name: fired.trait_name, tick: fired.tick };
+                        self.settle(ticket, origin, progress);
+                    }
+                }
+                pass
+            }
+            PortIn::StreamOpened { client } => self.server.open_session_stream(&client),
+            PortIn::StreamClosed { stream } => {
+                self.server.close_session_stream(stream);
+                stream
+            }
+        };
+        while let Some((queued, progress)) = self.server.next() {
+            let owner = self.tickets.lock().by_queued.remove(&queued);
+            match owner {
+                Some((ticket, origin)) => self.settle(ticket, origin, progress),
+                None => tracing::error!(queued, "the kernel started queued work no port ticket holds"),
+            }
+        }
+        let in_ms = self.server.next_wake_in_ms(now_ms);
+        self.tickets.lock().out.push_back(PortOut::NextWake { in_ms });
+        ticket
+    }
+
+    /// The oldest output not yet taken.
+    pub fn take(&self) -> Option<PortOut> {
+        self.tickets.lock().out.pop_front()
+    }
+
+    fn settle(&self, ticket: u64, origin: Origin, progress: Result<ServerProgress, ServerRefusal>) {
+        let mut tickets = self.tickets.lock();
+        match progress {
+            Ok(ServerProgress::Done(response)) => tickets.out.push_back(PortOut::Reply { ticket, origin, result: Ok(response) }),
+            Ok(ServerProgress::Await { flight, requests }) => {
+                tickets.by_flight.insert(flight, (ticket, origin));
+                tickets.out.push_back(PortOut::Asks { ticket, flight, requests });
+            }
+            Ok(ServerProgress::Queued { ticket: queued }) => {
+                tickets.by_queued.insert(queued, (ticket, origin));
+            }
+            Err(refusal) => tickets.out.push_back(PortOut::Reply { ticket, origin, result: Err(refusal) }),
+        }
+    }
+}

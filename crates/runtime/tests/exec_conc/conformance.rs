@@ -262,6 +262,56 @@ fn exec_conc_2_control_the_same_request_with_no_asking_dispatch_queues_and_once_
     assert_eq!(server.get_state("Counter", None), "two");
 }
 
+mod host_port {
+    use super::{answered, held_schema, targeted};
+    use orbital_core_runtime::embed::host_port::{HostPort, Origin, PortIn, PortOut};
+    use orbital_core_runtime::embed::EmbeddedServer;
+    use orbital_core_runtime::kernel::request::RequestCaller;
+
+    fn request(event: &str, target: &str) -> PortIn {
+        PortIn::Request { orbital: "Main".to_string(), request: Box::new(targeted(event, target)), caller: RequestCaller::default() }
+    }
+
+    fn drain(port: &HostPort) -> Vec<PortOut> {
+        std::iter::from_fn(|| port.take()).collect()
+    }
+
+    // P-058 step 11 W8: the host posts a request and an answer and takes asks and replies; the request queued behind the
+    // parked dispatch comes out replied after the answer, with no host call to start it.
+    #[test]
+    fn a_host_on_the_port_answers_asks_and_takes_queued_replies_without_sequencing_anything() {
+        let port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        let asker = port.post(request("ASK", "Asker"), 0);
+        let touch = port.post(request("TOUCH", "Counter"), 0);
+        let out = drain(&port);
+        let [PortOut::Asks { ticket, flight, .. }, PortOut::NextWake { .. }, PortOut::NextWake { .. }] = out.as_slice() else {
+            panic!("the ask comes out, the queued request does not: {out:?}");
+        };
+        assert_eq!(*ticket, asker);
+        let flight = *flight;
+        let Some(PortOut::Asks { requests, .. }) = out.into_iter().next() else { unreachable!() };
+        assert_eq!(port.post(PortIn::Answer { flight, replies: answered(requests) }, 0), asker);
+        let replies: Vec<(u64, bool)> = drain(&port)
+            .into_iter()
+            .filter_map(|out| match out {
+                PortOut::Reply { ticket, origin: Origin::Request, result } => Some((ticket, result.is_ok())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, [(asker, true), (touch, true)]);
+        assert_eq!(port.server().get_state("Counter", None), "one");
+    }
+
+    // Control: with nothing parked, a request is replied at once and nothing else comes out but the wake.
+    #[test]
+    fn control_a_request_with_its_process_free_is_replied_at_once() {
+        let port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        let touch = port.post(request("TOUCH", "Counter"), 0);
+        let out = drain(&port);
+        assert!(matches!(out.as_slice(), [PortOut::Reply { ticket, result: Ok(_), .. }, PortOut::NextWake { in_ms: None }] if *ticket == touch), "{out:?}");
+    }
+}
+
 mod client_fold_order {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     use orbital_core_base::schema::types::OrbitalSchema;

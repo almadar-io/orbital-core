@@ -8,6 +8,7 @@ use std::prelude::v1::*;
 pub mod eval_wire;
 mod client_gpu;
 mod fold_order;
+pub mod host_port;
 mod tick_relay;
 pub mod memory;
 pub mod server;
