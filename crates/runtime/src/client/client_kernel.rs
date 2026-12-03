@@ -34,7 +34,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::bridge::{plan_reseed, resync_leg, seed_into, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge, SessionHeld};
+use crate::client::bridge::{seed_into, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use crate::embed::wire::{MountLegWire, RoutedLeg};
@@ -383,7 +383,7 @@ impl ClientKernel {
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(applied.response);
         let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
-        let mut settled = self.send_legs(bridge.as_ref(), owed, OnRefusal::Fold, settled, None)?.response();
+        let mut settled = self.send_legs(bridge.as_ref(), owed, legs::Refusal::Fold, settled, None)?.response();
         settled.fold_rerenders(&turn.rerender_stale());
         Ok(settled)
     }
@@ -422,7 +422,7 @@ impl ClientKernel {
         let mut settled = EventResponse { success: true, ..Default::default() };
         let (owed, resync) = self.fold(&answer, &none, None, &mut settled)?;
         let owed = owed.into_iter().map(PlannedLeg::follow_on).collect();
-        let mut settled = self.send_legs(bridge.as_ref(), owed, OnRefusal::Fold, settled, None)?.response();
+        let mut settled = self.send_legs(bridge.as_ref(), owed, legs::Refusal::Fold, settled, None)?.response();
         if let Some(resync) = resync {
             settled = self.resync_frames(bridge.as_ref(), &pushed.orbital_name, Some(resync.session), resync.since, settled)?;
         }
@@ -945,25 +945,25 @@ impl ClientKernel {
             return Ok(settled);
         };
         for group in &begun.groups {
-            let rollback = || {
-                for seed in &group.seeds {
-                    let Some((_, b)) = begun.seeds.iter().find(|(s, _)| s.r#trait == seed.trait_name) else { continue };
-                    if let Some(snapshot) = b.dispatch.snapshot.clone() {
-                        self.embedded.kernel().host_turn(None).restore_trait(&seed.trait_name, None, snapshot);
-                    }
-                }
-            };
+            let snapshots = group
+                .seeds
+                .iter()
+                .filter_map(|seed| {
+                    let (_, b) = begun.seeds.iter().find(|(s, _)| s.r#trait == seed.trait_name)?;
+                    Some((seed.trait_name.clone(), b.dispatch.snapshot.clone()?))
+                })
+                .collect();
             let leg = PlannedLeg {
                 orbital: group.orbital.clone(),
                 leg: group.leg.clone(),
                 keeps_state: true,
                 already_delivered: group.already_delivered.clone(),
             };
-            settled = self.send_legs(bridge.as_ref(), vec![leg], OnRefusal::RollBackAndFold(&rollback), settled, None)?.response();
+            settled = self.send_legs(bridge.as_ref(), vec![leg], legs::Refusal::RollBackAndFold(legs::Undo::Restore(snapshots)), settled, None)?.response();
         }
         // The hops the host's replay of the mount cannot reach leave after it, each folded as a dispatch's leg (EXEC-DIST-10).
         for hop in &begun.hops {
-            settled = self.send_legs(bridge.as_ref(), vec![PlannedLeg::follow_on(hop.clone())], OnRefusal::Fold, settled, None)?.response();
+            settled = self.send_legs(bridge.as_ref(), vec![PlannedLeg::follow_on(hop.clone())], legs::Refusal::Fold, settled, None)?.response();
         }
         Ok(settled)
     }
@@ -974,39 +974,14 @@ impl ClientKernel {
         self.embedded.record_mounted(&seeds, &begun.payload, begun.route.as_deref(), begun.crumb.as_deref()).map_err(BridgeError::Server)
     }
 
-    /// Post `leg`; when the host refuses it because this client's session ended or was never set up there (EXEC-DIST-19,
-    /// G-CROSS-706), post what the kernel plans to set the session up again (`plan_reseed`) and the leg once more. A
-    /// second refusal is answered as is.
-    fn send_reseeding(
-        &self,
-        bridge: &dyn ServerBridge,
-        orbital: &str,
-        leg: &crate::effects::response::EventRequest,
-    ) -> Result<EventResponse, BridgeError> {
-        match bridge.send_request(orbital, leg) {
-            Err(BridgeError::SessionEnded(reason)) => {
-                tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, %orbital, %reason, "session refused: mounting again");
-                let plan = plan_reseed(
-                    &self.embedded,
-                    &SessionHeld { orbital: orbital.to_string(), entity_id: None, locale: None },
-                );
-                for reseed in &plan.legs {
-                    let answer = bridge.send_request(&reseed.orbital, &reseed.leg)?;
-                    if answer.success || !reseed.fold_only_on_success {
-                        let none = std::collections::HashSet::new();
-                        self.embedded.apply_server_response_since(&answer, &none, None).map_err(BridgeError::Server)?;
-                    }
-                }
-                let mut answer = Err(BridgeError::SessionEnded(reason));
-                for _ in 0..plan.retries {
-                    answer = bridge.send_request(orbital, leg);
-                    if answer.is_ok() {
-                        break;
-                    }
-                }
-                answer
+    /// Run a leg sequence to its end, answering each post through `bridge` in place.
+    fn drive(&self, bridge: &dyn ServerBridge, legs: &mut legs::Legs, first: legs::Step) -> Result<Sent, BridgeError> {
+        let mut step = first;
+        loop {
+            match step {
+                legs::Step::Post { orbital, leg } => step = legs.answered(self, bridge.send_request(&orbital, &leg)),
+                legs::Step::Done(done) => return done,
             }
-            other => other,
         }
     }
 
@@ -1036,71 +1011,26 @@ impl ClientKernel {
         orbital: &str,
         client_id: Option<String>,
         since: u64,
-        mut settled: EventResponse,
+        settled: EventResponse,
     ) -> Result<EventResponse, BridgeError> {
-        let Some(client_id) = client_id else {
-            return Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into()));
-        };
-        let request = resync_leg(&self.embedded, &crate::kernel::FramesResync { session: client_id, since });
-        let answer = self.send_reseeding(bridge, orbital, &request)?;
-        if answer.success {
-            self.fold(&answer, &std::collections::HashSet::new(), None, &mut settled)?;
-        }
-        Ok(settled)
+        let (mut legs, first) = legs::Legs::resync(self, orbital, client_id, since, settled);
+        self.drive(bridge, &mut legs, first).map(Sent::response)
     }
 
     /// Post each planned leg, shaped for the host it goes to, and fold its answer against the rows it carried; the legs
     /// a fold owes the host follow in order, and a fold that finds a frame gap resyncs (the web's `sendLegs`).
-    /// `on_refusal` is what a planned leg the host fails or refuses does; a leg a fold owed folds its answer as is.
+    /// `refusal` is what a planned leg the host fails or refuses does; a leg a fold owed folds its answer as is.
     fn send_legs(
         &self,
         bridge: &dyn ServerBridge,
-        legs: Vec<PlannedLeg>,
-        on_refusal: OnRefusal<'_>,
-        mut settled: EventResponse,
+        planned: Vec<PlannedLeg>,
+        refusal: legs::Refusal,
+        settled: EventResponse,
         layer: Option<u64>,
     ) -> Result<Sent, BridgeError> {
-        let turn = self.embedded.kernel().host_turn(None);
-        let mut queue: std::collections::VecDeque<(PlannedLeg, bool)> = legs.into_iter().map(|leg| (leg, true)).collect();
-        while let Some((planned, owned)) = queue.pop_front() {
-            let on_refusal = if owned { on_refusal } else { OnRefusal::Fold };
-            let sent = if planned.keeps_state { planned.leg } else { self.embedded.stateful_leg(planned.leg) };
-            let answer = match self.send_reseeding(bridge, &planned.orbital, &sent) {
-                Ok(answer) => answer,
-                Err(e) => {
-                    if let OnRefusal::RollBack(undo) | OnRefusal::RollBackAndFold(undo) = on_refusal {
-                        undo();
-                    }
-                    return Err(e);
-                }
-            };
-            if !answer.success {
-                match on_refusal {
-                    OnRefusal::RollBack(undo) => {
-                        undo();
-                        let mut refused = answer;
-                        refused.fold_rerenders(&turn.rerender_stale());
-                        return Ok(Sent::Refused(refused));
-                    }
-                    OnRefusal::RollBackAndFold(undo) => {
-                        undo();
-                        settled.success = false;
-                        if answer.error.is_some() {
-                            settled.error = answer.error.clone();
-                        }
-                    }
-                    OnRefusal::Fold => {}
-                }
-            }
-            let already: std::collections::HashSet<(String, String)> = planned.already_delivered.into_iter().collect();
-            let (owed, resync) = self.fold(&answer, &already, layer, &mut settled)?;
-            queue.extend(owed.into_iter().map(|routed| (PlannedLeg::follow_on(routed), false)));
-            if let Some(resync) = resync {
-                settled = self.resync_frames(bridge, &planned.orbital, sent.client_id.clone(), resync.since, settled)?;
-            }
-            settled.fold_rerenders(&turn.rerender_stale());
-        }
-        Ok(Sent::Folded(settled))
+        let mut legs = legs::Legs::new(planned, refusal, settled, layer);
+        let first = legs.start(self);
+        self.drive(bridge, &mut legs, first)
     }
 
     /// Post `planned`, `dispatch`'s legs, and fold the answers, per the dispatch's [`DispatchMode`]. `base` is the
@@ -1134,15 +1064,11 @@ impl ClientKernel {
             }
             return Ok(base);
         };
-        // The rollback is the flight's predictions dropping: every frame its cascade wrote and every state it moved (EXEC-DIST-3).
-        let roll_back = || {
-            if let Some(layer) = layer {
-                self.embedded.kernel().host_turn(None).drop_prediction(layer);
-            }
-        };
         let on_refusal = match dispatch.mode {
-            DispatchMode::RuntimeOptimistic => OnRefusal::RollBack(&roll_back),
-            DispatchMode::PersistedAwaited | DispatchMode::HybridClientOnly => OnRefusal::Fold,
+            DispatchMode::RuntimeOptimistic => {
+                legs::Refusal::RollBack(layer.map_or(legs::Undo::Restore(Vec::new()), legs::Undo::Prediction))
+            }
+            DispatchMode::PersistedAwaited | DispatchMode::HybridClientOnly => legs::Refusal::Fold,
         };
         let sent = self.send_legs(bridge.as_ref(), planned.legs.clone(), on_refusal, base, layer);
         if let Some(layer) = layer {
@@ -1167,17 +1093,6 @@ fn in_flight_order(mut groups: Vec<MountLegWire>, seeds: &[(String, String, bool
         oldest_flown.or_else(|| answered.iter().map(|(at, _)| *at).min()).unwrap_or(usize::MAX)
     });
     groups
-}
-
-/// What a planned leg the host fails or refuses does (the web's `sendLegs` flags).
-#[derive(Clone, Copy)]
-enum OnRefusal<'a> {
-    /// Its answer folds as any other.
-    Fold,
-    /// It rolls back and its refusal is the answer: an optimistic dispatch.
-    RollBack(&'a dyn Fn()),
-    /// It rolls back, its refusal folds and the next leg goes: a mount group.
-    RollBackAndFold(&'a dyn Fn()),
 }
 
 /// What posting a dispatch's legs came to: every answer folded, or a planned leg's refusal after its rollback.
@@ -1218,6 +1133,8 @@ fn server_own(
         ..Default::default()
     }
 }
+
+mod legs;
 
 #[cfg(test)]
 mod tests;
