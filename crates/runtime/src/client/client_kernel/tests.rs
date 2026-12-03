@@ -2451,7 +2451,8 @@ fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
     port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
     port.run(0);
     let after = taken(&port);
-    assert!(matches!(after.first(), Some(ClientOut::Done { input, .. }) if *input == first), "{after:?}");
+    assert!(matches!(after.first(), Some(ClientOut::Folded { input, .. }) if *input == first), "the answer paints as it folds: {after:?}");
+    assert!(matches!(after.get(1), Some(ClientOut::Done { input, .. }) if *input == first), "{after:?}");
     assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: the later leg goes once the earlier settled: {after:?}");
     assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
 }
@@ -2622,4 +2623,154 @@ fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
     port.post(ClientIn::Resume);
     port.run(20);
     assert!(next_wake(&taken(&port)).flatten().is_some());
+}
+
+/// Books with a client `Tally` that counts each `ADDED` with `count`, and an `INIT` on `InvoiceList` for a mount.
+fn books_with_tally(count: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "books", "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "InvoiceList", "linkedEntity": "Invoice",
+                  "emits": [{ "event": "ADDED", "scope": "external" }],
+                  "stateMachine": {
+                    "states": [{ "name": "browsing", "isInitial": true }],
+                    "transitions": [
+                        { "from": "browsing", "to": "browsing", "event": "INIT", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADDED", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADD", "effects": [["persist", "create", "Invoice", {}, { "emit": { "success": "ADDED" } }]] }] } }]
+        }, {
+            "name": "Counter",
+            "entity": { "name": "Count", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "app", "type": "string" }] },
+            "traits": [
+                { "name": "Tally", "linkedEntity": "Count", "dispatch": "client",
+                  "listens": [{ "event": "ADDED", "source": { "kind": "orbital", "orbital": "Books", "trait": "InvoiceList" }, "triggers": "COUNT" }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "counting" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                        { "from": "idle", "to": "counting", "event": "COUNT", "effects": count }] } }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// Run `port` until it asks nothing more, answering the register as a host with no register route and each post with
+/// `answer`; every out, in order.
+fn answered_by(port: &ClientPort, answer: impl Fn() -> LegAnswer) -> Vec<ClientOut> {
+    let mut seen = Vec::new();
+    loop {
+        port.run(0);
+        let outs = taken(port);
+        if !outs.iter().any(|out| matches!(out, ClientOut::Register | ClientOut::Post { .. })) {
+            seen.extend(outs);
+            return seen;
+        }
+        for out in &outs {
+            match out {
+                ClientOut::Register => {
+                    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+                }
+                ClientOut::Post { ask, .. } => {
+                    port.post(ClientIn::Answer { ask: *ask, answer: answer() });
+                }
+                _ => {}
+            }
+        }
+        seen.extend(outs);
+    }
+}
+
+/// P-058 W12 (Track B's batch 2): an answer paints as it folds: its addition goes out as `folded` before the input's next
+/// post, and `done` carries only what the input added past its folds.
+#[test]
+fn a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    let folded: Vec<&EventResponse> =
+        outs.iter().filter_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then_some(response) } else { None }).collect();
+    assert_eq!(folded.len(), 1, "{outs:?}");
+    assert_eq!(folded[0].states.get("Tally").map(String::as_str), Some("counting"), "the fold's cascade is in its own out: {folded:?}");
+    let Some(ClientOut::Done { responses, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    assert!(responses.iter().all(|r| !r.states.contains_key("Tally")), "control: done does not paint the fold again: {responses:?}");
+    assert!(responses.last().is_some_and(|r| r.success), "{responses:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): the rejections a fold surfaced close the input with it, in fold order.
+#[test]
+fn a_ported_fold_whose_listener_effect_fails_ends_its_input_with_that_rejection() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([["set", "@entity.app", ["behavior/ref", "Indigo Pioneer"]]])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    let Some(ClientOut::Done { rejections, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let codes: Vec<_> = rejections.iter().map(|r| (r.code, r.trait_name.as_deref())).collect();
+    assert_eq!(codes, vec![(crate::effects::response::TransitionRejectionCode::EffectFailed, Some("Tally"))]);
+}
+
+#[test]
+fn control_a_clean_ported_fold_ends_its_input_with_no_rejection() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(tally_init());
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || as_http(Ok(added_answer())));
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, rejections, .. } if *i == input && rejections.is_empty())), "{outs:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): a mount's local paint is its own out, one entry per lifecycle event it ran, with the
+/// trait's dispatch mode.
+#[test]
+fn a_ported_mount_paints_each_seed_with_its_event_and_mode() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
+    let outs = answered_by(&port, ok_answer);
+    let Some(ClientOut::Mounted { seeds, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Mounted { input: i, .. } if *i == input)) else {
+        panic!("{outs:?}");
+    };
+    let named: Vec<_> = seeds.iter().map(|s| (s.trait_name.as_str(), s.event.as_str(), s.mode)).collect();
+    assert_eq!(named, vec![("InvoiceList", "INIT", DispatchMode::PersistedAwaited)]);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Local { input: i, .. } if *i == input)), "control: a mount paints as mounted only: {outs:?}");
+}
+
+/// P-058 W12 (Track B's batch 2): an input whose request failed names the orbital it was posted to.
+#[test]
+fn a_ported_input_whose_request_fails_names_its_orbital() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    let outs = answered_by(&port, || LegAnswer::Unreachable { message: "offline".into() });
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, orbital: Some(o), .. } if *i == input && o == "Books")),
+        "{outs:?}"
+    );
+}
+
+#[test]
+fn control_an_input_that_fails_before_any_request_names_no_orbital() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let input = port.post(ClientIn::Dispatch { trait_name: "Nowhere".into(), entity_id: None, event: "ADD".into(), payload: None });
+    let outs = answered_by(&port, ok_answer);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, orbital: None, .. } if *i == input)), "{outs:?}");
+}
+
+fn tally_init() -> ClientIn {
+    ClientIn::Dispatch { trait_name: "Tally".into(), entity_id: None, event: "INIT".into(), payload: None }
+}
+
+/// The blocking twin of `a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest`: the same fold settles into
+/// the one response.
+#[test]
+fn a_blocking_dispatch_settles_the_fold_the_port_paints_as_it_folds() {
+    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(added_answer())]));
+    let kernel = ClientKernel::new(books_with_tally(serde_json::json!([])), Some(bridge)).unwrap();
+    kernel.dispatch("Tally", None, "INIT", Value::Null).unwrap();
+    let response = kernel.dispatch("InvoiceList", None, "ADD", Value::Null).unwrap();
+    assert_eq!(response.states.get("Tally").map(String::as_str), Some("counting"), "{response:?}");
 }

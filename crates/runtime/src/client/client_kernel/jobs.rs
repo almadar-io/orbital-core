@@ -5,11 +5,11 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::legs::{self, Legs, Refusal, Step, Undo};
+use super::legs::{self, Folds, Legs, Refusal, Step, Undo};
 use super::ClientKernel;
 use crate::client::bridge::PlannedLeg;
 use crate::client::http::BridgeError;
-use crate::effects::response::{EventRequest, EventResponse, MountSeed};
+use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::value::Value;
 use std::collections::VecDeque;
@@ -65,12 +65,55 @@ pub(crate) struct Job {
     settled: Option<EventResponse>,
     outputs: Vec<EventResponse>,
     running: Option<(Legs, Option<u64>)>,
+    folds: Folds,
+    /// Each fold's addition not yet handed out, when the folds stream.
+    folded: Vec<EventResponse>,
+    /// The rejections the job's folds surfaced, in fold order.
+    surfaced: Vec<TransitionRejection>,
+    /// The orbital whose request the job failed on.
+    failed_on: Option<String>,
 }
 
 impl Job {
     /// `units` run in order, folding into `settled` (none: the first unit brings its own).
     pub(crate) fn new(settled: Option<EventResponse>, units: Vec<Unit>) -> Self {
-        Self { units: units.into(), settled, outputs: Vec::new(), running: None }
+        Self {
+            units: units.into(),
+            settled,
+            outputs: Vec::new(),
+            running: None,
+            folds: Folds::Settle,
+            folded: Vec::new(),
+            surfaced: Vec::new(),
+            failed_on: None,
+        }
+    }
+
+    /// This job with `surfaced` as the rejections its folds surfaced so far.
+    pub(crate) fn surfaced(mut self, surfaced: Vec<TransitionRejection>) -> Self {
+        self.surfaced = surfaced;
+        self
+    }
+
+    /// This job handing out each fold's addition as it is folded ([`Self::take_folded`]); its end carries the rest.
+    pub(crate) fn streamed(mut self) -> Self {
+        self.folds = Folds::Stream;
+        self
+    }
+
+    /// The folds' additions since the last call, in order.
+    pub(crate) fn take_folded(&mut self) -> Vec<EventResponse> {
+        std::mem::take(&mut self.folded)
+    }
+
+    /// The rejections the job's folds surfaced, in fold order.
+    pub(crate) fn take_surfaced(&mut self) -> Vec<TransitionRejection> {
+        std::mem::take(&mut self.surfaced)
+    }
+
+    /// The orbital whose request the job failed on; none for a failure of no request.
+    pub(crate) fn failed_on(&self) -> Option<&str> {
+        self.failed_on.as_deref()
     }
 
     /// Run units until one needs an answer, or the job is over.
@@ -96,14 +139,14 @@ impl Job {
                         self.settled = Some(base);
                         continue;
                     }
-                    let mut sequence = Legs::new(legs, refusal, base, layer);
+                    let mut sequence = Legs::new(legs, refusal, base, layer, self.folds);
                     let step = sequence.start(client);
                     self.running = Some((sequence, layer));
                     step
                 }
                 Unit::Resync { orbital, client_id, since } => {
                     let settled = self.carry();
-                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled);
+                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, self.folds);
                     self.running = Some((sequence, None));
                     step
                 }
@@ -166,6 +209,14 @@ impl Job {
 
     /// `Some` when the step is a post to make or the job's end; `None` when the running unit finished and the next goes.
     fn stepped(&mut self, client: &ClientKernel, step: Step) -> Option<Advance> {
+        if let Some((sequence, _)) = self.running.as_mut() {
+            let (folded, surfaced) = sequence.drain();
+            self.folded.extend(folded);
+            self.surfaced.extend(surfaced);
+            if matches!(step, Step::Done(Err(_))) {
+                self.failed_on = sequence.orbital().map(str::to_string);
+            }
+        }
         match step {
             Step::Post { orbital, leg } => Some(Advance::Post { orbital, leg }),
             Step::Done(done) => {

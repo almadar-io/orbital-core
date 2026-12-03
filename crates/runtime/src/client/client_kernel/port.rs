@@ -11,7 +11,8 @@ use super::{ClientKernel, Flight};
 use crate::client::feed::{self, Seen};
 use crate::client::http::{BridgeError, FeedItem};
 use crate::client::refusal::{answer_of_leg, topology_of_register};
-use crate::effects::response::{EventRequest, EventResponse, MountSeed};
+use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
+use orbital_core_base::dispatch_mode::DispatchMode;
 use crate::kernel::AwaitingTrait;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
@@ -103,12 +104,24 @@ pub enum ClientOut {
     Register,
     /// Post `leg` to `orbital` raw, and post its answer as [`ClientIn::Answer`] `ask`.
     Post { ask: u64, orbital: String, leg: EventRequest },
-    /// What input `input` painted before anything was posted, and the traits now awaiting its legs.
+    /// What a dispatch or a wake (input `input`) painted before anything was posted, and the traits now awaiting its legs.
     Local { input: u64, responses: Vec<EventResponse>, awaiting: Vec<AwaitingTrait> },
-    /// Input `input`'s legs are settled: what each answer added, in order.
-    Done { input: u64, responses: Vec<EventResponse> },
-    /// Input `input` failed.
-    Failed { input: u64, message: String },
+    /// What a mount (input `input`) painted before anything was posted: the route's own `$MOUNT` first, then each seed
+    /// in order; and the traits now awaiting its legs.
+    Mounted { input: u64, seeds: Vec<MountedSeed>, awaiting: Vec<AwaitingTrait> },
+    /// One answer of input `input` was folded: what it added, to paint now.
+    Folded { input: u64, response: EventResponse },
+    /// Input `input` is settled: what it added past its folds, in order, and the rejections its folds surfaced, in fold
+    /// order.
+    Done { input: u64, responses: Vec<EventResponse>, rejections: Vec<TransitionRejection> },
+    /// Input `input` failed; `orbital` names the orbital whose request failed, when one did.
+    Failed {
+        input: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        orbital: Option<String>,
+        message: String,
+    },
     /// How many milliseconds after the last [`ClientPort::run`]'s instant to post [`ClientIn::Wake`]; `None` while
     /// nothing is ever due.
     NextWake {
@@ -124,6 +137,17 @@ pub enum ClientOut {
     },
     /// Close the live stream.
     CloseFeed,
+}
+
+/// One lifecycle event a mount ran here, and what it painted.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+pub struct MountedSeed {
+    #[serde(rename = "trait")]
+    pub trait_name: String,
+    pub event: String,
+    pub mode: DispatchMode,
+    pub response: EventResponse,
 }
 
 /// How long after a stream drops the port asks for it again.
@@ -162,6 +186,19 @@ impl Default for FeedState {
     }
 }
 
+/// What waits in the port's inbox: a host's message, or an answer the host already read under its own scope (a framed
+/// answer's blobs, EXEC-DIST-16b).
+enum Posted {
+    In(ClientIn),
+    Read { ask: u64, answer: Result<EventResponse, BridgeError> },
+}
+
+impl Posted {
+    fn is_registered(&self) -> bool {
+        matches!(self, Posted::In(ClientIn::Registered { .. }))
+    }
+}
+
 /// A job waiting for the answer to its post.
 struct Parked {
     input: u64,
@@ -171,7 +208,7 @@ struct Parked {
 
 #[derive(Default)]
 struct PortState {
-    inbox: VecDeque<(u64, ClientIn)>,
+    inbox: VecDeque<(u64, Posted)>,
     outbox: VecDeque<ClientOut>,
     next_input: u64,
     next_ask: u64,
@@ -204,6 +241,16 @@ impl ClientPort {
 
     /// Enqueue `input`; nothing runs until [`Self::run`]. Answers the input's number, which every out it causes carries.
     pub fn post(&self, input: ClientIn) -> u64 {
+        self.enqueue_input(Posted::In(input))
+    }
+
+    /// Post the answer to [`ClientOut::Post`] `ask` as the host read it: a framed answer read under its blob scope
+    /// (EXEC-DIST-16b), where [`ClientIn::Answer`] carries the text for the port to read.
+    pub fn post_read_answer(&self, ask: u64, answer: Result<EventResponse, BridgeError>) -> u64 {
+        self.enqueue_input(Posted::Read { ask, answer })
+    }
+
+    fn enqueue_input(&self, input: Posted) -> u64 {
         let mut state = self.state.lock();
         let number = state.next_input;
         state.next_input += 1;
@@ -243,12 +290,12 @@ impl ClientPort {
 
     /// The next input to handle: in order once the host answered the register; before, only that answer (asking for
     /// it once).
-    fn next_input(&self) -> Option<(u64, ClientIn)> {
+    fn next_input(&self) -> Option<(u64, Posted)> {
         let mut state = self.state.lock();
         if state.registered {
             return state.inbox.pop_front();
         }
-        if let Some(at) = state.inbox.iter().position(|(_, input)| matches!(input, ClientIn::Registered { .. })) {
+        if let Some(at) = state.inbox.iter().position(|(_, input)| input.is_registered()) {
             return state.inbox.remove(at);
         }
         if !state.asked {
@@ -265,11 +312,15 @@ impl ClientPort {
         if state.registered {
             !state.inbox.is_empty()
         } else {
-            state.inbox.iter().any(|(_, input)| matches!(input, ClientIn::Registered { .. }))
+            state.inbox.iter().any(|(_, input)| input.is_registered())
         }
     }
 
-    fn handle(&self, input: u64, message: ClientIn, now_ms: u64) {
+    fn handle(&self, input: u64, message: Posted, now_ms: u64) {
+        let message = match message {
+            Posted::In(message) => message,
+            Posted::Read { ask, answer } => return self.answered(input, ask, answer),
+        };
         match message {
             ClientIn::Registered { answer } => {
                 let declared = match answer {
@@ -288,7 +339,7 @@ impl ClientPort {
                     }
                     Err(e) => {
                         self.state.lock().asked = false;
-                        self.out(ClientOut::Failed { input, message: e.to_string() });
+                        self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() });
                     }
                 }
             }
@@ -299,17 +350,25 @@ impl ClientPort {
                         let added = EventResponse { success: true, ..Default::default() };
                         self.enqueue(input, begun.flight.as_ref(), ClientKernel::dispatch_job(&begun, added));
                     }
-                    Err(e) => self.out(ClientOut::Failed { input, message: e.to_string() }),
+                    Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() }),
                 }
             }
             ClientIn::Mount { route, crumb, seeds, payload } => {
                 match self.kernel.begin_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)) {
                     Ok(begun) => {
-                        let responses = begun.locals().map(|(_, local)| local.clone()).collect();
-                        self.out(ClientOut::Local { input, responses, awaiting: begun.awaiting().cloned().collect() });
+                        let seeds = begun
+                            .begun()
+                            .map(|seed| MountedSeed {
+                                trait_name: seed.trait_name().to_string(),
+                                event: seed.event().to_string(),
+                                mode: seed.mode(),
+                                response: seed.local.clone(),
+                            })
+                            .collect();
+                        self.out(ClientOut::Mounted { input, seeds, awaiting: begun.awaiting().cloned().collect() });
                         self.enqueue(input, begun.flight.as_ref(), ClientKernel::mount_job(&begun));
                     }
-                    Err(e) => self.out(ClientOut::Failed { input, message: e.to_string() }),
+                    Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() }),
                 }
             }
             ClientIn::Wake => match self.kernel.begin_frame(now_ms) {
@@ -317,20 +376,20 @@ impl ClientPort {
                     self.out(ClientOut::Local { input, responses: begun.local().to_vec(), awaiting: begun.awaiting() });
                     self.enqueue(input, begun.flight.as_ref(), ClientKernel::frame_job(&begun, false));
                 }
-                Ok(None) => self.out(ClientOut::Done { input, responses: Vec::new() }),
-                Err(e) => self.out(ClientOut::Failed { input, message: e.to_string() }),
+                Ok(None) => self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() }),
+                Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() }),
             },
             ClientIn::Pause => {
                 self.kernel.embedded.frame_pause();
-                self.out(ClientOut::Done { input, responses: Vec::new() });
+                self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
             }
             ClientIn::Resume => {
                 self.kernel.embedded.frame_resume();
-                self.out(ClientOut::Done { input, responses: Vec::new() });
+                self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
             }
             ClientIn::OnScreen { trait_name, on_screen } => {
                 self.kernel.embedded.set_trait_on_screen(&trait_name, on_screen);
-                self.out(ClientOut::Done { input, responses: Vec::new() });
+                self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
             }
             ClientIn::FeedStart => {
                 let mut state = self.state.lock();
@@ -380,45 +439,50 @@ impl ClientPort {
             }
             ClientIn::FeedFrame { id, data } => {
                 if !self.state.lock().feed.seen.fresh(id.as_deref()) {
-                    self.out(ClientOut::Done { input, responses: Vec::new() });
+                    self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
                     return;
                 }
                 let job = match feed::item_of_frame(&data) {
                     Ok(Some(FeedItem::Dispatch(pushed))) => self.kernel.host_dispatch_job(&pushed),
                     Ok(Some(FeedItem::Peer(emitted))) => self.kernel.peer_emit_job(&emitted),
                     Ok(None) => {
-                        self.out(ClientOut::Done { input, responses: Vec::new() });
+                        self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new() });
                         return;
                     }
                     Err(e) => Err(BridgeError::Parse(format!("a live frame was not understood: {e}"))),
                 };
                 match job {
                     Ok(job) => self.enqueue(input, None, job),
-                    Err(e) => self.out(ClientOut::Failed { input, message: e.to_string() }),
+                    Err(e) => self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() }),
                 }
             }
             ClientIn::Answer { ask, answer } => {
-                let Some(parked) = self.state.lock().parked.remove(&ask) else {
-                    self.out(ClientOut::Failed { input, message: format!("an answer came for ask {ask}, which nothing is waiting on") });
-                    return;
-                };
                 let answer = match answer {
                     LegAnswer::Answered { status, body } => answer_of_leg(status, &body),
                     LegAnswer::Unreachable { message } => Err(BridgeError::Network(message)),
                 };
-                let Parked { input: owner, number, mut job } = parked;
-                let advance = job.answered(&self.kernel, answer);
-                self.stepped(owner, number, job, advance);
+                self.answered(input, ask, answer);
             }
         }
     }
 
+    fn answered(&self, input: u64, ask: u64, answer: Result<EventResponse, BridgeError>) {
+        let Some(parked) = self.state.lock().parked.remove(&ask) else {
+            self.out(ClientOut::Failed { input, orbital: None, message: format!("an answer came for ask {ask}, which nothing is waiting on") });
+            return;
+        };
+        let Parked { input: owner, number, mut job } = parked;
+        let advance = job.answered(&self.kernel, answer);
+        self.stepped(owner, number, job, advance);
+    }
+
     /// Put `input`'s job in its flight's place, or run it now when it waits for no flight.
-    fn enqueue(&self, input: u64, flight: Option<&Arc<Flight>>, mut job: Job) {
+    fn enqueue(&self, input: u64, flight: Option<&Arc<Flight>>, job: Job) {
+        let mut job = job.streamed();
         match flight {
             Some(flight) => {
                 if let Err(e) = self.kernel.flights.fill(flight, job) {
-                    self.out(ClientOut::Failed { input, message: e.to_string() });
+                    self.out(ClientOut::Failed { input, orbital: None, message: e.to_string() });
                     return;
                 }
                 self.state.lock().ordered.insert(flight.number, input);
@@ -443,7 +507,10 @@ impl ClientPort {
         }
     }
 
-    fn stepped(&self, input: u64, number: Option<u64>, job: Job, advance: Advance) {
+    fn stepped(&self, input: u64, number: Option<u64>, mut job: Job, advance: Advance) {
+        for response in job.take_folded() {
+            self.out(ClientOut::Folded { input, response });
+        }
         match advance {
             Advance::Post { orbital, leg } => {
                 let mut state = self.state.lock();
@@ -457,8 +524,8 @@ impl ClientPort {
                     self.kernel.flights.finish(number);
                 }
                 self.out(match done {
-                    Ok(responses) => ClientOut::Done { input, responses },
-                    Err(e) => ClientOut::Failed { input, message: e.to_string() },
+                    Ok(responses) => ClientOut::Done { input, responses, rejections: job.take_surfaced() },
+                    Err(e) => ClientOut::Failed { input, orbital: job.failed_on().map(str::to_string), message: e.to_string() },
                 });
             }
         }

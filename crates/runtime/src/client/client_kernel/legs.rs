@@ -8,7 +8,7 @@ use std::prelude::v1::*;
 use super::{ClientKernel, Sent};
 use crate::client::bridge::{plan_reseed, resync_leg, PlannedLeg, ReseedPlan, SessionHeld};
 use crate::client::http::BridgeError;
-use crate::effects::response::{EventRequest, EventResponse};
+use crate::effects::response::{EventRequest, EventResponse, TransitionRejection};
 use crate::kernel::TraitSnapshot;
 use std::collections::{HashSet, VecDeque};
 
@@ -141,6 +141,13 @@ enum Purpose {
     Resync { rerender: bool },
 }
 
+/// What one fold adds goes: into the settled response, or out on its own as the answer that brought it is folded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Folds {
+    Settle,
+    Stream,
+}
+
 /// A dispatch's legs, posted in order, each answer folded (the web's `sendLegs`).
 pub(crate) struct Legs {
     queue: VecDeque<(PlannedLeg, bool)>,
@@ -148,12 +155,55 @@ pub(crate) struct Legs {
     settled: EventResponse,
     layer: Option<u64>,
     posting: Option<(Posting, Purpose)>,
+    folds: Folds,
+    /// Each fold's addition, in order, when the folds stream.
+    folded: Vec<EventResponse>,
+    /// The rejections the folds surfaced, in fold order.
+    surfaced: Vec<TransitionRejection>,
+    /// The orbital of the last request posted: the one a failure names.
+    orbital: Option<String>,
 }
 
 impl Legs {
-    /// `legs` posted with `refusal` for what the host refuses, folded into `settled` under the flight `layer` (none: a push).
-    pub(crate) fn new(legs: Vec<PlannedLeg>, refusal: Refusal, settled: EventResponse, layer: Option<u64>) -> Self {
-        Self { queue: legs.into_iter().map(|leg| (leg, true)).collect(), refusal, settled, layer, posting: None }
+    /// `legs` posted with `refusal` for what the host refuses, folded per `folds` into `settled` under the flight `layer`
+    /// (none: a push).
+    pub(crate) fn new(legs: Vec<PlannedLeg>, refusal: Refusal, settled: EventResponse, layer: Option<u64>, folds: Folds) -> Self {
+        Self {
+            queue: legs.into_iter().map(|leg| (leg, true)).collect(),
+            refusal,
+            settled,
+            layer,
+            posting: None,
+            folds,
+            folded: Vec::new(),
+            surfaced: Vec::new(),
+            orbital: None,
+        }
+    }
+
+    /// The additions and rejections folded since the last call.
+    pub(crate) fn drain(&mut self) -> (Vec<EventResponse>, Vec<TransitionRejection>) {
+        (std::mem::take(&mut self.folded), std::mem::take(&mut self.surfaced))
+    }
+
+    /// The orbital the last request was posted to.
+    pub(crate) fn orbital(&self) -> Option<&str> {
+        self.orbital.as_deref()
+    }
+
+    /// One fold's addition: appended to the settled response, or handed out on its own with only its outcome (success,
+    /// transition, error) kept in the settled one.
+    fn add(&mut self, addition: EventResponse) {
+        if self.folds == Folds::Settle {
+            self.settled.append_fold(addition);
+            return;
+        }
+        self.settled.success &= addition.success;
+        self.settled.transitioned |= addition.transitioned;
+        if addition.error.is_some() {
+            self.settled.error = addition.error.clone();
+        }
+        self.folded.push(addition);
     }
 
     /// The frames the host numbered past the version this kernel holds, fetched from `orbital` and folded into `settled`
@@ -164,8 +214,9 @@ impl Legs {
         client_id: Option<String>,
         since: u64,
         settled: EventResponse,
+        folds: Folds,
     ) -> (Self, Step) {
-        let mut legs = Self::new(Vec::new(), Refusal::Fold, settled, None);
+        let mut legs = Self::new(Vec::new(), Refusal::Fold, settled, None, folds);
         let step = legs.fetch_frames(client, orbital, client_id, since, false);
         (legs, step)
     }
@@ -199,6 +250,7 @@ impl Legs {
     }
 
     fn post(&mut self, orbital: String, leg: EventRequest, purpose: Purpose) -> Step {
+        self.orbital = Some(orbital.clone());
         let (posting, step) = Posting::start(orbital, leg);
         self.posting = Some((posting, purpose));
         step
@@ -255,19 +307,23 @@ impl Legs {
             }
         }
         let already: HashSet<(String, String)> = already.into_iter().collect();
-        let (owed, resync) = match client.fold(&answer, &already, self.layer, &mut self.settled) {
+        let mut folded = match client.fold(&answer, &already, self.layer) {
             Ok(folded) => folded,
             Err(e) => return Some(Step::Done(Err(e))),
         };
-        self.queue.extend(owed.into_iter().map(|routed| (PlannedLeg::follow_on(routed), false)));
-        if let Some(resync) = resync {
+        self.surfaced.append(&mut folded.surfaced);
+        self.queue.extend(folded.owed.into_iter().map(|routed| (PlannedLeg::follow_on(routed), false)));
+        if let Some(resync) = folded.resync {
+            self.add(folded.addition);
             return Some(self.fetch_frames(client, &orbital, client_id, resync.since, true));
         }
-        self.settled.fold_rerenders(&turn.rerender_stale());
+        folded.addition.fold_rerenders(&turn.rerender_stale());
+        self.add(folded.addition);
         None
     }
 
     fn fetch_frames(&mut self, client: &ClientKernel, orbital: &str, client_id: Option<String>, since: u64, rerender: bool) -> Step {
+        self.orbital = Some(orbital.to_string());
         let Some(session) = client_id else {
             return Step::Done(Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into())));
         };
@@ -280,14 +336,22 @@ impl Legs {
             Ok(answer) => answer,
             Err(e) => return Some(Step::Done(Err(e))),
         };
+        let mut addition = None;
         if answer.success {
-            if let Err(e) = client.fold(&answer, &HashSet::new(), None, &mut self.settled) {
-                return Some(Step::Done(Err(e)));
+            match client.fold(&answer, &HashSet::new(), None) {
+                Ok(mut folded) => {
+                    self.surfaced.append(&mut folded.surfaced);
+                    addition = Some(folded.addition);
+                }
+                Err(e) => return Some(Step::Done(Err(e))),
             }
         }
         if rerender {
             let turn = client.embedded.kernel().host_turn(None);
-            self.settled.fold_rerenders(&turn.rerender_stale());
+            addition.get_or_insert_with(|| EventResponse { success: true, ..Default::default() }).fold_rerenders(&turn.rerender_stale());
+        }
+        if let Some(addition) = addition {
+            self.add(addition);
         }
         None
     }

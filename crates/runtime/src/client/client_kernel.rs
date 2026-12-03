@@ -189,6 +189,11 @@ impl BegunDispatch {
         &self.event
     }
 
+    /// How this dispatch posts: its trait's dispatch mode.
+    pub fn mode(&self) -> DispatchMode {
+        self.dispatch.mode
+    }
+
     pub fn trait_name(&self) -> &str {
         &self.trait_name
     }
@@ -251,6 +256,11 @@ impl BegunFrame {
 }
 
 impl BegunMount {
+    /// The route's own `$MOUNT` dispatch, when it ran, then each seed's, in order.
+    pub fn begun(&self) -> impl Iterator<Item = &BegunDispatch> {
+        self.announced.iter().chain(self.seeds.iter().map(|(_, begun)| begun))
+    }
+
     /// Each seed's trait and local response, in seed order, ready to paint.
     pub fn locals(&self) -> impl Iterator<Item = (&str, &EventResponse)> {
         self.announced
@@ -475,8 +485,10 @@ impl ClientKernel {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the bridge it came through".into()));
         }
         let none = std::collections::HashSet::new();
+        let folded = self.fold(&answer, &none, None)?;
         let mut settled = EventResponse { success: true, ..Default::default() };
-        let (owed, resync) = self.fold(&answer, &none, None, &mut settled)?;
+        settled.append_fold(folded.addition);
+        let (owed, resync) = (folded.owed, folded.resync);
         let owed = owed.into_iter().map(PlannedLeg::follow_on).collect();
         let mut units = vec![Self::owed_unit(owed, "host dispatch")];
         if let Some(resync) = resync {
@@ -484,7 +496,7 @@ impl ClientKernel {
         }
         units.push(jobs::Unit::Rerender);
         units.push(jobs::Unit::HeldStates(answer.states.keys().filter(|t| self.declares_trait(t)).cloned().collect()));
-        Ok(jobs::Job::new(Some(settled), units))
+        Ok(jobs::Job::new(Some(settled), units).surfaced(folded.surfaced))
     }
 
     /// The page's locale `i18n/t` paints in when a dispatch names none (see `RuntimeKernel::set_viewer_locale`).
@@ -1098,22 +1110,23 @@ impl ClientKernel {
         }
     }
 
-    /// Fold `answer`, which answers `layer`'s flight (none: a push), into `settled`: the host's own renders and undelivered
-    /// emits, then the fold's cascade. The legs the fold owes the host and the frame resync it asks for are handed back.
+    /// Fold `answer`, which answers `layer`'s flight (none: a push): what it adds is the host's own renders and undelivered
+    /// emits, then the fold's cascade. The legs the fold owes the host, the frame resync it asks for and the rejections it
+    /// surfaced come with it.
     fn fold(
         &self,
         answer: &EventResponse,
         already: &std::collections::HashSet<(String, String)>,
         layer: Option<u64>,
-        settled: &mut EventResponse,
-    ) -> Result<(Vec<RoutedLeg>, Option<crate::kernel::FramesResync>), BridgeError> {
+    ) -> Result<Folded, BridgeError> {
         let applied = self
             .embedded
             .apply_server_response_since(answer, already, layer)
             .map_err(BridgeError::Server)?;
-        settled.append_fold(server_own(answer, already, applied.host_paints));
-        settled.append_fold(applied.response);
-        Ok((applied.server_legs, applied.resync))
+        let mut addition = EventResponse { success: true, ..Default::default() };
+        addition.append_fold(server_own(answer, already, applied.host_paints));
+        addition.append_fold(applied.response);
+        Ok(Folded { addition, owed: applied.server_legs, resync: applied.resync, surfaced: applied.surfaced })
     }
 
 }
@@ -1138,6 +1151,14 @@ fn in_flight_order(mut groups: Vec<MountLegWire>, seeds: &[(String, String, bool
         oldest_flown.or_else(|| answered.iter().map(|(at, _)| *at).min()).unwrap_or(usize::MAX)
     });
     groups
+}
+
+/// What one server answer's fold added, and what it asks for next.
+struct Folded {
+    addition: EventResponse,
+    owed: Vec<RoutedLeg>,
+    resync: Option<crate::kernel::FramesResync>,
+    surfaced: Vec<crate::effects::response::TransitionRejection>,
 }
 
 /// What posting a dispatch's legs came to: every answer folded, or a planned leg's refusal after its rollback.
@@ -1183,7 +1204,7 @@ mod jobs;
 mod legs;
 mod port;
 
-pub use port::{ClientIn, ClientOut, ClientPort, LegAnswer};
+pub use port::{ClientIn, ClientOut, ClientPort, LegAnswer, MountedSeed};
 
 #[cfg(test)]
 mod tests;
