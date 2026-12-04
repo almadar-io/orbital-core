@@ -80,15 +80,12 @@ impl RuntimeKernel {
         self.program().route_page_traits(self.lazy_routed_traits())
     }
 
-    fn route_mount_targets(&self, route: &str, crumb: Option<&str>) -> Result<(Option<String>, VecDeque<CascadeItem>), KernelError> {
-        self.turn_here().route_mount_targets(route, crumb)
-    }
-
     /// The first trait a host runs that listens for `route`'s `$MOUNT` (EXEC-SEED-7): a listener a browser does not run, so
     /// the route's announcement is the server's. `None` when the route resolves to no page or no such listener exists.
     pub fn route_server_mount_listener(&self, route: &str) -> Result<Option<String>, KernelError> {
         let browser_run = self.browser_run_traits();
         Ok(self
+            .program_turn()
             .route_mount_targets(route, None)?
             .1
             .into_iter()

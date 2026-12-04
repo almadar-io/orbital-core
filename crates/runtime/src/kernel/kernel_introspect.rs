@@ -318,7 +318,7 @@ impl StepKernel {
         let in_leg_host = host.clone();
         let held = held_run.clone();
         let run = move || {
-            let sent = kernel.run_entry(move |process| {
+            let sent = kernel.program_turn().run_entry(move |process| {
                 let _session = session.as_deref().map(|name| process.enter_session(name));
                 let from = match from {
                     Some(from) => from,

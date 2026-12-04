@@ -16,13 +16,6 @@ impl RuntimeKernel {
         self.here_program()
     }
 
-    pub(in crate::kernel) fn run_entry<R: Send + 'static>(
-        &self,
-        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
-    ) -> Result<R, KernelError> {
-        self.turn_here().run_entry(body)
-    }
-
     /// Run the dispatch `start` begins to its end on this thread, in place: only a dispatch nested in a run of its own
     /// owner comes here. The kernel answers its asks itself, at the ask point where it can (a row, `os`, a plain service
     /// call: answered and journaled, so the step is evaluated once) and between steps for the rest. It never parks on a

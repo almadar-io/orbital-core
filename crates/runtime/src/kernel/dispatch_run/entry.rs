@@ -56,12 +56,12 @@ impl Drop for Containing {
 
 /// Held by the outermost entry of a thread on a kernel: a panic unwinding through it puts back what a step sets and unsets
 /// with no guard of its own.
-pub(crate) struct RestoreOnCrash<'a>(Option<&'a RuntimeKernel>);
+pub(crate) struct RestoreOnCrash<'a, 'k>(Option<&'a crate::kernel::Turn<'k>>);
 
-impl Drop for RestoreOnCrash<'_> {
+impl Drop for RestoreOnCrash<'_, '_> {
     fn drop(&mut self) {
-        if let Some(kernel) = self.0.filter(|_| unwinding()) {
-            kernel.restore_after_crash();
+        if let Some(turn) = self.0.filter(|_| unwinding()) {
+            turn.restore_after_crash();
         }
     }
 }
@@ -122,14 +122,6 @@ impl RuntimeKernel {
     pub(crate) fn dispatches_crashed(&self) -> usize {
         let crashed = DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.program_kernels().iter().map(|kernel| crashed.get(&kernel.id).copied().unwrap_or(0)).sum()
-    }
-
-    pub(crate) fn restore_on_crash(&self) -> RestoreOnCrash<'_> {
-        RestoreOnCrash((!self.nested_here()).then_some(self))
-    }
-
-    fn restore_after_crash(&self) {
-        self.turn_here().restore_after_crash()
     }
 
     /// A route mount's payload with the params of the route it opens: a leg's payload may lack them (a browser posts
@@ -197,7 +189,7 @@ impl RuntimeKernel {
         let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
             let (kernel, row) = (Arc::clone(self), entity_id);
-            Box::new(move |_| kernel.start_dispatch_announce(announced, row.as_deref()))
+            Box::new(move |_| kernel.turn_here().start_dispatch_announce(announced, row.as_deref()))
         };
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)), true);
         match (announce.resend.clone(), self.owners.get().cloned()) {
@@ -233,14 +225,6 @@ impl RuntimeKernel {
                 }))
             }
         }
-    }
-
-    pub(in crate::kernel) fn start_dispatch_announce(
-        &self,
-        deliveries: VecDeque<CascadeItem>,
-        entity_id: Option<&str>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_announce(deliveries, entity_id)
     }
 
     pub fn resume(
@@ -376,6 +360,10 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    pub(crate) fn restore_on_crash(&self) -> RestoreOnCrash<'_, '_> {
+        RestoreOnCrash((!self.nested_here()).then_some(self))
+    }
+
     /// Put back what the step a panic unwound through set and never unset: its call site, its staged identity, theme,
     /// `mem/*`, gpu and worklist changes are dropped as an uncommitted step's are, the deliveries it held for later are
     /// dropped, and a provisional transition it had not reached goes back to the state it left.

@@ -1600,10 +1600,6 @@ impl GuestSpec {
 
 impl RuntimeKernel {
 
-    fn may_spawn_guest(&self, op: &str) -> Result<OsGrants, AgentPortFailure> {
-        self.turn_here().may_spawn_guest(op)
-    }
-
     /// A copy of `value` for the guest `session`: data is rebuilt, an Arena handed over at `program/open` becomes the
     /// guest's handle for it, and any other sealed value (or a lambda) is refused.
     fn copy_into(&self, session: &GuestSession, value: &Value) -> Result<Value, AgentPortFailure> {
@@ -1765,6 +1761,10 @@ impl RuntimeKernel {
         self.guests.read().get(handle).map(|session| Arc::clone(&session.kernel))
     }
 
+
+}
+
+impl crate::kernel::Turn<'_> {
     /// The opener may read this guest's declared values, and the guest has a host to read them from.
     fn declared_reader<'a>(
         &self,
@@ -1783,9 +1783,6 @@ impl RuntimeKernel {
             .ok_or_else(|| failure("program/inputs: this guest has no host to hold them"))
     }
 
-}
-
-impl crate::kernel::Turn<'_> {
     /// The guest `handle` names, or the failure naming it.
     fn guest(&self, handle: &Value, op: &str) -> Result<GuestSession, AgentPortFailure> {
         let Value::String(name) = handle else {
