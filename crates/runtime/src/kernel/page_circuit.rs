@@ -146,6 +146,7 @@ impl RuntimeKernel {
             .map_or(Value::Null, Value::object)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn page_circuit(
         &self,
         page: Option<&str>,

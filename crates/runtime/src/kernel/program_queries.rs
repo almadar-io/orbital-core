@@ -147,6 +147,7 @@ impl RuntimeKernel {
         server
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn boot_mounts(
         &self,
         side: orbital_core_base::protocols::ProtocolSide,
@@ -154,6 +155,7 @@ impl RuntimeKernel {
         self.turn_here().boot_mounts(side)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(super) fn route_mount_deliveries(&self, route: &str, crumb: Option<&str>) -> Result<VecDeque<CascadeItem>, KernelError> {
         self.turn_here().route_mount_deliveries(route, crumb)
     }
@@ -174,6 +176,7 @@ impl RuntimeKernel {
             .find(|name| !browser_run.contains(name)))
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
         self.turn_here().route_mounts(route_path)
     }
@@ -209,6 +212,7 @@ impl RuntimeKernel {
         Some(self.dispatch_mode_of(&def))
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn trait_config(&self, trait_name: &str) -> Result<Option<Value>, KernelError> {
         self.turn_here().trait_config(trait_name)
     }

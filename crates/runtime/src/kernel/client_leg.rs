@@ -24,6 +24,7 @@ pub(crate) struct ClientDispatchBegun {
 }
 
 impl RuntimeKernel {
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_with_server_leg(
         &self,
         orbital: &str,
@@ -36,6 +37,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_with_server_leg(orbital, trait_name, entity_id, event, payload, client_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn announce_with_server_leg(
         &self,
         route: &str,
@@ -83,6 +85,7 @@ impl RuntimeKernel {
             })
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn fold_follow_on_legs(
         &self,
         outcomes: &[(String, ProcessEventResult)],
@@ -187,6 +190,7 @@ impl RuntimeKernel {
             .and_then(|a| a.downcast_ref::<ServerLegCollector>())
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn apply_server_response(
         &self,
         response: &EventResponse,
@@ -195,6 +199,7 @@ impl RuntimeKernel {
         self.turn_here().apply_server_response(response, already_delivered)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn apply_server_response_with(
         &self,
         response: &EventResponse,
@@ -204,6 +209,7 @@ impl RuntimeKernel {
         self.turn_here().apply_server_response_with(response, already_delivered, flight)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn deliver_emit_to_listeners(
         &self,
         emitted: &orbital_core_base::bus_event::EmittedEvent,
@@ -211,6 +217,7 @@ impl RuntimeKernel {
         self.turn_here().deliver_emit_to_listeners(emitted)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn deliver_origin_emit_to_listeners(
         &self,
         emitted: &orbital_core_base::bus_event::EmittedEvent,
@@ -218,6 +225,7 @@ impl RuntimeKernel {
         self.turn_here().deliver_origin_emit_to_listeners(emitted)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn prepare_mount(
         &self,
         restored: &std::collections::BTreeSet<String>,
@@ -229,10 +237,12 @@ impl RuntimeKernel {
         self.turn_here().prepare_mount(restored, seeds, traits, entity_by_trait, entity_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn seed_carried_request(&self, request: &EventRequest) -> Option<String> {
         self.turn_here().seed_carried_request(request)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn seed_leg(
         &self,
         traits: &[TraitFrom],
@@ -495,6 +505,7 @@ impl RuntimeKernel {
         Self::host_reached(trait_name, now, response).is_some()
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn stale_host_paints(&self, response: &EventResponse) -> HashSet<usize> {
         self.turn_here().stale_host_paints(response)
     }

@@ -66,10 +66,12 @@ impl RuntimeKernel {
         covered
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn pending_background_ticks(&self) -> Vec<(String, String)> {
         self.turn_here().pending_background_ticks()
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn process_tick(
         &self,
         trait_name: &str,
@@ -116,6 +118,7 @@ impl RuntimeKernel {
         }
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_tick(
         &self,
         orbital: &str,
@@ -127,6 +130,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_tick(orbital, trait_name, entity_id, tick_name, client_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_tick_unrepainted(
         &self,
         orbital: &str,
@@ -138,6 +142,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_tick_own(
         &self,
         trait_name: &str,
@@ -148,6 +153,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_tick_own(trait_name, entity_id, tick_name, client_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_tick_emits(
         &self,
         orbital: &str,

@@ -71,9 +71,8 @@ fn touch_from_a_host(kernel: &Arc<RuntimeKernel>, key: &str) -> (bool, DispatchO
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, key) = (Arc::clone(kernel), key.to_string());
     std::thread::spawn(move || {
-        let program = Arc::clone(&kernel);
         let payload: Value = from_json_value(&json!({ "key": key })).unwrap();
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
         let ran = match kernel.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -129,15 +128,14 @@ fn a_host_threads_program_dispatch_reaching_a_keyed_row_is_a_program_message_who
 #[test]
 fn control_a_viewers_thread_and_an_unserved_kernel_are_answered_back() {
     let (kernel, _sink, _handles) = served();
-    let start = |kernel: &Arc<RuntimeKernel>| {
-        let program = Arc::clone(kernel);
-        Box::new(move |_: &orbital_core_runtime::kernel::Turn<'_>| program.start_dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "c1" })).unwrap(), None, None)) as orbital_core_runtime::kernel::viewer_dispatch::DispatchStart
+    let start = || {
+        Box::new(move |turn: &orbital_core_runtime::kernel::Turn<'_>| turn.start_dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "c1" })).unwrap(), None, None)) as orbital_core_runtime::kernel::viewer_dispatch::DispatchStart
     };
     {
         let turn = kernel.host_turn(Some("viewer-c"));
-        assert!(turn.send_program_dispatch(ViewerDispatch::new(None, None, None, start(&kernel))).is_err());
+        assert!(turn.send_program_dispatch(ViewerDispatch::new(None, None, None, start())).is_err());
     }
     let alone = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
     alone.register_schema(program()).unwrap();
-    assert!(alone.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start(&alone))).is_err());
+    assert!(alone.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start())).is_err());
 }

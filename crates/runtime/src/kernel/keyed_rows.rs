@@ -159,6 +159,7 @@ impl RuntimeKernel {
         pending.into_iter().map(|(_, ask)| ask).collect()
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn end_keyed_ask(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {
         self.turn_here().end_keyed_ask(trait_name, row, key)
     }

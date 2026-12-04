@@ -1766,6 +1766,7 @@ impl RuntimeKernel {
         self.guests.read().get(handle).map(|session| Arc::clone(&session.kernel))
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
         self.turn_here().guest_tick_pass(handle)
     }

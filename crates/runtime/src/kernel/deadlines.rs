@@ -15,6 +15,19 @@ pub(crate) struct Deadlines {
     clock: orbital_core_base::sync::Mutex<crate::tick_clock::TickClock>,
     #[cfg(feature = "std")]
     wake: Arc<HostWake>,
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    kept: orbital_core_base::sync::Mutex<KeptClock>,
+}
+
+/// The program's clock as the kernel keeps it on a host's scheduler threads ([`RuntimeKernel::keep_clock`]): the kernel
+/// it fires for, the instant its one timer is armed for, and that timer's generation (a timer armed again earlier
+/// supersedes it).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[derive(Default)]
+struct KeptClock {
+    kernel: Option<std::sync::Weak<RuntimeKernel>>,
+    armed: Option<u64>,
+    generation: u64,
 }
 
 impl Default for Deadlines {
@@ -24,6 +37,8 @@ impl Default for Deadlines {
             clock: orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[])),
             #[cfg(feature = "std")]
             wake: Arc::default(),
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            kept: Default::default(),
         }
     }
 }
@@ -87,10 +102,72 @@ impl RuntimeKernel {
         self.deadlines.wake.ring();
     }
 
+    /// The next wake may have moved earlier: the host's bell rings, and a clock the kernel keeps is armed again.
+    pub(super) fn wake_moved(&self) {
+        self.ring_host();
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.arm_kept_clock();
+    }
+
+    /// Milliseconds on the process's monotonic clock: the `now` the kernel's own clock passes to [`Self::due_ticks_at`],
+    /// and the one a host passes when it runs a pass itself, so both read one timeline.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn monotonic_ms(&self) -> u64 {
+        orbital_core_base::time_util::monotonic_ns() / 1_000_000
+    }
+
+    /// Keep the program's clock in the kernel from now on (P-058 step 11, EXEC-TICK-6): at each instant
+    /// [`Self::next_wake_in_ms`] names, the kernel's clock finds the ticks due and sends each to the program's mailbox
+    /// ([`Self::send_due_tick`]); no host runs a pass or keeps a timer. Only a kernel whose owners run on scheduler threads
+    /// keeps its clock: on the calling-thread scheduler the host posts the wake the kernel names, and a kernel no host
+    /// serves has no mailbox to send to. Answers whether the clock is kept.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn keep_clock(self: &Arc<Self>) -> bool {
+        if self.owner_pool_on_threads().is_none() {
+            return false;
+        }
+        self.deadlines.kept.lock().kernel = Some(Arc::downgrade(self));
+        self.arm_kept_clock();
+        true
+    }
+
+    /// Arm the kept clock's one timer for the next wake, unless one is armed no later.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn arm_kept_clock(&self) {
+        let now = self.monotonic_ms();
+        let Some(wait) = self.next_wake_in_ms(now) else { return };
+        let at = now.saturating_add(wait);
+        let (kernel, generation) = {
+            let mut kept = self.deadlines.kept.lock();
+            let Some(kernel) = kept.kernel.clone() else { return };
+            if kept.armed.is_some_and(|armed| armed <= at) {
+                return;
+            }
+            kept.armed = Some(at);
+            kept.generation += 1;
+            (kernel, kept.generation)
+        };
+        super::scheduler::clock::Clock::shared().after(std::time::Duration::from_millis(wait), move || {
+            let Some(kernel) = kernel.upgrade() else { return };
+            {
+                let mut kept = kernel.deadlines.kept.lock();
+                if kept.generation != generation {
+                    return;
+                }
+                kept.armed = None;
+            }
+            let calendar = crate::tick_clock::Calendar::at(kernel.clock_now() as i64);
+            for (trait_name, tick) in kernel.due_ticks_at(kernel.monotonic_ms(), || calendar) {
+                kernel.send_due_tick(&trait_name, &tick);
+            }
+            kernel.arm_kept_clock();
+        });
+    }
+
     /// The declared ticks of every registered program, their phases started again: run when a program is registered.
     pub(super) fn reload_tick_clock(&self) {
         *self.deadlines.clock.lock() = crate::tick_clock::TickClock::from_programs(&self.registered_programs());
-        self.ring_host();
+        self.wake_moved();
     }
 
     /// One pass of the program's clock at monotonic `now_ms`, after freeing the sessions gone quiet: the declared ticks
@@ -150,7 +227,7 @@ impl RuntimeKernel {
     /// Restart the clock; the paused span is never counted.
     pub fn tick_resume(&self) {
         self.deadlines.clock.lock().resume();
-        self.ring_host();
+        self.wake_moved();
     }
 
     pub fn tick_paused(&self) -> bool {
@@ -243,7 +320,7 @@ impl crate::kernel::Turn<'_> {
                 self.records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
             }
         }
-        self.ring_host();
+        self.wake_moved();
     }
 
     /// The instant `tick` is due on a row, or `None` when the row is not armed: its trait is outside the tick's states,
@@ -339,6 +416,17 @@ mod clock_tests {
         kernel.tick_resume();
         wakes.recv_timeout(std::time::Duration::from_secs(5)).expect("resuming the clock rings the bell");
         sleeper.join().unwrap();
+    }
+
+    // P-058 step 11 port step 2: on the calling-thread scheduler the kernel starts no thread, so it keeps no clock (its
+    // host posts the wake the kernel names); a kernel no host serves has no mailbox to send a due tick to.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn control_a_kernel_on_the_calling_thread_or_unserved_keeps_no_clock() {
+        let kernel = Arc::new(registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [] }])));
+        assert!(!kernel.keep_clock(), "unserved");
+        kernel.serve_here();
+        assert!(!kernel.keep_clock(), "served on the calling thread");
     }
 
     // Control: a sleep that names its next wake returns once it comes, with nothing rung.

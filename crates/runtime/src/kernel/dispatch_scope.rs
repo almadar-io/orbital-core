@@ -50,6 +50,7 @@ pub(super) fn table_key(session: Option<&str>) -> Option<SessionKey> {
 }
 
 impl RuntimeKernel {
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(super) fn session_key(&self) -> Option<SessionKey> {
         self.turn_here().session_key()
     }

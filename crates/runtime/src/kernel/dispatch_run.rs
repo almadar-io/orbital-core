@@ -270,6 +270,7 @@ pub enum InboundStart {
 }
 
 impl RuntimeKernel {
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
         self.turn_here().dispatch_envelope(envelope)
     }
@@ -287,6 +288,7 @@ impl RuntimeKernel {
         })
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
         self.turn_here().start_dispatch_envelope(envelope)
     }

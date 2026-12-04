@@ -403,6 +403,7 @@ impl RuntimeKernel {
         SessionStream { lives: Arc::clone(&self.session_lives), session: session.to_string() }
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
         self.turn_here().admit_request(client, mounting, wire)
     }

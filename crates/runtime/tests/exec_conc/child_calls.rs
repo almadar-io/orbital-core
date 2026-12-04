@@ -200,8 +200,7 @@ fn go(served: &Served, viewer: &str, message: bool) -> Receiver<Result<DispatchO
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&viewer));
         let result = if message {
-            let program = Arc::clone(&kernel);
-            let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+            let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
             match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
                 Ok(reply) => reply.wait().map_err(|e| e.to_string()),
                 Err(_) => Err("answered back to run in place".to_string()),

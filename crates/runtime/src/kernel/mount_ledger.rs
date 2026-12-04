@@ -83,10 +83,13 @@ impl RuntimeKernel {
         }
     }
 
-    /// Whether `request` mounts (EXEC-TICK-6): a mount batch, an empty one included, or a lone lifecycle event. The one
-    /// test the mount ledger records by and session admission sets a session up by (EXEC-DIST-9).
+    /// Whether `request` mounts (EXEC-TICK-6): a mount batch ([`EventRequest::mount_batch`], an empty one included), or a
+    /// lone lifecycle event. The one test the mount ledger records by and session admission sets a session up by
+    /// (EXEC-DIST-9).
+    ///
+    /// [`EventRequest::mount_batch`]: crate::effects::response::EventRequest::mount_batch
     pub fn request_mounts(request: &crate::effects::response::EventRequest) -> bool {
-        request.mount.is_some() || crate::effects::response::LifecycleEvent::parse(&request.event).is_some()
+        request.mount_batch().is_some() || crate::effects::response::LifecycleEvent::parse(&request.event).is_some()
     }
 
     /// The client's mount ledger follows its requests (EXEC-TICK-4): a request that mounts ([`Self::request_mounts`])
@@ -99,7 +102,7 @@ impl RuntimeKernel {
         if !Self::request_mounts(request) {
             return;
         }
-        let traits: Vec<String> = match request.mount.as_ref() {
+        let traits: Vec<String> = match request.mount_batch() {
             Some(seeds) => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
             None => request.target_trait.iter().cloned().collect(),
         };

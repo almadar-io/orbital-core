@@ -306,6 +306,9 @@ impl EventRequest {
         if let Some(traits) = option(DISPATCH_TRAITS_KEY).filter(|v| !v.is_null()) {
             request.insert(DISPATCH_TRAITS_KEY.to_string(), traits);
         }
+        if option("mount").is_some_and(|mount| mount.as_array().is_some_and(Vec::is_empty)) {
+            request.entry("mount".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        }
         // A route opens a mount batch (EXEC-SEED-7): an absent mount is the mount of no traits, whose event is none.
         if request.contains_key("route") {
             request.entry("mount".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
@@ -314,8 +317,21 @@ impl EventRequest {
         if option("viewer").is_some_and(|v| !v.is_null()) {
             return Err("program/dispatch: `viewer` is retired; a session's `@user` is its bound identity (identity/sign-in)".to_string());
         }
-        from_json_value(&serde_json::Value::Object(request))
-            .map_err(|e| format!("program/dispatch: not an event request: {e}"))
+        let mut request: Self = from_json_value(&serde_json::Value::Object(request))
+            .map_err(|e| format!("program/dispatch: not an event request: {e}"))?;
+        if request.mount_batch().is_none() {
+            request.mount = None;
+        }
+        Ok(request)
+    }
+
+    /// The mount batch the request runs (EXEC-SEED-7): its seeds, or a mount of no traits for an empty list on a request
+    /// that names a route, a lifecycle event or no event. On a request naming any other event an empty list mounts
+    /// nothing: the request is the event it names, and is no mount.
+    pub fn mount_batch(&self) -> Option<&[MountSeed]> {
+        let seeds = self.mount.as_deref()?;
+        let names_an_event = !self.event.is_empty() && LifecycleEvent::parse(&self.event).is_none();
+        (!seeds.is_empty() || self.route.is_some() || !names_an_event).then_some(seeds)
     }
 }
 

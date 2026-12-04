@@ -29,9 +29,10 @@ fn until(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
-/// A viewer's `View` sends `WORK`, `BREAK` and `ASKW` to the keyed row `Line`. `WORK` writes the row and has the row
+/// A viewer's `View` sends `WORK`, `BREAK_ROW` and `ASKW` to the keyed row `Line`. `WORK` writes the row and has the row
 /// emit `FINISH` to itself, whose step reports what the first wrote and its `@prevEvents` as `DONE`, which `View`
-/// records. `BREAK` makes the row emit a `DONE` its declaration refuses. `ASKW` makes the row ask a keyed `os/wait`.
+/// records. `BREAK` sends the row `BREAK_ROW` (a name `View` has no arm for, so its own arm does not hear it, EXEC-TICK-2),
+/// whose step emits a `DONE` its declaration refuses. `ASKW` makes the row ask a keyed `os/wait`.
 fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "called", "typeContractVersion": 1, "orbitals": [{
         "name": "Ui",
@@ -39,13 +40,13 @@ fn program() -> OrbitalSchema {
         "traits": [{ "name": "View", "linkedEntity": "Note",
             "emits": [
                 { "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] },
-                { "event": "BREAK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "text", "type": "string" }] },
+                { "event": "BREAK_ROW", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "text", "type": "string" }] },
                 { "event": "ASKW", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
             "listens": [{ "event": "DONE", "triggers": "SAW", "source": { "kind": "orbital", "orbital": "Back", "trait": "Line" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "READ" },
                 { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "WORK", { "key": "@payload.key", "n": "@payload.n" }]] },
-                { "from": "idle", "to": "idle", "event": "BREAK", "effects": [["emit", "BREAK", { "key": "@payload.key", "text": "@payload.text" }]] },
+                { "from": "idle", "to": "idle", "event": "BREAK", "effects": [["emit", "BREAK_ROW", { "key": "@payload.key", "text": "@payload.text" }]] },
                 { "from": "idle", "to": "idle", "event": "ASKROW", "effects": [["emit", "ASKW", { "key": "@payload.key" }]] },
                 { "from": "idle", "to": "idle", "event": "SAW", "effects": [["set", "@entity.seen", "@payload.sum"], ["set", "@entity.prev", "@payload.prev"]] }] } }],
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
@@ -56,7 +57,7 @@ fn program() -> OrbitalSchema {
             "emits": [{ "event": "FINISH" }, { "event": "DONE", "scope": "external", "payloadSchema": [{ "name": "sum", "type": "number" }, { "name": "prev", "type": "number" }] }],
             "listens": [
                 { "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
-                { "event": "BREAK", "triggers": "BAD", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
+                { "event": "BREAK_ROW", "triggers": "BAD", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } },
                 { "event": "ASKW", "triggers": "ASKW", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "working" }, { "name": "asking" }], "transitions": [
                 { "from": "idle", "to": "working", "event": "WORK", "effects": [
@@ -335,3 +336,4 @@ fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
     assert_eq!(served.kernel.host_turn(None).get_state("Line", Some("k3")).map(|s| s.current_state), None);
     until("no call or host scope is left open", || calls_closed(&served.kernel) && table(&served.kernel, "hostScopes") == 0);
 }
+

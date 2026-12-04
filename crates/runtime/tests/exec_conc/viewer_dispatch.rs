@@ -180,8 +180,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(viewer.as_str()));
-        let program = Arc::clone(&kernel);
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch(trait_name, None, event, payload(body), None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch(trait_name, None, event, payload(body), None, None));
         let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start).naming(trait_name, event)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -260,8 +259,7 @@ fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread_and_its_ask_
 fn control_an_unserved_kernel_runs_a_viewers_dispatch_on_the_calling_thread() {
     let kernel = Arc::new(crate::support::TestKernel::server().register(viewer_program()));
     let turn = kernel.host_turn(Some("tab-a"));
-    let program = Arc::clone(&kernel);
-    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| program.start_dispatch("Probe", None, "PROBE", Value::Null, None, None));
+    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Probe", None, "PROBE", Value::Null, None, None));
     let dispatch = match turn.send_viewer_dispatch(ViewerDispatch::new(Some("tab-a".to_string()), None, None, start)) {
         Ok(_) => panic!("an unserved kernel sent a viewer's dispatch to an owner"),
         Err(dispatch) => dispatch,
@@ -486,3 +484,4 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
         ]
     );
 }
+

@@ -537,11 +537,6 @@ impl crate::kernel::Turn<'_> {
                     return Err(Fault::Suspended);
                 }
                 let visit = visited.visit(scope, event_name, &from, payload, &VisitFrame::of(&frame));
-                if visited.seen(&visit) {
-                    debug!(trait_name = %scope, event = %event_name, from = %from, "seed:visited-skip");
-                    *idx += 1;
-                    return Ok(Flow::More);
-                }
                 let remembered = keyed_rows::memory_scope(scope, eid, self.is_keyed_row(scope, eid));
                 let view = memory.view(&remembered, seed_delivery);
                 self.note_step(scope, memory.delivered(), own.iter().chain(fanned.iter()));
@@ -1097,14 +1092,6 @@ impl crate::kernel::Turn<'_> {
         }
         let visit = (!item.completion)
             .then(|| visited.visit_digested(&item.trait_name, &item.event, &from, item.payload_digest(), &VisitFrame::of(&frame)));
-        if visit.as_ref().is_some_and(|v| visited.seen(v)) {
-            tracing::debug!(trait_name = %item.trait_name, event = %item.event, from = %from, "EXEC-QUEUE-4: delivery skipped, an identical (trait, event, from-state, payload, frame) was already processed in this dispatch");
-            return Ok(UnitReply::Skipped(crate::process_result::CollapsedVisit {
-                trait_name: item.trait_name,
-                event: item.event,
-                payload: item.payload,
-            }));
-        }
         if let Some(guard) = &item.listen_guard {
             let viewer = match self.session_user() {
                 Ok(viewer) => viewer,
@@ -1261,12 +1248,6 @@ impl crate::kernel::Turn<'_> {
                     }
                 };
             }
-            Ok(UnitReply::Skipped(collapsed)) => {
-                if let Some((_, last)) = outcomes.last_mut() {
-                    last.collapsed.push(collapsed);
-                }
-                return Ok(true);
-            }
             Ok(UnitReply::Blocked { quiet, settled }) => {
                 cascade.drops = RuntimeKernel::row_drops_of(quiet.as_ref().map(|(t, r)| (t.as_str(), r.as_str())), settled, outer_eid);
                 return Ok(true);
@@ -1356,8 +1337,6 @@ struct UnitStep {
 
 /// What stepping one delivery produced, for the dispatch that popped it ([`RuntimeKernel::apply_unit`]).
 enum UnitReply {
-    /// EXEC-QUEUE-4: an identical delivery was already processed in this dispatch.
-    Skipped(crate::process_result::CollapsedVisit),
     /// The listener's `when` guard did not pass: the row's quiet check, if keyed, and the rows whose asks settled.
     Blocked { quiet: Option<(String, String)>, settled: Vec<(String, String)> },
     /// The called unit created its row and stepped the row's `ROW_INIT` (`init`) ahead of the delivery (EXEC-SEED-2).

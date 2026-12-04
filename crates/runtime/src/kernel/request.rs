@@ -42,16 +42,18 @@ pub struct RequestCaller {
     pub wire: bool,
     /// The request is a declared external input of its target trait.
     pub input: bool,
-    /// The request came through a client's door (an events route): only what the client side can produce or a declared
-    /// input is admitted (G-CROSS-959). A program's own `wire` dispatch is no client's.
-    pub client: bool,
+    /// The door's `client` option: `Some(true)` a client's door (an events route), `Some(false)` a door that is the
+    /// program's own, `None` unstated (G-CROSS-959).
+    pub client: Option<bool>,
 }
 
 impl RequestCaller {
-    /// The channel [`crate::RuntimeKernel::refusal`] admits this caller's request on (G-CROSS-959).
+    /// The channel [`crate::RuntimeKernel::refusal`] admits this caller's request on (G-CROSS-959, deny by default):
+    /// a declared input is `Input`; a `wire` request is a client's unless its door states `client: false`; a request
+    /// with no `wire` is the program's unless its door states `client: true`.
     pub fn channel(&self) -> crate::effects::response::RequestChannel {
         use crate::effects::response::RequestChannel;
-        match (self.input, self.client) {
+        match (self.input, self.client.unwrap_or(self.wire)) {
             (true, _) => RequestChannel::Input,
             (false, true) => RequestChannel::Client,
             (false, false) => RequestChannel::Program,
@@ -102,22 +104,27 @@ pub enum Opened {
 }
 
 impl RuntimeKernel {
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn admit_or_refuse(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, RequestFailure> {
         self.turn_here().admit_or_refuse(client, mounting, wire)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn answer_frames_since(&self, request: &EventRequest) -> Option<EventResponse> {
         self.turn_here().answer_frames_since(request)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
         self.turn_here().open_request(orbital, request, caller)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn finish_request(&self, run: &RequestRun, outcomes: &[(String, ProcessEventResult)]) -> EventResponse {
         self.turn_here().finish_request(run, outcomes)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn echo_held_states(&self, response: &mut EventResponse, seed_trait: &str, entity_id: Option<&str>) {
         self.turn_here().echo_held_states(response, seed_trait, entity_id)
     }
@@ -190,16 +197,20 @@ impl crate::kernel::Turn<'_> {
                 return Ok(Opened::Answered(rejected));
             }
             RequestPlan::Input { trait_name }
-        } else if let Some(seeds) = request.mount.as_deref().filter(|seeds| !seeds.is_empty()) {
+        } else if let Some(seeds) = request.mount_batch().filter(|seeds| !seeds.is_empty()) {
             let targets: Vec<(&str, &str)> = seeds.iter().map(|seed| (seed.r#trait.as_str(), seed.event.as_str())).collect();
             if let Some(rejected) = rejected(&targets) {
                 return Ok(Opened::Answered(rejected));
             }
             let plan = self.prepare_mount(&restored, seeds, request.traits.as_deref(), request.entity_by_trait.as_ref(), Some(&entity_id));
             RequestPlan::Mount { seeds: seeds.to_vec(), unseeded: plan.unseeded, restored_rows: plan.restored_rows }
-        } else if request.mount.is_some() {
+        } else if request.mount_batch().is_some() {
             RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), restored_rows: ValueMap::new() }
         } else if let Some(trait_name) = request.target_trait.clone() {
+            if !self.registry.trait_definitions.read().contains_key(&trait_name) {
+                let refusal = orbital_core_base::failure::Refusal::TRAIT_NOT_FOUND;
+                return Err(RequestFailure::of(refusal.code, refusal.status, format!("Trait not found: {trait_name}")));
+            }
             if let Some(rejected) = rejected(&[(trait_name.as_str(), request.event.as_str())]) {
                 return Ok(Opened::Answered(rejected));
             }

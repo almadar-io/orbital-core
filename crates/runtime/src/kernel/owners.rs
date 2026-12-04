@@ -2490,6 +2490,11 @@ impl RuntimeKernel {
         GuestTickSent::Refused
     }
 
+    /// Whether a due tick sent to the program's mailbox has not ended yet.
+    pub fn due_ticks_open(&self) -> bool {
+        self.owners.get().is_some_and(|pool| !pool.due_ticks.book.lock().open.is_empty())
+    }
+
     /// The due ticks sent and not yet ended, the firings coalesced or refused (P-058 L4), and the deliveries and ticks a full
     /// mailbox refused (`sendsRefused`).
     pub(crate) fn due_tick_tables(&self) -> Vec<(&'static str, usize)> {
@@ -2798,18 +2803,22 @@ impl RuntimeKernel {
         })
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn send_viewer_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
         self.turn_here().send_viewer_dispatch(dispatch)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
         self.turn_here().send_program_dispatch(dispatch)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
         self.turn_here().send_guest_dispatch(dispatch, calls_back)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn send_guest_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
         self.turn_here().send_guest_program_dispatch(dispatch, calls_back)
     }
@@ -2878,6 +2887,11 @@ impl RuntimeKernel {
         if let Some(pool) = self.owners.get() {
             pool.wake();
         }
+    }
+
+    /// The owner pool when its mailboxes run on scheduler threads, not on the calling thread.
+    pub(super) fn owner_pool_on_threads(&self) -> Option<Arc<OwnerPool>> {
+        self.owner_pool().filter(|pool| pool.threads)
     }
 
     fn owner_pool(&self) -> Option<Arc<OwnerPool>> {

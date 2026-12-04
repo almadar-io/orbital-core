@@ -682,7 +682,8 @@ fn control_the_client_view_keeps_the_fields_a_render_or_a_browser_step_reads() {
 fn browser_view_naming_no_client(stateful: bool) -> Json {
     let server = EmbeddedServer::new(held_schema()).unwrap();
     server.set_stateful(stateful);
-    let browser = orbital_core_runtime::kernel::request::RequestCaller { wire: true, ..Default::default() };
+    // A wire request on the program's own door: the gate is not what this view test measures (G-CROSS-959 deny by default).
+    let browser = orbital_core_runtime::kernel::request::RequestCaller { wire: true, client: Some(false), ..Default::default() };
     let request = EventRequest { event: "GO".into(), target_trait: Some("Holder".into()), ..Default::default() };
     let full = match server.start_as("Main", request, browser).unwrap() {
         ServerProgress::Done(response) => response,

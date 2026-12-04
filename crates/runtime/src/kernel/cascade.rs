@@ -99,46 +99,6 @@ impl RuntimeKernel {
             })
     }
 
-    /// The event names `value`'s pattern props name (registry kind `event`, `event-ref`, `event-listen`,
-    /// `event-list`, `event-map`); `dynamic` is set when one names its event by an expression or a binding.
-    pub(super) fn pattern_event_props(value: &serde_json::Value, out: &mut HashSet<String>, dynamic: &mut bool) {
-        use orbital_core_base::language::pattern_props::PATTERN_EVENT_NAME_PROPS;
-        let mut name = |named: Option<&serde_json::Value>, out: &mut HashSet<String>| match named {
-            Some(serde_json::Value::String(event)) if !event.starts_with('@') => {
-                out.insert(event.clone());
-            }
-            None | Some(serde_json::Value::Null) => {}
-            Some(_) => *dynamic = true,
-        };
-        match value {
-            serde_json::Value::Object(map) => {
-                let props = map
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|pattern| PATTERN_EVENT_NAME_PROPS.get(pattern));
-                for (prop, (kind, field)) in props.into_iter().flatten() {
-                    let Some(named) = map.get(*prop) else { continue };
-                    match (*kind, named) {
-                        ("event" | "event-ref" | "event-listen", named) => name(Some(named), out),
-                        ("event-list", serde_json::Value::Array(items)) if items.first().is_some_and(serde_json::Value::is_string) => {
-                            name(Some(named), out)
-                        }
-                        ("event-list", serde_json::Value::Array(items)) => {
-                            items.iter().for_each(|item| name(item.get(*field), out))
-                        }
-                        ("event-map", serde_json::Value::Object(entries)) => {
-                            entries.values().for_each(|entry| name(Some(entry), out))
-                        }
-                        _ => name(Some(named), out),
-                    }
-                }
-                map.values().for_each(|v| Self::pattern_event_props(v, out, dynamic));
-            }
-            serde_json::Value::Array(items) => items.iter().for_each(|v| Self::pattern_event_props(v, out, dynamic)),
-            _ => {}
-        }
-    }
-
     /// The orbital that declares `trait_name`.
     pub fn orbital_of_trait(&self, trait_name: &str) -> Option<String> {
         self.emit_source(trait_name).orbital

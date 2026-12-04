@@ -137,6 +137,8 @@ pub mod sealed;
 pub mod validation_report;
 #[path = "contract/dispatch_mode.rs"]
 pub mod dispatch_mode;
+#[path = "contract/client_origin.rs"]
+pub mod client_origin;
 #[path = "contract/inbound.rs"]
 pub mod inbound;
 #[path = "contract/credential_admin.rs"]

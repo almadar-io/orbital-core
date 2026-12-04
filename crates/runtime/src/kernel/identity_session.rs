@@ -301,18 +301,22 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refusal {
 }
 
 impl RuntimeKernel {
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn session_identity(&self) -> Option<Arc<str>> {
         self.turn_here().session_identity()
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn seed_cached_identity(&self, identity: &FrameIdentity) -> bool {
         self.turn_here().seed_cached_identity(identity)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn session_identity_frame(&self) -> Option<FrameIdentity> {
         self.turn_here().session_identity_frame()
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn identity_pending(&self) -> bool {
         self.turn_here().identity_pending()
     }
@@ -340,18 +344,22 @@ impl RuntimeKernel {
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(crate) fn ask_context(&self, key: &str) -> Arc<super::viewer_scope::RunContext> {
         self.turn_here().ask_context(key)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(super) fn starting_identity(&self, viewer: Option<&Arc<str>>) -> Arc<RunIdentity> {
         self.turn_here().starting_identity(viewer)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn session_viewer(&self) -> Result<Value, KernelError> {
         self.turn_here().session_viewer()
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(crate) fn hold_replay_identity(&self, user: Value) -> Result<ReplayIdentity, String> {
         self.turn_here().hold_replay_identity(user)
     }

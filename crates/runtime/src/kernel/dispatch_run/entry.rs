@@ -132,6 +132,7 @@ impl RuntimeKernel {
         self.turn_here().restore_after_crash()
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch(
         &self,
         trait_name: &str,
@@ -142,6 +143,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch(trait_name, entity_id, event_name, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_continuing(
         &self,
         trait_name: &str,
@@ -154,6 +156,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_continuing(trait_name, entity_id, event_name, payload, delivery, log)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(crate) fn dispatch_program(
         &self,
         trait_name: &str,
@@ -163,6 +166,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_program(trait_name, event_name, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(crate) fn start_dispatch_program(
         &self,
         trait_name: &str,
@@ -172,6 +176,7 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_program(trait_name, event_name, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn discover_handlers(
         &self,
         candidates: &[String],
@@ -181,6 +186,7 @@ impl RuntimeKernel {
         self.turn_here().discover_handlers(candidates, entity_id, event_name)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn held_states(
         &self,
         traits: &[String],
@@ -189,6 +195,7 @@ impl RuntimeKernel {
         self.turn_here().held_states(traits, entity_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_each(
         &self,
         traits: &[String],
@@ -199,6 +206,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_each(traits, entity_id, event_name, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_dispatch_each(
         &self,
         traits: &[String],
@@ -211,6 +219,7 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_each(traits, entity_id, event_name, payload, delivery, log)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_mount(
         &self,
         seeds: &[MountSeed],
@@ -243,6 +252,7 @@ impl RuntimeKernel {
         }
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_route_mount(
         &self,
         route: Option<&str>,
@@ -253,6 +263,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_route_mount(route, seeds, entity_id, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn dispatch_route_mount_crumbed(
         &self,
         route: Option<&str>,
@@ -264,6 +275,7 @@ impl RuntimeKernel {
         self.turn_here().dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_dispatch(
         &self,
         trait_name: &str,
@@ -276,6 +288,7 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch(trait_name, entity_id, event_name, payload, delivery, log)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_dispatch_mount(
         &self,
         seeds: &[MountSeed],
@@ -285,6 +298,7 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_mount(seeds, entity_id, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_dispatch_route_mount(
         &self,
         route: Option<&str>,
@@ -295,6 +309,7 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_route_mount(route, seeds, entity_id, payload)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_dispatch_route_mount_crumbed(
         &self,
         route: Option<&str>,
@@ -400,6 +415,7 @@ impl RuntimeKernel {
         self.turn_of(&continuation.run.context).resume(continuation, replies)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(super) fn drive_entry(
         &self,
         continuation: DispatchContinuation,
@@ -485,6 +501,7 @@ impl RuntimeKernel {
             && self.registry.server_endpoint_traits.read().contains(trait_name)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_dispatch_tick(
         &self,
         trait_name: &str,
@@ -532,6 +549,7 @@ impl RuntimeKernel {
         }
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_isolated_step(
         &self,
         trait_name: &str,
@@ -543,6 +561,7 @@ impl RuntimeKernel {
         self.turn_here().start_isolated_step(trait_name, row, event_name, payload, tick)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(crate) fn step_self_run(
         &self,
         trait_name: &str,
@@ -554,6 +573,7 @@ impl RuntimeKernel {
         self.turn_here().step_self_run(trait_name, row, event_name, payload, tick)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(super) fn run_of(&self, plans: Vec<SeedPlan>) -> DispatchRun {
         self.turn_here().run_of(plans)
     }

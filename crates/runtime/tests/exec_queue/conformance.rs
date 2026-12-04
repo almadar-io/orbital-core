@@ -147,12 +147,13 @@ fn sink_runs_in_fold(first: Json, second: Json) -> usize {
     outcomes.iter().filter(|(t, r)| t == "Sink" && r.executed).count()
 }
 
-/// EXEC-QUEUE-1: one worklist per dispatch, shared by direct dispatches and by folding a server response.
+/// EXEC-QUEUE-1: one worklist per dispatch, shared by direct dispatches and by folding a server response; two paths
+/// that reach one listener are two deliveries, their payloads identical or not (EXEC-QUEUE-4).
 #[test]
-fn exec_queue_1_one_worklist_collapses_an_identical_delivery_reached_by_two_paths_in_a_dispatch_and_in_a_fold() {
+fn exec_queue_1_one_worklist_delivers_an_identical_delivery_once_per_path_in_a_dispatch_and_in_a_fold() {
     let same = || json!({ "who": "x" });
-    assert_eq!(sink_runs_in_dispatch(same(), same()), 1, "dispatch: the second identical delivery is one worklist's repeat");
-    assert_eq!(sink_runs_in_fold(same(), same()), 1, "fold: the response is folded through the same worklist");
+    assert_eq!(sink_runs_in_dispatch(same(), same()), 2, "dispatch: each path's delivery runs");
+    assert_eq!(sink_runs_in_fold(same(), same()), 2, "fold: the response is folded through the same worklist");
     assert_eq!(sink_runs_in_dispatch(json!({ "who": "a" }), json!({ "who": "b" })), 2, "control (dispatch): distinct payloads are distinct deliveries");
     assert_eq!(sink_runs_in_fold(json!({ "who": "a" }), json!({ "who": "b" })), 2, "control (fold): distinct payloads are distinct deliveries");
 }

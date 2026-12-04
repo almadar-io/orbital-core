@@ -12,6 +12,7 @@ use crate::resumable::{
 
 impl RuntimeKernel {
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn start_resolve_rows(
         &self,
         reference: &RowSetRef,
@@ -20,6 +21,7 @@ impl RuntimeKernel {
         self.turn_here().start_resolve_rows(reference, session)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn resume_resolve_rows(
         &self,
         continuation: ResolveContinuation,

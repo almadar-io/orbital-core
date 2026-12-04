@@ -873,3 +873,77 @@ fn exec_dist_19_a_reserved_client_id_is_refused_invalid_request_400() {
     let refused = server.resolve_rows(&drafts_ref(), Some("$program")).expect_err("the program session is no client's");
     assert!((refused.code, refused.status) == ("INVALID_REQUEST", 400), "{refused}");
 }
+
+/// A page trait the client mounts and a stage trait the browser mounts when it moves to a stage client-side: the server
+/// never ran the stage trait's lifecycle in the session.
+fn staged() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Launch",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "status", "type": "string" }] },
+            "traits": [
+                { "name": "Frame", "linkedEntity": "View", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }] } },
+                { "name": "Catalog", "linkedEntity": "View", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "loading" }],
+                    "transitions": [{ "from": "idle", "to": "loading", "event": "OPEN", "effects": [["set", "@entity.status", "loading"]] }] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn staged_session(client: &str) -> EmbeddedServer {
+    let server = EmbeddedServer::new(staged()).unwrap();
+    let page = EventRequest {
+        event: "INIT".to_string(),
+        client_id: Some(client.to_string()),
+        mount: Some(vec![from_json_value(&json!({ "trait": "Frame", "event": "INIT" })).unwrap()]),
+        ..Default::default()
+    };
+    done(server.start("Launch", page).unwrap());
+    server
+}
+
+fn load(client: &str, target: &str, mount: Option<Vec<orbital_core_runtime::effects::response::MountSeed>>) -> EventRequest {
+    EventRequest { event: "OPEN".to_string(), target_trait: Some(target.to_string()), client_id: Some(client.to_string()), mount, ..Default::default() }
+}
+
+// The door std-http-dispatch passes an absent mount as `[]`: on a request naming an event that is no lifecycle event it
+// mounts nothing, and the event still reaches the trait it names in the viewer's session.
+#[test]
+fn exec_dist_9_a_targeted_event_for_a_stage_trait_the_client_entered_steps_it_through_the_empty_mount_its_door_passes() {
+    let server = staged_session("tab-a");
+    let answer = done(server.start("Launch", load("tab-a", "Catalog", Some(Vec::new()))).unwrap());
+    assert!(answer.transitioned, "the event was dropped: {answer:?}");
+    assert_eq!(answer.states.get("Catalog").map(String::as_str), Some("loading"), "{answer:?}");
+}
+
+#[test]
+fn exec_dist_9_control_a_targeted_event_for_a_stage_trait_with_no_mount_steps_it() {
+    let server = staged_session("tab-a");
+    let answer = done(server.start("Launch", load("tab-a", "Catalog", None)).unwrap());
+    assert_eq!(answer.states.get("Catalog").map(String::as_str), Some("loading"), "{answer:?}");
+}
+
+// An event addressed to a trait the program does not declare is refused by name, whatever mount list rides with it,
+// never answered as a success that ran nothing.
+#[test]
+fn exec_dist_9_an_event_to_a_trait_no_orbital_declares_is_refused_by_name_never_a_silent_success() {
+    let server = staged_session("tab-a");
+    for mount in [Some(Vec::new()), None] {
+        let refused = match server.start("Launch", load("tab-a", "Nope", mount.clone())) {
+            Err(refused) => refused,
+            Ok(ServerProgress::Await { requests, .. }) => panic!("mount {mount:?}: an undeclared trait asked the host {requests:?}"),
+            Ok(other) => panic!("mount {mount:?}: an undeclared trait was answered {:?}", matches!(other, ServerProgress::Done(_)).then(|| done(other))),
+        };
+        assert!(refused.message.contains("Nope"), "mount {mount:?}: {refused}");
+    }
+}
+
+#[test]
+fn exec_dist_9_control_an_empty_mount_on_a_lifecycle_event_is_still_a_mount_of_no_traits() {
+    let server = staged_session("tab-a");
+    let mount = EventRequest { event: "$MOUNT".to_string(), client_id: Some("tab-a".to_string()), mount: Some(Vec::new()), ..Default::default() };
+    let answer = done(server.start("Launch", mount).unwrap());
+    assert!(!answer.transitioned && answer.states.get("Catalog").is_none(), "a mount of no traits stepped something: {answer:?}");
+}

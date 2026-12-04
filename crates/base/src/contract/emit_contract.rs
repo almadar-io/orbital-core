@@ -98,6 +98,43 @@ pub enum CallVariant<'a> {
     PersistAction(&'a str),
     /// A single `persist` declaring `before: true`: its success carries the outcome and the row as it was.
     PersistBefore(&'a str),
+    /// An `os/spawn` call and the standard streams its literal stdio modes pipe.
+    Spawn(SpawnPiped),
+}
+
+/// Which of a spawn's standard streams the call site pipes by a literal `"pipe"` mode. The host answers a stream's
+/// handle exactly when its mode is `"pipe"`; an absent, other or computed mode leaves it out or may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpawnPiped {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+impl SpawnPiped {
+    /// The streams an `os/spawn` call's positional arguments (`command`, `args`, `config`) pipe by a literal mode.
+    pub fn of_call(positional: &[crate::schema::sexpr::SExpression]) -> Self {
+        let config = positional.get(2).and_then(|c| c.as_object());
+        let piped = |stream: &str| {
+            config
+                .and_then(|o| o.get(stream))
+                .is_some_and(|mode| matches!(mode, crate::schema::sexpr::SExpression::String(s) if s.as_str() == "pipe"))
+        };
+        Self { stdin: piped("stdin"), stdout: piped("stdout"), stderr: piped("stderr") }
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.stdin) | usize::from(self.stdout) << 1 | usize::from(self.stderr) << 2
+    }
+
+    fn pipes(self, stream: &str) -> bool {
+        match stream {
+            "stdin" => self.stdin,
+            "stdout" => self.stdout,
+            "stderr" => self.stderr,
+            _ => false,
+        }
+    }
 }
 
 /// `persist delete` hands back the deleted row's id plus a tombstone flag —
@@ -276,8 +313,11 @@ pub const PERSIST_BATCH_FAILURE_SHAPE: &[ShapeField] = &[
 pub const PERSIST_BATCH_FIELDS: &[&str] = &["operations", "completedCount", "totalCount"];
 
 /// An `os/` failure: the message and its closed kind (`denied`, `not-found`, `exists`, `invalid`, `io`,
-/// `timeout`, `unsupported`, `closed`).
-pub const OS_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), field("kind", "string")];
+/// `timeout`, `unsupported`, `closed`). Both are always set: the kernel builds every os failure from an `OsError`.
+pub const OS_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), required_field("kind", "string")];
+
+/// A host effect's failure that names its kind (`credential-connect`, `theme/*`, `locale/set`).
+pub const KIND_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), field("kind", "string")];
 
 /// What one `os/` or `kv/` operation emits, read from the operator table's `effect` (`produces`, `events`,
 /// `unrouted`) and wrapped as `{ value, key }` by [`answered`]: its final answer on `emit.success`, each event of a stream on `emit.onMessage` and, for a stream op,
@@ -390,6 +430,37 @@ fn os_contract(op: OsOp) -> &'static OsContract {
     &contracts[at]
 }
 
+/// `os/spawn`'s answer at a call site: each stream the call pipes is always in `value`.
+fn spawn_success(piped: SpawnPiped) -> ProducedPayload {
+    static PAYLOADS: OnceLock<Vec<ProducedPayload>> = OnceLock::new();
+    let payloads = PAYLOADS.get_or_init(|| {
+        (0..8)
+            .map(|at| {
+                let piped = SpawnPiped { stdin: at & 1 != 0, stdout: at & 2 != 0, stderr: at & 4 != 0 };
+                let ProducedPayload::Shape(shape) = os_contract(OsOp::Spawn).unrouted.clone() else {
+                    return ProducedPayload::Opaque;
+                };
+                let narrowed: Vec<ShapeField> = shape
+                    .iter()
+                    .map(|outer| {
+                        if outer.name != "value" {
+                            return *outer;
+                        }
+                        let members: Vec<ShapeField> = outer
+                            .fields
+                            .iter()
+                            .map(|m| if piped.pipes(m.name) { ShapeField { required: true, omittable: false, ..*m } } else { *m })
+                            .collect();
+                        ShapeField { fields: Box::leak(members.into_boxed_slice()), ..*outer }
+                    })
+                    .collect();
+                ProducedPayload::Shape(Box::leak(narrowed.into_boxed_slice()))
+            })
+            .collect()
+    });
+    payloads[piped.index()].clone()
+}
+
 /// What `operator` emits on success at a call site.
 ///
 /// `variant` carries what the call site adds to the operator's contract:
@@ -399,6 +470,9 @@ fn os_contract(op: OsOp) -> &'static OsContract {
 /// would report against the wrong contract).
 pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload {
     if let Some(op) = OsOp::from_name(operator) {
+        if let (OsOp::Spawn, CallVariant::Spawn(piped)) = (op, variant) {
+            return spawn_success(piped);
+        }
         let contract = os_contract(op);
         return if variant == CallVariant::StdinStream { contract.success.clone() } else { contract.unrouted.clone() };
     }
@@ -447,7 +521,7 @@ pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> Pro
             ProducedPayload::Shape(HOST_FAILURE_SHAPE)
         }
         "identity/sign-in" | "identity/sign-out" => ProducedPayload::Shape(IDENTITY_FAILURE_SHAPE),
-        "credential-connect" | "theme/set" | "theme/clear" | "locale/set" => ProducedPayload::Shape(OS_FAILURE_SHAPE),
+        "credential-connect" | "theme/set" | "theme/clear" | "locale/set" => ProducedPayload::Shape(KIND_FAILURE_SHAPE),
         "credential-list" | "credential-set" | "credential-remove" | "credential-test" | "credential-mode"
         | "credential-rotate" => ProducedPayload::Shape(CREDENTIAL_ADMIN_FAILURE_SHAPE),
         "persist" => match variant {
@@ -628,7 +702,7 @@ mod tests {
     fn theme_effects_emit_the_theme_in_effect_and_fail_with_a_kind() {
         for op in ["theme/set", "theme/clear"] {
             assert_eq!(success_payload(op, CallVariant::Plain), ProducedPayload::Shape(THEME_SHAPE), "{op}");
-            assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "{op}");
+            assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(KIND_FAILURE_SHAPE), "{op}");
         }
         assert_eq!(success_payload("theme/other", CallVariant::Plain), ProducedPayload::Opaque, "control: another name is not a theme effect");
     }
@@ -636,7 +710,7 @@ mod tests {
     #[test]
     fn locale_set_emits_the_bound_locale_and_fails_with_a_kind() {
         assert_eq!(success_payload("locale/set", CallVariant::Plain), ProducedPayload::Shape(LOCALE_SHAPE));
-        assert_eq!(failure_payload("locale/set", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE));
+        assert_eq!(failure_payload("locale/set", CallVariant::Plain, false), ProducedPayload::Shape(KIND_FAILURE_SHAPE));
         assert_eq!(success_payload("locale/clear", CallVariant::Plain), ProducedPayload::Opaque, "control: no other locale effect exists");
     }
 
@@ -651,7 +725,7 @@ mod tests {
         for op in ["credential-status", "credential-forget"] {
             assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(HOST_FAILURE_SHAPE));
         }
-        assert_eq!(failure_payload("credential-connect", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "a connect failure names its kind");
+        assert_eq!(failure_payload("credential-connect", CallVariant::Plain, false), ProducedPayload::Shape(KIND_FAILURE_SHAPE), "a connect failure names its kind");
         for op in ["credential-list", "credential-set", "credential-remove", "credential-test", "credential-mode", "credential-rotate"] {
             assert_eq!(failure_payload(op, CallVariant::Plain, false), ProducedPayload::Shape(CREDENTIAL_ADMIN_FAILURE_SHAPE), "{op}");
         }
@@ -868,8 +942,47 @@ mod tests {
         ] {
             assert_eq!(required(shape), vec!["error"]);
         }
-        for shape in [HOST_FAILURE_SHAPE, KEYED_CALL_FAILURE_SHAPE, OS_FAILURE_SHAPE, TAB_FAILURE_SHAPE, MODEL_FAILURE_SHAPE] {
+        for shape in [HOST_FAILURE_SHAPE, KEYED_CALL_FAILURE_SHAPE, KIND_FAILURE_SHAPE, TAB_FAILURE_SHAPE, MODEL_FAILURE_SHAPE] {
             assert!(required(shape).is_empty(), "control: an unproven builder stays optional");
         }
+        assert_eq!(required(OS_FAILURE_SHAPE), vec!["error", "kind"], "every os failure is built from an OsError");
+    }
+
+    #[test]
+    fn a_spawn_answers_the_handle_of_each_stream_its_literal_mode_pipes() {
+        use crate::schema::sexpr::SExpression;
+        let call = |config: &str| -> Vec<SExpression> {
+            let json: serde_json::Value = serde_json::from_str(&format!(r#"["git",[],{config}]"#)).expect("a call");
+            match crate::json_value::from_json_value::<SExpression>(&json).expect("an s-expression") {
+                SExpression::Array(items) => items.into_iter().collect(),
+                other => panic!("a call is an array, got {other:?}"),
+            }
+        };
+        let streams = |config: &str| -> Vec<(&'static str, bool, bool)> {
+            let ProducedPayload::Shape(shape) = success_payload("os/spawn", CallVariant::Spawn(SpawnPiped::of_call(&call(config)))) else {
+                panic!("a shape")
+            };
+            let value = shape.iter().find(|f| f.name == "value").expect("value");
+            value.fields.iter().filter(|m| m.name.starts_with("std")).map(|m| (m.name, m.required, m.omittable)).collect()
+        };
+        assert_eq!(
+            streams(r#"{"stdout":"pipe","stderr":"pipe"}"#),
+            vec![("stderr", true, false), ("stdin", false, true), ("stdout", true, false)]
+        );
+        assert_eq!(
+            streams(r#"{"stdout":"inherit","stdin":"null"}"#),
+            vec![("stderr", false, true), ("stdin", false, true), ("stdout", false, true)],
+            "control: a stream not piped may be left out"
+        );
+        assert_eq!(
+            streams(r#"{"stdout":"@payload.mode"}"#),
+            vec![("stderr", false, true), ("stdin", false, true), ("stdout", false, true)],
+            "edge: a computed mode may not pipe"
+        );
+        assert_eq!(
+            success_payload("os/spawn", CallVariant::Spawn(SpawnPiped::default())),
+            success_payload("os/spawn", CallVariant::Plain),
+            "control: no piped stream is the table's answer"
+        );
     }
 }

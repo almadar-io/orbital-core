@@ -1,4 +1,4 @@
-// EXEC-QUEUE-4: a cascade delivery is `(trait, event, from, payload, frame)`; only an exact repeat is a cycle.
+// EXEC-QUEUE-4: every delivery runs, an exact repeat included; the cascade caps alone bound a cycle, and say so.
 
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::{RuntimeKernel, CROSS_TRAIT_CASCADE_CAP, CROSS_TRAIT_DISPATCH_CAP}};
@@ -50,16 +50,6 @@ fn a_decrementing_fan_out_delivers_every_step() {
 }
 
 #[test]
-fn an_exact_repeat_is_a_cycle_and_stops() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
-        one_state(),
-    );
-    assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 1);
-}
-
-#[test]
 fn the_same_payload_from_a_new_state_is_new_work() {
     let kernel = fanner(
         json!([
@@ -89,6 +79,73 @@ fn fanner_response(kernel: &RuntimeKernel, payload: Json) -> EventResponse {
     let payload: Value = from_json_value(&payload).unwrap();
     let outcomes = kernel.host_turn(None).dispatch("Fanner", None, "STEP", payload).unwrap();
     EventResponse::from_process_results(&outcomes, "Fanner", "STEP")
+}
+
+/// G-NEW-3 (a first sign-in's bearer check): `Binding` verifies twice in one dispatch; each time `Bearer` asks the
+/// shared `Keys` with the same payload from the same state, and must hear its answer before it verifies.
+fn verify_twice() -> RuntimeKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Binding",
+                  "listens": [{ "event": "VERIFIED", "triggers": "VERIFIED", "source": { "kind": "trait", "trait": "Bearer" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "first" }, { "name": "second" }, { "name": "done" }],
+                    "transitions": [
+                        { "from": "idle", "to": "first", "event": "GO", "effects": [["emit", "VERIFY", { "attempt": 1 }]] },
+                        { "from": "first", "to": "second", "event": "VERIFIED", "effects": [["emit", "VERIFY", { "attempt": 2 }]] },
+                        { "from": "second", "to": "done", "event": "VERIFIED" }
+                    ] } },
+                { "name": "Bearer",
+                  "listens": [
+                      { "event": "VERIFY", "triggers": "VERIFY", "source": { "kind": "trait", "trait": "Binding" } },
+                      { "event": "KEYS_GIVEN", "triggers": "KEYS_GIVEN", "source": { "kind": "trait", "trait": "Keys" } }
+                  ],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }],
+                    "transitions": [
+                        { "from": "idle", "to": "asking", "event": "VERIFY", "effects": [["emit", "KEYS_ASK", { "key": "bv-1", "kid": "" }]] },
+                        { "from": "asking", "to": "idle", "event": "KEYS_GIVEN", "effects": [["emit", "VERIFIED", {}]] }
+                    ] } },
+                { "name": "Keys",
+                  "listens": [{ "event": "KEYS_ASK", "triggers": "KEYS_ASK", "source": { "kind": "trait", "trait": "Bearer" } }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "KEYS_ASK", "effects": [["emit", "KEYS_GIVEN", { "key": "@payload.key" }]] }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    crate::support::TestKernel::server().register(schema)
+}
+
+#[test]
+fn a_repeated_identical_ask_to_a_shared_trait_in_one_dispatch_is_answered_each_time() {
+    let kernel = verify_twice();
+    let outcomes = kernel.host_turn(None).dispatch("Binding", None, "GO", Value::Null).unwrap();
+    let answered = outcomes.iter().filter(|(t, r)| t == "Keys" && r.executed).count();
+    let state = |t: &str| kernel.host_turn(None).get_state(t, None).map(|s| s.current_state).unwrap_or_default();
+    assert_eq!(answered, 2, "the second identical ask was dropped");
+    assert_eq!(state("Bearer"), "idle", "the bearer still waits for its keys");
+    assert_eq!(state("Binding"), "done");
+}
+
+/// Control: an exact-repeat cycle no guard ends runs to the cascade cap and is refused there, by name.
+#[test]
+fn control_an_exact_repeat_cycle_ends_at_the_cap_rejected_cascade_capped() {
+    let kernel = fanner(
+        json!([{ "from": "searching", "to": "searching", "event": "STEP",
+                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
+        one_state(),
+    );
+    let response = fanner_response(&kernel, json!({ "k": 1 }));
+    let rejections = response.rejections.as_ref().expect("a runaway repeat is a rejection");
+    assert_eq!(rejections[0].code, orbital_core_runtime::effects::response::TransitionRejectionCode::CascadeCapped);
+    assert_eq!(rejections[0].trait_name.as_deref(), Some("Fanner"));
+    assert_eq!(response.cascade_truncated, Some(vec!["Fanner".to_string()]));
 }
 
 /// JS twin: `cascade-visit-key.test.ts` "a chain that never repeats stops at the cap and says so".
@@ -138,18 +195,6 @@ fn control_a_chain_that_ends_under_the_cap_is_not_rejected() {
     assert_eq!(response.cascade_truncated, None);
 }
 
-#[test]
-fn control_an_exact_repeat_cycle_is_not_truncation() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
-        one_state(),
-    );
-    let response = fanner_response(&kernel, json!({ "k": 1 }));
-    assert_eq!(response.cascade_truncated, None);
-    assert!(serde_json::to_value(&response).unwrap().get("cascadeTruncated").is_none());
-}
-
 /// `Fanner` with an entity counter `n` the guard bounds; `set` is the effect that moves the frame.
 fn counting_fanner(set_value: Json) -> RuntimeKernel {
     let schema: OrbitalSchema = from_json_value(&json!({
@@ -179,12 +224,6 @@ fn counting_fanner(set_value: Json) -> RuntimeKernel {
 fn an_identical_payload_with_a_moved_frame_is_progress_not_a_cycle() {
     let kernel = counting_fanner(json!(["+", "@entity.n", 1]));
     assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 3);
-}
-
-#[test]
-fn an_identical_payload_with_an_unchanged_frame_is_still_a_cycle() {
-    let kernel = counting_fanner(json!(1));
-    assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 2);
 }
 
 /// Progress lives in the trait's persisted row (a `persist update`), never in a `set` frame.
@@ -233,12 +272,6 @@ fn persisting_fanner(n_value: Json) -> RuntimeKernel {
 fn an_identical_payload_with_a_moved_row_is_progress_not_a_cycle() {
     let kernel = persisting_fanner(json!(["+", "@entity.n", 1]));
     assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 3);
-}
-
-#[test]
-fn an_identical_payload_with_an_unchanged_row_is_still_a_cycle() {
-    let kernel = persisting_fanner(json!(0));
-    assert_eq!(executed_steps(&kernel, json!({ "k": 1 })), 1);
 }
 
 /// Server reports `X` from `Source`; the client fans it through `Relay` to `Chime` (EXEC-DIST-10).
@@ -553,48 +586,13 @@ fn ask_twice(second_doc: &str) -> usize {
 }
 
 #[test]
-fn a_second_identical_ask_from_a_continuation_is_collapsed_by_exec_queue_4() {
-    assert_eq!(ask_twice("d"), 1, "same trait, event, from-state, payload and an unmoved frame is one delivery");
+fn a_second_identical_ask_from_a_continuation_is_answered() {
+    assert_eq!(ask_twice("d"), 2, "the second ask is a message of its own, though its payload repeats the first");
 }
 
 #[test]
 fn control_a_second_ask_with_another_payload_is_delivered() {
     assert_eq!(ask_twice("e"), 2);
-}
-
-fn collapsed_visits(kernel: &RuntimeKernel, payload: Json) -> Vec<(String, String, Json)> {
-    let payload: Value = from_json_value(&payload).unwrap();
-    kernel
-        .host_turn(None).dispatch("Fanner", None, "STEP", payload)
-        .unwrap()
-        .iter()
-        .flat_map(|(_, r)| r.collapsed.iter())
-        .map(|c| (c.trait_name.clone(), c.event.clone(), serde_json::to_value(&*c.payload).unwrap()))
-        .collect()
-}
-
-#[test]
-fn a_skipped_repeat_is_reported_on_the_dispatch_outcomes() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "effects": [["emit", "STEP_NEXT", { "k": 1 }]] }]),
-        one_state(),
-    );
-    assert_eq!(
-        collapsed_visits(&kernel, json!({ "k": 1 })),
-        vec![("Fanner".to_string(), "STEP".to_string(), json!({ "k": 1.0 }))]
-    );
-}
-
-#[test]
-fn control_a_distinct_second_ask_is_not_reported_as_collapsed() {
-    let kernel = fanner(
-        json!([{ "from": "searching", "to": "searching", "event": "STEP",
-                 "guard": [">", "@payload.remaining", 0],
-                 "effects": [["emit", "STEP_NEXT", { "remaining": ["-", "@payload.remaining", 1] }]] }]),
-        one_state(),
-    );
-    assert!(collapsed_visits(&kernel, json!({ "remaining": 3 })).is_empty());
 }
 
 /// `Caller` emits one `PING` on `GO`; `leaves` traits hear it and run a step that enqueues nothing.

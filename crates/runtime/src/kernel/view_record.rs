@@ -382,26 +382,32 @@ enum Cursor {
 
 impl RuntimeKernel {
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn seal_frames(&self, response: &mut EventResponse, writes: Vec<(String, FrameWrite)>) {
         self.turn_here().seal_frames(response, writes)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn diff_frames(&self, writes: Vec<(String, FrameWrite)>) -> Option<FrameDelta> {
         self.turn_here().diff_frames(writes)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn frames_since(&self, since: u64) -> Option<FrameDelta> {
         self.turn_here().frames_since(since)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn frames_since_at(&self, since: u64, epoch: Option<FrameEpoch>) -> Option<FrameDelta> {
         self.turn_here().frames_since_at(since, epoch)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn frames_since_for(&self, since: u64, protocol: u8) -> Option<FrameDelta> {
         self.turn_here().frames_since_for(since, protocol)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn declare_frames_protocol(&self, protocol: u8) {
         self.turn_here().declare_frames_protocol(protocol)
     }
@@ -412,6 +418,7 @@ impl RuntimeKernel {
         *self.view_records.epochs.boot.lock() = Some(boot);
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn frame_writes(
         &self,
         outcomes: &[(String, ProcessEventResult)],
@@ -421,6 +428,7 @@ impl RuntimeKernel {
         self.turn_here().frame_writes(outcomes, entity_id, whole_frames)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn seal_outcomes(
         &self,
         response: &mut EventResponse,
@@ -431,6 +439,7 @@ impl RuntimeKernel {
         self.turn_here().seal_outcomes(response, outcomes, entity_id, whole_frames)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn response_for(
         &self,
         outcomes: &[(String, ProcessEventResult)],
@@ -951,6 +960,7 @@ impl RuntimeKernel {
         client && !host
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn apply_server_frames(
         &self,
         delta: Option<&FrameDelta>,
@@ -1028,6 +1038,7 @@ impl RuntimeKernel {
         self.trait_dispatch_mode(state_instance_parts(instance).0) != Some(DispatchMode::PersistedAwaited)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn note_moves(&self, outcomes: &[(String, ProcessEventResult)]) {
         self.turn_here().note_moves(outcomes)
     }
@@ -1059,14 +1070,17 @@ impl RuntimeKernel {
         self.inbound_views.track(&predictions);
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn end_prediction(&self, flight: Option<u64>, rolls_back: bool) {
         self.turn_here().end_prediction(flight, rolls_back)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn drop_prediction(&self, flight: u64) -> RolledBack {
         self.turn_here().drop_prediction(flight)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn confirmed_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
         self.turn_here().confirmed_trait(trait_name, entity_id)
     }

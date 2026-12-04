@@ -3359,11 +3359,10 @@ mod tests {
     /// waiting; it does not start until the returned gate is sent on, so it is still queued when the keyed ask's
     /// completion has run.
     fn queue_later(kernel: &Arc<RuntimeKernel>, delivery: &Delivery) -> (crate::kernel::viewer_dispatch::ViewerReply, std::sync::mpsc::Sender<()>) {
-        let program = Arc::clone(kernel);
         let (open, gate) = std::sync::mpsc::channel::<()>();
-        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| {
+        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
             let _ = gate.recv();
-            program.start_dispatch_program("Hook", "LATER", Value::Null)
+            turn.start_dispatch_program("Hook", "LATER", Value::Null)
         });
         let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, delivery.lock().clone(), None, start);
         match kernel.host_turn(None).send_program_dispatch(dispatch) {

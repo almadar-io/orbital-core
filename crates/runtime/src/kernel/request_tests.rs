@@ -84,3 +84,36 @@ fn a_finished_request_echoes_the_whole_orbitals_held_states() {
     kernel.host_turn(None).echo_held_states(&mut untouched, "Nope", None);
     assert!(untouched.states.is_empty(), "control: a trait of no orbital echoes nothing");
 }
+
+fn add(client: &str) -> EventRequest {
+    EventRequest { event: "ADD".to_string(), client_id: Some(client.to_string()), target_trait: Some("Notes".to_string()), ..Default::default() }
+}
+
+fn refused_not_client_sendable(opened: Result<Opened, super::request::RequestFailure>) -> bool {
+    matches!(opened, Ok(Opened::Answered(answer)) if answer.rejections.as_ref().and_then(|r| r.first()).is_some_and(|r| r.code == TransitionRejectionCode::NotClientSendable))
+}
+
+/// G-CROSS-959 deny by default: a `wire` request whose door states no `client` option is a client's, so an event no
+/// client can produce (Notes' ADD, rendered nowhere) is refused.
+#[test]
+fn a_wire_request_with_no_client_option_is_on_the_client_channel() {
+    use crate::effects::response::RequestChannel;
+    assert_eq!(RequestCaller { wire: true, ..caller() }.channel(), RequestChannel::Client);
+    let kernel = desk();
+    let _mounted = kernel.host_turn(None).open_request("Desk", &mount("tab-1", 0), caller()).ok();
+    let opened = kernel.host_turn(None).open_request("Desk", &add("tab-1"), RequestCaller { wire: true, ..caller() });
+    assert!(refused_not_client_sendable(opened), "an unstated client option on a wire request is the client channel");
+}
+
+#[test]
+fn a_wire_request_that_states_client_false_is_the_programs() {
+    use crate::effects::response::RequestChannel;
+    assert_eq!(RequestCaller { wire: true, client: Some(false), ..caller() }.channel(), RequestChannel::Program);
+    assert_eq!(caller().channel(), RequestChannel::Program, "no wire, no option: the program's own dispatch");
+    assert_eq!(RequestCaller { client: Some(true), ..caller() }.channel(), RequestChannel::Client);
+    assert_eq!(RequestCaller { input: true, wire: true, ..caller() }.channel(), RequestChannel::Input);
+    let kernel = desk();
+    let _mounted = kernel.host_turn(None).open_request("Desk", &mount("tab-1", 0), caller()).ok();
+    let opened = kernel.host_turn(None).open_request("Desk", &add("tab-1"), RequestCaller { wire: true, client: Some(false), ..caller() });
+    assert!(matches!(opened, Ok(Opened::Run(_))), "control: the program's own door runs its step");
+}

@@ -89,10 +89,12 @@ impl RuntimeKernel {
         entity.merged(&id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
         self.turn_here().snapshot_trait(trait_name, entity_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn restore_trait(
         &self,
         trait_name: &str,
@@ -102,6 +104,7 @@ impl RuntimeKernel {
         self.turn_here().restore_trait(trait_name, entity_id, snapshot)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn trait_snapshot(
         &self,
         entity_id: Option<&str>,
@@ -109,14 +112,17 @@ impl RuntimeKernel {
         self.turn_here().trait_snapshot(entity_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> Option<TraitState> {
         self.turn_here().get_state(trait_name, entity_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {
         self.turn_here().reset_state(trait_name, entity_id)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(super) fn current_state_name(&self, trait_name: &str, entity_id: Option<&str>) -> String {
         self.turn_here().current_state_name(trait_name, entity_id)
     }

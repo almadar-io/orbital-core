@@ -37,6 +37,7 @@ impl RuntimeKernel {
         Ok(applied)
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
         self.turn_here().write_states(trait_name, row, f)
     }
@@ -55,6 +56,7 @@ impl RuntimeKernel {
         Ok((self.machine.clone(), trait_def))
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn process_event(
         &self,
         trait_name: &str,

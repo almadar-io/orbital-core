@@ -119,6 +119,14 @@ impl RuntimeKernel {
         };
         Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, Some(root))
     }
+
+    /// A host's turn in the program session, whatever session its thread entered (P-058 step 11 port step 2b): a host
+    /// names the program session by value, as it names a tab's with [`Self::host_turn`].
+    pub fn program_turn(&self) -> Turn<'_> {
+        let root = ThreadEntry::Session(self.enter_program_session());
+        let context = self.thread_context();
+        Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, Some(root))
+    }
 }
 
 impl<'k> Turn<'k> {
@@ -388,6 +396,16 @@ mod tests {
         let _host = kernel.enter_session("entered-on-the-thread");
         assert_eq!(b.thread_session().as_deref(), Some("b"), "a turn read a session its thread entered after its birth");
         assert_eq!(a.thread_session().as_deref(), Some("a"), "one turn read another's session");
+    }
+
+    // P-058 step 11 port step 2b: a program turn steps in the program session even on a thread that entered a tab's.
+    #[test]
+    fn a_program_turn_steps_in_the_program_session_whatever_its_thread_entered() {
+        let kernel = kernel();
+        let _host = kernel.enter_session("entered-on-the-thread");
+        let program = kernel.program_turn();
+        assert!(program.thread_session().is_none(), "a program turn read the session its thread entered");
+        assert_eq!(kernel.host_turn(Some("b")).thread_session().as_deref(), Some("b"), "control: a tab's turn names its own");
     }
 
     // Control: what a turn enters is its own, innermost last, and is put back when the guard drops.

@@ -1,0 +1,621 @@
+//! What a client may send a program, and what it reads of each trait's frame (EXEC-DIST-8, G-CROSS-959): one pure
+//! function over the program's traits. The kernel's client gate and frame narrowing read it, and so does the lint
+//! index (`program/read { origin }`), so the gate and `orb validate` cannot disagree.
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use crate::dispatch_mode::DispatchMode;
+use crate::runs_on::{effect_site, Residence, RunsOn};
+use crate::schema::sexpr::SExpression;
+use crate::schema::types::{split_event_address, ListenSource, TraitDefinition};
+use std::collections::{HashMap, HashSet};
+
+pub const LIFECYCLE: [&str; 4] = ["INIT", "LOAD", "$MOUNT", "$UNMOUNT"];
+
+/// Why a client may send an event to a trait. An event with no origin is internal: only the program sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// `INIT`, `LOAD`, `$MOUNT` or `$UNMOUNT`.
+    Lifecycle,
+    /// A rendered control names it, or the trait's render tree is a binding.
+    Control,
+    /// A step of a client-run trait a route page places.
+    ClientStep,
+    /// A browser-fired tick of a routed trait emits it to the trait's own arm (EXEC-TICK-2).
+    Tick,
+    /// A server listener of an emit the browser makes (EXEC-DIST-2).
+    Leg,
+    /// A declared external input.
+    Input,
+}
+
+impl Origin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Origin::Lifecycle => "lifecycle",
+            Origin::Control => "control",
+            Origin::ClientStep => "client-step",
+            Origin::Tick => "tick",
+            Origin::Leg => "leg",
+            Origin::Input => "input",
+        }
+    }
+}
+
+/// The fields of a frame the browser reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowserFields {
+    All,
+    Named(HashSet<String>),
+}
+
+impl BrowserFields {
+    pub fn keeps(&self, field: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Named(names) => field == "id" || names.contains(field),
+        }
+    }
+
+    pub fn union(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (Self::All, _) => {}
+            (_, Self::All) => *self = Self::All,
+            (Self::Named(held), Self::Named(more)) => held.extend(more.iter().cloned()),
+        }
+    }
+}
+
+/// The client origin table of a program.
+#[derive(Debug, Clone, Default)]
+pub struct ClientOrigin {
+    sendable: HashMap<(String, String), Origin>,
+    /// The fields of each trait's frame the browser reads, by trait name.
+    pub reads: HashMap<String, BrowserFields>,
+    /// The events some effect's pattern prop names.
+    pub pattern_events: HashSet<String>,
+}
+
+impl ClientOrigin {
+    /// Why a client may send `event` to `trait_name`; `None` when only the program may.
+    pub fn origin(&self, trait_name: &str, event: &str) -> Option<Origin> {
+        self.sendable.get(&(trait_name.to_string(), event.to_string())).copied()
+    }
+
+    pub fn can_send(&self, trait_name: &str, event: &str) -> bool {
+        self.origin(trait_name, event).is_some()
+    }
+
+    /// Every `(trait, event, origin)` a client may send, sorted by trait and event.
+    pub fn entries(&self) -> Vec<(&str, &str, Origin)> {
+        let mut out: Vec<(&str, &str, Origin)> = self.sendable.iter().map(|((t, e), o)| (t.as_str(), e.as_str(), *o)).collect();
+        out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        out
+    }
+}
+
+/// What the browser-site part of an expression reads of `@entity` and which events it names.
+#[derive(Default)]
+struct Part {
+    reads: HashSet<String>,
+    whole: bool,
+    /// Events the part emits or routes a completion to, on its own trait.
+    emits: Vec<String>,
+    /// An emit whose event is an expression.
+    any_emit: bool,
+}
+
+impl Part {
+    fn fields(&self) -> BrowserFields {
+        if self.whole {
+            BrowserFields::All
+        } else {
+            BrowserFields::Named(self.reads.clone())
+        }
+    }
+
+    /// Every `@entity` token in `text`, by the binding grammar (`@` root, then `.field`): a bare `@entity` is the
+    /// whole row.
+    fn read_text(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        for (at, _) in text.match_indices("@entity") {
+            if at > 0 && ident(bytes[at - 1]) {
+                continue;
+            }
+            let rest = &bytes[at + "@entity".len()..];
+            match rest.first() {
+                Some(b) if ident(*b) => {}
+                Some(b'.') if rest.get(1).is_some_and(|b| ident(*b)) => {
+                    let len = rest[1..].iter().take_while(|b| ident(**b)).count();
+                    self.reads.insert(String::from_utf8_lossy(&rest[1..1 + len]).into_owned());
+                }
+                _ => self.whole = true,
+            }
+        }
+    }
+
+    /// The browser part of `expr`: a server-site effect is the host's, its arguments and routes unread here.
+    fn walk(&mut self, expr: &SExpression, residence: &Residence) {
+        match expr {
+            SExpression::String(text) => self.read_text(text),
+            SExpression::Array(items) => {
+                let head = items.first().and_then(SExpression::as_str);
+                if let Some(op) = head {
+                    if op != "render-ui" && effect_site(op, &items[1..], residence) == RunsOn::Server {
+                        return;
+                    }
+                }
+                let skip = match (head, items.get(1)) {
+                    (Some("set"), Some(SExpression::String(target))) if target.starts_with("@entity") => {
+                        // The browser holds what a step it runs writes, so a carried row keeps that field (seed_leg).
+                        self.read_text(target);
+                        2
+                    }
+                    (Some("emit"), Some(SExpression::String(event))) if !event.starts_with('@') => {
+                        self.emits.push(event.to_string());
+                        2
+                    }
+                    (Some("emit"), Some(_)) => {
+                        self.any_emit = true;
+                        1
+                    }
+                    _ => 0,
+                };
+                items.iter().skip(skip).for_each(|item| self.walk(item, residence));
+            }
+            SExpression::Object(fields) => {
+                if let Some(SExpression::Object(routes)) = fields.get("emit") {
+                    for route in routes.values() {
+                        match route {
+                            SExpression::String(event) if !event.starts_with('@') => self.emits.push(event.to_string()),
+                            _ => self.any_emit = true,
+                        }
+                    }
+                }
+                fields.values().for_each(|value| self.walk(value, residence));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every `render-ui` in `expr`, wherever it sits.
+fn renders<'e>(expr: &'e SExpression, out: &mut Vec<&'e SExpression>) {
+    match expr {
+        SExpression::Array(items) => {
+            if items.first().and_then(SExpression::as_str) == Some("render-ui") {
+                out.push(expr);
+                return;
+            }
+            items.iter().for_each(|item| renders(item, out));
+        }
+        SExpression::Object(fields) => fields.values().for_each(|value| renders(value, out)),
+        _ => {}
+    }
+}
+
+/// A `render-ui` whose tree is a binding (`@config.bodyContent`), directly or as an operand of an expression: its
+/// controls are not literal in the IR, so every event of its trait is reachable (EXEC-DIST-8).
+fn render_tree_is_bound(render: &SExpression) -> bool {
+    fn bound(tree: &SExpression) -> bool {
+        match tree {
+            SExpression::Array(items) => items.iter().skip(1).any(bound),
+            other => other.as_str().is_some_and(|text| text.starts_with('@')),
+        }
+    }
+    match render {
+        SExpression::Array(items) => items.get(2).is_some_and(bound),
+        _ => false,
+    }
+}
+
+/// The traits a render embeds as `@trait.<Name>` children.
+fn embedded_traits(expr: &SExpression, out: &mut HashSet<String>) {
+    match expr {
+        SExpression::Array(items) => items.iter().for_each(|item| embedded_traits(item, out)),
+        SExpression::Object(fields) => fields.values().for_each(|value| embedded_traits(value, out)),
+        other => {
+            if let Some(name) = other.as_str().and_then(|text| text.strip_prefix("@trait.")) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+}
+
+fn listen_source_matches(source: Option<&ListenSource>, emitter: &str) -> bool {
+    match source {
+        None | Some(ListenSource::Any) => true,
+        Some(ListenSource::Trait { trait_name, .. }) | Some(ListenSource::Orbital { trait_name, .. }) => trait_name == emitter,
+    }
+}
+
+/// The event names `value`'s pattern props name (registry kind `event`, `event-ref`, `event-listen`, `event-list`,
+/// `event-map`); `dynamic` is set when one names its event by an expression or a binding.
+pub fn pattern_event_props(value: &serde_json::Value, out: &mut HashSet<String>, dynamic: &mut bool) {
+    use crate::language::pattern_props::PATTERN_EVENT_NAME_PROPS;
+    let mut name = |named: Option<&serde_json::Value>, out: &mut HashSet<String>| match named {
+        Some(serde_json::Value::String(event)) if !event.starts_with('@') => {
+            out.insert(event.clone());
+        }
+        None | Some(serde_json::Value::Null) => {}
+        Some(_) => *dynamic = true,
+    };
+    match value {
+        serde_json::Value::Object(map) => {
+            let props = map.get("type").and_then(serde_json::Value::as_str).and_then(|pattern| PATTERN_EVENT_NAME_PROPS.get(pattern));
+            for (prop, (kind, field)) in props.into_iter().flatten() {
+                let Some(named) = map.get(*prop) else { continue };
+                match (*kind, named) {
+                    ("event" | "event-ref" | "event-listen", named) => name(Some(named), out),
+                    ("event-list", serde_json::Value::Array(items)) if items.first().is_some_and(serde_json::Value::is_string) => name(Some(named), out),
+                    ("event-list", serde_json::Value::Array(items)) => items.iter().for_each(|item| name(item.get(*field), out)),
+                    ("event-map", serde_json::Value::Object(entries)) => entries.values().for_each(|entry| name(Some(entry), out)),
+                    _ => name(Some(named), out),
+                }
+            }
+            map.values().for_each(|v| pattern_event_props(v, out, dynamic));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| pattern_event_props(v, out, dynamic)),
+        _ => {}
+    }
+}
+
+/// The events named by a pattern prop anywhere in a transition's or tick's effects.
+fn pattern_events_of(traits: &[&TraitDefinition]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut dynamic = false;
+    for def in traits {
+        let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
+        let ticks = def.ticks.iter().flatten().flat_map(|t| t.effects.iter());
+        for effect in transitions.chain(ticks) {
+            if let Ok(json) = serde_json::to_value(effect) {
+                pattern_event_props(&json, &mut out, &mut dynamic);
+            }
+        }
+    }
+    out
+}
+
+/// The client origin table of a program: `traits` are its trait definitions, `residence` its browser-stored entities,
+/// `routed` the traits a route page places or embeds (EXEC-ENDPOINT-3a: a client-run trait is the browser's only
+/// there) and `inputs` its declared external inputs as `(trait, event)`.
+pub fn client_origin(
+    traits: &[&TraitDefinition],
+    residence: &Residence,
+    routed: &HashSet<String>,
+    inputs: impl IntoIterator<Item = (String, String)>,
+) -> ClientOrigin {
+    let client_run = |def: &TraitDefinition| def.dispatch_mode(None, &Residence::none()) != DispatchMode::PersistedAwaited;
+
+    let mut ui_events: HashSet<String> = HashSet::new();
+    let mut ui_of: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut embeds_of: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut every_event: HashSet<String> = HashSet::new();
+    let mut render_reads: HashMap<String, Part> = HashMap::new();
+    let mut steps: HashMap<String, Vec<(String, Part)>> = HashMap::new();
+    // (emitter or None for any, event) -> (listener, triggered event)
+    let mut listens: Vec<(Option<ListenSource>, String, String, String)> = Vec::new();
+    for def in traits {
+        let mut painted = Part::default();
+        let mut dynamic_ui = false;
+        let mut found = Vec::new();
+        for transition in &def.state_machine.transitions {
+            transition.effects.iter().flatten().for_each(|e| renders(e, &mut found));
+        }
+        def.ticks.iter().flatten().flat_map(|t| t.effects.iter()).for_each(|e| renders(e, &mut found));
+        for render in found {
+            painted.walk(render, residence);
+            if render_tree_is_bound(render) {
+                dynamic_ui = true;
+            }
+            embedded_traits(render, embeds_of.entry(def.name.clone()).or_default());
+            if let Ok(json) = serde_json::to_value(render) {
+                pattern_event_props(&json, ui_of.entry(def.name.clone()).or_default(), &mut dynamic_ui);
+            }
+        }
+        ui_events.extend(ui_of.get(&def.name).into_iter().flatten().cloned());
+        if dynamic_ui {
+            every_event.insert(def.name.clone());
+        }
+        render_reads.insert(def.name.clone(), painted);
+        let held: Vec<(String, Part)> = def
+            .state_machine
+            .transitions
+            .iter()
+            .map(|transition| {
+                let mut part = Part::default();
+                transition.guard.iter().for_each(|g| part.walk(g, residence));
+                transition.effects.iter().flatten().for_each(|e| part.walk(e, residence));
+                transition.ensures.iter().flatten().for_each(|e| part.walk(e, residence));
+                (transition.event.clone(), part)
+            })
+            .collect();
+        steps.insert(def.name.clone(), held);
+        for listen in def.listens.iter().flat_map(|l| l.iter()) {
+            let (event, legacy) = split_event_address(&listen.event);
+            let source = listen.source.clone().or(legacy);
+            let triggers = listen.triggers.clone().unwrap_or_else(|| event.clone());
+            listens.push((source, event, def.name.clone(), triggers));
+        }
+    }
+
+    let mut reachable: HashSet<(String, String)> = HashSet::new();
+    let mut work: Vec<(String, String)> = Vec::new();
+    let mut reach = |trait_name: &str, event: &str, work: &mut Vec<(String, String)>| {
+        if reachable.insert((trait_name.to_string(), event.to_string())) {
+            work.push((trait_name.to_string(), event.to_string()));
+        }
+    };
+    for def in traits {
+        let all = client_run(def) || every_event.contains(&def.name);
+        for (event, _) in steps.get(&def.name).into_iter().flatten() {
+            if all || LIFECYCLE.contains(&event.as_str()) || ui_events.contains(event) {
+                reach(&def.name, event, &mut work);
+            }
+        }
+    }
+    let mut emitted_any: HashSet<String> = HashSet::new();
+    let mut client_ticks: Vec<(String, Part)> = Vec::new();
+    for def in traits.iter().filter(|d| client_run(d)) {
+        for tick in def.ticks.iter().flatten() {
+            let mut part = Part::default();
+            tick.guard.iter().for_each(|g| part.walk(g, residence));
+            tick.effects.iter().for_each(|e| part.walk(e, residence));
+            client_ticks.push((def.name.clone(), part));
+        }
+    }
+    let mut follow = |emitter: &str, part: &Part, work: &mut Vec<(String, String)>, emitted_any: &mut HashSet<String>| {
+        for event in &part.emits {
+            reach(emitter, event, work);
+            for (source, heard, listener, triggers) in &listens {
+                if heard == event && listen_source_matches(source.as_ref(), emitter) {
+                    reach(listener, triggers, work);
+                }
+            }
+        }
+        if part.any_emit && emitted_any.insert(emitter.to_string()) {
+            for (event, _) in steps.get(emitter).into_iter().flatten() {
+                reach(emitter, event, work);
+            }
+            for (source, _, listener, triggers) in &listens {
+                if listen_source_matches(source.as_ref(), emitter) {
+                    reach(listener, triggers, work);
+                }
+            }
+        }
+    };
+    for (emitter, part) in &client_ticks {
+        follow(emitter, part, &mut work, &mut emitted_any);
+    }
+    while let Some((trait_name, event)) = work.pop() {
+        for (step_event, part) in steps.get(&trait_name).into_iter().flatten() {
+            if *step_event == event {
+                follow(&trait_name, part, &mut work, &mut emitted_any);
+            }
+        }
+    }
+
+    // What a client may send (G-CROSS-959): a step it starts (a client-run trait's, a lifecycle or control event)
+    // and a leg (EXEC-DIST-2): a server listener of a client-run emitter. A server-awaited step's emits ride the
+    // host's cascade, so they are never followed here.
+    // A client-run trait is the browser's only where a route page places it or a route trait embeds it
+    // (EXEC-ENDPOINT-3a); on a boot or stdio page the host runs it, so no client starts its steps.
+    let client_traits: HashSet<String> = traits.iter().filter(|d| client_run(d) && routed.contains(&d.name)).map(|d| d.name.clone()).collect();
+    let mut sendable: HashMap<(String, String), Origin> = HashMap::new();
+    let admit = |sendable: &mut HashMap<(String, String), Origin>, trait_name: &str, event: &str, origin: Origin| -> bool {
+        match sendable.entry((trait_name.to_string(), event.to_string())) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(origin);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    };
+    let mut legs: Vec<(String, String)> = Vec::new();
+    for def in traits {
+        let own = client_traits.contains(&def.name);
+        let all = own || every_event.contains(&def.name);
+        for (event, _) in steps.get(&def.name).into_iter().flatten() {
+            let origin = if LIFECYCLE.contains(&event.as_str()) {
+                Origin::Lifecycle
+            } else if own {
+                Origin::ClientStep
+            } else if all || ui_events.contains(event) {
+                Origin::Control
+            } else {
+                continue;
+            };
+            if admit(&mut sendable, &def.name, event, origin) && own {
+                legs.push((def.name.clone(), event.clone()));
+            }
+        }
+    }
+    // A control's event the trait has no arm for is published to its listeners, so the trait that renders the
+    // control (or, with a bound tree, any listen heard from it) takes it from a client.
+    // An embedded `@trait` child's controls post to the trait that embeds it, at any depth.
+    let mut publishers: HashSet<String> = every_event.clone();
+    for def in traits {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut stack = vec![def.name.clone()];
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            for event in ui_of.get(&name).into_iter().flatten() {
+                admit(&mut sendable, &def.name, event, Origin::Control);
+            }
+            if every_event.contains(&name) {
+                publishers.insert(def.name.clone());
+                for (event, _) in steps.get(&def.name).into_iter().flatten() {
+                    admit(&mut sendable, &def.name, event, Origin::Control);
+                }
+            }
+            stack.extend(embeds_of.get(&name).into_iter().flatten().cloned());
+        }
+    }
+    for (source, heard, _, _) in &listens {
+        for emitter in &publishers {
+            if !matches!(source, None | Some(ListenSource::Any)) && listen_source_matches(source.as_ref(), emitter) {
+                admit(&mut sendable, emitter, heard, Origin::Control);
+            }
+        }
+    }
+    // G-CROSS-979: the browser fires every routed trait's tick that is not `[background]` (a server-awaited one
+    // included) and posts what it emits, so the trait's own arm for that emit is client-sendable (EXEC-TICK-2).
+    let mut browser_ticks: Vec<(String, Part)> = Vec::new();
+    for def in traits.iter().filter(|d| routed.contains(&d.name)) {
+        for tick in def.ticks.iter().flatten().filter(|tick| !tick.background) {
+            let mut part = Part::default();
+            tick.guard.iter().for_each(|g| part.walk(g, residence));
+            tick.effects.iter().for_each(|e| part.walk(e, residence));
+            for event in &part.emits {
+                if steps.get(&def.name).is_some_and(|held| held.iter().any(|(step, _)| step == event)) {
+                    admit(&mut sendable, &def.name, event, Origin::Tick);
+                }
+            }
+            browser_ticks.push((def.name.clone(), part));
+        }
+    }
+    let mut hear = |emitter: &str, part: &Part, legs: &mut Vec<(String, String)>| {
+        for (source, heard, listener, triggers) in &listens {
+            let heard_here = (part.any_emit || part.emits.contains(heard)) && listen_source_matches(source.as_ref(), emitter);
+            if heard_here && admit(&mut sendable, listener, triggers, Origin::Leg) && client_traits.contains(listener) {
+                legs.push((listener.clone(), triggers.clone()));
+            }
+        }
+    };
+    for (emitter, part) in client_ticks.iter().chain(&browser_ticks) {
+        hear(emitter, part, &mut legs);
+    }
+    while let Some((trait_name, event)) = legs.pop() {
+        for (step_event, part) in steps.get(&trait_name).into_iter().flatten() {
+            if *step_event == event {
+                hear(&trait_name, part, &mut legs);
+            }
+        }
+    }
+    for (trait_name, event) in inputs {
+        admit(&mut sendable, &trait_name, &event, Origin::Input);
+    }
+
+    let mut reads: HashMap<String, BrowserFields> = HashMap::new();
+    for def in traits {
+        let mut fields = render_reads.get(&def.name).map_or(BrowserFields::Named(HashSet::new()), Part::fields);
+        let mut ran = false;
+        for (event, part) in steps.get(&def.name).into_iter().flatten() {
+            if reachable.contains(&(def.name.clone(), event.clone())) {
+                ran = true;
+                fields.union(&part.fields());
+            }
+        }
+        for (name, part) in &client_ticks {
+            if *name == def.name {
+                ran = true;
+                fields.union(&part.fields());
+            }
+        }
+        for listen in def.listens.iter().flat_map(|l| l.iter()) {
+            let triggers = listen.triggers.clone().unwrap_or_else(|| split_event_address(&listen.event).0);
+            if reachable.contains(&(def.name.clone(), triggers)) {
+                let mut part = Part::default();
+                listen.guard.iter().for_each(|g| part.walk(g, residence));
+                listen.key.iter().for_each(|k| part.walk(k, residence));
+                if let Some(mapping) = &listen.payload_mapping {
+                    mapping.values().for_each(|v| part.walk(v, residence));
+                }
+                fields.union(&part.fields());
+            }
+        }
+        if ran {
+            let mut part = Part::default();
+            def.state_machine.states.iter().filter_map(|s| s.holds.as_ref()).for_each(|h| part.walk(h, residence));
+            fields.union(&part.fields());
+        }
+        reads.insert(def.name.clone(), fields);
+    }
+
+    ClientOrigin { sendable, reads, pattern_events: pattern_events_of(traits) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json_value::from_json_value;
+
+    fn def(value: serde_json::Value) -> TraitDefinition {
+        from_json_value(&value).expect("trait fixture")
+    }
+
+    fn machine(transitions: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions })
+    }
+
+    /// A routed client-run Form whose SUBMIT emits PICKED; a server Uploader rendering a Refresh button and hearing
+    /// PICKED as UPLOAD; a composed Signer with SIGN that nothing a client makes reaches; an Api trait declaring
+    /// PING as an input.
+    fn program() -> (Vec<TraitDefinition>, HashSet<String>) {
+        let traits = vec![
+            def(serde_json::json!({ "name": "Form", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["emit", "PICKED", {}]] }])) })),
+            def(serde_json::json!({ "name": "Uploader",
+                "listens": [{ "event": "PICKED", "triggers": "UPLOAD", "source": { "kind": "trait", "trait": "Form" } }],
+                "stateMachine": machine(serde_json::json!([
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Refresh", "action": "REFRESH" }]] },
+                    { "from": "idle", "to": "idle", "event": "REFRESH", "effects": [] },
+                    { "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [["emit", "SIGN_ASK", {}]] }])) })),
+            def(serde_json::json!({ "name": "Signer",
+                "listens": [{ "event": "SIGN_ASK", "triggers": "SIGN", "source": { "kind": "trait", "trait": "Uploader" } }],
+                "stateMachine": machine(serde_json::json!([
+                    { "from": "idle", "to": "idle", "event": "SIGN", "effects": [] }])) })),
+            def(serde_json::json!({ "name": "Api", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "PING", "effects": [] }])) })),
+        ];
+        (traits, ["Form", "Uploader"].into_iter().map(str::to_string).collect())
+    }
+
+    fn origin_of(trait_name: &str, event: &str) -> Option<Origin> {
+        let (traits, routed) = program();
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        client_origin(&refs, &Residence::none(), &routed, [("Api".to_string(), "PING".to_string())]).origin(trait_name, event)
+    }
+
+    #[test]
+    fn a_composed_signers_sign_event_is_internal() {
+        assert_eq!(origin_of("Signer", "SIGN"), None, "a server step only the program's cascade reaches is no client's");
+    }
+
+    #[test]
+    fn a_render_ui_buttons_event_is_a_control() {
+        assert_eq!(origin_of("Uploader", "REFRESH"), Some(Origin::Control));
+    }
+
+    #[test]
+    fn each_origin_names_why_a_client_may_send_it() {
+        assert_eq!(origin_of("Uploader", "INIT"), Some(Origin::Lifecycle));
+        assert_eq!(origin_of("Form", "SUBMIT"), Some(Origin::ClientStep));
+        assert_eq!(origin_of("Uploader", "UPLOAD"), Some(Origin::Leg), "a server listener of a client-run emit");
+        assert_eq!(origin_of("Api", "PING"), Some(Origin::Input));
+    }
+
+    #[test]
+    fn a_client_run_trait_no_route_page_places_starts_no_step() {
+        let (traits, _) = program();
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let table = client_origin(&refs, &Residence::none(), &HashSet::new(), []);
+        assert_eq!(table.origin("Form", "SUBMIT"), None, "on a boot page the host runs it (EXEC-ENDPOINT-3a)");
+        assert_eq!(table.origin("Uploader", "UPLOAD"), None, "so its emit is no leg either");
+    }
+
+    #[test]
+    fn the_entries_are_sorted_by_trait_and_event() {
+        let (traits, routed) = program();
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let table = client_origin(&refs, &Residence::none(), &routed, []);
+        let keys: Vec<(&str, &str)> = table.entries().into_iter().map(|(t, e, _)| (t, e)).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+        assert!(table.pattern_events.contains("REFRESH"));
+    }
+}

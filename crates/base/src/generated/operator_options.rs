@@ -1358,11 +1358,12 @@ pub struct ProgramReadInspection {
     pub owners: Option<bool>,
     pub placements: Option<bool>,
     pub load_check: Option<bool>,
+    pub origin: Option<bool>,
 }
 
 impl ProgramReadInspection {
     pub const OPERATOR: &'static str = "program/read";
-    pub const FIELDS: &'static [&'static str] = &["inspect", "anchors", "loaded", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck"];
+    pub const FIELDS: &'static [&'static str] = &["inspect", "anchors", "loaded", "embeds", "resolve", "stamp", "references", "path", "output", "version", "prior", "imports", "findings", "text", "owners", "placements", "loadCheck", "origin"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1441,12 +1442,16 @@ impl ProgramReadInspection {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "loadCheck", expected: "true or false" })?),
         };
-        Ok(Self { inspect, anchors, loaded, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check })
+        let origin = match fields.get("origin") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "origin", expected: "true or false" })?),
+        };
+        Ok(Self { inspect, anchors, loaded, embeds, resolve, stamp, references, path, output, version, prior, imports, findings, text, owners, placements, load_check, origin })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { inspect: _, anchors: _, loaded: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _ } = self;
+        let Self { inspect: _, anchors: _, loaded: _, embeds: _, resolve: _, stamp: _, references: _, path: _, output: _, version: _, prior: _, imports: _, findings: _, text: _, owners: _, placements: _, load_check: _, origin: _ } = self;
         Self::FIELDS
     }
 }

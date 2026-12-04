@@ -1054,6 +1054,7 @@ impl RuntimeKernel {
         }
     }
 
+    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, String> {
         self.turn_here().resolve_rows(reference)
     }

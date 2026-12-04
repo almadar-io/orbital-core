@@ -78,9 +78,8 @@ fn touch_from_an_openers_turn(opener: &Arc<RuntimeKernel>, guest: &Arc<RuntimeKe
     let (tx, rx) = std::sync::mpsc::channel();
     let (guest, key) = (Arc::clone(guest), key.to_string());
     let start: DispatchStart = Box::new(move |_| {
-        let program = Arc::clone(&guest);
         let payload: Value = from_json_value(&json!({ "key": key })).unwrap();
-        let inner: DispatchStart = Box::new(move |_| program.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
+        let inner: DispatchStart = Box::new(move |turn| turn.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
         let from = match guest.host_turn(None).send_guest_dispatch(ViewerDispatch::new(None, None, None, inner), calls_back) {
             Ok(reply) => FromOpener::Sent(reply.wait().map_err(|e| e.to_string())),
             Err(_) => FromOpener::RunHere,
@@ -143,9 +142,8 @@ fn control_a_guest_that_calls_back_runs_in_its_openers_turn_and_is_sent_from_a_h
     let (tx, rx) = std::sync::mpsc::channel();
     let program = Arc::clone(&guest);
     std::thread::spawn(move || {
-        let inner = Arc::clone(&program);
         let payload: Value = from_json_value(&json!({ "key": "c1" })).unwrap();
-        let start: DispatchStart = Box::new(move |_| inner.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
+        let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
         let _ = tx.send(program.host_turn(None).send_guest_dispatch(ViewerDispatch::new(None, None, None, start), true).map(|reply| reply.wait().map(|outcomes| steps(&outcomes)).map_err(|e| e.to_string())).ok());
     });
     let sent = rx.recv_timeout(BOUND).expect("the host's dispatch ended").expect("a host's thread's guest dispatch was answered back");

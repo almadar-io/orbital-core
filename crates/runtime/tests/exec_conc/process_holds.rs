@@ -129,11 +129,10 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: s
     let (kernel, viewer, started) = (Arc::clone(kernel), viewer.to_string(), Arc::clone(started));
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&viewer));
-        let program = Arc::clone(&kernel);
         let who = viewer.clone();
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |_| {
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
             started.lock().unwrap().push(who);
-            program.host_turn(None).start_dispatch("Chain", None, event, payload(body), None, None)
+            turn.start_dispatch("Chain", None, event, payload(body), None, None)
         });
         let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
