@@ -1638,13 +1638,9 @@ impl RuntimeKernel {
                     "program/open: `path` needs a host that offers guest hosting to read the program",
                 ))?;
                 let work = crate::resumable::GuestOpenWork::of(Box::new(move || {
-                    eprintln!("DIAG-MEM open-start live={} thread={:?}", orbital_core_base::alloc_meter::totals().live, std::thread::current().name()); // DIAG-MEM
                     let (schema, lazy) = hosting.read_program(&path)?;
-                    eprintln!("DIAG-MEM read-done live={}", orbital_core_base::alloc_meter::totals().live); // DIAG-MEM
                     let carried = (!lazy.is_empty()).then_some(lazy);
-                    let diag = finish(schema, carried, None); // DIAG-MEM
-                    eprintln!("DIAG-MEM open-done live={}", orbital_core_base::alloc_meter::totals().live); // DIAG-MEM
-                    diag.map_err(|refused| {
+                    finish(schema, carried, None).map_err(|refused| {
                         crate::effects::executor::SubstrateFailure {
                             message: refused.error,
                             errors: refused.errors,
@@ -1910,16 +1906,11 @@ impl RuntimeKernel {
             .first()
             .ok_or_else(|| failure("program/close: name the guest to close"))?;
         self.guest(handle, "program/close")?;
-        let mut diag_weak: Option<std::sync::Weak<RuntimeKernel>> = None; // DIAG-MEM
-        let mut diag_host: Option<std::sync::Weak<dyn super::guest_hosting::GuestHost>> = None; // DIAG-MEM
         if let Value::String(name) = handle {
             let closed = self.guests.write().remove(name.as_str());
-            if let Some(s) = &closed { diag_weak = Some(Arc::downgrade(&s.kernel)); diag_host = s.host.as_ref().map(Arc::downgrade); eprintln!("DIAG-MEM before drop kernel_strong={} host_strong={:?}", Arc::strong_count(&s.kernel), s.host.as_ref().map(Arc::strong_count)); } // DIAG-MEM
             drop(closed);
         }
-        std::thread::sleep(std::time::Duration::from_millis(200)); // DIAG-MEM
         self.settle_memory();
-        eprintln!("DIAG-MEM close live_bytes={} kernel_strong_after={:?} host_strong_after={:?}", orbital_core_base::alloc_meter::totals().live, diag_weak.as_ref().map(std::sync::Weak::strong_count), diag_host.as_ref().map(std::sync::Weak::strong_count)); // DIAG-MEM
         let mut answer = ValueMap::default();
         answer.insert("closed".into(), Value::Bool(true));
         Ok(Value::object(answer))

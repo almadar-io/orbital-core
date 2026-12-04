@@ -40,13 +40,7 @@ impl RuntimeKernel {
             let _program_step = (c.run.program || c.run.seed.as_ref().is_some_and(|seed| seed.program))
                 .then(crate::effects::executor::ProgramStepScope::enter);
             // A store ask the asker's seed made is answered in that viewer's session (EXEC-DIST-9).
-            let _for_asker = c
-                .run
-                .seed
-                .as_ref()
-                .is_some_and(|seed| seed.for_asker)
-                .then(|| c.run.asker_deliveries.as_ref().map(|held| self.enter_session(&held.asker)))
-                .flatten();
+            let _for_asker = c.run.seed.as_ref().and_then(|seed| seed.for_asker.as_ref()).map(|asker| self.enter_session(asker));
             // The store seam's own work (a driver's completions) writes no seeds: an ensure's I/O would send another ensure.
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             let store_seam = crate::kernel::mount_barrier::thread_lineage().is_some_and(|lineage| lineage.store_ask().is_some());

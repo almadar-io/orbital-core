@@ -300,6 +300,9 @@ impl RuntimeKernel {
             self.frames.write().remove(&self.own_frame_slot(trait_name, row));
         }
         self.carried_rows.write().remove(&slot);
+        if self.thread_session().is_none() {
+            self.forget_row_asker(trait_name, row);
+        }
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }

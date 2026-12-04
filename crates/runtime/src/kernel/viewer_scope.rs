@@ -60,6 +60,20 @@ impl RuntimeKernel {
         AskerGuard { slot: Arc::clone(&self.sessions.asker_by_thread), thread, outer }
     }
 
+    /// Remember that `asker`'s request opened `trait_name`'s program-session row `row` (EXEC-DIST-9).
+    pub(super) fn remember_row_asker(&self, trait_name: &str, row: &str, asker: Arc<str>) {
+        self.sessions.row_askers.write().insert((trait_name.to_string(), row.to_string()), asker);
+    }
+
+    /// The viewer whose request opened `trait_name`'s program-session row `row`, when a viewer's did.
+    pub(super) fn row_asker(&self, trait_name: &str, row: &str) -> Option<Arc<str>> {
+        self.sessions.row_askers.read().get(&(trait_name.to_string(), row.to_string())).cloned()
+    }
+
+    pub(super) fn forget_row_asker(&self, trait_name: &str, row: &str) {
+        self.sessions.row_askers.write().remove(&(trait_name.to_string(), row.to_string()));
+    }
+
     /// Step work that belongs to no viewer from this thread until the guard drops: a store driver's run (EXEC-STORE-4) or
     /// a program-session tick (EXEC-IDENTITY-1); its `@user` is the anonymous viewer.
     pub(super) fn enter_store_seam(&self) -> SeamGuard {

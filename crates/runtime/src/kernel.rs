@@ -163,6 +163,9 @@ struct CascadeItem {
     listen_key: Option<ListenKey>,
     /// The row this delivery steps: the evaluated `per` key, or the row of the step that queued it.
     row: Option<String>,
+    /// The viewer a program-session step worked for when it queued this delivery, carried from the keyed row its viewer's
+    /// request opened (EXEC-DIST-9): a delivery to a per-session trait steps that viewer's instance.
+    asker: Option<Arc<str>>,
 }
 
 impl CascadeItem {
@@ -201,6 +204,9 @@ struct Sessions {
     session_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
     /// The session whose dispatch asked for the program-session step this thread is running; absent outside one.
     asker_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
+    /// The viewer whose request opened each keyed row of a program-session trait, by trait and row (EXEC-DIST-9): a later
+    /// step of that row works for that viewer, whoever started it.
+    row_askers: Arc<RwLock<HashMap<(String, String), Arc<str>>>>,
     /// Threads stepping work that belongs to no viewer: a store driver's run (EXEC-STORE-4) and a tick in the program
     /// session (EXEC-IDENTITY-1). `@user` there is the anonymous viewer whichever session holds an identity (set by
     /// [`SeamGuard`](dispatch_scope::SeamGuard)).
@@ -368,7 +374,7 @@ struct StepScope {
     program_inbox: RwLock<VecDeque<CascadeItem>>,
     /// Deliveries a program-session step made for a viewer (its asker) to a trait that has one instance per session: taken
     /// into the run after each unit and stepped in the asker's session (EXEC-DIST-9, owner ruling 2026-11-25).
-    asker_inbox: RwLock<VecDeque<CascadeItem>>,
+    asker_inbox: RwLock<VecDeque<(Arc<str>, CascadeItem)>>,
 }
 
 /// What the registered programs present with: their theme presets, the viewer's light/dark mode, and the root nav
@@ -587,8 +593,10 @@ pub struct RuntimeKernel {
     /// The armed rows of the deadline ticks (EXEC-TICK-9).
     deadlines: Arc<deadlines::Deadlines>,
     /// The scheduler kernels that run program-wide rows (EXEC-CONC-10), made the first time a row needs one; shared by
-    /// the program's kernel and its schedulers.
-    owners: Arc<std::sync::OnceLock<Arc<owners::OwnerPool>>>,
+    /// the program's kernel and its schedulers. Weak, so the schedulers do not keep themselves alive after the program.
+    owners: Arc<std::sync::OnceLock<std::sync::Weak<owners::OwnerPool>>>,
+    /// The program kernel's own hold on its owner pool: the pool lives as long as the program does.
+    owners_held: std::sync::OnceLock<Arc<owners::OwnerPool>>,
     /// Which scheduler this kernel is; `None` for the program's own kernel.
     owner_index: Option<usize>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
@@ -908,6 +916,7 @@ impl RuntimeKernel {
             sessions: Sessions {
                 session_by_thread,
                 asker_by_thread: share(parent, |p| &p.sessions.asker_by_thread, Arc::default),
+                row_askers: share(parent, |p| &p.sessions.row_askers, Arc::default),
                 seam_threads: share(parent, |p| &p.sessions.seam_threads, Arc::default),
                 scratch_sessions: share(parent, |p| &p.sessions.scratch_sessions, Arc::default),
                 anonymous: identity_session::anonymous_user(),
@@ -925,6 +934,7 @@ impl RuntimeKernel {
             keyed_parks: share(parent, |p| &p.keyed_parks, Arc::default),
             deadlines,
             owners: share(parent, |p| &p.owners, Arc::default),
+            owners_held: std::sync::OnceLock::new(),
             owner_index,
             step_costs: Default::default(),
             owner_runner: share(parent, |p| &p.owner_runner, Arc::default),

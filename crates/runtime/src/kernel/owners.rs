@@ -300,7 +300,7 @@ impl RuntimeKernel {
     /// turn, for the host's report.
     pub(crate) fn turn_stats(&self) -> Vec<(String, super::lane::TurnStats)> {
         let mut out = vec![("program".to_string(), self.lane.turn_stats())];
-        if let Some(pool) = self.owners.get() {
+        if let Some(pool) = self.live_owner_pool() {
             for (index, scheduler) in pool.schedulers.iter().enumerate() {
                 out.push((format!("scheduler-{index}"), scheduler.lane.turn_stats()));
             }
@@ -313,8 +313,9 @@ impl RuntimeKernel {
 
     /// The steps each owner kernel ran, by trait and event: (owner, trait, event, count, wall nanoseconds).
     pub(crate) fn step_costs(&self) -> Vec<(String, String, String, u64, u64)> {
+        let pool = self.live_owner_pool();
         let mut kernels: Vec<(String, &RuntimeKernel)> = vec![("program".to_string(), self)];
-        if let Some(pool) = self.owners.get() {
+        if let Some(pool) = &pool {
             for (index, scheduler) in pool.schedulers.iter().enumerate() {
                 kernels.push((format!("scheduler-{index}"), scheduler.as_ref()));
             }
@@ -332,12 +333,16 @@ impl RuntimeKernel {
     /// Whether an owner kernel has a message waiting or running (EXEC-CONC-10): a host that ends a program once it is
     /// idle counts this as work in flight, as it counts an open call.
     pub fn owner_work_in_flight(&self) -> bool {
-        self.owners.get().is_some_and(|pool| pool.busy())
+        self.live_owner_pool().is_some_and(|pool| pool.busy())
+    }
+
+    fn live_owner_pool(&self) -> Option<Arc<OwnerPool>> {
+        self.owners.get().and_then(std::sync::Weak::upgrade)
     }
 
     fn owner_pool(&self) -> Option<Arc<OwnerPool>> {
-        if let Some(pool) = self.owners.get() {
-            return Some(Arc::clone(pool));
+        if let Some(pool) = self.live_owner_pool() {
+            return Some(pool);
         }
         if self.owner_index.is_some() {
             return None;
@@ -350,8 +355,10 @@ impl RuntimeKernel {
             .collect();
         let pool = Arc::new(OwnerPool { schedulers, row_lanes: (0..count).map(|_| Arc::default()).collect(), mailboxes: (0..count).map(|_| Mailbox::default()).collect(), program_mailbox: Mailbox::default(), program, runner });
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, schedulers = count, "program-wide rows run on owner kernels (EXEC-CONC-10)");
-        let _ = self.owners.set(Arc::clone(&pool));
-        Some(Arc::clone(self.owners.get()?))
+        let _ = self.owners_held.set(pool);
+        let pool = self.owners_held.get()?;
+        let _ = self.owners.set(Arc::downgrade(pool));
+        Some(Arc::clone(pool))
     }
 
     /// Whether someone waits on the cascade this thread runs, so a delivery to another owner in it steps here under that

@@ -1071,6 +1071,7 @@ impl RuntimeKernel {
                     completion: false,
                     listen_key: None,
                     row: None,
+                    asker: None,
                 });
                 continue;
             }

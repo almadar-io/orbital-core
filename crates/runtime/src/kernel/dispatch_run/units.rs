@@ -60,10 +60,12 @@ impl RuntimeKernel {
                         *seed = Some(self.begin_program_deliveries(std::mem::take(program_deliveries)));
                         Ok(Flow::More)
                     }
-                    None if asker_deliveries.as_ref().is_some_and(|held| !held.items.is_empty()) => {
-                        let items = asker_deliveries.as_mut().map(|held| std::mem::take(&mut held.items)).unwrap_or_default();
+                    None if asker_deliveries.as_ref().is_some_and(|held| !held.groups.is_empty()) => {
+                        let Some((asker, items)) = asker_deliveries.as_mut().and_then(|held| held.groups.pop_front()) else {
+                            return Ok(Flow::Done);
+                        };
                         let mut begun = self.begin_announce(None, items);
-                        begun.for_asker = true;
+                        begun.for_asker = Some(asker);
                         *seed = Some(begun);
                         Ok(Flow::More)
                     }
@@ -82,16 +84,11 @@ impl RuntimeKernel {
         let _asker = (in_flight.program || *program || viewerless_tick).then(|| self.enter_asker(asker));
         let _seam = (*program || viewerless_tick).then(|| self.enter_store_seam());
         let _program_step = (in_flight.program || *program || viewerless_tick).then(crate::effects::executor::ProgramStepScope::enter);
-        let _for_asker = in_flight
-            .for_asker
-            .then(|| asker_deliveries.as_ref().map(|held| self.enter_session(&held.asker)))
-            .flatten();
-        let worked_for = self.thread_asker();
+        let _for_asker = in_flight.for_asker.as_ref().map(|asker| self.enter_session(asker));
         let stepped = self.step_seed(in_flight, outcomes, *isolated);
         program_deliveries.extend(std::mem::take(&mut *self.step.program_inbox.write()));
-        let for_viewer = std::mem::take(&mut *self.step.asker_inbox.write());
-        if let (Some(asker), false) = (worked_for, for_viewer.is_empty()) {
-            asker_deliveries.get_or_insert_with(|| Box::new(AskerDeliveries { asker, items: VecDeque::new() })).items.extend(for_viewer);
+        for (asker, item) in std::mem::take(&mut *self.step.asker_inbox.write()) {
+            asker_deliveries.get_or_insert_with(|| Box::new(AskerDeliveries { groups: VecDeque::new() })).push(asker, item);
         }
         self.settle_identity(stepped.is_ok());
         self.settle_theme(stepped.is_ok());
@@ -212,7 +209,7 @@ impl RuntimeKernel {
             stage: Stage::Released(Cascade::new(deliveries)),
             tick: None,
             program: false,
-            for_asker: false,
+            for_asker: None,
             span,
         }
     }
@@ -301,7 +298,7 @@ impl RuntimeKernel {
             stage,
             tick,
             program,
-            for_asker: false,
+            for_asker: None,
             span,
         }
     }
@@ -586,11 +583,14 @@ impl RuntimeKernel {
             return Ok(true);
         }
         // EXEC-DIST-9 (owner ruling 2026-11-25): the program-session step worked for a viewer, so a delivery to a trait
-        // with one instance per session steps that viewer's instance.
-        if self.thread_session().is_none() && self.thread_asker().is_some() && self.browser_runs(&item.trait_name) {
-            debug!(trait_name = %item.trait_name, event = %item.event, "fanout:asker-session");
-            self.step.asker_inbox.write().push_back(item);
-            return Ok(true);
+        // with one instance per session steps that viewer's instance. A delivery a viewer's keyed row queued works for that
+        // viewer whoever started the step (owner ruling 2026-12-04).
+        if self.thread_session().is_none() && self.browser_runs(&item.trait_name) {
+            if let Some(asker) = item.asker.clone().or_else(|| self.thread_asker()) {
+                debug!(trait_name = %item.trait_name, event = %item.event, asker = %asker, "fanout:asker-session");
+                self.step.asker_inbox.write().push_back((asker, item));
+                return Ok(true);
+            }
         }
         // EXEC-CONC-10: a delivery to an owner this kernel is not is a message to that owner, sent in step order; one a
         // viewer waits on steps here, holding that owner's turn for the unit so no other kernel steps the row meanwhile.
@@ -678,6 +678,11 @@ impl RuntimeKernel {
                             cascade.queue.push_front(item);
                             return Err(fault);
                         }
+                        if self.thread_session().is_none() {
+                            if let Some(asker) = item.asker.clone().or_else(|| self.thread_asker()) {
+                                self.remember_row_asker(&item.trait_name, &row, asker);
+                            }
+                        }
                     }
                     item.listen_key = None;
                     item.row = Some(row.clone());
@@ -695,6 +700,7 @@ impl RuntimeKernel {
                             completion: false,
                             listen_key: None,
                             row: Some(row),
+                            asker: None,
                         };
                         cascade.queue.push_front(item);
                         cascade.queue.push_front(init);
@@ -788,6 +794,13 @@ impl RuntimeKernel {
         }
         self.step.queue_directives.write().clear();
         self.note_step(&item.trait_name, memory.delivered(), cascade.queue.iter());
+        // A step of a keyed row a viewer's request opened works for that viewer, whoever started it (EXEC-DIST-9).
+        let works_for = if self.thread_session().is_none() {
+            item.asker.clone().or_else(|| keyed.then(|| self.row_asker(&item.trait_name, eid)).flatten())
+        } else {
+            None
+        };
+        let _works_for = works_for.as_ref().filter(|_| self.thread_asker().is_none()).map(|asker| self.enter_asker(Some(Arc::clone(asker))));
         // A source trait may not exist as a processable trait (e.g. a render-only
         // layout that only emits) — skip its own processing but still fan out.
         let result = match self.process_event_in_dispatch(
@@ -859,9 +872,17 @@ impl RuntimeKernel {
             if keyed || queued_row.is_some() {
                 item.row = Some(eid.to_string());
             }
+            if item.asker.is_none() {
+                item.asker = works_for.clone();
+            }
             cascade.queue.push_front(item);
         }
-        cascade.queue.extend(fanned);
+        cascade.queue.extend(fanned.into_iter().map(|mut item| {
+            if item.asker.is_none() {
+                item.asker = works_for.clone();
+            }
+            item
+        }));
         self.apply_queue_directives(&mut cascade.queue);
         cascade.drops = self.row_drops_after(keyed.then_some((t.as_str(), eid)), outer_eid);
         Ok(true)
