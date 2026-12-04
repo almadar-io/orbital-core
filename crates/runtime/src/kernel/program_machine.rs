@@ -7,7 +7,7 @@ use std::prelude::v1::*;
 use crate::embed::eval_wire::EvalStepWire;
 use crate::process_result::{EffectRun, EffectRunStatus, ProcessEventResult};
 use crate::propositions::{judge_propositions, PropositionObservation, PropositionVerdict};
-use crate::step_replay::{PendingAsk, StepCollapsed};
+use crate::step_replay::PendingAsk;
 use orbital_core_base::schema::types::TraitDefinition;
 use orbital_core_base::schema::SExpression;
 use orbital_core_base::value::Value;
@@ -193,13 +193,14 @@ pub struct PlayedResult {
     pub pending_asks: Vec<PendingAsk>,
     /// Every trait the request's event moved, the requested one among them.
     pub outcomes: Vec<PlayedOutcome>,
-    /// Deliveries the request's dispatch skipped as exact repeats (EXEC-QUEUE-4), from every trait its event moved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collapsed: Option<Vec<StepCollapsed>>,
     /// Its cost when the ask named `cost: true` (EXEC-COST-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub cost: Option<orbital_core_base::cost::StepCost>,
+    /// What the kernel refused while it played the request, by refusal table (I8); absent when it refused nothing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional, type = "{ [key in string]: number }"))]
+    pub refused: std::collections::BTreeMap<String, u32>,
 }
 
 /// One trait the played request's cascade moved.

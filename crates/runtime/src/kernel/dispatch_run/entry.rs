@@ -108,7 +108,7 @@ impl RuntimeKernel {
         *DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(self.id).or_default() += 1;
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "crashed: a dispatch panicked; it is dropped and the kernel serves the next one");
         let error = crate::kernel::call::Down::Crashed(format!("the dispatch panicked and was dropped: {cause}"));
-        let observer = self.dispatch_observer.read().clone();
+        let observer = self.settings.dispatch_observer.read().clone();
         if let (Some(dispatch_id), Some(observer)) = (CRASHED.with(std::cell::Cell::take), observer) {
             let record = crate::dispatch_trace::DispatchTraceRecord { dispatch_id, seeds: Vec::new(), outcomes: Vec::new(), error: Some(error.to_string()) };
             if let Err(again) = crate::kernel::owners::contained(|| if (observer.enabled)() { (observer.completed)(record) }) {
@@ -338,7 +338,7 @@ impl RuntimeKernel {
             return post(seeding, lineage, false);
         }
         let announce_lineage = Arc::new(super::mount_barrier::MountLineage::default());
-        let announcing = AnnouncingHeld::enter(Arc::clone(self));
+        let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
             let (kernel, row) = (Arc::clone(self), entity_id);
             Box::new(move |_| kernel.start_dispatch_announce(announced, row.as_deref()))
@@ -535,7 +535,7 @@ impl RuntimeKernel {
 
     /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).
     pub(super) fn observed_cost_scope(&self) -> Option<crate::kernel::CostScope> {
-        let observer = self.dispatch_observer.read().clone()?;
+        let observer = self.settings.dispatch_observer.read().clone()?;
         ((observer.enabled)() && (observer.cost)()).then(crate::kernel::CostScope::enter)
     }
 
@@ -817,7 +817,7 @@ impl crate::kernel::Turn<'_> {
         };
         let mut outcomes = Vec::new();
         if !announced.is_empty() {
-            let _announcing = Announcing::enter(&self.mount);
+            let _announcing = Announcing::enter(&self.records, self.session_key());
             let row = entity_id.map(str::to_string);
             outcomes.extend(self.run_here(move |kernel| kernel.start_dispatch_announce(announced, row.as_deref()))?);
         }
@@ -856,7 +856,7 @@ impl crate::kernel::Turn<'_> {
         let Some(first) = deliveries.front().map(|d| d.trait_name.clone()) else {
             return Ok(None);
         };
-        let _announcing = Announcing::enter(&self.mount);
+        let _announcing = Announcing::enter(&self.records, self.session_key());
         Ok(Some((first, self.run_here(move |kernel| kernel.start_dispatch_announce(deliveries, None))?)))
     }
 
@@ -1508,7 +1508,7 @@ impl crate::kernel::Turn<'_> {
         if run.context.is_called() {
             return;
         }
-        let Some(observer) = self.dispatch_observer.read().clone() else {
+        let Some(observer) = self.settings.dispatch_observer.read().clone() else {
             return;
         };
         if !(observer.enabled)() {
@@ -1548,39 +1548,7 @@ impl crate::kernel::Turn<'_> {
 }
 
 /// The `$MOUNT` window of a route mount: EXEC-SEED-2 holds nothing until it ends, however the announce ends.
-struct Announcing<'a>(&'a RwLock<MountLifecycle>);
-
-impl<'a> Announcing<'a> {
-    fn enter(mount: &'a RwLock<MountLifecycle>) -> Self {
-        mount.write().announcing = true;
-        Self(mount)
-    }
-}
-
-impl Drop for Announcing<'_> {
-    fn drop(&mut self) {
-        self.0.write().announcing = false;
-    }
-}
-
-/// [`Announcing`] held by a route mount posted to its owners, across the messages it runs as, until its lineage settles.
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-struct AnnouncingHeld(Arc<RuntimeKernel>);
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl AnnouncingHeld {
-    fn enter(kernel: Arc<RuntimeKernel>) -> Self {
-        kernel.mount.write().announcing = true;
-        Self(kernel)
-    }
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl Drop for AnnouncingHeld {
-    fn drop(&mut self) {
-        self.0.mount.write().announcing = false;
-    }
-}
+use crate::kernel::dispatch_scope::Announcing;
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod dispatch_context_tests {
@@ -1592,6 +1560,22 @@ mod dispatch_context_tests {
     use serde_json::json;
 
     type Store = Arc<dyn EntitySource>;
+
+    #[test]
+    fn w14_a_mount_announcing_for_a_session_is_seen_by_every_kernel_that_runs_it() {
+        let (program, _) = asking_page();
+        let scheduler = program.owner_kernel();
+        let _announcing = Announcing::enter(&program.records, crate::kernel::dispatch_scope::table_key(None));
+        assert!(scheduler.host_turn(None).mount_announcing(), "a scheduler kernel running the announce did not see it announcing");
+    }
+
+    #[test]
+    fn w14_control_no_mount_announcing_holds_nothing_back() {
+        let (program, _) = asking_page();
+        let scheduler = program.owner_kernel();
+        assert!(!scheduler.host_turn(None).mount_announcing());
+        assert!(!program.host_turn(None).mount_announcing());
+    }
 
     /// A page trait whose `GO` asks its host (an unkeyed call the step parks on) and then moves to `asked`.
     fn asking_page() -> (Arc<RuntimeKernel>, Store) {

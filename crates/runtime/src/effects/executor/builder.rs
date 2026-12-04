@@ -43,6 +43,13 @@ impl EffectExecutor {
         self.asks_viewer.store(asks, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Share the program's `asks_viewer` flag and host-held stream keys: every kernel of one program reads one of each.
+    pub(crate) fn with_program_streams(mut self, asks_viewer: Arc<std::sync::atomic::AtomicBool>, host_streams: Arc<orbital_core_base::sync::Mutex<std::collections::HashSet<String>>>) -> Self {
+        self.asks_viewer = asks_viewer;
+        self.host_streams = host_streams;
+        self
+    }
+
     pub fn with_trait_modes(mut self, modes: Arc<TraitModes>) -> Self {
         self.trait_modes = Some(modes);
         self

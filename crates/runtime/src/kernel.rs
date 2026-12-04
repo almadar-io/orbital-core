@@ -197,6 +197,8 @@ impl From<call::Down> for KernelError {
 
 pub mod agent_ports;
 mod guests;
+pub mod refusals;
+mod program_settings;
 mod reply_wait;
 pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
@@ -293,21 +295,14 @@ struct Sessions {
     ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>>,
 }
 
-/// A trait never receives a routed event before its own lifecycle event
-/// (INIT/LOAD/$MOUNT) has run on the current mount: a delivery reaching a
-/// mounted-but-not-yet-initialized trait is held and re-enqueued right after
-/// that trait's lifecycle step. JS twin: `evaluation/mount-lifecycle.ts`.
-#[derive(Default)]
-struct MountLifecycle {
-    /// A route mount's `$MOUNT` work is running: it precedes every seed's lifecycle step (EXEC-SEED-7), so nothing is held.
-    announcing: bool,
-}
-
 /// One session's mount, in its process record: the traits awaiting their lifecycle event and the deliveries held for them.
 #[derive(Default)]
 struct SessionMount {
     awaiting: HashSet<String>,
     held: HashMap<String, Vec<CascadeItem>>,
+    /// Route mounts whose `$MOUNT` work is running for this session: it precedes every seed's lifecycle step (EXEC-SEED-7), so
+    /// nothing is held while one is.
+    announcing: usize,
 }
 
 impl SessionMount {
@@ -538,7 +533,8 @@ pub struct RuntimeKernel {
     effect_executor: Arc<EffectExecutor>,
     event_bus: SharedEventBus,
     listener_manager: Arc<ListenerManager>,
-    dispatch_observer: RwLock<Option<Arc<crate::dispatch_trace::DispatchObserver>>>,
+    /// What a host set for the whole program, one value for every kernel of it.
+    settings: Arc<program_settings::ProgramSettings>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -553,23 +549,6 @@ pub struct RuntimeKernel {
     view_records: Arc<view_record::ViewRecords>,
     /// The server sessions' records as this client holds them (K5).
     inbound_views: Arc<view_record::InboundViews>,
-    /// The host runs an emit's listeners whenever it marks the emit `dispatched`, so a fold runs only the client-only ones.
-    host_fans_out: std::sync::atomic::AtomicBool,
-    /// Record each step's `@entity` after its effects ([`DeliveryEntry::entity_after`]); off unless a verifier asks.
-    record_entity_after: std::sync::atomic::AtomicBool,
-    /// Carry each executed hop's effects on the answer's `transitions`; off unless a verifier or debugger asks (P-049).
-    hop_effects: std::sync::atomic::AtomicBool,
-    /// The host's clock and allocation reading, used only inside a cost scope (EXEC-COST-1).
-    cost_meter: RwLock<Option<Arc<dyn orbital_core_base::cost::CostMeter>>>,
-    /// The tags every JSON log line of this kernel's event steps carries (a guest's app and release, `program/open { log }`).
-    log_tags: RwLock<Option<serde_json::Map<String, serde_json::Value>>>,
-    /// Whether this host holds the circuit state itself ([`RuntimeKernel::set_stateful`]).
-    stateful: std::sync::atomic::AtomicBool,
-    /// No browser runs this kernel's `[client]` traits, so it runs them itself ([`RuntimeKernel::set_runs_client_traits`]).
-    runs_client_traits: std::sync::atomic::AtomicBool,
-    /// The trait a guest's opener named as its seed writer (`program/open { seed }`): its `persist create` is not held
-    /// to the entity's `@create` policy (EXEC-CONC-7).
-    seed_writer: orbital_core_base::sync::Mutex<Option<String>>,
     /// The program's declared locales (the first is the default) and merged message catalogs.
     i18n: Arc<RwLock<KernelI18n>>,
     /// The program's placement, the envelope ids accepted per sender and the dispatch origin in flight (EXEC-QUEUE-9).
@@ -588,25 +567,16 @@ pub struct RuntimeKernel {
         Arc<orbital_core_base::sync::Mutex<std::collections::VecDeque<crate::resumable::StoreAsk>>>,
     /// The store asks in flight as calls by reference, and the reads an identical read shares (EXEC-STORE-4, -7).
     pub(crate) store_calls: crate::kernel::store_park::StoreCalls,
-    /// The current mount's lifecycle (see [`MountLifecycle`]).
-    mount: Arc<RwLock<MountLifecycle>>,
     /// The order the kernel recorded its deferred asks in.
     deferred_seq: Arc<std::sync::atomic::AtomicU64>,
     /// The deliveries from other traits that reached an instance with no transition for their event, kept until its next
     /// state change (EXEC-QUEUE-12).
     postponed: Arc<RwLock<PostponedMail>>,
-    /// The trait that runs this kernel's client dispatches and the traits mounted at load (`dispatchKernel`); `None`
-    /// runs each client dispatch's cascade natively.
-    dispatch_kernel: RwLock<Option<orbital_core_base::schema::DispatchKernel>>,
     /// Keyed rows (trait, row) of this session whose last pending ask ended since the last step ended.
     /// The guest programs this kernel opened (`program/open`, EXEC-CONC-7), by handle.
     guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
     /// The last guest handle number this kernel issued.
     guest_seq: Arc<std::sync::atomic::AtomicU64>,
-    /// The host each guest this kernel opens runs under, when the kernel's own host offers one (EXEC-CONC-7).
-    guest_hosting: RwLock<Option<Arc<dyn guest_hosting::GuestHosting>>>,
-    /// What the host runs once a guest's open or close has freed memory, to give the freed pages back (EXEC-CONC-7).
-    memory_settler: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Each mounted trait's last `render-ui`, kept to repaint it when the entity it reads changes.
     renders: Arc<RwLock<RenderStore>>,
     /// The fetch/persist handler over the entity source: where a row-set reference is resolved and the
@@ -636,6 +606,8 @@ pub struct RuntimeKernel {
     step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(String, String), (u64, u64)>>,
     /// The most evaluation steps one unit took, over the program's kernels, for `program/inputs { turns }`.
     unit_steps_peak: Arc<std::sync::atomic::AtomicU64>,
+    /// The refusals the program's kernels made at a declared boundary, by kind (`kernel/refusals.rs`).
+    refusals: Arc<refusals::Refusals>,
     /// The trait and event of the unit that took `unit_steps_peak` steps, with that count.
     heaviest_unit: Arc<orbital_core_base::sync::Mutex<(u64, String, String)>>,
     /// This kernel among the kernels of the process: what an owner's per-step staging is held under.
@@ -660,7 +632,7 @@ impl std::fmt::Debug for RuntimeKernel {
             .field("listener_manager", &self.listener_manager)
             .field("schemas", &self.registry.schemas)
             .field("trait_definitions", &self.registry.trait_definitions)
-            .field("host_fans_out", &self.host_fans_out)
+            .field("host_fans_out", &self.settings.host_fans_out)
             .finish()
     }
 }
@@ -881,6 +853,7 @@ impl RuntimeKernel {
             unchecked: share(parent, |p| &p.rows.unchecked, Arc::default),
         });
         let trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>> = share(parent, |p| &p.registry.trait_definitions, Arc::default);
+        let settings: Arc<program_settings::ProgramSettings> = share(parent, |p| &p.settings, Arc::default);
         let mode_table = Arc::clone(&trait_definitions);
         let mut executor = EffectExecutor::new(environment)
             .with_trait_modes(Arc::new(move |name: &str| {
@@ -891,7 +864,8 @@ impl RuntimeKernel {
             }))
             .with_fetch_handler(entity_handler.clone())
             .with_persistence(entity_handler.clone())
-            .with_entity_policies(entity_policies.clone());
+            .with_entity_policies(entity_policies.clone())
+            .with_program_streams(Arc::clone(&settings.asks_viewer), Arc::clone(&settings.host_streams));
         // Threaded BEFORE the `Arc` wrap (`EffectExecutor::with_delegate` is a
         // consuming builder) — every client-role kernel is configured with the
         // ONE `ServerLegCollector` via `KernelConfig.delegate`.
@@ -964,7 +938,7 @@ impl RuntimeKernel {
                 server_listens: share(parent, |p| &p.registry.server_listens, Arc::default),
                 load_tally: Default::default(),
             },
-            dispatch_observer: RwLock::new(parent.and_then(|p| p.dispatch_observer.read().clone())),
+            settings,
             reply_waiters: share(parent, |p| &p.reply_waiters, Arc::default),
             entity_source,
             io,
@@ -990,6 +964,7 @@ impl RuntimeKernel {
             schedule: RwLock::new(None),
             step_costs: Default::default(),
             unit_steps_peak: share(parent, |p| &p.unit_steps_peak, Arc::default),
+            refusals: share(parent, |p| &p.refusals, Arc::default),
             heaviest_unit: share(parent, |p| &p.heaviest_unit, Arc::default),
             id,
             owner_runner: share(parent, |p| &p.owner_runner, Arc::default),
@@ -998,14 +973,6 @@ impl RuntimeKernel {
             self_ref,
             #[cfg(feature = "wire-drivers")]
             tls,
-            host_fans_out: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.host_fans_out.load(std::sync::atomic::Ordering::SeqCst))),
-            record_entity_after: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.record_entity_after.load(std::sync::atomic::Ordering::SeqCst))),
-            hop_effects: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.hop_effects.load(std::sync::atomic::Ordering::SeqCst))),
-            cost_meter: RwLock::new(parent.and_then(|p| p.cost_meter.read().clone())),
-            log_tags: RwLock::new(parent.and_then(|p| p.log_tags.read().clone())),
-            stateful: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.stateful.load(std::sync::atomic::Ordering::SeqCst))),
-            runs_client_traits: std::sync::atomic::AtomicBool::new(parent.is_some_and(|p| p.runs_client_traits.load(std::sync::atomic::Ordering::SeqCst))),
-            seed_writer: orbital_core_base::sync::Mutex::new(parent.and_then(|p| p.seed_writer.lock().clone())),
             i18n: share(parent, |p| &p.i18n, Arc::default),
             step: StepScope { unit: unit_stack, scratches },
             grants: Grants {
@@ -1026,15 +993,11 @@ impl RuntimeKernel {
                 theme_mode: share(parent, |p| &p.presentation.theme_mode, Arc::default),
                 nav_pages: share(parent, |p| &p.presentation.nav_pages, || Arc::new(RwLock::new(Value::array(Vec::new())))),
             },
-            mount: Arc::new(RwLock::new(MountLifecycle { announcing: false })),
             deferred_seq: share(parent, |p| &p.deferred_seq, Arc::default),
             postponed,
             records,
-            dispatch_kernel: RwLock::new(parent.and_then(|p| p.dispatch_kernel.read().clone())),
             guests,
             guest_seq: share(parent, |p| &p.guest_seq, Arc::default),
-            guest_hosting: RwLock::new(parent.and_then(|p| p.guest_hosting.read().clone())),
-            memory_settler: RwLock::new(parent.and_then(|p| p.memory_settler.read().clone())),
             renders,
         }
         ;
@@ -1064,7 +1027,7 @@ impl RuntimeKernel {
     /// the JS runtime, `orbital-server`). Default `false`: a generated server delivers no listener, so
     /// the fold runs them all.
     pub fn set_host_fans_out(&self, fans_out: bool) {
-        self.host_fans_out
+        self.settings.host_fans_out
             .store(fans_out, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1072,34 +1035,34 @@ impl RuntimeKernel {
         &self,
         observer: Option<Arc<crate::dispatch_trace::DispatchObserver>>,
     ) {
-        *self.dispatch_observer.write() = observer;
+        *self.settings.dispatch_observer.write() = observer;
     }
 
     /// Record every step's `@entity` after its effects next to the one it read at its start (propositions are judged
     /// on the pair). Off by default: it reads the row once more per step, and has no effect on what a step does.
     pub fn set_record_entity_after(&self, record: bool) {
-        self.record_entity_after
+        self.settings.record_entity_after
             .store(record, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Carry each executed hop's effects on an answer's `transitions`. Off by default: the client fold and a guest's
     /// moves read only which trait ran which event from which state, and a boot's effects can run to tens of MB (P-049).
     pub fn set_hop_effects(&self, carry: bool) {
-        self.hop_effects.store(carry, std::sync::atomic::Ordering::Relaxed);
+        self.settings.hop_effects.store(carry, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn hop_effects(&self) -> bool {
-        self.hop_effects.load(std::sync::atomic::Ordering::Relaxed)
+        self.settings.hop_effects.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The host's cost meter (EXEC-COST-1); without one, a cost scope measures nothing.
     pub fn set_cost_meter(&self, meter: Option<Arc<dyn orbital_core_base::cost::CostMeter>>) {
-        *self.cost_meter.write() = meter;
+        *self.settings.cost_meter.write() = meter;
     }
 
     /// Tag the JSON log lines this kernel's event steps write, on whatever thread runs them.
     pub fn set_log_tags(&self, tags: Option<serde_json::Map<String, serde_json::Value>>) {
-        *self.log_tags.write() = tags;
+        *self.settings.log_tags.write() = tags;
     }
 
     /// The draws this kernel's steps make come from the stream `seed` names (`program/open { drawSeed }`, EXEC-CONC-7).
@@ -1109,7 +1072,7 @@ impl RuntimeKernel {
     }
 
     pub fn cost_meter(&self) -> Option<Arc<dyn orbital_core_base::cost::CostMeter>> {
-        self.cost_meter.read().clone()
+        self.settings.cost_meter.read().clone()
     }
 
     /// Measure every step and authored effect this thread runs until the guard drops (EXEC-COST-1).
@@ -1128,7 +1091,7 @@ impl RuntimeKernel {
         if COST_SCOPE.with(std::cell::Cell::get) == 0 {
             return None;
         }
-        self.cost_meter.read().clone().map(orbital_core_base::cost::CostStart::begin)
+        self.settings.cost_meter.read().clone().map(orbital_core_base::cost::CostStart::begin)
     }
 
     /// The bytes each of this kernel's tables holds (EXEC-COST-2).
@@ -1184,7 +1147,7 @@ impl RuntimeKernel {
 
     /// The traits a client kernel mounts when it loads its program (`dispatchKernel.mount`).
     pub fn dispatch_kernel_mounts(&self) -> Vec<String> {
-        self.dispatch_kernel.read().as_ref().map(|kernel| kernel.mount.clone()).unwrap_or_default()
+        self.settings.dispatch_kernel.read().as_ref().map(|kernel| kernel.mount.clone()).unwrap_or_default()
     }
 
     pub fn set_direct_os(&self, direct: Option<Arc<dyn super::resumable::DirectOs>>) {

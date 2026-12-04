@@ -630,6 +630,8 @@ mod tests {
         assert_eq!(findings[0].code, EFFECT_UNPARSEABLE);
         assert_eq!(findings[0].path, "Main.Flow.transitions[0].effects[0]");
         assert!(codes(&program(id_only(), go(json!([["emit", "DONE"]])))).is_empty(), "control: a readable emit");
+        let persist = codes(&program(id_only(), go(json!([["persist", "Main", { "id": "1" }]]))));
+        assert_eq!(persist, vec![EFFECT_UNPARSEABLE.to_string()], "a persist with no operation is one fact, one code");
     }
 
     #[test]

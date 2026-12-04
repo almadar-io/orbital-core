@@ -836,6 +836,44 @@ mod tests {
         assert_eq!(source.reads.load(Ordering::SeqCst), 2, "control: a server trait loads");
     }
 
+    /// What a kernel holds of the registered program: its schemas, traits and entity definitions, by name.
+    fn registered(kernel: &RuntimeKernel) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut schemas: Vec<String> = kernel.registry.schemas.read().keys().cloned().collect();
+        let mut traits: Vec<String> = kernel.registry.trait_definitions.read().keys().cloned().collect();
+        let mut entities: Vec<String> = kernel.registry.entity_definitions.read().keys().cloned().collect();
+        schemas.sort();
+        traits.sort();
+        entities.sort();
+        (schemas, traits, entities)
+    }
+
+    // P-058 W15: the registered program is one value replaced whole; a registration refused part way publishes nothing.
+    #[test]
+    fn w15_a_registration_refused_part_way_leaves_the_registered_program_as_it_was() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, true));
+        let scheduler = kernel.owner_kernel();
+        let before = registered(&kernel);
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        let refused = kernel.register_schema(program(vec![main], late_page(true)));
+        assert!(matches!(refused, Err(KernelError::LazyLoad { .. })), "the boot-loaded lazy file is missing: {refused:?}");
+        assert_eq!(registered(&kernel), before, "a refused registration published part of its program");
+        assert_eq!(registered(&scheduler), before, "a scheduler kernel sees the program the refused registration left");
+    }
+
+    #[test]
+    fn w15_control_a_registration_that_succeeds_is_seen_whole() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, false));
+        let scheduler = kernel.owner_kernel();
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(program(vec![main], late_page(true))).unwrap();
+        let (schemas, traits, _) = registered(&kernel);
+        assert!(schemas.contains(&"App".to_string()), "{schemas:?}");
+        assert!(traits.contains(&"Emitter".to_string()) && traits.contains(&"Hear".to_string()), "{traits:?}");
+        assert_eq!(registered(&scheduler), registered(&kernel));
+    }
+
     #[test]
     fn a_fork_fans_out_in_its_parents_order() {
         let main = orbital("Main", "Note", emitter(), serde_json::json!([]));

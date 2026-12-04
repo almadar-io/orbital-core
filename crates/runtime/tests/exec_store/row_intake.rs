@@ -76,7 +76,7 @@ fn answered(rows: serde_json::Value) -> Vec<String> {
 
 #[test]
 fn a_row_whose_field_contradicts_its_declaration_fails_the_fetch() {
-    let events = answered(json!([{ "id": "n1", "count": 5 }, { "id": "n2", "count": "5" }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "count": 5 }, { "id": "n2", "ownerId": "u1", "count": "5" }]));
     assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
     assert!(!events.iter().any(|e| e == "LOADED"), "{events:?}");
 }
@@ -107,7 +107,7 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
 #[test]
 fn a_misfit_row_in_a_queried_page_or_a_row_read_answers_the_failure_event() {
     let routes = json!({ "success": "LOADED", "failure": "LOAD_FAILED" });
-    let stale = json!([{ "id": "n1", "createdAt": 1762732800000i64 }]);
+    let stale = json!([{ "id": "n1", "ownerId": "u1", "createdAt": 1762732800000i64 }]);
     for effect in [
         json!(["fetch", "Note", { "limit": 10, "emit": routes }]),
         json!(["fetch", "Note", { "filter": ["=", "@entity.count", 1], "limit": 10, "emit": routes }]),
@@ -116,23 +116,23 @@ fn a_misfit_row_in_a_queried_page_or_a_row_read_answers_the_failure_event() {
         let events = answered_by_page(effect.clone(), stale.clone());
         assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{effect}: {events:?}");
         assert!(!events.iter().any(|e| e == "LOADED"), "{effect}: {events:?}");
-        let fits = answered_by_page(effect.clone(), json!([{ "id": "n1", "count": 1, "createdAt": "2026-11-10T00:00:00.000Z" }]));
+        let fits = answered_by_page(effect.clone(), json!([{ "id": "n1", "ownerId": "u1", "count": 1, "createdAt": "2026-11-10T00:00:00.000Z" }]));
         assert!(fits.iter().any(|e| e == "LOADED") && !fits.iter().any(|e| e == "LOAD_FAILED"), "control {effect}: {fits:?}");
     }
 }
 
 #[test]
 fn a_list_field_is_checked_element_by_element() {
-    let events = answered(json!([{ "id": "n1", "count": 1, "tags": ["a", 2] }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "count": 1, "tags": ["a", 2] }]));
     assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
 }
 
 #[test]
 fn control_rows_that_fit_absent_or_nullable_fields_and_undeclared_extras_load() {
     let events = answered(json!([
-        { "id": "n1", "count": 5, "tags": ["a"] },
-        { "id": "n2" },
-        { "id": "n3", "note": null, "createdAt": "2026-10-27" }
+        { "id": "n1", "ownerId": "u1", "count": 5, "tags": ["a"] },
+        { "id": "n2", "ownerId": "u1" },
+        { "id": "n3", "ownerId": "u1", "note": null, "createdAt": "2026-10-27" }
     ]));
     assert!(events.iter().any(|e| e == "LOADED"), "{events:?}");
     assert!(!events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
@@ -140,17 +140,16 @@ fn control_rows_that_fit_absent_or_nullable_fields_and_undeclared_extras_load() 
 
 #[test]
 fn a_null_in_a_field_not_declared_nullable_fails_the_fetch() {
-    let events = answered(json!([{ "id": "n1", "count": null }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "count": null }]));
     assert!(events.iter().any(|e| e == "LOAD_FAILED"), "{events:?}");
     assert!(!events.iter().any(|e| e == "LOADED"), "{events:?}");
 }
 
 #[test]
-fn a_row_without_a_required_field_loads_and_a_present_wrong_kind_still_fails() {
-    // EXEC-EVAL-10: at row and frame intake an absent or null field passes (a trait's unsaved working row has no
-    // `ownerId` yet); presence is the program's own `required` check, kinds are the intake's.
+fn a_store_row_without_a_required_field_is_a_misfit_and_a_present_wrong_kind_still_fails() {
+    // EXEC-EVAL-10 (G-CROSS-724): a row a store answers is whole; a required field with no default it lacks is a misfit.
     let absent = answered(json!([{ "id": "n1", "count": 1 }]));
-    assert!(absent.iter().any(|e| e == "LOADED"), "an absent required field loads: {absent:?}");
+    assert!(absent.iter().any(|e| e == "LOAD_FAILED"), "an absent required field is a misfit: {absent:?}");
     let wrong = answered(json!([{ "id": "n1", "ownerId": 7 }]));
     assert!(wrong.iter().any(|e| e == "LOAD_FAILED"), "control: a present value of the wrong kind fails: {wrong:?}");
 }
@@ -158,16 +157,16 @@ fn a_row_without_a_required_field_loads_and_a_present_wrong_kind_still_fails() {
 #[test]
 fn a_relation_holds_ids_or_rows_that_fit_the_related_entity() {
     let events = answered(
-        json!([{ "id": "n1", "count": 1, "replies": ["n2", { "id": "n3", "count": 2 }] }]),
+        json!([{ "id": "n1", "ownerId": "u1", "count": 1, "replies": ["n2", { "id": "n3", "count": 2 }] }]),
     );
     assert!(events.iter().any(|e| e == "LOADED"), "{events:?}");
     let events =
-        answered(json!([{ "id": "n1", "count": 1, "replies": [{ "id": "n3", "count": "2" }] }]));
+        answered(json!([{ "id": "n1", "ownerId": "u1", "count": 1, "replies": [{ "id": "n3", "count": "2" }] }]));
     assert!(
         events.iter().any(|e| e == "LOAD_FAILED"),
         "a hydrated row is checked as its entity: {events:?}"
     );
-    let events = answered(json!([{ "id": "n1", "replies": [7] }]));
+    let events = answered(json!([{ "id": "n1", "ownerId": "u1", "replies": [7] }]));
     assert!(
         events.iter().any(|e| e == "LOAD_FAILED"),
         "an id is a string: {events:?}"

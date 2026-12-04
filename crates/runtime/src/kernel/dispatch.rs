@@ -155,7 +155,10 @@ impl RuntimeKernel {
             self.ensure_trait_loaded(trait_name)?;
         }
         match self.payload_rejection(targets, payload) {
-            Some(message) => Err(KernelError::PayloadInvalid(message)),
+            Some(message) => {
+                self.refusals.note(super::refusals::RefusalKind::EntryPayload);
+                Err(KernelError::PayloadInvalid(message))
+            }
             None => Ok(()),
         }
     }
@@ -321,7 +324,7 @@ impl crate::kernel::Turn<'_> {
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let stamp = self.begin_dispatch();
         let _transition = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "transition", trait_name = %trait_name, event = %event_name).entered();
-        let _log_tags = self.log_tags.read().clone().map(orbital_core_base::logging::log_tags);
+        let _log_tags = self.settings.log_tags.read().clone().map(orbital_core_base::logging::log_tags);
 
         debug!(
             trait_name = %trait_name,
@@ -510,7 +513,7 @@ impl crate::kernel::Turn<'_> {
             // Read before the frame write below and before the suspension check, so a read that suspends replays the
             // step like any other answer it waits for.
             let entity_after = self
-                .record_entity_after
+                .settings.record_entity_after
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .then(|| {
                     self.read_trait_entity(trait_name, entity_type, entity_id)
@@ -568,7 +571,6 @@ impl crate::kernel::Turn<'_> {
                 effect_runs,
                 cascade_dropped: Vec::new(),
                 cascade_cut: None,
-                collapsed: Vec::new(),
                 consumed_emits: Vec::new(),
                 emit_source: self.emit_source_on(trait_name, entity_id),
                 failure,
@@ -656,7 +658,6 @@ impl crate::kernel::Turn<'_> {
                 effect_runs: Vec::new(),
                 cascade_dropped: Vec::new(),
                 cascade_cut: None,
-                collapsed: Vec::new(),
                 consumed_emits: Vec::new(),
                 emit_source: self.emit_source_on(trait_name, entity_id),
                 failure: None,

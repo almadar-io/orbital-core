@@ -791,27 +791,27 @@ impl RuntimeKernel {
     /// refused with `client-circuit-state-refused` (EXEC-DIST-11). A stateless host (EXEC-DIST-5) leaves this off: its
     /// client's copy is the state.
     pub fn set_stateful(&self, stateful: bool) {
-        self.stateful.store(stateful, std::sync::atomic::Ordering::SeqCst);
+        self.settings.stateful.store(stateful, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// No browser runs this kernel's `[client]` traits (a guest session): it delivers to them and runs them itself
     /// instead of leaving them to a browser (EXEC-ENDPOINT-3a).
     pub fn set_runs_client_traits(&self, runs: bool) {
-        self.runs_client_traits.store(runs, std::sync::atomic::Ordering::SeqCst);
+        self.settings.runs_client_traits.store(runs, std::sync::atomic::Ordering::SeqCst);
         self.effect_executor.set_asks_viewer(runs);
     }
 
     pub fn runs_client_traits(&self) -> bool {
-        self.runs_client_traits.load(std::sync::atomic::Ordering::SeqCst)
+        self.settings.runs_client_traits.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Name the one trait whose `persist create` skips the `@create` policy: the seed writer a guest's opener declared.
     pub fn set_seed_writer(&self, trait_name: Option<String>) {
-        *self.seed_writer.lock() = trait_name;
+        *self.settings.seed_writer.lock() = trait_name;
     }
 
     pub(crate) fn is_seed_writer(&self, trait_name: &str) -> bool {
-        self.seed_writer.lock().as_deref() == Some(trait_name)
+        self.settings.seed_writer.lock().as_deref() == Some(trait_name)
     }
 
     /// Why a server-role host refuses `request` to `orbital` before it is admitted, the one admission every host calls:
@@ -826,7 +826,7 @@ impl RuntimeKernel {
         if let Some(refused) = self.channel_refusal(orbital, request, channel) {
             return Some(refused);
         }
-        if !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
         let carries = request.traits.is_some() || request.entity_by_trait.is_some();

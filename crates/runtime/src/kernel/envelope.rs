@@ -34,8 +34,6 @@ pub(crate) struct Deliveries {
     deployment: HashMap<String, String>,
     seen: HashMap<String, HashSet<String>>,
     seq: u64,
-    /// The last keyed delivery refused, until a reader takes it.
-    key_refused: Option<DeliveryRefused>,
 }
 
 impl Deliveries {
@@ -130,17 +128,6 @@ impl RuntimeKernel {
         self.step.scratches.all().iter().filter_map(|scratch| scratch.held_origin.read().as_ref().map(|origin| origin.seq)).collect()
     }
 
-    /// The last keyed delivery this kernel refused, taken: `{ code, trait, event }`, the refusal's reason and where it was
-    /// going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
-    pub(super) fn take_key_refusal(&self) -> Option<Value> {
-        let refused = self.deliveries.write().key_refused.take()?;
-        let mut issue = ValueMap::default();
-        issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
-        issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
-        issue.insert("event".into(), Value::string(refused.event));
-        Some(Value::object(issue))
-    }
-
     fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
         self.registry.schemas.read().values().find_map(|schema| {
             schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {
@@ -155,6 +142,19 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// The last keyed delivery refused in this turn's session, taken: `{ code, trait, event }`, the refusal's reason and where
+    /// it was going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
+    pub(super) fn take_key_refusal(&self) -> Option<Value> {
+        let session = self.session_key()?;
+        let refused = self.records.write_existing(super::process::KeyRef::of(&session), |record| record.key_refused.take()).flatten()?;
+        let mut issue = ValueMap::default();
+        issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
+        issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
+        issue.insert("event".into(), Value::string(refused.event));
+        Some(Value::object(issue))
+    }
+
+
     /// The sequence number of the dispatch whose unit is running, `None` outside one.
     pub(super) fn held_dispatch(&self) -> Option<u64> {
         self.scratch().held_origin.read().as_ref().map(|origin| origin.seq)
@@ -176,7 +176,9 @@ impl crate::kernel::Turn<'_> {
     /// The refusal of a delivery whose `per` key is not a non-empty string.
     pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
         let refused = self.refusal_of(trait_name, event, DeliverRefusalKind::KeyInvalid);
-        self.deliveries.write().key_refused = Some(refused.clone());
+        if let Some(session) = self.session_key() {
+            self.records.write(&session, |record| record.key_refused = Some(refused.clone()));
+        }
         refused
     }
 
@@ -410,6 +412,7 @@ impl crate::kernel::Turn<'_> {
             self.payload_rejection(targets.iter().map(|t| (t.as_str(), envelope.event.as_str())), &envelope.payload)
         {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, id = %envelope.id, %refusal, "envelope:payload-invalid");
+            self.refusals.note(super::refusals::RefusalKind::EntryPayload);
             return Err(refuse(DeliverRefusalKind::PayloadInvalid));
         }
         let first = self

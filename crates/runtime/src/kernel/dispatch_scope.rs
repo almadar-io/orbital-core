@@ -140,6 +140,8 @@ pub(super) struct ProcessState {
     /// The page the session opened by its last route mount (EXEC-DIST-15).
     pub(super) page: Option<Box<SessionPage>>,
     pub(super) live: Option<Box<super::LiveFrames>>,
+    /// The last keyed delivery refused in this session, until a reader takes it.
+    pub(super) key_refused: Option<orbital_core_base::envelope::DeliveryRefused>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
     pub(super) mem_spare: std::collections::VecDeque<i64>,
     /// A store frame's life; empty for every other process.
@@ -514,6 +516,29 @@ impl ProcessRecords {
     }
 }
 
+/// A route mount's `$MOUNT` work running for one session (EXEC-SEED-7): that session's mount holds nothing until it drops.
+pub(super) struct Announcing {
+    records: Arc<ProcessRecords>,
+    session: Option<SessionKey>,
+}
+
+impl Announcing {
+    pub(super) fn enter(records: &Arc<ProcessRecords>, session: Option<SessionKey>) -> Self {
+        if let Some(session) = &session {
+            records.with_mount(session, |mount| mount.announcing += 1);
+        }
+        Self { records: Arc::clone(records), session }
+    }
+}
+
+impl Drop for Announcing {
+    fn drop(&mut self) {
+        if let Some(session) = &self.session {
+            self.records.write_existing(KeyRef::of(session), |record| record.mount.announcing = record.mount.announcing.saturating_sub(1));
+        }
+    }
+}
+
 impl ProcessRecords {
     /// `f` over the mount of `session`, made when it has none.
     pub(super) fn with_mount<R>(&self, session: &SessionKey, f: impl FnOnce(&mut super::SessionMount) -> R) -> R {
@@ -774,28 +799,9 @@ impl ProcessRecords {
     }
 
     /// Ends the deferred ask a host key names, in whichever process holds it: the session the key carries, the store
-    /// frame at `row`, or the keyed row. Answers whether one ended.
-    pub(super) fn end_ask_of_host_key(&self, session: &SessionKey, trait_name: &str, row: &str, key: &str) -> bool {
-        [KeyRef::of(session), KeyRef::Frame(row)].into_iter().any(|process| self.end_deferred_ask(process, trait_name, row, key).is_some_and(|(removed, _)| removed))
-            || self.end_row_ask(trait_name, row, key)
-    }
-
-    fn end_row_ask(&self, trait_name: &str, row: &str, key: &str) -> bool {
-        let slot = (trait_name.to_string(), row.to_string());
-        let mut ended = false;
-        self.each_mut(|process, record| {
-            if ended || !matches!(process, ProcessKey::Row(_, at) if &**at == row) {
-                return;
-            }
-            let Some(list) = record.deferred_asks.get_mut(&slot) else { return };
-            let before = list.len();
-            list.retain(|ask| ask.key != key);
-            ended = list.len() < before;
-            if list.is_empty() {
-                record.deferred_asks.remove(&slot);
-            }
-        });
-        ended
+    /// frame at `row`, or `row_owner`'s keyed row. Answers whether one ended.
+    pub(super) fn end_ask_of_host_key(&self, session: &SessionKey, trait_name: &str, row: &str, row_owner: &str, key: &str) -> bool {
+        [KeyRef::of(session), KeyRef::Frame(row), KeyRef::Row(row_owner, row)].into_iter().any(|process| self.end_deferred_ask(process, trait_name, row, key).is_some_and(|(removed, _)| removed))
     }
 }
 

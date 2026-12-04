@@ -242,6 +242,8 @@ pub(crate) struct AskHold {
     held: AskIdentities,
     /// Each ask's call, by its host key.
     asks: Vec<(String, Arc<CallSlot<()>>)>,
+    /// Each ask's host key with its trait's row owner: the keyed row process that may hold it.
+    row_owners: Vec<(String, String)>,
     /// The deferred asks table, until the dispatch resumes: dropped unresumed, its keyed asks end there too.
     deferred: Option<Arc<super::dispatch_scope::ProcessRecords>>,
     calls: AskCalls,
@@ -262,8 +264,7 @@ impl Drop for AskHold {
         }
         drop(held);
         if let Some(deferred) = self.deferred.take() {
-            let keys: Vec<String> = self.asks.iter().map(|(key, _)| key.clone()).collect();
-            let ended = super::keyed_rows::end_asks_of_host_keys(&deferred, &keys);
+            let ended = super::keyed_rows::end_asks_of_host_keys(&deferred, &self.row_owners);
             self.calls.close(std::mem::take(&mut self.asks).into_iter().filter(|(key, _)| ended.contains(key)).collect());
         }
     }
@@ -470,8 +471,9 @@ impl crate::kernel::Turn<'_> {
             held.insert(key.clone(), Arc::clone(&asked));
         }
         drop(held);
+        let row_owners = keys.iter().filter_map(|key| crate::resumable::host_call_parts(key).map(|([_, trait_name, _], _)| (key.clone(), self.row_owner(trait_name)))).collect();
         let asks = keys.into_iter().map(|key| { let slot = Arc::new(CallSlot::new(format!("deferred ask {key}"), None)); (key, slot) }).collect();
-        Some(AskHold { held: Arc::clone(&self.session_lives.ask_identities), asks, deferred: Some(Arc::clone(&self.records)), calls: Arc::clone(&self.session_lives.ask_calls) })
+        Some(AskHold { held: Arc::clone(&self.session_lives.ask_identities), asks, row_owners, deferred: Some(Arc::clone(&self.records)), calls: Arc::clone(&self.session_lives.ask_calls) })
     }
 
     /// The context the keyed ask `key` was made in (EXEC-FIELD-3): the step this thread runs, else the parked dispatch

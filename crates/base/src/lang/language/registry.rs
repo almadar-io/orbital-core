@@ -306,6 +306,9 @@ pub struct EmbeddedOperator {
     /// The answer also follows from the viewer's locale and the program's message catalogs.
     #[serde(rename = "readsLocale", default)]
     pub reads_locale: bool,
+    /// Two evaluations inside one dispatch can differ: the operator draws entropy.
+    #[serde(rename = "drawsEntropy", default)]
+    pub draws_entropy: bool,
     /// Input-dependent return-type tag (e.g. `union-of-args`); `None` for
     /// fixed-return operators.
     #[serde(rename = "returnSemantics", default)]

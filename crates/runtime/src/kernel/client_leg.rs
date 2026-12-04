@@ -238,7 +238,7 @@ impl RuntimeKernel {
     /// fold; the fields the host holds alone stay as the session left them. `None` folds the whole row (a stateless host,
     /// whose browser carries all of the state, or a trait the table does not narrow).
     fn browser_held(&self, trait_name: &str, row: &Value) -> Option<Value> {
-        if !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
         let facts = self.browser_facts();
@@ -596,7 +596,7 @@ impl crate::kernel::Turn<'_> {
         let begin = (orbital.to_string(), trait_name.to_string(), entity_id.map(str::to_string), event.to_string(), client_id.map(str::to_string));
         let begun = self.run_entry(move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
         let through = self
-            .dispatch_kernel
+            .settings.dispatch_kernel
             .read()
             .as_ref()
             .filter(|kernel| kernel.trait_name != trait_name && !kernel.mount.iter().any(|name| name == trait_name))
@@ -1721,7 +1721,7 @@ impl crate::kernel::Turn<'_> {
             // for it); a response with no step list is no evidence against the stamp.
             if host_ran
                 && self
-                    .host_fans_out
+                    .settings.host_fans_out
                     .load(std::sync::atomic::Ordering::Relaxed)
             {
                 let mut reached = fanned.split_off(before);

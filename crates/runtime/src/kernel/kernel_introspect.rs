@@ -1189,6 +1189,7 @@ impl RuntimeKernel {
         counted.extend(self.lock_path_reason_tables());
         counted.push(("ownersHeldByParks", self.owner_hold_count()));
         counted.push(("rowChecksSkippedNoShape", self.rows.unchecked.count()));
+        counted.extend(self.refusals.tables());
         counted.push(("viewRecordLogEntries", self.view_records.log_entries()));
         counted.push(("viewRecordLogBytes", usize::try_from(self.view_records.log_bytes()).unwrap_or(usize::MAX)));
         counted.extend(self.load_check_tables());

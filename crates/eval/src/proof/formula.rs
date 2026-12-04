@@ -256,8 +256,9 @@ fn repeats(expr: &SExpression) -> bool {
     match expr {
         SExpression::Array(items) => match items.split_first() {
             Some((SExpression::String(op), args)) => {
-                crate::evaluator::operators::get_operator(op)
-                    .is_some_and(|kind| !kind.draws_entropy())
+                crate::evaluator::operators::get_operator(op).is_some()
+                    && !orbital_core_base::language::registry::try_get_operator(op)
+                        .is_some_and(|declared| declared.draws_entropy)
                     && args.iter().all(repeats)
             }
             _ => false,

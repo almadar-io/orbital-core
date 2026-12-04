@@ -259,3 +259,35 @@ fn control_a_completion_whose_step_effects_run_stays_on_its_success_route() {
     assert_eq!(snapshot.state, "done");
 }
 
+
+fn refused(kernel: &RuntimeKernel, table: &str) -> f64 {
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    tables.as_array().unwrap().iter().find(|t| t["table"] == table).unwrap_or_else(|| panic!("no table {table}: {tables}"))["entries"]
+        .as_f64()
+        .unwrap()
+}
+
+// I8: a refusal at a declared boundary is counted by kind in the kernel's tables, so a corpus run censuses it.
+#[test]
+fn refusal_census_a_misfit_emit_counts_one_emit_payload_refusal() {
+    let kernel = kernel(json!({ "n": "one" }));
+    assert!(kernel.host_turn(None).dispatch("Sender", None, "GO", Value::Null).is_err());
+    assert_eq!(refused(&kernel, "refusedEmitPayloads"), 1.0);
+}
+
+#[test]
+fn refusal_census_a_misfit_entry_payload_counts_one_entry_refusal() {
+    let kernel = kernel(json!({ "n": 1 }));
+    let payload: Value = from_json_value(&json!({ "n": "one" })).unwrap();
+    assert!(kernel.host_turn(None).dispatch("Receiver", None, "RECEIVE", payload).is_err());
+    assert_eq!(refused(&kernel, "refusedEntryPayloads"), 1.0);
+}
+
+#[test]
+fn refusal_census_control_a_fitting_run_counts_no_refusal() {
+    let kernel = kernel(json!({ "n": 1 }));
+    kernel.host_turn(None).dispatch("Sender", None, "GO", Value::Null).unwrap();
+    for table in ["refusedEmitPayloads", "refusedEntryPayloads", "refusedNullFields"] {
+        assert_eq!(refused(&kernel, table), 0.0, "{table}");
+    }
+}

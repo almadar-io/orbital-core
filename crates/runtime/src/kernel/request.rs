@@ -190,7 +190,11 @@ impl crate::kernel::Turn<'_> {
         }
         let payload = self.request_payload(request, request.payload.clone().unwrap_or(Value::Null));
         let entity_id = self.seed_carried_request(request).unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
-        let rejected = |targets: &[(&str, &str)]| self.payload_rejection(targets.iter().copied(), &payload).map(EventResponse::error);
+        let rejected = |targets: &[(&str, &str)]| {
+            let refusal = self.payload_rejection(targets.iter().copied(), &payload)?;
+            self.refusals.note(super::refusals::RefusalKind::EntryPayload);
+            Some(EventResponse::error(refusal))
+        };
         let plan = if caller.input {
             let trait_name = request.target_trait.clone().unwrap_or_default();
             if let Some(rejected) = rejected(&[(trait_name.as_str(), request.event.as_str())]) {

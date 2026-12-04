@@ -186,15 +186,39 @@ impl RowCheck<'_> {
         };
         match answer {
             IoAnswer::Row(Ok(row)) => {
+                let whole = entity_type.and_then(|entity_type| Some((entity_type, self.whole_row(entity_type)?)));
+                let row = match whole.map(|(entity_type, whole)| whole.of(entity_type, &row)) {
+                    Some(Err(misfit)) => return IoAnswer::Row(Err(misfit)),
+                    Some(Ok(Some(whole))) => whole,
+                    _ => row,
+                };
                 let misfit = entity_type.and_then(|entity_type| self.misfit(entity_type, row_id(&row), &row));
                 IoAnswer::Row(misfit.map_or(Ok(row), Err))
             }
-            IoAnswer::Rows(Ok(rows)) => {
+            IoAnswer::Rows(Ok(mut rows)) => {
+                if let Some((entity_type, whole)) = entity_type.and_then(|entity_type| Some((entity_type, self.whole_row(entity_type)?))) {
+                    for row in &mut rows {
+                        match whole.of(entity_type, row) {
+                            Err(misfit) => return IoAnswer::Rows(Err(misfit)),
+                            Ok(Some(whole)) => *row = Arc::new(whole),
+                            Ok(None) => {}
+                        }
+                    }
+                }
                 let misfit = entity_type
                     .and_then(|entity_type| rows.iter().find_map(|row| self.misfit(entity_type, row_id(row), row)));
                 IoAnswer::Rows(misfit.map_or(Ok(rows), Err))
             }
-            IoAnswer::Page(Ok(page)) => {
+            IoAnswer::Page(Ok(mut page)) => {
+                if let Some((entity_type, whole)) = entity_type.and_then(|entity_type| Some((entity_type, self.whole_row(entity_type)?))) {
+                    for row in &mut page.rows {
+                        match whole.of(entity_type, row) {
+                            Err(misfit) => return IoAnswer::Page(Err(misfit)),
+                            Ok(Some(whole)) => *row = whole,
+                            Ok(None) => {}
+                        }
+                    }
+                }
                 let misfit = entity_type
                     .and_then(|entity_type| page.rows.iter().find_map(|row| self.misfit(entity_type, row_id(row), row)));
                 IoAnswer::Page(misfit.map_or(Ok(page), Err))
@@ -218,6 +242,47 @@ impl RowCheck<'_> {
             }
             other => other,
         }
+    }
+}
+
+/// What makes a stored row of one entity whole (EXEC-EVAL-10, G-CROSS-724): the declared defaults of its stored
+/// fields and the fields a create must carry ([`EntityDefinition::required_create_field_names`]).
+struct WholeRow {
+    defaults: Vec<(String, Value)>,
+    required: Vec<String>,
+}
+
+impl WholeRow {
+    /// `row` made whole: a field it lacks reads as its declared default; a required one with no default is a misfit.
+    /// `None` when the row already names every such field.
+    fn of(&self, entity_type: &str, row: &Value) -> Result<Option<Value>, String> {
+        let Value::Object(fields) = row else { return Ok(None) };
+        if let Some(name) = self.required.iter().find(|name| !fields.contains_key(name.as_str())) {
+            return Err(format!(
+                "store row {entity_type} {:?} does not fit its declaration: {entity_type}.{name} is absent and declares no default",
+                row_id(row)
+            ));
+        }
+        let mut filled = None;
+        for (name, default) in self.defaults.iter().filter(|(name, _)| !fields.contains_key(name.as_str())) {
+            filled.get_or_insert_with(|| fields.clone()).insert(name.as_str().into(), default.clone());
+        }
+        Ok(filled.map(Value::Object))
+    }
+}
+
+impl RowCheck<'_> {
+    fn whole_row(&self, entity_type: &str) -> Option<WholeRow> {
+        let definitions = self.definitions.read();
+        let definition = definitions.get(entity_type)?;
+        let defaults: Vec<(String, Value)> = definition
+            .fields
+            .iter()
+            .filter(|f| f.intrinsic != Some(true) && f.derived.is_none())
+            .filter_map(|f| Some((f.name.clone()?, super::field_default(f)?)))
+            .collect();
+        let required = definition.required_create_field_names();
+        (!defaults.is_empty() || !required.is_empty()).then_some(WholeRow { defaults, required })
     }
 }
 

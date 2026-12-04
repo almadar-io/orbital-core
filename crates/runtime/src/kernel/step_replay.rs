@@ -259,25 +259,10 @@ pub struct StepOutcome {
     pub orbital: String,
     pub event: String,
     pub ensures: Vec<PlayedEnsures>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
-    pub collapsed: Option<Vec<StepCollapsed>>,
     /// The step's cost when the ask named `cost: true` (EXEC-COST-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub cost: Option<orbital_core_base::cost::StepCost>,
-}
-
-/// A delivery EXEC-QUEUE-4 skipped as an exact repeat within the step's dispatch: the trait and event it was for and its payload.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StepCollapsed {
-    #[serde(rename = "trait")]
-    pub trait_name: String,
-    pub event: String,
-    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload | null"))]
-    pub payload: serde_json::Value,
 }
 
 /// A keyed ask the host deferred and no event has ended: the operator and arguments as the kernel dispatched them,
@@ -307,6 +292,10 @@ pub struct StepResult {
     pub entity_after: serde_json::Value,
     /// The keyed asks this step recorded that are still open after it; an earlier step's open ask is that step's.
     pub pending_asks: Vec<PendingAsk>,
+    /// What the kernel refused while it played the step, by refusal table (I8).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional, type = "{ [key in string]: number }"))]
+    pub refused: BTreeMap<String, u32>,
 }
 
 /// What `orb execute --steps` prints for a replay that ran, and `program/step { report: "raw" }` answers.
@@ -388,16 +377,6 @@ pub fn outcome_report(
         orbital,
         event: event.to_string(),
         ensures,
-        collapsed: (!r.collapsed.is_empty()).then(|| {
-            r.collapsed
-                .iter()
-                .map(|c| StepCollapsed {
-                    trait_name: c.trait_name.clone(),
-                    event: c.event.clone(),
-                    payload: serde_json::to_value(&*c.payload).unwrap_or(serde_json::Value::Null),
-                })
-                .collect()
-        }),
         cost: r.cost,
     }
 }
@@ -506,8 +485,7 @@ pub fn played_steps(
                     entity_after: step.map_or(serde_json::Value::Null, |s| s.entity_after.clone()),
                     pending_asks: step.map_or_else(Vec::new, |s| s.pending_asks.clone()),
                     outcomes,
-                    collapsed: Some(moved.iter().flat_map(|o| o.collapsed.iter().flatten().cloned()).collect::<Vec<_>>())
-                        .filter(|c| !c.is_empty()),
+                    refused: step.map_or_else(BTreeMap::new, |s| s.refused.clone()),
                     cost: outcome.cost,
                 },
             })
@@ -901,6 +879,7 @@ fn play_step(
     kernel.effect_executor().set_asks_viewer(!scripted.host.is_empty());
     answers.hold(scripted);
     let asks_mark = kernel.deferred_asks_mark();
+    let refusals_mark = kernel.refusals_mark();
     let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
     let outcomes = match refused {
         Some(refusal) => Err(refusal),
@@ -932,7 +911,6 @@ fn play_step(
                 orbital,
                 event: event.to_string(),
                 ensures: Vec::new(),
-                collapsed: None,
                 cost: None,
             });
             return Ok(StepResult {
@@ -941,6 +919,7 @@ fn play_step(
                 entities: serde_json::Map::new(),
                 entity_after: serde_json::to_value(snapshot.entity).unwrap_or(serde_json::Value::Null),
                 pending_asks: kernel.pending_asks_since(asks_mark),
+                refused: kernel.refused_since(refusals_mark),
             });
         }
     };
@@ -985,6 +964,7 @@ fn play_step(
         entities,
         entity_after,
         pending_asks,
+        refused: kernel.refused_since(refusals_mark),
     })
 }
 
@@ -1235,6 +1215,25 @@ mod tests {
 
     fn first_outcome(report: &serde_json::Value) -> serde_json::Value {
         report["steps"][0]["outcomes"][0].clone()
+    }
+
+    const EMITS: &str = r#"{"name":"EmitApp","typeContractVersion":1,"orbitals":[{"name":"Emits","entity":{"name":"Row","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Sender","linkedEntity":"Row","emits":[{"event":"DONE","payloadSchema":[{"name":"n","type":"number"}]}],"stateMachine":{"states":[{"name":"idle","isInitial":true}],"events":[{"key":"MISFIT","name":"Misfit"},{"key":"FIT","name":"Fit"}],"transitions":[
+        {"from":"idle","to":"idle","event":"MISFIT","effects":[["emit","DONE",{"n":"one"}]]},
+        {"from":"idle","to":"idle","event":"FIT","effects":[["emit","DONE",{"n":1}]]}
+    ]}}]}]}"#;
+
+    // I8: a replayed step reports what the kernel refused while it played it, so the goldens runner can census it.
+    #[test]
+    fn refusal_census_a_replayed_step_reports_the_emit_payload_it_refused() {
+        let report = play_on(EMITS, serde_json::json!([{ "trait": "Sender", "event": "MISFIT" }])).unwrap();
+        assert_eq!(report["steps"][0]["refused"], serde_json::json!({ "refusedEmitPayloads": 1 }), "{report}");
+    }
+
+    #[test]
+    fn refusal_census_control_a_replayed_step_that_refused_nothing_reports_no_refusal() {
+        let report = play_on(EMITS, serde_json::json!([{ "trait": "Sender", "event": "FIT" }, { "trait": "Sender", "event": "MISFIT" }])).unwrap();
+        assert!(report["steps"][0].get("refused").is_none(), "{report}");
+        assert_eq!(report["steps"][1]["refused"], serde_json::json!({ "refusedEmitPayloads": 1 }), "only the step that refused: {report}");
     }
 
     #[test]
@@ -1799,7 +1798,6 @@ mod tests {
         assert!(fired.transition_fired);
         assert_eq!(fired.state.after.as_deref(), Some("INSERT"));
         assert_eq!(fired.outcomes.len(), 1);
-        assert!(fired.collapsed.is_none(), "control: no repeat, nothing collapsed");
         assert_eq!(fired.entity_after["count"], serde_json::json!(1.0));
         assert_eq!(played[0].orbital, "Editor");
         assert_eq!(played[0].seeds.now, Some(5.0));

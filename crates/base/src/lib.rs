@@ -107,6 +107,8 @@ pub mod route;
 pub mod effect_row;
 #[path = "contract/emit_contract.rs"]
 pub mod emit_contract;
+#[path = "contract/refusals.rs"]
+pub mod refusals;
 #[path = "contract/persist_batch.rs"]
 pub mod persist_batch;
 #[path = "contract/runs_on.rs"]

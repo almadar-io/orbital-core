@@ -772,10 +772,8 @@ fn dispatch_served(
     event: &str,
     payload: Value,
 ) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
-    for kernel in guest.program_kernels() {
-        kernel.take_key_refusal();
-    }
     let turn = guest.host_turn(viewer);
+    turn.take_key_refusal();
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
         Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
@@ -789,7 +787,7 @@ fn dispatch_served(
     };
     ran.map_err(|e| AgentPortFailure {
         error: format!("program/dispatch: {e}"),
-        errors: guest.program_kernels().into_iter().find_map(|kernel| kernel.take_key_refusal()).into_iter().collect(),
+        errors: guest.host_turn(viewer).take_key_refusal().into_iter().collect(),
     })
 }
 
@@ -1993,7 +1991,7 @@ impl crate::kernel::Turn<'_> {
         let opener_session = self.thread_session().map(|session| session.to_string());
         let guests = Arc::clone(&self.guests);
         let lives = Arc::clone(&self.session_lives);
-        let settler = self.memory_settler.read().clone();
+        let settler = self.settings.memory_settler.read().clone();
         let finish = move |mut schema: OrbitalSchema,
                            carried: Option<std::collections::HashMap<String, OrbitalSchema>>,
                            lazy_behavior: Option<String>|
@@ -2943,10 +2941,10 @@ impl crate::kernel::Turn<'_> {
                 None if session.served.is_some() => dispatch_served(guest, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone())?,
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
                 None => {
-                    guest.take_key_refusal();
+                    turn.take_key_refusal();
                     turn.dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
                         error: format!("program/dispatch: {e}"),
-                        errors: guest.take_key_refusal().into_iter().collect(),
+                        errors: turn.take_key_refusal().into_iter().collect(),
                     })?
                 }
             };

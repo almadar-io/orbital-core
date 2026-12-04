@@ -396,6 +396,7 @@ impl crate::kernel::Turn<'_> {
                 if evaluated_value.is_null() {
                     if let Some(refusal) = self.null_refused_by(field_name) {
                         tracing::error!(site = %self.effect_site(), path = %path, error = %refusal, "kernel: set refused");
+                        self.refusals.note(crate::kernel::refusals::RefusalKind::NullField);
                         effect_results.push(EffectResult::failed(effect.clone(), &refusal));
                         return Ok(());
                     }

@@ -559,6 +559,7 @@ impl crate::kernel::Turn<'_> {
                     Err(fault) => return Err(fault),
                 };
                 if let Some(refusal) = self.emit_rejection(scope, result.as_ref()) {
+                    self.refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
                     return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
                 }
                 visited.record(visit);
@@ -1137,6 +1138,7 @@ impl crate::kernel::Turn<'_> {
             Err(fault) => return Err(UnitFailed { fault, requeue: None }),
         };
         if let Some(refusal) = self.emit_rejection(&item.trait_name, result.as_ref()) {
+            self.refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
             return Err(UnitFailed { fault: Fault::Kernel(KernelError::PayloadInvalid(refusal)), requeue: None });
         }
         let mut postponed = None;

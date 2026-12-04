@@ -1183,13 +1183,13 @@ fn restating_a_term_the_transition_did_not_set_keeps_its_verdict() {
 }
 
 #[test]
-fn only_entropy_operators_are_marked_as_drawing_it() {
-    use crate::evaluator::operators::get_operator;
+fn only_entropy_operators_are_marked_as_drawing_it_in_the_operator_table() {
+    use orbital_core_base::language::registry::try_get_operator;
     for name in ["prob/flip", "prob/seed", "prob/posterior", "math/random", "math/randomInt", "array/shuffle"] {
-        assert!(get_operator(name).expect(name).draws_entropy(), "{name}");
+        assert!(try_get_operator(name).expect(name).draws_entropy, "{name}");
     }
     for name in ["time/add", "time/now", "+", "if", "math/abs", "array/sort"] {
-        assert!(!get_operator(name).expect(name).draws_entropy(), "{name}");
+        assert!(!try_get_operator(name).expect(name).draws_entropy, "{name}");
     }
 }
 

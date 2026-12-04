@@ -27,25 +27,10 @@ pub struct TraceTransition {
     pub guard_results: Vec<TraceGuard>,
     pub effects: Vec<TraceEffect>,
     pub emits: Vec<TraceEmit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
-    pub collapsed: Option<Vec<TraceCollapsed>>,
     pub failure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub cost: Option<orbital_core_base::cost::StepCost>,
-}
-
-/// A delivery EXEC-QUEUE-4 skipped as an exact repeat within the dispatch: the trait and event it was for and its payload.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TraceCollapsed {
-    #[serde(rename = "trait")]
-    pub trait_name: String,
-    pub event: String,
-    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue"))]
-    pub payload: serde_json::Value,
 }
 
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
@@ -158,17 +143,6 @@ pub fn transition_of(
                 _ => None,
             })
             .collect(),
-        collapsed: (!result.collapsed.is_empty()).then(|| {
-            result
-                .collapsed
-                .iter()
-                .map(|c| TraceCollapsed {
-                    trait_name: c.trait_name.clone(),
-                    event: c.event.clone(),
-                    payload: serde_json::to_value(&*c.payload).unwrap_or(serde_json::Value::Null),
-                })
-                .collect()
-        }),
         failure: result.failure.clone(),
         cost: result.cost,
     }

@@ -169,7 +169,7 @@ impl RuntimeKernel {
         self.registry.row_shapes.write().clear();
         schema.bind_unlinked_traits_to_host_entity();
         if let Some(kernel) = &schema.dispatch_kernel {
-            *self.dispatch_kernel.write() = Some(kernel.clone());
+            *self.settings.dispatch_kernel.write() = Some(kernel.clone());
         }
         if let Some(declared) = &schema.egress {
             let mut egress = self.grants.egress.write();
@@ -634,17 +634,17 @@ impl RuntimeKernel {
             fork.tls = self.tls.clone();
         }
         fork.view_records.keep_none();
-        fork.host_fans_out.store(
-            self.host_fans_out.load(std::sync::atomic::Ordering::SeqCst),
+        fork.settings.host_fans_out.store(
+            self.settings.host_fans_out.load(std::sync::atomic::Ordering::SeqCst),
             std::sync::atomic::Ordering::SeqCst,
         );
-        fork.record_entity_after.store(
-            self.record_entity_after
+        fork.settings.record_entity_after.store(
+            self.settings.record_entity_after
                 .load(std::sync::atomic::Ordering::SeqCst),
             std::sync::atomic::Ordering::SeqCst,
         );
-        fork.hop_effects.store(
-            self.hop_effects.load(std::sync::atomic::Ordering::SeqCst),
+        fork.settings.hop_effects.store(
+            self.settings.hop_effects.load(std::sync::atomic::Ordering::SeqCst),
             std::sync::atomic::Ordering::SeqCst,
         );
         *fork.registry.schemas.write() = self.registry.schemas.read().clone();
@@ -772,8 +772,13 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
+    /// Whether a route mount's `$MOUNT` work is running for this turn's session: nothing is held then (EXEC-SEED-7).
+    pub(super) fn mount_announcing(&self) -> bool {
+        self.session_key().is_some_and(|session| self.records.read(&session, |record| record.mount.announcing > 0).unwrap_or(false))
+    }
+
     pub(super) fn mount_holds(&self, item: &CascadeItem) -> bool {
-        !self.mount.read().announcing
+        !self.mount_announcing()
             && !orbital_core_base::events::is_bus_excluded_event(&item.event)
             && self.session_key().is_some_and(|session| self.records.mount_awaits(&session, &item.trait_name))
     }

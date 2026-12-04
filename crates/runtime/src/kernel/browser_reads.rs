@@ -79,7 +79,7 @@ impl RuntimeKernel {
     /// `delta` narrowed to what the browser reads (EXEC-DIST-8), but a stateless host's unversioned delta, which is the
     /// state its browser carries back.
     pub(super) fn browser_frames(&self, delta: &mut FrameDelta) {
-        if delta.session.is_none() && !self.stateful.load(std::sync::atomic::Ordering::SeqCst) {
+        if delta.session.is_none() && !self.settings.stateful.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let facts = self.browser_facts();

@@ -7,15 +7,16 @@ use orbital_core_base::envelope::DELIVERY_REJECTED;
 use std::collections::BTreeMap;
 
 /// End the deferred asks `host_keys` name, each in the process that holds the trait and row its key carries: the asks of a
-/// dispatch dropped while parked, which no completion answers. The host keys whose ask ended are returned.
-pub(super) fn end_asks_of_host_keys(records: &dispatch_scope::ProcessRecords, host_keys: &[String]) -> Vec<String> {
+/// dispatch dropped while parked, which no completion answers. Each host key comes with its trait's row owner, read when the
+/// ask was held. The host keys whose ask ended are returned.
+pub(super) fn end_asks_of_host_keys(records: &dispatch_scope::ProcessRecords, host_keys: &[(String, String)]) -> Vec<String> {
     let mut ended = Vec::new();
-    for host_key in host_keys {
+    for (host_key, row_owner) in host_keys {
         let Some(([session, trait_name, row], key)) = crate::resumable::host_call_parts(host_key) else { continue };
         // A host key names the singleton frame as the empty row; the table keeps it under its reserved key.
         let row = if row.is_empty() { RUNTIME_SINGLETON } else { row };
         let Ok(owner) = SessionKey::from_record(session) else { continue };
-        if records.end_ask_of_host_key(&owner, trait_name, row, key) {
+        if records.end_ask_of_host_key(&owner, trait_name, row, row_owner, key) {
             ended.push(host_key.clone());
         }
     }
@@ -742,6 +743,22 @@ mod session_end_tests {
         .unwrap();
         kernel.register_schema(schema).unwrap();
         kernel
+    }
+
+    #[test]
+    fn w14_a_refused_keyed_delivery_is_taken_only_by_the_session_it_was_refused_in() {
+        let kernel = rows_kernel();
+        kernel.host_turn(Some("ana")).key_refusal("A", "GOT");
+        assert!(kernel.host_turn(Some("ben")).take_key_refusal().is_none(), "ben took the refusal ana's dispatch made");
+        assert!(kernel.host_turn(Some("ana")).take_key_refusal().is_some(), "ana's refusal is hers to take");
+    }
+
+    #[test]
+    fn w14_control_a_refused_keyed_delivery_is_taken_once() {
+        let kernel = rows_kernel();
+        kernel.host_turn(Some("ana")).key_refusal("A", "GOT");
+        assert!(kernel.host_turn(Some("ana")).take_key_refusal().is_some());
+        assert!(kernel.host_turn(Some("ana")).take_key_refusal().is_none());
     }
 
     #[test]
