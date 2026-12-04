@@ -69,7 +69,7 @@ pub use io_port::{AnswerNow, DirectOs, NowFn};
 pub(crate) use io_port_calls::DeliverAsk;
 pub(crate) use ledger::{
     number_requests, Asks, EnsureIndexes, Exchange, StepEnd, StepHandle, StoreAsk, AWAITING_HOST,
-    NO_EMBED_HOST, NO_PAGE_FACTS_HOST, NO_PROMPT_HOST, NO_TAB_HOST,
+    NO_EMBED_HOST, NO_PAGE_FACTS_HOST, NO_PROMPT_HOST, NO_TAB_HOST, Scratch,
 };
 
 #[cfg(test)]

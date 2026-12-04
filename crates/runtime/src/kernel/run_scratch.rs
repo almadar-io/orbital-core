@@ -13,6 +13,8 @@ pub(crate) struct RunScratch {
     /// The answerer a drive on this thread installed for its asks ([`crate::resumable::IoPort::answer_now`]), held on the
     /// thread's entry scratch so two drives on one kernel never answer each other's asks.
     pub(crate) answerer: orbital_core_base::sync::Mutex<Option<crate::resumable::NowCall>>,
+    /// The call facts of the asks this thread makes outside any step, on its entry scratch for the same reason.
+    pub(crate) outside: crate::resumable::Scratch,
     /// Where an introspected run is stepping (`kernel/step`).
     pub(super) position: RwLock<super::kernel_introspect::Position>,
     /// Keyed rows this run settled whose quiet check is pending.

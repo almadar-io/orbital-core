@@ -99,6 +99,23 @@ pub struct AnswerNow<'a> {
     slot: NowSlot,
 }
 
+/// The call facts an ask is stamped with: its step's, else, outside any step, the asking thread's on a kernel's port
+/// (P-058 W14), else the port's own.
+pub(super) enum ScratchRef<'a> {
+    Step(&'a Scratch),
+    Thread(Arc<crate::kernel::run_scratch::RunScratch>),
+}
+
+impl std::ops::Deref for ScratchRef<'_> {
+    type Target = Scratch;
+    fn deref(&self) -> &Scratch {
+        match self {
+            ScratchRef::Step(scratch) => scratch,
+            ScratchRef::Thread(run) => &run.outside,
+        }
+    }
+}
+
 /// Where a port keeps its installed answerer: per thread for a kernel's port, so a drive's answerer answers only the asks
 /// of the thread that drives (P-058 W14); on the port itself for a port outside any kernel.
 enum NowSlot {
@@ -192,10 +209,11 @@ impl IoPort {
     }
 
     /// The call facts of the step this view asks for, or of an ask outside any step.
-    pub(super) fn scratch(&self) -> &Scratch {
-        match &self.step {
-            Some(step) => &step.0.scratch,
-            None => &self.shared.outside,
+    pub(super) fn scratch(&self) -> ScratchRef<'_> {
+        match (&self.step, &self.call_scope) {
+            (Some(step), _) => ScratchRef::Step(&step.0.scratch),
+            (None, Some(scope)) => ScratchRef::Thread(scope.scratches.entry()),
+            (None, None) => ScratchRef::Step(&self.shared.outside),
         }
     }
 

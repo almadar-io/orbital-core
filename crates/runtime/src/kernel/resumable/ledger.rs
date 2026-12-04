@@ -143,7 +143,7 @@ pub(super) struct StepLedger {
 /// The call facts one step stamps on the asks it makes: the call site, how the host settled the last call, the call the host
 /// deferred and the key of the substrate op being run.
 #[derive(Default)]
-pub(super) struct Scratch {
+pub(crate) struct Scratch {
     pub(super) site: Mutex<Option<CallSite>>,
     pub(super) verdict: Mutex<Option<CallVerdict>>,
     pub(super) deferred_call: Mutex<Option<DeferredCall>>,
