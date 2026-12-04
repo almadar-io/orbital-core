@@ -554,6 +554,7 @@ impl OwnerMessage {
             OwnerMessage::Continue(turn) => keyed("continue", &turn.what),
             OwnerMessage::EndSession { session, .. } => keyed("end-session", session),
             OwnerMessage::Dispatch(message) => match &message.dispatch.named {
+                Some((trait_name, _)) if message.dispatch.tick.is_some() => named("due-tick", trait_name, None, message.dispatch.tick.as_deref()),
                 Some((trait_name, event)) => named("dispatch", trait_name, Some(event), None),
                 None => super::process::RecordedEntry {
                     route: message.dispatch.route.clone(),
@@ -566,8 +567,8 @@ impl OwnerMessage {
         }
     }
 
-    /// The session whose state this message steps (EXEC-DIST-9): a message of an ended session is dropped unrun, and
-    /// whoever waits on it hears `Down::Ended`. A host's answer's route runs whole whatever became of its session, so
+    /// The session whose state this message steps (EXEC-DIST-9): a message of an ended session is dropped unrun; a host
+    /// waiting on a viewer's dispatch hears `SESSION_ENDED` (EXEC-DIST-19), any other waiter `Down::Ended`. A host's answer's route runs whole whatever became of its session, so
     /// a completion and its rest name none. A viewer's dispatch still queued when its session's end is asked is dropped
     /// with the rest of the session's queue (owner 2026-12-01); a mount revives the session when it is admitted, before it
     /// is sent.
@@ -1583,6 +1584,9 @@ impl OwnerPool {
                 self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             (Unrun::Refused, _, OwnerMessage::Completion(completion)) => self.refuse_call_of(&completion.key),
+            (Unrun::SessionEnded, ProcessId::Session(session), OwnerMessage::Dispatch(message)) => {
+                message.reply.send(Err(crate::resumable::DispatchError::Kernel(super::KernelError::SessionEnded { session: session.clone() })))
+            }
             (Unrun::SessionEnded, _, OwnerMessage::Continue(turn)) => match kernel {
                 Some(kernel) => kernel.program_turn().end_abandoned(*turn),
                 None => drop(turn),

@@ -34,6 +34,8 @@ pub struct ViewerDispatch {
     pub(crate) route: Option<String>,
     /// Whether it is that mount's announce of the route's `$MOUNT`, recorded as that event; else its seeds.
     pub(crate) announces: bool,
+    /// The tick it fires, when it is a due tick a host's own pass runs: recorded as the timer's due tick is.
+    pub(crate) tick: Option<String>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
@@ -43,12 +45,19 @@ impl ViewerDispatch {
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, _ticket }
+        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, tick: None, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.
     pub fn naming(mut self, trait_name: &str, event: &str) -> Self {
         self.named = Some((trait_name.to_string(), event.to_string()));
+        self
+    }
+
+    /// This dispatch as `trait_name`'s due `tick`, fired by a host's own tick pass.
+    pub fn ticking(mut self, trait_name: &str, tick: &str) -> Self {
+        self.named = Some((trait_name.to_string(), orbital_core_base::bus_event::tick_event_key(tick)));
+        self.tick = Some(tick.to_string());
         self
     }
 

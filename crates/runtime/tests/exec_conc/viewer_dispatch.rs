@@ -485,3 +485,42 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
     );
 }
 
+
+/// `a` mounts `/home` and opens its live stream; with `end`, the stream drops and its session ends. Then `a`'s dispatch is
+/// sent as a host sends it: the `(code, status)` it is refused with, or none when it ran.
+fn refusal_after_the_session(end: bool) -> Option<(&'static str, u16)> {
+    let served = served(viewer_program_with(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Chain" }] }])));
+    let mount = orbital_core_runtime::kernel::viewer_dispatch::RouteMount { route: Some("/home".to_string()), crumb: None, seeds: Vec::new(), entity_id: None, payload: Value::Null };
+    {
+        let viewer = served.kernel.host_turn(Some("a"));
+        served.kernel.post_route_mount(&viewer, mount, Some("a".to_string()), None, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().expect("the mount runs");
+    }
+    let stream = served.kernel.open_live_stream("a", None).expect("a opens its live stream");
+    if end {
+        drop(stream);
+        until("a's session ended", || served.kernel.session_ended("a"));
+    }
+    let kernel = Arc::clone(&served.kernel);
+    let answer = std::thread::spawn(move || {
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(|turn| turn.start_dispatch("Chain", None, "SECOND", Value::Null, None, None));
+        let reply = kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, None, start).naming("Chain", "SECOND")).ok().expect("sent to a's owner");
+        reply.wait().err().map(|error| {
+            let refusal = error.refusal();
+            (refusal.code, refusal.status)
+        })
+    });
+    answer.join().unwrap()
+}
+
+// EXEC-DIST-19, EXEC-CALL-1: a host's dispatch for a session that ended is refused SESSION_ENDED 409 on the threaded
+// host as on the embedded one, not dropped as a dispatch that ended (found by the W19 host twin).
+#[test]
+fn a_dispatch_sent_for_an_ended_session_is_refused_session_ended() {
+    assert_eq!(refusal_after_the_session(true), Some(("SESSION_ENDED", 409)));
+}
+
+// Control: the same dispatch while the session lives runs.
+#[test]
+fn control_a_dispatch_sent_for_a_live_session_runs() {
+    assert_eq!(refusal_after_the_session(false), None);
+}

@@ -144,6 +144,10 @@ pub enum KernelError {
     /// A call or a message ended with a named end (EXEC-CALL-1): its class travels, never its text alone.
     #[error("{0}")]
     Down(call::Down),
+
+    /// A message for a session that ended (EXEC-DIST-19): refused as a request to it is.
+    #[error("session {session} ended")]
+    SessionEnded { session: String },
 }
 
 impl KernelError {
@@ -166,6 +170,7 @@ impl KernelError {
             KernelError::SelfWait(_) => Refusal::DISPATCH_NO_REPLY,
             KernelError::ProcessBusy { .. } => Refusal::DISPATCH_REFUSED,
             KernelError::Down(down) => down.refusal(),
+            KernelError::SessionEnded { .. } => Refusal::SESSION_ENDED,
         }
     }
 
@@ -177,6 +182,7 @@ impl KernelError {
             KernelError::PayloadInvalid(_) | KernelError::InvalidResponse(_) => FailureKind::Invalid,
             KernelError::LazyLoad { .. } | KernelError::ProcessBusy { .. } => FailureKind::Unavailable,
             KernelError::Down(down) => down.failure(),
+            KernelError::SessionEnded { .. } => FailureKind::Ended,
             KernelError::Internal(_)
             | KernelError::UnresolvedProgram { .. }
             | KernelError::LanguageData(_)
