@@ -201,6 +201,12 @@ impl RuntimeKernel {
         facts.steps.contains(&key) || facts.inputs.contains(&key)
     }
 
+    /// The refusal of a client's request for `event` to `trait_name`, or none when a client may send it (G-CROSS-959).
+    /// One check for the client channel and for a `program/step` request played as a client.
+    pub(crate) fn client_refusal(&self, trait_name: &str, event: &str) -> Option<EventResponse> {
+        (!self.client_can_send(trait_name, event)).then(|| EventResponse::not_client_sendable(trait_name, event))
+    }
+
     /// The events named by a pattern prop anywhere in a transition's or tick's effects.
     fn build_pattern_events(&self) -> HashSet<String> {
         let mut out = HashSet::new();

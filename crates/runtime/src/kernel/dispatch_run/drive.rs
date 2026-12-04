@@ -3,6 +3,12 @@
 use super::*;
 use crate::kernel::owners::ChildWait;
 
+/// A host's entry as [`crate::kernel::Turn::post_entry`] left it: sent to the program's mailbox, or run where it is.
+pub(in crate::kernel) enum Entry {
+    Sent { reply: crate::kernel::viewer_dispatch::ViewerReply, program: Arc<RuntimeKernel>, here: bool },
+    Ran(Result<DispatchOutcomes, KernelError>),
+}
+
 impl RuntimeKernel {
     /// The kernel a host's entry is sent to: this one when it is behind the `Arc` of [`RuntimeKernel::shared`] and no host
     /// drives it.
@@ -33,7 +39,7 @@ impl RuntimeKernel {
         crate::resumable::drive_blocking(self, started, &|request| self.io.answer_here(request)).map_err(Self::kernel_error)
     }
 
-    fn kernel_error(error: DispatchError) -> KernelError {
+    pub(in crate::kernel) fn kernel_error(error: DispatchError) -> KernelError {
         error.into_kernel()
     }
 
@@ -266,11 +272,24 @@ impl crate::kernel::Turn<'_> {
         &self,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
+        match self.post_entry(start) {
+            Entry::Sent { reply, program, here: true } => program.await_entry(reply).map_err(RuntimeKernel::kernel_error),
+            Entry::Sent { reply, program, here: false } => program.await_served_entry(reply).map_err(RuntimeKernel::kernel_error),
+            Entry::Ran(ran) => ran,
+        }
+    }
+
+    /// Send the dispatch `start` begins to the program's mailbox as [`Self::run_here`] does, without waiting for it: the
+    /// sent reply, or the result of an entry that runs where it is.
+    pub(in crate::kernel) fn post_entry(
+        &self,
+        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Entry {
         let (program, here) = match self.entry_program() {
             Some(program) => (program, true),
             None => match self.host_served_program() {
                 Some(program) => (program, false),
-                None => return self.run_nested(self.nested_run()?, || start(self)),
+                None => return Entry::Ran(self.nested_run().and_then(|run| self.run_nested(run, || start(self)))),
             },
         };
         let sent: crate::kernel::viewer_dispatch::DispatchStart = {
@@ -283,11 +302,10 @@ impl crate::kernel::Turn<'_> {
             })
         };
         match self.on(&program).send_guest_dispatch(crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, None, sent), false) {
-            Ok(reply) if here => program.await_entry(reply).map_err(RuntimeKernel::kernel_error),
-            Ok(reply) => program.await_served_entry(reply).map_err(RuntimeKernel::kernel_error),
+            Ok(reply) => Entry::Sent { reply, program, here },
             Err(dispatch) => {
                 let start = dispatch.into_start();
-                self.run_nested(self.nested_run()?, || start(self))
+                Entry::Ran(self.nested_run().and_then(|run| self.run_nested(run, || start(self))))
             }
         }
     }

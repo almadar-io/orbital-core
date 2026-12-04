@@ -8,7 +8,10 @@ use std::prelude::v1::*;
 use super::server::{EmbeddedServer, ServerProgress, ServerRefusal};
 use crate::effects::response::{EventRequest, EventResponse, RunTick};
 use crate::kernel::request::RequestCaller;
-use crate::resumable::{IoReply, PendingRequest};
+use crate::resumable::{CallSite, IoReply, PendingRequest};
+use orbital_core_base::os::OsError;
+use orbital_core_base::protocols::ProtocolSide;
+use orbital_core_base::value::Value;
 use orbital_core_base::bus_event::tick_event_key;
 use orbital_core_base::sync::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -16,7 +19,12 @@ use std::collections::{HashMap, VecDeque};
 /// A message a host posts to the kernel.
 pub enum PortIn {
     Request { orbital: String, request: Box<EventRequest>, caller: RequestCaller },
+    /// The host started on `side` (EXEC-ENDPOINT-3): the kernel runs its boot mounts on the frame `entity_id`.
+    Boot { side: ProtocolSide, entity_id: Option<String> },
     Answer { flight: u64, replies: Vec<IoReply> },
+    /// A keyed ask the host answered deferred has its outcome (EXEC-QUEUE-10): the kernel starts the event its call
+    /// site's route fires.
+    Completion { site: CallSite, key: String, outcome: Result<Value, OsError> },
     /// The instant the last [`PortOut::NextWake`] named has come.
     Wake,
     StreamOpened { client: String },
@@ -28,6 +36,10 @@ pub enum PortIn {
 pub enum Origin {
     Request,
     Tick { orbital: String, trait_name: String, tick: String },
+    /// A boot mount batch of `orbital`.
+    Boot { orbital: String },
+    /// The completion of the keyed ask `key`.
+    Completion { key: String },
 }
 
 /// What the kernel hands its host.
@@ -77,6 +89,26 @@ impl HostPort {
                 let ticket = self.tickets.lock().mint();
                 let progress = self.server.start_as(&orbital, *request, caller);
                 self.settle(ticket, Origin::Request, progress);
+                ticket
+            }
+            PortIn::Boot { side, entity_id } => {
+                let boot = self.tickets.lock().mint();
+                for (orbital, request) in self.server.boot_requests(side, entity_id.as_deref()) {
+                    let ticket = self.tickets.lock().mint();
+                    let progress = self.server.start(&orbital, request);
+                    self.settle(ticket, Origin::Boot { orbital }, progress);
+                }
+                boot
+            }
+            PortIn::Completion { site, key, outcome } => {
+                let ticket = self.tickets.lock().mint();
+                match self.server.completion_request(super::server::CompletionWire::Os { site: (&site).into(), key: key.clone(), outcome: outcome.into() }) {
+                    Some((orbital, request)) => {
+                        let progress = self.server.start(&orbital, request);
+                        self.settle(ticket, Origin::Completion { key }, progress);
+                    }
+                    None => tracing::debug!(key = %key, trait_name = %site.trait_name, "a completion whose call site routes no event for its outcome"),
+                }
                 ticket
             }
             PortIn::Answer { flight, replies } => {

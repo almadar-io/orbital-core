@@ -225,7 +225,7 @@ impl<'a> Walk<'a> {
 
     fn entity(&mut self, def: &'a EntityDefinition) {
         self.within(Seg::Key(def.name.as_str()), |walk| {
-            if let Err(error) = super::row_intake::entity_struct(def) {
+            if let Err(error) = orbital_core_base::ir::types::entity_row_type(def) {
                 walk.find_on(
                     ROW_SHAPE,
                     Some(def.name.clone()),

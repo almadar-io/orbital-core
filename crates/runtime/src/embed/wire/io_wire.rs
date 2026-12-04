@@ -187,6 +187,16 @@ pub enum IoRequestWire {
     CredentialModeWrite { mode: String },
 }
 
+impl IoRequestWire {
+    /// The call site of an ask that has one (`call-service`, substrate, `os/`).
+    pub fn site_mut(&mut self) -> Option<&mut CallSiteWire> {
+        match self {
+            IoRequestWire::CallService { site, .. } | IoRequestWire::Substrate { site, .. } | IoRequestWire::Os { site, .. } => site.as_mut(),
+            _ => None,
+        }
+    }
+}
+
 /// A `credential-connect` ask on the wire: the code and verifier travel as plain text to the host that exchanges them.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

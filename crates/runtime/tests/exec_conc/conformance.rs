@@ -310,6 +310,76 @@ mod host_port {
         let out = drain(&port);
         assert!(matches!(out.as_slice(), [PortOut::Reply { ticket, result: Ok(_), .. }, PortOut::NextWake { in_ms: None }] if *ticket == touch), "{out:?}");
     }
+
+    fn booted_schema() -> orbital_core_base::schema::types::OrbitalSchema {
+        orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "device", "typeContractVersion": 1,
+            "orbitals": [
+                { "name": "Main", "entity": { "name": "Line", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [{ "name": "Waiter", "linkedEntity": "Line",
+                    "stateMachine": { "states": [{ "name": "off", "isInitial": true }, { "name": "on" }, { "name": "fired" }],
+                      "events": [{ "key": "INIT", "name": "INIT" }, { "key": "FIRED", "name": "FIRED" }],
+                      "transitions": [{ "from": "off", "to": "on", "event": "INIT" }, { "from": "on", "to": "fired", "event": "FIRED" }] } }],
+                  "pages": [{ "name": "Device", "path": "", "protocol": "boot", "traits": [{ "ref": "Waiter" }] }] },
+                { "name": "Side", "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [{ "name": "Other", "linkedEntity": "Note",
+                    "stateMachine": { "states": [{ "name": "off", "isInitial": true }, { "name": "on" }], "events": [{ "key": "INIT", "name": "INIT" }],
+                      "transitions": [{ "from": "off", "to": "on", "event": "INIT" }] } }],
+                  "pages": [{ "name": "Aside", "path": "", "protocol": "boot", "traits": [{ "ref": "Other" }] }] }
+            ]
+        }))
+        .unwrap()
+    }
+
+    // P-058 step 11 W13: a host's start is one post; the kernel mounts its boot traits, one batch per owning orbital, and
+    // the host groups nothing.
+    #[test]
+    fn a_boot_posted_on_the_port_mounts_every_boot_trait_one_batch_per_orbital() {
+        let port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
+        let booted: Vec<String> = drain(&port)
+            .into_iter()
+            .filter_map(|out| match out {
+                PortOut::Reply { origin: Origin::Boot { orbital }, result: Ok(_), .. } => Some(orbital),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(booted, ["Main", "Side"]);
+        assert_eq!((port.server().get_state("Waiter", None), port.server().get_state("Other", None)), ("on".to_string(), "on".to_string()));
+    }
+
+    // P-058 step 11 W13: a deferred keyed ask's outcome is posted as it is; the kernel starts the event its site routes.
+    #[test]
+    fn a_completion_posted_on_the_port_starts_the_event_its_call_site_routes() {
+        use orbital_core_runtime::resumable::{CallRoutes, CallSite};
+        let port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
+        drain(&port);
+        let site = CallSite {
+            orbital: None,
+            trait_name: "Waiter".to_string(),
+            follow_on: false,
+            entity_id: orbital_core_runtime::process_result::RUNTIME_SINGLETON.to_string(),
+            emit: CallRoutes { success: Some("FIRED".to_string()), ..CallRoutes::default() },
+        };
+        port.post(PortIn::Completion { site, key: "irq".to_string(), outcome: Ok(orbital_core_base::value::Value::Null) }, 0);
+        let out = drain(&port);
+        assert!(out.iter().any(|out| matches!(out, PortOut::Reply { origin: Origin::Completion { key }, result: Ok(_), .. } if key == "irq")), "{out:?}");
+        assert_eq!(port.server().get_state("Waiter", None), "fired");
+    }
+
+    // Control: an outcome its site routes no event for starts nothing and replies nothing.
+    #[test]
+    fn control_a_completion_whose_site_routes_no_event_for_its_outcome_starts_nothing() {
+        use orbital_core_runtime::resumable::{CallRoutes, CallSite};
+        let port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
+        drain(&port);
+        let site = CallSite { orbital: None, trait_name: "Waiter".to_string(), follow_on: false, entity_id: orbital_core_runtime::process_result::RUNTIME_SINGLETON.to_string(), emit: CallRoutes::default() };
+        port.post(PortIn::Completion { site, key: "irq".to_string(), outcome: Ok(orbital_core_base::value::Value::Null) }, 0);
+        assert!(matches!(drain(&port).as_slice(), [PortOut::NextWake { .. }]));
+        assert_eq!(port.server().get_state("Waiter", None), "on");
+    }
 }
 
 mod client_fold_order {

@@ -69,14 +69,21 @@ pub struct ShapeField {
     pub open: bool,
     /// The producer always sets this field; a consumer may read it as present.
     pub required: bool,
+    /// The producer may leave this field out; a consumer declaring it `!` is refused the delivery that lacks it. A
+    /// field neither `required` nor `omittable` states nothing about its presence.
+    pub omittable: bool,
 }
 
 const fn field(name: &'static str, field_type: &'static str) -> ShapeField {
-    ShapeField { name, field_type, fields: &[], open: false, required: false }
+    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: false }
 }
 
 const fn required_field(name: &'static str, field_type: &'static str) -> ShapeField {
-    ShapeField { name, field_type, fields: &[], open: false, required: true }
+    ShapeField { name, field_type, fields: &[], open: false, required: true, omittable: false }
+}
+
+const fn omittable_field(name: &'static str, field_type: &'static str) -> ShapeField {
+    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: true }
 }
 
 /// What distinguishes a call site within one operator's contract.
@@ -236,23 +243,23 @@ pub const KEYED_CALL_FAILURE_SHAPE: &[ShapeField] = &[field("error", "string"), 
 
 /// A `persist` failure: the message and the store's code (`duplicate-id`, `not-found`, `no-row-key`; absent for
 /// any other cause, such as an access denial).
-pub const PERSIST_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), field("code", "string")];
+pub const PERSIST_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), omittable_field("code", "string")];
 
 /// A `fetch` failure: the message and the code (`not-found` for a by-id miss; absent for any other cause, until
 /// the read contract gains a typed refusal, `G-ORB-334`).
-pub const FETCH_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), field("code", "string")];
+pub const FETCH_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), omittable_field("code", "string")];
 
 /// A keyed `fetch` failure: the unkeyed failure with the call's `key` beside it (EXEC-FETCH-3).
 pub const KEYED_FETCH_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), field("code", "string"), field("key", "string")];
+    &[required_field("error", "string"), omittable_field("code", "string"), field("key", "string")];
 
 /// An agent-port or program-host failure: the message, and a program's validator issues when it has any.
-pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), field("errors", "array")];
+pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), omittable_field("errors", "array")];
 
 /// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it, and the failure's
 /// `kind` when the host names one (`crashed` when the host's work for the call panicked, EXEC-CONC-3).
 pub const KEYED_SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), field("errors", "array"), field("key", "string"), field("kind", "string")];
+    &[required_field("error", "string"), omittable_field("errors", "array"), field("key", "string"), omittable_field("kind", "string")];
 
 /// A `persist batch` failure: the persist failure (message and the failing operation's store code, absent for a cause
 /// that has none), the failing operation's position in the batch (absent when no single operation is at fault, such
@@ -260,8 +267,8 @@ pub const KEYED_SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
 /// that runs the batch atomically).
 pub const PERSIST_BATCH_FAILURE_SHAPE: &[ShapeField] = &[
     required_field("error", "string"),
-    field("code", "string"),
-    field("index", "number"),
+    omittable_field("code", "string"),
+    omittable_field("index", "number"),
     field("completedCount", "number"),
 ];
 
@@ -285,13 +292,14 @@ fn table_payload(op: &str, declared: Option<&OperatorTypeRef>) -> ProducedPayloa
     let Some(declared) = declared else {
         return ProducedPayload::Opaque;
     };
-    let OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, .. }) = declared else {
+    let OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, optional, .. }) = declared else {
         panic!("the operator table declares a payload for `{op}` that is not an object");
     };
-    ProducedPayload::Shape(shape_of_fields(fields))
+    ProducedPayload::Shape(shape_of_fields(fields, optional))
 }
 
-fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>) -> &'static [ShapeField] {
+/// The table's object fields as a shape: a field the table does not list as `optional` is always produced.
+fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>, optional: &[String]) -> &'static [ShapeField] {
     let mut names: Vec<&String> = fields.keys().collect();
     names.sort_unstable();
     let shape: Vec<ShapeField> = names
@@ -301,7 +309,8 @@ fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>) -> &'static [Shape
             field_type: Box::leak(fields[name].kind_name().to_string().into_boxed_str()),
             fields: nested_shape(&fields[name]),
             open: nested_open(&fields[name]),
-            required: false,
+            required: !optional.contains(name),
+            omittable: optional.contains(name),
         })
         .collect();
     Box::leak(shape.into_boxed_slice())
@@ -317,7 +326,7 @@ fn nested_open(declared: &OperatorTypeRef) -> bool {
 
 fn nested_shape(declared: &OperatorTypeRef) -> &'static [ShapeField] {
     match declared {
-        OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, .. }) => shape_of_fields(fields),
+        OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, optional, .. }) => shape_of_fields(fields, optional),
         OperatorTypeRef::Tagged(OperatorTypeRefKind::Array { of }) => nested_shape(of),
         _ => &[],
     }
@@ -353,7 +362,7 @@ fn answered(declared: ProducedPayload) -> ProducedPayload {
     let record: Vec<ShapeField> = fields.iter().filter(|f| f.name != "key").copied().collect();
     let mut shape = Vec::with_capacity(2);
     if !record.is_empty() {
-        shape.push(ShapeField { name: "value", field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: false });
+        shape.push(ShapeField { name: "value", field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: true, omittable: false });
     }
     shape.push(field("key", "string"));
     ProducedPayload::Shape(Box::leak(shape.into_boxed_slice()))

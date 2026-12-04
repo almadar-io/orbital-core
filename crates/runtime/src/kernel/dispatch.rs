@@ -137,10 +137,10 @@ impl RuntimeKernel {
             });
             match alias {
                 Some(members) => declared_alias_shape(members).map(Some),
-                None => entities.get(name).map(|def| super::row_intake::entity_struct(def)).transpose(),
+                None => entities.get(name).map(|def| orbital_core_base::ir::types::entity_row_type(def)).transpose(),
             }
         };
-        let entity_row = |name: &str| entities.get(name).map(|def| super::row_intake::entity_struct(def));
+        let entity_row = |name: &str| entities.get(name).map(|def| orbital_core_base::ir::types::entity_row_type(def));
         crate::payload_validation::validate_event_payload_with_context(event, payload, schema, &resolve, &entity_row)
     }
 

@@ -530,10 +530,6 @@ fn refused_text() -> String {
     format!("the owner's mailbox is full ({MAILBOX_BOUND} messages waiting): the call was refused")
 }
 
-fn refused_call() -> KernelError {
-    KernelError::Internal(refused_text())
-}
-
 impl OwnerMessage {
     /// The schedule point that records this message's start on the process `id` (P-058 recorded schedule).
     fn point_in(&self, id: &ProcessId) -> String {
@@ -1549,7 +1545,7 @@ impl OwnerPool {
                 self.refuse_call_of(frame);
             }
             (Unrun::Refused, _, OwnerMessage::Call(_, call)) => call.end(super::call::Down::Refused(refused_text())),
-            (Unrun::Refused, _, OwnerMessage::Dispatch(message)) => message.reply.send(Err(crate::resumable::DispatchError::Kernel(refused_call()))),
+            (Unrun::Refused, _, OwnerMessage::Dispatch(message)) => message.reply.send(Err(crate::resumable::DispatchError::Down(super::call::Down::Refused(refused_text())))),
             (Unrun::Refused, _, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. }) => {
                 self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -4132,6 +4128,35 @@ mod store_ask_frame_tests {
             Ok(_) => panic!("the refused call was stepped"),
         };
         assert!(error.contains("mailbox is full"), "{error}");
+    }
+
+    fn envelope_to(trait_name: &str, id: &str) -> orbital_core_base::envelope::Envelope {
+        let at = |instance: &str| orbital_core_base::envelope::InstanceRef { instance: instance.into(), orbital: "Work".into(), trait_name: Some(trait_name.into()) };
+        orbital_core_base::envelope::Envelope { id: id.into(), from: at("api"), to: at("web"), event: "GO".into(), payload: Value::Null, causal_id: "c".into(), hop: 1, listen: None }
+    }
+
+    /// P-058 step 11 W13 (a routed unit is a kernel process): an envelope posted to a unit's kernel is a message of its
+    /// program process, so the program's full mailbox refuses it and its verdict says `mailbox-full`, as a refused call
+    /// is answered with the refusal.
+    #[test]
+    fn a_full_program_mailbox_refuses_a_posted_envelope_as_mailbox_full() {
+        let kernel = rejecting_rows();
+        let pool = Arc::clone(&kernel.owner_pool().expect("a served program has a pool"));
+        fill_mailbox(&pool, &ProcessId::Program, None);
+        let verdict = kernel.post_envelope(envelope_to("Desk", "e1")).wait();
+        empty_mailbox(&pool, &ProcessId::Program);
+        assert_eq!(
+            verdict,
+            orbital_core_base::envelope::EnvelopeVerdict::Rejected(orbital_core_base::envelope::DeliverRefusal { kind: orbital_core_base::envelope::DeliverRefusalKind::MailboxFull, id: "e1".into() })
+        );
+    }
+
+    /// Control: with room in the program's mailbox the posted envelope runs there and is accepted.
+    #[test]
+    fn control_a_posted_envelope_with_room_runs_on_the_program_process_and_is_accepted() {
+        let kernel = rejecting_rows();
+        let verdict = kernel.post_envelope(envelope_to("Desk", "e1")).wait();
+        assert_eq!(verdict, orbital_core_base::envelope::EnvelopeVerdict::Accepted);
     }
 
     /// Control (EXEC-QUEUE-9): a refusal the sending kernel makes itself (a key that is no row) reaches the emitter as

@@ -6,31 +6,13 @@ use std::prelude::v1::*;
 use super::resumable::{IoAnswer, IoRequest};
 use super::row_query::RowWriteOutcome;
 use super::RuntimeKernel;
-use orbital_core_base::ir::types::{
-    declared_alias_shape, field_shape, DeclaredShape, OirField, OirType, ShapeError,
-};
+use orbital_core_base::ir::types::{declared_alias_shape, entity_row_type, DeclaredShape, ShapeError};
 use orbital_core_base::schema::types::{EntityDefinition, OrbitalSchema};
 use orbital_core_base::sync::RwLock;
 use orbital_core_base::value::Value;
 use std::collections::HashMap;
 use orbital_core_eval::evaluator::operators::arg_types::misfit_of_shape;
 use std::sync::Arc;
-
-/// An entity's row as a record of its declared fields, as the intake checks it (EXEC-EVAL-10): a present value must fit
-/// its field's kind, an absent field passes and null passes only at a nullable one (a trait's working row is unsaved, so `required` is not enforced).
-pub(super) fn entity_struct(entity: &EntityDefinition) -> Result<OirType, ShapeError> {
-    let mut fields = Vec::new();
-    for field in &entity.fields {
-        let Some(name) = field.name.as_ref() else { continue };
-        let mut declared = OirField::new(name.clone(), field_shape(field).map_err(|e| e.within(name.clone()))?);
-        declared.required = false;
-        fields.push(declared);
-    }
-    Ok(OirType::Struct {
-        fields: fields.into(),
-        additional: None,
-    })
-}
 
 fn no_shape_misfit(entity_type: &str, error: &ShapeError) -> String {
     format!("store row {entity_type} cannot be checked: {entity_type} has {error}")
@@ -113,14 +95,14 @@ impl RowCheck<'_> {
     fn build(&self, entity_type: &str) -> Result<Option<DeclaredShape>, ShapeError> {
         let definitions = self.definitions.read();
         let Some(definition) = definitions.get(entity_type) else { return Ok(None) };
-        let row = entity_struct(definition)?;
+        let row = entity_row_type(definition)?;
         let schemas = self.schemas.read();
         DeclaredShape::with_resolver(
             Some(entity_type.to_string()),
             row,
             |name| {
                 if let Some(entity) = definitions.get(name) {
-                    return entity_struct(entity).map(Some);
+                    return entity_row_type(entity).map(Some);
                 }
                 schemas
                     .values()
@@ -269,20 +251,20 @@ mod shape_tests {
             { "name": "id", "type": "string" },
             { "name": "meta", "type": "object" }
         ]));
-        let error = entity_struct(&shapeless).unwrap_err();
+        let error = entity_row_type(&shapeless).unwrap_err();
         assert_eq!(error.path, vec!["meta".to_string()]);
         assert!(no_shape_misfit("Note", &error).contains("Note has no declared shape at `meta`"), "{error}");
         let shaped = entity(serde_json::json!([
             { "name": "id", "type": "string" },
             { "name": "meta", "type": "object", "properties": { "tag": { "type": "string" } } }
         ]));
-        assert!(entity_struct(&shaped).is_ok(), "control: a declared record has a shape");
+        assert!(entity_row_type(&shaped).is_ok(), "control: a declared record has a shape");
     }
 
     #[test]
     fn a_width_field_refuses_a_row_outside_its_range() {
         let pixel = entity(serde_json::json!([{ "name": "id", "type": "string" }, { "name": "r", "type": "u8" }]));
-        let shape = DeclaredShape { version: None, name: None, ty: entity_struct(&pixel).unwrap(), named: Default::default() };
+        let shape = DeclaredShape { version: None, name: None, ty: entity_row_type(&pixel).unwrap(), named: Default::default() };
         let row = |r: i64| Value::object(orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::string("p".to_string())), ("r".into(), Value::Int(r))]));
         assert!(row_misfit_against("Pixel", "p", &shape, &row(200)).is_none());
         let misfit = row_misfit_against("Pixel", "p", &shape, &row(300)).expect("300 is no u8");

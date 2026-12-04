@@ -24,6 +24,7 @@ impl From<&CallSite> for CallSiteWire {
                 cancelled: site.emit.cancelled.clone(),
                 on_message: site.emit.on_message.clone(),
             },
+            asker: None,
         }
     }
 }

@@ -299,6 +299,20 @@ pub struct CallSiteWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<String>,
     pub emit: CallRoutesWire,
+    /// Who the asking dispatch served, stamped by the kernel on the ask: a deferred outcome's request is theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<AskerWire>,
+}
+
+/// The tab and locale a deferred ask's outcome returns to (EXEC-QUEUE-10).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskerWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
 }
 
 /// A substrate operator's failure.

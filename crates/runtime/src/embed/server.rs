@@ -6,7 +6,7 @@
 use std::prelude::v1::*;
 
 use crate::kernel::scheduler::pick::{Queued, RunQueue as PickQueue};
-use super::wire::{CallSiteWire, FiredTick, Settled, Wake, IoReplyWire, NextWire, PendingRequestWire, ResolveProgressWire, ServerProgressWire};
+use super::wire::{AskerWire, CallSiteWire, FiredTick, Settled, Wake, IoReplyWire, NextWire, PendingRequestWire, ResolveProgressWire, ServerProgressWire};
 use crate::effects::response::RunTick;
 use crate::effects::executor::{ServiceHandler, SubstrateHandler};
 use crate::resumable::{completion_event, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, HostAnswered, IoReply, PendingRequest, Progress, ResolveContinuation, ResolveProgress};
@@ -720,6 +720,61 @@ impl EmbeddedServer {
         self.start_now(orbital, request, caller)
     }
 
+    /// The requests a host start on `side` runs (EXEC-ENDPOINT-3): the kernel's boot mounts, one mount batch per owning
+    /// orbital in the order the kernel lists them, on the frame `entity_id`. The host sends them and chooses nothing.
+    pub fn boot_requests(&self, side: orbital_core_base::protocols::ProtocolSide, entity_id: Option<&str>) -> Vec<(String, EventRequest)> {
+        let turn = self.kernel.host_turn(None);
+        let mut batches: Vec<(String, Vec<crate::effects::response::MountSeed>)> = Vec::new();
+        for seed in turn.boot_mounts(side) {
+            let Some(orbital) = self.kernel.orbital_of_trait(&seed.r#trait) else {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %seed.r#trait, "a boot mount names a trait no orbital declares");
+                continue;
+            };
+            match batches.iter_mut().find(|(owner, _)| *owner == orbital) {
+                Some((_, seeds)) => seeds.push(seed),
+                None => batches.push((orbital, vec![seed])),
+            }
+        }
+        batches
+            .into_iter()
+            .map(|(orbital, mount)| {
+                let event = mount.first().map_or("INIT", |seed| seed.event.as_str()).to_string();
+                let request = EventRequest { event, mount: Some(mount), entity_id: entity_id.map(str::to_string), payload: Some(Value::object(orbital_core_base::value::ValueMap::new())), ..Default::default() };
+                (orbital, request)
+            })
+            .collect()
+    }
+
+    /// The request a deferred keyed ask's outcome starts (EXEC-QUEUE-10): the event its call site routes, at the trait and
+    /// frame that made the call, for the tab and locale the asking dispatch served (the asker the kernel stamped on the
+    /// ask). `None` when the site declares no route for the outcome or its trait has no orbital.
+    pub fn completion_request(&self, completion: CompletionWire) -> Option<(String, EventRequest)> {
+        let (site, fired) = completion.fired()?;
+        self.fired_request(site, fired.0, fired.1)
+    }
+
+    fn fired_request(&self, site: CallSiteWire, event: String, payload: Value) -> Option<(String, EventRequest)> {
+        let orbital = site.orbital.clone().or_else(|| self.kernel.orbital_of_trait(&site.trait_name))?;
+        let asker = site.asker.unwrap_or_default();
+        let request = EventRequest {
+            event,
+            payload: Some(payload),
+            entity_id: site.entity_id,
+            target_trait: Some(site.trait_name),
+            client_id: asker.client_id,
+            locale: asker.locale,
+            ..Default::default()
+        };
+        Some((orbital, request))
+    }
+
+    /// [`Self::completion_request`] over JSON: a `CompletionWire` in, `{ orbital, request }` or `null` out.
+    pub fn completion_request_json(&self, completion_json: &str) -> Result<String, String> {
+        let completion: CompletionWire = orbital_core_base::json_value::parse_deep_json(completion_json, "completion_json")?;
+        let made = self.completion_request(completion).map(|(orbital, request)| CompletionRequestWire { orbital, request });
+        to_js_readable_json(&made)
+    }
+
     /// The next queued work (a resume before a later start, else the oldest) whose process no dispatch holds now, with the
     /// ticket it was queued under; `None` while every process that has work waiting is held or nothing waits. The host
     /// calls it after each dispatch ends until it is `None`.
@@ -1046,9 +1101,10 @@ impl EmbeddedServer {
 
     /// Hold every `gpu/` ask of `wire` when the host installed a GPU answerer: the host gets a ticket in its place.
     fn held_wire(&self, mut wire: ServerProgressWire) -> ServerProgressWire {
-        let ServerProgressWire::Await { requests, .. } = &mut wire else {
+        let ServerProgressWire::Await { requests, flight } = &mut wire else {
             return wire;
         };
+        self.stamp_askers(*flight, requests);
         if !self.held.lock().on {
             return wire;
         }
@@ -1071,6 +1127,20 @@ impl EmbeddedServer {
             }
         }
         wire
+    }
+
+    /// Stamp on each call site of flight `flight`'s asks the tab and locale its dispatch serves, so a deferred
+    /// outcome returns to them without the host keeping who asked.
+    fn stamp_askers(&self, flight: u64, requests: &mut [PendingRequestWire]) {
+        let asker = match self.flights.lock().get(&flight) {
+            Some(held) => AskerWire { client_id: held.run.request.client_id.clone(), locale: held.run.request.locale.clone() },
+            None => return,
+        };
+        for pending in requests.iter_mut() {
+            if let Some(site) = pending.request.site_mut() {
+                site.asker = Some(asker.clone());
+            }
+        }
     }
 
     /// The host installed a GPU answerer in this server (orbital-wasm's `installGpu`): from now on every `gpu/` ask is
@@ -1104,6 +1174,22 @@ impl EmbeddedServer {
             self.held.lock().payloads.insert(held_payload, payload);
             held_payload
         })
+    }
+
+    /// [`Self::gpu_completion`] as the request it starts: the held payload named on it, for the asker stamped on the ask.
+    pub fn gpu_completion_request(&self, ask: &HeldGpuAsk, outcome: Result<Value, OsError>) -> Option<CompletionRequestWire> {
+        let done = self.gpu_completion(ask, outcome)?;
+        let mut site = ask.site.clone()?;
+        site.orbital = done.orbital.clone();
+        let made = self.fired_request(site, done.event, Value::Null).map(|(orbital, mut request)| {
+            request.payload = None;
+            request.held_payload = Some(done.held_payload);
+            CompletionRequestWire { orbital, request }
+        });
+        if made.is_none() {
+            self.drop_held_payload(done.held_payload);
+        }
+        made
     }
 
     /// [`Self::resume`] over JSON: the answers (`IoReplyWire[]`) in, a `ServerProgressWire` out.
@@ -1257,9 +1343,10 @@ pub fn call_completion_event_json(site_json: &str, key: Option<&str>, outcome_js
     to_js_readable_json(&fired)
 }
 
-#[derive(serde::Deserialize)]
+/// How a follow-on `call-service` settled: `{ ok }`, `{ error }` (the message) or `{ cancelled: true }`.
+#[derive(Debug, Clone, serde::Deserialize)]
 #[serde(untagged)]
-enum CallOutcomeWire {
+pub enum CallOutcomeWire {
     Cancelled { cancelled: bool },
     Failed { error: String },
     Answered { ok: Value },
@@ -1272,6 +1359,66 @@ pub fn substrate_completion_event_json(site_json: &str, key: &str, op: &str, arg
     let outcome = outcome.map_err(|failure| crate::effects::executor::SubstrateFailure { message: failure.message, errors: failure.errors });
     let fired = crate::resumable::substrate_answer_event(&site, key, op, &args, outcome).map(|(event, payload)| EventFired { event, payload });
     to_js_readable_json(&fired)
+}
+
+/// A deferred keyed ask's outcome as its host reports it, for the kernel to build the request it starts.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum CompletionWire {
+    /// An `os/` call settled.
+    Os { site: CallSiteWire, key: String, outcome: Settled<Value, OsError> },
+    /// One message of a keyed stream (`os/` or substrate): its call site's `onMessage` route.
+    Message { site: CallSiteWire, key: String, value: Value },
+    /// A substrate or `program/*` op settled.
+    Substrate { site: CallSiteWire, key: String, op: String, args: Vec<Value>, outcome: Settled<Value, super::wire::SubstrateFailureWire> },
+    /// A follow-on `call-service` settled; `key` absent for a keyless call.
+    Call {
+        site: CallSiteWire,
+        #[serde(default)]
+        key: Option<String>,
+        outcome: CallOutcomeWire,
+    },
+}
+
+impl CompletionWire {
+    /// The call site and the event and payload the outcome fires on its routes.
+    fn fired(self) -> Option<(CallSiteWire, (String, Value))> {
+        match self {
+            CompletionWire::Os { site, key, outcome } => {
+                let fired = completion_event(&CallSite::from(site.clone()), &key, outcome.into())?;
+                Some((site, fired))
+            }
+            CompletionWire::Message { site, key, value } => {
+                let mut routed = CallSite::from(site.clone());
+                routed.emit.success = routed.emit.on_message.clone();
+                let fired = completion_event(&routed, &key, Ok(value))?;
+                Some((site, fired))
+            }
+            CompletionWire::Substrate { site, key, op, args, outcome } => {
+                let outcome: Result<Value, super::wire::SubstrateFailureWire> = outcome.into();
+                let outcome = outcome.map_err(|failure| crate::effects::executor::SubstrateFailure { message: failure.message, errors: failure.errors });
+                let fired = crate::resumable::substrate_answer_event(&CallSite::from(site.clone()), &key, &op, &args, outcome)?;
+                Some((site, fired))
+            }
+            CompletionWire::Call { site, key, outcome } => {
+                let outcome = match outcome {
+                    CallOutcomeWire::Cancelled { cancelled: true } => crate::resumable::CallOutcome::Cancelled,
+                    CallOutcomeWire::Cancelled { cancelled: false } => return None,
+                    CallOutcomeWire::Failed { error } => crate::resumable::CallOutcome::Failed(error),
+                    CallOutcomeWire::Answered { ok } => crate::resumable::CallOutcome::Answered(ok),
+                };
+                let fired = crate::resumable::call_completion_event(&CallSite::from(site.clone()), key.as_deref(), outcome)?;
+                Some((site, fired))
+            }
+        }
+    }
+}
+
+/// The request a completion starts, at the orbital it runs on.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CompletionRequestWire {
+    pub orbital: String,
+    pub request: EventRequest,
 }
 
 #[derive(serde::Serialize)]

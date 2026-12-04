@@ -57,3 +57,28 @@ fn control_a_listener_whose_guard_passes_runs_its_trigger() {
     assert_eq!(kernel.host_turn(None).dispatch_envelope(envelope("e1", Some(json!({ "n": 1 })))), EnvelopeVerdict::Accepted);
     assert_eq!(kernel.host_turn(None).snapshot_trait("Receiver", None).state, "heard");
 }
+
+/// P-058 step 11 W13 (a routed unit is a kernel process): an envelope posted to a unit's kernel on the calling-thread
+/// scheduler is a message of its program process, run before the post returns, and its verdict lands on the reply; the
+/// same id posted again is the receiver's duplicate.
+#[test]
+fn a_posted_envelope_runs_as_a_message_of_the_units_program_process_on_the_calling_thread() {
+    let kernel = std::sync::Arc::new(kernel());
+    kernel.serve_here();
+    let (seen, heard) = (std::sync::Arc::new(std::sync::Mutex::new(Vec::new())), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let into = std::sync::Arc::clone(&seen);
+    kernel.post_envelope(envelope("e1", Some(json!({ "n": 1 })))).when_ready(move |verdict| into.lock().unwrap().push(verdict));
+    assert_eq!(*seen.lock().unwrap(), [EnvelopeVerdict::Accepted], "the verdict landed before the post returned");
+    assert_eq!(kernel.host_turn(None).snapshot_trait("Receiver", None).state, "heard");
+    let into = std::sync::Arc::clone(&heard);
+    kernel.post_envelope(envelope("e1", Some(json!({ "n": 1 })))).when_ready(move |verdict| into.lock().unwrap().push(verdict));
+    assert_eq!(*heard.lock().unwrap(), [EnvelopeVerdict::Duplicate]);
+}
+
+/// Control: on a kernel no host serves, a posted envelope is judged and run where it is, with the same verdict.
+#[test]
+fn control_a_posted_envelope_on_a_kernel_no_host_serves_runs_where_it_is() {
+    let kernel = kernel();
+    assert_eq!(kernel.post_envelope(envelope("e1", Some(json!({ "n": 1 })))).wait(), EnvelopeVerdict::Accepted);
+    assert_eq!(kernel.host_turn(None).snapshot_trait("Receiver", None).state, "heard");
+}

@@ -130,6 +130,16 @@ pub enum LanguageDataError {
         reads: &'static str,
     },
     #[error(
+        "installed {package}@{version} provides language {language}, newer than language {built} this orb was built \
+         against, whose grammar it may not parse — run `orb update` for a matching orb"
+    )]
+    LanguageNewer {
+        package: &'static str,
+        version: String,
+        language: String,
+        built: String,
+    },
+    #[error(
         "installed {package}@{version} needs language {range}, but the installed {CORE_PACKAGE} provides language \
          {language} — run `orb update`"
     )]
@@ -183,6 +193,7 @@ impl LanguageDataError {
             LanguageDataError::NotInstalled { .. } => CODE_NOT_INSTALLED,
             LanguageDataError::Incompatible { .. }
             | LanguageDataError::LanguageUnread { .. }
+            | LanguageDataError::LanguageNewer { .. }
             | LanguageDataError::Unimplemented { .. }
             | LanguageDataError::Unreadable { .. }
             | LanguageDataError::PackIncompatible { .. } => CODE_INCOMPATIBLE,
@@ -553,6 +564,24 @@ pub fn core_language(
         }),
         Err(reason) => Err(invalid(reason)),
     }
+}
+
+/// The loaded core's language against `built`, the language the reading binary was built against: a newer one is
+/// refused by name, since the grammar that reads `.lolo` is only as new as the binary (G-CROSS-872).
+pub fn require_built_language(data: &LanguageData, built: &str) -> Result<(), LanguageDataError> {
+    let invalid = |reason: String| LanguageDataError::Invalid { path: data.root.clone(), reason };
+    let built_version = semver::Version::parse(built).map_err(|e| invalid(format!("built language {built:?} is not a semver version: {e}")))?;
+    let language = semver::Version::parse(&data.language)
+        .map_err(|e| invalid(format!("language version {:?} is not a semver version: {e}", data.language)))?;
+    if language > built_version {
+        return Err(LanguageDataError::LanguageNewer {
+            package: CORE_PACKAGE,
+            version: data.core_version.clone(),
+            language: data.language.clone(),
+            built: built.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// `block`'s declared `language` range (`package` at `version`) against the installed core's `language`.
@@ -933,4 +962,41 @@ fn certify_os_operator_coverage(data: &OperatorData) -> Result<(), LanguageDataE
         data.std_version,
         lacking.join(", ")
     )))
+}
+
+#[cfg(all(test, feature = "std"))]
+mod built_language_tests {
+    use super::*;
+
+    fn core_at(language: &str) -> LanguageData {
+        LanguageData {
+            language: language.to_string(),
+            core_version: "11.9.0".to_string(),
+            root: PathBuf::from("/core"),
+            patterns: String::new(),
+            component_mapping: String::new(),
+            event_contracts: String::new(),
+            services: String::new(),
+            binding_rules: String::new(),
+            program_types: String::new(),
+            protocols: String::new(),
+            themes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_core_language_newer_than_the_built_language_is_refused_by_name() {
+        let err = require_built_language(&core_at("1.11.0"), "1.10.0").unwrap_err();
+        assert_eq!(err.code(), CODE_INCOMPATIBLE);
+        assert!(!err.needs_install());
+        let msg = err.to_string();
+        assert!(msg.contains("@almadar/core@11.9.0") && msg.contains("1.11.0") && msg.contains("1.10.0"), "{msg}");
+    }
+
+    #[test]
+    fn control_the_built_language_and_an_older_one_are_read() {
+        assert_eq!(require_built_language(&core_at("1.10.0"), "1.10.0"), Ok(()));
+        assert_eq!(require_built_language(&core_at("1.10.0"), "1.10.3"), Ok(()));
+        assert_eq!(require_built_language(&core_at("1.9.2"), "1.10.0"), Ok(()));
+    }
 }

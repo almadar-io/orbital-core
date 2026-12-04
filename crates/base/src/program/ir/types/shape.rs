@@ -589,3 +589,65 @@ pub fn declared_alias_shape(members: &[crate::schema::types::PayloadField]) -> R
         _ => Ok(OirType::Struct { additional: None, fields: payload_members(members, &PayloadNames { entity: &|_| false, alias: &|_| false, sorted: false })?.into() }),
     }
 }
+
+/// An entity's row as a record of its declared fields, as the kernel's row checks read it (EXEC-EVAL-10): a present
+/// value must fit its field's type, an absent field passes and null passes only at a nullable one. One definition for
+/// the kernel's row intake and the checker's view of a row.
+pub fn entity_row_type(entity: &crate::schema::types::EntityDefinition) -> Result<OirType, ShapeError> {
+    let mut fields = Vec::new();
+    for field in &entity.fields {
+        let Some(name) = field.name.as_ref() else { continue };
+        let mut declared = OirField::new(name.clone(), field_shape(field).map_err(|e| e.within(name.clone()))?);
+        declared.required = false;
+        fields.push(declared);
+    }
+    Ok(OirType::Struct { fields: fields.into(), additional: None })
+}
+
+/// `ty` as a payload declaration admits values: every record member declared without `!` admits null, since in a
+/// payload a member that may be missing is null when it is (EXEC-EVAL-9a, G-ORBITAL-CORE-207). A member declared `!`
+/// keeps its type, and an entity row is not walked (a row is checked as every row is). One definition for the
+/// kernel's payload check and the checker's view of a declared payload.
+pub fn payload_view(ty: OirType) -> OirType {
+    let members = |fields: &[OirField], wrap: bool| -> Vec<OirField> {
+        fields
+            .iter()
+            .cloned()
+            .map(|mut field| {
+                field.field_type = payload_view(field.field_type);
+                if wrap && !field.required && !matches!(field.field_type, OirType::Optional { .. }) {
+                    field.field_type = OirType::optional(field.field_type);
+                }
+                field
+            })
+            .collect()
+    };
+    match ty {
+        OirType::Struct { fields, additional } => OirType::Struct {
+            fields: members(&fields, true).into(),
+            additional: additional.map(|value| Box::new(payload_view(*value))),
+        },
+        OirType::Union { variants } => OirType::Union { variants: members(&variants, false).into() },
+        OirType::Array { inner } => OirType::array(payload_view(*inner)),
+        OirType::Optional { inner } => OirType::optional(payload_view(*inner)),
+        OirType::Tuple { items } => OirType::Tuple { items: items.into_iter().map(payload_view).collect() },
+        OirType::Map { key, value } => OirType::Map { key, value: Box::new(payload_view(*value)) },
+        other => other,
+    }
+}
+
+/// `ty` with each entity row it holds (as a list or an optional too) replaced by that entity's row shape.
+pub fn rows_inlined(
+    ty: OirType,
+    entity_row: &dyn Fn(&str) -> Option<Result<OirType, ShapeError>>,
+) -> Result<OirType, ShapeError> {
+    Ok(match ty {
+        OirType::Row { entity } => match entity_row(&entity) {
+            Some(row) => row?,
+            None => OirType::Row { entity },
+        },
+        OirType::Array { inner } => OirType::array(rows_inlined(*inner, entity_row)?),
+        OirType::Optional { inner } => OirType::optional(rows_inlined(*inner, entity_row)?),
+        other => other,
+    })
+}

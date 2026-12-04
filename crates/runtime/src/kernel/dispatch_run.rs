@@ -291,6 +291,62 @@ impl RuntimeKernel {
         self.turn_here().start_dispatch_envelope(envelope)
     }
 
+    /// Post an inbound [`Envelope`] to this unit's kernel as a message of its program process (P-058 step 11 W13: a routed
+    /// unit is a kernel process): the program's mailbox orders it among the program's work, the kernel runs it, and its
+    /// verdict comes back on the reply. On the calling-thread scheduler the caller runs what is runnable before it returns.
+    pub fn post_envelope(&self, envelope: Envelope) -> EnvelopeReply {
+        self.host_turn(None).post_envelope(envelope)
+    }
+}
+
+/// Where a posted envelope's verdict lands.
+pub struct EnvelopeReply {
+    id: String,
+    judged: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>>,
+    landing: Landing,
+}
+
+enum Landing {
+    Sent(super::viewer_dispatch::ViewerReply),
+    Ran(Result<DispatchOutcomes, KernelError>),
+}
+
+impl EnvelopeReply {
+    /// Wait for the verdict.
+    pub fn wait(self) -> EnvelopeVerdict {
+        let EnvelopeReply { id, judged, landing } = self;
+        let result = match landing {
+            Landing::Sent(reply) => reply.wait(),
+            Landing::Ran(ran) => ran.map_err(DispatchError::from),
+        };
+        Self::verdict(&id, &judged, result)
+    }
+
+    /// Run `then` with the verdict once it lands, on the thread that lands it, at once when it has.
+    pub fn when_ready(self, then: impl FnOnce(EnvelopeVerdict) + Send + 'static) {
+        let EnvelopeReply { id, judged, landing } = self;
+        match landing {
+            Landing::Sent(reply) => reply.when_ready(move |result| then(Self::verdict(&id, &judged, result))),
+            Landing::Ran(ran) => then(Self::verdict(&id, &judged, ran.map_err(DispatchError::from))),
+        }
+    }
+
+    /// The receiver's verdict: what it judged before running anything, else `Accepted` once it ran; a full mailbox is
+    /// `mailbox-full`, any other end `down`.
+    fn verdict(id: &str, judged: &std::sync::Mutex<Option<EnvelopeVerdict>>, result: Result<DispatchOutcomes, DispatchError>) -> EnvelopeVerdict {
+        if let Some(verdict) = judged.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return verdict;
+        }
+        let kind = match result {
+            Ok(_) => return EnvelopeVerdict::Accepted,
+            Err(DispatchError::Down(super::call::Down::Refused(_))) => DeliverRefusalKind::MailboxFull,
+            Err(error) => {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, envelope = %id, error = %error, "envelope:dispatch-failed");
+                DeliverRefusalKind::Down
+            }
+        };
+        EnvelopeVerdict::Rejected(DeliverRefusal { kind, id: id.to_string() })
+    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -305,9 +361,40 @@ impl crate::kernel::Turn<'_> {
 
     fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
         let early: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
-        let (judged, sent) = (Arc::clone(&early), envelope.clone());
-        let ran = self.run_here(move |kernel| {
-            let envelope = &sent;
+        let ran = self.run_here(Self::envelope_start(Arc::clone(&early), envelope.clone()));
+        if let Some(verdict) = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return verdict;
+        }
+        match ran {
+            Ok(_) => EnvelopeVerdict::Accepted,
+            Err(error) => RuntimeKernel::envelope_down(envelope, &error),
+        }
+    }
+
+    /// [`RuntimeKernel::post_envelope`].
+    pub fn post_envelope(&self, envelope: Envelope) -> EnvelopeReply {
+        let judged: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
+        let id = envelope.id.clone();
+        let landing = match self.post_entry(Self::envelope_start(Arc::clone(&judged), envelope)) {
+            drive::Entry::Sent { reply, program, here } => {
+                if let Some(runner) = here.then(|| program.here_runner.read().clone()).flatten() {
+                    let _drained = runner.queue().drain_until(|| reply.ready());
+                }
+                Landing::Sent(reply)
+            }
+            drive::Entry::Ran(ran) => Landing::Ran(ran),
+        };
+        EnvelopeReply { id, judged, landing }
+    }
+
+    /// The start of an inbound envelope's dispatch: judged, its listener's guard read, then run; a verdict reached before
+    /// anything runs goes to `judged`.
+    fn envelope_start(
+        judged: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>>,
+        envelope: Envelope,
+    ) -> impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static {
+        move |kernel| {
+            let envelope = &envelope;
             kernel.admit_entry()?;
             let admitted = match kernel.admit_envelope(envelope) {
                 Ok(admitted) => admitted,
@@ -325,13 +412,6 @@ impl crate::kernel::Turn<'_> {
             }
             let run = kernel.run_of_envelope(envelope.event.clone(), envelope.payload.clone(), admitted);
             kernel.drive_entry(RuntimeKernel::continuation_of(run))
-        });
-        if let Some(verdict) = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            return verdict;
-        }
-        match ran {
-            Ok(_) => EnvelopeVerdict::Accepted,
-            Err(error) => RuntimeKernel::envelope_down(envelope, &error),
         }
     }
 

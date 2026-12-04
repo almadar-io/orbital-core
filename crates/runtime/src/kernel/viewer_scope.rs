@@ -873,11 +873,11 @@ impl RuntimeKernel {
             return None;
         }
         let _ = self.ensure_orbital_loaded(orbital);
-        let sendable = match target {
-            Some(trait_name) => self.client_can_send(trait_name, &request.event),
-            None => self.traits_of_orbital(orbital).iter().any(|t| self.client_can_send(t, &request.event)),
-        };
-        (!sendable).then(|| EventResponse::not_client_sendable(target.unwrap_or_default(), &request.event))
+        match target {
+            Some(trait_name) => self.client_refusal(trait_name, &request.event),
+            None => (!self.traits_of_orbital(orbital).iter().any(|t| self.client_can_send(t, &request.event)))
+                .then(|| EventResponse::not_client_sendable("", &request.event)),
+        }
     }
 
     /// The trait names `orbital` lists, in every registered program.

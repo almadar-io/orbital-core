@@ -770,6 +770,19 @@ pub fn seeded_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A step played as a client (`client: true`) and refused as the client channel refuses it: `<code>: <message>`.
+fn client_refusal_text(refused: crate::effects::response::EventResponse) -> String {
+    let code = refused
+        .rejections
+        .iter()
+        .flatten()
+        .next()
+        .and_then(|r| serde_json::to_value(r.code).ok())
+        .and_then(|c| c.as_str().map(str::to_string))
+        .unwrap_or_default();
+    format!("{code}: {}", refused.error.unwrap_or_default())
+}
+
 fn play_step(
     kernel: &RuntimeKernel,
     clock: &StepClock,
@@ -851,6 +864,11 @@ fn play_step(
             ))
         }
     };
+    let as_client = match &step["client"] {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        _ => return Err(format!("step {i}: `client` must be true or false")),
+    };
     let scripted = scripted_answers(i, &step["answers"], live)?;
     let now = match &step["now"] {
         serde_json::Value::Null => None,
@@ -881,7 +899,11 @@ fn play_step(
     kernel.effect_executor().set_asks_viewer(!scripted.host.is_empty());
     answers.hold(scripted);
     let asks_mark = kernel.deferred_asks_mark();
-    let outcomes = dispatch(trait_name, event, payload, settle_ms);
+    let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
+    let outcomes = match refused {
+        Some(refusal) => Err(refusal),
+        None => dispatch(trait_name, event, payload, settle_ms),
+    };
     let unused = answers.unused();
     answers.hold(ScriptedAnswers::default());
     kernel.effect_executor().set_asks_viewer(false);
@@ -1195,6 +1217,48 @@ mod tests {
         let persist = claimer_persist(&report);
         assert_eq!(persist["status"], "failed", "{report}");
         assert!(persist.to_string().contains("created only by a program-session step"), "{persist}");
+    }
+
+    /// A routed panel whose button sends GO, and a boot signer whose SIGN only the program's own cascade delivers.
+    const CLIENT_REACH: &str = r#"{"name":"Reach","typeContractVersion":1,"orbitals":[
+        {"name":"Ui","entity":{"name":"Obj","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"went","type":"string"}]},
+         "traits":[
+           {"name":"Panel","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+             {"from":"idle","to":"idle","event":"INIT","effects":[["render-ui","main",{"type":"button","label":"Go","action":"GO"}]]},
+             {"from":"idle","to":"idle","event":"GO","effects":[["set","@entity.went","go"]]}]}},
+           {"name":"Signer","linkedEntity":"Obj","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+             {"from":"idle","to":"idle","event":"SIGN","effects":[["set","@entity.went","signed"]]}]}}],
+         "pages":[{"name":"Home","path":"/","traits":[{"ref":"Panel"}]},{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Signer"}]}]}]}"#;
+
+    fn first_outcome(report: &serde_json::Value) -> serde_json::Value {
+        report["steps"][0]["outcomes"][0].clone()
+    }
+
+    #[test]
+    fn a_step_played_as_a_client_is_refused_an_event_no_client_can_send() {
+        let report = play_on(CLIENT_REACH, serde_json::json!([{ "trait": "Signer", "event": "SIGN", "client": true }])).unwrap();
+        let outcome = first_outcome(&report);
+        assert_eq!(outcome["executed"], false, "{report}");
+        assert!(outcome["failure"].as_str().is_some_and(|f| f.starts_with("not-client-sendable: ")), "{report}");
+    }
+
+    #[test]
+    fn control_a_step_played_as_a_client_plays_a_control_event() {
+        let report = play_on(CLIENT_REACH, serde_json::json!([{ "trait": "Panel", "event": "GO", "client": true }])).unwrap();
+        let outcome = first_outcome(&report);
+        assert_eq!((outcome["executed"].clone(), outcome["failure"].clone()), (serde_json::json!(true), serde_json::Value::Null), "{report}");
+    }
+
+    #[test]
+    fn control_the_internal_step_played_by_the_program_runs() {
+        let report = play_on(CLIENT_REACH, serde_json::json!([{ "trait": "Signer", "event": "SIGN" }])).unwrap();
+        assert_eq!(first_outcome(&report)["executed"], true, "{report}");
+    }
+
+    #[test]
+    fn a_client_flag_that_is_not_a_boolean_refuses_the_step() {
+        let refusal = play_refusable(CLIENT_REACH, serde_json::json!([{ "trait": "Panel", "event": "GO", "client": "yes" }])).unwrap_err();
+        assert!(refusal.error.contains("`client` must be true or false"), "{}", refusal.error);
     }
 
     #[test]
