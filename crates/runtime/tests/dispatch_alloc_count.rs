@@ -383,6 +383,7 @@ fn replay_schema() -> OrbitalSchema {
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+                "access_waivers": { "read": "an allocation fixture", "create": "an allocation fixture" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [{
                 "name": "Browse", "linkedEntity": "Item",
@@ -394,6 +395,7 @@ fn replay_schema() -> OrbitalSchema {
         }, {
             "name": "Notes",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "access_waivers": { "read": "an allocation fixture", "create": "an allocation fixture" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": []
         }]

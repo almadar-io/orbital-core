@@ -2314,15 +2314,12 @@ impl RuntimeKernel {
 
     /// The steps each place ran, by trait and event: (owner, trait, event, count, wall nanoseconds).
     pub(crate) fn step_costs(&self) -> Vec<(String, String, String, u64, u64)> {
-        let mut out: Vec<(String, String, String, u64, u64)> = self.step_costs.lock().iter().map(|((owner, trait_name, event), (count, ns))| (owner.clone(), trait_name.clone(), event.clone(), *count, *ns)).collect();
+        let mut out: Vec<(String, String, String, u64, u64)> = self.step_costs.lock().iter().map(|((place, trait_name, event), (count, ns))| (owner_label(*place), trait_name.clone(), event.clone(), *count, *ns)).collect();
         out.sort_by(|a, b| b.4.cmp(&a.4));
         out
     }
 
-    /// The label of the place this thread steps at: `program`, or `scheduler-<n>` (reports and schedules).
-    pub(crate) fn place_label(&self) -> String {
-        owner_label(self.owner_index())
-    }
+
 
     /// Hand `run`, a host's answer to a keyed ask, to `owner`'s mailbox, so it runs after the message that owner has in
     /// hand and in arrival order with its others; the answer to an ask a store driver's `frame` made goes to that frame's
@@ -3028,7 +3025,7 @@ impl RuntimeKernel {
     pub(crate) fn owned_by(progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, owner: &ProcessId) -> crate::resumable::Progress<crate::resumable::DispatchOutcomes> {
         match progress {
             crate::resumable::Progress::Await { mut continuation, requests } => {
-                continuation.owner = Some(owner.clone());
+                continuation.owner = Some(Box::new(owner.clone()));
                 crate::resumable::Progress::Await { continuation, requests }
             }
             done => done,

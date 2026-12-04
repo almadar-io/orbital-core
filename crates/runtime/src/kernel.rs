@@ -546,7 +546,7 @@ pub struct RuntimeKernel {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
-    step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(String, String, String), (u64, u64)>>,
+    step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(Option<usize>, String, String), (u64, u64)>>,
     /// The most evaluation steps one unit took, over the program's kernels, for `program/inputs { turns }`.
     unit_steps_peak: Arc<std::sync::atomic::AtomicU64>,
     /// The refusals the program's kernels made at a declared boundary, by kind (`kernel/refusals.rs`).

@@ -82,6 +82,7 @@ fn tickets_schema() -> OrbitalSchema {
             "name": "Main",
             "entity": {
                 "name": "Ticket", "persistence": "persistent",
+                "access_waivers": { "read": "a layout fixture: no viewer scopes its rows" },
                 "fields": [
                     { "name": "id", "type": "string" },
                     { "name": "status", "type": "string" },

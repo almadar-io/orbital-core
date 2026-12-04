@@ -279,7 +279,7 @@ impl crate::kernel::Turn<'_> {
         let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
         let spent = super::scheduler::clock_ns().saturating_sub(began);
         {
-            let place = self.place_label();
+            let place = self.owner_index();
             let mut costs = self.step_costs.lock();
             let entry = costs.entry((place, trait_name.to_string(), event_name.to_string())).or_default();
             entry.0 += 1;

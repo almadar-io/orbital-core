@@ -90,7 +90,7 @@ impl HereRunner {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a called unit asked the host on a kernel no host holds; its call ends");
             return drop(held);
         };
-        let acting = continuation.owner.clone().or_else(|| kernel.acting());
+        let acting = continuation.owner.as_deref().cloned().or_else(|| kernel.acting());
         self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel, acting });
     }
 
