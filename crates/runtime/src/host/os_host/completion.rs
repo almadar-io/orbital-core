@@ -119,6 +119,11 @@ impl Completions {
         true
     }
 
+    /// Whether a claimed completion is still being delivered.
+    pub fn delivering_any(&self) -> bool {
+        !self.delivering.lock().is_empty()
+    }
+
     /// The keys of every open call, sorted: completions still wanted (streams, pending deferred answers) and claimed
     /// completions whose delivery has not finished.
     pub fn live_keys(&self) -> Vec<String> {
@@ -429,6 +434,10 @@ impl crate::kernel::SessionPending for OsSessionPending {
     fn pending(&self, session: &str) -> bool {
         self.sink.session_pending(session, &self.completions.live_keys())
     }
+
+    fn work_in_flight(&self) -> bool {
+        self.completions.delivering_any() || self.sink.finite_pending(&self.completions.live_keys())
+    }
 }
 
 /// Dispatches a completion into a kernel as the event of the call's route: `emit.success` with the result
@@ -683,6 +692,13 @@ impl KernelCompletionSink {
 
     /// Whether a deferred key of `session` is still wanted: a pending ask, an open stream or subscription. `live` is
     /// the keys of every open call ([`Completions::live_keys`]).
+    /// Whether a finite ask (not a stream) of any requester is still open among `live`, or a completion is parked for
+    /// a runner.
+    pub fn finite_pending(&self, live: &[String]) -> bool {
+        self.parked.lock().as_ref().is_some_and(|parked| !parked.is_empty())
+            || self.requesters.lock().iter().any(|(key, (_, stream, _))| !*stream && live.contains(key))
+    }
+
     pub fn session_pending(&self, session: &str, live: &[String]) -> bool {
         self.requesters
             .lock()
@@ -999,6 +1015,21 @@ mod tests {
         sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
         let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
         assert!(Arc::ptr_eq(&ran_on, &kernel));
+    }
+
+    #[test]
+    fn an_open_deferred_call_is_work_in_flight() {
+        let (sink, _kernel) = served_sink();
+        sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
+        assert!(sink.finite_pending(&["k".to_string()]));
+        assert!(!sink.finite_pending(&[]), "control: a key no longer live is not in flight");
+    }
+
+    #[test]
+    fn control_an_open_stream_is_not_work_in_flight() {
+        let (sink, _kernel) = served_sink();
+        sink.requesters.lock().insert("s".to_string(), (Arc::new(Requester::default()), true, None));
+        assert!(!sink.finite_pending(&["s".to_string()]));
     }
     use orbital_core_base::json_value::from_json_value;
     use crate::resumable::CallRoutes;

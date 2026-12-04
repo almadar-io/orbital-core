@@ -1836,6 +1836,11 @@ impl RuntimeKernel {
         Ok(answer)
     }
 
+    /// The kernel the guest `handle` runs on; `None` once it has ended.
+    pub fn guest_kernel(&self, handle: &str) -> Option<Arc<RuntimeKernel>> {
+        self.guests.read().get(handle).map(|guest| Arc::clone(&guest.kernel))
+    }
+
     /// `program/live { kind: "guest", guest }`, polled by the host's stream: one tick pass of the hosted guest `handle`,
     /// with what its deferred completions moved, painted and emitted since the last pass (EXEC-DIST-14, EXEC-CONC-7). A guest without a host of its own has no clock to tick on and is refused.
     pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {

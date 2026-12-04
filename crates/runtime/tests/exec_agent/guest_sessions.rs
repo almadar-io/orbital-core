@@ -894,6 +894,41 @@ fn control_a_guests_ticks_continue_while_its_tab_is_connected() {
     assert!(!matches!(kernel.guest_tick_pass(&handle), Ok(orbital_core_runtime::kernel::GuestTicks::Closed)));
 }
 
+struct GuestWork(std::sync::atomic::AtomicBool);
+impl orbital_core_runtime::kernel::SessionPending for GuestWork {
+    fn pending(&self, _session: &str) -> bool {
+        false
+    }
+    fn work_in_flight(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn closed_tab_with_guest_work(busy: bool) -> (RuntimeKernel, String, Arc<GuestWork>) {
+    let kernel = session_opener();
+    let stream = kernel.open_session_stream("tab-a");
+    let handle = open_in_session(&kernel, "tab-a");
+    let work = Arc::new(GuestWork(std::sync::atomic::AtomicBool::new(busy)));
+    kernel.guest_kernel(&handle).unwrap().set_session_pending(work.clone());
+    drop(stream);
+    (kernel, handle, work)
+}
+
+#[test]
+fn a_closed_tabs_session_outlives_its_guests_call_in_flight_and_ends_after_it() {
+    let (kernel, handle, work) = closed_tab_with_guest_work(true);
+    assert!(kernel.guest_kernel(&handle).is_some(), "the guest's call in flight is the tab's own work (EXEC-DIST-9)");
+    work.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    kernel.free_quiet_sessions();
+    assert!(kernel.guest_kernel(&handle).is_none());
+}
+
+#[test]
+fn control_a_closed_tabs_guest_with_no_call_in_flight_ends_with_it() {
+    let (kernel, handle, _work) = closed_tab_with_guest_work(false);
+    assert!(kernel.guest_kernel(&handle).is_none());
+}
+
 fn paints(name: &str, content: &str) -> serde_json::Value {
     json!({
         "name": name,
