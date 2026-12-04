@@ -14,10 +14,6 @@ impl Drop for CrashNote {
 
 impl RuntimeKernel {
 
-    pub(in crate::kernel) fn hold_stamp(&self, now: f64) -> DispatchStamp {
-        self.turn_here().hold_stamp(now)
-    }
-
     /// Replace the front tick plan that runs over every row by one plan per row of its trait's entity.
     pub(super) fn expand_tick_rows(&self, plans: &mut VecDeque<SeedPlan>, io: &crate::resumable::IoPort) -> Result<(), Fault> {
         let Some(front) = plans.front() else {

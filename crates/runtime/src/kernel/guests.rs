@@ -1840,7 +1840,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let now = (*self.scratch().dispatch_now.read())?;
-        Some(guest.turn_here().hold_stamp(now))
+        Some(guest.program_turn().hold_stamp(now))
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
@@ -2121,12 +2121,12 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             let _stamp = match (host.is_none(), asker_now) {
-                (true, Some(now)) => Some(guest.hold_stamp(now)),
+                (true, Some(now)) => Some(guest.program_turn().hold_stamp(now)),
                 _ => None,
             };
             let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let outcomes = if mount {
-                mount_seeds(&guest.turn_here(), host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
+                mount_seeds(&guest.program_turn(), host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
             } else {
                 Vec::new()
             };
@@ -2503,7 +2503,7 @@ impl crate::kernel::Turn<'_> {
         };
         let _stamp = self.stamp_guest(guest, session.host.is_some());
         let outcomes = if mount {
-            mount_seeds(&guest.turn_here(), session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
+            mount_seeds(&guest.program_turn(), session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
         } else {
             Vec::new()
         };
