@@ -36,7 +36,7 @@ fn loaded(fetch: serde_json::Value) -> Option<Value> {
         KernelConfig::default(),
     );
     kernel.register_schema(schema).unwrap();
-    let out = kernel.host_turn(None).dispatch("Loader", None, "GO", Value::Null).unwrap();
+    let out = kernel.program_turn().dispatch("Loader", None, "GO", Value::Null).unwrap();
     out.iter().find_map(|(_, r)| {
         r.effect_results.iter().find_map(|er| match &er.effect {
             orbital_core_base::effect_types::Effect::Emit { event, payload }

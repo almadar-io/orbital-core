@@ -28,14 +28,14 @@ fn exec_tick_2_a_sibling_with_a_same_named_arm_and_no_listens_does_not_hear_a_ti
             ]
         }]
     }));
-    kernel.host_turn(None).dispatch_with_server_leg("App", "Ticker", None, "INIT", Value::Null, None).unwrap();
+    kernel.program_turn().dispatch_with_server_leg("App", "Ticker", None, "INIT", Value::Null, None).unwrap();
 
-    let tick = kernel.host_turn(None).dispatch_tick("Main", "Ticker", None, "beat", None).unwrap();
+    let tick = kernel.program_turn().dispatch_tick("Main", "Ticker", None, "beat", None).unwrap();
     assert_eq!(tick.emits.len(), 1);
     let states = &tick.emits[0].dispatch.response.states;
     assert_eq!(states.get("Listener").map(String::as_str), Some("heard"), "control: the declared listener hears it");
     assert_ne!(states.get("Sibling").map(String::as_str), Some("overheard"), "no bare-key broadcast of a tick emit");
-    assert_ne!(kernel.host_turn(None).snapshot_trait("Sibling", None).state, "overheard");
+    assert_ne!(kernel.program_turn().snapshot_trait("Sibling", None).state, "overheard");
 }
 
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -60,7 +60,7 @@ fn client_tick(effects: Json) -> TickDispatch {
             }]
         }]
     }));
-    kernel.host_turn(None).dispatch_tick("Main", "Editor", None, "autosave", Some("tab-1")).unwrap()
+    kernel.program_turn().dispatch_tick("Main", "Editor", None, "autosave", Some("tab-1")).unwrap()
 }
 
 /// EXEC-TICK-3: a client tick's browser-store writes leave as one tick leg carrying the pre-tick state and row.

@@ -54,7 +54,7 @@ fn kernel() -> RuntimeKernel {
 
 fn run(event: &str) -> ProcessEventResult {
     let outcomes = kernel()
-        .host_turn(None).dispatch("Preview", None, event, Value::Null)
+        .program_turn().dispatch("Preview", None, event, Value::Null)
         .unwrap();
     outcomes
         .into_iter()

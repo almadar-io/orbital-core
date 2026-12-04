@@ -223,19 +223,19 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
 /// the process whose parked dispatch it is answering. `held` records whether the session's own next message, sent by the
 /// answering thread as the nesting began, was refused with a named end (the thread's wait on it would be its own answer's
 /// wait) rather than queued.
-fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, request: &IoRequest) -> IoAnswer {
+fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, session: Option<&str>, request: &IoRequest) -> IoAnswer {
     match request {
         IoRequest::CallService { key: None, .. } => {
-            let own_next = match (held.get().is_none(), kernel.thread_session()) {
+            let own_next = match (held.get().is_none(), session) {
                 (true, Some(session)) => {
                     let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
-                    kernel.host_turn(None).send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start)).ok()
+                    kernel.host_turn(Some(session)).send_viewer_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start)).ok()
                 }
                 _ => None,
             };
-            let result = kernel.host_turn(None)
+            let result = kernel.host_turn(session)
                 .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
-                .and_then(|progress| drive_blocking(kernel, progress, &|inner| serve_nesting(kernel, scope, answer, nested, held, inner)));
+                .and_then(|progress| drive_blocking(kernel, progress, &|inner| serve_nesting(kernel, scope, answer, nested, held, session, inner)));
             if let Some(reply) = own_next {
                 let refused = reply.wait().err().is_some_and(|error| error.to_string().contains("waits on the host's answer"));
                 held.set(Some(refused));
@@ -264,7 +264,7 @@ fn nested_look_on_a_thread(served: &Served, session: &'static str) -> Receiver<(
         let held = std::cell::Cell::new(None);
         let outer = turn
             .start_dispatch("Outer", None, "ASK", Value::Null, None, None)
-            .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, request)));
+            .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, Some(session), request)));
         drop(scope);
         let _ = tx.send((outer.map(|_| ()).map_err(|e| e.to_string()), nested.into_inner(), held.get()));
     });
@@ -300,9 +300,9 @@ fn nested_program_look_on_a_thread(served: &Served) -> Receiver<(Result<(), Stri
         let scope = sink.begin_dispatch();
         let nested = RefCell::new(None);
         let held = std::cell::Cell::new(None);
-        let outer = kernel.host_turn(None)
+        let outer = kernel.program_turn()
             .start_dispatch("Outer", None, "ASK", Value::Null, None, None)
-            .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, request)));
+            .and_then(|progress| drive_blocking(&kernel, progress, &|request| serve_nesting(&kernel, &scope, &*answer, &nested, &held, None, request)));
         drop(scope);
         let _ = tx.send((outer.map(|_| ()).map_err(|e| e.to_string()), nested.into_inner()));
     });

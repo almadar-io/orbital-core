@@ -148,7 +148,7 @@ fn kernel_with(schema: OrbitalSchema) -> RuntimeKernel {
 fn dispatch_bubbles_embedded_emit_to_host_listener() {
     let kernel = kernel_with(notes_like_schema());
     let outcomes = kernel
-        .host_turn(None).dispatch(
+        .program_turn().dispatch(
             "InlineButtonRender3",
             None,
             "CREATE_DRAFT",
@@ -169,7 +169,7 @@ fn a_lifecycle_seed_runs_on_the_trait_it_names_and_not_on_the_traits_that_embed_
     for event in ["INIT", "LOAD", "$MOUNT"] {
         let kernel = kernel_with(notes_like_schema());
         let outcomes = kernel
-            .host_turn(None).dispatch("InlineButtonRender3", None, event, Value::Object(Default::default()))
+            .program_turn().dispatch("InlineButtonRender3", None, event, Value::Object(Default::default()))
             .unwrap();
         assert!(
             !outcomes.iter().any(|(t, _)| t == "NoteCatalog"),
@@ -178,10 +178,10 @@ fn a_lifecycle_seed_runs_on_the_trait_it_names_and_not_on_the_traits_that_embed_
         );
     }
     let kernel = kernel_with(notes_like_schema());
-    let own = kernel.host_turn(None).dispatch("NoteCatalog", None, "INIT", Value::Object(Default::default())).unwrap();
+    let own = kernel.program_turn().dispatch("NoteCatalog", None, "INIT", Value::Object(Default::default())).unwrap();
     assert!(own.iter().any(|(t, r)| t == "NoteCatalog" && r.executed), "control: the host's own INIT still runs");
     let bubbled = kernel
-        .host_turn(None).dispatch("InlineButtonRender3", None, "CREATE_DRAFT", Value::Object(Default::default()))
+        .program_turn().dispatch("InlineButtonRender3", None, "CREATE_DRAFT", Value::Object(Default::default()))
         .unwrap();
     assert!(bubbled.iter().any(|(t, _)| t == "NotePersistor"), "control: a UI event still bubbles to the host's listeners");
 }
@@ -192,7 +192,7 @@ fn a_lifecycle_seed_runs_on_the_trait_it_names_and_not_on_the_traits_that_embed_
 fn dispatch_unembedded_trait_is_single_scope() {
     let kernel = kernel_with(notes_like_schema());
     let outcomes = kernel
-        .host_turn(None).dispatch("NoteCatalog", None, "INIT", Value::Null)
+        .program_turn().dispatch("NoteCatalog", None, "INIT", Value::Null)
         .unwrap();
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].0, "NoteCatalog");
@@ -202,7 +202,7 @@ fn dispatch_unembedded_trait_is_single_scope() {
 fn dispatch_does_not_bubble_internal_emit_effects() {
     let kernel = kernel_with(internal_emit_schema());
     let outcomes = kernel
-        .host_turn(None).dispatch("Child", None, "SEED", Value::Object(Default::default()))
+        .program_turn().dispatch("Child", None, "SEED", Value::Object(Default::default()))
         .unwrap();
     assert!(
         outcomes
@@ -273,7 +273,7 @@ fn embed_bubble_realizes_every_declared_host_transition_listener() {
                 }
                 checked += 1;
                 let outcomes = kernel
-                    .host_turn(None).dispatch(candidate, None, &l.event, Value::Null)
+                    .program_turn().dispatch(candidate, None, &l.event, Value::Null)
                     .unwrap();
                 assert!(
                     outcomes.iter().any(|(t, _)| t == &listener_def.name),
@@ -356,7 +356,7 @@ fn same_name_route_from_embedded_child_delivers_once() {
         false,
     ));
     let outcomes = kernel
-        .host_turn(None).dispatch("Child", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Child", None, "REQUEST", Value::Null)
         .unwrap();
     assert_eq!(deliveries(&outcomes, "Host"), 1, "{outcomes:?}");
     let host = outcomes.iter().find(|(t, _)| t == "Host").unwrap();
@@ -370,7 +370,7 @@ fn same_name_route_through_a_transitive_embed_delivers_once() {
         true,
     ));
     let outcomes = kernel
-        .host_turn(None).dispatch("Child", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Child", None, "REQUEST", Value::Null)
         .unwrap();
     assert_eq!(deliveries(&outcomes, "Host"), 1, "{outcomes:?}");
 }
@@ -380,7 +380,7 @@ fn same_name_route_through_a_transitive_embed_delivers_once() {
 fn embedded_child_without_route_delivers_once() {
     let kernel = kernel_with(double_delivery_schema(serde_json::json!([]), false));
     let outcomes = kernel
-        .host_turn(None).dispatch("Child", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Child", None, "REQUEST", Value::Null)
         .unwrap();
     assert_eq!(deliveries(&outcomes, "Host"), 1);
 }
@@ -393,7 +393,7 @@ fn route_from_unembedded_source_still_delivers() {
         false,
     ));
     let outcomes = kernel
-        .host_turn(None).dispatch("Other", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Other", None, "REQUEST", Value::Null)
         .unwrap();
     assert_eq!(deliveries(&outcomes, "Host"), 1, "{outcomes:?}");
 }
@@ -406,7 +406,7 @@ fn differently_named_route_from_embedded_child_is_a_second_delivery() {
         false,
     ));
     let outcomes = kernel
-        .host_turn(None).dispatch("Child", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Child", None, "REQUEST", Value::Null)
         .unwrap();
     assert_eq!(deliveries(&outcomes, "Host"), 2, "{outcomes:?}");
 }
@@ -419,10 +419,10 @@ fn dedup_does_not_leak_across_dispatches() {
         false,
     ));
     kernel
-        .host_turn(None).dispatch("Child", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Child", None, "REQUEST", Value::Null)
         .unwrap();
     let second = kernel
-        .host_turn(None).dispatch("Child", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Child", None, "REQUEST", Value::Null)
         .unwrap();
     assert_eq!(deliveries(&second, "Host"), 1);
 }
@@ -435,7 +435,7 @@ fn host_seeded_dispatch_delivers_once() {
         false,
     ));
     let outcomes = kernel
-        .host_turn(None).dispatch("Host", None, "REQUEST", Value::Null)
+        .program_turn().dispatch("Host", None, "REQUEST", Value::Null)
         .unwrap();
     assert_eq!(deliveries(&outcomes, "Host"), 1);
 }

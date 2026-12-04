@@ -56,7 +56,7 @@ fn kernel(next_guard: Option<serde_json::Value>) -> RuntimeKernel {
 
 fn front_leg(k: &RuntimeKernel) -> orbital_core_runtime::effects::EventRequest {
     let d = k
-        .host_turn(None).dispatch_with_server_leg("Dash", "Map", None, "GO", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Dash", "Map", None, "GO", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
     let leg = d.server_legs.into_iter().next().unwrap();

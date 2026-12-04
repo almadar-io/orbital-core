@@ -189,7 +189,7 @@ fn answer(rows: ValueMap) -> EventResponse {
 }
 
 fn frame(k: &EmbeddedKernel, t: &str) -> serde_json::Value {
-    serde_json::to_value(k.kernel().host_turn(None).snapshot_trait(t, None).entity).unwrap()
+    serde_json::to_value(k.kernel().program_turn().snapshot_trait(t, None).entity).unwrap()
 }
 
 /// A frame the client holds outside any flight is what it acknowledged: a host's write to the host's frame replaces it
@@ -197,7 +197,7 @@ fn frame(k: &EmbeddedKernel, t: &str) -> serde_json::Value {
 #[test]
 fn a_host_write_replaces_a_value_no_flight_predicted() {
     let k = kernel();
-    k.kernel().host_turn(None).restore_trait(
+    k.kernel().program_turn().restore_trait(
         "Loader",
         None,
         orbital_core_runtime::kernel::TraitSnapshot {
@@ -488,7 +488,7 @@ fn a_mount_seed_that_delegates_a_fetch_also_carries_its_shared_frame_to_a_statef
 #[test]
 fn a_remount_leg_carries_the_shared_frame_the_client_holds() {
     let (k, _) = mounted_composer();
-    k.kernel().host_turn(None).restore_trait(
+    k.kernel().program_turn().restore_trait(
         "Thread",
         None,
         orbital_core_runtime::kernel::TraitSnapshot { state: "idle".into(), entity: row(json!({ "activeChannel": "random" })) },
@@ -509,7 +509,7 @@ fn control_a_first_mount_leg_carries_the_default_the_seed_ran_from() {
 #[test]
 fn a_reseed_leg_carries_the_state_and_frame_the_client_holds_for_each_seed() {
     let (k, _) = mounted_composer();
-    k.kernel().host_turn(None).restore_trait(
+    k.kernel().program_turn().restore_trait(
         "Thread",
         None,
         orbital_core_runtime::kernel::TraitSnapshot { state: "idle".into(), entity: row(json!({ "activeChannel": "random" })) },
@@ -1330,7 +1330,7 @@ fn rows(trait_name: &str, focus: &str) -> ValueMap {
 }
 
 fn host_focus(k: &orbital_core_runtime::kernel::RuntimeKernel, trait_name: &str) -> Option<String> {
-    k.host_turn(None).snapshot_trait(trait_name, None).entity.get_path("focus").and_then(Value::as_str).map(str::to_string)
+    k.program_turn().snapshot_trait(trait_name, None).entity.get_path("focus").and_then(Value::as_str).map(str::to_string)
 }
 
 /// EXEC-DIST-10: a mount names the seeds the host runs; a browser-run trait the host's cascade reaches is no seed, so its
@@ -1338,21 +1338,21 @@ fn host_focus(k: &orbital_core_runtime::kernel::RuntimeKernel, trait_name: &str)
 #[test]
 fn a_host_mount_folds_the_row_of_a_browser_run_trait_that_is_no_seed() {
     let k = host_kernel();
-    k.host_turn(None).prepare_mount(&Default::default(), &[seed("Data")], None, Some(&rows("Display", "Ana")), None);
+    k.program_turn().prepare_mount(&Default::default(), &[seed("Data")], None, Some(&rows("Display", "Ana")), None);
     assert_eq!(host_focus(&k, "Display").as_deref(), Some("Ana"));
 }
 
 #[test]
 fn control_a_host_mount_folds_no_rider_row_for_a_seed_it_runs_itself() {
     let k = host_kernel();
-    k.host_turn(None).prepare_mount(&Default::default(), &[seed("Display")], None, Some(&rows("Display", "Ana")), None);
+    k.program_turn().prepare_mount(&Default::default(), &[seed("Display")], None, Some(&rows("Display", "Ana")), None);
     assert_ne!(host_focus(&k, "Display").as_deref(), Some("Ana"));
 }
 
 #[test]
 fn edge_a_host_mount_folds_the_row_of_a_server_trait_the_browser_ran_and_did_not_post() {
     let k = host_kernel();
-    k.host_turn(None).prepare_mount(&Default::default(), &[seed("Display")], None, Some(&rows("Data", "Ana")), None);
+    k.program_turn().prepare_mount(&Default::default(), &[seed("Display")], None, Some(&rows("Data", "Ana")), None);
     assert_eq!(host_focus(&k, "Data").as_deref(), Some("Ana"));
 }
 

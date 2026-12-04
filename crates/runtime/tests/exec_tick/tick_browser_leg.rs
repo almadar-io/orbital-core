@@ -43,7 +43,7 @@ fn tick_of(effects: Json) -> TickDispatch {
     );
     kernel.register_schema(schema).unwrap();
     kernel
-        .host_turn(None).dispatch_tick("Main", "Editor", None, "autosave", Some("tab-1"))
+        .program_turn().dispatch_tick("Main", "Editor", None, "autosave", Some("tab-1"))
         .unwrap()
 }
 

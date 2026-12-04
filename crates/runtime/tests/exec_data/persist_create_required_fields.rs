@@ -124,7 +124,7 @@ fn persist_create_missing_required_field_fails_and_routes_emit_failure() {
     let kernel = kernel_with(note_create_schema(), cache.clone());
 
     // `content` omitted entirely.
-    let result = kernel.host_turn(None)
+    let result = kernel.program_turn()
         .process_event(
             "NoteManage",
             Some("singleton"),
@@ -165,7 +165,7 @@ fn persist_create_with_all_required_fields_succeeds() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel_with(note_create_schema(), cache.clone());
 
-    let result = kernel.host_turn(None)
+    let result = kernel.program_turn()
         .process_event(
             "NoteManage",
             Some("singleton"),
@@ -196,7 +196,7 @@ fn persist_create_default_and_intrinsic_required_fields_are_never_reported_missi
     // `priority` (has a `default`) and `workingCopy` (`@intrinsic`) are both
     // declared `required: true` and both omitted here — neither should block
     // the write, only `content` is a real required column.
-    let result = kernel.host_turn(None)
+    let result = kernel.program_turn()
         .process_event(
             "NoteManage",
             Some("singleton"),
@@ -223,7 +223,7 @@ fn persist_create_merged_from_required_field_is_never_reported_missing() {
     // `name` is `required: true` but carries `mergedFrom` — the field the
     // inline rebind merge added from BrowseItem, never authored by
     // ChatMessage's own writer. Omitted here; only `content` is supplied.
-    let result = kernel.host_turn(None)
+    let result = kernel.program_turn()
         .process_event(
             "ChatCompose",
             Some("singleton"),

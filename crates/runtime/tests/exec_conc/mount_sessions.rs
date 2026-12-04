@@ -188,11 +188,11 @@ fn control_one_session_alone_holds_then_delivers_once_after_the_receivers_init()
 #[test]
 fn control_the_program_session_holds_then_delivers_as_before() {
     let kernel = TestKernel::server().build(level());
-    kernel.host_turn(None).mount_traits(["Seeder", "Body"]);
-    kernel.host_turn(None).dispatch("Seeder", None, "INIT", Value::Null).unwrap();
-    assert_eq!(kernel.host_turn(None).get_state("Body", None).map(|s| s.current_state), None, "held, not delivered before Body's INIT");
+    kernel.program_turn().mount_traits(["Seeder", "Body"]);
+    kernel.program_turn().dispatch("Seeder", None, "INIT", Value::Null).unwrap();
+    assert_eq!(kernel.program_turn().get_state("Body", None).map(|s| s.current_state), None, "held, not delivered before Body's INIT");
     assert_eq!(held(&kernel), (1, 1));
-    let init = kernel.host_turn(None).dispatch("Body", None, "INIT", Value::Null).unwrap();
+    let init = kernel.program_turn().dispatch("Body", None, "INIT", Value::Null).unwrap();
     assert_eq!(sets(&init), 1);
     assert_eq!(held(&kernel), (0, 0));
 }
@@ -218,9 +218,9 @@ fn held_client_ask() -> serde_json::Value {
 #[test]
 fn control_a_client_role_kernel_plans_its_legs_from_its_mount_as_before() {
     let kernel = TestKernel::client().build(held_client_ask());
-    kernel.host_turn(None).mount_traits(["Picker", "Asker"]);
-    kernel.host_turn(None).dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
-    let asker = kernel.host_turn(None).dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
+    kernel.program_turn().mount_traits(["Picker", "Asker"]);
+    kernel.program_turn().dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
+    let asker = kernel.program_turn().dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1")).unwrap();
     let events: Vec<&str> = asker.server_legs.iter().map(|l| l.event.as_str()).collect();
     assert_eq!(events, vec!["INIT", "ASKED"], "the seed's own replay, then the held ask once");
 }

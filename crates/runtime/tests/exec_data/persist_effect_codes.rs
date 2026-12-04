@@ -48,7 +48,7 @@ fn run(vector: &Vector, case: &Case) -> EventResponse {
     kernel.register_schema(vector.schema.clone()).unwrap();
     let payload: Value = from_json_value(&case.payload).unwrap();
     let outcomes = kernel
-        .host_turn(None).dispatch("Editor", None, &case.event, payload)
+        .program_turn().dispatch("Editor", None, &case.event, payload)
         .unwrap();
     EventResponse::from_process_results(&outcomes, "Editor", &case.event)
 }
@@ -185,7 +185,7 @@ fn store_run_program(program: OrbitalSchema, bound: bool, event: &str, id: &str)
     let host_rows = InMemoryEntityCache::new();
     let asked = std::sync::Mutex::new(Vec::new());
     let payload: Value = from_json_value(&(serde_json::json!({ "id": id }))).unwrap();
-    let progress = kernel.host_turn(None).start_dispatch("Desk", None, event, payload, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Desk", None, event, payload, None, None).unwrap();
     let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
         let ticket = matches!(request, IoRequest::ReadRow { entity_type, .. } | IoRequest::DeleteRow { entity_type, .. } if entity_type == "Ticket");
         assert!(!(bound && ticket), "a store-bound row ask reached the host: {request:?}");
@@ -242,7 +242,7 @@ fn a_dispatch_writes_the_seed_before_its_first_step_and_a_later_one_finds_it_lan
     let host_rows = Arc::new(InMemoryEntityCache::new());
     let run = || {
         let asked = std::sync::Mutex::new(Vec::new());
-        let progress = kernel.host_turn(None).start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
+        let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload(), None, None).unwrap();
         let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
             asked.lock().unwrap().push(request.clone());
             BlockingHost { source: host_rows.as_ref(), service: None, substrate: None }.answer(request)
@@ -279,7 +279,7 @@ fn resolve_t1_in(program: OrbitalSchema, bound: bool) -> Result<orbital_core_run
     kernel.register_schema(program).unwrap();
     let reference = from_json_value(&(serde_json::json!({ "entityType": "Ticket", "ids": ["t1"], "total": 1, "query": {} }))).unwrap();
     let host_rows = InMemoryEntityCache::new();
-    let mut progress = kernel.host_turn(None).start_resolve_rows(&reference, None).map_err(|e| e.to_string())?;
+    let mut progress = kernel.program_turn().start_resolve_rows(&reference, None).map_err(|e| e.to_string())?;
     loop {
         match progress {
             ResolveProgress::Done(page) => return Ok(page),
@@ -297,7 +297,7 @@ fn resolve_t1_in(program: OrbitalSchema, bound: bool) -> Result<orbital_core_run
                         IoReply { id: p.id, answer: BlockingHost { source: &host_rows, service: None, substrate: None }.answer(&p.request) }
                     })
                     .collect();
-                progress = kernel.host_turn(None).resume_resolve_rows(continuation, replies).map_err(|e| e.to_string())?;
+                progress = kernel.program_turn().resume_resolve_rows(continuation, replies).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -482,7 +482,7 @@ fn instances_after_looks(program: OrbitalSchema, looks: usize) -> (Vec<usize>, V
     let mut seen = Vec::new();
     for _ in 0..looks {
         let payload: Value = from_json_value(&serde_json::json!({ "id": "t1" })).unwrap();
-        let progress = kernel.host_turn(None).start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
+        let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
         let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
             BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
         })
@@ -526,7 +526,7 @@ fn an_answered_store_asks_helper_still_closing_is_dropped_once_its_close_lands()
     kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
     let host_rows = InMemoryEntityCache::new();
     let payload: Value = from_json_value(&serde_json::json!({ "id": "t1" })).unwrap();
-    let progress = kernel.host_turn(None).start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
     let asked = std::sync::Mutex::new(Vec::new());
     let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
         asked.lock().unwrap().push(format!("{request:?}"));
@@ -541,13 +541,13 @@ fn an_answered_store_asks_helper_still_closing_is_dropped_once_its_close_lands()
     let seen = EventResponse::from_process_results(&outcomes, "Desk", "LOOK").effect_results;
     assert!(seen.iter().flatten().any(|r| r.target.as_deref() == Some("SEEN")), "the fetch read its row: {seen:?}");
     for close in &pending {
-        assert!(kernel.host_turn(None).get_state("RowsHelper", Some(&close.key)).is_some(), "the helper waits for its close: {close:?}");
-        assert!(kernel.host_turn(None).get_state("RowsDriver", Some(&close.key)).is_none(), "control: the driver itself is gone at once: {close:?}");
+        assert!(kernel.program_turn().get_state("RowsHelper", Some(&close.key)).is_some(), "the helper waits for its close: {close:?}");
+        assert!(kernel.program_turn().get_state("RowsDriver", Some(&close.key)).is_none(), "control: the driver itself is gone at once: {close:?}");
     }
     for close in &pending {
         let closed: Value = from_json_value(&serde_json::json!({ "key": close.key })).unwrap();
-        kernel.host_turn(None).dispatch("RowsHelper", Some(&close.key), "CLOSED", closed).unwrap();
-        assert!(kernel.host_turn(None).get_state("RowsHelper", Some(&close.key)).is_none(), "the close landed and the helper went: {close:?}");
+        kernel.program_turn().dispatch("RowsHelper", Some(&close.key), "CLOSED", closed).unwrap();
+        assert!(kernel.program_turn().get_state("RowsHelper", Some(&close.key)).is_none(), "the close landed and the helper went: {close:?}");
     }
 }
 
@@ -566,7 +566,7 @@ fn guarded_take(id: &str, guarded: bool) -> serde_json::Value {
     }
     let payload: Value = from_json_value(&(serde_json::json!({ "id": id }))).unwrap();
     let event = if guarded { "TAKE_UNUSED" } else { "TAKE" };
-    let outcomes = kernel.host_turn(None).dispatch("Desk", None, event, payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Desk", None, event, payload).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Desk", event);
     let results: Vec<serde_json::Value> =
         response.effect_results.iter().flatten().map(|r| serde_json::to_value(r).unwrap()).collect();
@@ -649,7 +649,7 @@ fn run_events(program: OrbitalSchema, events: &[&str]) -> (Vec<Vec<serde_json::V
     let mut results = Vec::new();
     for event in events {
         let payload: Value = from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap();
-        let progress = kernel.host_turn(None).start_dispatch("Desk", None, event, payload, None, None).unwrap();
+        let progress = kernel.program_turn().start_dispatch("Desk", None, event, payload, None, None).unwrap();
         let outcomes = orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
             asked.lock().unwrap().push(request.clone());
             BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)
@@ -883,7 +883,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
     kernel.register_schema(store_program(true)).unwrap();
     let reference: orbital_core_base::row_set::RowSetRef = from_json_value(&(serde_json::json!({ "entityType": "Ticket", "ids": ["t1"], "total": 1, "query": {} }))).unwrap();
     let host = |request: &IoRequest| BlockingHost { source: source.as_ref(), service: None, substrate: None }.answer(request);
-    let mut progress = kernel.host_turn(None).start_resolve_rows(&reference, None).unwrap();
+    let mut progress = kernel.program_turn().start_resolve_rows(&reference, None).unwrap();
     let panicked = loop {
         match progress {
             ResolveProgress::Done(page) => panic!("the resolve ended without asking the host's source: {page:?}"),
@@ -891,7 +891,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
                 let (landed, wait) = std::sync::mpsc::channel();
                 continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
                 wait.recv().unwrap();
-                progress = kernel.host_turn(None).resume_resolve_rows(continuation, Vec::new()).unwrap();
+                progress = kernel.program_turn().resume_resolve_rows(continuation, Vec::new()).unwrap();
             }
             ResolveProgress::Await { continuation, requests } => {
                 let panicked = requests.iter().any(|ask| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host(&ask.request))).is_err());
@@ -902,7 +902,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
     };
     assert!(panicked, "the driver's Mirror read reaches the host's source, which panics there");
     source.armed.store(false, std::sync::atomic::Ordering::SeqCst);
-    let mut progress = kernel.host_turn(None).start_resolve_rows(&reference, None).expect("control: the kernel serves the next request");
+    let mut progress = kernel.program_turn().start_resolve_rows(&reference, None).expect("control: the kernel serves the next request");
     let page = loop {
         match progress {
             ResolveProgress::Done(page) => break page,
@@ -913,7 +913,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
                     wait.recv().unwrap();
                 }
                 let replies = requests.iter().map(|ask| IoReply { id: ask.id, answer: host(&ask.request) }).collect();
-                progress = kernel.host_turn(None).resume_resolve_rows(continuation, replies).unwrap();
+                progress = kernel.program_turn().resume_resolve_rows(continuation, replies).unwrap();
             }
         }
     };

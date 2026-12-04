@@ -95,7 +95,7 @@ fn reference() -> RowSetRef {
 fn start_on_a_thread(kernel: &Arc<RuntimeKernel>) -> ResolveProgress {
     let (tx, rx) = channel();
     let kernel = Arc::clone(kernel);
-    std::thread::spawn(move || drop(tx.send(kernel.host_turn(None).start_resolve_rows(&reference(), None))));
+    std::thread::spawn(move || drop(tx.send(kernel.program_turn().start_resolve_rows(&reference(), None))));
     rx.recv_timeout(BOUND)
         .unwrap_or_else(|_| panic!("the resolve blocked its caller for {BOUND:?} instead of parking"))
         .expect("the resolve started")
@@ -138,7 +138,7 @@ fn a_resolve_whose_store_call_has_not_answered_parks_with_no_request_and_complet
         wake.recv_timeout(BOUND).expect("the wake never fired after the reply landed");
         assert!(continuation.reply_ready());
         parks += 1;
-        progress = served.kernel.host_turn(None).resume_resolve_rows(continuation, Vec::new()).expect("the resolve resumed");
+        progress = served.kernel.program_turn().resume_resolve_rows(continuation, Vec::new()).expect("the resolve resumed");
     };
     assert!(parks >= 1, "the driver had not answered when the resolve started, yet it did not park");
     assert_eq!(page.rows.iter().map(row_id).collect::<Vec<_>>(), vec!["t1"]);
@@ -162,7 +162,7 @@ fn control_an_immediately_answered_resolve_parks_for_its_frames_reply_and_is_don
                 let (landed, wait) = channel();
                 continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
                 wait.recv_timeout(BOUND).expect("the reply never landed");
-                progress = served.kernel.host_turn(None).resume_resolve_rows(continuation, Vec::new()).expect("the resolve resumed");
+                progress = served.kernel.program_turn().resume_resolve_rows(continuation, Vec::new()).expect("the resolve resumed");
             }
         }
     }

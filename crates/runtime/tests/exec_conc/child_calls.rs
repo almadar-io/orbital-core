@@ -283,7 +283,7 @@ fn complete(served: &Served, key: String, site: CallSite) {
 }
 
 fn state(kernel: &RuntimeKernel, trait_name: &str, row: &str) -> String {
-    kernel.host_turn(None).get_state(trait_name, Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state(trait_name, Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// `GO` of [`ordered_program`] run as `message` or on a host's thread, the second child's read answered and its row done

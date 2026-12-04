@@ -41,7 +41,7 @@ fn program() -> OrbitalSchema {
 }
 
 fn line_state(kernel: &RuntimeKernel) -> Option<String> {
-    kernel.host_turn(None).get_state("Line", Some(ROW)).map(|s| s.current_state)
+    kernel.program_turn().get_state("Line", Some(ROW)).map(|s| s.current_state)
 }
 
 /// Run `event` on the row through a host that answers the file read later in the same dispatch, holding the dispatch at
@@ -60,7 +60,7 @@ fn states_seen_by_another_thread(event: &'static str) -> Vec<(String, Option<Str
                 IoRequest::Os { .. } => IoAnswer::Os(Ok(from_json_value::<Value>(&json!({ "data": "aGk=" })).unwrap().into())),
                 other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
             };
-            let started = kernel.host_turn(None).start_dispatch("Line", Some(ROW), event, Value::Null, None, None).map_err(|e| e.to_string())?;
+            let started = kernel.program_turn().start_dispatch("Line", Some(ROW), event, Value::Null, None, None).map_err(|e| e.to_string())?;
             drive_blocking(&kernel, started, &answer).map(|_| ()).map_err(|e| e.to_string())
         })
     };

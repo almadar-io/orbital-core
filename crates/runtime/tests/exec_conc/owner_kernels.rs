@@ -30,7 +30,7 @@ fn program() -> OrbitalSchema {
 
 fn work(kernel: &RuntimeKernel, row: &str, n: u64) -> Duration {
     let started = Instant::now();
-    kernel.host_turn(None).dispatch("Line", Some(row), "WORK", from_json_value(&json!({ "key": row, "n": n })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Line", Some(row), "WORK", from_json_value(&json!({ "key": row, "n": n })).unwrap()).unwrap();
     started.elapsed()
 }
 
@@ -48,7 +48,7 @@ fn sized(kernel: &RuntimeKernel, at_least: Duration) -> u64 {
 }
 
 fn state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
@@ -157,7 +157,7 @@ fn a_served_program_steps_its_rows_on_their_owners_in_parallel() {
         // As a completion no one awaits (a socket read on the central orb) fans out: its deliveries are sent.
         let _detached = kernel.enter_detached();
         for row in &rows {
-            kernel.host_turn(None).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap();
+            kernel.program_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap();
         }
     }
     // With two schedulers or more, two of them are inside a unit of a row of theirs at once.
@@ -192,7 +192,7 @@ fn a_served_http_endpoints_keyed_rows_are_owned_by_schedulers_and_run_in_paralle
     schedule.let_pass("program");
     let runs: Vec<_> = rows.iter().map(|row| {
         let (owner, row) = (kernel.owner_of_site("Line", row), row.clone());
-        std::thread::spawn(move || owner.host_turn(None).dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap())
+        std::thread::spawn(move || owner.program_turn().dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap())
     }).collect();
     // With two schedulers or more, two of them are inside a unit of an http row of theirs at once.
     if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
@@ -217,7 +217,7 @@ fn an_owners_running_message_is_work_in_flight_until_it_ends() {
     let n = sized(&kernel, Duration::from_millis(200));
     {
         let _detached = kernel.enter_detached();
-        kernel.host_turn(None).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "w1", "n": n })).unwrap()).unwrap();
+        kernel.program_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "w1", "n": n })).unwrap()).unwrap();
     }
     assert!(kernel.owner_work_in_flight(), "the row's message is waiting or running");
     wait_done(&kernel, &["w1"], Duration::from_secs(30));
@@ -379,7 +379,7 @@ fn unserved_second_session_entry_runs_beside_the_first() {
 #[test]
 fn control_a_hosts_dispatch_has_its_rows_done_when_it_returns() {
     let kernel = served();
-    kernel.host_turn(None).dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "h1", "n": 1000 })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "h1", "n": 1000 })).unwrap()).unwrap();
     assert_eq!(state(&kernel, "h1"), "done");
     assert!(!kernel.owner_work_in_flight(), "nothing was sent");
 }
@@ -415,10 +415,10 @@ fn a_served_programs_singletons_stay_on_the_program_kernel_one_after_the_other()
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.run_free();
-    let singleton = |name: &str| kernel.host_turn(None).get_state(name, None).map(|s| s.current_state).unwrap_or_default();
+    let singleton = |name: &str| kernel.program_turn().get_state(name, None).map(|s| s.current_state).unwrap_or_default();
     {
         let _detached = kernel.enter_detached();
-        kernel.host_turn(None).dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
+        kernel.program_turn().dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
     }
     assert!((1..8).all(|i| singleton(&format!("S{i}")) == "done"), "the detached dispatch stepped every singleton in place, none was sent");
     let passed = schedule.passed();
@@ -433,7 +433,7 @@ fn control_unserved_singletons_run_one_after_the_other() {
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "k");
     schedule.run_free();
-    kernel.host_turn(None).dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
     let passed = schedule.passed();
     assert!(passed.len() >= 16, "the hub and its seven singletons each stepped: {passed:?}");
     assert!(!passed.windows(2).any(|pair| pair[0] == "k:unit-begin" && pair[1] == "k:unit-begin"), "one process ran two singletons at once: {passed:?}");

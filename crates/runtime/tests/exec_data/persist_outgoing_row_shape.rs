@@ -94,7 +94,7 @@ fn a_create_whose_non_nullable_field_is_null_is_refused_before_the_store_is_aske
 fn control_the_same_row_already_stored_fails_the_read_with_the_same_message() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
-    let progress = kernel.host_turn(None).start_dispatch("Composer", None, "LIST", Value::Null, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Composer", None, "LIST", Value::Null, None, None).unwrap();
     let outcomes = drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(misfit_row()))])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
@@ -151,7 +151,7 @@ fn control_a_field_left_out_of_a_create_is_not_a_misfit() {
 fn a_program_session_write_is_checked_the_same() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
-    let ran = kernel.host_turn(None).dispatch("Writer", None, "WRITE", data(misfit_row())).unwrap();
+    let ran = kernel.program_turn().dispatch("Writer", None, "WRITE", data(misfit_row())).unwrap();
     let persist = ran
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

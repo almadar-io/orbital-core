@@ -927,8 +927,12 @@ impl crate::kernel::Turn<'_> {
     /// steps 4c and 4d). The sender's visits go with it and come back with the reply; the callee steps in the session,
     /// asker, program step, stamp, locale and host scope this thread steps in now.
     fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> Result<UnitReply, UnitFailed> {
-        if let Err(error) = pool.refuse_hold_of_a_scheduler_thread(&format!("a call to {}", unit.item.trait_name)) {
-            return Err(UnitFailed { fault: Fault::Kernel(error), requeue: None });
+        // Inside a host ask (a guest's dispatch run in place while its opener's turn is parked on it) the wait is part of
+        // the host's answer, as `wait_on_host` holds (EXEC-CONC-2).
+        if !super::scheduler::in_host_ask() {
+            if let Err(error) = pool.refuse_hold_of_a_scheduler_thread(&format!("a call to {}", unit.item.trait_name)) {
+                return Err(UnitFailed { fault: Fault::Kernel(error), requeue: None });
+            }
         }
         let pending = self.send_unit_call(pool, to, unit, creates, visited, scope);
         RuntimeKernel::called_reply(pending.wait(), visited)

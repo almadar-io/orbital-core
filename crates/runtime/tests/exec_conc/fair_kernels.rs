@@ -28,11 +28,11 @@ fn kernel() -> Arc<RuntimeKernel> {
 }
 
 fn heavy(kernel: &RuntimeKernel, n: u64) {
-    kernel.host_turn(None).dispatch("Desk", None, "HEAVY", from_json_value(&json!({ "n": n })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Desk", None, "HEAVY", from_json_value(&json!({ "n": n })).unwrap()).unwrap();
 }
 
 fn light(kernel: &RuntimeKernel) {
-    kernel.host_turn(None).dispatch("Desk", None, "LIGHT", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Desk", None, "LIGHT", Value::Null).unwrap();
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn inside_one_kernel_a_light_request_runs_beside_the_held_dispatch() {
     schedule.await_at("k:unit-begin");
     let waiter = {
         let busy = Arc::clone(&busy);
-        std::thread::spawn(move || busy.host_turn(None).dispatch("Desk", None, "LIGHT", Value::Null).is_ok())
+        std::thread::spawn(move || busy.program_turn().dispatch("Desk", None, "LIGHT", Value::Null).is_ok())
     };
     assert_eq!(schedule.await_parked(2), ["k:unit-begin", "k:unit-begin"], "the light request did not stand inside a unit beside the held dispatch");
     schedule.run_free();

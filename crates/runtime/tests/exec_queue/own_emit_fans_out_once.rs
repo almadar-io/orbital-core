@@ -44,7 +44,7 @@ fn deliveries(listener_arm_from: &str) -> usize {
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    k.host_turn(None).dispatch("Detail", None, "INIT", Value::Null)
+    k.program_turn().dispatch("Detail", None, "INIT", Value::Null)
         .unwrap()
         .iter()
         .filter(|(t, r)| t == "Thread" && r.executed)
@@ -83,7 +83,7 @@ fn control_a_listener_of_an_unhandled_emit_also_takes_it_once() {
     );
     k.register_schema(schema).unwrap();
     let ran = k
-        .host_turn(None).dispatch("Detail", None, "INIT", Value::Null)
+        .program_turn().dispatch("Detail", None, "INIT", Value::Null)
         .unwrap()
         .iter()
         .filter(|(t, r)| t == "Thread" && r.executed)

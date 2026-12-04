@@ -32,11 +32,11 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 
 fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
     let _detached = kernel.enter_detached();
-    kernel.host_turn(None).dispatch(trait_name, None, event, payload(body)).unwrap();
+    kernel.program_turn().dispatch(trait_name, None, event, payload(body)).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 fn label_of(point: &str) -> String {
@@ -453,7 +453,7 @@ fn row_asked_held_open(served: &Served) -> ((String, CallSite), DispatchScope) {
     {
         let inner = Arc::clone(&served.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = served.kernel.host_turn(None).start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
+        let started = served.kernel.program_turn().start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
         drive_blocking(&served.kernel, started, &answer).expect("SEND_ASK ran to its end");
     }
     assert_eq!(line_state(&served.kernel, "y"), "asked");
@@ -622,7 +622,7 @@ fn stamped_row(sent: bool) -> String {
     if sent {
         detached(&served.kernel, "Desk", "STAMP", json!({ "key": "y" }));
     } else {
-        served.kernel.host_turn(None).dispatch("Desk", None, "STAMP", payload(json!({ "key": "y" }))).unwrap();
+        served.kernel.program_turn().dispatch("Desk", None, "STAMP", payload(json!({ "key": "y" }))).unwrap();
     }
     until("the row stepped the stamped delivery", || matches!(line_state(&served.kernel, "y").as_str(), "same" | "split") && !served.kernel.owner_work_in_flight());
     line_state(&served.kernel, "y")
@@ -674,7 +674,7 @@ fn asked_row(sent: bool) -> String {
         let _detached = sent.then(|| served.kernel.enter_detached());
         turn.dispatch("View", None, "PUSH", payload(json!({ "key": "a" }))).unwrap();
     }
-    let state = || served.kernel.host_turn(None).get_state("Line", Some("a")).map(|s| s.current_state).unwrap_or_default();
+    let state = || served.kernel.program_turn().get_state("Line", Some("a")).map(|s| s.current_state).unwrap_or_default();
     until("the row stepped the viewer's delivery", || matches!(state().as_str(), "alice" | "other") && !served.kernel.owner_work_in_flight());
     state()
 }
@@ -735,7 +735,7 @@ fn rally_served() -> Option<(Arc<RuntimeKernel>, serde_json::Value)> {
 }
 
 fn ping_state(kernel: &RuntimeKernel) -> String {
-    kernel.host_turn(None).get_state("Ping", Some("p")).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state("Ping", Some("p")).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// EXEC-QUEUE-4 (survey D2, D9): a cycle A→B→A of deliveries sent between two owners is one dispatch's cascade, so the
@@ -758,7 +758,7 @@ fn control_a_cycle_stepped_in_place_is_cut_at_the_cap() {
         eprintln!("skipped: one row kernel cannot hold the two rows apart");
         return;
     };
-    let outcomes = kernel.host_turn(None).dispatch("Desk", None, "SERVE_BALL", payload(serve)).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Desk", None, "SERVE_BALL", payload(serve)).unwrap();
     assert!(outcomes.iter().any(|(_, step)| step.cascade_cut.is_some()), "the in-place rally was not cut");
     assert_ne!(ping_state(&kernel), "ran_out");
 }
@@ -780,11 +780,11 @@ fn sent_then_stepped_in_place(run_sent_first: bool) -> String {
         schedule.allow(&pick);
         until("the sent ONE stepped the row", || line_state(&kernel, "y") == "one");
         schedule.run_free();
-        kernel.host_turn(None).dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap();
+        kernel.program_turn().dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap();
     } else {
         let two = {
             let kernel = Arc::clone(&kernel);
-            std::thread::spawn(move || kernel.host_turn(None).dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap())
+            std::thread::spawn(move || kernel.program_turn().dispatch("Desk", None, "SEND_TWO", payload(json!({ "key": "y" }))).unwrap())
         };
         until("the dispatch's call to the row is parked behind the waiting send", || kernel.parked_call_count() >= 1);
         schedule.run_free();
@@ -865,7 +865,7 @@ fn control_a_delivery_the_receiver_handles_steps_at_once() {
 #[test]
 fn a_direct_dispatch_with_no_transition_is_answered_not_processed_and_never_postponed() {
     let kernel = served_with(postponing_program());
-    let outcomes = kernel.host_turn(None).dispatch("Line", Some("y"), "WORK", payload(json!({ "key": "y" }))).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Line", Some("y"), "WORK", payload(json!({ "key": "y" }))).unwrap();
     assert!(outcomes.iter().all(|(_, step)| !step.executed), "the direct dispatch was processed");
     settled(&kernel);
     assert_eq!(table(&kernel, "messagesPostponed"), 0);

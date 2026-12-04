@@ -128,7 +128,7 @@ fn go(keyed: bool) -> Run {
 
 fn go_reading(keyed: bool, twice: bool) -> Run {
     go_with(program_reading(keyed, twice), |kernel| {
-        kernel.host_turn(None).start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap()
+        kernel.host_turn(Some("tab-a")).start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap()
     })
 }
 
@@ -279,7 +279,7 @@ fn two_keyed_rows_store_reads_are_in_flight_together() {
 #[test]
 fn control_an_unkeyed_boot_traits_deliveries_still_read_one_after_another() {
     let run = go_following(program(false), true, |kernel| {
-        kernel.host_turn(None).start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap()
+        kernel.host_turn(Some("tab-a")).start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap()
     });
     let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
     let asked = *run.gate.asked.lock();
@@ -401,7 +401,7 @@ fn mount_seeds(traits: &[&str]) -> Vec<orbital_core_runtime::effects::response::
 
 #[test]
 fn a_mounts_seeds_on_two_traits_read_the_store_together() {
-    let run = go_with(mount_program(), |kernel| kernel.host_turn(None).start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
+    let run = go_with(mount_program(), |kernel| kernel.host_turn(Some("tab-a")).start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
     let together = run.gate.entered_within(2, SETTLE);
     run.gate.release();
     assert_eq!(together, 2, "the second seed's read waited for the first seed's");
@@ -412,7 +412,7 @@ fn a_mounts_seeds_on_two_traits_read_the_store_together() {
 
 #[test]
 fn control_a_mount_of_one_trait_reads_once() {
-    let run = go_following(mount_program(), true, |kernel| kernel.host_turn(None).start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null).unwrap());
+    let run = go_following(mount_program(), true, |kernel| kernel.host_turn(Some("tab-a")).start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null).unwrap());
     let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
     let asked = *run.gate.asked.lock();
     run.schedule.run_free();
@@ -424,7 +424,7 @@ fn control_a_mount_of_one_trait_reads_once() {
 
 #[test]
 fn a_mounts_seeds_reading_the_same_row_share_one_driver_read() {
-    let run = go_following(mount_program_reading("t1"), true, |kernel| kernel.host_turn(None).start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
+    let run = go_following(mount_program_reading("t1"), true, |kernel| kernel.host_turn(Some("tab-a")).start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null).unwrap());
     let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
     let asked = *run.gate.asked.lock();
     run.schedule.run_free();
@@ -451,7 +451,7 @@ fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     if mounted {
-        kernel.host_turn(None).mount_traits(["RowsDriver"]);
+        kernel.program_turn().mount_traits(["RowsDriver"]);
     }
     let rows = InMemoryEntityCache::new();
     let turn = kernel.host_turn(Some("tab-a"));
@@ -530,7 +530,7 @@ fn ensuring(base: OrbitalSchema) -> OrbitalSchema {
 
 #[test]
 fn an_ensures_own_completions_send_no_further_ensure() {
-    let run = go_with(ensuring_program(), |kernel| kernel.host_turn(None).start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap());
+    let run = go_with(ensuring_program(), |kernel| kernel.host_turn(Some("tab-a")).start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap());
     run.gate.release();
     let entered = run.gate.entered_within(6, Duration::from_millis(1500));
     assert_eq!(entered, 3, "the driver ran the ensure once and the two reads; more is an ensure its own completions sent");
@@ -547,7 +547,7 @@ fn boot_mount_entries(ensure: bool) -> usize {
         .push(json!({ "from": "ready", "to": "ready", "event": "INIT", "effects": [] }));
     let schema = from_json_value(&schema).unwrap();
     let schema = if ensure { ensuring(schema) } else { schema };
-    let run = go_with(schema, |kernel| kernel.host_turn(None).start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null).unwrap());
+    let run = go_with(schema, |kernel| kernel.host_turn(Some("tab-a")).start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null).unwrap());
     run.gate.release();
     let entered = run.gate.entered_within(3, Duration::from_millis(1000));
     run.done.recv_timeout(SETTLE).expect("the mount ran to its end");

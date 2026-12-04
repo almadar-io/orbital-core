@@ -50,7 +50,7 @@ fn stamped(outcomes: &Outcomes, trait_name: &str, key: &str) -> String {
 #[test]
 fn exec_seed_1_one_stamp_serves_the_operator_the_binding_and_the_cascaded_listener_of_a_dispatch() {
     let kernel = stamp_kernel();
-    let go = || kernel.host_turn(None).dispatch("Source", None, "GO", Value::Null).unwrap();
+    let go = || kernel.program_turn().dispatch("Source", None, "GO", Value::Null).unwrap();
     let first = go();
     let stamp = stamped(&first, "Source", "viaOperator");
     assert_eq!(stamped(&first, "Source", "viaBinding"), stamp, "@now equals the time/now read of the same dispatch");
@@ -86,7 +86,7 @@ fn mount_kernel() -> RuntimeKernel {
 }
 
 fn body_state(kernel: &RuntimeKernel) -> String {
-    kernel.host_turn(None)
+    kernel.program_turn()
         .get_state("Body", None)
         .map_or_else(|| "idle".to_string(), |s| s.current_state)
 }
@@ -116,23 +116,23 @@ fn ran(outcomes: &Outcomes) -> Vec<String> {
 #[test]
 fn exec_seed_2_a_routed_delivery_is_held_until_the_receivers_own_lifecycle_event_has_run() {
     let kernel = mount_kernel();
-    kernel.host_turn(None).mount_traits(["Seeder", "Body"]);
-    kernel.host_turn(None).dispatch("Seeder", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().mount_traits(["Seeder", "Body"]);
+    kernel.program_turn().dispatch("Seeder", None, "INIT", Value::Null).unwrap();
     assert_eq!(body_state(&kernel), "idle", "mounted Body has not run INIT: the SEED is held");
-    kernel.host_turn(None).dispatch("Body", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Body", None, "INIT", Value::Null).unwrap();
     assert_eq!(body_state(&kernel), "seeded", "the held SEED is re-enqueued right after Body's INIT");
 
     let initialized = mount_kernel();
-    initialized.host_turn(None).mount_traits(["Seeder", "Body"]);
-    initialized.host_turn(None).dispatch("Body", None, "INIT", Value::Null).unwrap();
-    initialized.host_turn(None).dispatch("Seeder", None, "INIT", Value::Null).unwrap();
+    initialized.program_turn().mount_traits(["Seeder", "Body"]);
+    initialized.program_turn().dispatch("Body", None, "INIT", Value::Null).unwrap();
+    initialized.program_turn().dispatch("Seeder", None, "INIT", Value::Null).unwrap();
     assert_eq!(body_state(&initialized), "seeded", "control: Body already initialized, the SEED is delivered at once");
 
     let served = mount_kernel();
-    served.host_turn(None).dispatch_continuing("Seeder", None, "INIT", leg(&["Body"]), None, None).unwrap();
+    served.program_turn().dispatch_continuing("Seeder", None, "INIT", leg(&["Body"]), None, None).unwrap();
     assert_eq!(body_state(&served), "idle", "a server leg carrying the client's mount holds the seed for a trait the client still awaits");
-    served.host_turn(None).dispatch("Body", None, "INIT", Value::Null).unwrap();
-    served.host_turn(None).dispatch_continuing("Seeder", None, "PING", leg(&[]), None, None).unwrap();
+    served.program_turn().dispatch("Body", None, "INIT", Value::Null).unwrap();
+    served.program_turn().dispatch_continuing("Seeder", None, "PING", leg(&[]), None, None).unwrap();
     assert_eq!(body_state(&served), "seeded", "the client's mount releases what it has since initialized");
 }
 
@@ -141,14 +141,14 @@ fn exec_seed_2_a_routed_delivery_is_held_until_the_receivers_own_lifecycle_event
 #[test]
 fn exec_seed_2_a_mount_batch_declares_its_own_seeds_so_an_earlier_seeds_emit_waits_for_a_later_seeds_lifecycle() {
     let kernel = mount_kernel();
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.program_turn()
         .dispatch_mount(&seeds(&[("Seeder", "INIT"), ("Body", "INIT")]), None, Value::Null)
         .unwrap();
     assert_eq!(ran(&outcomes), vec!["Seeder:INIT", "Body:INIT", "Body:SET"]);
     assert_eq!(body_state(&kernel), "seeded");
 
     let reversed = mount_kernel();
-    let outcomes = reversed.host_turn(None)
+    let outcomes = reversed.program_turn()
         .dispatch_mount(&seeds(&[("Body", "INIT"), ("Seeder", "INIT")]), None, Value::Null)
         .unwrap();
     assert_eq!(ran(&outcomes), vec!["Body:INIT", "Seeder:INIT", "Body:SET"], "control: a receiver already initialized hears it at once");
@@ -158,27 +158,27 @@ fn exec_seed_2_a_mount_batch_declares_its_own_seeds_so_an_earlier_seeds_emit_wai
 #[test]
 fn exec_seed_4_a_mount_batch_runs_seeds_in_order_syncs_the_clients_mount_once_and_skips_unknown_traits() {
     let kernel = mount_kernel();
-    kernel.host_turn(None).mount_traits(["Seeder", "Body"]);
-    let outcomes = kernel.host_turn(None)
+    kernel.program_turn().mount_traits(["Seeder", "Body"]);
+    let outcomes = kernel.program_turn()
         .dispatch_mount(&seeds(&[("Seeder", "INIT"), ("Nowhere", "INIT"), ("Body", "INIT")]), None, Value::Null)
         .unwrap();
     assert_eq!(ran(&outcomes), vec!["Seeder:INIT", "Body:INIT", "Body:SET"], "seeds in written order, the held SEED after Body's own INIT");
     assert!(!outcomes.iter().any(|(t, _)| t == "Nowhere"), "a seed naming no registered trait is skipped");
 
     let reversed = mount_kernel();
-    reversed.host_turn(None).mount_traits(["Seeder", "Body"]);
-    let outcomes = reversed.host_turn(None)
+    reversed.program_turn().mount_traits(["Seeder", "Body"]);
+    let outcomes = reversed.program_turn()
         .dispatch_mount(&seeds(&[("Body", "INIT"), ("Seeder", "INIT")]), None, Value::Null)
         .unwrap();
     assert_eq!(ran(&outcomes), vec!["Body:INIT", "Seeder:INIT", "Body:SET"], "control: the order of the batch is the order of the lifecycle steps");
 
     let synced = mount_kernel();
-    synced.host_turn(None)
+    synced.program_turn()
         .dispatch_mount(&seeds(&[("Seeder", "INIT"), ("Body", "INIT")]), None, leg(&["Body"]))
         .unwrap();
     assert_eq!(body_state(&synced), "seeded", "the client's mount synced against every seed: Body's seed step releases the held SEED");
     let partial = mount_kernel();
-    partial.host_turn(None)
+    partial.program_turn()
         .dispatch_mount(&seeds(&[("Seeder", "INIT")]), None, leg(&["Body"]))
         .unwrap();
     assert_eq!(body_state(&partial), "idle", "control: with no seed for Body its held delivery stays held");
@@ -221,15 +221,15 @@ fn figures_count(outcomes: &Outcomes) -> Option<f64> {
 #[test]
 fn exec_seed_2_a_client_trait_keeps_the_count_a_server_trait_emits_during_the_mount_whichever_seed_runs_first() {
     let emitter_first = figures_kernel();
-    let outcomes = emitter_first.host_turn(None)
+    let outcomes = emitter_first.program_turn()
         .dispatch_mount(&seeds(&[("Fetcher", "INIT"), ("Figures", "INIT")]), None, Value::Null)
         .unwrap();
     assert_eq!(ran(&outcomes), vec!["Fetcher:INIT", "Figures:INIT", "Figures:ITEMS_LOADED"], "the emit waits for Figures' INIT");
     assert_eq!(figures_count(&outcomes), Some(3.0));
-    assert_eq!(emitter_first.host_turn(None).get_state("Figures", None).map(|s| s.current_state).as_deref(), Some("loaded"));
+    assert_eq!(emitter_first.program_turn().get_state("Figures", None).map(|s| s.current_state).as_deref(), Some("loaded"));
 
     let receiver_first = figures_kernel();
-    let outcomes = receiver_first.host_turn(None)
+    let outcomes = receiver_first.program_turn()
         .dispatch_mount(&seeds(&[("Figures", "INIT"), ("Fetcher", "INIT")]), None, Value::Null)
         .unwrap();
     assert_eq!(ran(&outcomes), vec!["Figures:INIT", "Fetcher:INIT", "Figures:ITEMS_LOADED"], "control: the receiver's INIT already ran, the emit is delivered at once");

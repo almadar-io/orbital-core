@@ -178,7 +178,7 @@ fn foreign(kernel: &RuntimeKernel) -> Vec<u64> {
 }
 
 fn field(kernel: &RuntimeKernel, trait_name: &str, row: Option<&str>, name: &str) -> serde_json::Value {
-    serde_json::to_value(&kernel.host_turn(None).snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
+    serde_json::to_value(&kernel.program_turn().snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
 }
 
 /// Nothing is open, waiting, parked or held.

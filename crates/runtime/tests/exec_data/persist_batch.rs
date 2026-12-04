@@ -60,7 +60,7 @@ fn kernel() -> RuntimeKernel {
 }
 
 fn send(k: &RuntimeKernel, event: &str, payload: Json) -> Vec<(String, Json)> {
-    k.host_turn(None).dispatch(
+    k.program_turn().dispatch(
         "Notes",
         None,
         event,
@@ -228,8 +228,8 @@ fn a_create_stores_the_same_row_through_a_single_persist_and_through_a_batch() {
                     ] } }]
             }]
         }));
-    kernel.host_turn(None).dispatch("Items", None, "ONE", Value::Null).unwrap();
-    kernel.host_turn(None).dispatch("Items", None, "MANY", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Items", None, "ONE", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Items", None, "MANY", Value::Null).unwrap();
     let stored = |id: &str| {
         let mut row = serde_json::to_value(&*cache.read("Item", id).expect("the row is stored")).unwrap();
         row["id"] = Json::Null;

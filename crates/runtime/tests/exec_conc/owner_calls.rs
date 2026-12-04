@@ -293,7 +293,7 @@ fn control_detached_work_on_a_keyed_row_is_still_sent() {
         hit(&served.kernel, "s1", "k9", 2)
     };
     assert!(!outcomes.iter().any(|(t, _)| t == "Line"), "a detached dispatch stepped the row itself");
-    until("the row's owner stepped the message", || served.kernel.host_turn(None).get_state("Line", Some("k9")).is_some_and(|s| s.current_state == "idle") && !served.kernel.owner_work_in_flight());
+    until("the row's owner stepped the message", || served.kernel.program_turn().get_state("Line", Some("k9")).is_some_and(|s| s.current_state == "idle") && !served.kernel.owner_work_in_flight());
     assert!(calls_closed(&served.kernel), "a detached dispatch made a call");
 }
 
@@ -333,7 +333,7 @@ fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
     until("the completion ran once the caller's dispatch ended", || !served.ran.lock().unwrap().is_empty() && !served.kernel.owner_work_in_flight());
     assert_eq!(served.ran.lock().unwrap()[0], ("WAITED".to_string(), Some("tab-1".to_string())), "the completion reached the caller's client");
     // Back in `idle` with every field at its default and no ask open, the row is quiet and is dropped.
-    assert_eq!(served.kernel.host_turn(None).get_state("Line", Some("k3")).map(|s| s.current_state), None);
+    assert_eq!(served.kernel.program_turn().get_state("Line", Some("k3")).map(|s| s.current_state), None);
     until("no call or host scope is left open", || calls_closed(&served.kernel) && table(&served.kernel, "hostScopes") == 0);
 }
 

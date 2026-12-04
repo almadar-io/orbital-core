@@ -102,10 +102,10 @@ fn client_kernel(persistence: &str, shared: bool) -> (RuntimeKernel, Arc<InMemor
 fn mounted(persistence: &str, shared: bool) -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
     let (k, cache) = client_kernel(persistence, shared);
     for t in ["Driver", "Hud", "Banner"] {
-        k.host_turn(None).dispatch_with_server_leg("Main", t, None, "INIT", Value::Null, None)
+        k.program_turn().dispatch_with_server_leg("Main", t, None, "INIT", Value::Null, None)
             .unwrap();
     }
-    k.host_turn(None).dispatch_with_server_leg("Side", "Gauge", None, "INIT", Value::Null, None)
+    k.program_turn().dispatch_with_server_leg("Side", "Gauge", None, "INIT", Value::Null, None)
         .unwrap();
     (k, cache)
 }
@@ -135,7 +135,7 @@ fn painted_by(r: &EventResponse, trait_name: &str) -> Vec<Json> {
 }
 
 fn bump(k: &RuntimeKernel, event: &str) -> EventResponse {
-    k.host_turn(None).dispatch_with_server_leg("Main", "Driver", None, event, Value::Null, None)
+    k.program_turn().dispatch_with_server_leg("Main", "Driver", None, event, Value::Null, None)
         .unwrap()
         .response
 }
@@ -177,7 +177,7 @@ fn control_a_trait_bound_to_another_entity_does_not_repaint() {
 #[test]
 fn control_a_write_that_changes_nothing_repaints_nothing() {
     let (k, _) = mounted("runtime", true);
-    let r = k.host_turn(None)
+    let r = k.program_turn()
         .dispatch_with_server_leg("Main", "Driver", None, "INIT", Value::Null, None)
         .unwrap()
         .response;
@@ -187,7 +187,7 @@ fn control_a_write_that_changes_nothing_repaints_nothing() {
 #[test]
 fn a_tick_that_writes_the_shared_entity_repaints_the_bound_renderer() {
     let (k, _) = mounted("runtime", true);
-    let tick = k.host_turn(None)
+    let tick = k.program_turn()
         .dispatch_tick("Main", "Driver", None, "step", None)
         .unwrap();
     assert!(tick.outcome.executed);
@@ -202,9 +202,9 @@ fn a_tick_that_writes_the_shared_entity_repaints_the_bound_renderer() {
 #[test]
 fn a_second_tick_repaints_with_the_next_value_not_the_first() {
     let (k, _) = mounted("runtime", true);
-    k.host_turn(None).dispatch_tick("Main", "Driver", None, "step", None)
+    k.program_turn().dispatch_tick("Main", "Driver", None, "step", None)
         .unwrap();
-    let tick = k.host_turn(None)
+    let tick = k.program_turn()
         .dispatch_tick("Main", "Driver", None, "step", None)
         .unwrap();
     let mut folded = EventResponse::default();
@@ -215,7 +215,7 @@ fn a_second_tick_repaints_with_the_next_value_not_the_first() {
 #[test]
 fn the_repaint_re_runs_no_transition_effect_or_emit() {
     let (k, _) = mounted("runtime", true);
-    let dispatch = k.host_turn(None)
+    let dispatch = k.program_turn()
         .dispatch_with_server_leg("Main", "Driver", None, "BUMP", Value::Null, None)
         .unwrap();
     let ran: Vec<&str> = dispatch.outcomes.iter().map(|(t, _)| t.as_str()).collect();
@@ -228,7 +228,7 @@ fn the_repaint_re_runs_no_transition_effect_or_emit() {
         dispatch.response.emitted_events.is_empty(),
         "Hud's INIT emit was not replayed"
     );
-    let board = k.host_turn(None).snapshot_trait("Driver", None).entity;
+    let board = k.program_turn().snapshot_trait("Driver", None).entity;
     let board = board.as_object().unwrap();
     assert_eq!(board.get("score"), Some(&Value::Number(1.0)));
     assert_eq!(
@@ -260,14 +260,14 @@ fn writes_by_two_traits_in_one_cascade_repaint_once_with_the_final_value() {
 fn a_second_pass_with_nothing_new_repaints_nothing() {
     let (k, _) = mounted("runtime", true);
     bump(&k, "BUMP");
-    assert!(k.host_turn(None).rerender_stale().is_empty());
+    assert!(k.program_turn().rerender_stale().is_empty());
 }
 
 #[test]
 fn the_repaint_equals_what_a_fresh_render_of_the_same_state_produces() {
     let (k, _) = mounted("runtime", true);
     let repainted = painted_by(&bump(&k, "BUMP"), "Hud").remove(0);
-    let fresh = k.host_turn(None)
+    let fresh = k.program_turn()
         .dispatch_with_server_leg("Main", "Hud", None, "INIT", Value::Null, None)
         .unwrap()
         .response;
@@ -278,7 +278,7 @@ fn the_repaint_equals_what_a_fresh_render_of_the_same_state_produces() {
 fn a_leaf_that_also_reads_the_payload_stays_frozen_like_the_webs_eager_leaf() {
     let (k, _) = mounted("runtime", true);
     let tagged = json!({ "tag": "t1" });
-    k.host_turn(None).dispatch_with_server_leg(
+    k.program_turn().dispatch_with_server_leg(
         "Main",
         "Hud",
         None,
@@ -298,7 +298,7 @@ fn a_leaf_that_also_reads_the_payload_stays_frozen_like_the_webs_eager_leaf() {
 #[test]
 fn a_cleared_slot_is_not_repainted() {
     let (k, _) = mounted("runtime", true);
-    k.host_turn(None).dispatch_with_server_leg("Main", "Hud", None, "CLEAR", Value::Null, None)
+    k.program_turn().dispatch_with_server_leg("Main", "Hud", None, "CLEAR", Value::Null, None)
         .unwrap();
     let r = bump(&k, "BUMP");
     assert!(painted_by(&r, "Hud").is_empty(), "{:?}", paints(&r));
@@ -307,7 +307,7 @@ fn a_cleared_slot_is_not_repainted() {
 #[test]
 fn an_unmounted_trait_is_not_repainted() {
     let (k, _) = mounted("runtime", true);
-    k.host_turn(None).unmount_traits(["Hud"]);
+    k.program_turn().unmount_traits(["Hud"]);
     let r = bump(&k, "BUMP");
     assert!(painted_by(&r, "Hud").is_empty(), "{:?}", paints(&r));
 }
@@ -315,7 +315,7 @@ fn an_unmounted_trait_is_not_repainted() {
 #[test]
 fn control_a_remount_forgets_every_prior_render() {
     let (k, _) = mounted("runtime", true);
-    k.host_turn(None).remount_traits(["Driver"]);
+    k.program_turn().remount_traits(["Driver"]);
     let r = bump(&k, "BUMP");
     assert!(painted_by(&r, "Hud").is_empty(), "{:?}", paints(&r));
 }
@@ -325,7 +325,7 @@ fn rows_written_into_the_store_repaint_a_client_resident_entity() {
     let (k, cache) = mounted("runtime", false);
     let row: Value = from_json_value(&json!({ "id": "singleton", "level": 7 })).unwrap();
     cache.write("Gauge", "singleton", &row).unwrap();
-    let rerenders = k.host_turn(None).rerender_stale();
+    let rerenders = k.program_turn().rerender_stale();
     let gauge: Vec<_> = rerenders
         .iter()
         .filter(|r| r.trait_name == "Gauge")
@@ -341,7 +341,7 @@ fn control_a_persistent_entity_is_server_resolved_and_never_repainted_by_the_cli
     let (k, cache) = mounted("persistent", false);
     let row: Value = from_json_value(&json!({ "id": "singleton", "score": 5 })).unwrap();
     cache.write("Board", "singleton", &row).unwrap();
-    assert!(k.host_turn(None).rerender_stale().iter().all(|r| r.trait_name != "Hud"));
+    assert!(k.program_turn().rerender_stale().iter().all(|r| r.trait_name != "Hud"));
 }
 
 #[test]
@@ -353,9 +353,9 @@ fn control_a_server_role_kernel_never_repaints() {
         Default::default(),
     );
     k.register_schema(schema("runtime", true)).unwrap();
-    k.host_turn(None).dispatch("Hud", None, "INIT", Value::Null).unwrap();
-    k.host_turn(None).dispatch("Driver", None, "BUMP", Value::Null).unwrap();
-    assert!(k.host_turn(None).rerender_stale().is_empty());
+    k.program_turn().dispatch("Hud", None, "INIT", Value::Null).unwrap();
+    k.program_turn().dispatch("Driver", None, "BUMP", Value::Null).unwrap();
+    assert!(k.program_turn().rerender_stale().is_empty());
 }
 
 fn repaints(rerenders: &[orbital_core_runtime::kernel::Rerender]) -> EventResponse {
@@ -367,20 +367,20 @@ fn repaints(rerenders: &[orbital_core_runtime::kernel::Rerender]) -> EventRespon
 #[test]
 fn a_rollback_repaints_the_bound_sibling_with_the_restored_value() {
     let (k, _) = mounted("runtime", true);
-    let snapshot = k.host_turn(None).snapshot_trait("Driver", None);
+    let snapshot = k.program_turn().snapshot_trait("Driver", None);
     let r = bump(&k, "BUMP");
     assert_eq!(painted_by(&r, "Hud")[0]["content"].as_f64(), Some(1.0));
 
     let restored = {
-        k.host_turn(None).restore_trait("Driver", None, snapshot);
-        repaints(&k.host_turn(None).rerender_stale())
+        k.program_turn().restore_trait("Driver", None, snapshot);
+        repaints(&k.program_turn().rerender_stale())
     };
     let hud = painted_by(&restored, "Hud");
     assert_eq!(hud.len(), 1, "{:?}", paints(&restored));
     assert_eq!(hud[0]["content"].as_f64(), Some(0.0), "the restored value, not the optimistic one");
     assert!(painted_by(&restored, "Banner").is_empty(), "control: a static sibling stays put");
     assert!(
-        k.host_turn(None).rerender_stale().is_empty(),
+        k.program_turn().rerender_stale().is_empty(),
         "control: the repaint is delivered once"
     );
 }
@@ -388,9 +388,9 @@ fn a_rollback_repaints_the_bound_sibling_with_the_restored_value() {
 #[test]
 fn control_a_rollback_that_changes_nothing_repaints_nothing() {
     let (k, _) = mounted("runtime", true);
-    let snapshot = k.host_turn(None).snapshot_trait("Driver", None);
-    k.host_turn(None).restore_trait("Driver", None, snapshot);
-    assert!(k.host_turn(None).rerender_stale().is_empty());
+    let snapshot = k.program_turn().snapshot_trait("Driver", None);
+    k.program_turn().restore_trait("Driver", None, snapshot);
+    assert!(k.program_turn().rerender_stale().is_empty());
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn control_a_committed_dispatch_repaints_once_and_leaves_nothing_pending() {
     let (k, _) = mounted("runtime", true);
     let r = bump(&k, "BUMP");
     assert_eq!(painted_by(&r, "Hud").len(), 1);
-    assert!(k.host_turn(None).rerender_stale().is_empty());
+    assert!(k.program_turn().rerender_stale().is_empty());
 }
 
 fn host_backed_kernel() -> RuntimeKernel {
@@ -424,7 +424,7 @@ fn host_backed_kernel() -> RuntimeKernel {
         KernelConfig::for_environment(RuntimeEnvironment::Client),
     );
     k.register_schema(schema).unwrap();
-    k.host_turn(None).dispatch_with_server_leg("Main", "Hud", None, "INIT", Value::Null, None)
+    k.program_turn().dispatch_with_server_leg("Main", "Hud", None, "INIT", Value::Null, None)
         .unwrap();
     k
 }
@@ -444,20 +444,20 @@ fn host_answer(paints_hud: bool) -> EventResponse {
 #[test]
 fn the_hosts_paint_of_a_slot_is_not_repainted_over_by_the_clients_older_render() {
     let k = host_backed_kernel();
-    k.host_turn(None).apply_server_response(&host_answer(true), &Default::default())
+    k.program_turn().apply_server_response(&host_answer(true), &Default::default())
         .unwrap();
     let mut folded = EventResponse::default();
-    folded.fold_rerenders(&k.host_turn(None).rerender_stale());
+    folded.fold_rerenders(&k.program_turn().rerender_stale());
     assert!(painted_by(&folded, "Hud").is_empty(), "{:?}", paints(&folded));
 }
 
 #[test]
 fn control_a_host_answer_that_paints_nothing_leaves_the_bound_render_to_follow_the_entity() {
     let k = host_backed_kernel();
-    k.host_turn(None).apply_server_response(&host_answer(false), &Default::default())
+    k.program_turn().apply_server_response(&host_answer(false), &Default::default())
         .unwrap();
     let mut folded = EventResponse::default();
-    folded.fold_rerenders(&k.host_turn(None).rerender_stale());
+    folded.fold_rerenders(&k.program_turn().rerender_stale());
     let hud = painted_by(&folded, "Hud");
     assert_eq!(hud.len(), 1, "{:?}", paints(&folded));
     assert_eq!(hud[0]["content"].as_f64(), Some(7.0));
@@ -486,14 +486,14 @@ fn guest_like_kernel(runs_client_traits: bool) -> RuntimeKernel {
     );
     k.register_schema(schema).unwrap();
     k.set_runs_client_traits(runs_client_traits);
-    k.host_turn(None).dispatch("Transport", None, "INIT", Value::Null).unwrap();
-    k.host_turn(None).dispatch("Transport", None, "TICKED", Value::Null).unwrap();
+    k.program_turn().dispatch("Transport", None, "INIT", Value::Null).unwrap();
+    k.program_turn().dispatch("Transport", None, "TICKED", Value::Null).unwrap();
     k
 }
 
 #[test]
 fn a_kernel_running_client_traits_repaints_a_paint_whose_entity_changed() {
-    let stale = guest_like_kernel(true).host_turn(None).rerender_stale();
+    let stale = guest_like_kernel(true).program_turn().rerender_stale();
     let caption: Vec<Json> = stale
         .iter()
         .filter(|r| r.trait_name == "Transport")
@@ -505,5 +505,5 @@ fn a_kernel_running_client_traits_repaints_a_paint_whose_entity_changed() {
 
 #[test]
 fn control_a_plain_server_kernel_repaints_nothing() {
-    assert!(guest_like_kernel(false).host_turn(None).rerender_stale().is_empty());
+    assert!(guest_like_kernel(false).program_turn().rerender_stale().is_empty());
 }

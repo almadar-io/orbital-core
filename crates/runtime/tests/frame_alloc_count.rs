@@ -320,19 +320,19 @@ fn stage_breakdown() {
         k.frame(0).unwrap();
     }
     let kernel = k.kernel();
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     let (a, _) = allocs_of(|| turn.process_tick("FrameTicker7", None, "frameTick").unwrap());
     println!("process_tick one trait: {a}");
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     let (a, _) = allocs_of(|| turn.process_tick("FrameTicker7", None, "frameTick").unwrap());
     println!("process_tick one trait (again): {a}");
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     let (a, d) = allocs_of(|| turn.dispatch_tick_unrepainted("TickCounterOrbital", "FrameTicker7", None, "frameTick", Some("bench")).unwrap());
     println!("dispatch_tick_unrepainted one trait: {a} (rerenders {})", d.rerenders.len());
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     let (a, r) = allocs_of(|| turn.rerender_stale());
     println!("rerender_stale: {a} (rerenders {})", r.len());
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     let (a, _) = allocs_of(|| turn.rerender_stale());
     println!("rerender_stale again: {a}");
     let (a, f) = allocs_of(|| k.frame(1000).unwrap().unwrap());
@@ -354,7 +354,7 @@ fn tick_alloc_sites() {
     }
     SITES.with(|s| s.borrow_mut().clear());
     SAMPLING.with(|s| s.set(true));
-    let turn = k.kernel().host_turn(None);
+    let turn = k.kernel().program_turn();
     turn.process_tick("FrameTicker7", None, "frameTick").unwrap();
     SAMPLING.with(|s| s.set(false));
     let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
@@ -479,12 +479,12 @@ fn guest_open_memory_of_a_resolved_program() {
     drop(text);
     let before = alloc_meter::totals().live;
     alloc_meter::reset_peak(before);
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     turn.dispatch("Opener", None, "GO", program).expect("dispatches");
     let t = alloc_meter::totals();
     println!("guest open+mount: live +{:.1} MB, peak +{:.1} MB", mb(t.live - before), mb(t.peak - before));
     println!("held after open: {:?}", kernel.held_bytes());
-    let turn = kernel.host_turn(None);
+    let turn = kernel.program_turn();
     println!("opener: {}", serde_json::to_string(&turn.snapshot_trait("Opener", None).entity).unwrap_or_default().chars().take(300).collect::<String>());
 }
 

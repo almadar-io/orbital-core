@@ -1747,7 +1747,7 @@ impl OwnerPool {
     /// A scheduler thread never waits in place: the turn that would is refused before it sends what it would wait for. The
     /// callers that cannot park, because a synchronous stack frame is waiting on the reply, are a dispatch nested in place
     /// under a `NestedRun`, a dispatch a host's in-place answer starts (`served` arms no park), a resolve's store read
-    /// (`resolve_run`), and a unit of a drive armed not to park (`units.rs` `call_unit`).
+    /// (`resolve_run`), and a unit of a drive armed not to park outside a host ask (`units.rs` `call_unit`).
     pub(crate) fn refuse_hold_of_a_scheduler_thread(&self, what: &str) -> Result<(), KernelError> {
         if self.threads && super::scheduler::holds_a_turn() {
             return Err(KernelError::Internal(format!("{what} would hold a scheduler thread: a turn that cannot park on a reply is refused, it never waits in place")));

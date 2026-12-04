@@ -53,7 +53,7 @@ fn any() -> serde_json::Value {
 
 #[test]
 fn a_client_front_seeded_directly_leaves_its_forward_as_a_leg() {
-    let d = kernel(any()).host_turn(None)
+    let d = kernel(any()).program_turn()
         .dispatch_with_server_leg("PathFront", "Front", None, "POKE", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
@@ -62,7 +62,7 @@ fn a_client_front_seeded_directly_leaves_its_forward_as_a_leg() {
 
 #[test]
 fn a_client_front_reached_by_another_client_traits_emit_leaves_its_forward_as_a_leg() {
-    let d = kernel(any()).host_turn(None)
+    let d = kernel(any()).program_turn()
         .dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1, "{:?}", d.server_legs);
@@ -72,7 +72,7 @@ fn a_client_front_reached_by_another_client_traits_emit_leaves_its_forward_as_a_
 
 #[test]
 fn control_a_forward_no_server_orbital_hears_posts_nothing() {
-    let d = kernel(json!({ "kind": "trait", "trait": "Elsewhere" })).host_turn(None)
+    let d = kernel(json!({ "kind": "trait", "trait": "Elsewhere" })).program_turn()
         .dispatch_with_server_leg("Dash", "Grid", None, "LOAD", Value::Null, Some("c1"))
         .unwrap();
     assert!(d.server_legs.is_empty(), "{:?}", d.server_legs);
@@ -122,18 +122,18 @@ fn held_schema(server_source: serde_json::Value) -> OrbitalSchema {
 
 fn held_kernel(server_source: serde_json::Value) -> RuntimeKernel {
     let kernel = crate::support::TestKernel::client().register(held_schema(server_source));
-    kernel.host_turn(None).mount_traits(["Board", "Desk"]);
+    kernel.program_turn().mount_traits(["Board", "Desk"]);
     kernel
 }
 
 #[test]
 fn a_held_ask_a_client_front_forwards_off_client_leaves_as_its_own_leg() {
     let kernel = held_kernel(any());
-    let board = kernel.host_turn(None)
+    let board = kernel.program_turn()
         .dispatch_with_server_leg("Dash", "Board", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
     assert!(board.server_legs.is_empty(), "{:?}", board.server_legs);
-    let desk = kernel.host_turn(None)
+    let desk = kernel.program_turn()
         .dispatch_with_server_leg("DeskFront", "Desk", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
     let legs: Vec<(String, Option<String>, Option<String>)> = desk
@@ -160,10 +160,10 @@ fn a_held_ask_a_client_front_forwards_off_client_leaves_as_its_own_leg() {
 #[test]
 fn control_a_held_ask_whose_forward_no_server_orbital_hears_posts_only_the_init_replay() {
     let kernel = held_kernel(json!({ "kind": "trait", "trait": "Elsewhere" }));
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch_with_server_leg("Dash", "Board", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
-    let desk = kernel.host_turn(None)
+    let desk = kernel.program_turn()
         .dispatch_with_server_leg("DeskFront", "Desk", None, "INIT", Value::Null, Some("c1"))
         .unwrap();
     assert!(
@@ -504,9 +504,9 @@ fn confirmed_schema(server_source: serde_json::Value) -> OrbitalSchema {
 
 fn confirmed_legs(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
     let kernel = crate::support::TestKernel::client().register(confirmed_schema(server_source));
-    kernel.host_turn(None).mount_traits(["Confirm", "Grid"]);
+    kernel.program_turn().mount_traits(["Confirm", "Grid"]);
     let payload: Value = from_json_value(&json!({ "id": "p1" })).unwrap();
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch_with_server_leg("Dash", "Confirm", None, "CONFIRM", payload, Some("c1"))
         .unwrap()
         .server_legs
@@ -533,9 +533,9 @@ fn confirmed_writing_legs(server_source: serde_json::Value) -> Vec<(String, Opti
     schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["effects"] =
         json!([["persist", "create", "Note", { "id": "@payload.id" }], ["render-ui", "modal", null]]);
     let kernel = crate::support::TestKernel::client().register(from_json_value(&schema).unwrap());
-    kernel.host_turn(None).mount_traits(["Confirm", "Grid"]);
+    kernel.program_turn().mount_traits(["Confirm", "Grid"]);
     let payload: Value = from_json_value(&json!({ "id": "p1" })).unwrap();
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch_with_server_leg("Dash", "Confirm", None, "CONFIRM", payload, Some("c1"))
         .unwrap()
         .server_legs

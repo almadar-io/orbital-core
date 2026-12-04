@@ -248,30 +248,30 @@ fn the_frame_delta_carries_a_changed_theme_only_and_a_snapshot_always() {
 fn a_client_reads_the_servers_bound_theme_from_the_frame_that_carries_it() {
     let rig = Rig::new();
     let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_theme(), None);
+    assert_eq!(client.kernel().program_turn().session_theme(), None);
     let set = rig.respond("SET", "tab-a", json!({ "key": "scandi-light" }));
     client.apply_server_response(&set, &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_theme().as_deref(), Some("scandi-light"));
-    assert_eq!(client.kernel().host_turn(None).resolved_theme().key, "scandi-light", "the client resolves the app theme through the mirror");
+    assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("scandi-light"));
+    assert_eq!(client.kernel().program_turn().resolved_theme().key, "scandi-light", "the client resolves the app theme through the mirror");
     let cleared = rig.respond("CLEAR", "tab-a", json!({}));
     client.apply_server_response(&cleared, &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_theme(), None);
-    assert_eq!(client.kernel().host_turn(None).resolved_theme().key, "gazette-light");
+    assert_eq!(client.kernel().program_turn().session_theme(), None);
+    assert_eq!(client.kernel().program_turn().resolved_theme().key, "gazette-light");
 }
 
 #[test]
 fn a_client_trait_binds_the_theme_on_its_own_kernel_with_no_server_leg() {
     let client = crate::support::TestKernel::client().register(schema());
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
-    let dispatch = client.host_turn(None).dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("c1")).unwrap();
+    let dispatch = client.program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("c1")).unwrap();
     assert!(dispatch.server_legs.is_empty(), "runsOn any: the client runs it: {:?}", dispatch.server_legs);
-    assert_eq!(client.host_turn(None).session_theme().as_deref(), Some("ink-wash-dark"));
-    assert_eq!(client.host_turn(None).resolved_theme().key, "ink-wash-dark");
+    assert_eq!(client.program_turn().session_theme().as_deref(), Some("ink-wash-dark"));
+    assert_eq!(client.program_turn().resolved_theme().key, "ink-wash-dark");
     let refused: Value = from_json_value(&json!({ "key": "neon-dark" })).unwrap();
-    client.host_turn(None).dispatch_with_server_leg("Main", "Picker", None, "SET", refused, Some("c1")).unwrap();
-    assert_eq!(client.host_turn(None).session_theme().as_deref(), Some("ink-wash-dark"), "an undeclared key is refused on the client too");
-    client.host_turn(None).dispatch_with_server_leg("Main", "Picker", None, "CLEAR", Value::Null, Some("c1")).unwrap();
-    assert_eq!(client.host_turn(None).session_theme(), None);
+    client.program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", refused, Some("c1")).unwrap();
+    assert_eq!(client.program_turn().session_theme().as_deref(), Some("ink-wash-dark"), "an undeclared key is refused on the client too");
+    client.program_turn().dispatch_with_server_leg("Main", "Picker", None, "CLEAR", Value::Null, Some("c1")).unwrap();
+    assert_eq!(client.program_turn().session_theme(), None);
 }
 
 #[test]
@@ -279,11 +279,11 @@ fn a_server_frame_replaces_a_theme_the_client_bound_itself() {
     let rig = Rig::new();
     let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
-    client.kernel().host_turn(None).dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_theme().as_deref(), Some("ink-wash-dark"));
+    client.kernel().program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
+    assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("ink-wash-dark"));
     let set = rig.respond("SET", "tab-a", json!({ "key": "scandi-light" }));
     client.apply_server_response(&set, &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_theme().as_deref(), Some("scandi-light"), "the later binding wins");
+    assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("scandi-light"), "the later binding wins");
 }
 
 #[test]
@@ -291,11 +291,11 @@ fn a_server_session_that_never_bound_a_theme_leaves_the_theme_the_client_bound_i
     let rig = Rig::new();
     let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
     let payload: Value = from_json_value(&json!({ "key": "ink-wash-dark" })).unwrap();
-    client.kernel().host_turn(None).dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
+    client.kernel().program_turn().dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("tab-a")).unwrap();
     let first = rig.respond("READ", "tab-a", json!({}));
     assert!(first.frames.as_ref().is_some_and(|d| d.theme.is_none()), "an unbound session's first delta carries no theme: {:?}", first.frames);
     client.apply_server_response(&first, &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_theme().as_deref(), Some("ink-wash-dark"), "the client's own binding stands");
+    assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("ink-wash-dark"), "the client's own binding stands");
     rig.respond("SET", "tab-a", json!({ "key": "scandi-light" }));
     let cleared = rig.respond("CLEAR", "tab-a", json!({}));
     assert_eq!(cleared.frames.as_ref().and_then(|d| d.theme.clone()).map(|t| t.key), Some(None), "control: a clear after a binding is still carried");
@@ -325,7 +325,7 @@ fn a_theme_carried_by_a_delta_that_lands_after_a_newer_one_still_reaches_the_cli
     assert!(later.frames.as_ref().is_some_and(|d| d.theme.is_none()), "the newer delta does not resend the theme");
     client.apply_server_response(&later, &HashSet::new()).unwrap();
     client.apply_server_response(&set, &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_theme().as_deref(), Some("scandi-light"), "the older delta's theme is still the newest theme the server sent");
+    assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("scandi-light"), "the older delta's theme is still the newest theme the server sent");
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn control_deltas_folded_in_order_leave_the_newest_theme() {
         let set = rig.respond("SET", "tab-a", json!({ "key": key }));
         client.apply_server_response(&set, &HashSet::new()).unwrap();
     }
-    assert_eq!(client.kernel().host_turn(None).session_theme().as_deref(), Some("ink-wash-dark"));
+    assert_eq!(client.kernel().program_turn().session_theme().as_deref(), Some("ink-wash-dark"));
 }
 
 #[test]

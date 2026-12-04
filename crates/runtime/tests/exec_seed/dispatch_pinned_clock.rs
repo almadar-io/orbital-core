@@ -93,7 +93,7 @@ fn field(
 }
 
 fn go(kernel: &RuntimeKernel) -> Vec<(String, orbital_core_runtime::process_result::ProcessEventResult)> {
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch("Source", None, "GO", Value::Object(Default::default()))
         .unwrap()
 }
@@ -120,7 +120,7 @@ fn a_pinned_clock_stamps_the_resumable_dispatch_too() {
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema()).unwrap();
-    let progress = kernel.host_turn(None)
+    let progress = kernel.program_turn()
         .start_dispatch("Source", None, "GO", Value::Object(Default::default()), None, None)
         .unwrap();
     let answer = |request: &IoRequest| {

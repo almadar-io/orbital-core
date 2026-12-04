@@ -361,7 +361,7 @@ fn control_a_store_asks_frame_is_open_and_holds_its_drivers_instance_while_the_d
     let asker = look_on_a_thread(&served, "tab-a");
     let asked = deferred_for(&served, &frame(0));
     assert_eq!(table(&served, "storeAskFrames"), 1);
-    assert!(served.kernel.host_turn(None).get_state("RowsDriver", Some(&frame(0))).is_some(), "the driver's instance is not held under the frame");
+    assert!(served.kernel.program_turn().get_state("RowsDriver", Some(&frame(0))).is_some(), "the driver's instance is not held under the frame");
     complete_on_a_thread(&served, asked).join().unwrap();
     assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
 }
@@ -377,7 +377,7 @@ fn a_frame_exit_drops_its_record_and_its_deferred_asks_with_no_scan() {
     until("the frame's record and its asks are gone", || {
         table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0 && served.kernel.pending_asks().is_empty()
     });
-    assert!(served.kernel.host_turn(None).get_state("RowsDriver", Some(&frame(0))).is_none(), "the driver's instance outlived the frame");
+    assert!(served.kernel.program_turn().get_state("RowsDriver", Some(&frame(0))).is_none(), "the driver's instance outlived the frame");
 }
 
 // One process owns its state: an instance a tick creates under an open frame's key is held by the frame's record and
@@ -387,12 +387,12 @@ fn a_frame_exit_drops_an_instance_a_tick_created_under_its_key() {
     let served = served();
     let asker = look_on_a_thread(&served, "tab-a");
     let asked = deferred_for(&served, &frame(0));
-    served.kernel.host_turn(None).process_tick("Beat", Some(&frame(0)), "beat").expect("the tick ran");
-    served.kernel.host_turn(None).process_tick("Beat", Some("other"), "beat").expect("the control tick ran");
-    assert!(served.kernel.host_turn(None).get_state("Beat", Some(&frame(0))).is_some(), "control: the tick created its instance under the frame key");
+    served.kernel.program_turn().process_tick("Beat", Some(&frame(0)), "beat").expect("the tick ran");
+    served.kernel.program_turn().process_tick("Beat", Some("other"), "beat").expect("the control tick ran");
+    assert!(served.kernel.program_turn().get_state("Beat", Some(&frame(0))).is_some(), "control: the tick created its instance under the frame key");
     complete_on_a_thread(&served, asked).join().unwrap();
     assert_eq!(asker.recv_timeout(BOUND).expect("the asker ended"), Ok(Some("seen".to_string())));
     until("the frame's record is gone", || table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0);
-    assert!(served.kernel.host_turn(None).get_state("Beat", Some(&frame(0))).is_none(), "the tick's instance outlived the frame");
-    assert!(served.kernel.host_turn(None).get_state("Beat", Some("other")).is_some(), "an instance under another key went with the frame");
+    assert!(served.kernel.program_turn().get_state("Beat", Some(&frame(0))).is_none(), "the tick's instance outlived the frame");
+    assert!(served.kernel.program_turn().get_state("Beat", Some("other")).is_some(), "an instance under another key went with the frame");
 }

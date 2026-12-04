@@ -209,7 +209,7 @@ fn server_kernel_with(schema: OrbitalSchema) -> RuntimeKernel {
 #[test]
 fn client_env_hybrid_local_trait_never_produces_server_leg() {
     let (kernel, _collector) = client_kernel_with(hybrid_with_stray_persist_schema());
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "LocalToggle", None, "CREATE", Value::Null, None)
         .unwrap();
     assert_eq!(dispatch.mode, DispatchMode::HybridClientOnly);
@@ -223,7 +223,7 @@ fn client_env_hybrid_local_trait_never_produces_server_leg() {
 #[test]
 fn client_env_delegates_persist_and_collects_server_leg() {
     let (kernel, _collector) = client_kernel_with(persisted_awaited_schema());
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Persistor", None, "CREATE", Value::Null, None)
         .unwrap();
     assert_eq!(dispatch.mode, DispatchMode::PersistedAwaited);
@@ -260,7 +260,7 @@ fn a_cascade_leg_names_the_event_each_trait_fired_on() {
     })))
     .unwrap();
     let (kernel, _collector) = client_kernel_with(schema);
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Composer", None, "SEND", Value::Null, None)
         .unwrap();
     let leg = dispatch
@@ -301,7 +301,7 @@ fn a_posted_dispatch_marks_each_non_local_trait_it_fired_as_awaiting() {
     })))
     .unwrap();
     let (kernel, _collector) = client_kernel_with(schema);
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Composer", None, "SEND", Value::Null, None)
         .unwrap();
     assert_eq!(
@@ -318,7 +318,7 @@ fn a_posted_dispatch_marks_each_non_local_trait_it_fired_as_awaiting() {
 #[test]
 fn control_a_local_dispatch_with_no_leg_awaits_nothing() {
     let (kernel, _collector) = client_kernel_with(hybrid_with_stray_persist_schema());
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "LocalToggle", None, "CREATE", Value::Null, None)
         .unwrap();
     assert!(dispatch.awaiting.is_empty());
@@ -338,16 +338,16 @@ fn control_a_trait_entry_without_event_still_deserializes() {
 #[test]
 fn client_env_runtime_optimistic_snapshot_and_restore() {
     let (kernel, _collector) = client_kernel_with(runtime_optimistic_schema());
-    kernel.host_turn(None).dispatch("Move", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Move", None, "INIT", Value::Null).unwrap();
     assert_eq!(
-        kernel.host_turn(None)
+        kernel.program_turn()
             .get_state("Move", None)
             .unwrap()
             .current_state,
         "idle"
     );
 
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Move", None, "MOVE", Value::Null, None)
         .unwrap();
     assert_eq!(dispatch.mode, DispatchMode::RuntimeOptimistic);
@@ -368,28 +368,28 @@ fn client_env_runtime_optimistic_snapshot_and_restore() {
     );
 
     assert_eq!(
-        kernel.host_turn(None)
+        kernel.program_turn()
             .get_state("Move", None)
             .unwrap()
             .current_state,
         "moved"
     );
-    let after = kernel.host_turn(None).snapshot_trait("Move", None).entity;
+    let after = kernel.program_turn().snapshot_trait("Move", None).entity;
     assert_eq!(
         after.as_object().unwrap().get("x"),
         Some(&Value::Number(5.0))
     );
 
-    kernel.host_turn(None).restore_trait("Move", None, snapshot);
+    kernel.program_turn().restore_trait("Move", None, snapshot);
     assert_eq!(
-        kernel.host_turn(None)
+        kernel.program_turn()
             .get_state("Move", None)
             .unwrap()
             .current_state,
         "idle"
     );
     assert!(
-        kernel.host_turn(None).snapshot_trait("Move", None).entity.is_null(),
+        kernel.program_turn().snapshot_trait("Move", None).entity.is_null(),
         "rollback must leave the frame absent, matching the pre-dispatch snapshot"
     );
 }
@@ -399,7 +399,7 @@ fn render_ui_runs_locally_in_client_env() {
     let (kernel, _collector) = client_kernel_with(render_ui_schema());
     let mut payload = ValueMap::default();
     payload.insert("title".into(), Value::string("Hello"));
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.program_turn()
         .dispatch("RenderTrait", None, "SHOW", Value::object(payload))
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "RenderTrait", "SHOW");
@@ -460,7 +460,7 @@ fn render_ui_theme_schema() -> OrbitalSchema {
 #[test]
 fn current_theme_binding_resolves_in_render_ui() {
     let kernel = server_kernel_with(render_ui_theme_schema());
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.program_turn()
         .dispatch("ThemeTrait", None, "SHOW", Value::Null)
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "ThemeTrait", "SHOW");
@@ -524,7 +524,7 @@ fn pages_schema(extra_shell_pages: serde_json::Value) -> OrbitalSchema {
 
 fn rendered_items(schema: OrbitalSchema) -> Option<Value> {
     let kernel = server_kernel_with(schema);
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.program_turn()
         .dispatch("Layout", None, "INIT", Value::Null)
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Layout", "INIT");
@@ -586,7 +586,7 @@ fn a_second_registered_program_adds_its_entries_after_the_first_and_skips_a_list
     })))
     .unwrap();
     kernel.register_schema(second).unwrap();
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.program_turn()
         .dispatch("Layout", None, "INIT", Value::Null)
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Layout", "INIT");
@@ -680,7 +680,7 @@ fn field(config: &Value, key: &str) -> Value {
 }
 
 fn rendered_config(kernel: &RuntimeKernel) -> Value {
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.host_turn(Some("viewer"))
         .dispatch("HomePage", None, "SHOW", Value::Null)
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "HomePage", "SHOW");
@@ -747,11 +747,11 @@ fn the_viewer_locale_paints_a_dispatch_that_names_none() {
 #[test]
 fn the_effective_locale_reads_what_the_viewer_set_else_the_first_declared() {
     let kernel = server_kernel_with(i18n_schema(true));
-    assert_eq!(kernel.host_turn(None).effective_locale().as_deref(), Some("en"), "control: unset answers the first declared");
+    assert_eq!(kernel.host_turn(Some("viewer")).effective_locale().as_deref(), Some("en"), "control: unset answers the first declared");
     kernel.set_viewer_locale(Some("ar".into())).unwrap();
-    assert_eq!(kernel.host_turn(None).effective_locale().as_deref(), Some("ar"));
+    assert_eq!(kernel.host_turn(Some("viewer")).effective_locale().as_deref(), Some("ar"));
     let _locale = kernel.enter_locale(Some("en")).unwrap();
-    assert_eq!(kernel.host_turn(None).effective_locale().as_deref(), Some("en"), "a dispatch's own locale wins, as for i18n/t");
+    assert_eq!(kernel.host_turn(Some("viewer")).effective_locale().as_deref(), Some("en"), "a dispatch's own locale wins, as for i18n/t");
 }
 
 #[test]
@@ -793,14 +793,14 @@ fn note_response() -> EventResponse {
 #[test]
 fn a_client_kernel_keeps_the_rows_the_server_sent_for_a_store_bound_entity() {
     let (kernel, _) = client_kernel_with(store_bound_response_schema());
-    kernel.host_turn(None).apply_server_response(&note_response(), &HashSet::new()).unwrap();
+    kernel.program_turn().apply_server_response(&note_response(), &HashSet::new()).unwrap();
     assert!(kernel.entity_source().read("Note", "n-1").unwrap().is_object());
 }
 
 #[test]
 fn control_a_server_kernel_answers_a_store_bound_entity_only_through_its_driver() {
     let kernel = server_kernel_with(store_bound_response_schema());
-    let refused = kernel.host_turn(None).apply_server_response(&note_response(), &HashSet::new()).unwrap_err();
+    let refused = kernel.program_turn().apply_server_response(&note_response(), &HashSet::new()).unwrap_err();
     assert!(refused.to_string().contains("answered only on the resumable path"), "{refused}");
 }
 
@@ -834,7 +834,7 @@ fn apply_server_response_merges_data_and_states() {
         ..Default::default()
     };
 
-    kernel.host_turn(None)
+    kernel.program_turn()
         .apply_server_response(&response, &HashSet::new())
         .unwrap();
 
@@ -843,13 +843,13 @@ fn apply_server_response_merges_data_and_states() {
         note.as_object().unwrap().get("title"),
         Some(&Value::string("From server"))
     );
-    let listener_frame = kernel.host_turn(None).snapshot_trait("Listener", None).entity;
+    let listener_frame = kernel.program_turn().snapshot_trait("Listener", None).entity;
     assert_eq!(
         listener_frame.as_object().unwrap().get("note"),
         Some(&Value::string("n-1"))
     );
     assert_eq!(
-        kernel.host_turn(None)
+        kernel.program_turn()
             .get_state("Listener", None)
             .unwrap()
             .current_state,
@@ -909,20 +909,20 @@ fn show_emitted(id: &str) -> EmittedEvent {
 #[test]
 fn a_server_reply_with_one_event_emitted_twice_folds_both_into_a_browser_listener_in_order() {
     let (kernel, _) = client_kernel_with(repeated_emit_schema());
-    kernel.host_turn(None).dispatch("Shown", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Shown", None, "INIT", Value::Null).unwrap();
     let response = EventResponse { success: true, transitioned: true, emitted_events: vec![show_emitted("a"), show_emitted("b")], ..Default::default() };
-    kernel.host_turn(None).apply_server_response(&response, &HashSet::new()).unwrap();
-    let frame = kernel.host_turn(None).snapshot_trait("Shown", None).entity;
+    kernel.program_turn().apply_server_response(&response, &HashSet::new()).unwrap();
+    let frame = kernel.program_turn().snapshot_trait("Shown", None).entity;
     assert_eq!(frame.as_object().unwrap().get("seen"), Some(&Value::string("ab")), "the second SHOW was dropped or ran out of order");
 }
 
 #[test]
 fn control_a_server_reply_with_one_emit_folds_it_once() {
     let (kernel, _) = client_kernel_with(repeated_emit_schema());
-    kernel.host_turn(None).dispatch("Shown", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Shown", None, "INIT", Value::Null).unwrap();
     let response = EventResponse { success: true, transitioned: true, emitted_events: vec![show_emitted("a")], ..Default::default() };
-    kernel.host_turn(None).apply_server_response(&response, &HashSet::new()).unwrap();
-    let frame = kernel.host_turn(None).snapshot_trait("Shown", None).entity;
+    kernel.program_turn().apply_server_response(&response, &HashSet::new()).unwrap();
+    let frame = kernel.program_turn().snapshot_trait("Shown", None).entity;
     assert_eq!(frame.as_object().unwrap().get("seen"), Some(&Value::string("a")));
 }
 
@@ -947,7 +947,7 @@ fn apply_server_response_dedupes_locally_delivered_echo() {
     // Already delivered locally — must NOT re-fire the listener.
     let mut already_delivered = HashSet::new();
     already_delivered.insert(("Emitter".to_string(), "PING".to_string()));
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.program_turn()
         .apply_server_response(&response, &already_delivered)
         .unwrap();
     assert!(
@@ -956,7 +956,7 @@ fn apply_server_response_dedupes_locally_delivered_echo() {
     );
 
     // Nothing delivered locally — the listener must fire.
-    let outcomes = kernel.host_turn(None)
+    let outcomes = kernel.program_turn()
         .apply_server_response(&response, &HashSet::new())
         .unwrap();
     assert!(
@@ -970,13 +970,13 @@ fn apply_server_response_dedupes_locally_delivered_echo() {
 #[test]
 fn apply_server_response_rolls_back_on_error() {
     let (kernel, _collector) = client_kernel_with(runtime_optimistic_schema());
-    kernel.host_turn(None).dispatch("Move", None, "INIT", Value::Null).unwrap();
-    let dispatch = kernel.host_turn(None)
+    kernel.program_turn().dispatch("Move", None, "INIT", Value::Null).unwrap();
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Move", None, "MOVE", Value::Null, None)
         .unwrap();
     let snapshot = dispatch.snapshot.expect("RuntimeOptimistic snapshot");
     assert_eq!(
-        kernel.host_turn(None)
+        kernel.program_turn()
             .get_state("Move", None)
             .unwrap()
             .current_state,
@@ -985,10 +985,10 @@ fn apply_server_response_rolls_back_on_error() {
 
     // Caller pattern: the (simulated) server round trip errors/disagrees →
     // roll back to the pre-dispatch snapshot.
-    kernel.host_turn(None).restore_trait("Move", None, snapshot);
+    kernel.program_turn().restore_trait("Move", None, snapshot);
 
     assert_eq!(
-        kernel.host_turn(None)
+        kernel.program_turn()
             .get_state("Move", None)
             .unwrap()
             .current_state,
@@ -1054,17 +1054,17 @@ fn already_delivered_from_includes_local_emits_and_seed() {
 #[test]
 fn kernel_concurrent_dispatch_and_apply_no_deadlock() {
     let kernel = Arc::new(server_kernel_with(server_response_schema()));
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch("Emitter", None, "INIT", Value::Null)
         .unwrap();
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch("Listener", None, "INIT", Value::Null)
         .unwrap();
 
     let dispatch_kernel = kernel.clone();
     let dispatcher = std::thread::spawn(move || {
         for _ in 0..200 {
-            let _ = dispatch_kernel.host_turn(None).dispatch("Emitter", None, "PING", Value::Null);
+            let _ = dispatch_kernel.program_turn().dispatch("Emitter", None, "PING", Value::Null);
         }
     });
 
@@ -1080,7 +1080,7 @@ fn kernel_concurrent_dispatch_and_apply_no_deadlock() {
                 }],
                 ..Default::default()
             };
-            let _ = apply_kernel.host_turn(None).apply_server_response(&response, &HashSet::new());
+            let _ = apply_kernel.program_turn().apply_server_response(&response, &HashSet::new());
         }
     });
 
@@ -1141,7 +1141,7 @@ fn local_seed_downstream_persist_schema() -> OrbitalSchema {
 #[test]
 fn client_env_local_seed_posts_its_cascade_server_work() {
     let (kernel, _collector) = client_kernel_with(local_seed_downstream_persist_schema());
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch_with_server_leg(
             "App",
             "Composer",
@@ -1151,7 +1151,7 @@ fn client_env_local_seed_posts_its_cascade_server_work() {
             None,
         )
         .unwrap();
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Composer", None, "SEND", Value::Null, None)
         .unwrap();
     assert_eq!(dispatch.mode, DispatchMode::HybridClientOnly);
@@ -1223,7 +1223,7 @@ fn tick_emit_schema(own_arm: bool) -> OrbitalSchema {
 
 fn booted_ticker(own_arm: bool) -> (RuntimeKernel, Arc<ServerLegCollector>) {
     let (kernel, collector) = client_kernel_with(tick_emit_schema(own_arm));
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch_with_server_leg("App", "Ticker", None, "INIT", Value::Null, None)
         .unwrap();
     collector.drain();
@@ -1233,7 +1233,7 @@ fn booted_ticker(own_arm: bool) -> (RuntimeKernel, Arc<ServerLegCollector>) {
 #[test]
 fn a_tick_emit_reaches_its_listener_through_the_cascade() {
     let (kernel, _collector) = booted_ticker(false);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "beat", Some("c1"))
         .unwrap();
     assert!(tick.outcome.executed);
@@ -1249,7 +1249,7 @@ fn a_tick_emit_reaches_its_listener_through_the_cascade() {
 #[test]
 fn the_emitter_is_not_re_seeded_by_its_own_tick_emit() {
     let (kernel, _collector) = booted_ticker(false);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "beat", None)
         .unwrap();
     let response = &tick.emits[0].dispatch.response;
@@ -1272,7 +1272,7 @@ fn the_emitter_is_not_re_seeded_by_its_own_tick_emit() {
 #[test]
 fn control_dispatching_the_emitted_event_as_a_seed_does_reseed_the_emitter() {
     let (kernel, _collector) = booted_ticker(false);
-    let seeded = kernel.host_turn(None)
+    let seeded = kernel.program_turn()
         .dispatch_with_server_leg("App", "Ticker", None, "BEAT", Value::Null, None)
         .unwrap();
     assert_eq!(
@@ -1289,7 +1289,7 @@ fn control_dispatching_the_emitted_event_as_a_seed_does_reseed_the_emitter() {
 #[test]
 fn an_emitter_with_its_own_arm_for_the_event_still_runs_it() {
     let (kernel, _collector) = booted_ticker(true);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "beat", None)
         .unwrap();
     let response = &tick.emits[0].dispatch.response;
@@ -1306,7 +1306,7 @@ fn an_emitter_with_its_own_arm_for_the_event_still_runs_it() {
 #[test]
 fn a_listener_s_persist_yields_a_tick_stamped_server_leg() {
     let (kernel, _collector) = booted_ticker(false);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "beat", Some("c1"))
         .unwrap();
     let emit = &tick.emits[0].dispatch;
@@ -1322,14 +1322,14 @@ fn a_listener_s_persist_yields_a_tick_stamped_server_leg() {
 #[test]
 fn a_tick_cascade_leg_awaits_nothing_but_the_same_cascade_dispatched_does() {
     let (kernel, _collector) = booted_ticker(false);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "beat", None)
         .unwrap();
     assert!(
         tick.emits[0].dispatch.awaiting.is_empty(),
         "tick legs are latest-state broadcasts"
     );
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Ticker", None, "BEAT", Value::Null, None)
         .unwrap();
     assert!(
@@ -1345,7 +1345,7 @@ fn a_tick_cascade_leg_awaits_nothing_but_the_same_cascade_dispatched_does() {
 #[test]
 fn control_a_dispatch_leg_carries_no_tick_stamp() {
     let (kernel, _collector) = booted_ticker(false);
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Ticker", None, "BEAT", Value::Null, None)
         .unwrap();
     let leg = dispatch
@@ -1358,7 +1358,7 @@ fn control_a_dispatch_leg_carries_no_tick_stamp() {
 #[test]
 fn a_tick_without_an_emit_has_no_cascade_and_no_leg() {
     let (kernel, _collector) = booted_ticker(false);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "quiet", None)
         .unwrap();
     assert!(tick.outcome.executed);
@@ -1372,7 +1372,7 @@ fn a_tick_without_an_emit_has_no_cascade_and_no_leg() {
 #[test]
 fn a_ticks_own_server_effect_is_discarded_and_never_rides_the_next_leg() {
     let (kernel, collector) = booted_ticker(false);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "saver", None)
         .unwrap();
     assert!(tick.emits.is_empty(), "no event to replay it under");
@@ -1381,7 +1381,7 @@ fn a_ticks_own_server_effect_is_discarded_and_never_rides_the_next_leg() {
         collector.drain().is_empty(),
         "the collector is clean afterwards"
     );
-    let next = kernel.host_turn(None)
+    let next = kernel.program_turn()
         .dispatch_with_server_leg("App", "Ticker", None, "BEAT", Value::Null, None)
         .unwrap();
     assert_eq!(
@@ -1394,7 +1394,7 @@ fn a_ticks_own_server_effect_is_discarded_and_never_rides_the_next_leg() {
 #[test]
 fn a_guard_blocked_tick_runs_no_effects_and_no_cascade() {
     let (kernel, _collector) = booted_ticker(false);
-    let tick = kernel.host_turn(None)
+    let tick = kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "never", None)
         .unwrap();
     assert!(!tick.outcome.executed);
@@ -1404,10 +1404,10 @@ fn a_guard_blocked_tick_runs_no_effects_and_no_cascade() {
 #[test]
 fn dispatching_an_unknown_tick_or_trait_is_an_error() {
     let (kernel, _collector) = booted_ticker(false);
-    assert!(kernel.host_turn(None)
+    assert!(kernel.program_turn()
         .dispatch_tick("Main", "Ticker", None, "nope", None)
         .is_err());
-    assert!(kernel.host_turn(None)
+    assert!(kernel.program_turn()
         .dispatch_tick("Main", "Ghost", None, "beat", None)
         .is_err());
 }
@@ -1452,7 +1452,7 @@ fn clearing_composer_schema() -> OrbitalSchema {
 #[test]
 fn client_env_leg_carries_the_row_the_event_was_dispatched_against() {
     let (kernel, _collector) = client_kernel_with(clearing_composer_schema());
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch_with_server_leg(
             "App",
             "Composer",
@@ -1462,7 +1462,7 @@ fn client_env_leg_carries_the_row_the_event_was_dispatched_against() {
             None,
         )
         .unwrap();
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Composer", None, "SEND", Value::Null, None)
         .unwrap();
     let leg = dispatch
@@ -1503,7 +1503,7 @@ fn rows_response(rows: serde_json::Value) -> EventResponse {
 #[test]
 fn a_server_row_that_contradicts_its_entity_refuses_the_whole_fold() {
     let (kernel, _) = client_kernel_with(counted_note_schema());
-    let refused = kernel.host_turn(None).apply_server_response(
+    let refused = kernel.program_turn().apply_server_response(
         &rows_response(serde_json::json!([{ "id": "n-1", "count": 1 }, { "id": "n-2", "count": "2" }])),
         &HashSet::new(),
     );
@@ -1516,13 +1516,13 @@ fn a_mistyped_trait_frame_refuses_the_fold() {
     let (kernel, _) = client_kernel_with(counted_note_schema());
     let frames = crate::effects::FrameDelta::absolute([("Notes".to_string(), from_json_value(&(serde_json::json!({ "count": [] }))).unwrap())]);
     let response = EventResponse { success: true, frames: Some(frames), ..Default::default() };
-    assert!(kernel.host_turn(None).apply_server_response(&response, &HashSet::new()).is_err());
+    assert!(kernel.program_turn().apply_server_response(&response, &HashSet::new()).is_err());
 }
 
 #[test]
 fn control_fitting_server_rows_fold_and_an_idless_row_is_the_runtime_singleton() {
     let (kernel, _) = client_kernel_with(counted_note_schema());
-    kernel.host_turn(None)
+    kernel.program_turn()
         .apply_server_response(
             &rows_response(serde_json::json!([{ "id": "n-1", "count": 1 }, { "count": 2 }])),
             &HashSet::new(),
@@ -1558,9 +1558,9 @@ fn declared_count_schema() -> OrbitalSchema {
 fn a_client_ui_event_whose_payload_contradicts_its_declaration_is_refused() {
     let (kernel, _) = client_kernel_with(declared_count_schema());
     let payload: Value = from_json_value(&(serde_json::json!({ "n": "one" }))).unwrap();
-    assert!(kernel.host_turn(None).dispatch("Counter", None, "SET", payload).is_err());
+    assert!(kernel.program_turn().dispatch("Counter", None, "SET", payload).is_err());
     let payload: Value = from_json_value(&(serde_json::json!({ "n": 1 }))).unwrap();
-    let outcomes = kernel.host_turn(None).dispatch("Counter", None, "SET", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Counter", None, "SET", payload).unwrap();
     assert!(outcomes.iter().any(|(_, r)| r.new_state == "set"), "control: a fitting payload runs");
 }
 
@@ -1619,15 +1619,15 @@ fn held_client_ask_schema(asker_init_persists: bool) -> OrbitalSchema {
 #[test]
 fn a_held_delivery_from_a_client_only_trait_leaves_as_its_own_leg() {
     let (kernel, _collector) = client_kernel_with(held_client_ask_schema(false));
-    kernel.host_turn(None).mount_traits(["Picker", "Asker"]);
-    let picker = kernel.host_turn(None)
+    kernel.program_turn().mount_traits(["Picker", "Asker"]);
+    let picker = kernel.program_turn()
         .dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1"))
         .unwrap();
     assert!(
         picker.server_legs.is_empty(),
         "the client-only seed posts nothing itself"
     );
-    let asker = kernel.host_turn(None)
+    let asker = kernel.program_turn()
         .dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1"))
         .unwrap();
     let legs: Vec<(String, Option<String>, Option<String>)> = asker
@@ -1654,11 +1654,11 @@ fn a_held_delivery_from_a_client_only_trait_leaves_as_its_own_leg() {
 #[test]
 fn control_a_held_delivery_whose_seed_delegates_still_posts_the_seed_replay_first() {
     let (kernel, _collector) = client_kernel_with(held_client_ask_schema(true));
-    kernel.host_turn(None).mount_traits(["Picker", "Asker"]);
-    kernel.host_turn(None)
+    kernel.program_turn().mount_traits(["Picker", "Asker"]);
+    kernel.program_turn()
         .dispatch_with_server_leg("App", "Picker", None, "INIT", Value::Null, Some("tab-1"))
         .unwrap();
-    let asker = kernel.host_turn(None)
+    let asker = kernel.program_turn()
         .dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1"))
         .unwrap();
     let events: Vec<&str> = asker.server_legs.iter().map(|l| l.event.as_str()).collect();
@@ -1672,8 +1672,8 @@ fn control_a_held_delivery_whose_seed_delegates_still_posts_the_seed_replay_firs
 #[test]
 fn control_a_server_trait_with_no_held_delivery_posts_only_its_own_replay() {
     let (kernel, _collector) = client_kernel_with(held_client_ask_schema(true));
-    kernel.host_turn(None).mount_traits(["Asker"]);
-    let asker = kernel.host_turn(None)
+    kernel.program_turn().mount_traits(["Asker"]);
+    let asker = kernel.program_turn()
         .dispatch_with_server_leg("App", "Asker", None, "INIT", Value::Null, Some("tab-1"))
         .unwrap();
     let events: Vec<&str> = asker.server_legs.iter().map(|l| l.event.as_str()).collect();
@@ -1757,7 +1757,7 @@ fn leg_shapes(legs: &[EventRequest]) -> Vec<(String, Option<String>, Option<Stri
 fn a_client_only_emit_posts_its_first_server_listener_even_when_only_a_deeper_trait_needs_the_server(
 ) {
     let (kernel, _collector) = client_kernel_with(client_chain_schema(false, true));
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Asker", None, "CLICK", Value::Null, Some("tab-1"))
         .unwrap();
     assert_eq!(
@@ -1773,7 +1773,7 @@ fn a_client_only_emit_posts_its_first_server_listener_even_when_only_a_deeper_tr
 #[test]
 fn control_a_listener_that_needs_the_server_itself_keeps_its_one_leg() {
     let (kernel, _collector) = client_kernel_with(client_chain_schema(true, false));
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Asker", None, "CLICK", Value::Null, Some("tab-1"))
         .unwrap();
     assert_eq!(
@@ -1791,7 +1791,7 @@ fn control_a_listener_that_needs_the_server_itself_keeps_its_one_leg() {
 #[test]
 fn control_a_client_chain_with_no_server_work_still_posts_its_first_server_hop() {
     let (kernel, _collector) = client_kernel_with(client_chain_schema(false, false));
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Asker", None, "CLICK", Value::Null, Some("tab-1"))
         .unwrap();
     assert_eq!(
@@ -1805,7 +1805,7 @@ fn control_a_client_chain_with_no_server_work_still_posts_its_first_server_hop()
         }
     }
     let (all_client, _collector) = client_kernel_with(from_json_value(&schema).unwrap());
-    let dispatch = all_client.host_turn(None)
+    let dispatch = all_client.program_turn()
         .dispatch_with_server_leg("App", "Asker", None, "CLICK", Value::Null, Some("tab-1"))
         .unwrap();
     assert!(dispatch.server_legs.is_empty(), "{:?}", dispatch.server_legs);
@@ -1878,7 +1878,7 @@ fn client_server_client_server_schema(retry_back: bool, github_persists: bool) -
 #[test]
 fn a_server_client_server_chain_posts_the_second_server_trait_as_its_own_leg() {
     let (kernel, _collector) = client_kernel_with(client_server_client_server_schema(true, true));
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Board", None, "LOAD", Value::Null, Some("tab-1"))
         .unwrap();
     let shapes = leg_shapes(&dispatch.server_legs);
@@ -1890,7 +1890,7 @@ fn a_server_client_server_chain_posts_the_second_server_trait_as_its_own_leg() {
 #[test]
 fn control_a_single_server_hop_posts_exactly_one_leg() {
     let (kernel, _collector) = client_kernel_with(client_server_client_server_schema(false, true));
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Board", None, "LOAD", Value::Null, Some("tab-1"))
         .unwrap();
     let shapes = leg_shapes(&dispatch.server_legs);
@@ -1936,7 +1936,7 @@ fn loading_board_schema() -> OrbitalSchema {
 #[test]
 fn a_server_answer_listing_a_client_trait_idle_leaves_it_loading() {
     let (kernel, _collector) = client_kernel_with(loading_board_schema());
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Board", None, "LOAD", Value::Null, Some("tab-1"))
         .unwrap();
     assert_eq!(dispatch.server_legs.len(), 1);
@@ -1944,9 +1944,9 @@ fn a_server_answer_listing_a_client_trait_idle_leaves_it_loading() {
     states.insert("Board".to_string(), "idle".to_string());
     states.insert("Retry".to_string(), "running".to_string());
     let response = EventResponse { success: true, transitioned: true, states, ..Default::default() };
-    kernel.host_turn(None).apply_server_response(&response, &HashSet::new()).unwrap();
-    assert_eq!(kernel.host_turn(None).get_state("Board", None).unwrap().current_state, "loading");
-    assert_eq!(kernel.host_turn(None).get_state("Retry", None).unwrap().current_state, "running");
+    kernel.program_turn().apply_server_response(&response, &HashSet::new()).unwrap();
+    assert_eq!(kernel.program_turn().get_state("Board", None).unwrap().current_state, "loading");
+    assert_eq!(kernel.program_turn().get_state("Retry", None).unwrap().current_state, "running");
 }
 
 /// A route trait that emits `SUBMIT` (heard only by `Jobs`, an orbital the client program leaves out and lists in
@@ -1983,7 +1983,7 @@ fn server_listen_schema() -> OrbitalSchema {
 #[test]
 fn client_env_an_emit_a_server_only_listener_hears_leaves_as_a_leg() {
     let (kernel, _collector) = client_kernel_with(server_listen_schema());
-    let dispatch = kernel.host_turn(None).dispatch_with_server_leg("App", "Page", None, "RUN", Value::Null, None).unwrap();
+    let dispatch = kernel.program_turn().dispatch_with_server_leg("App", "Page", None, "RUN", Value::Null, None).unwrap();
     assert_eq!(dispatch.server_legs.len(), 1, "the step that emits SUBMIT replays on the host");
     assert_eq!(dispatch.server_legs[0].event, "RUN");
     assert_eq!(dispatch.server_legs[0].target_trait.as_deref(), Some("Page"));
@@ -1992,7 +1992,7 @@ fn client_env_an_emit_a_server_only_listener_hears_leaves_as_a_leg() {
 #[test]
 fn control_client_env_an_emit_nobody_off_the_client_hears_posts_nothing() {
     let (kernel, _collector) = client_kernel_with(server_listen_schema());
-    let dispatch = kernel.host_turn(None).dispatch_with_server_leg("App", "Page", None, "TOUCH", Value::Null, None).unwrap();
+    let dispatch = kernel.program_turn().dispatch_with_server_leg("App", "Page", None, "TOUCH", Value::Null, None).unwrap();
     assert!(dispatch.server_legs.is_empty());
 }
 
@@ -2052,8 +2052,8 @@ fn control_a_page_mounted_trait_is_browser_run_in_both_dispatch_modes() {
 #[test]
 fn program_wide_emits_are_the_boot_trait_emits_a_browser_listens_to() {
     let kernel = server_kernel_with(program_wide_schema());
-    let outcomes = kernel.host_turn(None).dispatch("Worker", None, "GO", Value::Null).unwrap();
-    let mut response = kernel.host_turn(None).response_for(&outcomes, "Worker", "GO");
+    let outcomes = kernel.program_turn().dispatch("Worker", None, "GO", Value::Null).unwrap();
+    let mut response = kernel.program_turn().response_for(&outcomes, "Worker", "GO");
     kernel.stamp_emitted_sources(&mut response);
     let events: Vec<String> = kernel.program_wide_emits(&response).into_iter().map(|e| e.event).collect();
     assert_eq!(events, ["PING"], "NOISE is external and a boot-only Relay listens, but no browser runs Relay");
@@ -2062,15 +2062,15 @@ fn program_wide_emits_are_the_boot_trait_emits_a_browser_listens_to() {
 #[test]
 fn control_a_route_trait_s_emits_are_not_program_wide() {
     let kernel = server_kernel_with(program_wide_schema());
-    let outcomes = kernel.host_turn(None).dispatch("Viewer", None, "PONG", Value::Null).unwrap();
-    let mut response = kernel.host_turn(None).response_for(&outcomes, "Viewer", "PONG");
+    let outcomes = kernel.program_turn().dispatch("Viewer", None, "PONG", Value::Null).unwrap();
+    let mut response = kernel.program_turn().response_for(&outcomes, "Viewer", "PONG");
     kernel.stamp_emitted_sources(&mut response);
     assert!(kernel.program_wide_emits(&response).is_empty());
 }
 
 fn worker_response(kernel: &RuntimeKernel) -> EventResponse {
-    let outcomes = kernel.host_turn(None).dispatch("Worker", None, "GO", Value::Null).unwrap();
-    let mut response = kernel.host_turn(None).response_for(&outcomes, "Worker", "GO");
+    let outcomes = kernel.program_turn().dispatch("Worker", None, "GO", Value::Null).unwrap();
+    let mut response = kernel.program_turn().response_for(&outcomes, "Worker", "GO");
     kernel.stamp_emitted_sources(&mut response);
     response
 }
@@ -2088,8 +2088,8 @@ fn live_items_of_a_response_are_its_program_wide_emits_for_every_other_connectio
 #[test]
 fn control_a_route_traits_response_makes_no_live_items() {
     let kernel = server_kernel_with(program_wide_schema());
-    let outcomes = kernel.host_turn(None).dispatch("Viewer", None, "PONG", Value::Null).unwrap();
-    let mut response = kernel.host_turn(None).response_for(&outcomes, "Viewer", "PONG");
+    let outcomes = kernel.program_turn().dispatch("Viewer", None, "PONG", Value::Null).unwrap();
+    let mut response = kernel.program_turn().response_for(&outcomes, "Viewer", "PONG");
     kernel.stamp_emitted_sources(&mut response);
     assert!(kernel.live_items_of(&response, Some("tab-a")).is_empty());
 }
@@ -2114,8 +2114,8 @@ fn edge_a_completion_nobody_asked_for_reaches_every_connection_once() {
 #[test]
 fn a_completion_that_stepped_a_browser_trait_is_a_dispatch_item_for_the_asking_tab() {
     let kernel = server_kernel_with(program_wide_schema());
-    let outcomes = kernel.host_turn(None).dispatch("Viewer", None, "PONG", Value::Null).unwrap();
-    let mut response = kernel.host_turn(None).response_for(&outcomes, "Viewer", "PONG");
+    let outcomes = kernel.program_turn().dispatch("Viewer", None, "PONG", Value::Null).unwrap();
+    let mut response = kernel.program_turn().response_for(&outcomes, "Viewer", "PONG");
     kernel.stamp_emitted_sources(&mut response);
     response.stamp_hops(&outcomes);
     let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: "singleton" };
@@ -2182,9 +2182,9 @@ fn repainted_main(outcomes: &[(String, ProcessEventResult)]) -> Vec<serde_json::
 fn an_unfired_step_on_a_client_repaints_what_the_host_painted() {
     let (kernel, _) = client_kernel_with(host_painted_shelf_schema());
     let rows = serde_json::json!({ "type": "data-list", "entity": [{ "id": "a" }, { "id": "b" }] });
-    kernel.host_turn(None).apply_server_response(&host_paint(rows.clone()), &HashSet::new()).unwrap();
+    kernel.program_turn().apply_server_response(&host_paint(rows.clone()), &HashSet::new()).unwrap();
     let click: Value = from_json_value(&(serde_json::json!({ "id": "a" }))).unwrap();
-    let outcomes = kernel.host_turn(None).dispatch("Shelf", None, "OPEN", click).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Shelf", None, "OPEN", click).unwrap();
     assert!(outcomes.iter().all(|(_, result)| !result.executed), "control: the guard refuses, so the step does not fire");
     assert_eq!(repainted_main(&outcomes), [rows], "the list keeps its rows");
 }
@@ -2192,7 +2192,7 @@ fn an_unfired_step_on_a_client_repaints_what_the_host_painted() {
 #[test]
 fn control_an_unfired_step_on_a_client_the_host_never_painted_shows_the_entering_render() {
     let (kernel, _) = client_kernel_with(host_painted_shelf_schema());
-    let outcomes = kernel.host_turn(None).dispatch("Shelf", None, "OPEN", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Shelf", None, "OPEN", Value::Null).unwrap();
     assert_eq!(repainted_main(&outcomes), [serde_json::json!({ "type": "typography", "content": "loading" })]);
 }
 
@@ -2447,7 +2447,7 @@ fn a_hand_over_naming_a_row_the_asker_does_not_own_is_refused_by_the_checking_st
 #[test]
 fn control_a_dispatch_with_no_session_reads_the_anonymous_viewer_and_stays_scoped() {
     let (cache, kernel) = checking_kernel();
-    kernel.host_turn(None).dispatch("Viewer", None, "MADE", payload_id("t-own")).unwrap();
+    kernel.program_turn().dispatch("Viewer", None, "MADE", payload_id("t-own")).unwrap();
     assert!(cache.find("Invite", "m-t-own-u1").unwrap().is_none());
     assert!(cache.find("Invite", "m-t-own-anonymous").unwrap().is_none());
 }
@@ -2540,11 +2540,11 @@ fn mirrored(user: serde_json::Value) -> crate::effects::frame_delta::FrameIdenti
 #[test]
 fn a_render_that_reads_user_repaints_when_the_mirrored_identity_arrives() {
     let (kernel, _collector) = client_kernel_with(viewer_header_schema());
-    kernel.host_turn(None).dispatch("Header", None, "INIT", Value::Null).unwrap();
-    kernel.host_turn(None).dispatch("Plain", None, "INIT", Value::Null).unwrap();
-    assert!(kernel.host_turn(None).rerender_stale().is_empty(), "nothing changed yet");
-    kernel.host_turn(None).mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
-    let repainted = kernel.host_turn(None).rerender_stale();
+    kernel.program_turn().dispatch("Header", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Plain", None, "INIT", Value::Null).unwrap();
+    assert!(kernel.program_turn().rerender_stale().is_empty(), "nothing changed yet");
+    kernel.program_turn().mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
+    let repainted = kernel.program_turn().rerender_stale();
     let names: Vec<&str> = repainted.iter().map(|r| r.trait_name.as_str()).collect();
     assert_eq!(names, ["Header"], "only the render that reads @user: {repainted:?}");
     let content = serde_json::to_value(&repainted[0].effects).unwrap();
@@ -2554,19 +2554,19 @@ fn a_render_that_reads_user_repaints_when_the_mirrored_identity_arrives() {
 #[test]
 fn control_the_same_identity_mirrored_again_repaints_nothing() {
     let (kernel, _collector) = client_kernel_with(viewer_header_schema());
-    kernel.host_turn(None).dispatch("Header", None, "INIT", Value::Null).unwrap();
-    kernel.host_turn(None).mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
-    assert_eq!(kernel.host_turn(None).rerender_stale().len(), 1);
-    kernel.host_turn(None).mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
-    assert!(kernel.host_turn(None).rerender_stale().is_empty());
+    kernel.program_turn().dispatch("Header", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
+    assert_eq!(kernel.program_turn().rerender_stale().len(), 1);
+    kernel.program_turn().mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
+    assert!(kernel.program_turn().rerender_stale().is_empty());
 }
 
 #[test]
 fn a_render_whose_config_knob_is_an_expression_over_user_repaints_too() {
     let (kernel, _collector) = client_kernel_with(viewer_header_schema());
-    kernel.host_turn(None).dispatch("Greeting", None, "INIT", Value::Null).unwrap();
-    kernel.host_turn(None).mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
-    let repainted = kernel.host_turn(None).rerender_stale();
+    kernel.program_turn().dispatch("Greeting", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().mirror_identity(&mirrored(serde_json::json!({ "id": "u1", "name": "Ada" })));
+    let repainted = kernel.program_turn().rerender_stale();
     assert_eq!(repainted.len(), 1, "{repainted:?}");
     assert!(serde_json::to_value(&repainted[0].effects).unwrap().to_string().contains("Ada"), "{repainted:?}");
 }
@@ -2611,7 +2611,7 @@ fn title_of(kernel: &RuntimeKernel) -> Option<Value> {
 fn a_host_write_of_a_row_the_browser_holds_replaces_the_browsers_copy() {
     let (kernel, _) = client_kernel_with(server_response_schema());
     kernel.entity_source().write("Note", "n-1", &note_row("Old")).unwrap();
-    kernel.host_turn(None).apply_server_response(&host_wrote_note(true, note_row("New")), &HashSet::new()).unwrap();
+    kernel.program_turn().apply_server_response(&host_wrote_note(true, note_row("New")), &HashSet::new()).unwrap();
     assert_eq!(title_of(&kernel), Some(Value::string("New")));
 }
 
@@ -2619,14 +2619,14 @@ fn a_host_write_of_a_row_the_browser_holds_replaces_the_browsers_copy() {
 fn control_a_failed_host_write_leaves_the_browsers_copy() {
     let (kernel, _) = client_kernel_with(server_response_schema());
     kernel.entity_source().write("Note", "n-1", &note_row("Old")).unwrap();
-    kernel.host_turn(None).apply_server_response(&host_wrote_note(false, note_row("New")), &HashSet::new()).unwrap();
+    kernel.program_turn().apply_server_response(&host_wrote_note(false, note_row("New")), &HashSet::new()).unwrap();
     assert_eq!(title_of(&kernel), Some(Value::string("Old")));
 }
 
 #[test]
 fn control_a_host_write_of_an_entity_the_browser_holds_none_of_adds_nothing() {
     let (kernel, _) = client_kernel_with(server_response_schema());
-    kernel.host_turn(None).apply_server_response(&host_wrote_note(true, note_row("New")), &HashSet::new()).unwrap();
+    kernel.program_turn().apply_server_response(&host_wrote_note(true, note_row("New")), &HashSet::new()).unwrap();
     assert_eq!(title_of(&kernel), None);
 }
 
@@ -2680,7 +2680,7 @@ fn server_seed_chain_schema(form_reads: bool) -> OrbitalSchema {
 #[test]
 fn a_server_seed_whose_listener_needs_the_server_replays_the_seed_on_the_host() {
     let (kernel, _collector) = client_kernel_with(server_seed_chain_schema(true));
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Timer", None, "STOP", Value::Null, Some("tab-1"))
         .unwrap();
     assert_eq!(
@@ -2693,17 +2693,17 @@ fn a_server_seed_whose_listener_needs_the_server_replays_the_seed_on_the_host() 
 fn a_stateful_host_that_runs_the_leg_moves_its_copy_of_the_server_seed() {
     let schema = server_seed_chain_schema(true);
     let (client, _collector) = client_kernel_with(schema.clone());
-    let dispatch = client.host_turn(None)
+    let dispatch = client.program_turn()
         .dispatch_with_server_leg("App", "Timer", None, "STOP", Value::Null, Some("tab-1"))
         .unwrap();
     let mut leg = dispatch.server_legs.first().expect("the server work leaves as a leg").clone();
     leg.traits = None;
     leg.entity_by_trait = None;
     let host = server_kernel_with(schema);
-    let entity_id = host.host_turn(None).seed_carried_request(&leg);
-    host.host_turn(None).dispatch(leg.target_trait.as_deref().unwrap(), entity_id.as_deref(), &leg.event, Value::Null).unwrap();
+    let entity_id = host.program_turn().seed_carried_request(&leg);
+    host.program_turn().dispatch(leg.target_trait.as_deref().unwrap(), entity_id.as_deref(), &leg.event, Value::Null).unwrap();
     assert_eq!(
-        host.host_turn(None).get_state("Timer", entity_id.as_deref()).map(|s| s.current_state).as_deref(),
+        host.program_turn().get_state("Timer", entity_id.as_deref()).map(|s| s.current_state).as_deref(),
         Some("idle")
     );
 }
@@ -2711,7 +2711,7 @@ fn a_stateful_host_that_runs_the_leg_moves_its_copy_of_the_server_seed() {
 #[test]
 fn control_a_server_seed_with_no_server_work_downstream_replays_through_the_stateful_leg() {
     let (kernel, _collector) = client_kernel_with(server_seed_chain_schema(false));
-    let dispatch = kernel.host_turn(None)
+    let dispatch = kernel.program_turn()
         .dispatch_with_server_leg("App", "Timer", None, "STOP", Value::Null, Some("tab-1"))
         .unwrap();
     assert!(dispatch.server_legs.is_empty());
@@ -2730,7 +2730,7 @@ fn a_program_session_dispatch_to_a_boot_trait_is_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(server_create_schema()).unwrap();
-    kernel.host_turn(None).dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-program").unwrap().is_some(), "the program's own dispatch to its boot trait created it");
 }
 
@@ -2749,8 +2749,8 @@ fn control_a_signed_in_program_session_dispatch_to_a_boot_trait_keeps_its_viewer
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(server_create_schema()).unwrap();
-    kernel.host_turn(None).bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
-    kernel.host_turn(None).dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
+    kernel.program_turn().bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
+    kernel.program_turn().dispatch("Claimer", None, "CLAIMED", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-program").unwrap().is_none(), "a signed-in program session acts as its viewer, so its create needs a program step");
 }
 
@@ -2793,7 +2793,7 @@ fn control_a_viewer_sessions_mount_of_a_boot_trait_is_not_a_program_step() {
 fn control_a_signed_in_program_sessions_boot_mount_keeps_its_viewer() {
     let (kernel, cache) = boot_init_kernel();
     let seeds = kernel.program_turn().boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
-    kernel.host_turn(None).bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
+    kernel.program_turn().bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
     kernel.program_turn().dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
     assert!(cache.find("Invite", "i-boot").unwrap().is_none(), "a signed-in program session acts as its viewer");
 }
@@ -2836,6 +2836,6 @@ fn control_a_program_session_dispatch_to_a_page_trait_is_not_a_program_step() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(server_create_schema()).unwrap();
-    kernel.host_turn(None).dispatch("Viewer", None, "TRY", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Viewer", None, "TRY", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-viewer").unwrap().is_none(), "a route trait's create still needs a program-session step");
 }

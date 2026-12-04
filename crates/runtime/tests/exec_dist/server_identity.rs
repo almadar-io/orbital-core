@@ -293,7 +293,7 @@ fn exec_identity_4_a_client_kernel_never_binds_an_identity_it_hands_the_sign_in_
     let client = crate::support::TestKernel::client().register(schema("persistent"));
     let payload: Value = from_json_value(&credential("rs256_valid")).unwrap();
     let dispatch = client
-        .host_turn(None).dispatch_with_server_leg("Main", "Gate", None, "SIGN_IN", payload, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Main", "Gate", None, "SIGN_IN", payload, Some("c1"))
         .unwrap();
     assert_eq!(
         dispatch.server_legs.len(),
@@ -302,9 +302,9 @@ fn exec_identity_4_a_client_kernel_never_binds_an_identity_it_hands_the_sign_in_
         dispatch.server_legs
     );
     assert_eq!(dispatch.server_legs[0].event, "SIGN_IN");
-    assert_eq!(client.host_turn(None).session_identity(), None, "the client kernel holds no identity of its own");
+    assert_eq!(client.program_turn().session_identity(), None, "the client kernel holds no identity of its own");
     let read = client
-        .host_turn(None).dispatch_with_server_leg("Main", "Gate", None, "READ", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Main", "Gate", None, "READ", Value::Null, Some("c1"))
         .unwrap();
     assert!(
         read.server_legs.is_empty(),
@@ -500,9 +500,9 @@ impl Counted {
         Counted { kernel, rows, reads: Default::default() }
     }
 
-    fn run(&self, event: &str, payload: serde_json::Value) {
+    fn run(&self, session: Option<&str>, event: &str, payload: serde_json::Value) {
         let target = if event == "LOOK" { "Probe" } else { "Gate" };
-        let progress = self.kernel.host_turn(None).start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
+        let progress = self.kernel.host_turn(session).start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
             if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Person") {
                 self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -512,8 +512,8 @@ impl Counted {
         .unwrap();
     }
 
-    fn tick(&self) {
-        let progress = self.kernel.host_turn(None).start_dispatch_tick("Probe", None, "beat").unwrap();
+    fn tick(&self, session: Option<&str>) {
+        let progress = self.kernel.host_turn(session).start_dispatch_tick("Probe", None, "beat").unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
             orbital_core_runtime::resumable::BlockingHost { source: &self.rows, service: None, substrate: None }.answer(request)
         })
@@ -524,8 +524,8 @@ impl Counted {
         self.reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn gate(&self) -> serde_json::Value {
-        serde_json::to_value(&self.kernel.host_turn(None).snapshot_trait("Probe", None).entity).unwrap()
+    fn gate(&self, session: Option<&str>) -> serde_json::Value {
+        serde_json::to_value(&self.kernel.host_turn(session).snapshot_trait("Probe", None).entity).unwrap()
     }
 }
 
@@ -533,41 +533,41 @@ impl Counted {
 fn a_persistent_identity_row_is_held_after_sign_in_and_not_read_again_per_step() {
     let held = Counted::new();
     let _tab = held.kernel.enter_session("tab-a");
-    held.run("SIGN_IN", credential("rs256_valid"));
+    held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
     let after_sign_in = held.reads();
     for _ in 0..3 {
-        held.run("LOOK", json!({}));
+        held.run(Some("tab-a"), "LOOK", json!({}));
     }
     assert_eq!(held.reads(), after_sign_in, "three steps read the held row, not the store");
-    assert_eq!(held.gate()["role"], json!("admin"));
+    assert_eq!(held.gate(Some("tab-a"))["role"], json!("admin"));
 }
 
 #[test]
 fn control_a_write_to_the_identity_entity_reads_the_row_again() {
     let held = Counted::new();
     let _tab = held.kernel.enter_session("tab-a");
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.run("PROMOTE", json!({}));
+    held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
+    held.run(Some("tab-a"), "PROMOTE", json!({}));
     let after_write = held.reads();
-    held.run("LOOK", json!({}));
-    assert_eq!(held.gate()["role"], json!("owner"), "the step reads the written row");
+    held.run(Some("tab-a"), "LOOK", json!({}));
+    assert_eq!(held.gate(Some("tab-a"))["role"], json!("owner"), "the step reads the written row");
     assert!(held.reads() > after_write, "the held row was dropped by the write and read once more");
 }
 
 #[test]
 fn a_program_session_tick_reads_the_anonymous_viewer_though_the_program_session_signed_in() {
     let held = Counted::new();
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.tick();
-    assert_eq!(held.gate()["who"], json!("anonymous"), "a program-session tick belongs to no viewer");
+    held.run(None, "SIGN_IN", credential("rs256_valid"));
+    held.tick(None);
+    assert_eq!(held.gate(None)["who"], json!("anonymous"), "a program-session tick belongs to no viewer");
 }
 
 #[test]
 fn control_a_program_session_event_reads_the_signed_in_identity() {
     let held = Counted::new();
-    held.run("SIGN_IN", credential("rs256_valid"));
-    held.run("LOOK", json!({}));
-    assert_eq!(held.gate()["who"], json!("user-1"));
+    held.run(None, "SIGN_IN", credential("rs256_valid"));
+    held.run(None, "LOOK", json!({}));
+    assert_eq!(held.gate(None)["who"], json!("user-1"));
 }
 
 // EXEC-IDENTITY-3: `identity/sign-in verified session` and `identity/sign-out session` name the client session they bind; only a

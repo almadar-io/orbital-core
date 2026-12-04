@@ -76,11 +76,11 @@ fn registering_a_trait_makes_no_instance_in_any_record() {
     let kernel = kernel_with_program();
     assert!(kernel.program().trait_definitions.contains_key("NoteView"));
     assert_eq!(kernel.records.state_count(), 0, "registering a trait makes no instance");
-    assert!(kernel.host_turn(None).get_state("NoteView", None).is_none());
+    assert!(kernel.program_turn().get_state("NoteView", None).is_none());
 }
 
-fn held_id(kernel: &RuntimeKernel) -> String {
-    kernel.host_turn(None).get_state("NoteView", None).expect("the instance is held").entity_id.expect("an instance is held by its row")
+fn held_id(kernel: &RuntimeKernel, session: Option<&str>) -> String {
+    kernel.host_turn(session).get_state("NoteView", None).expect("the instance is held").entity_id.expect("an instance is held by its row")
 }
 
 #[test]
@@ -89,12 +89,12 @@ fn a_session_instance_key_holds_no_session_separator() {
     {
         let _ana = kernel.enter_session("ana");
         kernel.host_turn(Some("ana")).create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
-        let id = held_id(&kernel);
+        let id = held_id(&kernel, Some("ana"));
         assert!(!id.contains(SESSION_SEPARATOR), "the session is part of the instance's key: {id:?}");
         assert_eq!(id, RUNTIME_SINGLETON);
     }
     kernel.program_turn().create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the program's instance is made");
-    assert_eq!(held_id(&kernel), RUNTIME_SINGLETON, "control: the program's instance is keyed by its row too");
+    assert_eq!(held_id(&kernel, None), RUNTIME_SINGLETON, "control: the program's instance is keyed by its row too");
     assert_eq!(kernel.records.state_count(), 2, "control: the two sessions' instances are two instances");
 }
 
@@ -105,7 +105,7 @@ fn a_fork_holds_its_own_records_and_none_of_the_templates_instances() {
     assert_eq!(template.records.state_count(), 1, "control: the template holds an instance");
     let fork = fork_of(&template);
     assert_eq!(fork.records.state_count(), 0, "the fork starts with the template's instances");
-    assert!(fork.host_turn(None).get_state("NoteView", None).is_none());
+    assert!(fork.program_turn().get_state("NoteView", None).is_none());
     fork.program_turn().create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the fork's instance is made");
     assert_eq!(template.records.state_count(), 1, "the fork's instance went into the template's records");
 }

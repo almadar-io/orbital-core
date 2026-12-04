@@ -91,14 +91,14 @@ fn client(schema: OrbitalSchema) -> RuntimeKernel {
 
 fn state(kernel: &RuntimeKernel, t: &str) -> String {
     kernel
-        .host_turn(None).get_state(t, None)
+        .program_turn().get_state(t, None)
         .unwrap()
         .current_state
 }
 
 fn server_answer(fetching: bool) -> EventResponse {
     let s = server(schema(fetching));
-    let outcomes = s.host_turn(None).dispatch("Browse", None, "INIT", Value::Null).unwrap();
+    let outcomes = s.program_turn().dispatch("Browse", None, "INIT", Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "Browse", "INIT")
 }
 
@@ -126,13 +126,13 @@ fn generated_server_answer(dispatched: bool) -> EventResponse {
 
 fn apply(fetching: bool, response: &EventResponse) -> RuntimeKernel {
     let c = client(schema(fetching));
-    c.host_turn(None).remount_traits(["Browse"]);
+    c.program_turn().remount_traits(["Browse"]);
     let dispatch = c
-        .host_turn(None).dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None)
+        .program_turn().dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None)
         .unwrap();
     assert_eq!(state(&c, "Browse"), "loading");
     let already = already_delivered_from(&dispatch);
-    c.host_turn(None).apply_server_response(response, &already).unwrap();
+    c.program_turn().apply_server_response(response, &already).unwrap();
     c
 }
 
@@ -168,7 +168,7 @@ fn control_a_trait_with_no_fetch_is_unaffected() {
 fn edge_the_echo_of_the_delivered_init_is_skipped_but_the_emit_is_not() {
     let c = client(schema(true));
     let dispatch = c
-        .host_turn(None).dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None)
+        .program_turn().dispatch_with_server_leg("App", "Browse", None, "INIT", Value::Null, None)
         .unwrap();
     let mut r = generated_server_answer(false);
     r.emitted_events.insert(
@@ -180,7 +180,7 @@ fn edge_the_echo_of_the_delivered_init_is_skipped_but_the_emit_is_not() {
         },
     );
     let outcomes = c
-        .host_turn(None).apply_server_response(&r, &already_delivered_from(&dispatch))
+        .program_turn().apply_server_response(&r, &already_delivered_from(&dispatch))
         .unwrap();
     assert_eq!(state(&c, "Browse"), "browsing");
     assert!(!outcomes
@@ -210,7 +210,7 @@ fn reconciled_states_land_on_the_instance_a_dispatch_addresses() {
         states: HashMap::from([("Relay".to_string(), "shown".to_string())]),
         ..Default::default()
     };
-    c.host_turn(None).apply_server_response(&response, &Default::default())
+    c.program_turn().apply_server_response(&response, &Default::default())
         .unwrap();
     assert_eq!(state(&c, "Relay"), "shown");
 }
@@ -218,7 +218,7 @@ fn reconciled_states_land_on_the_instance_a_dispatch_addresses() {
 #[test]
 fn a_relayed_outcome_carries_the_mapped_payload() {
     let outcomes = server(schema(true))
-        .host_turn(None).dispatch("Browse", None, "INIT", Value::Null)
+        .program_turn().dispatch("Browse", None, "INIT", Value::Null)
         .unwrap();
     let relay = outcomes
         .iter()
@@ -232,7 +232,7 @@ fn a_relayed_outcome_carries_the_mapped_payload() {
 #[test]
 fn control_a_payloadless_seed_outcome_carries_null() {
     let outcomes = server(schema(true))
-        .host_turn(None).dispatch("Browse", None, "INIT", Value::Null)
+        .program_turn().dispatch("Browse", None, "INIT", Value::Null)
         .unwrap();
     let seed = outcomes
         .iter()
@@ -281,7 +281,7 @@ fn guarded_seed_schema(with_listener: bool) -> OrbitalSchema {
 fn view_leg(with_listener: bool) -> Option<orbital_core_runtime::effects::response::EventRequest> {
     let c = client(guarded_seed_schema(with_listener));
     let payload: Value = from_json_value(&json!({ "mode": "table" })).unwrap();
-    c.host_turn(None).dispatch_with_server_leg("App", "Browse", None, "VIEW", payload, None)
+    c.program_turn().dispatch_with_server_leg("App", "Browse", None, "VIEW", payload, None)
         .unwrap()
         .server_legs
         .into_iter()

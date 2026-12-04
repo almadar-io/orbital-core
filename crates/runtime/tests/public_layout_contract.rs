@@ -317,7 +317,7 @@ fn progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
     let store = InMemoryEntityCache::new();
     let mut progress: Progress<DispatchOutcomes> = server
         .kernel()
-        .host_turn(None).start_dispatch("Notes", None, "SAVE", Value::Null, None, None)
+        .program_turn().start_dispatch("Notes", None, "SAVE", Value::Null, None, None)
         .unwrap();
     let mut awaits = 0;
     let outcomes = loop {
@@ -371,7 +371,7 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
     let store = tickets_store();
     let mut progress: ResolveProgress = server
         .kernel()
-        .host_turn(None).start_resolve_rows(&tickets_ref(), None)
+        .program_turn().start_resolve_rows(&tickets_ref(), None)
         .unwrap();
     let mut awaits = 0;
     let page: RowPage = loop {
@@ -390,7 +390,7 @@ fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
                 }
                 progress = server
                     .kernel()
-                    .host_turn(None).resume_resolve_rows(continuation, replies(&store, &requests))
+                    .program_turn().resume_resolve_rows(continuation, replies(&store, &requests))
                     .unwrap();
             }
         }

@@ -158,12 +158,12 @@ mod kernel_dispatch {
     #[test]
     fn a_server_kernel_refuses_a_missing_required_field_before_any_transition() {
         let kernel = kernel(RuntimeEnvironment::Server);
-        let refused = kernel.host_turn(None).dispatch("InlineRender", None, "SEND", payload(json!({})));
+        let refused = kernel.program_turn().dispatch("InlineRender", None, "SEND", payload(json!({})));
         assert!(
             matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m == "Payload validation failed for event 'SEND': value (missing, expected string)"),
             "{refused:?}"
         );
-        let null = kernel.host_turn(None).dispatch(
+        let null = kernel.program_turn().dispatch(
             "InlineRender",
             None,
             "SEND",
@@ -178,7 +178,7 @@ mod kernel_dispatch {
     #[test]
     fn control_a_present_field_and_an_optional_one_dispatch_on_both_kernels() {
         let server = kernel(RuntimeEnvironment::Server);
-        assert!(server.host_turn(None)
+        assert!(server.program_turn()
             .dispatch(
                 "InlineRender",
                 None,
@@ -186,15 +186,15 @@ mod kernel_dispatch {
                 payload(json!({ "value": "hi" }))
             )
             .is_ok());
-        assert!(server.host_turn(None)
+        assert!(server.program_turn()
             .dispatch("ChatComposer", None, "SEND", payload(json!({})))
             .is_ok());
         let client = kernel(RuntimeEnvironment::Client);
-        assert!(client.host_turn(None)
+        assert!(client.program_turn()
             .dispatch("InlineRender", None, "SEND", payload(json!({ "value": "hi" })))
             .is_ok());
         assert!(
-            client.host_turn(None).dispatch("InlineRender", None, "SEND", payload(json!({}))).is_err(),
+            client.program_turn().dispatch("InlineRender", None, "SEND", payload(json!({}))).is_err(),
             "a client kernel refuses a missing required field too (G-CROSS-335)"
         );
     }
@@ -325,7 +325,7 @@ mod native_record_event_admission {
 
     fn dispatch(kernel: &RuntimeKernel, payload: Json, accepted: bool) {
         let payload: Value = from_json_value(&payload).unwrap();
-        let outcome = kernel.host_turn(None).dispatch("ChatComposer", None, "SEND", payload);
+        let outcome = kernel.program_turn().dispatch("ChatComposer", None, "SEND", payload);
         if accepted {
             let outcome = outcome.expect("a contract-admitted payload executes");
             assert!(outcome.iter().any(|(_, result)| result.executed));
@@ -517,12 +517,12 @@ mod declared_input_admission {
     #[test]
     fn a_declared_input_omitting_a_required_field_or_sending_null_is_refused_on_both_kernels() {
         for environment in [RuntimeEnvironment::Server, RuntimeEnvironment::Client] {
-            let missing = kernel(environment).host_turn(None).dispatch("Go", None, "GO", payload(json!({})));
+            let missing = kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({})));
             assert!(
                 matches!(&missing, Err(KernelError::PayloadInvalid(m)) if m == "Payload validation failed for event 'GO': project (missing, expected string)"),
                 "{missing:?}"
             );
-            let null = kernel(environment).host_turn(None).dispatch("Go", None, "GO", payload(json!({ "project": null })));
+            let null = kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": null })));
             assert!(matches!(&null, Err(KernelError::PayloadInvalid(m)) if m.contains("project (null")), "{null:?}");
         }
     }
@@ -530,9 +530,9 @@ mod declared_input_admission {
     #[test]
     fn control_a_supplied_field_passes_and_an_optional_one_may_be_omitted_or_null() {
         for environment in [RuntimeEnvironment::Server, RuntimeEnvironment::Client] {
-            assert!(kernel(environment).host_turn(None).dispatch("Go", None, "GO", payload(json!({ "project": "p" }))).is_ok());
-            assert!(kernel(environment).host_turn(None).dispatch("Go", None, "GO", payload(json!({ "project": "p", "note": null }))).is_ok());
-            assert!(kernel(environment).host_turn(None).dispatch("Go", None, "GO", payload(json!({ "project": "p", "note": "n" }))).is_ok());
+            assert!(kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": "p" }))).is_ok());
+            assert!(kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": "p", "note": null }))).is_ok());
+            assert!(kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": "p", "note": "n" }))).is_ok());
         }
     }
 }

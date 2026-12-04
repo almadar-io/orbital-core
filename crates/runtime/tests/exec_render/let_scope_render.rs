@@ -44,13 +44,13 @@ fn kernel() -> RuntimeKernel {
     let k = RuntimeKernel::new(RuntimeEnvironment::Client, cache as Arc<dyn EntitySource>, KernelConfig::for_environment(RuntimeEnvironment::Client));
     k.register_schema(schema).unwrap();
     for t in ["Viewer", "Driver"] {
-        k.host_turn(None).dispatch_with_server_leg("Main", t, None, "INIT", Value::Null, None).unwrap();
+        k.program_turn().dispatch_with_server_leg("Main", t, None, "INIT", Value::Null, None).unwrap();
     }
     k
 }
 
 fn run(k: &RuntimeKernel, trait_name: &str, event: &str) -> EventResponse {
-    k.host_turn(None).dispatch_with_server_leg("Main", trait_name, None, event, Value::Null, None).unwrap().response
+    k.program_turn().dispatch_with_server_leg("Main", trait_name, None, event, Value::Null, None).unwrap().response
 }
 
 fn viewer_text(r: &EventResponse) -> Vec<Json> {

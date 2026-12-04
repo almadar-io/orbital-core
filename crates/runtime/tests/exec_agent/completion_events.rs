@@ -95,8 +95,8 @@ fn kernel_over(
 }
 
 fn after_go(kernel: &RuntimeKernel) -> (String, serde_json::Value) {
-    kernel.host_turn(None).dispatch("Runner", None, "GO", Value::Null).unwrap();
-    let snapshot = kernel.host_turn(None).snapshot_trait("Runner", None);
+    kernel.program_turn().dispatch("Runner", None, "GO", Value::Null).unwrap();
+    let snapshot = kernel.program_turn().snapshot_trait("Runner", None);
     let entity = serde_json::to_value(&snapshot.entity).unwrap();
     (snapshot.state, entity["got"].clone())
 }
@@ -283,8 +283,8 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, Json::Array(effect)))
             .unwrap();
-        kernel.host_turn(None).dispatch("Chat", None, "GO", Value::Null).unwrap();
-        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
+        kernel.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (snapshot.state, norm(entity["got"].clone()))
     }
@@ -369,9 +369,9 @@ mod agent_ports {
             .register_schema(schema_with(fixture, effect))
             .unwrap();
         kernel
-            .host_turn(None).dispatch("Chat", None, "GO", as_value(&payload))
+            .program_turn().dispatch("Chat", None, "GO", as_value(&payload))
             .unwrap();
-        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
+        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (snapshot.state, norm(entity["got"].clone()))
     }
@@ -498,7 +498,7 @@ mod agent_ports {
             .register_schema(schema_with(&fixture, effect))
             .unwrap();
         let mut progress = kernel
-            .host_turn(None).start_dispatch("Chat", None, "GO", Value::Null, None, None)
+            .program_turn().start_dispatch("Chat", None, "GO", Value::Null, None, None)
             .unwrap();
         let mut asked = None;
         while let Progress::Await {
@@ -531,7 +531,7 @@ mod agent_ports {
             progress = kernel.resume(continuation, replies).unwrap();
         }
         let (key, routed) = asked.expect("GO asked its host for the op");
-        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
+        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (key, routed, snapshot.state, norm(entity["got"].clone()))
     }
@@ -553,7 +553,7 @@ mod agent_ports {
             .register_schema(schema_with(&fixture, effect))
             .unwrap();
         let mut progress = kernel
-            .host_turn(None).start_dispatch("Chat", None, "GO", Value::Null, None, None)
+            .program_turn().start_dispatch("Chat", None, "GO", Value::Null, None, None)
             .unwrap();
         let mut asked = None;
         while let Progress::Await {
@@ -760,8 +760,8 @@ mod agent_ports {
         kernel.register_schema(schema).unwrap();
         crate::support::identity::enable(&kernel, &[]);
         crate::support::identity::sign_in(&kernel.program_turn(), user["id"].as_str().unwrap(), json!({}));
-        kernel.host_turn(None).dispatch("Reader", None, "GO", Value::Null).unwrap();
-        let entity = serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Reader", None).entity).unwrap();
+        kernel.program_turn().dispatch("Reader", None, "GO", Value::Null).unwrap();
+        let entity = serde_json::to_value(&kernel.program_turn().snapshot_trait("Reader", None).entity).unwrap();
         norm(entity["got"].clone())
     }
 
@@ -814,8 +814,8 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, effect))
             .unwrap();
-        kernel.host_turn(None).dispatch("Chat", None, "GO", Value::Null).unwrap();
-        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
+        kernel.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         (
             snapshot.state,
             norm(serde_json::to_value(&snapshot.entity).unwrap()["got"].clone()),
@@ -973,8 +973,8 @@ mod agent_ports {
     #[test]
     fn an_effect_reading_the_states_sees_the_transition_it_belongs_to_committed() {
         let kernel = state_reading_kernel();
-        kernel.host_turn(None).dispatch("Chat", None, "GO", Value::Null).unwrap();
-        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
+        kernel.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let got: Json = from_json_str(
             serde_json::to_value(&snapshot.entity).unwrap()["got"]
                 .as_str()
@@ -995,8 +995,8 @@ mod agent_ports {
     #[test]
     fn control_an_event_that_fires_nothing_reads_nothing() {
         let kernel = state_reading_kernel();
-        kernel.host_turn(None).dispatch("Chat", None, "STAY", Value::Null).unwrap();
-        let snapshot = kernel.host_turn(None).snapshot_trait("Chat", None);
+        kernel.program_turn().dispatch("Chat", None, "STAY", Value::Null).unwrap();
+        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         assert_eq!(snapshot.state, "idle");
         assert!(
             serde_json::to_value(&snapshot.entity).unwrap()["got"].is_null(),
@@ -1073,7 +1073,7 @@ mod substrate_arguments {
             json!(["program/eval", "@payload.program", { "nested": "@payload.program" }, options()]),
             config,
         );
-        k.host_turn(None).dispatch("Runner", None, "GO", as_value_of(json!({ "program": "p" })))
+        k.program_turn().dispatch("Runner", None, "GO", as_value_of(json!({ "program": "p" })))
             .unwrap();
         assert_eq!(
             *host.seen.lock(),
@@ -1196,7 +1196,7 @@ mod inbound_wait_over_a_keyed_dispatch {
                     std::thread::spawn(move || {
                         let _ = opened.recv();
                         if dispatching {
-                            kernel.host_turn(None).dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the host's dispatch ran");
+                            kernel.program_turn().dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the host's dispatch ran");
                         }
                         let sink = sink_cell.get().expect("the sink is installed");
                         sink.settle(&site, &key, Ok(from_json_value(&json!({ "ok": true })).unwrap()));

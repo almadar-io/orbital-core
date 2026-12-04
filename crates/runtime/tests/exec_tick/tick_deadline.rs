@@ -58,8 +58,8 @@ fn kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
         .register(schema())
 }
 
-fn arm(kernel: &RuntimeKernel, ms: u64) {
-    kernel.host_turn(None).dispatch("Timer", None, "ARM", from_json_value(&json!({ "ms": ms })).unwrap()).unwrap();
+fn arm(kernel: &RuntimeKernel, session: Option<&str>, ms: u64) {
+    kernel.host_turn(session).dispatch("Timer", None, "ARM", from_json_value(&json!({ "ms": ms })).unwrap()).unwrap();
 }
 
 fn due(kernel: &RuntimeKernel) -> Vec<(String, String)> {
@@ -68,7 +68,7 @@ fn due(kernel: &RuntimeKernel) -> Vec<(String, String)> {
 
 /// A host's tick pass for `tick`: dispatched as a tick, its row reads answered from the kernel's own store.
 fn run_tick(kernel: &RuntimeKernel, tick: &str) {
-    let progress = kernel.host_turn(None).start_dispatch_tick("Timer", None, tick).unwrap();
+    let progress = kernel.program_turn().start_dispatch_tick("Timer", None, tick).unwrap();
     let rows = kernel.entity_source();
     orbital_core_runtime::resumable::drive_blocking(kernel, progress, &|request| {
         orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
@@ -77,14 +77,14 @@ fn run_tick(kernel: &RuntimeKernel, tick: &str) {
 }
 
 fn fire(kernel: &RuntimeKernel) -> bool {
-    kernel.host_turn(None).process_tick("Timer", None, "fire").unwrap().executed
+    kernel.program_turn().process_tick("Timer", None, "fire").unwrap().executed
 }
 
 #[test]
 fn a_deadline_tick_is_due_at_the_instant_its_row_names_and_not_before() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    arm(&kernel, 500);
+    arm(&kernel, None, 500);
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
     clock.store(1_800_000_000_499, Ordering::SeqCst);
     assert!(due(&kernel).is_empty(), "499 ms in: not due");
@@ -103,7 +103,7 @@ fn a_due_row_of_a_tick_the_kernel_does_not_run_names_no_wake() {
     let kernel = crate::support::TestKernel::server()
         .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
         .register(schema_with_fire_in_background(false));
-    arm(&kernel, 500);
+    arm(&kernel, None, 500);
     clock.store(1_800_000_000_900, Ordering::SeqCst);
     assert!(!kernel.tick_runs("Timer", "fire"));
     assert_eq!(kernel.next_deadline_ms(), None);
@@ -115,8 +115,8 @@ fn a_due_row_of_a_tick_the_kernel_does_not_run_names_no_wake() {
 fn a_step_that_clears_the_instant_disarms_the_row() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    arm(&kernel, 500);
-    kernel.host_turn(None).dispatch("Timer", None, "DISARM", Value::Null).unwrap();
+    arm(&kernel, None, 500);
+    kernel.program_turn().dispatch("Timer", None, "DISARM", Value::Null).unwrap();
     clock.store(1_800_000_009_000, Ordering::SeqCst);
     assert!(due(&kernel).is_empty());
     assert_eq!(kernel.next_deadline_ms(), None);
@@ -126,8 +126,8 @@ fn a_step_that_clears_the_instant_disarms_the_row() {
 fn edge_a_step_that_moves_the_instant_moves_the_deadline() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    arm(&kernel, 500);
-    arm(&kernel, 2_000);
+    arm(&kernel, None, 500);
+    arm(&kernel, None, 2_000);
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_002_000.0));
     clock.store(1_800_000_000_600, Ordering::SeqCst);
     assert!(due(&kernel).is_empty(), "the earlier instant was replaced");
@@ -137,7 +137,7 @@ fn edge_a_step_that_moves_the_instant_moves_the_deadline() {
 fn a_tick_that_ran_on_its_row_rearms_from_what_the_row_reads_after_it() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    arm(&kernel, 500);
+    arm(&kernel, None, 500);
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     run_tick(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), None, "the tick cleared its instant");
@@ -148,12 +148,12 @@ fn a_tick_that_ran_on_its_row_rearms_from_what_the_row_reads_after_it() {
 fn a_row_fires_once_at_its_instant_even_when_its_tick_leaves_the_instant_unchanged() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    kernel.host_turn(None).dispatch("Timer", None, "ASK", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Timer", None, "ASK", Value::Null).unwrap();
     clock.store(1_800_000_001_000, Ordering::SeqCst);
     run_tick(&kernel, "askingStateTimeout");
     clock.store(1_800_000_001_016, Ordering::SeqCst);
     assert!(due(&kernel).is_empty(), "the bounded tick ran and its row is still asking: it does not fire again");
-    kernel.host_turn(None).dispatch("Timer", None, "ASK", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Timer", None, "ASK", Value::Null).unwrap();
     assert!(due(&kernel).is_empty(), "control: the step stays in asking, so its entry and instant are unchanged");
 }
 
@@ -161,7 +161,7 @@ fn a_row_fires_once_at_its_instant_even_when_its_tick_leaves_the_instant_unchang
 fn a_bounded_state_is_due_at_its_entry_plus_the_bound() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    kernel.host_turn(None).dispatch("Timer", None, "ASK", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Timer", None, "ASK", Value::Null).unwrap();
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_001_000.0));
     clock.store(1_800_000_000_999, Ordering::SeqCst);
     assert!(due(&kernel).is_empty());
@@ -173,7 +173,7 @@ fn a_bounded_state_is_due_at_its_entry_plus_the_bound() {
 fn control_outside_its_states_a_deadline_tick_is_not_armed() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    kernel.host_turn(None).dispatch("Timer", None, "ASK", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Timer", None, "ASK", Value::Null).unwrap();
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     assert!(!due(&kernel).iter().any(|(_, tick)| tick == "fire"), "the row is asking, not armed");
 }
@@ -191,7 +191,7 @@ fn the_interval_clock_never_fires_a_deadline_tick() {
 
 /// A host's tick pass for `tick` over every row, answering the rows the kernel holds: what each row's step answered.
 fn run_tick_outcomes(kernel: &RuntimeKernel, tick: &str) -> Vec<(String, bool)> {
-    let progress = kernel.host_turn(None).start_dispatch_tick("Timer", None, tick).unwrap();
+    let progress = kernel.program_turn().start_dispatch_tick("Timer", None, tick).unwrap();
     let rows = kernel.entity_source();
     let outcomes = orbital_core_runtime::resumable::drive_blocking(kernel, progress, &|request| {
         orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
@@ -207,7 +207,7 @@ fn a_deadline_tick_steps_only_its_due_rows_not_every_row() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
     for (row, ms) in [("a", 500u64), ("b", 5_000), ("c", 9_000)] {
-        kernel.host_turn(None).dispatch("Timer", Some(row), "ARM", from_json_value(&json!({ "ms": ms })).unwrap()).unwrap();
+        kernel.program_turn().dispatch("Timer", Some(row), "ARM", from_json_value(&json!({ "ms": ms })).unwrap()).unwrap();
     }
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     assert_eq!(run_tick_outcomes(&kernel, "fire"), vec![("a".to_string(), true)], "only the due row is stepped");
@@ -220,7 +220,7 @@ fn a_deadline_tick_steps_only_its_due_rows_not_every_row() {
 fn control_a_deadline_tick_with_no_row_due_steps_nothing() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    kernel.host_turn(None).dispatch("Timer", Some("a"), "ARM", from_json_value(&json!({ "ms": 500 })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Timer", Some("a"), "ARM", from_json_value(&json!({ "ms": 500 })).unwrap()).unwrap();
     assert!(run_tick_outcomes(&kernel, "fire").is_empty());
 }
 
@@ -232,7 +232,7 @@ fn a_deadline_armed_in_a_viewers_session_is_held_for_that_sessions_row() {
     let kernel = kernel(Arc::clone(&clock));
     {
         let _session = kernel.enter_session("ana");
-        arm(&kernel, 500);
+        arm(&kernel, Some("ana"), 500);
     }
     assert!(kernel.next_deadline_ms().is_some(), "the row a viewer's session armed holds no deadline");
 }
@@ -241,14 +241,14 @@ fn a_deadline_armed_in_a_viewers_session_is_held_for_that_sessions_row() {
 fn control_a_deadline_armed_in_the_program_session_is_held() {
     let clock = Arc::new(AtomicU64::new(1_000));
     let kernel = kernel(Arc::clone(&clock));
-    arm(&kernel, 500);
+    arm(&kernel, None, 500);
     assert!(kernel.next_deadline_ms().is_some());
 }
 
 
 fn arm_in(kernel: &RuntimeKernel, session: &str, ms: u64) {
     let _viewer = kernel.enter_session(session);
-    arm(kernel, ms);
+    arm(kernel, Some(session), ms);
 }
 
 fn state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
@@ -281,7 +281,7 @@ fn a_deadline_armed_in_a_session_fires_in_that_session_and_not_in_another() {
 fn control_a_deadline_armed_in_the_program_session_fires_there() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    arm(&kernel, 500);
+    arm(&kernel, None, 500);
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true]);
     assert_eq!(kernel.next_deadline_ms(), None);
@@ -365,7 +365,7 @@ fn a_deadline_whose_at_fails_to_evaluate_is_counted() {
     let kernel = crate::support::TestKernel::server()
         .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
         .register(broken_at_schema());
-    arm(&kernel, 500);
+    arm(&kernel, None, 500);
     assert!(failed_instants(&kernel) > 0, "the failed `at` was read as naming no instant");
     assert_eq!(kernel.next_deadline_ms(), None);
 }
@@ -374,7 +374,7 @@ fn a_deadline_whose_at_fails_to_evaluate_is_counted() {
 fn control_an_at_that_names_no_instant_is_not_counted() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
-    arm(&kernel, 500);
-    kernel.host_turn(None).dispatch("Timer", None, "DISARM", Value::Null).unwrap();
+    arm(&kernel, None, 500);
+    kernel.program_turn().dispatch("Timer", None, "DISARM", Value::Null).unwrap();
     assert_eq!(failed_instants(&kernel), 0);
 }

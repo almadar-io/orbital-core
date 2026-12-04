@@ -80,7 +80,7 @@ fn seed(t: &str) -> MountSeed {
 }
 
 fn ask(kernel: &RuntimeKernel) -> Result<Value, String> {
-    let outcomes = kernel.host_turn(None).dispatch("Probe", None, "ASK", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Probe", None, "ASK", Value::Null).unwrap();
     let result = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -120,7 +120,7 @@ fn rows(tree: &Value) -> Vec<Row> {
 
 fn mounted(kernel: &RuntimeKernel, route: &str) -> Value {
     kernel
-        .host_turn(None).dispatch_route_mount(Some(route), &[seed("Frame")], None, Value::Null)
+        .program_turn().dispatch_route_mount(Some(route), &[seed("Frame")], None, Value::Null)
         .unwrap();
     ask(kernel).expect("a mounted tree")
 }
@@ -213,7 +213,7 @@ fn a_client_kernel_answers_from_its_own_session_page_and_asks_no_server() {
     let kernel = t.build(program());
     let tree = mounted(&kernel, "/");
     assert_eq!(rows(&tree).len(), 8);
-    let outcomes = kernel.host_turn(None).dispatch("Probe", None, "ASK", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Probe", None, "ASK", Value::Null).unwrap();
     let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(
         &outcomes, "Probe", "ASK",
     );

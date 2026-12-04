@@ -147,7 +147,7 @@ fn served(program: OrbitalSchema) -> Served {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
                     let nested = ViewerDispatch::new(None, None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
-                    let refused = match program.host_turn(None).send_viewer_dispatch(nested) {
+                    let refused = match program.host_turn(Some("tab-a")).send_viewer_dispatch(nested) {
                         Ok(reply) => reply.wait().is_err(),
                         Err(_) => false,
                     };

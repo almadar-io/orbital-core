@@ -94,14 +94,14 @@ fn opener() -> RuntimeKernel {
     let schema: OrbitalSchema = from_json_value(&program).unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
     kernel.register_schema(schema).unwrap();
-    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": guest() })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": guest() })).unwrap()).unwrap();
     kernel
 }
 
 fn run(event: &str) -> serde_json::Value {
     let kernel = opener();
-    kernel.host_turn(None).dispatch("Opener", None, event, Value::Null).unwrap();
-    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Opener", None).entity).unwrap()
+    kernel.program_turn().dispatch("Opener", None, event, Value::Null).unwrap();
+    serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
 }
 
 fn emitted(after: &serde_json::Value) -> Vec<(String, Option<f64>)> {

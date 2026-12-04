@@ -72,7 +72,7 @@ fn caller_of(signed_in: Option<(&str, serde_json::Value)>) -> Option<ServiceCall
         identity::enable(&k, &["role"]);
         identity::sign_in(&k.program_turn(), subject, claims);
     }
-    k.host_turn(None).dispatch("Runner", None, "GO", Value::Null).unwrap();
+    k.program_turn().dispatch("Runner", None, "GO", Value::Null).unwrap();
     let callers = handler.callers.lock();
     assert_eq!(callers.len(), 1);
     callers[0].clone()

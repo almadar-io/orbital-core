@@ -135,15 +135,15 @@ fn two_sessions_hold_their_own_locale() {
 fn the_frame_delta_carries_a_changed_locale_and_the_client_mirrors_it() {
     let rig = Rig::new();
     let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_locale(), None);
+    assert_eq!(client.kernel().program_turn().session_locale(), None);
     let set = rig.respond("SET", "tab-a", json!({ "code": "sl" }));
     let carried = set.frames.as_ref().and_then(|d| d.locale.clone()).expect("the delta that bound the locale carries it");
     assert_eq!(carried.code.as_deref(), Some("sl"));
     let read = rig.respond("READ", "tab-a", json!({}));
     assert!(read.frames.as_ref().is_some_and(|d| d.locale.is_none()), "an unchanged locale is not resent");
     client.apply_server_response(&set, &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("sl"));
-    assert_eq!(client.kernel().host_turn(None).effective_locale().as_deref(), Some("sl"), "the client renders in the bound locale");
+    assert_eq!(client.kernel().program_turn().session_locale().as_deref(), Some("sl"));
+    assert_eq!(client.kernel().program_turn().effective_locale().as_deref(), Some("sl"), "the client renders in the bound locale");
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn a_kept_locale_seeded_before_the_first_paint_paints_it_and_the_server_frame_re
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Zdravo 3. 12. 2026"), "the first paint is in the kept locale");
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "en" })), &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("en"), "the server's bound locale replaces the kept one");
+    assert_eq!(client.kernel().program_turn().session_locale().as_deref(), Some("en"), "the server's bound locale replaces the kept one");
     assert!(!client.seed_cached_locale("sl"), "control: once a server frame set the locale, a kept one is not taken");
 }
 
@@ -199,10 +199,10 @@ fn a_locale_the_client_binds_itself_repaints_the_open_trait_and_the_server_frame
     let painted = client.dispatch("Shower", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(serde_json::to_string(&painted).unwrap().contains("Hello"), "control: painted before any binding");
     let picked = client.dispatch("Picker", None, "SET", from_json_value(&json!({ "code": "sl" })).unwrap()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("sl"), "the client's own step binds `sl`");
+    assert_eq!(client.kernel().program_turn().session_locale().as_deref(), Some("sl"), "the client's own step binds `sl`");
     assert!(serde_json::to_string(&picked).unwrap().contains("Zdravo 3. 12. 2026"), "the step that binds `sl` on the client repaints the open trait in it");
     client.apply_server_response(&rig.respond("SET", "tab-a", json!({ "code": "sl" })), &HashSet::new()).unwrap();
-    assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("sl"), "the server's frame binding the same locale keeps it");
+    assert_eq!(client.kernel().program_turn().session_locale().as_deref(), Some("sl"), "the server's frame binding the same locale keeps it");
 }
 
 #[test]

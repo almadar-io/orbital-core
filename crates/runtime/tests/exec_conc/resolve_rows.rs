@@ -96,7 +96,7 @@ fn a_host_threads_resolve_on_a_served_program_steps_no_owners_state_and_answers_
     let alone = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
     alone.register_schema(program()).unwrap();
     with_rows(&alone);
-    let unserved = alone.host_turn(None).resolve_rows(&reference()).unwrap();
+    let unserved = alone.program_turn().resolve_rows(&reference()).unwrap();
     assert_eq!(signed_out, unserved);
     assert_eq!(in_session, unserved);
     assert_eq!(unserved.rows.len(), 2, "the gone row is omitted: {unserved:?}");

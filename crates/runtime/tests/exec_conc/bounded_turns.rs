@@ -118,11 +118,11 @@ fn served() -> Served {
 
 fn detached(kernel: &RuntimeKernel, event: &str, key: &str, n: usize) {
     let _detached = kernel.enter_detached();
-    kernel.host_turn(None).dispatch("Desk", None, event, payload(json!({ "key": key, "n": n }))).unwrap();
+    kernel.program_turn().dispatch("Desk", None, event, payload(json!({ "key": key, "n": n }))).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
@@ -150,7 +150,7 @@ fn messages(schedule: &Schedule) -> Vec<(String, String)> {
 /// The steps `kernel` reports for the chain `GO` of `n` started on row `row` of a kernel with no owners: the twin.
 fn unbounded_twin(row: &str, n: usize) -> Vec<Step> {
     let twin = crate::support::TestKernel::server().register(chain_program());
-    let outcomes = twin.host_turn(None).dispatch("Desk", None, "SEND_GO", payload(json!({ "key": row, "n": n }))).unwrap();
+    let outcomes = twin.program_turn().dispatch("Desk", None, "SEND_GO", payload(json!({ "key": row, "n": n }))).unwrap();
     assert_eq!(line_state(&twin, row), "finished", "the twin's chain did not finish");
     steps_of(&outcomes)
 }

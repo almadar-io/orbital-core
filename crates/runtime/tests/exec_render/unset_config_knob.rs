@@ -38,7 +38,7 @@ fn response(config: Json, slot: &str, props: Json) -> EventResponse {
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    let outcomes = k.host_turn(None).dispatch("T", None, "INIT", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("T", None, "INIT", Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "T", "INIT")
 }
 

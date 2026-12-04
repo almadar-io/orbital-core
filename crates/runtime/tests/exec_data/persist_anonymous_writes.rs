@@ -91,8 +91,8 @@ fn persist_of(results: &[EffectResult]) -> EffectResult {
     results.iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported").clone()
 }
 
-fn step(kernel: &RuntimeKernel, event: &str, payload: serde_json::Value) -> EffectResult {
-    persist_of(&kernel.host_turn(None).process_event("Composer", None, event, v(payload)).unwrap().effect_results)
+fn step(kernel: &RuntimeKernel, session: Option<&str>, event: &str, payload: serde_json::Value) -> EffectResult {
+    persist_of(&kernel.host_turn(session).process_event("Composer", None, event, v(payload)).unwrap().effect_results)
 }
 
 fn refused(persist: &EffectResult, line: &str) {
@@ -111,7 +111,7 @@ fn the_anonymous_viewers_create_is_refused_although_it_satisfies_the_owner_predi
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
     let _session = kernel.enter_session("s1");
-    refused(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "anonymous") })), "`@create anyone` on `Message`");
+    refused(&step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m1", "anonymous") })), "`@create anyone` on `Message`");
     assert!(cache.find("Message", "m1").unwrap().is_none(), "no row");
 }
 
@@ -120,9 +120,9 @@ fn control_anyone_opens_the_create_update_and_delete_to_the_anonymous_viewer() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
     let _session = kernel.enter_session("s1");
-    executed(&step(&kernel, "ADD_Inquiry", json!({ "data": row("q1", "anonymous") })));
-    executed(&step(&kernel, "EDIT_Inquiry", json!({ "data": { "id": "q1", "body": "more" } })));
-    executed(&step(&kernel, "DROP_Inquiry", json!({ "id": "q1" })));
+    executed(&step(&kernel, Some("s1"), "ADD_Inquiry", json!({ "data": row("q1", "anonymous") })));
+    executed(&step(&kernel, Some("s1"), "EDIT_Inquiry", json!({ "data": { "id": "q1", "body": "more" } })));
+    executed(&step(&kernel, Some("s1"), "DROP_Inquiry", json!({ "id": "q1" })));
     assert!(cache.find("Inquiry", "q1").unwrap().is_none());
 }
 
@@ -132,8 +132,8 @@ fn the_anonymous_viewers_update_and_delete_are_refused_and_the_row_is_kept() {
     let kernel = kernel(&cache, true);
     cache.write("Message", "m1", &v(row("m1", "anonymous"))).unwrap();
     let _session = kernel.enter_session("s1");
-    refused(&step(&kernel, "EDIT_Message", json!({ "data": { "id": "m1", "body": "changed" } })), "`@update anyone`");
-    refused(&step(&kernel, "DROP_Message", json!({ "id": "m1" })), "`@delete anyone`");
+    refused(&step(&kernel, Some("s1"), "EDIT_Message", json!({ "data": { "id": "m1", "body": "changed" } })), "`@update anyone`");
+    refused(&step(&kernel, Some("s1"), "DROP_Message", json!({ "id": "m1" })), "`@delete anyone`");
     let kept = cache.find("Message", "m1").unwrap().expect("the row is kept");
     assert_eq!(kept.get_path("body"), Some(&Value::string("hi")));
 }
@@ -143,8 +143,8 @@ fn an_entity_with_no_write_rule_or_a_none_waiver_refuses_the_anonymous_viewer() 
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
     let _session = kernel.enter_session("s1");
-    refused(&step(&kernel, "ADD_Note", json!({ "data": row("n1", "x") })), "`@create anyone` on `Note`");
-    refused(&step(&kernel, "ADD_Waived", json!({ "data": row("w1", "x") })), "`@create anyone` on `Waived`");
+    refused(&step(&kernel, Some("s1"), "ADD_Note", json!({ "data": row("n1", "x") })), "`@create anyone` on `Note`");
+    refused(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "x") })), "`@create anyone` on `Waived`");
     assert!(cache.find("Note", "n1").unwrap().is_none() && cache.find("Waived", "w1").unwrap().is_none());
 }
 
@@ -154,19 +154,19 @@ fn control_a_signed_in_viewer_is_unchanged() {
     let kernel = kernel(&cache, true);
     let _session = kernel.enter_session("s1");
     identity::sign_in(&kernel.host_turn(Some("s1")), "u1", json!({}));
-    executed(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "u1") })));
-    let other = step(&kernel, "ADD_Message", json!({ "data": row("m2", "u2") }));
+    executed(&step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m1", "u1") })));
+    let other = step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m2", "u2") }));
     assert!(matches!(other.outcome, EffectOutcome::Failed), "the owner predicate still decides: {other:?}");
     assert!(!other.error.as_deref().unwrap_or("").contains("anonymous viewer"), "{other:?}");
-    executed(&step(&kernel, "ADD_Note", json!({ "data": row("n1", "u1") })));
-    executed(&step(&kernel, "ADD_Waived", json!({ "data": row("w1", "u1") })));
+    executed(&step(&kernel, Some("s1"), "ADD_Note", json!({ "data": row("n1", "u1") })));
+    executed(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "u1") })));
 }
 
 #[test]
 fn control_a_program_session_step_is_not_the_anonymous_viewer() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
-    let ran = kernel.host_turn(None).dispatch("Writer", None, "ADD_Message", v(json!({ "data": row("m1", "anonymous") }))).unwrap();
+    let ran = kernel.program_turn().dispatch("Writer", None, "ADD_Message", v(json!({ "data": row("m1", "anonymous") }))).unwrap();
     let persist = ran.iter().flat_map(|(_, r)| r.effect_results.iter()).find(|r| matches!(r.effect, Effect::Persist { .. })).cloned();
     executed(&persist.expect("the program step persisted"));
     assert!(cache.find("Message", "m1").unwrap().is_some());
@@ -181,7 +181,7 @@ fn a_persist_read_of_another_viewers_row_is_refused_and_returns_no_row() {
     let other = {
         let _session = kernel.enter_session("s2");
         identity::sign_in(&kernel.host_turn(Some("s2")), "u2", json!({}));
-        step(&kernel, "READ_Message", json!({ "id": "m1" }))
+        step(&kernel, Some("s2"), "READ_Message", json!({ "id": "m1" }))
     };
     assert!(matches!(other.outcome, EffectOutcome::Failed), "{other:?}");
     assert_eq!(other.code, Some(ServerEffectCode::Denied), "{other:?}");
@@ -189,7 +189,7 @@ fn a_persist_read_of_another_viewers_row_is_refused_and_returns_no_row() {
     let owner = {
         let _session = kernel.enter_session("s1");
         identity::sign_in(&kernel.host_turn(Some("s1")), "u1", json!({}));
-        step(&kernel, "READ_Message", json!({ "id": "m1" }))
+        step(&kernel, Some("s1"), "READ_Message", json!({ "id": "m1" }))
     };
     executed(&owner);
     assert_eq!(owner.return_value.as_ref().and_then(|row| row.get_path("sender")), Some(&Value::string("u1")), "control: the owner reads its own row");
@@ -200,9 +200,9 @@ fn control_a_program_with_no_identity_entity_keeps_todays_writes() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, false);
     let _session = kernel.enter_session("s1");
-    executed(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "anonymous") })));
-    executed(&step(&kernel, "ADD_Waived", json!({ "data": row("w1", "x") })));
-    executed(&step(&kernel, "DROP_Waived", json!({ "id": "w1" })));
+    executed(&step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m1", "anonymous") })));
+    executed(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "x") })));
+    executed(&step(&kernel, Some("s1"), "DROP_Waived", json!({ "id": "w1" })));
 }
 
 fn served(event: &str, data: serde_json::Value) -> (InMemoryEntityCache, Vec<IoRequest>) {
@@ -264,6 +264,6 @@ fn control_a_signed_in_subject_whose_id_is_anonymous_is_not_the_anonymous_viewer
     let kernel = kernel(&cache, true);
     let _session = kernel.enter_session("s1");
     identity::sign_in(&kernel.host_turn(Some("s1")), "anonymous", json!({}));
-    executed(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "anonymous") })));
-    executed(&step(&kernel, "ADD_Waived", json!({ "data": row("w1", "anonymous") })));
+    executed(&step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m1", "anonymous") })));
+    executed(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "anonymous") })));
 }

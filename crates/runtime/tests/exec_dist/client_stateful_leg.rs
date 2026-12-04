@@ -36,7 +36,7 @@ fn kernel() -> RuntimeKernel {
 
 fn go(t: &str, event: &str) -> orbital_core_runtime::kernel::ClientDispatch {
     kernel()
-        .host_turn(None).dispatch_with_server_leg(
+        .program_turn().dispatch_with_server_leg(
             "Shop",
             t,
             None,
@@ -65,10 +65,10 @@ fn a_server_backed_dispatch_with_no_delegated_effect_has_a_stateful_leg() {
 #[test]
 fn control_a_dispatch_that_collected_a_leg_has_no_stateful_leg() {
     let k = kernel();
-    k.host_turn(None).dispatch_with_server_leg("Shop", "Lister", None, "OPEN", Value::Null, Some("c1"))
+    k.program_turn().dispatch_with_server_leg("Shop", "Lister", None, "OPEN", Value::Null, Some("c1"))
         .unwrap();
     let d = k
-        .host_turn(None).dispatch_with_server_leg("Shop", "Lister", None, "LOAD", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Shop", "Lister", None, "LOAD", Value::Null, Some("c1"))
         .unwrap();
     assert_eq!(d.server_legs.len(), 1);
     assert!(d.stateful_leg.is_none());
@@ -85,7 +85,7 @@ fn control_a_client_only_dispatch_has_no_stateful_leg() {
 fn the_stateful_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
     let k = kernel();
     let named = k
-        .host_turn(None).dispatch_with_server_leg(
+        .program_turn().dispatch_with_server_leg(
             "Shop",
             "Lister",
             Some("row-7"),
@@ -106,9 +106,9 @@ fn the_stateful_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
 fn a_collected_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
     let open = |entity: Option<&str>| {
         let k = kernel();
-        k.host_turn(None).dispatch_with_server_leg("Shop", "Lister", entity, "OPEN", Value::Null, Some("c1"))
+        k.program_turn().dispatch_with_server_leg("Shop", "Lister", entity, "OPEN", Value::Null, Some("c1"))
             .unwrap();
-        k.host_turn(None).dispatch_with_server_leg("Shop", "Lister", entity, "LOAD", Value::Null, Some("c1"))
+        k.program_turn().dispatch_with_server_leg("Shop", "Lister", entity, "LOAD", Value::Null, Some("c1"))
             .unwrap()
     };
     assert_eq!(
@@ -161,7 +161,7 @@ fn launchpad_like() -> RuntimeKernel {
 #[test]
 fn a_client_only_cascade_that_reaches_two_server_traits_posts_a_leg_for_each() {
     let d = launchpad_like()
-        .host_turn(None).dispatch_with_server_leg("Pad", "Rail", None, "CLICK", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Pad", "Rail", None, "CLICK", Value::Null, Some("c1"))
         .unwrap();
     let mut targets: Vec<_> = d.server_legs.iter().filter_map(|l| l.target_trait.clone()).collect();
     targets.sort();

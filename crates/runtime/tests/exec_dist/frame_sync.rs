@@ -92,7 +92,7 @@ fn folded(deltas: &[&FrameDelta]) -> Json {
 
 /// What the client's kernel shows of `trait_name`'s frame.
 fn shown(client: &EmbeddedKernel, trait_name: &str) -> Json {
-    serde_json::to_value(client.kernel().host_turn(None).snapshot_trait(trait_name, None).entity).unwrap()
+    serde_json::to_value(client.kernel().program_turn().snapshot_trait(trait_name, None).entity).unwrap()
 }
 
 /// What the host's session `client` holds of `trait_name`: its state and frame.

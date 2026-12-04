@@ -504,7 +504,7 @@ fn build(setup: &Setup, resumable: bool) -> (RuntimeKernel, Arc<dyn EntitySource
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     let schema: OrbitalSchema = from_json_value(&setup.schema).unwrap();
     kernel.register_schema(schema).unwrap();
-    kernel.host_turn(None).mount_traits(setup.mounted.iter().copied());
+    kernel.program_turn().mount_traits(setup.mounted.iter().copied());
     (kernel, store)
 }
 
@@ -520,10 +520,10 @@ fn seeds(list: &[(&str, &str)]) -> Vec<MountSeed> {
 fn blocking_step(kernel: &RuntimeKernel, step: &Step) -> DispatchOutcomes {
     match step {
         Step::Dispatch { trait_name, event } => kernel
-            .host_turn(None).dispatch_continuing(trait_name, None, event, Value::Null, None, None)
+            .program_turn().dispatch_continuing(trait_name, None, event, Value::Null, None, None)
             .unwrap(),
         Step::Mount(list) => kernel
-            .host_turn(None).dispatch_mount(&seeds(list), None, Value::Null)
+            .program_turn().dispatch_mount(&seeds(list), None, Value::Null)
             .unwrap(),
     }
 }
@@ -531,10 +531,10 @@ fn blocking_step(kernel: &RuntimeKernel, step: &Step) -> DispatchOutcomes {
 fn start_step(kernel: &RuntimeKernel, step: &Step) -> Progress<DispatchOutcomes> {
     match step {
         Step::Dispatch { trait_name, event } => kernel
-            .host_turn(None).start_dispatch(trait_name, None, event, Value::Null, None, None)
+            .program_turn().start_dispatch(trait_name, None, event, Value::Null, None, None)
             .unwrap(),
         Step::Mount(list) => kernel
-            .host_turn(None).start_dispatch_mount(&seeds(list), None, Value::Null)
+            .program_turn().start_dispatch_mount(&seeds(list), None, Value::Null)
             .unwrap(),
     }
 }
@@ -585,7 +585,7 @@ fn world_of(setup: &Setup, kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>
     for orbital in &schema.orbitals {
         for t in &orbital.traits {
             if let Some(name) = t.trait_name() {
-                let snap = kernel.host_turn(None).snapshot_trait(name, None);
+                let snap = kernel.program_turn().snapshot_trait(name, None);
                 states.insert(
                     name.to_string(),
                     json!({ "state": snap.state, "frame": j(&snap.entity) }),
@@ -1072,7 +1072,7 @@ fn blocking_responses(setup: &Setup) -> Vec<Json> {
             };
             // A mount carries whole rows (EXEC-DIST-7); every other dispatch carries only what it wrote.
             let mut response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, t, e);
-            kernel.host_turn(None).seal_outcomes(&mut response, &outcomes, None, matches!(step, Step::Mount(_)));
+            kernel.program_turn().seal_outcomes(&mut response, &outcomes, None, matches!(step, Step::Mount(_)));
             serde_json::to_value(response).unwrap()
         })
         .collect()
@@ -2214,7 +2214,7 @@ fn accept_all(_: &Envelope) -> Result<Accepted, DeliverRefusal> {
 }
 
 fn go(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, decide: &dyn Fn(&Envelope) -> Result<Accepted, DeliverRefusal>) -> (DispatchOutcomes, Vec<Envelope>) {
-    let progress = kernel.host_turn(None).start_dispatch("Sender", None, "GO", Value::Null, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Sender", None, "GO", Value::Null, None, None).unwrap();
     fly_placed(kernel, store, progress, decide)
 }
 
@@ -2307,7 +2307,7 @@ fn the_hop_cap_allows_sixteen_and_refuses_the_seventeenth() {
     };
     let run = |hop: u32| {
         let (kernel, store) = placed_kernel(&program, Some("api"));
-        match kernel.host_turn(None).start_dispatch_envelope(inbound(hop)) {
+        match kernel.program_turn().start_dispatch_envelope(inbound(hop)) {
             InboundStart::Admitted(progress) => fly_placed(&kernel, &store, (*progress).unwrap(), &accept_all),
             InboundStart::Declined(verdict) => panic!("declined: {verdict:?}"),
         }
@@ -2328,10 +2328,10 @@ fn the_hop_cap_allows_sixteen_and_refuses_the_seventeenth() {
 
     let (kernel, _) = placed_kernel(&program, Some("api"));
     assert_eq!(
-        kernel.host_turn(None).dispatch_envelope(inbound(17)),
+        kernel.program_turn().dispatch_envelope(inbound(17)),
         EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::HopCap, id: "in-17".into() })
     );
-    assert_eq!(kernel.host_turn(None).dispatch_envelope(inbound(16)), EnvelopeVerdict::Accepted, "control: hop 16 is admitted inbound");
+    assert_eq!(kernel.program_turn().dispatch_envelope(inbound(16)), EnvelopeVerdict::Accepted, "control: hop 16 is admitted inbound");
 }
 
 fn arrival(id: &str, instance: &str, orbital: &str, trait_name: Option<&str>) -> Envelope {
@@ -2350,29 +2350,29 @@ fn arrival(id: &str, instance: &str, orbital: &str, trait_name: Option<&str>) ->
 #[test]
 fn an_inbound_envelope_is_accepted_once_then_duplicate_and_unknown_targets_are_rejected() {
     let (kernel, _) = placed_kernel(&placed_program(api_web(), false), Some("web"));
-    let state = || kernel.host_turn(None).snapshot_trait("Receiver", None).state;
+    let state = || kernel.program_turn().snapshot_trait("Receiver", None).state;
 
-    assert_eq!(kernel.host_turn(None).dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted);
+    assert_eq!(kernel.program_turn().dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted);
     assert_eq!(state(), "got");
-    assert_eq!(kernel.host_turn(None).dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Duplicate);
+    assert_eq!(kernel.program_turn().dispatch_envelope(arrival("a", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Duplicate);
     assert_eq!(state(), "got", "a duplicate is not dispatched");
-    assert_eq!(kernel.host_turn(None).dispatch_envelope(arrival("b", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted, "control: a new id from the same sender runs");
+    assert_eq!(kernel.program_turn().dispatch_envelope(arrival("b", "web", "Dst", Some("Receiver"))), EnvelopeVerdict::Accepted, "control: a new id from the same sender runs");
     assert_eq!(state(), "twice");
 
     let mut other_sender = arrival("a", "web", "Dst", Some("Receiver"));
     other_sender.from.instance = "other".into();
-    assert_eq!(kernel.host_turn(None).dispatch_envelope(other_sender), EnvelopeVerdict::Accepted, "control: dedupe is per sender");
+    assert_eq!(kernel.program_turn().dispatch_envelope(other_sender), EnvelopeVerdict::Accepted, "control: dedupe is per sender");
 
     let unknown = |id: &str, instance: &str, orbital: &str, trait_name: Option<&str>| {
         EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::UnknownInstance, id: id.into() })
-            == kernel.host_turn(None).dispatch_envelope(arrival(id, instance, orbital, trait_name))
+            == kernel.program_turn().dispatch_envelope(arrival(id, instance, orbital, trait_name))
     };
     assert!(unknown("u1", "web", "Nope", None), "an undeclared orbital");
     assert!(unknown("u2", "web", "Dst", Some("Nope")), "an undeclared trait");
     assert!(unknown("u3", "web", "Src", Some("Sender")), "an orbital placed in another unit");
     assert!(unknown("u4", "api", "Dst", Some("Receiver")), "an envelope addressed to another instance");
     assert_eq!(
-        kernel.host_turn(None).dispatch_envelope(arrival("u1", "web", "Dst", Some("Receiver"))),
+        kernel.program_turn().dispatch_envelope(arrival("u1", "web", "Dst", Some("Receiver"))),
         EnvelopeVerdict::Accepted,
         "control: a rejected id was not journaled"
     );
@@ -2385,7 +2385,7 @@ fn a_refusal_fires_delivery_rejected_at_a_listening_trait() {
     let (outcomes, asked) = go(&kernel, &store, &refuse);
     assert_eq!(asked.len(), 1);
     assert!(ran(&outcomes, "Watch"));
-    assert_eq!(kernel.host_turn(None).snapshot_trait("Watch", None).state, "refused");
+    assert_eq!(kernel.program_turn().snapshot_trait("Watch", None).state, "refused");
     let (_, watch) = outcomes.iter().find(|(name, _)| name == "Watch").unwrap();
     assert_eq!(
         j(&watch.payload),
@@ -2402,7 +2402,7 @@ fn a_refusal_fires_delivery_rejected_at_a_listening_trait() {
 
     let (kernel, store) = placed_kernel(&placed_program(api_web(), true), Some("api"));
     let (outcomes, _) = go(&kernel, &store, &accept_all);
-    assert!(!ran(&outcomes, "Watch") && kernel.host_turn(None).snapshot_trait("Watch", None).state != "refused", "control: an accepted delivery rejects nothing");
+    assert!(!ran(&outcomes, "Watch") && kernel.program_turn().snapshot_trait("Watch", None).state != "refused", "control: an accepted delivery rejects nothing");
 }
 
 #[test]
@@ -2424,7 +2424,7 @@ fn a_refusal_nobody_listens_for_is_a_visible_failure_of_the_emitting_step() {
 #[test]
 fn a_blocking_dispatch_has_no_router_so_the_delivery_is_refused_down() {
     let (kernel, _) = placed_kernel(&placed_program(api_web(), true), Some("api"));
-    let outcomes = kernel.host_turn(None).dispatch("Sender", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
     let (_, watch) = outcomes.iter().find(|(name, _)| name == "Watch").expect("the refusal is delivered");
     assert_eq!(j(&watch.payload)["reason"], json!("down"));
 }

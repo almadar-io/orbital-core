@@ -211,11 +211,11 @@ fn reports_of(served: &Served, event: &str) -> Vec<Result<DispatchOutcomes, Stri
 
 /// `field` of `trait_name`'s singleton.
 fn field(kernel: &RuntimeKernel, trait_name: &str, field: &str) -> serde_json::Value {
-    serde_json::to_value(&kernel.host_turn(None).snapshot_trait(trait_name, None).entity).unwrap()[field].clone()
+    serde_json::to_value(&kernel.program_turn().snapshot_trait(trait_name, None).entity).unwrap()[field].clone()
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
-    kernel.host_turn(None).get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state("Line", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// No due tick is open and no owner has work.
@@ -354,7 +354,7 @@ fn a_pass_of_many_due_ticks_is_one_turn_per_tick_and_the_programs_next_message_w
     }
     {
         let _detached = served.kernel.enter_detached();
-        served.kernel.host_turn(None).dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
+        served.kernel.program_turn().dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
     }
     schedule.run_free();
     until("the ticks and the row's message ran", || settled(&served.kernel) && line_state(&served.kernel, "between") == "touched");
@@ -541,9 +541,9 @@ mod guest_ticker {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
         kernel.register_schema(schema).unwrap();
         kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(Host { kernel: guest_kernel, crashing }))));
-        let guest = kernel.host_turn(None).dispatch("Opener", None, "GO", payload(json!({ "program": serde_json::to_value(program()).unwrap() }))).unwrap();
+        let guest = kernel.program_turn().dispatch("Opener", None, "GO", payload(json!({ "program": serde_json::to_value(program()).unwrap() }))).unwrap();
         drop(guest);
-        let handle = serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Opener", None).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
+        let handle = serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
         (kernel, handle)
     }
 
@@ -598,7 +598,7 @@ mod guest_ticker {
         guest_kernel.follow_schedule(schedule.clone(), "guest");
         let (opener, handle) = opener(guest_kernel);
         for _ in 0..30 {
-            opener.host_turn(None).guest_tick_pass(&handle).unwrap();
+            opener.program_turn().guest_tick_pass(&handle).unwrap();
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(passes(&schedule), 0, "{:?}", schedule.passed());

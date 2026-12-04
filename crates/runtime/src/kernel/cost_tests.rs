@@ -54,7 +54,7 @@ fn kernel() -> RuntimeKernel {
 }
 
 fn bump(kernel: &RuntimeKernel) -> ProcessEventResult {
-    kernel.host_turn(None)
+    kernel.program_turn()
         .dispatch("Counter", None, "BUMP", Value::Null)
         .unwrap()
         .into_iter()

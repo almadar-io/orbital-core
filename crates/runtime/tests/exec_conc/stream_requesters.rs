@@ -199,7 +199,7 @@ fn control_a_live_sessions_stream_keeps_its_requester_and_its_items_run_as_that_
     push_item(&queue);
     until("the second item drained", || queue.lock().unwrap().is_empty() && !served.kernel.owner_work_in_flight());
     assert_eq!(stream_requesters(&served), before + 1, "a live session's stream requester was dropped");
-    assert_ne!(served.kernel.host_turn(None).get_state("View", None).map(|s| s.current_state).as_deref(), Some("streamed"), "the item ran in the program session");
+    assert_ne!(served.kernel.program_turn().get_state("View", None).map(|s| s.current_state).as_deref(), Some("streamed"), "the item ran in the program session");
 }
 
 // Control: one session's end leaves another session's stream requester and its items alone.

@@ -41,7 +41,7 @@ fn kernel() -> RuntimeKernel {
 
 fn click() -> orbital_core_runtime::kernel::ClientDispatch {
     kernel()
-        .host_turn(None).dispatch_with_server_leg("Fleet", "View", None, "CLICK", Value::Null, Some("c1"))
+        .program_turn().dispatch_with_server_leg("Fleet", "View", None, "CLICK", Value::Null, Some("c1"))
         .unwrap()
 }
 

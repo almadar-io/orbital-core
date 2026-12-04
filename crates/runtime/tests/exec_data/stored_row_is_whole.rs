@@ -46,7 +46,7 @@ fn list_one(row: serde_json::Value) -> (Option<String>, Option<Value>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(schema()).unwrap();
-    let progress = kernel.host_turn(None).start_dispatch("TaskList", None, "LIST", Value::Null, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("TaskList", None, "LIST", Value::Null, None, None).unwrap();
     let outcomes = drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(row.clone()))])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),

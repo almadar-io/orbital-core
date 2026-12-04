@@ -42,11 +42,11 @@ fn kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
 }
 
 fn ask(kernel: &RuntimeKernel) {
-    kernel.host_turn(None).dispatch("Ask", None, "ASK", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Ask", None, "ASK", Value::Null).unwrap();
 }
 
 fn runs(kernel: &RuntimeKernel) -> bool {
-    kernel.host_turn(None).process_tick("Ask", None, "askingStateTimeout").unwrap().executed
+    kernel.program_turn().process_tick("Ask", None, "askingStateTimeout").unwrap().executed
 }
 
 #[test]
@@ -86,9 +86,9 @@ fn a_restored_row_is_stamped_by_the_kernel_clock_not_the_wall() {
     let clock = Arc::new(AtomicU64::new(10_000));
     let kernel = kernel(Arc::clone(&clock));
     ask(&kernel);
-    let snapshot = kernel.host_turn(None).snapshot_trait("Ask", None);
-    kernel.host_turn(None).reset_state("Ask", None);
-    kernel.host_turn(None).restore_trait("Ask", None, snapshot);
+    let snapshot = kernel.program_turn().snapshot_trait("Ask", None);
+    kernel.program_turn().reset_state("Ask", None);
+    kernel.program_turn().restore_trait("Ask", None, snapshot);
     clock.store(11_000, Ordering::SeqCst);
     assert!(runs(&kernel), "the restore entered `asking` at 10_000, so 1000 ms have passed");
 }
@@ -98,9 +98,9 @@ fn control_a_restored_row_still_waits_its_bound() {
     let clock = Arc::new(AtomicU64::new(10_000));
     let kernel = kernel(Arc::clone(&clock));
     ask(&kernel);
-    let snapshot = kernel.host_turn(None).snapshot_trait("Ask", None);
-    kernel.host_turn(None).reset_state("Ask", None);
-    kernel.host_turn(None).restore_trait("Ask", None, snapshot);
+    let snapshot = kernel.program_turn().snapshot_trait("Ask", None);
+    kernel.program_turn().reset_state("Ask", None);
+    kernel.program_turn().restore_trait("Ask", None, snapshot);
     clock.store(10_999, Ordering::SeqCst);
     assert!(!runs(&kernel), "999 ms after the restore: too soon");
 }

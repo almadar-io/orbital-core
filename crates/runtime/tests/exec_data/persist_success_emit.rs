@@ -41,7 +41,7 @@ fn kernel() -> RuntimeKernel {
 }
 
 fn send(k: &RuntimeKernel, event: &str) -> Vec<(String, Json)> {
-    k.host_turn(None).dispatch("Notes", None, event, Value::Null)
+    k.program_turn().dispatch("Notes", None, event, Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -162,13 +162,13 @@ fn a_persist_refused_by_its_policy_fires_failure_with_the_denied_code_from_the_t
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].0, "SAVE_FAILED");
     assert_eq!(out[0].1["code"], json!("denied"), "{out:?}");
-    let outcomes = k.host_turn(None).dispatch("Notes", None, "CREATE_REFUSED", Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Notes", None, "CREATE_REFUSED", Value::Null).unwrap();
     let persist = outcomes[0].1.effect_results.iter().find(|r| matches!(r.effect, Effect::Persist { .. })).unwrap();
     assert_eq!(persist.code, Some(orbital_core_base::bus_event::ServerEffectCode::Denied));
 }
 
 fn played_persist(k: &RuntimeKernel, event: &str) -> orbital_core_runtime::program_machine::PlayedEffect {
-    let outcomes = k.host_turn(None).dispatch("Notes", None, event, Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Notes", None, event, Value::Null).unwrap();
     orbital_core_runtime::program_machine::played_effect(&outcomes[0].1.effect_runs[0])
 }
 
@@ -194,7 +194,7 @@ fn control_a_policy_that_admits_the_row_carries_no_code() {
 }
 
 fn emit_results(k: &RuntimeKernel, event: &str) -> Vec<Json> {
-    let outcomes = k.host_turn(None).dispatch("Notes", None, event, Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch("Notes", None, event, Value::Null).unwrap();
     let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Notes", event);
     response
         .effect_results
@@ -217,7 +217,7 @@ fn control_an_effect_with_no_emit_lists_no_emit_result() {
 }
 
 fn send_with(k: &RuntimeKernel, event: &str, payload: Json) -> Vec<(String, Json)> {
-    k.host_turn(None).dispatch("Notes", None, event, from_json_value(&payload).unwrap())
+    k.program_turn().dispatch("Notes", None, event, from_json_value(&payload).unwrap())
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

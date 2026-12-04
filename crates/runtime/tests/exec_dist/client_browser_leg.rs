@@ -35,7 +35,7 @@ fn kernel(effects: serde_json::Value, local: bool) -> RuntimeKernel {
 }
 
 fn init(k: &RuntimeKernel) -> orbital_core_runtime::kernel::ClientDispatch {
-    k.host_turn(None).dispatch_with_server_leg(
+    k.program_turn().dispatch_with_server_leg(
         "Books",
         "InvoiceList",
         None,
@@ -104,7 +104,7 @@ fn cascade_kernel() -> RuntimeKernel {
         },
     );
     k.register_schema(schema).unwrap();
-    k.host_turn(None).dispatch_with_server_leg(
+    k.program_turn().dispatch_with_server_leg(
         "Books",
         "InvoiceList",
         None,
@@ -130,14 +130,14 @@ fn host_answer(
 }
 
 fn state_of(k: &RuntimeKernel) -> Option<String> {
-    k.host_turn(None).get_state("InvoiceList", None).map(|s| s.current_state)
+    k.program_turn().get_state("InvoiceList", None).map(|s| s.current_state)
 }
 
 #[test]
 fn a_client_only_trait_adopts_the_state_the_host_ran_it_to() {
     let k = cascade_kernel();
     assert_eq!(state_of(&k).as_deref(), Some("loading"));
-    k.host_turn(None).apply_server_response(
+    k.program_turn().apply_server_response(
         &host_answer(json!([
             { "trait": "InvoiceList", "from": "loading", "to": "loading", "event": "INIT", "effects": [] },
             { "trait": "InvoiceList", "from": "loading", "to": "browsing", "event": "LOADED", "effects": [] }
@@ -151,7 +151,7 @@ fn a_client_only_trait_adopts_the_state_the_host_ran_it_to() {
 #[test]
 fn control_a_client_only_trait_the_host_did_not_run_keeps_its_own_state() {
     let k = cascade_kernel();
-    k.host_turn(None).apply_server_response(&host_answer(json!([])), &Default::default())
+    k.program_turn().apply_server_response(&host_answer(json!([])), &Default::default())
         .unwrap();
     assert_eq!(state_of(&k).as_deref(), Some("loading"));
 }
@@ -281,8 +281,8 @@ fn sibling_reload_kernel(form_persists: bool, list_fetches: bool) -> RuntimeKern
 }
 
 fn save(k: &RuntimeKernel) -> Vec<(String, Option<String>, Option<String>)> {
-    k.host_turn(None).mount_traits(["NoteList", "NoteForm"]);
-    k.host_turn(None).dispatch_with_server_leg("Notes", "NoteForm", None, "SAVE", Value::Null, Some("c1"))
+    k.program_turn().mount_traits(["NoteList", "NoteForm"]);
+    k.program_turn().dispatch_with_server_leg("Notes", "NoteForm", None, "SAVE", Value::Null, Some("c1"))
         .unwrap()
         .server_legs
         .iter()

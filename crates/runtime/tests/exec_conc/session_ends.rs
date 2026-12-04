@@ -97,7 +97,7 @@ fn ended_whole(kernel: &RuntimeKernel, session: &str) {
     until(&format!("{session}'s end ran"), || !kernel.owner_work_in_flight() && view_state(kernel, session).is_none());
     assert!(kernel.session_ended(session), "{session} is not marked ended");
     assert!(!kernel.frame_sessions().contains(&session.to_string()), "{session}'s frames outlived its end");
-    assert!(kernel.host_turn(None).admit_request(Some(session), false, true).is_err(), "a request to the ended {session} was admitted");
+    assert!(kernel.program_turn().admit_request(Some(session), false, true).is_err(), "a request to the ended {session} was admitted");
 }
 
 // G-CROSS-686: ending a session never waits on another session's dispatch on their shared scheduler: the caller returns
@@ -111,7 +111,7 @@ fn ending_a_session_whose_scheduler_another_sessions_dispatch_is_inside_returns_
     let (schedule, holder) = held_in_its_unit(&kernel, "tab-a");
     let freeing = free_on_a_thread(&kernel, &neighbour);
     let returned = within_bound(|| freeing.is_finished());
-    let refused = returned && kernel.host_turn(None).admit_request(Some(neighbour.as_str()), false, true).is_err();
+    let refused = returned && kernel.program_turn().admit_request(Some(neighbour.as_str()), false, true).is_err();
     let ended_beside = within_bound(|| kernel.queued_session_ends(&neighbour).is_empty() && view_state(&kernel, &neighbour).is_none());
     schedule.run_free();
     assert!(returned, "free_session({neighbour}) waited {BOUND:?} on tab-a's unit on their shared scheduler");
@@ -188,7 +188,7 @@ fn a_mount_arriving_while_the_sessions_end_waits_runs_after_the_end_and_revives_
     let returned = within_bound(|| freeing.is_finished());
     let mount = {
         let (kernel, session) = (Arc::clone(&kernel), neighbour.clone());
-        std::thread::spawn(move || match kernel.host_turn(None).admit_request(Some(session.as_str()), true, true) {
+        std::thread::spawn(move || match kernel.program_turn().admit_request(Some(session.as_str()), true, true) {
             Ok(RequestSession::Client { restored, .. }) => Ok(restored.into_iter().collect::<Vec<String>>()),
             Ok(_) => Err("the mount was not admitted into its client's session".to_string()),
             Err(ended) => Err(ended.to_string()),
@@ -216,7 +216,7 @@ fn control_an_unserved_kernels_mount_ends_and_revives_the_session_in_place() {
     assert_eq!(touch(&kernel, "tab-c").as_deref(), Some("touched"));
     kernel.free_session("tab-c");
     assert!(kernel.queued_session_ends("tab-c").is_empty(), "an unserved kernel queued an end");
-    match kernel.host_turn(None).admit_request(Some("tab-c"), true, true) {
+    match kernel.program_turn().admit_request(Some("tab-c"), true, true) {
         Ok(RequestSession::Client { restored, .. }) => assert_eq!(restored.into_iter().collect::<Vec<String>>(), vec!["View".to_string()]),
         Ok(_) => panic!("the mount was not admitted into its client's session"),
         Err(ended) => panic!("{ended}"),
@@ -281,7 +281,7 @@ fn an_end_asked_while_another_sessions_chain_is_between_yielded_turns_never_bloc
 /// A mount of `session` admitted on a thread of its own: the traits it restored, or why it was refused.
 fn mount_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<Result<Vec<String>, String>> {
     let (kernel, session) = (Arc::clone(kernel), session.to_string());
-    std::thread::spawn(move || match kernel.host_turn(None).admit_request(Some(session.as_str()), true, true) {
+    std::thread::spawn(move || match kernel.program_turn().admit_request(Some(session.as_str()), true, true) {
         Ok(RequestSession::Client { restored, .. }) => Ok(restored.into_iter().collect()),
         Ok(_) => Err("the mount was not admitted into its client's session".to_string()),
         Err(ended) => Err(ended.to_string()),
@@ -291,7 +291,7 @@ fn mount_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread:
 /// Whether a request but a mount to `session`, admitted on a thread of its own, was refused.
 fn refused_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::thread::JoinHandle<bool> {
     let (kernel, session) = (Arc::clone(kernel), session.to_string());
-    std::thread::spawn(move || kernel.host_turn(None).admit_request(Some(session.as_str()), false, true).is_err())
+    std::thread::spawn(move || kernel.program_turn().admit_request(Some(session.as_str()), false, true).is_err())
 }
 
 /// The G-CROSS-686 sequence on a served kernel: `neighbour` touched, `tab-a`'s dispatch held in its unit on their shared

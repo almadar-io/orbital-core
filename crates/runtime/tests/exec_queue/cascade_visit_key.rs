@@ -31,7 +31,7 @@ fn one_state() -> Json {
 fn executed_steps(kernel: &RuntimeKernel, payload: Json) -> usize {
     let payload: Value = from_json_value(&payload).unwrap();
     kernel
-        .host_turn(None).dispatch("Fanner", None, "STEP", payload)
+        .program_turn().dispatch("Fanner", None, "STEP", payload)
         .unwrap()
         .iter()
         .filter(|(t, r)| t == "Fanner" && r.executed)
@@ -77,7 +77,7 @@ fn a_chain_that_never_repeats_stops_at_the_cap() {
 
 fn fanner_response(kernel: &RuntimeKernel, payload: Json) -> EventResponse {
     let payload: Value = from_json_value(&payload).unwrap();
-    let outcomes = kernel.host_turn(None).dispatch("Fanner", None, "STEP", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Fanner", None, "STEP", payload).unwrap();
     EventResponse::from_process_results(&outcomes, "Fanner", "STEP")
 }
 
@@ -125,9 +125,9 @@ fn verify_twice() -> RuntimeKernel {
 #[test]
 fn a_repeated_identical_ask_to_a_shared_trait_in_one_dispatch_is_answered_each_time() {
     let kernel = verify_twice();
-    let outcomes = kernel.host_turn(None).dispatch("Binding", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Binding", None, "GO", Value::Null).unwrap();
     let answered = outcomes.iter().filter(|(t, r)| t == "Keys" && r.executed).count();
-    let state = |t: &str| kernel.host_turn(None).get_state(t, None).map(|s| s.current_state).unwrap_or_default();
+    let state = |t: &str| kernel.program_turn().get_state(t, None).map(|s| s.current_state).unwrap_or_default();
     assert_eq!(answered, 2, "the second identical ask was dropped");
     assert_eq!(state("Bearer"), "idle", "the bearer still waits for its keys");
     assert_eq!(state("Binding"), "done");
@@ -311,7 +311,7 @@ fn x_from_source() -> orbital_core_runtime::effects::response::EventResponse {
 
 fn chime_pinged(already: &std::collections::HashSet<(String, String)>) -> bool {
     relay_chain()
-        .host_turn(None).apply_server_response(&x_from_source(), already)
+        .program_turn().apply_server_response(&x_from_source(), already)
         .unwrap()
         .iter()
         .any(|(t, r)| t == "Chime" && r.executed && r.new_state == "pinged")
@@ -337,7 +337,7 @@ fn control_an_echo_of_an_emit_the_client_already_ran_is_not_folded_again() {
 #[test]
 fn the_folded_delivery_sees_the_server_emit_as_event() {
     let outcomes = relay_chain()
-        .host_turn(None).apply_server_response(&x_from_source(), &Default::default())
+        .program_turn().apply_server_response(&x_from_source(), &Default::default())
         .unwrap();
     let ring = outcomes
         .iter()
@@ -383,7 +383,7 @@ fn self_looper(guarded: bool) -> RuntimeKernel {
 
 fn looper_steps(kernel: &RuntimeKernel) -> usize {
     kernel
-        .host_turn(None).dispatch(
+        .program_turn().dispatch(
             "Looper",
             None,
             "TICK",
@@ -414,13 +414,13 @@ fn a_traits_own_endless_loop_stops_at_the_dispatch_budget() {
 fn a_traits_own_endless_loop_names_itself_as_truncated() {
     let kernel = self_looper(false);
     let outcomes = kernel
-        .host_turn(None).dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
+        .program_turn().dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Looper", "TICK");
     assert_eq!(response.cascade_truncated, Some(vec!["Looper".to_string()]));
     let bounded = self_looper(true);
     let outcomes = bounded
-        .host_turn(None).dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
+        .program_turn().dispatch("Looper", None, "TICK", from_json_value(&json!({})).unwrap())
         .unwrap();
     assert_eq!(EventResponse::from_process_results(&outcomes, "Looper", "TICK").cascade_truncated, None);
 }
@@ -464,9 +464,9 @@ fn a_two_hop_cascade_response_serializes_byte_identically() {
     );
     kernel.register_schema(schema).unwrap();
     let payload: Value = from_json_value(&json!({ "left": 2 })).unwrap();
-    let outcomes = kernel.host_turn(None).dispatch("Hop", None, "HOP", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Hop", None, "HOP", payload).unwrap();
     let mut response = EventResponse::from_process_results(&outcomes, "Hop", "HOP");
-    kernel.host_turn(None).seal_outcomes(&mut response, &outcomes, None, false);
+    kernel.program_turn().seal_outcomes(&mut response, &outcomes, None, false);
     let bytes = serde_json::to_string(&response).unwrap();
     println!("TWO_HOP_RESPONSE {bytes}");
     assert_eq!(bytes, TWO_HOP_RESPONSE);
@@ -515,7 +515,7 @@ fn passer(bounded: bool) -> RuntimeKernel {
 
 fn passer_run(kernel: &RuntimeKernel, passes: u64) -> (usize, bool) {
     let payload: Value = from_json_value(&json!({ "pass": passes })).unwrap();
-    let outcomes = kernel.host_turn(None).dispatch("Passer", None, "ROUND", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Passer", None, "ROUND", payload).unwrap();
     let steps = outcomes.iter().filter(|(t, r)| t == "Passer" && r.executed).count();
     (steps, outcomes.iter().any(|(_, r)| r.cascade_cut.is_some()))
 }
@@ -543,7 +543,7 @@ fn control_one_pass_under_the_cap_is_not_cut() {
 fn a_fan_out_runaway_that_drains_every_pass_is_cut_at_the_dispatch_total() {
     let kernel = passer(true);
     let payload: Value = from_json_value(&json!({ "pass": 100_000 })).unwrap();
-    let outcomes = kernel.host_turn(None).dispatch("Passer", None, "ROUND", payload).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Passer", None, "ROUND", payload).unwrap();
     let steps = outcomes.iter().filter(|(t, r)| t == "Passer" && r.executed).count();
     let cut = outcomes.iter().find_map(|(_, r)| r.cascade_cut.as_ref()).expect("the dispatch is cut");
     assert_eq!(cut.cap, CROSS_TRAIT_DISPATCH_CAP);
@@ -582,7 +582,7 @@ fn ask_twice(second_doc: &str) -> usize {
     }))
     .unwrap();
     let kernel = crate::support::TestKernel::server().register(schema);
-    let outcomes = kernel.host_turn(None).dispatch("Caller", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Caller", None, "GO", Value::Null).unwrap();
     outcomes.iter().filter(|(t, r)| t == "Store" && r.executed).count()
 }
 
@@ -628,7 +628,7 @@ fn wide_fan(leaves: usize, leaf_effects: Json) -> RuntimeKernel {
 }
 
 fn wide_fan_run(kernel: &RuntimeKernel) -> (usize, EventResponse) {
-    let outcomes = kernel.host_turn(None).dispatch("Caller", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Caller", None, "GO", Value::Null).unwrap();
     let leaves = outcomes.iter().filter(|(t, r)| t.starts_with("Leaf") && r.executed).count();
     (leaves, EventResponse::from_process_results(&outcomes, "Caller", "GO"))
 }

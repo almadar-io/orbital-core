@@ -541,7 +541,7 @@ fn run_web(case: &Json, topology: Topology) -> (Json, Json) {
     let client: BTreeMap<String, String> = trait_names(&case["program"])
         .into_iter()
         .map(|t| {
-            let state = web.client.kernel().host_turn(None).snapshot_trait(&t, None).state;
+            let state = web.client.kernel().program_turn().snapshot_trait(&t, None).state;
             (t, state)
         })
         .collect();

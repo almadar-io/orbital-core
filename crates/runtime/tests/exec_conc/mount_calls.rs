@@ -123,7 +123,7 @@ fn wait_in(served: &Served, lineage: &Arc<MountLineage>) -> (String, CallSite) {
     let ask = |request: &IoRequest| scope.answer(&*answer, request);
     served
         .kernel
-        .host_turn(None).start_dispatch("Waiter", None, "WAIT", Value::Null, None, None)
+        .program_turn().start_dispatch("Waiter", None, "WAIT", Value::Null, None, None)
         .and_then(|progress| drive_blocking(&served.kernel, progress, &ask))
         .expect("WAIT ran to its end");
     drop(scope);
@@ -156,7 +156,7 @@ fn a_completion_made_under_a_mount_lineage_waits_in_its_owners_mailbox_while_tha
     }
     let touch = {
         let kernel = Arc::clone(&served.kernel);
-        std::thread::spawn(move || kernel.host_turn(None).dispatch("Outer", None, "TOUCH", Value::Null).map(|_| ()).map_err(|e| e.to_string()))
+        std::thread::spawn(move || kernel.program_turn().dispatch("Outer", None, "TOUCH", Value::Null).map(|_| ()).map_err(|e| e.to_string()))
     };
     step_until_parked_at(&schedule, "program:unit-begin");
     let completer = complete_on_a_thread(&served, asked);
@@ -188,7 +188,7 @@ fn wait_from_another_thread(served: &Served, lineage: Option<&Arc<MountLineage>>
     let scope = served.sink.begin_dispatch_in(None, lineage.cloned());
     let answer = Arc::clone(&served.answer);
     let (kernel, scope) = (&served.kernel, &scope);
-    let parked = kernel.host_turn(None).start_dispatch("Waiter", None, "WAIT", Value::Null, None, None).expect("WAIT started");
+    let parked = kernel.program_turn().start_dispatch("Waiter", None, "WAIT", Value::Null, None, None).expect("WAIT started");
     std::thread::scope(|threads| {
         threads
             .spawn(move || drive_blocking(kernel, parked, &|request: &IoRequest| scope.answer(&*answer, request)).expect("WAIT ran to its end"))

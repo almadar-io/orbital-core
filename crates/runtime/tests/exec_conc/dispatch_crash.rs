@@ -82,7 +82,7 @@ impl ServiceHandler for Svc {
             "boom" => panic!("the host's service panicked inside the effect"),
             "nest" => {
                 let kernel = self.kernel.get().and_then(Weak::upgrade).expect("the kernel is alive");
-                kernel.host_turn(None).dispatch("Boom", None, "GO", Value::Null).map(|_| Value::Null).map_err(|e| e.to_string())
+                kernel.program_turn().dispatch("Boom", None, "GO", Value::Null).map(|_| Value::Null).map_err(|e| e.to_string())
             }
             _ => Ok(Value::Null),
         }
@@ -138,11 +138,11 @@ fn held(kernel: &RuntimeKernel) -> Vec<(&'static str, u64)> {
 }
 
 fn state(kernel: &RuntimeKernel, trait_name: &str) -> String {
-    kernel.host_turn(None).get_state(trait_name, None).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state(trait_name, None).map(|s| s.current_state).unwrap_or_default()
 }
 
 fn field(kernel: &RuntimeKernel, trait_name: &str, name: &str) -> serde_json::Value {
-    value_to_json(&kernel.host_turn(None).snapshot_trait(trait_name, None).entity)[name].clone()
+    value_to_json(&kernel.program_turn().snapshot_trait(trait_name, None).entity)[name].clone()
 }
 
 /// The answer of a dispatch that should have crashed: a `crashed` error, never a panic out of the kernel.
@@ -163,7 +163,7 @@ fn serves_next(kernel: &Arc<RuntimeKernel>) {
     let (sent, got) = std::sync::mpsc::channel();
     let next = Arc::clone(kernel);
     std::thread::spawn(move || {
-        let ran = next.host_turn(None).dispatch("Plain", None, "GO", Value::Null).map(|outcomes| outcomes.iter().any(|(t, r)| t == "Plain" && r.executed)).map_err(|e| e.to_string());
+        let ran = next.program_turn().dispatch("Plain", None, "GO", Value::Null).map(|outcomes| outcomes.iter().any(|(t, r)| t == "Plain" && r.executed)).map_err(|e| e.to_string());
         let _ = sent.send(ran);
     });
     let ran = got.recv_timeout(Duration::from_secs(30)).expect("the next dispatch ran: the crash left nothing held");
@@ -187,7 +187,7 @@ fn a_dispatch_whose_second_unit_panics_answers_crashed_and_the_kernel_serves_the
     let bare = bare();
     let before = held(&bare.kernel);
     let traits = ["First".to_string(), "Boom".to_string()];
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).dispatch_each(&traits, None, "GO", Value::Null)));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch_each(&traits, None, "GO", Value::Null)));
     crashed("Boom's seed began on an armed clock", ran);
     bare.armed.store(false, Ordering::SeqCst);
     assert_eq!(state(&bare.kernel, "First"), "done", "the unit that completed before the panic stands");
@@ -205,7 +205,7 @@ fn a_dispatch_whose_second_unit_panics_answers_crashed_and_the_kernel_serves_the
 fn a_panic_inside_an_effect_answers_crashed_and_the_steps_writes_stay_unwritten() {
     let bare = bare();
     let before = held(&bare.kernel);
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).dispatch("Boom", None, "GO", Value::Null)));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch("Boom", None, "GO", Value::Null)));
     crashed("the service panicked inside Boom's effect", ran);
     assert_eq!(state(&bare.kernel, "Boom"), "done", "the transition committed before its effects, as for a thrown effect");
     assert!(field(&bare.kernel, "Boom", "boom").is_null(), "the panicking step's set never reached its row");
@@ -217,7 +217,7 @@ fn a_panic_inside_an_effect_answers_crashed_and_the_steps_writes_stay_unwritten(
 fn a_panic_inside_a_nested_dispatch_fails_the_outermost_dispatch() {
     let bare = bare();
     let before = held(&bare.kernel);
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).dispatch("Nest", None, "GO", Value::Null)));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch("Nest", None, "GO", Value::Null)));
     crashed("Boom, dispatched in place inside Nest's effect, panicked", ran);
     assert_eq!(table(&bare.kernel, "dispatchesCrashed"), 1, "one crash: the nested dispatch did not answer it on its own");
     assert_eq!(held(&bare.kernel), before);
@@ -231,7 +231,7 @@ fn a_parked_dispatch_that_crashes_after_resuming_answers_crashed() {
     let traits = ["First".to_string(), "Boom".to_string()];
     let ask = answer(&bare);
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        bare.kernel.host_turn(None).start_dispatch_each(&traits, None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask))
+        bare.kernel.program_turn().start_dispatch_each(&traits, None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask))
     }));
     crashed("the resume that began Boom's seed on an armed clock", ran);
     bare.armed.store(false, Ordering::SeqCst);
@@ -246,19 +246,19 @@ fn a_panic_inside_a_tick_answers_crashed() {
     let bare = bare();
     let before = held(&bare.kernel);
     bare.armed.store(true, Ordering::SeqCst);
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).start_dispatch_tick("Ticker", Some("t1"), "beat")));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().start_dispatch_tick("Ticker", Some("t1"), "beat")));
     crashed("the tick read an armed clock", ran);
     bare.armed.store(false, Ordering::SeqCst);
     assert_eq!(held(&bare.kernel), before);
     let ask = answer(&bare);
-    bare.kernel.host_turn(None).start_dispatch_tick("Ticker", Some("t1"), "beat").and_then(|progress| drive_blocking(&bare.kernel, progress, &ask)).expect("the next tick ran");
+    bare.kernel.program_turn().start_dispatch_tick("Ticker", Some("t1"), "beat").and_then(|progress| drive_blocking(&bare.kernel, progress, &ask)).expect("the next tick ran");
     serves_next(&bare.kernel);
 }
 
 #[test]
 fn a_panic_inside_a_completions_route_answers_crashed() {
     let bare = bare();
-    bare.kernel.host_turn(None).dispatch("Waiter", None, "WAIT", Value::Null).unwrap();
+    bare.kernel.program_turn().dispatch("Waiter", None, "WAIT", Value::Null).unwrap();
     let before = held(&bare.kernel);
     let site = CallSite {
         orbital: Some("Work".to_string()),
@@ -269,12 +269,12 @@ fn a_panic_inside_a_completions_route_answers_crashed() {
     };
     let ask = answer(&bare);
     bare.armed.store(true, Ordering::SeqCst);
-    let delivered = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).dispatch_route(&site, "k", "WAITED".to_string(), Value::Null, false, &ask).result));
+    let delivered = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch_route(&site, "k", "WAITED".to_string(), Value::Null, false, &ask).result));
     crashed("the route's seed began on an armed clock", delivered);
     bare.armed.store(false, Ordering::SeqCst);
     assert_eq!(state(&bare.kernel, "Waiter"), "waiting", "the route stepped nothing");
     assert_eq!(held(&bare.kernel), before);
-    bare.kernel.host_turn(None).dispatch_route(&site, "k", "WAITED".to_string(), Value::Null, false, &ask).result.expect("the route runs again");
+    bare.kernel.program_turn().dispatch_route(&site, "k", "WAITED".to_string(), Value::Null, false, &ask).result.expect("the route runs again");
     assert_eq!(state(&bare.kernel, "Waiter"), "done");
 }
 
@@ -292,7 +292,7 @@ fn a_panic_in_the_hosts_answerer_leaves_the_kernel_serving() {
         }
     };
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        bare.kernel.host_turn(None).start_dispatch("First", None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask))
+        bare.kernel.program_turn().start_dispatch("First", None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask))
     }));
     assert!(ran.is_err(), "the host's own panic reaches the host");
     assert_eq!(state(&bare.kernel, "First"), "idle", "the dropped dispatch's provisional transition went back");
@@ -344,7 +344,7 @@ fn a_dispatch_of_the_embedded_client_kernel_that_panics_answers_an_error_and_it_
 fn control_a_dispatch_that_does_not_panic_is_unchanged() {
     let bare = bare();
     let before = held(&bare.kernel);
-    let outcomes = bare.kernel.host_turn(None).dispatch("Plain", None, "GO", Value::Null).unwrap();
+    let outcomes = bare.kernel.program_turn().dispatch("Plain", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Plain" && r.executed));
     assert_eq!(field(&bare.kernel, "Plain", "plain"), "yes");
     assert_eq!(table(&bare.kernel, "dispatchesCrashed"), 0);
@@ -355,7 +355,7 @@ fn control_a_dispatch_that_does_not_panic_is_unchanged() {
 fn a_panic_inside_process_event_answers_crashed() {
     let bare = bare();
     let before = held(&bare.kernel);
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).process_event("Boom", None, "GO", Value::Null)));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().process_event("Boom", None, "GO", Value::Null)));
     crashed("the service panicked inside Boom's effect", ran);
     assert_eq!(held(&bare.kernel), before);
     serves_next(&bare.kernel);
@@ -366,7 +366,7 @@ fn a_panic_inside_process_tick_answers_crashed() {
     let bare = bare();
     let before = held(&bare.kernel);
     bare.armed.store(true, Ordering::SeqCst);
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).process_tick("Ticker", Some("t1"), "beat")));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().process_tick("Ticker", Some("t1"), "beat")));
     crashed("the tick read an armed clock", ran);
     bare.armed.store(false, Ordering::SeqCst);
     assert_eq!(held(&bare.kernel), before);
@@ -378,7 +378,7 @@ fn a_panic_inside_dispatch_tick_answers_crashed() {
     let bare = bare();
     let before = held(&bare.kernel);
     bare.armed.store(true, Ordering::SeqCst);
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).dispatch_tick("Work", "Ticker", Some("t1"), "beat", None)));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch_tick("Work", "Ticker", Some("t1"), "beat", None)));
     crashed("the tick read an armed clock", ran);
     bare.armed.store(false, Ordering::SeqCst);
     assert_eq!(held(&bare.kernel), before);
@@ -389,7 +389,7 @@ fn a_panic_inside_dispatch_tick_answers_crashed() {
 fn parked_on_its_call(bare: &Bare, trait_name: &str) -> orbital_core_runtime::resumable::DispatchContinuation {
     use orbital_core_runtime::resumable::{IoReply, Progress};
     let ask = answer(bare);
-    let mut progress = bare.kernel.host_turn(None).start_dispatch(trait_name, None, "GO", Value::Null, None, None).unwrap();
+    let mut progress = bare.kernel.program_turn().start_dispatch(trait_name, None, "GO", Value::Null, None, None).unwrap();
     loop {
         let Progress::Await { continuation, requests } = progress else { panic!("{trait_name} ended before its call") };
         if requests.iter().any(|p| matches!(p.request, IoRequest::CallService { .. })) {
@@ -431,7 +431,7 @@ fn a_late_answer_to_an_ask_of_a_dropped_parked_dispatch_is_refused_and_steps_not
     };
     let key = orbital_core_runtime::resumable::host_call_key(None, "Keyed", "", "k1");
     let ask = answer(&bare);
-    let late = bare.kernel.host_turn(None).dispatch_route(&site, &key, "GO".to_string(), Value::Null, false, &ask).result;
+    let late = bare.kernel.program_turn().dispatch_route(&site, &key, "GO".to_string(), Value::Null, false, &ask).result;
     let refusal = late.err().expect("the late answer is refused").to_string();
     assert!(refusal.contains("dropped while parked"), "the refusal names why: {refusal}");
     assert_eq!(state(&bare.kernel, "Keyed"), "idle", "the late answer stepped nothing");
@@ -443,7 +443,7 @@ fn a_late_answer_to_an_ask_of_a_dropped_parked_dispatch_is_refused_and_steps_not
 fn control_a_parked_dispatch_that_resumes_keeps_its_transition() {
     let bare = bare();
     let ask = answer(&bare);
-    bare.kernel.host_turn(None).start_dispatch("First", None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask)).unwrap();
+    bare.kernel.program_turn().start_dispatch("First", None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask)).unwrap();
     assert_eq!(state(&bare.kernel, "First"), "done");
 }
 
@@ -457,7 +457,7 @@ fn a_crashed_dispatch_is_reported_to_the_dispatch_observer() {
         cost: Box::new(|| false),
         completed: Box::new(move |done: DispatchTraceRecord| record.lock().unwrap().push(done.error)),
     })));
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.host_turn(None).dispatch("Boom", None, "GO", Value::Null)));
+    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch("Boom", None, "GO", Value::Null)));
     crashed("the service panicked inside Boom's effect", ran);
     let seen = seen.lock().unwrap();
     assert!(seen.iter().flatten().any(|error| error.contains("crashed")), "the observer heard the crash: {seen:?}");

@@ -184,7 +184,7 @@ fn ordered_rows() -> OrbitalSchema {
 }
 
 fn line_state(kernel: &RuntimeKernel, row: Option<&str>) -> String {
-    kernel.host_turn(None).get_state("Line", row).map(|s| s.current_state).unwrap_or_default()
+    kernel.program_turn().get_state("Line", row).map(|s| s.current_state).unwrap_or_default()
 }
 
 /// Wait for `ready`: a state another thread is about to reach, never a duration that is asserted on.
@@ -213,7 +213,7 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     schedule.let_pass("program");
     {
         let _detached = kernel.enter_detached();
-        kernel.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
+        kernel.program_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
     }
     let held = schedule.await_parked(1);
     let work = held[0].clone();
@@ -221,15 +221,15 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     {
         // NEXT is sent while WORK is held inside its unit on the row's owner.
         let _detached = kernel.enter_detached();
-        kernel.host_turn(None).dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
+        kernel.program_turn().dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     }
     schedule.allow(&work);
     schedule.await_at(&format!("{}:unit-end", work.strip_suffix(":unit-begin").unwrap()));
     schedule.run_free();
     wait_for(&kernel, "x", "second");
     let single = unserved(ordered_rows());
-    single.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
-    single.host_turn(None).dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
+    single.program_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
+    single.program_turn().dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     assert_eq!(line_state(&single, Some("x")), "second", "twin: one kernel's schedule ends the same");
 }
 
@@ -238,17 +238,17 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
 #[test]
 fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
     let single = unserved(ordered_rows());
-    single.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+    single.program_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     assert_eq!(line_state(&single, Some("f")), "done", "twin: one kernel's schedule");
     assert!(matches!(line_state(&single, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&single, None));
     let hosted = served_with(ordered_rows());
-    hosted.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+    hosted.program_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     assert_eq!(line_state(&hosted, Some("f")), "done", "a host's awaited dispatch steps it in place on the row's turn");
     assert!(matches!(line_state(&hosted, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&hosted, None));
     let kernel = served_with(ordered_rows());
     {
         let _detached = kernel.enter_detached();
-        kernel.host_turn(None).dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+        kernel.program_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     }
     wait_for(&kernel, "f", "done");
     assert!(matches!(line_state(&kernel, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&kernel, None));

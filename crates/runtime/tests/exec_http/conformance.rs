@@ -80,17 +80,17 @@ fn full_app() -> RuntimeKernel {
 #[test]
 fn exec_endpoint_3_the_kernel_mounts_boot_http_stdio_at_start_and_a_route_only_when_opened() {
     let app = full_app();
-    assert_eq!(mounted(app.host_turn(None).boot_mounts(ProtocolSide::Server)), ["HttpT", "BootT"], "the server start mounts http and boot");
-    assert_eq!(mounted(app.host_turn(None).boot_mounts(ProtocolSide::Process)), ["StdioT", "BootT"], "the process start mounts stdio and boot");
-    assert_eq!(mounted(app.host_turn(None).route_mounts("/")), ["RouteT"], "opening a route mounts that route's traits");
-    assert_eq!(mounted(app.host_turn(None).route_mounts("/other")), ["OtherT"]);
-    assert!(app.host_turn(None).route_mounts("/missing").is_empty(), "control: a route no page declares mounts nothing");
+    assert_eq!(mounted(app.program_turn().boot_mounts(ProtocolSide::Server)), ["HttpT", "BootT"], "the server start mounts http and boot");
+    assert_eq!(mounted(app.program_turn().boot_mounts(ProtocolSide::Process)), ["StdioT", "BootT"], "the process start mounts stdio and boot");
+    assert_eq!(mounted(app.program_turn().route_mounts("/")), ["RouteT"], "opening a route mounts that route's traits");
+    assert_eq!(mounted(app.program_turn().route_mounts("/other")), ["OtherT"]);
+    assert!(app.program_turn().route_mounts("/missing").is_empty(), "control: a route no page declares mounts nothing");
 
-    let mut at_start = mounted(app.host_turn(None).boot_mounts(ProtocolSide::Server));
-    at_start.extend(mounted(app.host_turn(None).boot_mounts(ProtocolSide::Process)));
+    let mut at_start = mounted(app.program_turn().boot_mounts(ProtocolSide::Server));
+    at_start.extend(mounted(app.program_turn().boot_mounts(ProtocolSide::Process)));
     assert!(!at_start.contains(&"RouteT".to_string()), "control: a route trait does not mount at start");
-    let mut on_open = mounted(app.host_turn(None).route_mounts("/"));
-    on_open.extend(mounted(app.host_turn(None).route_mounts("/other")));
+    let mut on_open = mounted(app.program_turn().route_mounts("/"));
+    on_open.extend(mounted(app.program_turn().route_mounts("/other")));
     for protocol_trait in ["HttpT", "StdioT", "BootT"] {
         assert!(!on_open.contains(&protocol_trait.to_string()), "control: {protocol_trait} does not mount when a route opens");
     }
@@ -104,17 +104,17 @@ fn exec_endpoint_3_the_kernel_mounts_boot_http_stdio_at_start_and_a_route_only_w
         ]),
         &["T"],
     );
-    assert_eq!(mounted(twice.host_turn(None).boot_mounts(ProtocolSide::Server)), ["T"], "a trait on two endpoints mounts once");
+    assert_eq!(mounted(twice.program_turn().boot_mounts(ProtocolSide::Server)), ["T"], "a trait on two endpoints mounts once");
 }
 
 /// EXEC-ENDPOINT-5: each shell ships the endpoints its side serves; the kernel mounts nothing a program did not declare.
 #[test]
 fn exec_endpoint_5_each_side_mounts_only_the_endpoints_it_serves_and_nothing_is_joined_behind_the_programs_back() {
     let app = full_app();
-    assert!(app.host_turn(None).boot_mounts(ProtocolSide::Client).is_empty(), "the client takes routes, never a start mount");
-    assert_eq!(mounted(app.host_turn(None).route_mounts("/")), ["RouteT"], "the client takes the routes");
-    let server = mounted(app.host_turn(None).boot_mounts(ProtocolSide::Server));
-    let process = mounted(app.host_turn(None).boot_mounts(ProtocolSide::Process));
+    assert!(app.program_turn().boot_mounts(ProtocolSide::Client).is_empty(), "the client takes routes, never a start mount");
+    assert_eq!(mounted(app.program_turn().route_mounts("/")), ["RouteT"], "the client takes the routes");
+    let server = mounted(app.program_turn().boot_mounts(ProtocolSide::Server));
+    let process = mounted(app.program_turn().boot_mounts(ProtocolSide::Process));
     assert!(server.contains(&"HttpT".to_string()) && server.contains(&"BootT".to_string()), "the server host takes http and boot");
     assert!(!server.contains(&"StdioT".to_string()), "control: the server host does not take stdio");
     assert!(process.contains(&"StdioT".to_string()) && process.contains(&"BootT".to_string()), "a process host takes stdio and boot");
@@ -124,8 +124,8 @@ fn exec_endpoint_5_each_side_mounts_only_the_endpoints_it_serves_and_nothing_is_
         json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "RouteT" }] }]),
         &["RouteT"],
     );
-    assert!(routes_only.host_turn(None).boot_mounts(ProtocolSide::Server).is_empty(), "an app that declares no http endpoint gets no server mounts");
-    assert_eq!(mounted(routes_only.host_turn(None).route_mounts("/")), ["RouteT"], "control: its route still mounts");
+    assert!(routes_only.program_turn().boot_mounts(ProtocolSide::Server).is_empty(), "an app that declares no http endpoint gets no server mounts");
+    assert_eq!(mounted(routes_only.program_turn().route_mounts("/")), ["RouteT"], "control: its route still mounts");
 }
 
 // ---- inbound (EXEC-INBOUND-1) ----
@@ -259,10 +259,10 @@ fn exec_inbound_1_the_kernel_serves_declared_hooks_and_decides_the_answer_and_th
         assert_eq!(answer.status, 404, "`{name}` is not served");
         assert_eq!(answer.body, format!(r#"{{"error":"Unknown hook provider: {name}"}}"#));
     }
-    assert_ne!(kernel.host_turn(None).snapshot_trait("Hidden", None).state, "ran", "a hook the app does not declare runs nothing");
-    assert_ne!(kernel.host_turn(None).snapshot_trait("Twin", None).state, "ran", "a hook two traits handle runs nothing");
+    assert_ne!(kernel.program_turn().snapshot_trait("Hidden", None).state, "ran", "a hook the app does not declare runs nothing");
+    assert_ne!(kernel.program_turn().snapshot_trait("Twin", None).state, "ran", "a hook two traits handle runs nothing");
     assert_eq!(pair(&deliver(&kernel, "shown", &[], "", &none)), (200, "ok"), "control: a declared hook with one handler is served");
-    assert_eq!(kernel.host_turn(None).snapshot_trait("Shown", None).state, "ran");
+    assert_eq!(kernel.program_turn().snapshot_trait("Shown", None).state, "ran");
 
     let raw = "  {\"n\": 5} \n";
     assert_eq!(pair(&deliver(&kernel, "echo", &[("X-Mode", "raw")], raw, &none)), (200, raw), "headers arrive lower-cased and rawBody is the exact text");
@@ -293,7 +293,7 @@ fn exec_inbound_1_the_kernel_serves_declared_hooks_and_decides_the_answer_and_th
         (500, r#"{"error":"vault unreachable"}"#),
         "a failed credential lookup is 500"
     );
-    assert_ne!(kernel.host_turn(None).snapshot_trait("Guarded", None).state, "ran", "a refused verification runs nothing");
+    assert_ne!(kernel.program_turn().snapshot_trait("Guarded", None).state, "ran", "a refused verification runs nothing");
     assert_eq!(pair(&deliver(&kernel, "guarded", &[("X-Sig", "s")], "", &Vault(Some("s")))), (200, "verified"), "a matching header verifies");
     assert_eq!(pair(&deliver(&hooks_kernel(), "guarded", &[("X-Sig", "guess")], "", &Vault(Some("s")))), (403, "forbidden"), "control: a mismatching header delivers verified=false");
 
@@ -303,7 +303,7 @@ fn exec_inbound_1_the_kernel_serves_declared_hooks_and_decides_the_answer_and_th
     use orbital_core_runtime::effects::response::{EventRequest, TransitionRejectionCode};
     use orbital_core_runtime::kernel::request::{Opened, RequestCaller};
     let echo = EventRequest { event: "ECHO".into(), target_trait: Some("Echo".into()), ..Default::default() };
-    let refused_inbound_only = |caller: RequestCaller| match hooks_kernel().host_turn(None).open_request("Main", &echo, caller) {
+    let refused_inbound_only = |caller: RequestCaller| match hooks_kernel().program_turn().open_request("Main", &echo, caller) {
         Ok(Opened::Answered(answer)) => answer.rejections.unwrap_or_default().iter().any(|r| r.code == TransitionRejectionCode::InboundOnlyEvent),
         _ => false,
     };

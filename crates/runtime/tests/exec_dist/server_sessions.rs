@@ -817,7 +817,7 @@ fn exec_conc_2_a_crossing_whose_callee_asks_the_host_hands_the_host_its_requests
         panic!("the answer ends the dispatch");
     };
     assert!(response.success);
-    assert_eq!(server.kernel().host_turn(None).get_state("Line", Some("k1")).map(|state| state.current_state).as_deref(), Some("done"));
+    assert_eq!(server.kernel().program_turn().get_state("Line", Some("k1")).map(|state| state.current_state).as_deref(), Some("done"));
 }
 
 /// Control: a crossing whose callee asks the host nothing ends in the one `start`.
@@ -836,7 +836,7 @@ fn exec_conc_2_control_a_crossing_whose_callee_asks_nothing_completes_in_one_sta
         panic!("a callee that asks nothing ends the dispatch in one start");
     };
     assert!(response.success);
-    assert_eq!(server.kernel().host_turn(None).get_state("Line", Some("k1")).map(|state| state.current_state).as_deref(), Some("done"));
+    assert_eq!(server.kernel().program_turn().get_state("Line", Some("k1")).map(|state| state.current_state).as_deref(), Some("done"));
 }
 
 fn drafts_ref() -> orbital_core_base::row_set::RowSetRef {

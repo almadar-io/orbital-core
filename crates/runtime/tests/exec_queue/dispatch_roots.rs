@@ -98,7 +98,7 @@ fn normalize(v: Json) -> Json {
 
 /// Every payload emitted as `event`, in dispatch order, as JSON.
 fn payloads(k: &RuntimeKernel, event: &str) -> Vec<Json> {
-    k.host_turn(None).dispatch("Src", None, "GO", Value::Null)
+    k.program_turn().dispatch("Src", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -157,7 +157,7 @@ fn prov_acks(delivery: Option<Json>, log: Option<Json>) -> Vec<Json> {
         delivery.map(|d| from_json_value(&d).unwrap());
     let log: Option<orbital_core_runtime::effects::DispatchLog> =
         log.map(|l| from_json_value(&l).unwrap());
-    kernel().host_turn(None)
+    kernel().program_turn()
         .dispatch_continuing(
             "Prov",
             None,

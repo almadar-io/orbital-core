@@ -115,7 +115,11 @@ fn open_transition() -> serde_json::Value {
 }
 
 fn entity(kernel: &RuntimeKernel) -> serde_json::Value {
-    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Opener", None).entity).unwrap()
+    serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
+}
+
+fn entity_in(kernel: &RuntimeKernel, session: &str) -> serde_json::Value {
+    serde_json::to_value(&kernel.host_turn(Some(session)).snapshot_trait("Opener", None).entity).unwrap()
 }
 
 fn run(kernel: &RuntimeKernel, event: &str) -> serde_json::Value {
@@ -124,7 +128,7 @@ fn run(kernel: &RuntimeKernel, event: &str) -> serde_json::Value {
     } else {
         Value::Null
     };
-    kernel.host_turn(None).dispatch("Opener", None, event, payload).unwrap();
+    kernel.program_turn().dispatch("Opener", None, event, payload).unwrap();
     entity(kernel)
 }
 
@@ -288,9 +292,9 @@ fn policed(options: serde_json::Value, event: &str) -> serde_json::Value {
         ] }
     ]));
     let program: Value = from_json_value(&json!({ "program": policed_guest() })).unwrap();
-    kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
     if !event.is_empty() {
-        kernel.host_turn(None).dispatch("Opener", None, event, Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, event, Value::Null).unwrap();
     }
     entity(&kernel)
 }
@@ -509,7 +513,7 @@ fn a_click_on_a_painted_guest_control_reaches_the_guest_through_the_openers_decl
     let kernel = painting_opener();
     run(&kernel, "GO");
     run(&kernel, "PAINT");
-    kernel.host_turn(None).dispatch("Opener", None, "DiaryList.ADD", from_json_value(&json!({ "text": "clicked" })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "DiaryList.ADD", from_json_value(&json!({ "text": "clicked" })).unwrap()).unwrap();
     let after = entity(&kernel);
     assert_eq!(after["clicked"]["address"], "DiaryList.ADD", "{after}");
     assert_eq!(after["clicked"]["event"], "ADD", "{after}");
@@ -524,7 +528,7 @@ fn control_a_click_naming_a_trait_the_view_does_not_paint_is_not_delivered() {
     let kernel = painting_opener();
     run(&kernel, "GO");
     run(&kernel, "PAINT");
-    kernel.host_turn(None).dispatch("Opener", None, "Ghost.ADD", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "Ghost.ADD", Value::Null).unwrap();
     let after = entity(&kernel);
     assert!(after.get("clicked").is_none_or(serde_json::Value::is_null), "{after}");
 }
@@ -534,7 +538,7 @@ fn control_an_event_naming_no_painter_is_the_openers_own_and_never_a_guest_click
     let kernel = painting_opener();
     run(&kernel, "GO");
     run(&kernel, "PAINT");
-    kernel.host_turn(None).dispatch("Opener", None, "ADD", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "ADD", Value::Null).unwrap();
     let after = entity(&kernel);
     assert!(after.get("clicked").is_none_or(serde_json::Value::is_null), "{after}");
 }
@@ -550,7 +554,7 @@ fn guest_paints_name_the_orbital_of_the_trait_that_drew_them() {
 fn control_before_the_guest_view_is_painted_a_guest_event_is_not_delivered() {
     let kernel = painting_opener();
     run(&kernel, "GO");
-    kernel.host_turn(None).dispatch("Opener", None, "DiaryList.ADD", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "DiaryList.ADD", Value::Null).unwrap();
     let after = entity(&kernel);
     assert!(after.get("clicked").is_none_or(serde_json::Value::is_null), "{after}");
 }
@@ -560,7 +564,7 @@ fn a_guest_control_naming_its_event_through_a_callback_prop_is_routed_too() {
     let kernel = painting_opener();
     run(&kernel, "GO");
     run(&kernel, "PAINT");
-    kernel.host_turn(None).dispatch("Opener", None, "DiaryList.PICK_RANGE", from_json_value(&json!({ "value": "1M" })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "DiaryList.PICK_RANGE", from_json_value(&json!({ "value": "1M" })).unwrap()).unwrap();
     let after = entity(&kernel);
     assert_eq!(after["clicked"]["address"], "DiaryList.PICK_RANGE", "{after}");
     assert_eq!(after["clicked"]["payload"]["value"], "1M", "{after}");
@@ -634,16 +638,16 @@ fn server_painted_guest_view() -> orbital_core_runtime::effects::response::Event
 }
 
 fn stage_entity(kernel: &RuntimeKernel) -> serde_json::Value {
-    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Stage", None).entity).unwrap()
+    serde_json::to_value(&kernel.program_turn().snapshot_trait("Stage", None).entity).unwrap()
 }
 
 #[test]
 fn a_guest_view_the_server_painted_for_a_browser_trait_routes_its_clicks() {
     let kernel = browser_stage();
     kernel
-        .host_turn(None).apply_server_response(&server_painted_guest_view(), &std::collections::HashSet::new())
+        .program_turn().apply_server_response(&server_painted_guest_view(), &std::collections::HashSet::new())
         .unwrap();
-    kernel.host_turn(None).dispatch("Stage", None, "DiaryList.ADD", from_json_value(&json!({ "text": "x" })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Stage", None, "DiaryList.ADD", from_json_value(&json!({ "text": "x" })).unwrap()).unwrap();
     let after = stage_entity(&kernel);
     assert_eq!(after["clicked"]["guest"], "guest-7", "{after}");
     assert_eq!(after["clicked"]["address"], "DiaryList.ADD", "{after}");
@@ -653,10 +657,10 @@ fn a_guest_view_the_server_painted_for_a_browser_trait_routes_its_clicks() {
 fn control_once_the_browser_trait_paints_the_slot_itself_the_servers_guest_view_is_gone() {
     let kernel = browser_stage();
     kernel
-        .host_turn(None).apply_server_response(&server_painted_guest_view(), &std::collections::HashSet::new())
+        .program_turn().apply_server_response(&server_painted_guest_view(), &std::collections::HashSet::new())
         .unwrap();
-    kernel.host_turn(None).dispatch("Stage", None, "LOCAL", Value::Null).unwrap();
-    kernel.host_turn(None).dispatch("Stage", None, "DiaryList.ADD", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Stage", None, "LOCAL", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Stage", None, "DiaryList.ADD", Value::Null).unwrap();
     let after = stage_entity(&kernel);
     assert!(after.get("clicked").is_none_or(serde_json::Value::is_null), "{after}");
 }
@@ -678,7 +682,7 @@ fn open_with_rows(rows: serde_json::Value) -> serde_json::Value {
         ] }
     ]));
     let payload = from_json_value(&json!({ "program": listing_guest(), "rows": rows })).unwrap();
-    kernel.host_turn(None).dispatch("Opener", None, "GO", payload).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", payload).unwrap();
     entity(&kernel)
 }
 
@@ -737,7 +741,7 @@ fn open_store_bound(options: serde_json::Value, entity_level: bool) -> serde_jso
     ]));
     let rows = json!([{ "entity": "DiaryNote", "rows": [{ "id": "n1", "text": "Seeded note" }] }]);
     let payload = from_json_value(&json!({ "program": store_bound_guest(entity_level), "rows": rows })).unwrap();
-    kernel.host_turn(None).dispatch("Opener", None, "GO", payload).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", payload).unwrap();
     entity(&kernel)
 }
 
@@ -816,7 +820,7 @@ fn click_nested(address: &str) -> serde_json::Value {
             ["program/dispatch", address, {}, { "guest": "@entity.guest", "emit": emit() }]
         ] }
     ]));
-    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": nested_control_guest() })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": nested_control_guest() })).unwrap()).unwrap();
     assert!(entity(&kernel)["guest"].as_str().is_some(), "{}", entity(&kernel));
     run(&kernel, "CLICK")
 }
@@ -890,7 +894,7 @@ fn a_guests_ticks_stop_once_the_tab_that_opened_it_is_gone() {
     let stream = kernel.open_session_stream("tab-a");
     let handle = open_in_session(&kernel, "tab-a");
     drop(stream);
-    assert!(matches!(kernel.host_turn(None).guest_tick_pass(&handle), Ok(orbital_core_runtime::kernel::GuestTicks::Closed)));
+    assert!(matches!(kernel.program_turn().guest_tick_pass(&handle), Ok(orbital_core_runtime::kernel::GuestTicks::Closed)));
 }
 
 #[test]
@@ -899,7 +903,7 @@ fn control_a_guests_ticks_continue_while_its_tab_is_connected() {
     kernel.set_session_pending(Arc::new(AlwaysPending));
     let _stream = kernel.open_session_stream("tab-a");
     let handle = open_in_session(&kernel, "tab-a");
-    assert!(!matches!(kernel.host_turn(None).guest_tick_pass(&handle), Ok(orbital_core_runtime::kernel::GuestTicks::Closed)));
+    assert!(!matches!(kernel.program_turn().guest_tick_pass(&handle), Ok(orbital_core_runtime::kernel::GuestTicks::Closed)));
 }
 
 fn paints(name: &str, content: &str) -> serde_json::Value {
@@ -1010,7 +1014,7 @@ fn shop_opener() -> RuntimeKernel {
 }
 
 fn shop_event(kernel: &RuntimeKernel, event: &str, payload: serde_json::Value) -> serde_json::Value {
-    kernel.host_turn(None).dispatch("Opener", None, event, from_json_value(&payload).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, event, from_json_value(&payload).unwrap()).unwrap();
     entity(kernel)
 }
 
@@ -1302,7 +1306,7 @@ fn translated_guest(messages: bool) -> serde_json::Value {
 fn open_value(program: serde_json::Value) -> serde_json::Value {
     let kernel = opener(json!([open_transition()]));
     kernel
-        .host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": program })).unwrap())
+        .program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": program })).unwrap())
         .unwrap();
     entity(&kernel)
 }
@@ -1338,7 +1342,7 @@ fn a_guest_create_form_save_without_an_id_is_admitted() {
             ["program/dispatch", "Diary.DiaryList.SAVE", { "data": { "text": "new" } }, { "guest": "@entity.guest", "emit": emit() }]
         ] }
     ]));
-    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": program })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": program })).unwrap()).unwrap();
     let after = run(&kernel, "SAVE");
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
     assert!(painted(&after["got"]).contains(&"saved".to_string()), "{after}");
@@ -1720,12 +1724,12 @@ fn local_env_opener(held: serde_json::Value, env: serde_json::Value) -> RuntimeK
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
     kernel.register_schema(schema).unwrap();
-    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": env_reading_guest() })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": env_reading_guest() })).unwrap()).unwrap();
     kernel
 }
 
 fn local_env_read(kernel: &RuntimeKernel, name: &str) -> serde_json::Value {
-    kernel.host_turn(None).dispatch("Opener", None, "READ", from_json_value(&json!({ "name": name })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "READ", from_json_value(&json!({ "name": name })).unwrap()).unwrap();
     entity(kernel)
 }
 
@@ -1771,7 +1775,7 @@ fn a_browser_opener_whose_orbital_has_its_own_grants_still_holds_the_app_level_g
     }))
     .unwrap();
     let kernel = crate::support::TestKernel::client().register(schema);
-    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": env_reading_guest() })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": env_reading_guest() })).unwrap()).unwrap();
     let after = entity(&kernel);
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
     assert!(after["guest"].as_str().is_some_and(|g| !g.is_empty()), "{after}");
@@ -1836,10 +1840,10 @@ fn guest_emit(answer: &serde_json::Value, event: &str) -> serde_json::Value {
 #[test]
 fn a_guest_answer_carries_a_sealed_verified_as_its_stub_and_reaches_the_success_route() {
     let kernel = sealing_opener();
-    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": sealing_guest() })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": sealing_guest() })).unwrap()).unwrap();
     let fixture: serde_json::Value = from_json_str(JWS_FIXTURE).unwrap();
     let credential = json!({ "token": fixture["tokens"]["rs256_valid"].clone(), "keys": fixture["keys"].clone() });
-    kernel.host_turn(None).dispatch("Opener", None, "RELAY", from_json_value(&credential).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "RELAY", from_json_value(&credential).unwrap()).unwrap();
     let after = entity(&kernel);
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "the answer reached the success route: {after}");
     let payload = guest_emit(&after, "VERIFIED");
@@ -1850,8 +1854,8 @@ fn a_guest_answer_carries_a_sealed_verified_as_its_stub_and_reaches_the_success_
 #[test]
 fn control_a_guest_answer_with_no_sealed_field_is_unchanged() {
     let kernel = sealing_opener();
-    kernel.host_turn(None).dispatch("Opener", None, "GO", from_json_value(&json!({ "program": sealing_guest() })).unwrap()).unwrap();
-    kernel.host_turn(None).dispatch("Opener", None, "PLAIN", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": sealing_guest() })).unwrap()).unwrap();
+    kernel.program_turn().dispatch("Opener", None, "PLAIN", Value::Null).unwrap();
     let after = entity(&kernel);
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
     assert_eq!(guest_emit(&after, "PLAIN_DONE"), json!({ "note": "plain" }), "{after}");
@@ -1937,7 +1941,7 @@ mod host_ticks_unwatched_guests {
         let handle = run(&kernel, "GO")["guest"].as_str().unwrap().to_string();
         let before = ticks.load(Ordering::SeqCst);
         for _ in 0..30 {
-            kernel.host_turn(None).guest_tick_pass(&handle).unwrap();
+            kernel.program_turn().guest_tick_pass(&handle).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(ticks.load(Ordering::SeqCst) - before, 30, "while a viewer polls, the host leaves the ticking to it");
@@ -1988,7 +1992,7 @@ mod guest_clock {
             { "from": "idle", "to": "idle", "event": "STAMP", "effects": [["program/dispatch", "G.Clock.STAMP", {}, { "guest": "@entity.guest", "emit": emit() }]] }
         ]), serde_json::Value::Null, config);
         let program: Value = from_json_value(&json!({ "program": stamping_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         kernel
     }
@@ -2010,14 +2014,14 @@ mod guest_clock {
     #[test]
     fn a_dispatch_into_a_guest_runs_on_the_asking_steps_stamp() {
         let kernel = opened(pinned());
-        kernel.host_turn(None).dispatch("Opener", None, "STAMP", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "STAMP", Value::Null).unwrap();
         assert_eq!(stamps(&entity(&kernel)["got"]), vec![PINNED_ISO.to_string()], "{}", entity(&kernel));
     }
 
     #[test]
     fn control_an_opener_on_the_wall_clock_gives_its_guest_the_wall_clock() {
         let kernel = opened(KernelConfig::default());
-        kernel.host_turn(None).dispatch("Opener", None, "STAMP", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "STAMP", Value::Null).unwrap();
         let got = stamps(&entity(&kernel)["got"]);
         assert!(got.len() == 1 && got[0].as_str() > PINNED_ISO, "{}", entity(&kernel));
     }
@@ -2051,11 +2055,11 @@ mod guest_draws {
             { "from": "idle", "to": "idle", "event": "ROLL", "effects": [["program/dispatch", "G.Dice.ROLL", {}, { "guest": "@entity.guest", "emit": emit() }]] }
         ]));
         let program: Value = from_json_value(&json!({ "program": drawing_guest(), "options": options })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         let of = |kernel: &RuntimeKernel| entity(kernel)["got"]["emitted"][0]["payload"]["n"].clone();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         let first = of(&kernel);
-        kernel.host_turn(None).dispatch("Opener", None, "ROLL", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "ROLL", Value::Null).unwrap();
         vec![first, of(&kernel)]
     }
 
@@ -2187,7 +2191,7 @@ mod kernel_step {
         }
         let kernel = opener_configured(serde_json::Value::Array(transitions), grants, config);
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         kernel
     }
@@ -2204,8 +2208,8 @@ mod kernel_step {
             { "from": "idle", "to": "idle", "event": "REFLECT", "effects": [["program/inputs", options]] }
         ]), step_grant());
         let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "NATIVE_GO", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "NATIVE_GO", Value::Null).unwrap();
         let traits = run(&kernel, "REFLECT")["got"]["state"]["traits"].clone();
         let of = |name: &str, row: &str| traits.as_array().and_then(|all| all.iter().find(|t| t["trait"] == name && t["entityId"] == row)).map(|t| t["entity"].clone()).unwrap_or_else(|| panic!("no {name} on {row}: {traits}"));
         (of("Src", "singleton"), of("Keyed", "rt"))
@@ -2330,7 +2334,7 @@ mod kernel_step {
 
     /// The reason `kernel/step` answered for `event` when it could not run: answered as data, nothing thrown (G-STD-446).
     fn refusal(kernel: &RuntimeKernel, event: &str) -> String {
-        let outcomes = kernel.host_turn(None).dispatch("Opener", None, event, Value::Null).unwrap();
+        let outcomes = kernel.program_turn().dispatch("Opener", None, event, Value::Null).unwrap();
         assert_eq!(outcomes.iter().find_map(|(_, hop)| hop.failure.clone()), None, "a refused step does not fail the asking step");
         let got = entity(kernel)["got"].clone();
         assert_eq!((got["delivered"].as_bool(), got["fired"].as_bool()), (Some(false), Some(false)), "{got}");
@@ -2357,7 +2361,7 @@ mod kernel_step {
         let kernel = stepping_over(sealing_guest(), step_grant(), &[req]);
         let fixture: serde_json::Value = from_json_str(JWS_FIXTURE).unwrap();
         let credential = json!({ "token": fixture["tokens"]["rs256_valid"].clone(), "keys": fixture["keys"].clone() });
-        kernel.host_turn(None).dispatch("Opener", None, "STEP_0", from_json_value(&credential).unwrap()).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "STEP_0", from_json_value(&credential).unwrap()).unwrap();
         entity(&kernel)["got"]["emits"][0].clone()
     }
 
@@ -2384,7 +2388,7 @@ mod kernel_step {
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.stepped", ["kernel/step", "@entity.guest", request]]] }
         ]), step_grant());
         let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         let counted = |kernel: &RuntimeKernel| {
             let stats = run(kernel, "STATS")["got"]["stats"].clone();
             json!([stats["activeInstances"], stats["heldBytes"]["frames"]])
@@ -2403,7 +2407,7 @@ mod kernel_step {
             { "from": "idle", "to": "idle", "event": "STATS", "effects": [["program/inputs", { "stats": true, "guest": "@entity.guest", "emit": emit() }]] }
         ]), step_grant());
         let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         let stats = run(&kernel, "STATS")["got"]["stats"].clone();
         let traits = stats["traits"].as_array().cloned().unwrap_or_default();
         assert!(!traits.is_empty(), "{stats}");
@@ -2478,7 +2482,7 @@ mod kernel_step {
             { "from": "idle", "to": "idle", "event": "READ", "effects": [["program/inputs", { "state": "G", "frames": true, "guest": "@entity.guest", "emit": emit() }]] }
         ]), step_grant());
         let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         let stepped = run(&kernel, "STEP")["stepped"].clone();
         assert_eq!(stepped["fired"], true, "{stepped}");
         let read = run(&kernel, "READ")["got"]["state"]["traits"].clone();
@@ -2860,7 +2864,7 @@ mod guest_tick {
             { "from": "idle", "to": "idle", "event": "TICK", "effects": [["program/tick", tick_options]] },
         ]));
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         kernel
     }
@@ -2943,7 +2947,7 @@ mod hosted_step {
             Ok(())
         }
         fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<DispatchOutcomes, String> {
-            let mut progress = self.kernel.host_turn(None).start_isolated_step(trait_name, row, event, payload, tick).map_err(|e| format!("{e:?}"))?;
+            let mut progress = self.kernel.program_turn().start_isolated_step(trait_name, row, event, payload, tick).map_err(|e| format!("{e:?}"))?;
             loop {
                 match progress {
                     Progress::Done(outcomes) => return Ok(outcomes),
@@ -3012,7 +3016,7 @@ mod hosted_step {
             kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads) }))));
         }
         let program: Value = from_json_value(&json!({ "program": reading_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         (kernel, reads)
     }
@@ -3051,9 +3055,9 @@ mod hosted_step {
         let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default() }))));
         let program: Value = from_json_value(&json!({ "program": bumping_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         let got = run(&kernel, "STEP");
-        (got, guest_kernel.host_turn(None).snapshot_trait("Bump", None).state)
+        (got, guest_kernel.program_turn().snapshot_trait("Bump", None).state)
     }
 
     fn faced_guest() -> serde_json::Value {
@@ -3074,7 +3078,7 @@ mod hosted_step {
         let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::default() }))));
         let program: Value = from_json_value(&json!({ "program": faced_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         entity(&kernel)["got"].clone()
     }
 
@@ -3089,7 +3093,7 @@ mod hosted_step {
         let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default() }))));
         let payload: Value = from_json_value(&json!({ "program": program })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", payload).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", payload).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         guest_kernel
     }
@@ -3250,8 +3254,8 @@ mod hosted_step {
             { "from": "idle", "to": "idle", "event": "READ", "effects": [["program/inputs", { "state": "B", "guest": "@entity.guest", "emit": emit() }]] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         let program: Value = from_json_value(&json!({ "program": bumping_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "STEP", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "STEP", Value::Null).unwrap();
         let stepped = entity(&kernel);
         assert!(stepped.get("refused").is_none_or(serde_json::Value::is_null), "{stepped}");
         let read = run(&kernel, "READ")["got"]["state"]["traits"].clone();
@@ -3393,8 +3397,8 @@ fn self_kernel(schema: OrbitalSchema) -> RuntimeKernel {
 }
 
 fn read_self(kernel: &RuntimeKernel) -> Value {
-    kernel.host_turn(None).dispatch("Opener", None, "READ_SELF", Value::Null).unwrap();
-    kernel.host_turn(None).snapshot_trait("Opener", None).entity.get("got").cloned().expect("program/self answered")
+    kernel.program_turn().dispatch("Opener", None, "READ_SELF", Value::Null).unwrap();
+    kernel.program_turn().snapshot_trait("Opener", None).entity.get("got").cloned().expect("program/self answered")
 }
 
 #[test]
@@ -3490,7 +3494,7 @@ mod guest_named_session {
         }
         let kernel = opener_granted(serde_json::Value::Array(transitions), grants);
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         kernel
     }
@@ -3750,7 +3754,7 @@ mod guest_named_session {
         if step.get("body").is_none() {
             step["body"] = json!({});
         }
-        kernel.host_turn(None).dispatch("Opener", None, event, from_json_value(&step).unwrap()).unwrap();
+        kernel.program_turn().dispatch("Opener", None, event, from_json_value(&step).unwrap()).unwrap();
         entity(kernel)
     }
 
@@ -3905,10 +3909,10 @@ mod guest_step_budget {
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         let program: Value = from_json_value(&json!({ "program": budgeted_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         let body: Value = from_json_value(&json!({ "body": { "items": (0..n).collect::<Vec<usize>>() } })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "STEP", body).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "STEP", body).unwrap();
         entity(&kernel)["got"].clone()
     }
 
@@ -3951,7 +3955,7 @@ mod guest_step_budget {
             ] }
         ]));
         let program: Value = from_json_value(&json!({ "program": budgeted_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         let refused = entity(&kernel)["refused"]["error"].to_string();
         assert!(refused.contains("`stepBudget`"), "{refused}");
     }
@@ -4024,7 +4028,7 @@ mod guest_anonymous_writes {
         kernel.register_schema(schema).unwrap();
         assert!(kernel.program_wide("Opener"), "the opener steps as its program");
         let program: Value = from_json_value(&json!({ "program": roster_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         kernel
     }
 
@@ -4035,7 +4039,7 @@ mod guest_anonymous_writes {
             options["session"] = json!(session);
         }
         let kernel = boot_opener(json!([{ "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", address, {}, options]] }]));
-        kernel.host_turn(None).dispatch("Opener", None, "ASK", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "ASK", Value::Null).unwrap();
         let after = entity(&kernel);
         let trait_name = address.split('.').nth(1).unwrap_or_default();
         assert!(after["refused"].is_null(), "{after}");
@@ -4067,7 +4071,7 @@ mod guest_anonymous_writes {
             { "from": "idle", "to": "idle", "event": "ASK", "effects": [["kernel/commit", "@entity.guest", request, { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload"]] }
         ]));
-        kernel.host_turn(None).dispatch("Opener", None, "ASK", Value::Null).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "ASK", Value::Null).unwrap();
         let after = entity(&kernel);
         assert!(after["refused"].is_null(), "{after}");
         after["got"].clone()
@@ -4144,7 +4148,7 @@ mod served_guest {
             ] }
         ]), serde_json::Value::Null, config);
         let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         let opened = if options["serve"] == true {
             run(&kernel, "SCHEDULE")["got"]["schedule"].as_array().map_or(0, |ran| ran.iter().filter(|point| point["kind"] == "dispatch").count())
@@ -4209,7 +4213,7 @@ mod served_guest {
             ] }
         ]));
         let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         let after = entity(&kernel);
         assert!(after["guest"].is_null(), "{after}");
         assert!(after["refused"]["error"].as_str().is_some_and(|error| error.contains("test-only")), "{after}");
@@ -4225,7 +4229,7 @@ mod served_guest {
             ] }
         ]), serde_json::Value::Null, replay_config());
         let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
-        kernel.host_turn(None).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["refused"]["error"].as_str().is_some_and(|error| error.contains("`serve`")), "{}", entity(&kernel));
     }
 }
@@ -4242,7 +4246,7 @@ fn opened_in_session(session: &str) -> (RuntimeKernel, String) {
     let turn = kernel.host_turn(Some(session));
     let payload = from_json_value(&json!({ "program": guest() })).unwrap();
     turn.dispatch("Opener", None, "GO", payload).unwrap();
-    let handle = entity(&kernel)["guest"].as_str().unwrap_or_default().to_string();
+    let handle = entity_in(&kernel, session)["guest"].as_str().unwrap_or_default().to_string();
     (kernel, handle)
 }
 
@@ -4250,7 +4254,7 @@ fn add_as(kernel: &RuntimeKernel, session: &str, handle: &str) -> serde_json::Va
     let turn = kernel.host_turn(Some(session));
     let payload = from_json_value(&json!({ "guest": handle })).unwrap();
     turn.dispatch("Opener", None, "ADD_BY_HANDLE", payload).unwrap();
-    entity(kernel)
+    entity_in(kernel, session)
 }
 
 #[test]

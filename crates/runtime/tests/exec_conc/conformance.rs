@@ -29,7 +29,7 @@ fn fetch_errors(store: Option<&str>) -> Vec<String> {
     let kernel = TestKernel::server().build(json!({
         "name": "Desk", "typeContractVersion": 1, "orbitals": orbitals
     }));
-    let outcomes = kernel.host_turn(None).dispatch("Desk", None, "LOOK", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Desk", None, "LOOK", Value::Null).unwrap();
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -75,7 +75,7 @@ fn emit_chain(listener_listens: bool) -> (RuntimeKernel, usize) {
             ]
         }]
     }));
-    let outcomes = kernel.host_turn(None).dispatch("A", None, "GO", Value::Null).unwrap();
+    let outcomes = kernel.program_turn().dispatch("A", None, "GO", Value::Null).unwrap();
     let count = outcomes.len();
     (kernel, count)
 }
@@ -84,14 +84,14 @@ fn emit_chain(listener_listens: bool) -> (RuntimeKernel, usize) {
 #[test]
 fn exec_conc_2_a_plain_emit_is_delivered_inside_the_same_dispatch() {
     let (kernel, steps) = emit_chain(true);
-    assert_eq!(kernel.host_turn(None).snapshot_trait("B", None).state, "heard", "listener ran within the one dispatch call");
+    assert_eq!(kernel.program_turn().snapshot_trait("B", None).state, "heard", "listener ran within the one dispatch call");
     assert!(steps >= 2, "the one dispatch result carries the emitter's and the listener's step: {steps}");
 }
 
 #[test]
 fn exec_conc_2_control_without_a_listener_the_emit_reaches_no_other_trait() {
     let (kernel, steps) = emit_chain(false);
-    assert_ne!(kernel.host_turn(None).snapshot_trait("B", None).state, "heard", "no listens, nothing delivered");
+    assert_ne!(kernel.program_turn().snapshot_trait("B", None).state, "heard", "no listens, nothing delivered");
     assert_eq!(steps, 1, "only the emitter's step ran");
 }
 
@@ -112,14 +112,14 @@ fn session_kernel() -> RuntimeKernel {
 #[test]
 fn exec_conc_5_a_fork_starts_a_fresh_session_and_shares_no_mutable_state() {
     let parent = session_kernel();
-    parent.host_turn(None).dispatch("T", None, "GO", Value::Null).unwrap();
-    assert_eq!(parent.host_turn(None).snapshot_trait("T", None).state, "busy");
+    parent.program_turn().dispatch("T", None, "GO", Value::Null).unwrap();
+    assert_eq!(parent.program_turn().snapshot_trait("T", None).state, "busy");
 
     let fork = parent
         .fork_session(Arc::new(InMemoryEntityCache::new()), KernelConfig::default())
         .expect("forks");
-    assert_ne!(fork.host_turn(None).snapshot_trait("T", None).state, "busy", "the fork does not inherit the parent's trait state");
-    assert!(fork.host_turn(None).dispatch("T", None, "GO", Value::Null).is_ok(), "the fork runs the registered program");
+    assert_ne!(fork.program_turn().snapshot_trait("T", None).state, "busy", "the fork does not inherit the parent's trait state");
+    assert!(fork.program_turn().dispatch("T", None, "GO", Value::Null).is_ok(), "the fork runs the registered program");
 }
 
 #[test]
@@ -128,9 +128,9 @@ fn exec_conc_5_control_a_dispatch_on_a_fork_leaves_the_parent_session_alone() {
     let fork = parent
         .fork_session(Arc::new(InMemoryEntityCache::new()), KernelConfig::default())
         .expect("forks");
-    fork.host_turn(None).dispatch("T", None, "GO", Value::Null).unwrap();
-    assert_eq!(fork.host_turn(None).snapshot_trait("T", None).state, "busy", "control: the fork's own dispatch moved it");
-    assert_ne!(parent.host_turn(None).snapshot_trait("T", None).state, "busy", "the parent shares no mutable state with the fork");
+    fork.program_turn().dispatch("T", None, "GO", Value::Null).unwrap();
+    assert_eq!(fork.program_turn().snapshot_trait("T", None).state, "busy", "control: the fork's own dispatch moved it");
+    assert_ne!(parent.program_turn().snapshot_trait("T", None).state, "busy", "the parent shares no mutable state with the fork");
 }
 
 fn held_schema() -> orbital_core_base::schema::types::OrbitalSchema {
@@ -548,7 +548,7 @@ fn driver_score(k: &orbital_core_runtime::embed::EmbeddedKernel) -> Option<Value
 #[test]
 fn exec_tick_a_frame_seals_every_tick_s_own_writes_before_the_cascades_that_read_them() {
     let k = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(false, json!(["set", "@entity.score", ["+", "@entity.score", 100]])), "c").unwrap();
-    k.kernel().host_turn(None).remount_traits(["Driver", "Rival"]);
+    k.kernel().program_turn().remount_traits(["Driver", "Rival"]);
     k.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     assert!(k.frame(0).unwrap().is_none());
     let frame = k.frame(1000).unwrap().expect("both ticks fire");
@@ -564,18 +564,18 @@ fn exec_tick_a_frame_seals_every_tick_s_own_writes_before_the_cascades_that_read
 fn exec_tick_a_frame_orders_two_ticks_as_the_server_role_tick_path_does() {
     let surge = json!(["set", "@entity.score", 10]);
     let frame_kernel = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge.clone()), "c").unwrap();
-    frame_kernel.kernel().host_turn(None).remount_traits(["Driver", "Rival"]);
+    frame_kernel.kernel().program_turn().remount_traits(["Driver", "Rival"]);
     frame_kernel.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     frame_kernel.frame(0).unwrap();
     frame_kernel.frame(1000).unwrap().expect("both ticks fire");
 
     let server = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge), "c").unwrap();
-    server.kernel().host_turn(None).remount_traits(["Driver", "Rival"]);
+    server.kernel().program_turn().remount_traits(["Driver", "Rival"]);
     server.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     for (trait_name, tick) in [("Rival", "surge"), ("Driver", "beat")] {
-        server.kernel().host_turn(None).dispatch_tick_unrepainted("M", trait_name, None, tick, Some("c")).unwrap();
+        server.kernel().program_turn().dispatch_tick_unrepainted("M", trait_name, None, tick, Some("c")).unwrap();
     }
-    let held = |k: &orbital_core_runtime::embed::EmbeddedKernel| k.kernel().host_turn(None).snapshot_trait("Driver", None).entity.as_object().and_then(|row| row.get("score").cloned());
+    let held = |k: &orbital_core_runtime::embed::EmbeddedKernel| k.kernel().program_turn().snapshot_trait("Driver", None).entity.as_object().and_then(|row| row.get("score").cloned());
     assert_eq!(held(&server), Some(Value::from(11.0)), "Rival's cascade sets 10, then Driver's beat adds 1");
     assert_eq!(held(&frame_kernel), held(&server));
     assert_eq!(driver_score(&frame_kernel), Some(Value::from(11.0)), "and the view record the client paints from agrees");

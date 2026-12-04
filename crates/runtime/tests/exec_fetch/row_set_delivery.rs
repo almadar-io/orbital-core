@@ -103,7 +103,7 @@ fn resolve_as(k: &RuntimeKernel, subject: &str, reference: &RowSetRef) -> orbita
 }
 
 fn list(k: &RuntimeKernel) -> EventResponse {
-    let out = k.host_turn(None).dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    let out = k.program_turn().dispatch("Tickets", None, "LIST", Value::Null).unwrap();
     EventResponse::from_process_results(&out, "Tickets", "LIST")
 }
 
@@ -149,7 +149,7 @@ fn control_the_default_delivery_still_passes_the_rows_and_no_ref() {
 fn a_deliver_ids_fetch_by_id_or_with_include_fails_instead_of_widening() {
     for extra in [json!({ "deliver": "ids", "id": "t1" }), json!({ "deliver": "ids", "include": ["owner"] })] {
         let (k, _) = seeded(RuntimeEnvironment::Server, schema(extra.clone(), "persistent"));
-        let out = k.host_turn(None).dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+        let out = k.program_turn().dispatch("Tickets", None, "LIST", Value::Null).unwrap();
         let r = EventResponse::from_process_results(&out, "Tickets", "LIST");
         assert!(r.data_refs.is_none(), "{extra}");
         assert!(r.client_effects().is_empty(), "{extra}: the failure event is not LISTED");
@@ -165,13 +165,13 @@ fn reference_of(k: &RuntimeKernel) -> RowSetRef {
 fn resolve_rows_returns_the_ids_in_order_and_the_recounted_total() {
     let (k, cache) = seeded(RuntimeEnvironment::Server, schema(json!({ "deliver": "ids" }), "persistent"));
     let reference = reference_of(&k);
-    let page = k.host_turn(None).resolve_rows(&reference).unwrap();
+    let page = k.program_turn().resolve_rows(&reference).unwrap();
     let ids: Vec<_> = page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect();
     assert_eq!(ids, vec!["t2", "t5"]);
     assert_eq!(page.total, 4);
     // a row deleted since the fetch is omitted and the total is re-counted, not subtracted
     cache.delete("Ticket", "t2").unwrap();
-    let page = k.host_turn(None).resolve_rows(&reference).unwrap();
+    let page = k.program_turn().resolve_rows(&reference).unwrap();
     let ids: Vec<_> = page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect();
     assert_eq!(ids, vec!["t5"]);
     assert_eq!(page.total, 3);
@@ -179,7 +179,7 @@ fn resolve_rows_returns_the_ids_in_order_and_the_recounted_total() {
     cache
         .write("Ticket", "t5", &v(&json!({ "id": "t5", "status": "closed", "score": 8, "owner": "u1" })))
         .unwrap();
-    let page = k.host_turn(None).resolve_rows(&reference).unwrap();
+    let page = k.program_turn().resolve_rows(&reference).unwrap();
     assert!(page.rows.is_empty());
     assert_eq!(page.total, 2);
 }
@@ -190,7 +190,7 @@ fn resolve_rows_applies_the_current_viewers_read_policy_to_a_tampered_ref() {
     let mut reference = reference_of(&k);
     // t6 is u2's row and is open: a client appends it to the window
     reference.ids.push("t6".to_string());
-    let page = k.host_turn(None).resolve_rows(&reference).unwrap();
+    let page = k.program_turn().resolve_rows(&reference).unwrap();
     let ids: Vec<_> = page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect();
     assert_eq!(ids, vec!["t2", "t5"], "u1 cannot read u2's row");
     assert_eq!(page.total, 4);
@@ -239,7 +239,7 @@ fn client_with_painted_ref() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
         total: 4,
         query: Default::default(),
     };
-    k.host_turn(None).dispatch_with_server_leg(
+    k.program_turn().dispatch_with_server_leg(
         "Main",
         "Tickets",
         None,
@@ -249,13 +249,13 @@ fn client_with_painted_ref() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
     )
     .unwrap();
     // the paint itself settles; nothing is stale yet
-    assert!(k.host_turn(None).rerender_stale().is_empty());
+    assert!(k.program_turn().rerender_stale().is_empty());
     (k, cache)
 }
 
 fn rows_changed_paints(k: &RuntimeKernel) -> Vec<(String, Json)> {
     let mut response = EventResponse::default();
-    response.fold_rerenders(&k.host_turn(None).rerender_stale());
+    response.fold_rerenders(&k.program_turn().rerender_stale());
     response
         .client_effects_by_trait
         .iter()
@@ -270,7 +270,7 @@ fn rows_changed_paints(k: &RuntimeKernel) -> Vec<(String, Json)> {
 
 fn server_says(k: &RuntimeKernel, response: Json) {
     let response: EventResponse = from_json_value(&response).expect("a response");
-    k.host_turn(None).apply_server_response(&response, &HashSet::new()).unwrap();
+    k.program_turn().apply_server_response(&response, &HashSet::new()).unwrap();
 }
 
 fn persisted(entity: &str, success: bool) -> Json {
@@ -287,7 +287,7 @@ fn a_persist_the_server_ran_for_this_dispatch_repaints_the_slot_with_the_unchang
     assert_eq!(paints[0].0, "main");
     assert_eq!(paints[0].1["entity"]["ref"]["ids"], json!(["t2", "t5"]));
     // settled: a second look finds nothing more
-    assert!(k.host_turn(None).rerender_stale().is_empty());
+    assert!(k.program_turn().rerender_stale().is_empty());
 }
 
 #[test]
@@ -343,7 +343,7 @@ fn a_slot_painted_after_the_write_is_not_marked_by_it() {
         total: 1,
         query: Default::default(),
     };
-    k.host_turn(None).dispatch_with_server_leg(
+    k.program_turn().dispatch_with_server_leg(
         "Main",
         "Tickets",
         None,
@@ -389,7 +389,7 @@ fn host_requests_with(
     }
     let mut log = Vec::new();
     let mut progress = host_kernel
-        .host_turn(None).start_dispatch("Tickets", None, "LIST", Value::Null, None, None)
+        .program_turn().start_dispatch("Tickets", None, "LIST", Value::Null, None, None)
         .unwrap();
     let outcomes = loop {
         match progress {
@@ -518,7 +518,7 @@ fn total_none_on_a_deliver_ids_fetch_carries_the_window_and_resolve_rows_skips_t
     assert_eq!(reference.total, 2, "the window size, not the count of every match");
     assert_eq!(reference.query.total, Some(RowTotalMode::None));
     cache.delete("Ticket", "t2").unwrap();
-    let page = k.host_turn(None).resolve_rows(&reference).unwrap();
+    let page = k.program_turn().resolve_rows(&reference).unwrap();
     let ids: Vec<_> = page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect();
     assert_eq!(ids, vec!["t5"]);
     assert_eq!(page.total, 1, "no re-count: the total is the resolved window");
@@ -553,7 +553,7 @@ fn unordered_queries(declares_created_at: bool) -> Vec<(Option<orbital_core_runt
         store.write("Ticket", id, &v(&json!({ "id": id, "status": status }))).unwrap();
     }
     let mut log = Vec::new();
-    let mut progress = k.host_turn(None).start_dispatch("Tickets", None, "LIST", Value::Null, None, None).unwrap();
+    let mut progress = k.program_turn().start_dispatch("Tickets", None, "LIST", Value::Null, None, None).unwrap();
     loop {
         match progress {
             Progress::Done(_) => break,

@@ -80,14 +80,14 @@ fn touch_from_an_openers_turn(opener: &Arc<RuntimeKernel>, guest: &Arc<RuntimeKe
     let start: DispatchStart = Box::new(move |_| {
         let payload: Value = from_json_value(&json!({ "key": key })).unwrap();
         let inner: DispatchStart = Box::new(move |turn| turn.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
-        let from = match guest.host_turn(None).send_guest_dispatch(ViewerDispatch::new(None, None, None, inner), calls_back) {
+        let from = match guest.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, None, inner), calls_back) {
             Ok(reply) => FromOpener::Sent(reply.wait().map_err(|e| e.to_string())),
             Err(_) => FromOpener::RunHere,
         };
         let _ = tx.send(from);
         Ok(Progress::Done(Vec::new()))
     });
-    let reply = opener.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start)).unwrap_or_else(|_| panic!("the opener's dispatch was not sent to its mailbox"));
+    let reply = opener.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, None, start)).unwrap_or_else(|_| panic!("the opener's dispatch was not sent to its mailbox"));
     reply.wait().expect("the opener's turn ended");
     rx.recv_timeout(BOUND).expect("the opener's turn handed the guest its dispatch")
 }
@@ -99,7 +99,7 @@ fn steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
 fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(guest_program()).unwrap();
-    keys.iter().map(|key| steps(&kernel.host_turn(None).dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
+    keys.iter().map(|key| steps(&kernel.program_turn().dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
 }
 
 const LOCK_PATH: [&str; 5] = ["lockPathForeignProgramHost", "lockPathForeignHeldLane", "lockPathHostEntries", "lockPathForeignSteps", "lockPathHeldLaneFallbacks"];
@@ -128,7 +128,7 @@ fn a_guest_dispatch_from_its_openers_owner_turn_is_a_message_to_the_guests_mailb
         })
         .collect();
     assert_eq!(deltas(&guest, &before), LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the opener's thread entered the guest's owners or stepped one in place");
-    assert_eq!(guest.host_turn(None).get_state("Line", Some("o1")).map(|s| s.current_state).unwrap_or_default(), "again");
+    assert_eq!(guest.program_turn().get_state("Line", Some("o1")).map(|s| s.current_state).unwrap_or_default(), "again");
     assert_eq!(ran, unserved(&["o1", "o1"]), "the guest's messages differ from the same dispatches in place");
 }
 
@@ -144,7 +144,7 @@ fn control_a_guest_that_calls_back_runs_in_its_openers_turn_and_is_sent_from_a_h
     std::thread::spawn(move || {
         let payload: Value = from_json_value(&json!({ "key": "c1" })).unwrap();
         let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Sender", None, "SEND_TOUCH", payload, None, None));
-        let _ = tx.send(program.host_turn(None).send_guest_dispatch(ViewerDispatch::new(None, None, None, start), true).map(|reply| reply.wait().map(|outcomes| steps(&outcomes)).map_err(|e| e.to_string())).ok());
+        let _ = tx.send(program.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, None, start), true).map(|reply| reply.wait().map(|outcomes| steps(&outcomes)).map_err(|e| e.to_string())).ok());
     });
     let sent = rx.recv_timeout(BOUND).expect("the host's dispatch ended").expect("a host's thread's guest dispatch was answered back");
     assert_eq!(sent.expect("the guest's dispatch succeeded"), unserved(&["c1"]).remove(0));
@@ -169,8 +169,8 @@ fn stepping_opener() -> (Arc<RuntimeKernel>, Arc<RuntimeKernel>) {
     kernel.register_schema(opener).unwrap();
     let opener = kernel.shared();
     let guest = serde_json::to_value(guest_program()).unwrap();
-    opener.host_turn(None).dispatch("Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
-    let entity = serde_json::to_value(&opener.host_turn(None).snapshot_trait("Opener", None).entity).unwrap();
+    opener.program_turn().dispatch("Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
+    let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
     let handle = entity["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {entity}")).to_string();
     let guest = opener.guest_kernel(&handle).expect("the guest is open");
     (opener, guest)
@@ -181,7 +181,7 @@ fn step_request() -> Value {
 }
 
 fn fired(opener: &RuntimeKernel) -> serde_json::Value {
-    serde_json::to_value(&opener.host_turn(None).snapshot_trait("Opener", None).entity).unwrap()["got"]["fired"].clone()
+    serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap()["got"]["fired"].clone()
 }
 
 // EXEC-CONC-0/1 (owner 2026-12-02): a guest's isolated step is a message to the guest's process, ordered with its other
@@ -193,7 +193,7 @@ fn an_isolated_step_waits_behind_a_message_of_the_stepped_process_that_is_queued
     guest.follow_schedule(schedule.clone(), "guest");
     let held = {
         let program = Arc::clone(&guest);
-        std::thread::spawn(move || program.host_turn(None).dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "first" })).unwrap()).map(|_| ()).map_err(|e| e.to_string()))
+        std::thread::spawn(move || program.program_turn().dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "first" })).unwrap()).map(|_| ()).map_err(|e| e.to_string()))
     };
     loop {
         let parked = schedule.await_parked(1);
@@ -209,7 +209,7 @@ fn an_isolated_step_waits_behind_a_message_of_the_stepped_process_that_is_queued
     }
     let stepped = {
         let opener = Arc::clone(&opener);
-        std::thread::spawn(move || opener.host_turn(None).dispatch("Opener", None, "STEP", step_request()).map(|_| ()).map_err(|e| e.to_string()))
+        std::thread::spawn(move || opener.program_turn().dispatch("Opener", None, "STEP", step_request()).map(|_| ()).map_err(|e| e.to_string()))
     };
     std::thread::sleep(Duration::from_millis(300));
     let waited = !stepped.is_finished();
@@ -229,7 +229,7 @@ fn control_an_isolated_step_with_nothing_queued_runs_at_once() {
     schedule.run_free();
     let stepped = {
         let opener = Arc::clone(&opener);
-        std::thread::spawn(move || opener.host_turn(None).dispatch("Opener", None, "STEP", step_request()).map(|_| ()).map_err(|e| e.to_string()))
+        std::thread::spawn(move || opener.program_turn().dispatch("Opener", None, "STEP", step_request()).map(|_| ()).map_err(|e| e.to_string()))
     };
     let deadline = std::time::Instant::now() + BOUND;
     while !stepped.is_finished() {
