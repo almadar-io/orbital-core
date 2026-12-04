@@ -64,6 +64,12 @@ impl ScratchKey {
         Self { id, units }
     }
 
+    /// A key on a kernel no thread has installed a unit for: every thread reads its default scratch.
+    #[cfg(test)]
+    pub(crate) fn detached(id: u64) -> Self {
+        Self { id, units: Arc::new(viewer_scope::UnitStack::default()) }
+    }
+
     /// The kernel whose frames and scratch this key reads.
     pub(super) fn kernel(&self) -> u64 {
         self.id

@@ -818,3 +818,31 @@ fn g_orb_565_a_sealed_replay_that_diverges_names_the_divergence() {
     let (out, _) = port.run_step(recorded, |port| port.sealed("ecdh/p256-ephemeral", &sealed_args("AAAA"), &mut ecdh_compute(&peer, Arc::clone(&runs))));
     assert!(out.unwrap_err().contains("the replayed step asked for"));
 }
+
+fn scoped_port() -> IoPort {
+    let scope = CallScope { session: Arc::new(|| None), scratches: crate::kernel::run_scratch::ScratchKey::detached(1) };
+    port().with_call_scope(scope)
+}
+
+fn step_key(port: &IoPort, owner: Option<(&str, &str)>) -> String {
+    let step = StepHandle::mint(Vec::new(), Reads::default(), Asker::default());
+    IoPort::stamp_step_owner(&step, owner);
+    port.view(Some(step)).host_key("list")
+}
+
+#[test]
+fn a_keyed_ask_recorded_on_one_thread_keys_alike_when_replayed_on_another() {
+    let port = scoped_port();
+    let recorded = step_key(&port, Some(("MembersDevPersonas", "")));
+    let replayed = std::thread::scope(|threads| threads.spawn(|| step_key(&port, Some(("MembersDevPersonas", "")))).join().unwrap());
+    assert_eq!(recorded, replayed);
+    assert_eq!(recorded, host_call_key(None, "MembersDevPersonas", "", "list"));
+}
+
+#[test]
+fn control_a_step_stamped_for_another_owner_keys_apart() {
+    let port = scoped_port();
+    let recorded = step_key(&port, Some(("MembersDevPersonas", "")));
+    let other = std::thread::scope(|threads| threads.spawn(|| step_key(&port, Some(("MembersInvite", "")))).join().unwrap());
+    assert_ne!(recorded, other);
+}
