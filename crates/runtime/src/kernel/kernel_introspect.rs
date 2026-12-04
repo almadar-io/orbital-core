@@ -410,7 +410,7 @@ impl super::guest_hosting::GuestHost for SelfHost {
         Ok(Vec::new())
     }
     fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<crate::resumable::DispatchOutcomes, String> {
-        self.owner()?.host_turn(None).step_self_run(trait_name, row, event, payload, tick)
+        self.owner()?.program_turn().step_self_run(trait_name, row, event, payload, tick)
     }
 }
 

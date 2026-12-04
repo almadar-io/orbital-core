@@ -668,7 +668,7 @@ mod session_end_tests {
     fn a_program_row_whose_key_holds_the_separator_is_quiet_checked_as_itself() {
         let kernel = kernel();
         let row = format!("x{SESSION_SEPARATOR}ana");
-        kernel.host_turn(None).queue_quiet_checks(vec![(ProcessKey::Program, "Keyed".to_string(), row.clone())]);
+        kernel.program_turn().queue_quiet_checks(vec![(ProcessKey::Program, "Keyed".to_string(), row.clone())]);
         assert_eq!(*kernel.scratch().settled_rows.read(), vec![("Keyed".to_string(), row)]);
     }
 
@@ -764,37 +764,37 @@ mod session_end_tests {
     fn two_keyed_traits_on_one_shared_entity_at_one_row_are_one_process() {
         let kernel = rows_kernel();
         assert!(kernel.is_keyed_row("A", "r1") && kernel.is_keyed_row("B", "r1"), "control: both traits are keyed");
-        assert_eq!(kernel.host_turn(None).row_process("A", "r1"), kernel.host_turn(None).row_process("B", "r1"));
-        assert_eq!(kernel.host_turn(None).row_process("A", "r1"), Some(ProcessKey::row("Doc", "r1")));
+        assert_eq!(kernel.program_turn().row_process("A", "r1"), kernel.program_turn().row_process("B", "r1"));
+        assert_eq!(kernel.program_turn().row_process("A", "r1"), Some(ProcessKey::row("Doc", "r1")));
     }
 
     #[test]
     fn control_two_keyed_traits_on_a_plain_entity_at_one_row_are_two_processes() {
         let kernel = rows_kernel();
-        assert_ne!(kernel.host_turn(None).row_process("C", "r1"), kernel.host_turn(None).row_process("D", "r1"));
-        assert_ne!(kernel.host_turn(None).row_process("A", "r1"), kernel.host_turn(None).row_process("A", "r2"), "control: one trait's two rows are two processes");
+        assert_ne!(kernel.program_turn().row_process("C", "r1"), kernel.program_turn().row_process("D", "r1"));
+        assert_ne!(kernel.program_turn().row_process("A", "r1"), kernel.program_turn().row_process("A", "r2"), "control: one trait's two rows are two processes");
     }
 
     #[test]
     fn a_keyed_rows_exit_drops_its_record_with_its_asks() {
         let kernel = rows_kernel();
-        let process = kernel.host_turn(None).row_process("C", "r1").expect("a process");
+        let process = kernel.program_turn().row_process("C", "r1").expect("a process");
         kernel.records.write_key(&process, |record| {
             record.postponed.entry(("C".to_string(), "r1".to_string())).or_default();
         });
         assert!(kernel.records.holds(process.key_ref()), "control: the row has a record");
-        let _ = kernel.host_turn(None).drop_keyed_row("C", "r1");
+        let _ = kernel.program_turn().drop_keyed_row("C", "r1");
         assert!(!kernel.records.holds(process.key_ref()), "the dropped row's record is still held");
     }
 
     #[test]
     fn control_a_keyed_rows_exit_leaves_its_neighbours_record() {
         let kernel = rows_kernel();
-        let other = kernel.host_turn(None).row_process("C", "r2").expect("a process");
+        let other = kernel.program_turn().row_process("C", "r2").expect("a process");
         kernel.records.write_key(&other, |record| {
             record.postponed.entry(("C".to_string(), "r2".to_string())).or_default();
         });
-        let _ = kernel.host_turn(None).drop_keyed_row("C", "r1");
+        let _ = kernel.program_turn().drop_keyed_row("C", "r1");
         assert!(kernel.records.holds(other.key_ref()));
     }
 
@@ -805,9 +805,9 @@ mod session_end_tests {
     #[test]
     fn a_keyed_row_is_gone_unless_this_sessions_record_or_the_rows_own_holds_it() {
         let kernel = rows_kernel();
-        assert!(kernel.host_turn(None).keyed_row_gone("C", "r1"), "control: nothing holds it");
+        assert!(kernel.program_turn().keyed_row_gone("C", "r1"), "control: nothing holds it");
         made(&kernel.program_turn(), "C", "r1");
-        assert!(!kernel.host_turn(None).keyed_row_gone("C", "r1"), "the keyed row's own record holds it");
+        assert!(!kernel.program_turn().keyed_row_gone("C", "r1"), "the keyed row's own record holds it");
         assert_eq!(kernel.records.state_in(KeyRef::Row("C", "r1"), "C", "r1").map(|state| state.current_state), Some("idle".to_string()));
         {
             let turn = kernel.host_turn(Some("ana"));
@@ -838,7 +838,7 @@ mod session_end_tests {
         for row in ["r1", "r2"] {
             kernel.records.rearm_deadline(&SessionKey::Program, "Keyed", "expire", (row.to_string(), row.to_string()), Some(10.0));
         }
-        let _ = kernel.host_turn(None).drop_keyed_row("Keyed", "r1");
+        let _ = kernel.program_turn().drop_keyed_row("Keyed", "r1");
         assert_eq!(kernel.records.armed_rows(), 1, "the dropped row is still armed");
     }
 
@@ -848,7 +848,7 @@ mod session_end_tests {
         for row in ["r1", "r2"] {
             kernel.records.rearm_deadline(&SessionKey::Program, "Keyed", "expire", (row.to_string(), row.to_string()), Some(10.0));
         }
-        let _ = kernel.host_turn(None).drop_keyed_row("Keyed", "r3");
+        let _ = kernel.program_turn().drop_keyed_row("Keyed", "r3");
         assert_eq!(kernel.records.armed_rows(), 2);
     }
 
@@ -896,7 +896,7 @@ mod session_end_tests {
     }
 
     fn step_noop(kernel: &RuntimeKernel, trait_name: &str, key: &str) {
-        kernel.host_turn(None).process_event(trait_name, Some(key), "NOOP", orbital_core_base::value::Value::Null).expect("the instance steps");
+        kernel.program_turn().process_event(trait_name, Some(key), "NOOP", orbital_core_base::value::Value::Null).expect("the instance steps");
     }
 
     #[test]
@@ -905,7 +905,7 @@ mod session_end_tests {
         kernel.open_store_ask_frame("store-1", "Driver");
         step_noop(&kernel, "Bystander", "store-1");
         assert!(kernel.records.holds_state(KeyRef::Frame("store-1"), "Bystander", "store-1"), "control: the instance was created in the frame's record");
-        kernel.host_turn(None).end_store_frame("store-1");
+        kernel.program_turn().end_store_frame("store-1");
         assert!(!held_anywhere(&kernel, "Bystander", "store-1"), "an instance created under the frame key outlived the frame");
     }
 
@@ -914,7 +914,7 @@ mod session_end_tests {
         let kernel = frame_kernel();
         kernel.open_store_ask_frame("store-1", "Driver");
         step_noop(&kernel, "Bystander", "other");
-        kernel.host_turn(None).end_store_frame("store-1");
+        kernel.program_turn().end_store_frame("store-1");
         assert!(held_anywhere(&kernel, "Bystander", "other"));
     }
 
@@ -925,7 +925,7 @@ mod session_end_tests {
         instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
         assert!(kernel.is_store_ask_frame("store-1") && !kernel.is_retired_store_ask("store-1"));
         assert!(held_anywhere(&kernel, "Driver", "store-1"));
-        kernel.host_turn(None).end_store_frame("store-1");
+        kernel.program_turn().end_store_frame("store-1");
         assert!(!kernel.is_store_ask_frame("store-1"));
     }
 
@@ -941,12 +941,12 @@ mod session_end_tests {
             seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let routes = ask.routes.clone();
-        kernel.records.note_deferred(&kernel.host_turn(None).row_process("Driver", "store-1").expect("the frame"), "Driver".to_string(), "store-1".to_string(), || ask, "k1", &routes);
-        kernel.host_turn(None).end_store_frame("store-1");
+        kernel.records.note_deferred(&kernel.program_turn().row_process("Driver", "store-1").expect("the frame"), "Driver".to_string(), "store-1".to_string(), || ask, "k1", &routes);
+        kernel.program_turn().end_store_frame("store-1");
         assert!(kernel.is_retired_store_ask("store-1"), "the frame ended with a deferred ask open and is not retired");
         assert!(held_anywhere(&kernel, "Driver", "store-1"), "an instance waiting on the host went with the exit");
-        kernel.host_turn(None).end_asks_of_row_key("Driver", "store-1", "k1");
-        assert!(kernel.host_turn(None).drop_settled_rows(&[], &VecDeque::new(), RUNTIME_SINGLETON).is_ok(), "the drop of the settled frame row failed");
+        kernel.program_turn().end_asks_of_row_key("Driver", "store-1", "k1");
+        assert!(kernel.program_turn().drop_settled_rows(&[], &VecDeque::new(), RUNTIME_SINGLETON).is_ok(), "the drop of the settled frame row failed");
         assert!(!held_anywhere(&kernel, "Driver", "store-1"));
         assert_eq!(kernel.records.frame_counts(), (0, 0), "the frame's record outlived its last ask");
         assert!(kernel.pending_asks().is_empty());

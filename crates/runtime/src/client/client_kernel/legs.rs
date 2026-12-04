@@ -28,7 +28,7 @@ impl Undo {
     /// Undo the dispatch's local work; what that repainted, for the host to paint: the states restored and, for a
     /// dropped prediction, the frames written back. The bound traits it left stale are the caller's to repaint.
     fn run(&self, client: &ClientKernel) -> EventResponse {
-        let turn = client.embedded.kernel().host_turn(None);
+        let turn = client.embedded.kernel().program_turn();
         let mut undone = EventResponse { success: false, ..Default::default() };
         match self {
             Undo::Prediction(layer) => {
@@ -288,7 +288,7 @@ impl Legs {
         client_id: Option<String>,
         answer: Answer,
     ) -> Option<Step> {
-        let turn = client.embedded.kernel().host_turn(None);
+        let turn = client.embedded.kernel().program_turn();
         let refusal = if owned { self.refusal.clone() } else { Refusal::Fold };
         let answer = match answer {
             Ok(answer) => answer,
@@ -365,7 +365,7 @@ impl Legs {
             }
         }
         if rerender {
-            let turn = client.embedded.kernel().host_turn(None);
+            let turn = client.embedded.kernel().program_turn();
             addition.get_or_insert_with(|| EventResponse { success: true, ..Default::default() }).fold_rerenders(&turn.rerender_stale());
         }
         if let Some(addition) = addition {

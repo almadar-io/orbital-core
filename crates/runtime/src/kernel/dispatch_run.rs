@@ -297,7 +297,7 @@ impl RuntimeKernel {
     /// unit is a kernel process): the program's mailbox orders it among the program's work, the kernel runs it, and its
     /// verdict comes back on the reply. On the calling-thread scheduler the caller runs what is runnable before it returns.
     pub fn post_envelope(&self, envelope: Envelope) -> EnvelopeReply {
-        self.host_turn(None).post_envelope(envelope)
+        self.program_turn().post_envelope(envelope)
     }
 }
 

@@ -71,6 +71,13 @@ pub struct GuestSession {
     served: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
+fn guest_turn<'k>(kernel: &'k RuntimeKernel, session: &GuestSession) -> crate::kernel::Turn<'k> {
+    match session.opener_session.as_deref() {
+        Some(opener) => kernel.host_turn(Some(opener)),
+        None => kernel.program_turn(),
+    }
+}
+
 /// The kernel a browser host embeds (`EmbeddedKernel::new`), opened as a guest, and the topology of the host it posts to.
 #[derive(Clone)]
 pub(crate) struct ClientGuest {
@@ -454,9 +461,12 @@ pub(crate) fn run_session(
             );
             continue;
         }
-        let progress = session
-            .kernel
-            .host_turn(None)
+        let kernel = &session.kernel;
+        let turn = match session.opener_session.as_deref() {
+            Some(opener) => kernel.host_turn(Some(opener)),
+            None => kernel.program_turn(),
+        };
+        let progress = turn
             .start_dispatch(trait_name, row, event, payload.clone(), None, None)
             .map_err(|e| io(format!("program/dispatch: {e}")))?;
         let ran = crate::resumable::drive_concurrent(&session.kernel, progress, answer)
@@ -1727,9 +1737,8 @@ impl RuntimeKernel {
                     _ => return Err(failure(format!("program/dispatch: a client-role guest's address is `Trait.EVENT`, not '{}'", address.as_str()))),
                 };
                 let orbital = embedded.owning_orbital(&trait_name).map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                let seed_row = kernel.host_turn(None).snapshot_trait(&trait_name, None).entity;
-                let dispatch = kernel
-                    .host_turn(None)
+                let seed_row = guest_turn(kernel, session).snapshot_trait(&trait_name, None).entity;
+                let dispatch = guest_turn(kernel, session)
                     .dispatch_with_server_leg(&orbital, &trait_name, None, &event, payload, Some(embedded.client_id()))
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?;
                 let ran = dispatch.outcomes.clone();
@@ -1746,10 +1755,10 @@ impl RuntimeKernel {
             _ => return Err(failure("program/dispatch: a client-role guest's address is `Trait.EVENT`, or \"\" for a mount")),
         };
         if let Value::Object(fields) = &mut answer {
-            fields.insert("states".into(), client_states(&kernel.host_turn(None)));
+            fields.insert("states".into(), client_states(&guest_turn(kernel, session)));
             fields.insert("legs".into(), Value::array(legs));
             fields.insert("awaiting".into(), Value::array(awaiting));
-            fields.insert("awaitingInit".into(), kernel.host_turn(None).awaiting_init_value());
+            fields.insert("awaitingInit".into(), guest_turn(kernel, session).awaiting_init_value());
         }
         Ok(answer)
     }
@@ -1847,7 +1856,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let now = (*self.scratch().dispatch_now.read())?;
-        Some(guest.host_turn(None).hold_stamp(now))
+        Some(guest.turn_here().hold_stamp(now))
     }
 
     pub(super) fn open_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
@@ -2118,7 +2127,7 @@ impl crate::kernel::Turn<'_> {
                 mounts: routed,
                 embedded,
                 access,
-            } = routed_mounts(&guest.host_turn(None), route.as_deref(), "program/open")?;
+            } = routed_mounts(&guest.program_turn(), route.as_deref(), "program/open")?;
             let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
             if !split {
                 for seed in routed {
@@ -2133,7 +2142,7 @@ impl crate::kernel::Turn<'_> {
             };
             let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let outcomes = if mount {
-                mount_seeds(&guest.host_turn(None), host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
+                mount_seeds(&guest.turn_here(), host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
             } else {
                 Vec::new()
             };
@@ -2304,7 +2313,7 @@ impl crate::kernel::Turn<'_> {
             Some(_) => return Err(invalid("program/open: `drawSeed` is non-empty text".to_string())),
         }
         let mut seeds = embedded.boot_mounts(ProtocolSide::Client);
-        let RoutedPage { route: resolved, mounts: routed, embedded: embeds, access } = routed_mounts(&kernel.host_turn(None), route.as_deref(), "program/open")?;
+        let RoutedPage { route: resolved, mounts: routed, embedded: embeds, access } = routed_mounts(&kernel.program_turn(), route.as_deref(), "program/open")?;
         let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
         for seed in routed {
             if !seeds.iter().any(|held| held.r#trait == seed.r#trait) {
@@ -2368,7 +2377,7 @@ impl crate::kernel::Turn<'_> {
                 })
                 .collect::<Vec<_>>();
             fields.insert("role".into(), Value::string("client"));
-            fields.insert("states".into(), client_states(&kernel.host_turn(None)));
+            fields.insert("states".into(), client_states(&kernel.program_turn()));
             fields.insert("seeds".into(), Value::array(seeds));
             fields.insert("route".into(), resolved.map_or(Value::Null, Value::string));
             fields.insert("framesProtocol".into(), Value::Int(i64::from(crate::kernel::FRAMES_PROTOCOL_LOG)));
@@ -2443,7 +2452,7 @@ impl crate::kernel::Turn<'_> {
         if remount {
             // A remount enters the page afresh: each of its mounted traits starts again from its initial state with no
             // frame, so its lifecycle event is the one it handles there.
-            let traits = guest.host_turn(None)
+            let traits = guest.program_turn()
                 .page_circuit(None, Some(route.as_str()))
                 .map_err(|e| failure(format!("program/navigate: {e}")))?
                 .traits;
@@ -2462,7 +2471,7 @@ impl crate::kernel::Turn<'_> {
                             .map(|s| s.name.clone())
                     });
                 if let Some(state) = initial {
-                    guest.host_turn(None).restore_trait(
+                    guest.program_turn().restore_trait(
                         name,
                         None,
                         super::TraitSnapshot {
@@ -2478,7 +2487,7 @@ impl crate::kernel::Turn<'_> {
             mounts: routed,
             embedded,
             access,
-        } = routed_mounts(&guest.host_turn(None), Some(route.as_str()), "program/navigate")?;
+        } = routed_mounts(&guest.program_turn(), Some(route.as_str()), "program/navigate")?;
         if matches!(
             access,
             super::page_circuit::PageAccessVerdict::Denied { .. }
@@ -2510,7 +2519,7 @@ impl crate::kernel::Turn<'_> {
         };
         let _stamp = self.stamp_guest(guest, session.host.is_some());
         let outcomes = if mount {
-            mount_seeds(&guest.host_turn(None), session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
+            mount_seeds(&guest.turn_here(), session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
         } else {
             Vec::new()
         };
@@ -2706,7 +2715,7 @@ impl crate::kernel::Turn<'_> {
         let (targets, event): (Vec<String>, &str) = match parts.as_slice() {
             [_, trait_name, event] | [trait_name, event] => (vec![trait_name.to_string()], *event),
             // A bare event goes to every guest trait whose current state handles it, as a bridged event did.
-            [event] => (guest.host_turn(None).traits_handling(event), *event),
+            [event] => (guest.program_turn().traits_handling(event), *event),
             _ => {
                 return Err(failure(format!(
                     "program/dispatch: '{}' is not `Orbital.Trait.EVENT`, `Trait.EVENT` or `EVENT`",
@@ -2744,7 +2753,7 @@ impl crate::kernel::Turn<'_> {
                 let parts: Vec<&str> = address.as_str().split('.').collect();
                 let (targets, event): (Vec<String>, &str) = match parts.as_slice() {
                     [_, trait_name, event] | [trait_name, event] => (vec![trait_name.to_string()], *event),
-                    [event] => (session.kernel.host_turn(None).traits_handling(event), *event),
+                    [event] => (session.kernel.program_turn().traits_handling(event), *event),
                     _ => return Err(failure(format!("program/dispatch: '{}' is not `Orbital.Trait.EVENT`, `Trait.EVENT` or `EVENT`", address.as_str()))),
                 };
                 let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
@@ -2914,7 +2923,10 @@ impl crate::kernel::Turn<'_> {
             }
             _ => None,
         };
-        let admitting = guest.host_turn(None);
+        let admitting = match viewer.as_deref() {
+            Some(client) => guest.host_turn(Some(client)),
+            None => guest.program_turn(),
+        };
         let _admitted = match &request {
             Some(request) => Some(admit_guest_request(&admitting, request)?),
             None => None,
@@ -3009,7 +3021,12 @@ impl crate::kernel::Turn<'_> {
                 .into_iter()
                 .map(|row| Value::string(row.entity_id.unwrap_or_default()))
                 .collect::<Vec<_>>();
-            let done = ticked(guest.host_turn(None).start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
+            let done = ticked(
+                match viewer.as_deref() {
+                    Some(client) => guest.host_turn(Some(client)),
+                    None => guest.program_turn(),
+                }
+                .start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -3033,7 +3050,12 @@ impl crate::kernel::Turn<'_> {
                         Some(armed) => guest.enter_session(armed),
                         None => guest.enter_program_session(),
                     };
-                    ticked(guest.host_turn(None).start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
+                    ticked(
+                        match &armed {
+                            Some(armed) => guest.host_turn(Some(armed)),
+                            None => guest.program_turn(),
+                        }
+                        .start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));
@@ -3089,7 +3111,7 @@ impl crate::kernel::Turn<'_> {
     /// page its route mount opened (EXEC-DIST-15).
     pub(super) fn mounted_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
         let guest = self.guest(handle, "program/self")?.kernel;
-        guest.host_turn(None).mounted_tree().map_err(AgentPortFailure::plain)
+        guest.program_turn().mounted_tree().map_err(AgentPortFailure::plain)
     }
 
     /// `program/self { guest }`: the program the guest was opened from, as its kernel registered it, so an opener reads
@@ -3148,7 +3170,11 @@ impl crate::kernel::Turn<'_> {
         )?;
         let mut answer = {
             let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
-            guest.host_turn(None).with_runtime_reads(reflection, &own)?
+            match viewer.as_deref() {
+                Some(name) => guest.host_turn(Some(name)),
+                None => guest.program_turn(),
+            }
+            .with_runtime_reads(reflection, &own)?
         };
         if let Some(asked) = environment {
             answer = self.with_guest_environment(answer, &session, &asked)?;

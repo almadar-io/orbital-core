@@ -1567,15 +1567,15 @@ mod dispatch_context_tests {
         let (program, _) = asking_page();
         let scheduler = program.owner_kernel();
         let _announcing = Announcing::enter(&program.records, crate::kernel::dispatch_scope::table_key(None));
-        assert!(scheduler.host_turn(None).mount_announcing(), "a scheduler kernel running the announce did not see it announcing");
+        assert!(scheduler.program_turn().mount_announcing(), "a scheduler kernel running the announce did not see it announcing");
     }
 
     #[test]
     fn w14_control_no_mount_announcing_holds_nothing_back() {
         let (program, _) = asking_page();
         let scheduler = program.owner_kernel();
-        assert!(!scheduler.host_turn(None).mount_announcing());
-        assert!(!program.host_turn(None).mount_announcing());
+        assert!(!scheduler.program_turn().mount_announcing());
+        assert!(!program.program_turn().mount_announcing());
     }
 
     /// A page trait whose `GO` asks its host (an unkeyed call the step parks on) and then moves to `asked`.
@@ -1739,14 +1739,14 @@ mod dispatch_context_tests {
     /// `pulse` started in the program session, parked on its ask.
     fn parked_pulse(kernel: &RuntimeKernel) -> Parked {
         let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
-        match kernel.host_turn(None).start_tick_rows("Beat", "pulse", &[(singleton.clone(), singleton)]).unwrap() {
+        match kernel.program_turn().start_tick_rows("Beat", "pulse", &[(singleton.clone(), singleton)]).unwrap() {
             Progress::Await { continuation, requests } => (continuation, requests),
             Progress::Done(_) => panic!("pulse parks on its ask"),
         }
     }
 
     fn program_beat_n(kernel: &RuntimeKernel) -> Option<f64> {
-        kernel.host_turn(None).step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
+        kernel.program_turn().step_entity_view("Beat", crate::process_result::RUNTIME_SINGLETON).get_path("n").and_then(Value::as_number)
     }
 
     /// A viewerless tick and the seed it begins step the unit's own context, whichever session the thread that drives

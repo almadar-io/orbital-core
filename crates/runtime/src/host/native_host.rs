@@ -451,7 +451,7 @@ pub(crate) mod tests {
         assert_eq!(moved_to(&outcome), Some(Value::string("done")));
         assert!(outcome.get("text").is_none(), "the result arrives once, with no text copy");
         let Some(live) = session.0.as_ref() else { unreachable!() };
-        assert_eq!(live.kernel.host_turn(None).get_state("Work", None).map(|state| state.current_state), Some("done".to_string()), "the session kept the move");
+        assert_eq!(live.kernel.program_turn().get_state("Work", None).map(|state| state.current_state), Some("done".to_string()), "the session kept the move");
     }
 
     #[test]

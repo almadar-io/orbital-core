@@ -958,6 +958,12 @@ pub fn plan_write(
         return Ok(Planned { data: data.clone(), derived_row: None });
     };
     admit_write(policies, entity, op, actor).map_err(Denied::Access)?;
+    let seeding = actor.seed_writer && matches!(op, PersistOperation::Create | PersistOperation::Upsert);
+    if !actor.program_step && !seeding && !policies.states(op) {
+        return Err(Denied::Access(AccessDenied(format!(
+            "@{op:?} denied: `{entity}` states no @{op:?} rule, so no viewer makes this write (deny by default)"
+        ))));
+    }
     let prepared = prepare_new_row(policies, op, data, ctx.now_millis(), Blank::Null);
     let (data, derived_row) = if policies.derived_fields.is_empty() {
         (prepared, None)
@@ -1072,6 +1078,9 @@ pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: Re
         return ReadScope::Refused(format!(
             "{entity} declares `@read server`, so only a server trait reads it; this step runs in the client"
         ));
+    }
+    if !site.program_step && !policies.states(PersistOperation::Read) {
+        return ReadScope::Refused(format!("{entity} states no @read rule, so no viewer reads it (deny by default)"));
     }
     match policies.read.as_ref() {
         Some(policy) if !site.program_step => ReadScope::Scoped(policy.clone()),
@@ -1301,6 +1310,62 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("rejected this row"));
         assert_eq!(err, AccessDenied(err.to_string()));
+    }
+
+    fn undeclared() -> EntityAccessPolicies {
+        EntityAccessPolicies { persistent: true, ..EntityAccessPolicies::default() }
+    }
+
+    fn plan(policies: &EntityAccessPolicies, op: PersistOperation, existing: Existing<'_>, program_step: bool) -> Result<Planned, Denied> {
+        let ctx = BindingContextBuilder::new().build();
+        let actor = WriteActor { program_step, ..WriteActor::default() };
+        plan_write(Some(policies), "Note", op, &row("n1", "member-1"), existing, actor, WriteMode::Apply, &ctx)
+    }
+
+    #[test]
+    fn a_viewers_write_to_a_persistent_entity_that_states_nothing_for_it_is_refused() {
+        let existing = row("n1", "member-1");
+        for (op, row) in [
+            (PersistOperation::Create, Existing::Absent),
+            (PersistOperation::Update, Existing::Check(&existing)),
+            (PersistOperation::Delete, Existing::Check(&existing)),
+        ] {
+            let refused = plan(&undeclared(), op, row, false);
+            assert!(matches!(&refused, Err(Denied::Access(denied)) if denied.0.contains("states no")), "{op:?}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_viewers_read_of_a_persistent_entity_that_states_nothing_for_it_is_refused() {
+        assert!(matches!(read_gate(Some(&undeclared()), "Note", ReadSite::VIEWER), ReadScope::Refused(_)));
+    }
+
+    #[test]
+    fn control_a_program_step_is_not_held_to_an_undeclared_operation() {
+        let existing = row("n1", "member-1");
+        assert!(plan(&undeclared(), PersistOperation::Create, Existing::Absent, true).is_ok());
+        assert!(plan(&undeclared(), PersistOperation::Update, Existing::Check(&existing), true).is_ok());
+        assert!(plan(&undeclared(), PersistOperation::Delete, Existing::Check(&existing), true).is_ok());
+        assert_eq!(read_gate(Some(&undeclared()), "Note", ReadSite { program_step: true, client_step: false }), ReadScope::Unscoped);
+    }
+
+    #[test]
+    fn control_a_waiver_anyone_or_runtime_entity_states_the_operation_open() {
+        let waived = EntityAccessPolicies { read_waived: true, create_waived: true, ..undeclared() };
+        assert!(plan(&waived, PersistOperation::Create, Existing::Absent, false).is_ok());
+        assert_eq!(read_gate(Some(&waived), "Note", ReadSite::VIEWER), ReadScope::Unscoped);
+        let anyone = EntityAccessPolicies { create_anyone: true, ..undeclared() };
+        assert!(plan(&anyone, PersistOperation::Create, Existing::Absent, false).is_ok());
+        let runtime = EntityAccessPolicies::default();
+        assert!(plan(&runtime, PersistOperation::Create, Existing::Absent, false).is_ok());
+        assert_eq!(read_gate(Some(&runtime), "Note", ReadSite::VIEWER), ReadScope::Unscoped);
+    }
+
+    #[test]
+    fn edge_the_seed_writer_creates_where_the_entity_states_nothing() {
+        let ctx = BindingContextBuilder::new().build();
+        let actor = WriteActor { seed_writer: true, ..WriteActor::default() };
+        assert!(plan_write(Some(&undeclared()), "Note", PersistOperation::Create, &row("n1", "m"), Existing::Absent, actor, WriteMode::Apply, &ctx).is_ok());
     }
 }
 

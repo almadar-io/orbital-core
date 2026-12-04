@@ -617,8 +617,12 @@ pub fn replay_dispatch(
     trait_name: &str,
     event: &str,
     payload: Value,
+    session: Option<&str>,
 ) -> Result<DispatchOutcomes, String> {
-    let turn = kernel.host_turn(None);
+    let turn = match session {
+        Some(session) => kernel.host_turn(Some(session)),
+        None => kernel.program_turn(),
+    };
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
     let dispatched = turn
         .start_dispatch(trait_name, None, event, payload, None, None)
@@ -773,7 +777,7 @@ fn play_step(
     step: &serde_json::Value,
     live: bool,
     keep_states: bool,
-    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>) -> Result<DispatchOutcomes, String>,
+    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
     partial: &mut Vec<StepOutcome>,
 ) -> Result<StepResult, String> {
     let field = |key: &str| {
@@ -804,7 +808,10 @@ fn play_step(
         _ => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in")),
     };
     let in_session = session.is_some();
-    let turn = kernel.host_turn(None);
+    let turn = match step["session"].as_str() {
+        Some(session) => kernel.host_turn(Some(session)),
+        None => kernel.program_turn(),
+    };
     let identity = match &step["identity"] {
         serde_json::Value::Null => None,
         user @ serde_json::Value::Object(_) => Some(to_value(user)?),
@@ -883,7 +890,7 @@ fn play_step(
     let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
     let outcomes = match refused {
         Some(refusal) => Err(refusal),
-        None => dispatch(trait_name, event, payload, settle_ms),
+        None => dispatch(trait_name, event, payload, settle_ms, step["session"].as_str()),
     };
     let unused = answers.unused();
     answers.hold(ScriptedAnswers::default());
@@ -986,10 +993,10 @@ pub fn play_steps(
     steps: &[serde_json::Value],
     live: bool,
     keep_states: bool,
-    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>) -> Result<DispatchOutcomes, String>,
+    dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
 ) -> Result<StepReport, StepRefusal> {
     kernel.set_record_entity_after(true);
-    let known = kernel.host_turn(None).trait_snapshot(None);
+    let known = kernel.program_turn().trait_snapshot(None);
     let mut reports = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let mut partial: Vec<StepOutcome> = Vec::new();
@@ -1025,7 +1032,7 @@ pub fn play_steps(
         }
     }
     let dispatch_modes = kernel
-        .host_turn(None)
+        .program_turn()
         .trait_snapshot(None)
         .into_iter()
         .map(|(name, (_, mode))| (name, mode))
@@ -1101,7 +1108,7 @@ mod tests {
             &steps,
             false,
             true,
-            &mut |t, e, p, _| replay_dispatch(&kernel, &credentials, &answers, t, e, p),
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s),
         )
         .map(|report| serde_json::to_value(report).unwrap())
     }
@@ -1638,7 +1645,7 @@ mod tests {
         kernel.register_schema(schema).unwrap();
         let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
         play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, keep_states,
-            &mut |t, e, p, _| replay_dispatch(&kernel, &credentials, &answers, t, e, p))
+            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s))
         .expect("the steps play")
     }
 
@@ -1693,11 +1700,11 @@ mod tests {
             steps.as_array().unwrap(),
             false,
             true,
-            &mut |t, e, p, _| {
+            &mut |t, e, p, _, s| {
                 if serde_json::to_value(&p).unwrap()["key"] == "i" {
                     Err("Payload validation failed for event 'KEY': key (wrong-type)".to_string())
                 } else {
-                    replay_dispatch(&kernel, &credentials, &answers, t, e, p)
+                    replay_dispatch(&kernel, &credentials, &answers, t, e, p, s)
                 }
             },
         )

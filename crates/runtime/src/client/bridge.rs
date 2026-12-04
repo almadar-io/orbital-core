@@ -590,7 +590,7 @@ impl KernelBridge {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.kernel.host_turn(None);
+        let turn = self.kernel.program_turn();
         let candidates = self.orbital_traits(orbital);
         let handlers = turn.discover_handlers(&candidates, entity_id, event);
         let held = turn.held_states(&candidates, entity_id);
@@ -598,8 +598,8 @@ impl KernelBridge {
             Vec::new()
         } else {
             self.run(
-                || self.kernel.host_turn(None).start_dispatch_each(&handlers, entity_id, event, payload.clone(), None, None),
-                || self.kernel.host_turn(None).dispatch_each(&handlers, entity_id, event, payload.clone()),
+                || self.kernel.program_turn().start_dispatch_each(&handlers, entity_id, event, payload.clone(), None, None),
+                || self.kernel.program_turn().dispatch_each(&handlers, entity_id, event, payload.clone()),
             )?
         };
         Ok(EventResponse::from_discovery(&outcomes, &handlers, event, held))
@@ -608,7 +608,7 @@ impl KernelBridge {
 
 impl ServerBridge for KernelBridge {
     fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, BridgeError> {
-        let turn = self.kernel.host_turn(None);
+        let turn = self.kernel.program_turn();
         turn.resolve_rows(reference).map_err(BridgeError::Server)
     }
 
@@ -619,7 +619,7 @@ impl ServerBridge for KernelBridge {
         orbital: &str,
         request: &EventRequest,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.kernel.host_turn(None);
+        let turn = self.kernel.program_turn();
         let Some(seeds) = request.mount.as_ref().filter(|seeds| !seeds.is_empty() || request.route.is_some()) else {
             return self.send_event_with_options(
                 orbital,
@@ -632,8 +632,8 @@ impl ServerBridge for KernelBridge {
         let entity_id = request.entity_id.as_deref();
         let payload = request.payload.clone().unwrap_or(Value::Null);
         let outcomes = self.run(
-            || self.kernel.host_turn(None).start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
-            || self.kernel.host_turn(None).dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
+            || self.kernel.program_turn().start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
+            || self.kernel.program_turn().dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
         )?;
         let (seed_trait, seed_event) = seeds.first().map(|seed| (seed.r#trait.as_str(), seed.event.as_str())).unwrap_or(("", request.event.as_str()));
         let mut response = EventResponse::from_process_results(&outcomes, seed_trait, seed_event);
@@ -649,7 +649,7 @@ impl ServerBridge for KernelBridge {
         trait_name: Option<&str>,
         payload: Value,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.kernel.host_turn(None);
+        let turn = self.kernel.program_turn();
         let Some(trait_name) = trait_name.map(str::to_string) else {
             return self.send_discovered_event(orbital, event, entity_id, payload);
         };
@@ -657,8 +657,8 @@ impl ServerBridge for KernelBridge {
         // this event (and any it emits) — so a button's CREATE reaches the modal trait
         // that listens for it. `dispatch` is the canonical fan-out in orbital-core.
         let outcomes = self.run(
-            || self.kernel.host_turn(None).start_dispatch(&trait_name, entity_id, event, payload.clone(), None, None),
-            || self.kernel.host_turn(None).dispatch(&trait_name, entity_id, event, payload.clone()),
+            || self.kernel.program_turn().start_dispatch(&trait_name, entity_id, event, payload.clone(), None, None),
+            || self.kernel.program_turn().dispatch(&trait_name, entity_id, event, payload.clone()),
         )?;
         let response = turn.response_for(&outcomes, &trait_name, event);
         tracing::debug!(
@@ -681,7 +681,7 @@ impl ServerBridge for KernelBridge {
         from: &str,
         entity: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> Result<(), BridgeError> {
-        let turn = self.kernel.host_turn(None);
+        let turn = self.kernel.program_turn();
         let snapshot = crate::step_replay::seeded_snapshot(
             turn.snapshot_trait(trait_name, None),
             Some(from),
@@ -700,7 +700,7 @@ impl ServerBridge for KernelBridge {
         tick_name: &str,
         entity_id: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.kernel.host_turn(None);
+        let turn = self.kernel.program_turn();
         let result = turn
             .process_tick(trait_name, entity_id, tick_name)
             .map_err(|e| BridgeError::Server(e.to_string()))?;
@@ -757,7 +757,7 @@ mod tests {
 
     fn read(b: &KernelBridge) -> (String, String) {
         let response = b.send_event_with_options("Main", "READ", None, Some("Read"), Value::Null).unwrap();
-        (b.kernel.host_turn(None).held_states(&["Read".to_string()], None)["Read"].clone(), format!("{response:?}"))
+        (b.kernel.program_turn().held_states(&["Read".to_string()], None)["Read"].clone(), format!("{response:?}"))
     }
 
     #[test]

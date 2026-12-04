@@ -847,7 +847,7 @@ impl DispatchScope {
             let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
             return Arc::new(Requester { client_id: self.requester.client_id.clone(), lineage: self.requester.lineage.clone(), store_frame: None, context });
         };
-        let asked = kernel.host_turn(None).ask_context(key);
+        let asked = match session.as_deref() { Some(stepped) => kernel.host_turn(Some(stepped)), None => kernel.program_turn() }.ask_context(key);
         let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
         let detached = session.is_none() && asker.is_none() && self.requester.lineage.is_none();
         let context = asked.stepping_as(session.clone(), asker.clone(), detached);
@@ -1545,7 +1545,7 @@ impl KernelCompletionSink {
         let _ticket = ticket;
         // It resumes in the context of the run that made the ask (EXEC-FIELD-3): its session, asker, who it steps as,
         // whether it was a program step, on the seam, or detached, whoever the session is signed in as now.
-        let turn = kernel.host_turn(None);
+        let turn = kernel.requester_turn(&requester);
         let _context = turn.enter_context(&requester.context);
         let scope = self.scope(requester.clone());
         // Run as its owner's mailbox message, the route is driven on that owner's turns and parks on the calls it waits on
@@ -1993,9 +1993,9 @@ mod tests {
         at_row.entity_id = "row-7".to_string();
         sink.complete(&at_row, "k", Ok(exited(0.0)));
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
-        assert_eq!(kernel.host_turn(None).snapshot_trait("Host", Some("row-7")).state, "done");
+        assert_eq!(kernel.program_turn().snapshot_trait("Host", Some("row-7")).state, "done");
         assert_ne!(
-            kernel.host_turn(None).snapshot_trait("Host", None).state,
+            kernel.program_turn().snapshot_trait("Host", None).state,
             "done",
             "control: the singleton frame is untouched"
         );
@@ -2004,7 +2004,7 @@ mod tests {
         sink.complete(&at_singleton, "k2", Ok(exited(0.0)));
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the singleton completion ran");
         assert_eq!(
-            kernel.host_turn(None).snapshot_trait("Host", None).state,
+            kernel.program_turn().snapshot_trait("Host", None).state,
             "done",
             "control: an id-less call addresses the singleton"
         );
@@ -2132,7 +2132,7 @@ mod tests {
         let told = Mutex::new(told);
         let seen = Arc::downgrade(&kernel);
         let done: Arc<CompletionDone> = Arc::new(move |_, event, _, client_id, _| {
-            let viewer = seen.upgrade().map(|k| k.host_turn(None).session_viewer().expect("the session's viewer"));
+            let viewer = seen.upgrade().map(|k| match client_id { Some(client) => k.host_turn(Some(client)), None => k.program_turn() }.session_viewer().expect("the session's viewer"));
             let _ = told.lock().send((event.to_string(), client_id.map(str::to_string), viewer));
         });
         (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, asked)
@@ -2405,7 +2405,7 @@ mod tests {
         let key = upload_asked_by(&sink, &kernel, &deferred, Some("tab-1"));
         complete_bg(&sink, key);
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
-        let program_panel = kernel.host_turn(None).snapshot_trait("Panel", None);
+        let program_panel = kernel.program_turn().snapshot_trait("Panel", None);
         let entity = serde_json::to_value(&program_panel.entity).expect("an entity");
         assert_ne!(entity["seen"], serde_json::json!("image"), "the program session's Panel was not the one stepped: {entity}");
     }
@@ -3290,8 +3290,8 @@ mod tests {
     #[test]
     fn a_completion_of_a_keyed_ask_a_program_session_tick_made_reads_no_viewer_when_the_program_session_is_signed_in() {
         let (sink, kernel, marks) = marking_sink();
-        kernel.host_turn(None).bind_test_identity(viewer("ada"));
-        let started = kernel.host_turn(None).start_dispatch_tick("Clock", None, "beat").expect("the tick started");
+        kernel.program_turn().bind_test_identity(viewer("ada"));
+        let started = kernel.program_turn().start_dispatch_tick("Clock", None, "beat").expect("the tick started");
         let (asked, ticked_as) = drive_marking(&sink, &kernel, None, started, "Clock");
         assert_eq!(ticked_as.as_deref(), Some("anonymous"), "control: the tick itself read no viewer");
         complete_asked(&sink, asked);
@@ -3365,7 +3365,7 @@ mod tests {
             turn.start_dispatch_program("Hook", "LATER", Value::Null)
         });
         let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, delivery.lock().clone(), None, start);
-        match kernel.host_turn(None).send_program_dispatch(dispatch) {
+        match kernel.program_turn().send_program_dispatch(dispatch) {
             Ok(reply) => (reply, open),
             Err(_) => panic!("the program's mailbox did not take the dispatch"),
         }
@@ -3434,7 +3434,7 @@ mod tests {
     fn an_awaited_hook_answered_inside_a_keyed_program_dispatchs_cascade_reaches_its_caller() {
         let (sink, kernel, delivery) = hook_sink();
         let answer = deliver_hook(&sink, &kernel, &delivery, |kernel| {
-            kernel.host_turn(None).dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
+            kernel.program_turn().dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
         }, |_| {});
         assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
     }

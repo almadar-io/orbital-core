@@ -158,7 +158,8 @@ fn control_a_signed_in_viewer_is_unchanged() {
     let other = step(&kernel, Some("s1"), "ADD_Message", json!({ "data": row("m2", "u2") }));
     assert!(matches!(other.outcome, EffectOutcome::Failed), "the owner predicate still decides: {other:?}");
     assert!(!other.error.as_deref().unwrap_or("").contains("anonymous viewer"), "{other:?}");
-    executed(&step(&kernel, Some("s1"), "ADD_Note", json!({ "data": row("n1", "u1") })));
+    let note = step(&kernel, Some("s1"), "ADD_Note", json!({ "data": row("n1", "u1") }));
+    assert!(matches!(note.outcome, EffectOutcome::Failed) && note.error.as_deref().unwrap_or("").contains("deny by default"), "an entity stating no @create refuses a viewer's write: {note:?}");
     executed(&step(&kernel, Some("s1"), "ADD_Waived", json!({ "data": row("w1", "u1") })));
 }
 

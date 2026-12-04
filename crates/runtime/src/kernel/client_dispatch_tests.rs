@@ -680,7 +680,7 @@ fn field(config: &Value, key: &str) -> Value {
 }
 
 fn rendered_config(kernel: &RuntimeKernel) -> Value {
-    let outcomes = kernel.host_turn(Some("viewer"))
+    let outcomes = kernel.program_turn()
         .dispatch("HomePage", None, "SHOW", Value::Null)
         .unwrap();
     let response = EventResponse::from_process_results(&outcomes, "HomePage", "SHOW");
@@ -747,11 +747,11 @@ fn the_viewer_locale_paints_a_dispatch_that_names_none() {
 #[test]
 fn the_effective_locale_reads_what_the_viewer_set_else_the_first_declared() {
     let kernel = server_kernel_with(i18n_schema(true));
-    assert_eq!(kernel.host_turn(Some("viewer")).effective_locale().as_deref(), Some("en"), "control: unset answers the first declared");
+    assert_eq!(kernel.program_turn().effective_locale().as_deref(), Some("en"), "control: unset answers the first declared");
     kernel.set_viewer_locale(Some("ar".into())).unwrap();
-    assert_eq!(kernel.host_turn(Some("viewer")).effective_locale().as_deref(), Some("ar"));
+    assert_eq!(kernel.program_turn().effective_locale().as_deref(), Some("ar"));
     let _locale = kernel.enter_locale(Some("en")).unwrap();
-    assert_eq!(kernel.host_turn(Some("viewer")).effective_locale().as_deref(), Some("en"), "a dispatch's own locale wins, as for i18n/t");
+    assert_eq!(kernel.program_turn().effective_locale().as_deref(), Some("en"), "a dispatch's own locale wins, as for i18n/t");
 }
 
 #[test]

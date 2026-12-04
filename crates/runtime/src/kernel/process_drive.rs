@@ -137,8 +137,8 @@ impl Held {
                 }
             }
             ReplyTo::StorePass(call) => match (kernel, self.program.upgrade()) {
-                (Some(kernel), _) => kernel.host_turn(None).finish_driver_pass(&call, result),
-                (None, Some(program)) => program.host_turn(None).finish_driver_pass(&call, result),
+                (Some(kernel), _) => kernel.program_turn().finish_driver_pass(&call, result),
+                (None, Some(program)) => program.program_turn().finish_driver_pass(&call, result),
                 (None, None) => {
                     if let Err(error) = result {
                         call.end(super::call::Down::Crashed(error.to_string()));

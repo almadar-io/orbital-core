@@ -106,15 +106,10 @@ impl RuntimeKernel {
         self.turn(Arc::new(context.copied()))
     }
 
-    /// A host's turn in `session`: the one place a host names a session. `None` steps where its thread already is, which is
-    /// the program session once the thread table is gone (P-058 step 11 W2).
+    /// A host's turn in `session`: the one place a host names a session; `None` is the program session (P-058 step 11 B3).
     pub fn host_turn(&self, session: Option<&str>) -> Turn<'_> {
         let Some(session) = session else {
-            // Migration oracle only (P-058 step 11 B3), deleted with `host_turn(None)`: the flip run sets it.
-            if std::env::var_os("ORB_B3_FLIP").is_some() {
-                return self.program_turn();
-            }
-            return Turn::of_thread(self);
+            return self.program_turn();
         };
         let root = ThreadEntry::Session(self.enter_session(session));
         let context = match self.step.unit.innermost() {

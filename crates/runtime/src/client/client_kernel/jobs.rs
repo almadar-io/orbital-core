@@ -154,7 +154,7 @@ impl Job {
                     step
                 }
                 Unit::Rerender => {
-                    let turn = client.embedded.kernel().host_turn(None);
+                    let turn = client.embedded.kernel().program_turn();
                     let mut settled = self.carry();
                     settled.fold_rerenders(&turn.rerender_stale());
                     self.settled = Some(settled);
@@ -174,7 +174,7 @@ impl Job {
                     continue;
                 }
                 Unit::HeldStates(traits) => {
-                    let turn = client.embedded.kernel().host_turn(None);
+                    let turn = client.embedded.kernel().program_turn();
                     let mut settled = self.carry();
                     for trait_name in traits {
                         let held = turn.snapshot_trait(&trait_name, None);

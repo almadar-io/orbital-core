@@ -500,7 +500,7 @@ impl ClientKernel {
 
     /// A peer emit folded here, and the job that posts the legs its fold owes the host.
     fn peer_emit_job(&self, emitted: &orbital_core_base::bus_event::EmittedEvent) -> Result<jobs::Job, BridgeError> {
-        let _turn = self.embedded.kernel().host_turn(None);
+        let _turn = self.embedded.kernel().program_turn();
         if !self.online() {
             return Err(BridgeError::InvalidRequest("a peer's emit needs the bridge it came through".into()));
         }
@@ -540,7 +540,7 @@ impl ClientKernel {
     /// A host dispatch folded here, and the job that posts the legs its fold owes the host, fetches missing frames, and
     /// reports the held states of the traits it names.
     fn host_dispatch_job(&self, pushed: &crate::client::http::PushedDispatch) -> Result<jobs::Job, BridgeError> {
-        let _turn = self.embedded.kernel().host_turn(None);
+        let _turn = self.embedded.kernel().program_turn();
         let response = &pushed.response;
         if !response.success {
             return Ok(jobs::Job::new(Some(EventResponse { client_effects_by_trait: Some(Vec::new()), ..response.clone() }), Vec::new()));
@@ -583,24 +583,24 @@ impl ClientKernel {
 
     /// The locale the kernel resolves `@locale` to now (`RuntimeKernel::effective_locale`).
     pub fn effective_locale(&self) -> Option<String> {
-        self.embedded.kernel().host_turn(None).effective_locale()
+        self.embedded.kernel().program_turn().effective_locale()
     }
 
     pub fn resolved_theme(&self) -> orbital_core_base::theme::ResolvedTheme {
-        self.embedded.kernel().host_turn(None).resolved_theme()
+        self.embedded.kernel().program_turn().resolved_theme()
     }
 
     /// The resolved theme's `canvasTheme` (orbital-core `canvas_theme`): what the Rust-drawn scenes
     /// paint with, as the mobile hosts read it from the kernel snapshot.
     pub fn canvas_theme(&self) -> serde_json::Value {
-        let theme = self.embedded.kernel().host_turn(None).resolved_theme();
+        let theme = self.embedded.kernel().program_turn().resolved_theme();
         serde_json::to_value(crate::canvas_theme::canvas_theme(&theme.tokens)).unwrap_or_default()
     }
 
     /// The theme's busy delay for awaiting skeletons, or `None` when the theme leaves them off
     /// (`motion.awaitingSkeleton`, default off as on the web).
     pub fn awaiting_motion(&self) -> Option<std::time::Duration> {
-        let theme = self.embedded.kernel().host_turn(None).resolved_theme();
+        let theme = self.embedded.kernel().program_turn().resolved_theme();
         let motion = theme.tokens.motion.as_ref();
         if !motion.and_then(|m| m.awaiting_skeleton).unwrap_or(false) {
             return None;
@@ -632,7 +632,7 @@ impl ClientKernel {
         tick_name: &str,
         entity_id: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.embedded.kernel().host_turn(None);
+        let turn = self.embedded.kernel().program_turn();
         let _ordered = self.begin_order.lock();
         let orbital = &self.owning_orbital(trait_name)?;
         let ticked = turn
@@ -800,7 +800,7 @@ impl ClientKernel {
     /// exposed for a caller that needs to snapshot outside a dispatch, e.g. before
     /// a batch of local-only edits).
     pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
-        let turn = self.embedded.kernel().host_turn(None);
+        let turn = self.embedded.kernel().program_turn();
         turn.snapshot_trait(trait_name, entity_id)
     }
 
@@ -813,7 +813,7 @@ impl ClientKernel {
         entity_id: Option<&str>,
         snapshot: TraitSnapshot,
     ) {
-        let turn = self.embedded.kernel().host_turn(None);
+        let turn = self.embedded.kernel().program_turn();
         turn
             .restore_trait(trait_name, entity_id, snapshot)
     }
@@ -883,7 +883,7 @@ impl ClientKernel {
         event: &str,
         payload: Value,
     ) -> Result<BegunDispatch, BridgeError> {
-        let turn = self.embedded.kernel().host_turn(None);
+        let turn = self.embedded.kernel().program_turn();
         let _ordered = self.begin_order.lock();
         self.embedded.kernel().begin_prediction();
         let begun = self.begin_untracked(trait_name, entity_id, event, payload);
@@ -908,7 +908,7 @@ impl ClientKernel {
         event: &str,
         payload: Value,
     ) -> Result<BegunDispatch, BridgeError> {
-        let turn = self.embedded.kernel().host_turn(None);
+        let turn = self.embedded.kernel().program_turn();
         let orbital = &self.owning_orbital(trait_name)?;
         let dispatch = turn
             .dispatch_with_server_leg(
@@ -1087,7 +1087,7 @@ impl ClientKernel {
         let entity_id = payload.get("entityId").and_then(Value::as_str).map(str::to_string);
         let progress = match caller {
             Some(caller) => {
-                let turn = self.embedded.kernel().host_turn(None);
+                let turn = self.embedded.kernel().program_turn();
                 let _ordered = self.begin_order.lock();
                 let begun = self.begin_untracked(caller, entity_id.as_deref(), &emitted.event, payload)?;
                 turn.note_moves(&begun.dispatch.outcomes);
@@ -1096,7 +1096,7 @@ impl ClientKernel {
             None => None,
         };
         let applied = {
-            let _turn = self.embedded.kernel().host_turn(None);
+            let _turn = self.embedded.kernel().program_turn();
             self.embedded.apply_origin_emit(emitted.clone()).map_err(BridgeError::Server)?
         };
         let mut settled = EventResponse { success: true, ..Default::default() };
@@ -1131,7 +1131,7 @@ impl ClientKernel {
     }
 
     fn begin_announce(&self, route: &str, crumb: Option<&str>) -> Result<Option<BegunDispatch>, BridgeError> {
-        let turn = self.embedded.kernel().host_turn(None);
+        let turn = self.embedded.kernel().program_turn();
         let Some(dispatch) = turn
             .announce_with_server_leg(route, crumb, Some(self.embedded.client_id()))
             .map_err(|e| BridgeError::Server(e.to_string()))?

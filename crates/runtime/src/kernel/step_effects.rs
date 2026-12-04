@@ -1099,8 +1099,8 @@ mod seed_writer_step_tests {
     fn a_tick_of_a_seed_writing_trait_is_not_a_seed_writer_but_its_event_entry_is() {
         let kernel = kernel();
         *kernel.scratch().step_site.write() = Some(("Seeder".to_string(), false));
-        assert!(kernel.host_turn(None).step_is_seed_writer(), "control: the event entry of the seed writer");
+        assert!(kernel.program_turn().step_is_seed_writer(), "control: the event entry of the seed writer");
         let _tick = kernel.enter_tick_step();
-        assert!(!kernel.host_turn(None).step_is_seed_writer(), "a tick of the seed writer");
+        assert!(!kernel.program_turn().step_is_seed_writer(), "a tick of the seed writer");
     }
 }

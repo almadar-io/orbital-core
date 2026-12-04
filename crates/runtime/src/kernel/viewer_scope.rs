@@ -470,7 +470,7 @@ impl RuntimeKernel {
     /// The context this thread steps in: the innermost one installed on it, else a bare one holding the session a host
     /// entered.
     pub(crate) fn thread_context(&self) -> Arc<RunContext> {
-        self.step.unit.innermost().unwrap_or_else(|| Arc::new(RunContext { session: self.step.unit.session(), ..RunContext::default() }))
+        self.step.unit.innermost().unwrap_or_else(|| Arc::new(RunContext { session: self.step.unit.session(), ..RunContext::with_scratch(self.scratch()) }))
     }
 
     /// The context a unit this thread steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp
@@ -627,7 +627,7 @@ impl RuntimeKernel {
     /// Step in the program session from this thread until the guard drops: the deliveries a viewer's dispatch made to
     /// the server's traits run on their one program-wide instance (EXEC-DIST-9).
     pub(crate) fn enter_program_session(&self) -> SessionEntry {
-        SessionEntry { held: EntryHeld::Frame(self.enter_changed(false, |context| context.session = None)), scratch: None }
+        SessionEntry { held: EntryHeld::Frame(self.enter_changed(self.step_is_tick(), |context| context.session = None)), scratch: None }
     }
 
     /// Who asked for the work this thread runs (EXEC-FIELD-3): the session it is in, else the viewer the program-session
@@ -1085,8 +1085,8 @@ mod program_step_tests {
     fn a_dispatch_started_inside_a_program_step_is_not_a_program_step_but_its_recorded_context_is() {
         let kernel = kernel();
         let _parent = kernel.enter_program_step(true);
-        assert!(!kernel.host_turn(None).starting_context().program_step(), "a fresh nested dispatch is a viewer's step");
-        let recorded = kernel.host_turn(None).ask_context("k");
+        assert!(!kernel.program_turn().starting_context().program_step(), "a fresh nested dispatch is a viewer's step");
+        let recorded = kernel.program_turn().ask_context("k");
         assert!(recorded.program_step(), "control: the context recorded for a completion of this step is the program's");
     }
 
@@ -1118,10 +1118,10 @@ mod program_step_tests {
     fn a_step_context_carries_the_units_own_role() {
         let kernel = kernel();
         let _parent = kernel.enter_program_step(true);
-        let program = kernel.host_turn(None).with_viewer_i18n(BindingContextBuilder::new()).build();
+        let program = kernel.program_turn().with_viewer_i18n(BindingContextBuilder::new()).build();
         assert!(program.step_role().program_step);
         let _nested = kernel.enter_program_step(false);
-        let nested = kernel.host_turn(None).with_viewer_i18n(BindingContextBuilder::new()).build();
+        let nested = kernel.program_turn().with_viewer_i18n(BindingContextBuilder::new()).build();
         assert!(!nested.step_role().program_step, "the nested step's context is its own, not its parent's");
         assert!(program.step_role().program_step, "control: the parent's context keeps its role");
     }

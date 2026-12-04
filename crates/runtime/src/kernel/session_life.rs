@@ -626,12 +626,12 @@ mod tests {
         let stepping = owner.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));
         kernel.free_session("ana");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the end is queued behind the session's parked message");
-        assert!(kernel.host_turn(None).admit_request(Some("ana"), true, true).is_err(), "the mount ran past the queued end");
+        assert!(kernel.program_turn().admit_request(Some("ana"), true, true).is_err(), "the mount ran past the queued end");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the refused mount dropped or ran the queued end");
         drop(stepping);
         drop(parked);
         until("the queued end ran in its scheduler's turn", || !kernel.owner_work_in_flight() && kernel.queued_session_ends("ana").is_empty());
-        assert!(kernel.host_turn(None).admit_request(Some("ana"), true, true).is_ok(), "the mount after the end was refused");
+        assert!(kernel.program_turn().admit_request(Some("ana"), true, true).is_ok(), "the mount after the end was refused");
     }
 
     /// Control: with no owners served, the stream's end frees its quiet session at once.
@@ -801,15 +801,15 @@ mod tests {
     #[test]
     fn a_session_its_host_freed_with_no_stream_open_leaves_no_lifetime_behind() {
         let kernel = program();
-        drop(kernel.host_turn(None).admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
         ask_in(&kernel, "ana");
         assert_eq!(kernel.session_lives.life_count(), 1, "control: the mount made the session's lifetime");
         kernel.free_session("ana");
         assert_eq!(kernel.session_lives.life_count(), 0, "the ended session's lifetime was left behind");
-        assert!(kernel.host_turn(None).admit_request(Some("ana"), false, false).is_err(), "a request to the ended session was admitted");
-        drop(kernel.host_turn(None).admit_request(Some("ana"), true, false).expect("a mount revives the session"));
+        assert!(kernel.program_turn().admit_request(Some("ana"), false, false).is_err(), "a request to the ended session was admitted");
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount revives the session"));
         assert!(!kernel.session_ended("ana"));
-        assert!(kernel.host_turn(None).admit_request(Some("ana"), false, false).is_ok(), "the revived session refused a request");
+        assert!(kernel.program_turn().admit_request(Some("ana"), false, false).is_ok(), "the revived session refused a request");
     }
 
     /// A session its host freed while one of its requests runs keeps its lifetime for that request, so a reviving mount's
@@ -817,8 +817,8 @@ mod tests {
     #[test]
     fn a_session_its_host_freed_while_a_request_runs_drops_its_lifetime_when_the_request_ends() {
         let kernel = program();
-        drop(kernel.host_turn(None).admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
-        let running = kernel.host_turn(None).admit_request(Some("ana"), false, false).expect("the live session admits a request");
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        let running = kernel.program_turn().admit_request(Some("ana"), false, false).expect("the live session admits a request");
         kernel.free_session("ana");
         assert_eq!(kernel.session_lives.life_count(), 1, "the running request's lifetime went with the session");
         drop(running);
@@ -830,7 +830,7 @@ mod tests {
     fn control_a_session_its_host_freed_keeps_its_lifetime_while_its_stream_is_open() {
         let kernel = program();
         let stream = kernel.open_session_stream("ana");
-        drop(kernel.host_turn(None).admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
         kernel.free_session("ana");
         assert_eq!(kernel.session_lives.life_count(), 1, "the open stream's lifetime went with the session");
         drop(stream);
