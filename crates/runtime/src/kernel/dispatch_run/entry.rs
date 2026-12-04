@@ -189,7 +189,7 @@ impl RuntimeKernel {
         let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
             let (kernel, row) = (Arc::clone(self), entity_id);
-            Box::new(move |_| kernel.turn_here().start_dispatch_announce(announced, row.as_deref()))
+            Box::new(move |turn| turn.on(&kernel).start_dispatch_announce(announced, row.as_deref()))
         };
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)), true);
         match (announce.resend.clone(), self.owners.get().cloned()) {
