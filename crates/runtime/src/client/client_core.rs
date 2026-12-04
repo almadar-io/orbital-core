@@ -65,6 +65,26 @@ pub fn host_ask_route(completion: &HostAskCompletion, outcome: &HostAskOutcome) 
     orbital_core_base::host_ask::return_route(completion, &worded)
 }
 
+/// The dispatch a client host's answer to a host ask starts: the asking trait and row, and the route event and payload
+/// its outcome fires (EXEC-DIST-13).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct HostAskRoute {
+    #[serde(rename = "trait")]
+    pub trait_name: String,
+    #[serde(rename = "entityId", skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub event: String,
+    pub payload: Value,
+}
+
+/// [`host_ask_route`] over JSON, the one door every client host returns a host ask through: `completion_json` is the
+/// ask's [`HostAskCompletion`], `outcome_json` its [`HostAskOutcome`]; `None` when the ask declared no route for it.
+pub fn host_ask_route_json(completion_json: &str, outcome_json: &str) -> Result<Option<HostAskRoute>, String> {
+    let completion: HostAskCompletion = orbital_core_base::json_value::parse_deep_json(completion_json, "completion_json")?;
+    let outcome: HostAskOutcome = orbital_core_base::json_value::parse_deep_json(outcome_json, "outcome_json")?;
+    Ok(host_ask_route(&completion, &outcome).map(|(event, payload)| HostAskRoute { trait_name: completion.trait_name, entity_id: completion.entity_id, event, payload }))
+}
+
 /// A page mount whose trait failed to start (the web paints it as the `error-state` named by `TRAIT_MOUNT_ERROR_TESTID`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MountFault {

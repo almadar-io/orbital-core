@@ -103,11 +103,12 @@ impl HostPort {
             PortIn::Completion { site, key, outcome } => {
                 let ticket = self.tickets.lock().mint();
                 match self.server.completion_request(super::server::CompletionWire::Os { site: (&site).into(), key: key.clone(), outcome: outcome.into() }) {
-                    Some((orbital, request)) => {
+                    Ok(Some((orbital, request))) => {
                         let progress = self.server.start(&orbital, request);
                         self.settle(ticket, Origin::Completion { key }, progress);
                     }
-                    None => tracing::debug!(key = %key, trait_name = %site.trait_name, "a completion whose call site routes no event for its outcome"),
+                    Ok(None) => tracing::debug!(key = %key, trait_name = %site.trait_name, "a completion whose call site routes no event for its outcome"),
+                    Err(error) => tracing::warn!(key = %key, %error, "a completion the kernel could not read"),
                 }
                 ticket
             }

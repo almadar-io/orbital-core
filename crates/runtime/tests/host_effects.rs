@@ -1459,6 +1459,59 @@ mod os_deferred {
         assert_eq!(payload_of(&response, "OK"), json!({ "value": { "code": 0 }, "key": "k" }));
     }
 
+    /// The keyed wait's ask as the wire hands it out (the JSON path every wasm and napi host takes), answered deferred.
+    fn deferred_on_the_wire(request: EventRequest) -> (EmbeddedServer, Json, String) {
+        let server = EmbeddedServer::new(schema(keyed_wait())).unwrap();
+        if request.client_id.as_deref() == Some(VIEWER_SESSION) {
+            support::identity::enable(server.kernel(), &["role"]);
+            support::identity::sign_in_server(&server, VIEWER_SESSION, "u1", json!({ "role": "member" }));
+        }
+        let mut asked = None;
+        let mut progress: Json = from_json_str(&server.start_json("Main", &serde_json::to_string(&request).unwrap()).unwrap()).unwrap();
+        while progress["status"] == "await" {
+            let replies: Vec<Json> = progress["requests"].as_array().unwrap().iter().map(|pending| {
+                let answer = if pending["request"]["kind"] == "os" {
+                    asked = Some((pending["request"]["site"].clone(), pending["request"]["key"].as_str().unwrap().to_string()));
+                    json!({ "kind": "serviceDeferred" })
+                } else {
+                    json!({ "kind": "row", "result": { "error": "no row" } })
+                };
+                json!({ "id": pending["id"], "answer": answer })
+            }).collect();
+            progress = from_json_str(&server.resume_json(progress["flight"].as_u64().unwrap(), &serde_json::to_string(&replies).unwrap()).unwrap()).unwrap();
+        }
+        let (site, key) = asked.expect("the keyed wait asked the host");
+        (server, site, key)
+    }
+
+    /// P-058 step 11 port stage (EXEC-QUEUE-10): the kernel builds the request a deferred outcome starts. The ask carries
+    /// the tab its dispatch served, so the completion returns there and the host keeps no record of who asked.
+    #[test]
+    fn a_deferred_os_outcome_is_the_kernels_request_for_the_tab_that_asked() {
+        let (server, site, key) = deferred_on_the_wire(go(signed_in()));
+        assert_eq!(site["asker"], json!({ "clientId": VIEWER_SESSION }), "{site}");
+        let made = server.completion_request_json(&json!({ "kind": "os", "site": site, "key": key, "outcome": { "ok": { "code": 0 } } }).to_string()).unwrap();
+        let made: Json = from_json_str(&made).unwrap();
+        assert_eq!(made["orbital"], "Main", "{made}");
+        let request = &made["request"];
+        assert_eq!((&request["event"], &request["targetTrait"], &request["clientId"]), (&json!("OK"), &json!("Host"), &json!(VIEWER_SESSION)), "{made}");
+        assert_eq!(request["payload"], json!({ "value": { "code": 0 }, "key": "k" }), "{made}");
+        let failed: Json = from_json_str(&server.completion_request_json(&json!({ "kind": "os", "site": site, "key": key, "outcome": { "error": { "kind": "closed", "message": "gone" } } }).to_string()).unwrap()).unwrap();
+        assert_eq!((&failed["request"]["event"], &failed["request"]["payload"]), (&json!("BAD"), &json!({ "error": "gone", "kind": "closed", "key": "k" })), "{failed}");
+    }
+
+    /// Control: the program session's ask names no tab, so its outcome's request names none.
+    #[test]
+    fn control_a_deferred_outcome_of_a_request_no_tab_made_names_no_tab() {
+        let (server, site, key) = deferred_on_the_wire(go(None));
+        assert_eq!(site["asker"], json!({}), "{site}");
+        let made: Json = from_json_str(&server.completion_request_json(&json!({ "kind": "os", "site": site, "key": key, "outcome": { "ok": {} } }).to_string()).unwrap()).unwrap();
+        assert_eq!(made["request"]["event"], "OK", "{made}");
+        assert!(made["request"].get("clientId").is_none(), "{made}");
+        let unrouted = json!({ "trait": "Host", "followOn": false, "emit": {} });
+        assert_eq!(server.completion_request_json(&json!({ "kind": "os", "site": unrouted, "key": key, "outcome": { "ok": {} } }).to_string()).unwrap(), "null");
+    }
+
     #[test]
     fn an_unkeyed_wait_answered_deferred_is_a_refused_resume_not_a_silent_success() {
         let server = EmbeddedServer::new(schema(json!(["os/wait", 7, routes()]))).unwrap();
@@ -2171,7 +2224,7 @@ mod os_twin {
 
     #[test]
     fn the_embed_exports_name_the_deferring_ops_and_shape_a_completion_event() {
-        use orbital_core_runtime::embed::{os_completion_event_json, os_deferring_ops_json};
+        use orbital_core_runtime::embed::os_deferring_ops_json;
         let names: Vec<String> = from_json_str(&os_deferring_ops_json().unwrap()).unwrap();
         let finite_fs = [
             "os/read-file", "os/write-file", "os/append-file", "os/open", "os/close", "os/read", "os/write", "os/seek",
@@ -2182,13 +2235,17 @@ mod os_twin {
         let rest = ["os/wait", "os/stdin-read", "os/send", "os/recv", "os/recvfrom", "os/irq-wait", "ffi/call", "gpu/device-open", "gpu/submit"];
         assert_eq!(names, finite_fs.iter().chain(rest.iter()).copied().collect::<Vec<_>>());
         assert!(!names.iter().any(|n| n == "os/cwd"), "control: os/cwd answers inline");
-        let site = json!({ "trait": "Sup", "followOn": false, "emit": { "success": "DONE", "failure": "FAILED" } }).to_string();
-        let ok = os_completion_event_json(&site, "k", &json!({ "ok": { "code": 3 } }).to_string()).unwrap();
-        assert_eq!(from_json_str::<Json>(&ok).unwrap(), json!({ "event": "DONE", "payload": { "value": { "code": 3 }, "key": "k" } }));
-        let failed = os_completion_event_json(&site, "k", &json!({ "error": { "kind": "closed", "message": "gone" } }).to_string()).unwrap();
-        assert_eq!(from_json_str::<Json>(&failed).unwrap(), json!({ "event": "FAILED", "payload": { "error": "gone", "kind": "closed", "key": "k" } }));
-        let unrouted = json!({ "trait": "Sup", "followOn": false, "emit": {} }).to_string();
-        assert_eq!(os_completion_event_json(&unrouted, "k", &json!({ "ok": {} }).to_string()).unwrap(), "null");
+        let server = EmbeddedServer::new(schema(json!(["os/wait", 7, { "key": "k", "emit": { "success": "OK" } }]))).unwrap();
+        let made = |site: &Json, outcome: Json| -> Json {
+            from_json_str(&server.completion_request_json(&json!({ "kind": "os", "site": site, "key": "k", "outcome": outcome }).to_string()).unwrap()).unwrap()
+        };
+        let site = json!({ "orbital": "Main", "trait": "Sup", "followOn": false, "emit": { "success": "DONE", "failure": "FAILED" } });
+        let ok = made(&site, json!({ "ok": { "code": 3 } }));
+        assert_eq!((&ok["request"]["event"], &ok["request"]["payload"]), (&json!("DONE"), &json!({ "value": { "code": 3 }, "key": "k" })));
+        let failed = made(&site, json!({ "error": { "kind": "closed", "message": "gone" } }));
+        assert_eq!((&failed["request"]["event"], &failed["request"]["payload"]), (&json!("FAILED"), &json!({ "error": "gone", "kind": "closed", "key": "k" })));
+        let unrouted = json!({ "orbital": "Main", "trait": "Sup", "followOn": false, "emit": {} });
+        assert!(made(&unrouted, json!({ "ok": {} })).is_null());
     }
 
     #[test]

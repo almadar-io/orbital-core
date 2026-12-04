@@ -130,7 +130,7 @@ impl LiveStream {
 
 impl RuntimeKernel {
     /// Open a live stream of `client`, resumed after the frame `since` names (the last the client applied). The client's
-    /// window is made on its first stream and kept with its session record, so frames published while it has no stream
+    /// window is made by its first stream or by the first frame addressed to it, and kept with its session record, so frames published while it has no stream
     /// open are sent on the next one; the session's end drops it, and a stream does not overtake an end already asked
     /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id.
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
@@ -147,6 +147,9 @@ impl RuntimeKernel {
     /// its entity's `@read` admits the identity bound to the client's session. A session whose end is asked holds none,
     /// though its record is dropped only when the end runs (EXEC-DIST-9). Answers those clients.
     pub fn live_publish(&self, item: &LiveBroadcastItem) -> Vec<String> {
+        if let (crate::effects::LiveTarget::Origin, Some(client)) = (item.target, item.origin_client_id.as_deref()) {
+            self.hold_live_window(client);
+        }
         let mut holders = Vec::new();
         self.records.each(|key, record| {
             if let (process::ProcessKey::Session(viewer), Some(_)) = (key, record.live.as_ref()) {
@@ -155,6 +158,15 @@ impl RuntimeKernel {
         });
         holders.retain(|client| !self.session_lives.end_asked(client) &&self.live_reaches(item, client) && self.live_admit(client, item.clone()));
         holders
+    }
+
+    /// Give a live session its window before it opens a stream: a frame addressed to it (a completion of an ask its
+    /// page made) is kept there and sent on the stream it opens next.
+    fn hold_live_window(&self, client: &str) {
+        let Some(key) = dispatch_scope::table_key(Some(client)) else { return };
+        self.records.write_existing(dispatch_scope::KeyRef::of(&key), |record| {
+            record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY)));
+        });
     }
 
     fn live_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {

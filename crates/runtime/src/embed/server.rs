@@ -748,9 +748,8 @@ impl EmbeddedServer {
     /// The request a deferred keyed ask's outcome starts (EXEC-QUEUE-10): the event its call site routes, at the trait and
     /// frame that made the call, for the tab and locale the asking dispatch served (the asker the kernel stamped on the
     /// ask). `None` when the site declares no route for the outcome or its trait has no orbital.
-    pub fn completion_request(&self, completion: CompletionWire) -> Option<(String, EventRequest)> {
-        let (site, fired) = completion.fired()?;
-        self.fired_request(site, fired.0, fired.1)
+    pub fn completion_request(&self, completion: CompletionWire) -> Result<Option<(String, EventRequest)>, String> {
+        Ok(completion.fired()?.and_then(|(site, (event, payload))| self.fired_request(site, event, payload)))
     }
 
     fn fired_request(&self, site: CallSiteWire, event: String, payload: Value) -> Option<(String, EventRequest)> {
@@ -771,7 +770,7 @@ impl EmbeddedServer {
     /// [`Self::completion_request`] over JSON: a `CompletionWire` in, `{ orbital, request }` or `null` out.
     pub fn completion_request_json(&self, completion_json: &str) -> Result<String, String> {
         let completion: CompletionWire = orbital_core_base::json_value::parse_deep_json(completion_json, "completion_json")?;
-        let made = self.completion_request(completion).map(|(orbital, request)| CompletionRequestWire { orbital, request });
+        let made = self.completion_request(completion)?.map(|(orbital, request)| CompletionRequestWire { orbital, request });
         to_js_readable_json(&made)
     }
 
@@ -1317,50 +1316,6 @@ pub fn os_stream_ops_json() -> Result<String, String> {
     to_js_readable_json(&names)
 }
 
-/// The event a deferred keyed `os/` call's outcome fires on its call site (`completion_event`), as `{ event, payload }`
-/// JSON, or `null` when the site declares no route for the outcome. `outcome_json` is a `Settled<_, OsError>`.
-pub fn os_completion_event_json(site_json: &str, key: &str, outcome_json: &str) -> Result<String, String> {
-    let site: CallSite = orbital_core_base::json_value::parse_deep_json::<CallSiteWire>(site_json, "site_json")?
-        .into();
-    let outcome: Result<Value, OsError> = orbital_core_base::json_value::parse_deep_json::<Settled<Value, OsError>>(outcome_json, "outcome_json")?
-        .into();
-    let fired = completion_event(&site, key, outcome).map(|(event, payload)| EventFired { event, payload });
-    to_js_readable_json(&fired)
-}
-
-/// The event a deferred keyed `call-service` outcome fires on its call site (`call_completion_event`), as `{ event, payload }`
-/// JSON, or `null` when the site declares no route for it. `outcome_json` is `{ ok }`, `{ error }` (the message) or
-/// `{ cancelled: true }`; `key` is the host key the call was asked with, absent for a keyless call.
-pub fn call_completion_event_json(site_json: &str, key: Option<&str>, outcome_json: &str) -> Result<String, String> {
-    let site: CallSite = orbital_core_base::json_value::parse_deep_json::<CallSiteWire>(site_json, "site_json")?.into();
-    let outcome = match orbital_core_base::json_value::parse_deep_json::<CallOutcomeWire>(outcome_json, "outcome_json")? {
-        CallOutcomeWire::Cancelled { cancelled: true } => crate::resumable::CallOutcome::Cancelled,
-        CallOutcomeWire::Cancelled { cancelled: false } => return Err("outcome_json: `cancelled` is only ever true".into()),
-        CallOutcomeWire::Failed { error } => crate::resumable::CallOutcome::Failed(error),
-        CallOutcomeWire::Answered { ok } => crate::resumable::CallOutcome::Answered(ok),
-    };
-    let fired = crate::resumable::call_completion_event(&site, key, outcome).map(|(event, payload)| EventFired { event, payload });
-    to_js_readable_json(&fired)
-}
-
-/// How a follow-on `call-service` settled: `{ ok }`, `{ error }` (the message) or `{ cancelled: true }`.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(untagged)]
-pub enum CallOutcomeWire {
-    Cancelled { cancelled: bool },
-    Failed { error: String },
-    Answered { ok: Value },
-}
-
-pub fn substrate_completion_event_json(site_json: &str, key: &str, op: &str, args_json: &str, outcome_json: &str) -> Result<String, String> {
-    let site: CallSite = orbital_core_base::json_value::parse_deep_json::<CallSiteWire>(site_json, "site_json")?.into();
-    let args: Vec<Value> = orbital_core_base::json_value::parse_deep_json(args_json, "args_json")?;
-    let outcome: Result<Value, super::wire::SubstrateFailureWire> = orbital_core_base::json_value::parse_deep_json::<Settled<Value, super::wire::SubstrateFailureWire>>(outcome_json, "outcome_json")?.into();
-    let outcome = outcome.map_err(|failure| crate::effects::executor::SubstrateFailure { message: failure.message, errors: failure.errors });
-    let fired = crate::resumable::substrate_answer_event(&site, key, op, &args, outcome).map(|(event, payload)| EventFired { event, payload });
-    to_js_readable_json(&fired)
-}
-
 /// A deferred keyed ask's outcome as its host reports it, for the kernel to build the request it starts.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
@@ -1381,37 +1336,43 @@ pub enum CompletionWire {
 }
 
 impl CompletionWire {
-    /// The call site and the event and payload the outcome fires on its routes.
-    fn fired(self) -> Option<(CallSiteWire, (String, Value))> {
-        match self {
+    /// The call site and the event and payload the outcome fires on its routes; `None` when it routes nothing, an error
+    /// when the outcome is no outcome a host reports.
+    fn fired(self) -> Result<Option<(CallSiteWire, (String, Value))>, String> {
+        Ok(match self {
             CompletionWire::Os { site, key, outcome } => {
-                let fired = completion_event(&CallSite::from(site.clone()), &key, outcome.into())?;
-                Some((site, fired))
+                completion_event(&CallSite::from(site.clone()), &key, outcome.into()).map(|fired| (site, fired))
             }
             CompletionWire::Message { site, key, value } => {
                 let mut routed = CallSite::from(site.clone());
                 routed.emit.success = routed.emit.on_message.clone();
-                let fired = completion_event(&routed, &key, Ok(value))?;
-                Some((site, fired))
+                completion_event(&routed, &key, Ok(value)).map(|fired| (site, fired))
             }
             CompletionWire::Substrate { site, key, op, args, outcome } => {
                 let outcome: Result<Value, super::wire::SubstrateFailureWire> = outcome.into();
                 let outcome = outcome.map_err(|failure| crate::effects::executor::SubstrateFailure { message: failure.message, errors: failure.errors });
-                let fired = crate::resumable::substrate_answer_event(&CallSite::from(site.clone()), &key, &op, &args, outcome)?;
-                Some((site, fired))
+                crate::resumable::substrate_answer_event(&CallSite::from(site.clone()), &key, &op, &args, outcome).map(|fired| (site, fired))
             }
             CompletionWire::Call { site, key, outcome } => {
                 let outcome = match outcome {
                     CallOutcomeWire::Cancelled { cancelled: true } => crate::resumable::CallOutcome::Cancelled,
-                    CallOutcomeWire::Cancelled { cancelled: false } => return None,
+                    CallOutcomeWire::Cancelled { cancelled: false } => return Err("completion_json: `cancelled` is only ever true".to_string()),
                     CallOutcomeWire::Failed { error } => crate::resumable::CallOutcome::Failed(error),
                     CallOutcomeWire::Answered { ok } => crate::resumable::CallOutcome::Answered(ok),
                 };
-                let fired = crate::resumable::call_completion_event(&CallSite::from(site.clone()), key.as_deref(), outcome)?;
-                Some((site, fired))
+                crate::resumable::call_completion_event(&CallSite::from(site.clone()), key.as_deref(), outcome).map(|fired| (site, fired))
             }
-        }
+        })
     }
+}
+
+/// How a follow-on `call-service` settled: `{ ok }`, `{ error }` (the message) or `{ cancelled: true }`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(untagged)]
+pub enum CallOutcomeWire {
+    Cancelled { cancelled: bool },
+    Failed { error: String },
+    Answered { ok: Value },
 }
 
 /// The request a completion starts, at the orbital it runs on.
@@ -1419,12 +1380,6 @@ impl CompletionWire {
 pub struct CompletionRequestWire {
     pub orbital: String,
     pub request: EventRequest,
-}
-
-#[derive(serde::Serialize)]
-struct EventFired {
-    event: String,
-    payload: Value,
 }
 
 #[cfg(feature = "std")]

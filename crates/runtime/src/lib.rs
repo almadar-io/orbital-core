@@ -80,8 +80,6 @@ pub mod sidecar_store;
 #[path = "stores/store_driver.rs"]
 pub mod store_driver;
 #[cfg(feature = "std")]
-#[path = "stores/vector_store.rs"]
-pub mod vector_store;
 
 // drivers — the sans-I/O step machines stores speak over
 #[path = "drivers/driver.rs"]
