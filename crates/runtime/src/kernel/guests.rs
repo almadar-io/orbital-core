@@ -914,9 +914,8 @@ fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> Result<(), 
             )));
         };
         if !guest
-            .registry
+            .program()
             .entity_definitions
-            .read()
             .contains_key(entity)
         {
             return Err(failure(format!(
@@ -1062,7 +1061,7 @@ fn json_value(json: serde_json::Value) -> Value {
 
 /// Every trait of a client-role guest's kernel and the state it is in now.
 fn client_states(kernel: &crate::kernel::Turn<'_>) -> Value {
-    let mut names: Vec<String> = kernel.registry.trait_definitions.read().keys().cloned().collect();
+    let mut names: Vec<String> = kernel.program().trait_definitions.keys().cloned().collect();
     names.sort();
     Value::object(
         names
@@ -1823,9 +1822,8 @@ impl crate::kernel::Turn<'_> {
     fn may_spawn_guest(&self, op: &str) -> Result<OsGrants, AgentPortFailure> {
         let (asker, _) = self.caller_position();
         let held = self
-            .grants
+            .program()
             .os_grants
-            .read()
             .for_orbital(asker.as_deref())
             .clone();
         if !held.kernel_allows(KernelKind::Spawn, None) {
@@ -2006,7 +2004,7 @@ impl crate::kernel::Turn<'_> {
             }
             let host = hosting
                 .as_ref()
-                .map(|hosting| hosting.open(integrations, cwd.as_deref(), &env, give_program));
+                .map(|hosting| hosting.open(integrations, cwd.as_deref(), &env, give_program, opener_session.as_deref()));
             if lolo {
                 let Some(host) = &host else {
                     return Err(guest_refusal(
@@ -2096,7 +2094,7 @@ impl crate::kernel::Turn<'_> {
                     .map_err(|e| failure(format!("program/open: {e}")))?,
             }
             if let Some(name) = seed_writer {
-                if !guest.registry.trait_definitions.read().contains_key(&name) {
+                if !guest.program().trait_definitions.contains_key(&name) {
                     return Err(guest_refusal(
                     orbital_core_base::os::OsErrorKind::Invalid,
                     format!("program/open: `seed` names `{name}`, which is not a trait of the program"),
@@ -2452,9 +2450,8 @@ impl crate::kernel::Turn<'_> {
             let held = session.route.read();
             for name in traits.iter().filter(|name| held.mounted.contains(*name)) {
                 let initial = guest
-                    .registry
+                    .program()
                     .trait_definitions
-                    .read()
                     .get(name)
                     .and_then(|def| {
                         let states = &def.state_machine.states;
@@ -2588,7 +2585,7 @@ impl crate::kernel::Turn<'_> {
         let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
         // A tick that changed a field an earlier paint reads repaints it: the guest stands in for the browser
         // (EXEC-ENDPOINT-3a), so its kernel resolves those paints (owner 2026-11-12, G-ORBITAL-CORE-148).
-        let rerenders = session.kernel.host_turn(None).rerender_stale();
+        let rerenders = session.kernel.host_turn(session.opener_session.as_deref()).rerender_stale();
         let mut answer = guest_answer(
             &session.kernel,
             &orbitals,
@@ -3068,9 +3065,8 @@ impl crate::kernel::Turn<'_> {
             String,
             Arc<orbital_core_base::schema::types::TraitDefinition>,
         )> = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .iter()
             .map(|(name, def)| (name.clone(), Arc::clone(def)))
             .collect();
@@ -3183,7 +3179,7 @@ impl crate::kernel::Turn<'_> {
         let host = self.declared_reader(session)?;
         let mut declared = std::collections::BTreeSet::new();
         let mut computed = std::collections::BTreeSet::new();
-        for schema in session.kernel.registry.schemas.read().values() {
+        for schema in session.kernel.program().schemas.values() {
             for orbital in &schema.orbitals {
                 for reference in &orbital.traits {
                     let orbital_core_base::schema::types::TraitReference::Inline(definition) =
@@ -3289,7 +3285,7 @@ impl crate::kernel::Turn<'_> {
         asked: &Value,
     ) -> Result<Value, AgentPortFailure> {
         let host = self.declared_reader(session)?;
-        let declared = session.kernel.grants.os_grants.read().declared();
+        let declared = session.kernel.program().os_grants.declared();
         let environment =
             match asked {
                 Value::Bool(true) => Value::array(

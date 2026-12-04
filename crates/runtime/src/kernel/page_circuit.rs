@@ -107,26 +107,7 @@ impl RuntimeKernel {
     /// Every trait reachable from `roots` through `@trait.X` (EXEC-EVAL-9), transitively, in first-met order;
     /// a root appears only when some trait in the walk references it.
     pub(super) fn trait_refs_from(&self, roots: &[String]) -> Vec<String> {
-        let refs = self.registry.embedded_trait_refs.read();
-        let mut walked: Vec<String> = roots.to_vec();
-        let mut seen: std::collections::HashSet<String> = walked.iter().cloned().collect();
-        let mut referenced: Vec<String> = Vec::new();
-        let mut named: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut at = 0;
-        while at < walked.len() {
-            if let Some(children) = refs.get(walked[at].as_str()).map(Arc::clone) {
-                for child in children.iter() {
-                    if named.insert(child.clone()) {
-                        referenced.push(child.clone());
-                    }
-                    if seen.insert(child.clone()) {
-                        walked.push(child.clone());
-                    }
-                }
-            }
-            at += 1;
-        }
-        referenced
+        self.program().trait_refs_from(roots)
     }
 
     /// The route pattern `route` resolves to: the most specific one among the registered route pages (EXEC-ENDPOINT-3). Every
@@ -168,7 +149,7 @@ impl RuntimeKernel {
 
     /// The declared entities `trait_name`'s transitions fetch by name, compound effects included.
     fn fetched_entities_of(&self, trait_name: &str, defs: &crate::kernel::relations::EntityDefinitions) -> Vec<String> {
-        let traits = self.registry.trait_definitions.read();
+        let traits = self.program().trait_definitions.clone();
         let Some(definition) = traits.get(trait_name) else { return Vec::new() };
         let mut uses = Vec::new();
         for effect in definition.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
@@ -184,7 +165,7 @@ impl RuntimeKernel {
     /// The entities `traits` need: each one's linked entity, each entity they fetch by name, and every entity reached
     /// through the declared relation fields of those, transitively (a cycle ends where it closes), sorted.
     pub(super) fn entities_of(&self, traits: &[String]) -> Vec<String> {
-        let defs = self.registry.entity_definitions.read();
+        let defs = self.program().entity_definitions.clone();
         let mut pending: Vec<String> = traits.iter().filter_map(|t| self.linked_entity_of(t)).collect();
         pending.extend(traits.iter().flat_map(|t| self.fetched_entities_of(t, &defs)));
         let mut reached: BTreeSet<String> = BTreeSet::new();
@@ -292,7 +273,7 @@ impl crate::kernel::Turn<'_> {
         if self.effect_executor.environment().is_client() {
             return PageAccessVerdict::Pending;
         }
-        let sign_in = self.registry.schemas.read().values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
+        let sign_in = self.program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
         PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }
     }
 }

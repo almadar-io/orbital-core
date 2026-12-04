@@ -39,12 +39,9 @@ fn bound_executor(port: &Arc<IoPort>) -> EffectExecutor {
     let rows = Arc::new(EntitySourceHandler {
         source: port.clone(),
         io: port.clone(),
-        entity_policies: Arc::default(),
-        entity_definitions: Arc::default(),
+        program: Arc::default(),
         written: Arc::default(),
         records: Arc::default(),
-        row_shapes: Arc::default(),
-        schemas: Arc::default(),
         unchecked: Arc::default(),
     });
     EffectExecutor::server()

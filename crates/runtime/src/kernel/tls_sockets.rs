@@ -671,7 +671,7 @@ impl RuntimeKernel {
             }
             _ => (Some(args[..2].to_vec()), &args[2]),
         };
-        let (grants, _) = self.grants.os_grants.read().for_orbital(orbital).resolve_anchors(&self.grants.os_anchors.read());
+        let (grants, _) = self.program().os_grants.for_orbital(orbital).resolve_anchors(&self.grants.os_anchors.read());
         let spec = parse_spec(op, spec, &grants)?;
         Ok(HandshakeRun { op, connect, spec: Some(spec), stream: None, outcome: None })
     }

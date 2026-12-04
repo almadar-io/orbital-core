@@ -31,18 +31,11 @@ pub(crate) struct Inbound {
 
 #[derive(Default)]
 pub(crate) struct Deliveries {
-    deployment: HashMap<String, String>,
     seen: HashMap<String, HashSet<String>>,
     seq: u64,
 }
 
 impl Deliveries {
-    /// The program's unit placement, which a fresh session of the same program keeps; what was seen and sent is the
-    /// session's own.
-    pub(crate) fn copy_placement(&mut self, from: &Deliveries) {
-        self.deployment = from.deployment.clone();
-    }
-
     pub(crate) fn seen_count(&self) -> usize {
         self.seen.values().map(HashSet::len).sum()
     }
@@ -76,14 +69,14 @@ pub(crate) fn mapped_listen_payload(
 }
 
 impl RuntimeKernel {
-    pub(super) fn register_placement(&self, schema: &OrbitalSchema) {
+    pub(super) fn register_placement(next: &mut super::program_snapshot::ProgramSnapshot, schema: &OrbitalSchema) {
         let Some(deployment) = &schema.deployment else {
             return;
         };
-        let mut deliveries = self.deliveries.write();
+        let placement = Arc::make_mut(&mut next.placement);
         for (unit, orbitals) in deployment {
             for orbital in orbitals {
-                deliveries.deployment.insert(orbital.clone(), unit.clone());
+                placement.insert(orbital.clone(), unit.clone());
             }
         }
     }
@@ -94,11 +87,7 @@ impl RuntimeKernel {
         let Some(unit) = self.config.unit.as_deref() else {
             return false;
         };
-        self.deliveries
-            .read()
-            .deployment
-            .get(orbital)
-            .is_some_and(|placed| placed != unit)
+        self.program().placement.get(orbital).is_some_and(|placed| placed != unit)
     }
 
     /// `listeners` without those placed in another unit: those are reached by an envelope, never by the worklist.
@@ -129,7 +118,7 @@ impl RuntimeKernel {
     }
 
     fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
-        self.registry.schemas.read().values().find_map(|schema| {
+        self.program().schemas.values().find_map(|schema| {
             schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {
                 o.traits
                     .iter()
@@ -233,8 +222,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Option<String> {
         let unit = self.config.unit.as_deref()?;
         let (seq, base, inbound) = {
-            let deliveries = self.deliveries.read();
-            if deliveries.deployment.is_empty() {
+            if self.program().placement.is_empty() {
                 return None;
             }
             let scratch = self.scratch();
@@ -253,7 +241,8 @@ impl crate::kernel::Turn<'_> {
                 continue;
             };
             let remote: Vec<ListenerInfo> = self
-                .listener_manager
+                .program()
+                .listeners
                 .matching(event, &source)
                 .into_iter()
                 .filter(|listener| self.is_remote(&listener.orbital))
@@ -266,12 +255,7 @@ impl crate::kernel::Turn<'_> {
                 .payload(payload.clone())
                 .build();
             for listener in remote {
-                let Some(to_unit) = self
-                    .deliveries
-                    .read()
-                    .deployment
-                    .get(&listener.orbital)
-                    .cloned()
+                let Some(to_unit) = self.program().placement.get(&listener.orbital).cloned()
                 else {
                     continue;
                 };
@@ -342,7 +326,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let heard = !self
-            .local_only(self.listener_manager.matching(DELIVERY_REJECTED, &source))
+            .local_only(self.program().listeners.matching(DELIVERY_REJECTED, &source))
             .is_empty();
         let failure = (!heard).then(|| {
             refusals

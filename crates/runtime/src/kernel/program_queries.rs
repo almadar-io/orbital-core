@@ -5,7 +5,7 @@ use super::*;
 impl RuntimeKernel {
     /// List all registered orbitals across all schemas.
     pub fn list_orbitals(&self) -> Vec<OrbitalInfo> {
-        let schemas = self.registry.schemas.read();
+        let schemas = self.program().schemas.clone();
         let mut orbitals = Vec::new();
 
         for schema in schemas.values() {
@@ -29,7 +29,7 @@ impl RuntimeKernel {
 
     /// Get detailed information for a single orbital.
     pub fn get_orbital(&self, orbital_name: &str) -> Option<OrbitalDetail> {
-        let schemas = self.registry.schemas.read();
+        let schemas = self.program().schemas.clone();
 
         for schema in schemas.values() {
             for orbital in &schema.orbitals {
@@ -66,87 +66,22 @@ impl RuntimeKernel {
 
     /// Declared external inputs across every registered schema.
     pub fn external_inputs(&self) -> Vec<orbital_core_base::external_inputs::ExternalInput> {
-        self.registry
-            .schemas
-            .read()
-            .values()
-            .flat_map(|schema| orbital_core_base::external_inputs::external_inputs_of(schema))
-            .collect()
+        self.program().external_inputs()
     }
 
     /// Every inline page of every registered schema, in schema-name order.
-    pub(super) fn each_inline_page(
-        &self,
-        mut visit: impl FnMut(&orbital_core_base::schema::types::PageDefinition),
-    ) {
-        let schemas = self.registry.schemas.read();
-        let mut names: Vec<&String> = schemas.keys().collect();
-        names.sort();
-        for name in names {
-            for orbital in &schemas[name].orbitals {
-                orbital
-                    .pages
-                    .iter()
-                    .flatten()
-                    .filter_map(|p| p.as_inline())
-                    .for_each(&mut visit);
-            }
-        }
+    pub(super) fn each_inline_page(&self, visit: impl FnMut(&orbital_core_base::schema::types::PageDefinition)) {
+        self.program().each_inline_page(visit)
     }
 
     /// Every trait a route page places, whatever it handles, and every trait those embed through `@trait.X` (a client
     /// frame on that page, EXEC-EVAL-9).
     pub(super) fn route_page_traits(&self) -> HashSet<String> {
-        let mut traits: HashSet<String> = HashSet::new();
-        self.each_inline_page(|page| {
-            if page.is_route() {
-                traits.extend(
-                    page.traits
-                        .iter()
-                        .flatten()
-                        .filter_map(|t| t.trait_name())
-                        .map(str::to_string),
-                );
-            }
-        });
-        traits.extend(self.lazy_routed_traits());
-        let roots: Vec<String> = traits.iter().cloned().collect();
-        traits.extend(self.trait_refs_from(&roots));
-        traits
+        self.program().route_page_traits(self.lazy_routed_traits())
     }
 
     /// The lifecycle seeds of the kept pages: each page's listed traits, then the traits they embed through `@trait.X`
     /// (mounted with the page, EXEC-EVAL-9), each trait once.
-    /// The traits listed on, or embedded by a trait listed on, a `boot` page and on no other page (EXEC-ENDPOINT-3).
-    pub(super) fn boot_only_traits(&self) -> HashSet<String> {
-        let mut boot = HashSet::new();
-        let mut other = HashSet::new();
-        self.each_inline_page(|page| {
-            let listed: Vec<String> = page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect();
-            let embedded = self.trait_refs_from(&listed);
-            let into = if page.protocol_name() == "boot" { &mut boot } else { &mut other };
-            into.extend(listed.into_iter().chain(embedded));
-        });
-        boot.retain(|name| !other.contains(name));
-        boot
-    }
-
-    /// The traits listed on, or embedded by a trait listed on, a server endpoint page and on no client page.
-    pub(super) fn server_endpoint_only_traits(&self) -> HashSet<String> {
-        use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
-        let mut server = HashSet::new();
-        let mut other = HashSet::new();
-        self.each_inline_page(|page| {
-            let listed: Vec<String> = page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect();
-            let embedded = self.trait_refs_from(&listed);
-            let serves = protocol_after_preflight(page.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client);
-            let into = if serves { &mut server } else { &mut other };
-            into.extend(listed.into_iter().chain(embedded));
-        });
-        server.retain(|name| !other.contains(name));
-        server
-    }
-
     #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn boot_mounts(
         &self,
@@ -178,9 +113,8 @@ impl RuntimeKernel {
 
     /// The entity a registered trait is bound to.
     pub fn linked_entity_of(&self, trait_name: &str) -> Option<String> {
-        self.registry
+        self.program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
     }
@@ -192,16 +126,15 @@ impl RuntimeKernel {
 
     /// Whether the registered trait `trait_name`'s tick `tick` is `[background]`: the host's only, never a browser's.
     pub fn tick_is_background(&self, trait_name: &str, tick: &str) -> bool {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         defs.get(trait_name).is_some_and(|def| def.ticks.iter().flatten().any(|t| t.name == tick && t.background))
     }
 
     /// The dispatch mode of the registered trait `trait_name`; `None` when no such trait is registered.
     pub fn trait_dispatch_mode(&self, trait_name: &str) -> Option<DispatchMode> {
         let def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()?;
         Some(self.dispatch_mode_of(&def))
@@ -264,8 +197,8 @@ impl crate::kernel::Turn<'_> {
             repaint_lifecycle_event,
         };
         if !self
+            .program()
             .capture_children
-            .read()
             .values()
             .any(|children| children.iter().any(|child| child == trait_name))
         {
@@ -275,9 +208,8 @@ impl crate::kernel::Turn<'_> {
             return false;
         }
         let Some(def) = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()
         else {
@@ -301,9 +233,8 @@ impl crate::kernel::Turn<'_> {
     ) -> Option<crate::effects::response::LifecycleEvent> {
         use crate::effects::response::LifecycleEvent;
         let def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()?;
         let state = self.mount_state_of(trait_name)?;
@@ -418,7 +349,7 @@ impl crate::kernel::Turn<'_> {
     /// forwards bound to the session's identity); `None` when no such trait is registered.
     pub fn trait_config(&self, trait_name: &str) -> Result<Option<Value>, KernelError> {
         let user = self.session_viewer()?;
-        let def = self.registry.trait_definitions.read().get(trait_name).cloned();
+        let def = self.program().trait_definitions.get(trait_name).cloned();
         let Some(def) = def else {
             return Ok(None);
         };

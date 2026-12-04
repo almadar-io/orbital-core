@@ -8,7 +8,6 @@ use super::entity_access::{
     apply_read_access, scope_fetched_rows, EntityAccessPolicies, EntityAccessTable,
 };
 use super::entity_source::{EntitySource, QueryAnswer};
-use super::listener::{ListenerManager, TriggerCallback};
 use super::process_result::{
     DeliveryEntry, EffectRun, EffectRunStatus, EntitySummary, OrbitalDetail, OrbitalInfo,
     null_payload, store_row_id, ProcessEventResult, RuntimeStats, RUNTIME_SINGLETON,
@@ -199,6 +198,8 @@ pub mod agent_ports;
 mod guests;
 pub mod refusals;
 mod program_settings;
+pub(crate) mod program_snapshot;
+use program_snapshot::TableView;
 mod reply_wait;
 pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
@@ -391,7 +392,7 @@ impl crate::kernel::Turn<'_> {
         user: &Value,
         view: &DispatchView,
     ) -> bool {
-        let Some(trait_def) = self.registry.trait_definitions.read().get(trait_name).cloned() else {
+        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return false;
         };
         let mut ctx = self.step_context(self.step_facts(&trait_def, from, source_payload.clone(), user, now));
@@ -409,13 +410,8 @@ struct StepScope {
     scratches: run_scratch::ScratchKey,
 }
 
-/// What the registered programs present with: their theme presets, the viewer's light/dark mode, and the root nav
-/// entries `@pages` resolves to.
+/// What a viewer's presentation holds beside the program's theme presets (`ProgramSnapshot`).
 struct Presentation {
-    /// The theme presets the registered programs carry (`themeDefinitions`,
-    /// written by `orb` when it compiles a program) — the kernel has no
-    /// filesystem access at runtime. Additive across registrations.
-    theme_presets: Arc<RwLock<ThemePresets>>,
     /// The kernel's tracked light/dark toggle, independent of what a
     /// declared theme's key suffix says — `@currentTheme` resolution honors
     /// this over the declared suffix when EXPLICITLY set via
@@ -424,78 +420,29 @@ struct Presentation {
     /// Light (§157/C7 `theme-declaration`: a `-dark` key must not be
     /// overridden by an ambient default no one asked for).
     theme_mode: Arc<RwLock<Option<ThemeMode>>>,
-    /// `@pages`: the app's root nav entries over every registered program; the empty list while none
-    /// declares a labeled root page (LOLO "Nav entries").
-    nav_pages: Arc<RwLock<Value>>,
 }
 
 /// The registered programs as the kernel looks them up: each program's schema, where each trait lives and its
 /// definition, and each entity's definition, defaults, access policies and embedded rows.
 struct Registry {
-    /// Shared with every fork (EXEC-DIST-5): a registration replaces the entry, never mutates it.
-    schemas: Arc<RwLock<Arc<HashMap<String, Arc<OrbitalSchema>>>>>,
-    /// `program/self`'s value per registered program, held with the schema it was made from: a registration that
-    /// replaces the schema makes the entry stale, and the next read rebuilds it.
-    program_values: Arc<RwLock<HashMap<String, (Arc<OrbitalSchema>, Value)>>>,
-    /// Trait name to the schema and orbital index that declare it, rebuilt on every registration.
-    trait_homes: Arc<RwLock<Arc<HashMap<String, (String, usize)>>>>,
-    /// The traits of orbitals whose every page is a protocol endpoint (EXEC-ENDPOINT-5): the server's, so a client
-    /// session's view record never holds their frames. Rebuilt with `trait_homes`.
-    endpoint_traits: Arc<RwLock<Arc<HashSet<String>>>>,
-    /// The traits mounted on a `boot` endpoint and on no other page: mounted for the program's life with one instance,
-    /// in the program session, whichever session's dispatch delivers to them (EXEC-DIST-9). Rebuilt with `trait_homes`.
-    boot_traits: Arc<RwLock<Arc<HashSet<String>>>>,
-    /// The traits mounted on a server endpoint (`boot`, `http`, `stdio`: a protocol whose side is not the client's) and on
-    /// no client page: their keyed rows are owners a scheduler runs (EXEC-CONC-10). Rebuilt with `trait_homes`.
-    server_endpoint_traits: Arc<RwLock<Arc<HashSet<String>>>>,
-    trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>>,
-    /// Each trait's embedded children (`@trait.X` in its config or state machine), read once when it registers;
-    /// a definition never changes after registration, so a dispatch never re-walks it.
-    embedded_trait_refs: Arc<RwLock<Arc<HashMap<String, Arc<Vec<String>>>>>>,
-    /// Every registered inline `EntityDefinition`, keyed by entity name —
-    /// populated additively alongside `entity_policies` in `register_schema`
-    /// (same loop, same inline-only/additive-across-registrations contract).
-    /// Policy and residence readers resolve a trait's linked entity here;
-    /// `DispatchMode` never does (it is the trait's declared `dispatch`).
-    entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>>,
-    /// Each entity type's declared field defaults as one object (`Null` when none), built when the
-    /// schema registers; `read_trait_entity` layers a row and a frame over it.
-    entity_defaults: Arc<RwLock<Arc<HashMap<String, SharedEntity>>>>,
-    /// Schema-derived `@read`/`@create`/`@update`/`@delete` directives, keyed
-    /// by entity name — populated at `register_schema`, shared with the
-    /// `EffectExecutor` (write side) and `EntitySourceHandler` (read side) so
-    /// every entity mutation/fetch is checked no matter which trait issues it.
-    entity_policies: Arc<RwLock<Arc<EntityAccessTable>>>,
-    /// Inverse of every registered trait's `trait_embed_ids` (§158), rebuilt
-    /// from the full accumulated `trait_definitions` at the end of each
-    /// `register_schema` call so it stays additive across registrations like
-    /// the rest of the kernel's schema-derived tables. `dispatch` reads it to
-    /// bubble a seed event up an embedded trait's host chain.
-    embed_index: Arc<RwLock<Arc<EmbedIndex>>>,
-    /// Each entity's declared row shape, built on its first row check and dropped on every registration.
-    row_shapes: Arc<RwLock<HashMap<String, Option<Arc<orbital_core_base::ir::types::DeclaredShape>>>>>,
-    /// Per emitting trait and event, the payload fields its contract declares as a sealed type (`Verified`) with that
-    /// type's name, built when the trait registers: such a field reaches a host as `{ sealed: <type> }` and no more.
-    sealed_emit_fields: Arc<RwLock<Arc<HashMap<String, HashMap<String, Vec<(String, String)>>>>>>,
-    /// What the browser can use of the program (EXEC-DIST-8): the fields it reads of each frame and the events pattern
-    /// props name, built on first use and dropped when a trait registers.
-    browser_reads: Arc<RwLock<Option<Arc<browser_reads::BrowserFacts>>>>,
-    /// Each trait's `@config` root with its forwards resolved, built on first use and dropped when a trait registers.
-    config_defaults: Arc<RwLock<HashMap<String, Value>>>,
-    /// The listens of the orbitals a client program leaves out (`_metadata.serverListens`): a client step whose emit
-    /// one of them hears owes the host a leg (EXEC-DIST-2). Empty on a server kernel, which registers those orbitals.
-    server_listens: Arc<RwLock<Arc<Vec<orbital_core_base::schema::types::ServerListen>>>>,
+    /// The registered program, one immutable value replaced whole by a registration (P-058 W15); shared by design
+    /// with every kernel of the program.
+    program: program_snapshot::ProgramSlot,
+    /// Held while a registration builds the next snapshot, so two registrations never build on the same one.
+    registering: Arc<orbital_core_base::sync::Mutex<()>>,
     /// What this kernel's checks at load found and the last one's time (EXEC-LOAD-3); a fork keeps its own.
     load_tally: load_check::LoadTally,
 }
 
-/// What the program may reach outside the kernel: its egress origins, its os grants, and the credentials of
-/// the program a host names this kernel the console of.
+impl Registry {
+    fn over(program: program_snapshot::ProgramSlot, registering: Arc<orbital_core_base::sync::Mutex<()>>) -> Self {
+        Self { program, registering, load_tally: Default::default() }
+    }
+}
+
+/// What a host places beside the program's declared grants (`ProgramSnapshot`): the anchors, the credentials of the
+/// program a host names this kernel the console of, and the denials given.
 struct Grants {
-    /// The `egress` origins the registered programs declare: the only hosts the `http` effect may reach.
-    egress: Arc<RwLock<Vec<String>>>,
-    /// The `os/` grants the registered programs declare, held per orbital.
-    os_grants: Arc<RwLock<Arc<OsGrantTable>>>,
     /// Where the host places the anchored grants: every check of a resolved grant reads these.
     #[cfg(feature = "std")]
     os_anchors: Arc<RwLock<orbital_core_base::os_grants::OsAnchors>>,
@@ -532,7 +479,6 @@ pub struct RuntimeKernel {
     machine: StateMachineCore,
     effect_executor: Arc<EffectExecutor>,
     event_bus: SharedEventBus,
-    listener_manager: Arc<ListenerManager>,
     /// What a host set for the whole program, one value for every kernel of it.
     settings: Arc<program_settings::ProgramSettings>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
@@ -553,8 +499,6 @@ pub struct RuntimeKernel {
     i18n: Arc<RwLock<KernelI18n>>,
     /// The program's placement, the envelope ids accepted per sender and the dispatch origin in flight (EXEC-QUEUE-9).
     deliveries: Arc<RwLock<envelope::Deliveries>>,
-    /// Referrer trait -> the embedded children to re-render under its payload (`callsite_capture`).
-    capture_children: Arc<RwLock<HashMap<String, Vec<String>>>>,
     /// The program's lazy orbitals not loaded yet and the source that loads them (EXEC-LOAD-2).
     lazy: Arc<lazy::LazyOrbitals>,
     /// What each session owns as one record: its trait frames and carried rows, its bound theme and locale, what its renders saw at the last repaint check,
@@ -629,9 +573,8 @@ impl std::fmt::Debug for RuntimeKernel {
             .field("config", &self.config)
             .field("effect_executor", &self.effect_executor)
             .field("event_bus", &self.event_bus)
-            .field("listener_manager", &self.listener_manager)
-            .field("schemas", &self.registry.schemas)
-            .field("trait_definitions", &self.registry.trait_definitions)
+            .field("schemas", &self.program().schemas)
+            .field("trait_definitions", &self.program().trait_definitions)
             .field("host_fans_out", &self.settings.host_fans_out)
             .finish()
     }
@@ -814,7 +757,7 @@ impl RuntimeKernel {
             parent.map(|p| Arc::clone(pick(p))).unwrap_or_else(fresh)
         }
         let event_bus = parent.map(|p| p.event_bus.clone()).unwrap_or_else(shared_bus);
-        let entity_policies: Arc<RwLock<Arc<EntityAccessTable>>> = share(parent, |p| &p.registry.entity_policies, Arc::default);
+        let program: program_snapshot::ProgramSlot = share(parent, |p| &p.registry.program, Arc::default);
         let unit_stack: Arc<viewer_scope::UnitStack> = share(parent, |p| &p.step.unit, Arc::default);
         let id = NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let scratches = run_scratch::ScratchKey::of(id, Arc::clone(&unit_stack));
@@ -837,34 +780,28 @@ impl RuntimeKernel {
             .with_call_scope(call_scope),
         });
         let entity_source: Arc<dyn EntitySource> = io.clone();
-        let entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>> = share(parent, |p| &p.registry.entity_definitions, Arc::default);
         let records: Arc<dispatch_scope::ProcessRecords> = share(parent, |p| &p.records, Arc::default);
-        let schemas: Arc<row_intake::Schemas> = share(parent, |p| &p.registry.schemas, Arc::default);
-        let row_shapes: Arc<row_intake::RowShapes> = share(parent, |p| &p.registry.row_shapes, Arc::default);
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
             io: io.clone(),
-            entity_policies: entity_policies.clone(),
-            entity_definitions: entity_definitions.clone(),
+            program: Arc::clone(&program),
             written: share(parent, |p| &p.rows.written, Arc::default),
             records: Arc::clone(&records),
-            row_shapes: Arc::clone(&row_shapes),
-            schemas: Arc::clone(&schemas),
             unchecked: share(parent, |p| &p.rows.unchecked, Arc::default),
         });
-        let trait_definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>> = share(parent, |p| &p.registry.trait_definitions, Arc::default);
         let settings: Arc<program_settings::ProgramSettings> = share(parent, |p| &p.settings, Arc::default);
-        let mode_table = Arc::clone(&trait_definitions);
+        let mode_table = Arc::clone(&program);
         let mut executor = EffectExecutor::new(environment)
             .with_trait_modes(Arc::new(move |name: &str| {
                 mode_table
                     .read()
+                    .trait_definitions
                     .get(name)
                     .map(|def| def.dispatch_mode(None, &orbital_core_base::runs_on::Residence::none()))
             }))
             .with_fetch_handler(entity_handler.clone())
             .with_persistence(entity_handler.clone())
-            .with_entity_policies(entity_policies.clone())
+            .with_policy_view(TableView::of(&program, |p| &p.entity_policies))
             .with_program_streams(Arc::clone(&settings.asks_viewer), Arc::clone(&settings.host_streams));
         // Threaded BEFORE the `Arc` wrap (`EffectExecutor::with_delegate` is a
         // consuming builder) — every client-role kernel is configured with the
@@ -882,16 +819,13 @@ impl RuntimeKernel {
         }
         let effect_executor = Arc::new(executor);
 
-        let listener_manager = share(parent, |p| &p.listener_manager, || Arc::new(ListenerManager::new(event_bus.clone())));
-
         let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = share(parent, |p| &p.sessions.ended_sessions, Arc::default);
         let mem: Arc<RwLock<mem_table::MemTable>> = share(parent, |p| &p.mem, Arc::default);
         let mem_view = Arc::new(mem_table::StepMem::new(Arc::clone(&mem), scratches.clone()));
-        let os_grants: Arc<RwLock<Arc<OsGrantTable>>> = share(parent, |p| &p.grants.os_grants, Arc::default);
         let view_records: Arc<view_record::ViewRecords> = share(parent, |p| &p.view_records, Arc::default);
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = share(parent, |p| &p.mount_ledger, Arc::default);
         let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = share(parent, |p| &p.guests, Arc::default);
-        let introspect = Arc::new(kernel_introspect::StepKernel::new(scratches.clone(), Arc::clone(&io), Arc::clone(&os_grants), Arc::downgrade(&guests)));
+        let introspect = Arc::new(kernel_introspect::StepKernel::new(scratches.clone(), Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
         let renders: Arc<RwLock<RenderStore>> = share(parent, |p| &p.renders, Arc::default);
         let deadlines: Arc<deadlines::Deadlines> = share(parent, |p| &p.deadlines, Arc::default);
         let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = share(parent, |p| &p.self_ref, Arc::default);
@@ -917,27 +851,7 @@ impl RuntimeKernel {
             machine: StateMachineCore::new(),
             effect_executor,
             event_bus,
-            listener_manager,
-            registry: Registry {
-                schemas,
-                program_values: share(parent, |p| &p.registry.program_values, Arc::default),
-                trait_homes: share(parent, |p| &p.registry.trait_homes, Arc::default),
-                endpoint_traits: share(parent, |p| &p.registry.endpoint_traits, Arc::default),
-                boot_traits: share(parent, |p| &p.registry.boot_traits, Arc::default),
-                server_endpoint_traits: share(parent, |p| &p.registry.server_endpoint_traits, Arc::default),
-                trait_definitions,
-                embedded_trait_refs: share(parent, |p| &p.registry.embedded_trait_refs, Arc::default),
-                entity_definitions,
-                entity_defaults: share(parent, |p| &p.registry.entity_defaults, Arc::default),
-                entity_policies,
-                embed_index: share(parent, |p| &p.registry.embed_index, Arc::default),
-                row_shapes,
-                sealed_emit_fields: share(parent, |p| &p.registry.sealed_emit_fields, Arc::default),
-                browser_reads: share(parent, |p| &p.registry.browser_reads, Arc::default),
-                config_defaults: share(parent, |p| &p.registry.config_defaults, Arc::default),
-                server_listens: share(parent, |p| &p.registry.server_listens, Arc::default),
-                load_tally: Default::default(),
-            },
+            registry: Registry::over(program, share(parent, |p| &p.registry.registering, Arc::default)),
             settings,
             reply_waiters: share(parent, |p| &p.reply_waiters, Arc::default),
             entity_source,
@@ -976,22 +890,17 @@ impl RuntimeKernel {
             i18n: share(parent, |p| &p.i18n, Arc::default),
             step: StepScope { unit: unit_stack, scratches },
             grants: Grants {
-                egress: share(parent, |p| &p.grants.egress, Arc::default),
-                os_grants,
                 #[cfg(feature = "std")]
                 os_anchors: share(parent, |p| &p.grants.os_anchors, Arc::default),
                 managed_credentials: share(parent, |p| &p.grants.managed_credentials, Arc::default),
                 denials: share(parent, |p| &p.grants.denials, Arc::default),
             },
             deliveries: share(parent, |p| &p.deliveries, Arc::default),
-            capture_children: share(parent, |p| &p.capture_children, Arc::default),
             lazy: share(parent, |p| &p.lazy, Arc::default),
             store_seeds: share(parent, |p| &p.store_seeds, Arc::default),
             store_calls,
             presentation: Presentation {
-                theme_presets: share(parent, |p| &p.presentation.theme_presets, || Arc::new(RwLock::new(ThemePresets::new()))),
                 theme_mode: share(parent, |p| &p.presentation.theme_mode, Arc::default),
-                nav_pages: share(parent, |p| &p.presentation.nav_pages, || Arc::new(RwLock::new(Value::array(Vec::new())))),
             },
             deferred_seq: share(parent, |p| &p.deferred_seq, Arc::default),
             postponed,
@@ -1001,9 +910,6 @@ impl RuntimeKernel {
             renders,
         }
         ;
-        if let Some(parent) = parent {
-            kernel.copy_kernel_grants(parent);
-        }
         kernel
     }
 
@@ -1125,9 +1031,10 @@ impl RuntimeKernel {
 
     /// Get runtime statistics.
     pub fn stats(&self) -> RuntimeStats {
+        let registered = self.program();
         RuntimeStats {
-            registered_schemas: self.registry.schemas.read().len(),
-            registered_traits: self.registry.trait_definitions.read().len(),
+            registered_schemas: registered.schemas.len(),
+            registered_traits: registered.trait_definitions.len(),
             active_instances: self.records.state_count(),
             cached_entities: self.entity_source.count(),
         }
@@ -1147,7 +1054,7 @@ impl RuntimeKernel {
 
     /// The traits a client kernel mounts when it loads its program (`dispatchKernel.mount`).
     pub fn dispatch_kernel_mounts(&self) -> Vec<String> {
-        self.settings.dispatch_kernel.read().as_ref().map(|kernel| kernel.mount.clone()).unwrap_or_default()
+        self.program().dispatch_kernel.as_ref().map(|kernel| kernel.mount.clone()).unwrap_or_default()
     }
 
     pub fn set_direct_os(&self, direct: Option<Arc<dyn super::resumable::DirectOs>>) {
@@ -1264,9 +1171,8 @@ fn state_render_sources(trait_def: &TraitDefinition, state_name: &str) -> Result
 /// delivery the host already sent is not posted back (G-CROSS-643).
 fn dispatch_log_of(kernel: &RuntimeKernel, trait_name: &str, entry: &DeliveryEntry) -> Option<DispatchLog> {
     let reads = kernel
-        .registry
+        .program()
         .trait_definitions
-        .read()
         .get(trait_name)
         .is_some_and(|def| def.reads_dispatch_memory());
     if !reads {

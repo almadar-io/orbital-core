@@ -82,7 +82,7 @@ impl RuntimeKernel {
 
     /// Whether `row` of `trait_name` is addressed by key: its trait has a `per` listener and `row` is not the singleton.
     pub(super) fn is_keyed_row(&self, trait_name: &str, row: &str) -> bool {
-        row != RUNTIME_SINGLETON && self.listener_manager.is_keyed(trait_name)
+        row != RUNTIME_SINGLETON && self.program().listeners.is_keyed(trait_name)
     }
 
     /// What names the process of a keyed row of `trait_name`: its entity when that is `[shared]`, else the trait.
@@ -129,7 +129,7 @@ impl RuntimeKernel {
 
     /// The `@intrinsic` field names of the `[shared]` entity `trait_name` is bound to, when it has any.
     pub(super) fn trait_shared_intrinsic(&self, trait_name: &str) -> Option<Vec<String>> {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let entity_type = defs
             .get(trait_name)
             .and_then(|d| d.linked_entity.as_deref())
@@ -188,7 +188,7 @@ impl crate::kernel::Turn<'_> {
         source_payload: &Value,
         user: Value,
     ) -> Result<String, String> {
-        let Some(trait_def) = self.registry.trait_definitions.read().get(trait_name).cloned() else {
+        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return Err(format!("the `per` key's listener `{trait_name}` is not registered"));
         };
         let initial = self.get_initial_state(trait_name).unwrap_or_default();
@@ -274,9 +274,8 @@ impl crate::kernel::Turn<'_> {
     /// (EXEC-TICK-5), so dropping the row ends its ticks.
     pub(super) fn keyed_row_is_quiet(&self, trait_name: &str, row: &str) -> bool {
         let Some(def) = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()
         else {
@@ -300,7 +299,7 @@ impl crate::kernel::Turn<'_> {
         if self.has_deferred_asks(&def.name, row) {
             return false;
         }
-        let defaults = self.registry.entity_defaults.read().get(entity_type).cloned().unwrap_or_default();
+        let defaults = self.program().entity_defaults.get(entity_type).cloned().unwrap_or_default();
         RuntimeKernel::non_default_fields(entity) == RuntimeKernel::non_default_fields(&defaults)
     }
 
@@ -875,7 +874,7 @@ mod session_end_tests {
     }
 
     fn instance_in(kernel: &RuntimeKernel, process: &ProcessKey, trait_name: &str, key: &str) {
-        let trait_def = kernel.registry.trait_definitions.read()[trait_name].clone();
+        let trait_def = kernel.program().trait_definitions[trait_name].clone();
         kernel.records.write_key(process, |record| {
             record.states.get_or_create_state(&trait_def, Some(key), 0).expect("the instance is made");
         });

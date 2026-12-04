@@ -531,7 +531,7 @@ impl crate::kernel::Turn<'_> {
                 // The server's own endpoint orbitals are not in the client's program (EXEC-ENDPOINT-5): their frames
                 // never enter the client's record, so they neither advance its versions nor reach its snapshots.
                 let writes: Vec<(String, FrameWrite)> = {
-                    let endpoint = self.registry.endpoint_traits.read();
+                    let endpoint = self.program().endpoint_traits.clone();
                     writes.into_iter().filter(|(frame, _)| !endpoint.contains(frame)).collect()
                 };
                 let mut parts = self.view_records.parts.lock();
@@ -626,6 +626,7 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         whole_frames: bool,
     ) -> Vec<(String, FrameWrite)> {
+        let registered = self.program();
         if whole_frames {
             let mut whole: IndexMap<String, ValueMap> = IndexMap::default();
             for (trait_name, outcome) in outcomes {
@@ -665,13 +666,13 @@ impl crate::kernel::Turn<'_> {
                 .into_iter()
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
                 .collect();
-            let boot = self.registry.boot_traits.read();
+            let boot = &registered.boot_traits;
             self.push_state_writes(outcomes, &|t: &str| boot.contains(t), &mut writes);
             return writes;
         }
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
-        let boot = self.registry.boot_traits.read();
+        let boot = &registered.boot_traits;
         for (trait_name, outcome) in outcomes {
             // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
             if !outcome.executed || boot.contains(trait_name) {
@@ -743,7 +744,7 @@ impl crate::kernel::Turn<'_> {
         if !logs {
             return;
         }
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         for (trait_name, outcome) in outcomes {
             let server_run = defs.get(trait_name).is_some_and(|def| self.dispatch_mode_of(def) == DispatchMode::PersistedAwaited);
             if outcome.executed && server_run && !boot(trait_name) {
@@ -895,7 +896,7 @@ impl RuntimeKernel {
     /// The trait a frame is written through and its entity type: the frame's own trait, or any trait bound to the
     /// `[shared]` entity.
     fn frame_home(&self, frame: &str) -> Option<(String, String)> {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         match frame.strip_prefix("$shared::") {
             Some(entity) => defs
                 .values()
@@ -930,7 +931,7 @@ impl RuntimeKernel {
 
     /// Whether the client keeps its own copy of every trait bound to `frame`: a host's report of it is ignored.
     fn frame_is_kept_here(&self, frame: &str, kept_here: &dyn Fn(&str) -> bool) -> bool {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         match frame.strip_prefix("$shared::") {
             Some(entity) => defs
                 .values()
@@ -945,7 +946,7 @@ impl RuntimeKernel {
     /// all). A field both sides set is the host's (K5 S10 rules it).
     fn field_owned_here(&self, frame: &str, field: &str) -> bool {
         let Some(entity) = frame.strip_prefix("$shared::") else { return false };
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let (mut client, mut host) = (false, false);
         for def in defs.values().filter(|def| def.linked_entity.as_deref() == Some(entity)) {
             if !trait_sets_field(def, field) {
@@ -1324,9 +1325,8 @@ impl crate::kernel::Turn<'_> {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let state = predictions.states.get(&state_instance(trait_name, eid)).cloned().unwrap_or(shown.state);
         let entity_type = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());

@@ -306,10 +306,12 @@ impl RuntimeKernel {
     /// deferred, and every ask those asks' completions and dispatches deferred, has settled, the seeds run as the next
     /// dispatch, sent to the same mailbox as the same viewer. Nothing waits in between: the settle wakes the seeds. The
     /// host waits on the one reply, the deliveries' outcomes then the seeds'. A mount the kernel runs where it was posted
-    /// (no scheduler owns it) runs both steps here.
+    /// (no scheduler owns it) runs both steps here. `by` is the poster's turn: the session or asking run the mount is
+    /// for (P-058 step 11 B3).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn post_route_mount(
         self: &Arc<Self>,
+        by: &crate::kernel::Turn<'_>,
         mount: crate::kernel::viewer_dispatch::RouteMount,
         client_id: Option<String>,
         lineage: Option<Arc<super::mount_barrier::MountLineage>>,
@@ -321,7 +323,7 @@ impl RuntimeKernel {
         if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload) {
             return ViewerReply::answered(Err(error.into()));
         }
-        let announced = match route.as_deref().map(|route| self.host_turn(None).route_mount_deliveries(route, crumb.as_deref())).transpose() {
+        let announced = match route.as_deref().map(|route| by.route_mount_deliveries(route, crumb.as_deref())).transpose() {
             Err(error) => return ViewerReply::answered(Err(error.into())),
             Ok(deliveries) => deliveries.unwrap_or_default(),
         };
@@ -332,7 +334,7 @@ impl RuntimeKernel {
         let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>, announces: bool| {
             let dispatch = ViewerDispatch::new(client_id.clone(), lineage, None, start);
             let dispatch = if announces { dispatch.announcing() } else { dispatch };
-            self.host_turn(None).post_dispatch(match route.as_deref() { Some(route) => dispatch.routing(route), None => dispatch }, to)
+            by.post_dispatch(match route.as_deref() { Some(route) => dispatch.routing(route), None => dispatch }, to)
         };
         if announced.is_empty() {
             return post(seeding, lineage, false);
@@ -470,7 +472,7 @@ impl RuntimeKernel {
     pub(in crate::kernel) fn endpoint_step(&self, trait_name: &str) -> bool {
         !self.effect_executor.environment().is_client()
             && !self.program_wide(trait_name)
-            && self.registry.server_endpoint_traits.read().contains(trait_name)
+            && self.program().server_endpoint_traits.contains(trait_name)
     }
 
     #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
@@ -487,7 +489,7 @@ impl RuntimeKernel {
     /// on the singleton otherwise, as the row it covers in a tick's run (EXEC-TICK-5, [`RuntimeKernel::tick_rows`]).
     fn step_tick_plan(&self, trait_name: &str, row: Option<&str>, tick_name: &str) -> SeedPlan {
         let mut plan = Self::tick_plan(trait_name, Some(row.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), tick_name);
-        if let (false, Some(seed)) = (self.listener_manager.is_keyed(trait_name), plan.tick.as_mut()) {
+        if let (false, Some(seed)) = (self.program().listeners.is_keyed(trait_name), plan.tick.as_mut()) {
             seed.state_entity = crate::process_result::RUNTIME_SINGLETON.to_string();
         }
         plan
@@ -1245,7 +1247,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         self.ensure_trait_loaded(trait_name)?;
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let declared = defs.get(trait_name).ok_or_else(|| {
             DispatchError::Kernel(KernelError::TraitNotFound(trait_name.to_string()))
         })?;
@@ -1415,9 +1417,8 @@ impl crate::kernel::Turn<'_> {
         let mut plans = Vec::new();
         for seed in seeds {
             if !self
-                .registry
+                .program()
                 .trait_definitions
-                .read()
                 .contains_key(&seed.r#trait)
             {
                 continue;
@@ -1514,7 +1515,7 @@ impl crate::kernel::Turn<'_> {
         if !(observer.enabled)() {
             return;
         }
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let outcomes = run
             .outcomes
             .iter()

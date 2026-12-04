@@ -17,8 +17,8 @@ impl RuntimeKernel {
         trait_name: &str,
         tick_name: &str,
     ) -> Option<orbital_core_base::schema::types::TickDefinition> {
-        self.registry.trait_definitions
-            .read()
+        self.program()
+            .trait_definitions
             .get(trait_name)?
             .ticks
             .as_ref()?
@@ -29,9 +29,8 @@ impl RuntimeKernel {
 
     /// The entity a firing of a tick of `trait_name` runs over: its linked entity, else one named after the trait.
     pub fn tick_entity_type(&self, trait_name: &str) -> String {
-        self.registry
+        self.program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .and_then(|def| def.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string())
@@ -45,7 +44,7 @@ impl RuntimeKernel {
         let ids = rows
             .iter()
             .filter_map(|row| row.get_path("id").and_then(|id| id.as_str().map(str::to_string)));
-        let keyed = self.listener_manager.is_keyed(trait_name);
+        let keyed = self.program().listeners.is_keyed(trait_name);
         let mut covered: Vec<TickRow> = ids
             .map(|id| TickRow {
                 state_entity: if keyed { id.clone() } else { held.to_string() },
@@ -53,9 +52,8 @@ impl RuntimeKernel {
             })
             .collect();
         let singleton_entity = self
-            .registry
+            .program()
             .entity_definitions
-            .read()
             .get(&self.tick_entity_type(trait_name))
             .is_some_and(|def| {
                 matches!(def.persistence, Some(orbital_core_base::schema::Persistence::Runtime))
@@ -173,7 +171,7 @@ impl crate::kernel::Turn<'_> {
     /// trait's singleton instance is in one of them, so the tick will fire. A tick naming no state runs in every
     /// state and is never pending (EXEC-INBOUND awaited answer).
     pub fn pending_background_ticks(&self) -> Vec<(String, String)> {
-        let defs: Vec<Arc<TraitDefinition>> = self.registry.trait_definitions.read().values().cloned().collect();
+        let defs: Vec<Arc<TraitDefinition>> = self.program().trait_definitions.values().cloned().collect();
         let mut pending = Vec::new();
         for def in &defs {
             let Some(state) = self.get_state(&def.name, None) else {
@@ -279,8 +277,8 @@ impl crate::kernel::Turn<'_> {
 
         self.ensure_trait_loaded(trait_name)?;
         let trait_def = self
-            .registry.trait_definitions
-            .read()
+            .program()
+            .trait_definitions
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
@@ -530,7 +528,7 @@ impl crate::kernel::Turn<'_> {
         let _restore = self.restore_on_crash();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         self.ensure_trait_loaded(trait_name)?;
-        if !self.registry.trait_definitions.read().contains_key(trait_name) {
+        if !self.program().trait_definitions.contains_key(trait_name) {
             return Err(KernelError::TraitNotFound(trait_name.to_string()));
         }
         // The leg replays the tick from the pre-tick row, so the store applies its writes once.
@@ -545,7 +543,7 @@ impl crate::kernel::Turn<'_> {
             (Vec::new(), Vec::new())
         } else {
             let residence = orbital_core_base::runs_on::Residence::of_entities(
-                self.registry.entity_definitions.read().values(),
+                self.program().entity_definitions.values(),
             );
             tick_own
                 .into_iter()
@@ -684,8 +682,8 @@ impl crate::kernel::Turn<'_> {
         let _restore = self.restore_on_crash();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let trait_def = self
-            .registry.trait_definitions
-            .read()
+            .program()
+            .trait_definitions
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;

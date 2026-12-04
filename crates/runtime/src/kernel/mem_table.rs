@@ -824,7 +824,7 @@ impl RuntimeKernel {
     }
 
     fn mem_granted(&self, orbital: Option<&str>, need: &OsRequirement) -> Result<(), OsError> {
-        if self.grants.os_grants.read().allows(orbital, need) {
+        if self.program().os_grants.allows(orbital, need) {
             return Ok(());
         }
         Err(refuse(OsErrorKind::Denied, "no mem grant covers it"))

@@ -8,7 +8,7 @@ impl RuntimeKernel {
     /// left out, declared stamps, `@now` defaults and literal defaults set on the kernel's clock where the row leaves
     /// them blank. An entity the kernel does not know seeds its rows as they are.
     pub(crate) fn new_rows(&self, entity_type: &str, rows: &[Value]) -> Vec<Value> {
-        let table = Arc::clone(&*self.registry.entity_policies.read());
+        let table = self.program().entity_policies.clone();
         let Some(policies) = table.get(entity_type) else {
             return rows.to_vec();
         };
@@ -70,7 +70,7 @@ impl RuntimeKernel {
         if !matches!(row, Value::Object(_)) {
             return fail("row must be an object".to_string());
         }
-        let Some(policies) = self.registry.entity_policies.read().get(entity).cloned() else {
+        let Some(policies) = self.program().entity_policies.get(entity).cloned() else {
             return fail(format!("`{entity}` is not an entity of this program"));
         };
         let mut viewer_ctx = BindingContext::new();

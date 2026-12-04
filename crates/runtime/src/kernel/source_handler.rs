@@ -8,20 +8,22 @@ use super::*;
 pub(super) struct EntitySourceHandler {
     pub(super) source: Arc<dyn EntitySource>,
     pub(super) io: Arc<IoPort>,
-    pub(super) entity_policies: Arc<RwLock<Arc<EntityAccessTable>>>,
-    pub(super) entity_definitions: Arc<RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>>,
+    /// The registered program: its access directives, entity definitions and row shapes, which a row is checked
+    /// against before it is written.
+    pub(super) program: super::program_snapshot::ProgramSlot,
     /// Entity types the kernel has written since the render store last heard (EXEC-RENDER-3).
     pub(super) written: Arc<orbital_core_base::sync::Mutex<BTreeSet<String>>>,
     /// The sessions' identity bindings: a write to the persistent `[identity]` entity drops each held row (EXEC-IDENTITY-1).
     pub(super) records: Arc<super::dispatch_scope::ProcessRecords>,
-    /// The registry's row shapes and programs: a row is checked against its declaration before it is written.
-    pub(super) row_shapes: Arc<super::row_intake::RowShapes>,
-    pub(super) schemas: Arc<super::row_intake::Schemas>,
     /// The writes made unchecked because their entity's declaration has no checkable shape.
     pub(super) unchecked: Arc<super::row_intake::UncheckedWrites>,
 }
 
 impl EntitySourceHandler {
+    fn snapshot(&self) -> Arc<super::program_snapshot::ProgramSnapshot> {
+        Arc::clone(&self.program.read())
+    }
+
     /// This handler asking the host for the step `step` names; `None` when `step` is not a step of this kernel.
     pub(super) fn stepped(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<Self>> {
         let io = Arc::new(self.io.view(Some(IoPort::step_of(step)?)));
@@ -31,7 +33,7 @@ impl EntitySourceHandler {
     /// Why the row a write would leave does not fit its entity's declaration: the check a store's answer is read
     /// through, made before the store is asked. An update's `data` is checked as the fields it sets.
     fn outgoing_misfit(&self, entity_type: &str, id: &str, data: &Value) -> Option<String> {
-        let misfit = super::row_intake::RowCheck { shapes: &self.row_shapes, definitions: &self.entity_definitions, schemas: &self.schemas }
+        let misfit = super::row_intake::RowCheck { program: &self.snapshot() }
             .outgoing_misfit(entity_type, id, data, &self.unchecked);
         if let Some(message) = &misfit {
             tracing::warn!(entity_type, id, error = %message, "persist refused before the write: the row does not fit its declaration");
@@ -52,8 +54,8 @@ impl EntitySourceHandler {
     pub(super) fn note_write(&self, entity_type: &str) {
         self.written.lock().insert(entity_type.to_string());
         let persistent_identity = self
+            .snapshot()
             .entity_definitions
-            .read()
             .get(entity_type)
             .is_some_and(|def| def.identity && def.persistence != Some(orbital_core_base::schema::Persistence::Runtime));
         if persistent_identity {
@@ -173,7 +175,7 @@ impl EntitySourceHandler {
 
     /// The `@read` policy a read of `entity_type` at `site` is scoped by, once the read gate lets it through.
     fn read_policy(&self, entity_type: &str, site: crate::entity_access::ReadSite) -> Result<Option<Value>, String> {
-        match crate::entity_access::read_gate(self.entity_policies.read().get(entity_type), entity_type, site) {
+        match crate::entity_access::read_gate(self.snapshot().entity_policies.get(entity_type), entity_type, site) {
             crate::entity_access::ReadScope::Refused(message) => Err(message),
             scope => Ok(scope.policy().cloned()),
         }
@@ -181,8 +183,8 @@ impl EntitySourceHandler {
 
     /// The fields `entity_type`'s predicates may compare as present: `id` and the entity's required ones.
     pub(super) fn required_fields_of(&self, entity_type: &str) -> HashSet<String> {
-        self.entity_policies
-            .read()
+        self.snapshot()
+            .entity_policies
             .get(entity_type)
             .map(|p| p.required_fields.iter().cloned().collect())
             .unwrap_or_default()
@@ -310,7 +312,7 @@ impl EntitySourceHandler {
         let mut compiled: Option<FetchPage> = None;
         // EXEC-FETCH-1: a collection fetch with no authored order is ordered by `createdAt`, then `id`. An entity that
         // declares no `createdAt` has no stamped row, so that order is `id`, which every store can apply with its window.
-        let stamped = self.entity_policies.read().get(entity_type).is_none_or(|p| p.declares_created_at);
+        let stamped = self.snapshot().entity_policies.get(entity_type).is_none_or(|p| p.declares_created_at);
         let default_order = if stamped {
             default_row_order()
         } else {
@@ -326,8 +328,8 @@ impl EntitySourceHandler {
         };
         if id.is_none() {
             let required_fields: Vec<String> = self
+                .snapshot()
                 .entity_policies
-                .read()
                 .get(entity_type)
                 .map(|p| p.required_fields.clone())
                 .unwrap_or_default();
@@ -453,7 +455,7 @@ impl EntitySourceHandler {
         if let Some(include) = include.filter(|i| !i.is_empty()) {
             super::relations::populate_relations(
                 &*self.source,
-                &self.entity_definitions.read(),
+                &self.snapshot().entity_definitions,
                 &mut entities,
                 entity_type,
                 include,

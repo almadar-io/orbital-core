@@ -323,7 +323,7 @@ impl RuntimeKernel {
     }
 
     fn identity_decl(&self) -> Option<IdentityDecl> {
-        let schemas = self.registry.schemas.read();
+        let schemas = self.program().schemas.clone();
         schemas.values().find_map(|schema| {
             let def = orbital_core_base::policy::identity_entity_def(schema)?;
             Some(IdentityDecl {
@@ -336,7 +336,7 @@ impl RuntimeKernel {
 
     /// The `@user.roster` fact [`Self::session_user`] stamps: the program keeps an `[identity]` roster.
     pub(super) fn keeps_roster(&self) -> bool {
-        self.registry.schemas.read().values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
+        self.program().schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
     }
 
     /// The identity of the run this thread drives, while it drives one.
@@ -364,7 +364,7 @@ impl RuntimeKernel {
             }
         }
         row.insert("id".into(), Value::string(subject));
-        let defaults = self.registry.entity_defaults.read().get(&decl.name).cloned().unwrap_or_default();
+        let defaults = self.program().entity_defaults.get(&decl.name).cloned().unwrap_or_default();
         defaults.merged(&SharedEntity::from_value_ref(&Value::object(row))).to_value()
     }
 }

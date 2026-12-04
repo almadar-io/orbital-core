@@ -430,8 +430,7 @@ impl crate::kernel::Turn<'_> {
         let mut seed_scopes = vec![trait_name.clone()];
         if tick.is_none() && crate::effects::response::LifecycleEvent::parse(&event_name).is_none() {
             seed_scopes.extend(
-                self.registry.embed_index
-                    .read()
+                self.program().embed_index
                     .ancestors(&trait_name)
                     .iter()
                     .cloned(),
@@ -670,7 +669,7 @@ impl crate::kernel::Turn<'_> {
         } else {
             job.composed_with.clone()
         };
-        let def = self.registry.trait_definitions.read().get(&child).cloned();
+        let def = self.program().trait_definitions.get(&child).cloned();
         let lifecycle = def.as_ref().and_then(|def| {
             crate::callsite_capture::repaint_lifecycle_event(
                 def,
@@ -712,8 +711,8 @@ impl crate::kernel::Turn<'_> {
             _ => (true, None),
         };
         let grandchildren = self
+            .program()
             .capture_children
-            .read()
             .get(&child)
             .cloned()
             .unwrap_or_default();
@@ -783,7 +782,7 @@ impl crate::kernel::Turn<'_> {
         let Some(mut item) = cascade.queue.pop_front() else {
             return Ok(false);
         };
-        if scope.session().is_some() && self.registry.boot_traits.read().contains(&item.trait_name) {
+        if scope.session().is_some() && self.program().boot_traits.contains(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:program-session");
             self.scratch().program_inbox.write().push_back(item);
             return Ok(true);

@@ -26,11 +26,12 @@ pub(super) fn config_defaults_value<T: std::borrow::Borrow<TraitDefinition>>(
 impl RuntimeKernel {
     /// [`config_defaults_value`] of a registered trait, built once per registered program.
     pub(super) fn trait_config_defaults(&self, trait_def: &TraitDefinition) -> Value {
-        if let Some(built) = self.registry.config_defaults.read().get(&trait_def.name) {
+        let program = self.program();
+        if let Some(built) = program.config_defaults.read().get(&trait_def.name) {
             return built.clone();
         }
-        let built = config_defaults_value(trait_def, &self.registry.trait_definitions.read());
-        self.registry.config_defaults.write().insert(trait_def.name.clone(), built.clone());
+        let built = config_defaults_value(trait_def, &program.trait_definitions);
+        program.config_defaults.write().insert(trait_def.name.clone(), built.clone());
         built
     }
 

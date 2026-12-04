@@ -2,7 +2,16 @@
 
 use orbital_core_base::json_value::from_json_value;
 use super::*;
+use super::program_snapshot::ProgramSnapshot;
 use crate::render_store::Process;
+
+/// What a published registration hands on: the programs it registered, whose rows bind to this kernel's store, and the
+/// lazy programs it loaded, which the host hears of.
+#[derive(Default)]
+pub(super) struct Landed {
+    pub(super) schemas: Vec<String>,
+    pub(super) lazy: Vec<super::lazy::LazyLoaded>,
+}
 
 impl RuntimeKernel {
     pub fn mount_traits<I, S>(&self, traits: I)
@@ -34,19 +43,12 @@ impl RuntimeKernel {
         self.turn_here().unmount_traits(traits)
     }
 
-    /// Create a kernel with a trigger callback for listener events.
-    pub fn with_trigger_callback(mut self, callback: TriggerCallback) -> Self {
-        self.listener_manager =
-            Arc::new(ListenerManager::new(self.event_bus.clone()).with_trigger_callback(callback));
-        self
-    }
-
     /// The credentials every registered program declares (`secret` knobs its `http` auth, `credential-status` and `hash/scrypt` salt slots
     /// read), by registered schema name: the program half of the catalog the credential effects check names against.
     pub(super) fn program_credentials(
         &self,
     ) -> Result<Vec<orbital_core_base::secrets::ProgramCredential>, String> {
-        let schemas = self.registry.schemas.read();
+        let schemas = self.program().schemas.clone();
         let mut names: Vec<&String> = schemas.keys().collect();
         names.sort();
         let mut found: Vec<orbital_core_base::secrets::ProgramCredential> = Vec::new();
@@ -82,12 +84,12 @@ impl RuntimeKernel {
 
     /// The program registered under `name`, as the kernel holds it.
     pub fn registered_schema(&self, name: &str) -> Option<Arc<OrbitalSchema>> {
-        self.registry.schemas.read().get(name).cloned()
+        self.program().schemas.get(name).cloned()
     }
 
     /// Every registered program, the lazy ones loaded so far included.
     pub fn registered_programs(&self) -> Vec<Arc<OrbitalSchema>> {
-        let schemas = self.registry.schemas.read();
+        let schemas = self.program().schemas.clone();
         let mut names: Vec<&String> = schemas.keys().collect();
         names.sort();
         names.into_iter().map(|name| schemas[name].clone()).collect()
@@ -95,22 +97,22 @@ impl RuntimeKernel {
 
     /// The `egress` origins every registered program declares, unioned: what a host's transport may reach.
     pub fn egress(&self) -> Vec<String> {
-        self.grants.egress.read().clone()
+        self.program().egress.to_vec()
     }
 
     /// Every `os/` grant any registered program or orbital declares, unioned: for reports, never to answer an ask.
     pub fn os_grants(&self) -> OsGrants {
-        self.grants.os_grants.read().declared()
+        self.program().os_grants.declared()
     }
 
     /// The grants that answer an ask from `orbital`: its own effective set, or the app level when none is named.
     pub(super) fn os_grants_of(&self, orbital: Option<&str>) -> OsGrants {
-        self.grants.os_grants.read().for_orbital(orbital).clone()
+        self.program().os_grants.for_orbital(orbital).clone()
     }
 
     /// The `os/` grants held per orbital: what a host builds its `OsHost` from, answering each ask with its orbital's set.
     pub fn os_grant_table(&self) -> OsGrantTable {
-        OsGrantTable::clone(&self.grants.os_grants.read())
+        OsGrantTable::clone(&self.program().os_grants)
     }
 
     /// Register a schema with the kernel.
@@ -133,7 +135,7 @@ impl RuntimeKernel {
     fn register_program(&self, schema: OrbitalSchema, file: &str, replace: bool) -> Result<(), KernelError> {
         let orbitals: Vec<String> = schema.orbitals.iter().map(|orbital| orbital.name.clone()).collect();
         let schema_name = schema.name.clone();
-        self.register_schema_body(schema, file, replace)?;
+        self.build_program(|next, loaded| self.register_schema_body(next, schema, file, replace, loaded).map(|()| true))?;
         // A store driver registered again answers none of the calls its earlier definition had open (EXEC-STORE-4).
         self.store_calls.end_driven_by(&orbitals);
         if file.is_empty() {
@@ -151,11 +153,46 @@ impl RuntimeKernel {
         self.end_owner_and_viewer_calls(&down);
     }
 
-    fn register_schema_body(&self, mut schema: OrbitalSchema, file: &str, replace: bool) -> Result<(), KernelError> {
+    /// Build the next registered program with `build` and publish it whole when `build` answers that it changed it; a
+    /// refused build publishes nothing (P-058 W15). Registrations of the program are made one at a time. The lazy
+    /// programs the build loaded are handed to the host once the program holding them is published.
+    pub(super) fn build_program(
+        &self,
+        build: impl FnOnce(&mut ProgramSnapshot, &mut Landed) -> Result<bool, KernelError>,
+    ) -> Result<(), KernelError> {
+        let landed = {
+            let _registering = self.registry.registering.lock();
+            let mut next = self.program().next();
+            let mut landed = Landed::default();
+            if !build(&mut next, &mut landed)? {
+                return Ok(());
+            }
+            self.publish_program(next);
+            landed
+        };
+        let registered = self.program();
+        for name in &landed.schemas {
+            if let Some(schema) = registered.schemas.get(name) {
+                self.bind_program_rows(schema);
+            }
+        }
+        self.records.mark_all_frames();
+        self.lazy_landed(landed.lazy);
+        Ok(())
+    }
+
+    pub(super) fn register_schema_body(
+        &self,
+        next: &mut ProgramSnapshot,
+        mut schema: OrbitalSchema,
+        file: &str,
+        replace: bool,
+        landed: &mut Landed,
+    ) -> Result<(), KernelError> {
         if schema.resolved.is_none() && schema.type_contract_version.is_none() {
             return Err(KernelError::UnresolvedProgram { program: schema.name });
         }
-        if !replace && self.registry.schemas.read().contains_key(&schema.name) {
+        if !replace && next.schemas.contains_key(&schema.name) {
             if file.is_empty() {
                 return Err(KernelError::DuplicateProgram { program: schema.name });
             }
@@ -166,35 +203,31 @@ impl RuntimeKernel {
             });
         }
         self.check_at_load(&schema)?;
-        self.registry.row_shapes.write().clear();
         schema.bind_unlinked_traits_to_host_entity();
         if let Some(kernel) = &schema.dispatch_kernel {
-            *self.settings.dispatch_kernel.write() = Some(kernel.clone());
+            next.dispatch_kernel = Some(Arc::new(kernel.clone()));
         }
         if let Some(declared) = &schema.egress {
-            let mut egress = self.grants.egress.write();
+            let egress = Arc::make_mut(&mut next.egress);
             for origin in declared {
                 if !egress.contains(origin) {
                     egress.push(origin.clone());
                 }
             }
         }
-        Arc::make_mut(&mut *self.grants.os_grants.write()).register(&schema);
-        self.install_messages(&schema);
-        self.note_kernel_grants(&schema);
-        self.register_placement(&schema);
+        Arc::make_mut(&mut next.os_grants).register(&schema);
+        let declares_kernel = |grants: &Option<OsGrants>| grants.as_ref().is_some_and(|grants| !grants.kernel.is_empty());
+        next.kernel_grants |= declares_kernel(&schema.os_grants) || schema.orbitals.iter().any(|orbital| declares_kernel(&orbital.os_grants));
+        Self::install_messages(next, &schema);
+        Self::register_placement(next, &schema);
         let schema_name = schema.name.clone();
         info!(schema = %schema_name, "Registering schema");
-        self.presentation.theme_presets
-            .write()
-            .merge(ThemePresets::from_definitions(
-                schema.theme_definitions.iter().flatten(),
-            ));
+        Arc::make_mut(&mut next.theme_presets).merge(ThemePresets::from_definitions(schema.theme_definitions.iter().flatten()));
         if let Some(sites) = schema.metadata.as_ref().and_then(|m| m.operator_sites.as_ref()) {
             orbital_core_base::runs_on::install_operator_sites(sites).map_err(KernelError::Internal)?;
         }
         if let Some(listens) = schema.metadata.as_ref().and_then(|m| m.server_listens.as_ref()) {
-            Arc::make_mut(&mut *self.registry.server_listens.write()).extend(listens.iter().cloned());
+            Arc::make_mut(&mut next.server_listens).extend(listens.iter().cloned());
         }
         match schema.metadata.as_ref().and_then(|m| m.protocols.clone()) {
             Some(rows) => orbital_core_base::protocols::install_program_protocols(rows).map_err(KernelError::Internal)?,
@@ -223,8 +256,7 @@ impl RuntimeKernel {
         // clobbers an earlier one's policies for an entity it doesn't itself
         // redeclare).
         {
-            let mut table_held = self.registry.entity_policies.write();
-            let table = Arc::make_mut(&mut *table_held);
+            let table = Arc::make_mut(&mut next.entity_policies);
 
             for orbital in &schema.orbitals {
                 for entity_ref in std::iter::once(&orbital.entity)
@@ -291,8 +323,7 @@ impl RuntimeKernel {
         // `entity_definitions` stay two independent leaf locks, not a new
         // nested pair to add to the documented order.
         {
-            let mut defs_held = self.registry.entity_definitions.write();
-            let defs = Arc::make_mut(&mut *defs_held);
+            let defs = Arc::make_mut(&mut next.entity_definitions);
             for orbital in &schema.orbitals {
                 for entity_ref in std::iter::once(&orbital.entity)
                     .chain(orbital.auxiliary_entities.iter().flatten())
@@ -303,11 +334,9 @@ impl RuntimeKernel {
                 }
             }
         }
-        self.records.mark_all_frames();
         {
-            let defs = self.registry.entity_definitions.read();
-            let mut defaults_held = self.registry.entity_defaults.write();
-            let defaults = Arc::make_mut(&mut *defaults_held);
+            let defs = Arc::clone(&next.entity_definitions);
+            let defaults = Arc::make_mut(&mut next.entity_defaults);
             for orbital in &schema.orbitals {
                 for entity_ref in std::iter::once(&orbital.entity)
                     .chain(orbital.auxiliary_entities.iter().flatten())
@@ -324,34 +353,31 @@ impl RuntimeKernel {
             }
         }
 
-        let boot_lazy = self.register_lazy_stubs(&schema, file)?;
-        self.register_stub_listeners(&schema.name, None)?;
+        let boot_lazy = self.register_lazy_stubs(next, &schema, file)?;
+        Self::register_stub_listeners(next, &schema.name, None);
         for orbital in &schema.orbitals {
             let mut registered = Vec::new();
             for trait_ref in &orbital.traits {
                 if let Some(trait_def) = self.resolve_trait_definition(trait_ref, &schema) {
-                    let scan = self.register_trait(Arc::clone(&trait_def))?;
-                    if !self.lazy.holds_listeners_of(&trait_def.name) {
-                        self.register_trait_listeners(&trait_def, &orbital.name)?;
+                    let scan = Self::register_trait_into(next, Arc::clone(&trait_def));
+                    if !super::lazy::holds_listeners_of(next, &trait_def.name) {
+                        Self::register_trait_listeners(next, &trait_def, &orbital.name);
                     }
                     registered.push((trait_def, scan));
                 }
             }
-            self.capture_children
-                .write()
-                .extend(super::callsite_capture::capture_children_scanned(
-                    &registered.iter().map(|(def, scan)| (def.name.as_str(), scan)).collect::<Vec<_>>(),
-                ));
-            self.register_stub_listeners(&schema.name, Some(&orbital.name))?;
+            Arc::make_mut(&mut next.capture_children).extend(super::callsite_capture::capture_children_scanned(
+                &registered.iter().map(|(def, scan)| (def.name.as_str(), scan)).collect::<Vec<_>>(),
+            ));
+            Self::register_stub_listeners(next, &schema.name, Some(&orbital.name));
         }
-        self.require_stub_listeners_placed(&schema.name)?;
-        self.bind_program_rows(&schema);
+        super::lazy::require_stub_listeners_placed(next, &schema.name)?;
+        landed.schemas.push(schema_name.clone());
         let nav_items = app_nav_items(&schema);
-        self.resolve_lazy_stubs(&schema);
+        super::lazy::resolve_lazy_stubs(next, &schema);
 
         {
-            let mut schemas_held = self.registry.schemas.write();
-            let schemas = Arc::make_mut(&mut *schemas_held);
+            let schemas = Arc::make_mut(&mut next.schemas);
             schemas.insert(schema_name.clone(), Arc::new(schema));
             let mut homes = HashMap::new();
             let mut endpoint_traits = HashSet::new();
@@ -370,36 +396,26 @@ impl RuntimeKernel {
                     }
                 }
             }
-            *self.registry.trait_homes.write() = Arc::new(homes);
-            *self.registry.endpoint_traits.write() = Arc::new(endpoint_traits);
+            next.trait_homes = Arc::new(homes);
+            next.endpoint_traits = Arc::new(endpoint_traits);
         }
-        let boot_traits = self.boot_only_traits();
-        *self.registry.boot_traits.write() = Arc::new(boot_traits);
-        let server_endpoint_traits = self.server_endpoint_only_traits();
-        *self.registry.server_endpoint_traits.write() = Arc::new(server_endpoint_traits);
-        {
-            let mut nav = self.presentation.nav_pages.write();
-            *nav = merge_nav_items(&nav, nav_items);
-        }
+        next.boot_traits = Arc::new(next.boot_only_traits());
+        next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
+        next.nav_pages.0 = merge_nav_items(&next.nav_pages.0, nav_items);
 
         // Additive rebuild over the FULL accumulated trait set, not just this
         // schema's — an embed spanning two registrations must still resolve
         // (mirrors the entity-policy table's additive re-run above).
-        {
-            let refs = self.registry.embedded_trait_refs.read();
-            *self.registry.embed_index.write() = Arc::new(EmbedIndex::build_with(&self.registry.trait_definitions.read(), |def| {
-                match refs.get(&def.name) {
-                    Some(kept) => std::borrow::Cow::Owned(kept.to_vec()),
-                    None => std::borrow::Cow::Owned(super::callsite_capture::embedded_trait_refs(def)),
-                }
-            }));
-        }
+        let embed_index = EmbedIndex::build_with(next.trait_definitions.as_ref(), |def| match next.embedded_trait_refs.get(&def.name) {
+            Some(kept) => std::borrow::Cow::Owned(kept.to_vec()),
+            None => std::borrow::Cow::Owned(super::callsite_capture::embedded_trait_refs(def)),
+        });
+        next.embed_index = Arc::new(embed_index);
 
         info!(schema = %schema_name, "Schema registered successfully");
         boot_lazy
             .iter()
-            .try_for_each(|orbital| self.ensure_orbital_loaded(orbital))?;
-        Ok(())
+            .try_for_each(|orbital| self.load_lazy_into(next, orbital, landed).map(|_| ()))
     }
 
     /// Resolve a trait reference to its definition.
@@ -570,9 +586,10 @@ impl RuntimeKernel {
         config: KernelConfig,
         schema: OrbitalSchema,
     ) -> Result<Self, KernelError> {
-        let existing = self.registry.schemas.read().clone();
-        let definitions = self.registry.entity_definitions.read().clone();
-        let traits = self.registry.trait_definitions.read();
+        let parent = self.program();
+        let existing = &parent.schemas;
+        let definitions = &parent.entity_definitions;
+        let traits = &parent.trait_definitions;
         let collision = |kind: &str, name: &str| {
             KernelError::Internal(format!("program context {kind} collision: `{name}`"))
         };
@@ -609,11 +626,13 @@ impl RuntimeKernel {
                 }
             }
         }
-        drop(traits);
         let child = Self::new(config.environment, entity_source, config);
-        *child.registry.entity_policies.write() = self.registry.entity_policies.read().clone();
-        *child.registry.entity_definitions.write() = definitions;
-        *child.registry.entity_defaults.write() = self.registry.entity_defaults.read().clone();
+        child.publish_program(ProgramSnapshot {
+            entity_policies: Arc::clone(&parent.entity_policies),
+            entity_definitions: Arc::clone(&parent.entity_definitions),
+            entity_defaults: Arc::clone(&parent.entity_defaults),
+            ..ProgramSnapshot::default()
+        });
         child.register_schema(schema)?;
         Ok(child)
     }
@@ -647,106 +666,47 @@ impl RuntimeKernel {
             self.settings.hop_effects.load(std::sync::atomic::Ordering::SeqCst),
             std::sync::atomic::Ordering::SeqCst,
         );
-        *fork.registry.schemas.write() = self.registry.schemas.read().clone();
-        *fork.registry.trait_homes.write() = self.registry.trait_homes.read().clone();
-        *fork.registry.endpoint_traits.write() = self.registry.endpoint_traits.read().clone();
-        *fork.registry.boot_traits.write() = self.registry.boot_traits.read().clone();
-        *fork.registry.server_endpoint_traits.write() = self.registry.server_endpoint_traits.read().clone();
-        *fork.registry.trait_definitions.write() = self.registry.trait_definitions.read().clone();
-        *fork.registry.embedded_trait_refs.write() = self.registry.embedded_trait_refs.read().clone();
-        *fork.registry.sealed_emit_fields.write() = self.registry.sealed_emit_fields.read().clone();
-        *fork.registry.server_listens.write() = self.registry.server_listens.read().clone();
-        *fork.registry.entity_policies.write() = self.registry.entity_policies.read().clone();
-        *fork.registry.embed_index.write() = self.registry.embed_index.read().clone();
-        *fork.registry.entity_definitions.write() = self.registry.entity_definitions.read().clone();
-        *fork.registry.entity_defaults.write() = self.registry.entity_defaults.read().clone();
-        *fork.grants.egress.write() = self.grants.egress.read().clone();
-        *fork.grants.os_grants.write() = self.grants.os_grants.read().clone();
-        fork.copy_kernel_grants(self);
-        fork.presentation.theme_presets = Arc::clone(&self.presentation.theme_presets);
-        *fork.presentation.nav_pages.write() = self.presentation.nav_pages.read().clone();
-        *fork.capture_children.write() = self.capture_children.read().clone();
+        fork.publish_program(self.program().next());
         *fork.i18n.write() = self.i18n.read().clone();
         *fork.mount_ledger.write() = self.mount_ledger.read().clone();
         *fork.grants.managed_credentials.write() = self.grants.managed_credentials.read().clone();
         fork.records.copy_identities_from(&self.records);
-        fork.deliveries
-            .write()
-            .copy_placement(&self.deliveries.read());
-        let share_listeners = !fork.listener_manager.has_trigger_callback();
-        if share_listeners {
-            fork.listener_manager.share_from(&self.listener_manager);
-        }
-        let schemas = self.registry.schemas.read();
-        let mut names: Vec<&String> = schemas.keys().collect();
+        let registered = self.program();
+        let mut names: Vec<&String> = registered.schemas.keys().collect();
         names.sort();
-        let mut seen = std::collections::HashSet::new();
-        for orbital in names.iter().flat_map(|name| schemas[*name].orbitals.iter()) {
-            for trait_name in orbital.traits.iter().filter_map(|t| t.trait_name()) {
-                let Some(def) = self.registry.trait_definitions.read().get(trait_name).cloned() else {
-                    continue;
-                };
-                if !seen.insert(trait_name.to_string()) {
-                    continue;
-                }
-                if !share_listeners {
-                    fork.register_trait_listeners(&def, &orbital.name)?;
-                }
-            }
-        }
-        let homes = self.registry.trait_homes.read();
-        let mut rest: Vec<(String, Arc<TraitDefinition>)> = self
-            .registry.trait_definitions
-            .read()
-            .iter()
-            .filter(|(name, _)| !seen.contains(name.as_str()))
-            .map(|(name, def)| (name.clone(), def.clone()))
-            .collect();
-        rest.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, def) in rest {
-            let orbital = homes
-                .get(&name)
-                .and_then(|(schema, index)| schemas.get(schema)?.orbitals.get(*index))
-                .map(|o| o.name.clone())
-                .unwrap_or_default();
-            if !share_listeners {
-                fork.register_trait_listeners(&def, &orbital)?;
-            }
-        }
         for name in names {
-            fork.bind_program_rows(&schemas[name]);
+            fork.bind_program_rows(&registered.schemas[name]);
         }
-        fork.inherit_lazy_stubs(self, share_listeners)?;
+        fork.inherit_lazy_source(self);
         fork.reload_tick_clock();
         Ok(fork)
     }
 
     /// One definition per trait, held by the registry alone.
-    pub(super) fn register_trait(&self, trait_def: Arc<TraitDefinition>) -> Result<super::callsite_capture::TraitScan, KernelError> {
+    pub(super) fn register_trait_into(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>) -> super::callsite_capture::TraitScan {
         debug!(trait_name = %trait_def.name, "Registering trait");
-        self.register_sealed_emit_fields(&trait_def);
+        Self::register_sealed_emit_fields(next, &trait_def);
         let scan = super::callsite_capture::scan(&trait_def);
-        Arc::make_mut(&mut *self.registry.embedded_trait_refs.write()).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
-        Arc::make_mut(&mut *self.registry.trait_definitions.write()).insert(trait_def.name.clone(), trait_def);
-        *self.registry.browser_reads.write() = None;
-        self.registry.config_defaults.write().clear();
-        Ok(scan)
+        Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::new(scan.refs.clone()));
+        Arc::make_mut(&mut next.trait_definitions).insert(trait_def.name.clone(), trait_def);
+        scan
+    }
+
+    /// [`Self::register_trait_into`] as a registration of its own.
+    #[cfg(test)]
+    pub(super) fn register_trait(&self, trait_def: Arc<TraitDefinition>) -> Result<(), KernelError> {
+        self.build_program(|next, _| {
+            Self::register_trait_into(next, trait_def);
+            Ok(true)
+        })
     }
 
     /// Register listeners declared on a trait.
-    pub(super) fn register_trait_listeners(
-        &self,
-        trait_def: &TraitDefinition,
-        orbital: &str,
-    ) -> Result<(), KernelError> {
-        if let Some(listens) = &trait_def.listens {
-            for listen in listens {
-                self.listener_manager
-                    .register(&trait_def.name, orbital, listen)
-                    .map_err(KernelError::Internal)?;
-            }
+    pub(super) fn register_trait_listeners(next: &mut ProgramSnapshot, trait_def: &TraitDefinition, orbital: &str) {
+        let listeners = Arc::make_mut(&mut next.listeners);
+        for listen in trait_def.listens.iter().flatten() {
+            listeners.register(&trait_def.name, orbital, listen);
         }
-        Ok(())
     }
 }
 
@@ -993,12 +953,12 @@ impl RuntimeKernel {
             return Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Invalid, format!("{op}: the url must be text")));
         };
         let own = orbital.and_then(|name| {
-            let schemas = self.registry.schemas.read();
+            let schemas = self.program().schemas.clone();
             schemas.values().find(|program| program.orbitals.iter().any(|o| o.name == name)).cloned()
         });
         let allowed = match own {
             Some(program) => orbital_core_base::http_wire::origin_allowed(url, program.egress.as_deref().unwrap_or(&[])),
-            None => orbital_core_base::http_wire::origin_allowed(url, &self.grants.egress.read()),
+            None => orbital_core_base::http_wire::origin_allowed(url, &self.program().egress),
         };
         if allowed {
             return None;

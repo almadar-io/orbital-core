@@ -84,7 +84,7 @@ impl RuntimeKernel {
     /// the host decides, and runs where that state is (EXEC-DIST-6, -17).
     pub(super) fn leg_residence<'e>(&self, effects: impl IntoIterator<Item = &'e Effect>) -> (LegResidence, bool) {
         let residence = orbital_core_base::runs_on::Residence::of_entities(
-            self.registry.entity_definitions.read().values(),
+            self.program().entity_definitions.values(),
         );
         let touch = effects
             .into_iter()
@@ -103,7 +103,7 @@ impl RuntimeKernel {
 
     pub(super) fn all_browser_data(&self, effects: &[Effect]) -> bool {
         let residence = orbital_core_base::runs_on::Residence::of_entities(
-            self.registry.entity_definitions.read().values(),
+            self.program().entity_definitions.values(),
         );
         effects.iter().all(|e| browser_data_effect(e, &residence))
     }
@@ -114,7 +114,7 @@ impl RuntimeKernel {
         &self,
         outcomes: &[(String, ProcessEventResult)],
     ) -> Vec<AwaitingTrait> {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let mut out: Vec<AwaitingTrait> = Vec::new();
         for (name, result) in outcomes {
             let Some(event) = result.event.as_ref().filter(|_| result.executed) else {
@@ -145,9 +145,8 @@ impl RuntimeKernel {
     /// kernel, or a Client-env kernel under test with no delegate wired).
     /// Whether an arm of `trait_name` for `event` guards on the viewer (`@user`).
     pub(super) fn guards_read_viewer(&self, trait_name: &str, event: &str) -> bool {
-        self.registry
+        self.program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .is_some_and(|def| {
                 def.state_machine.transitions.iter().any(|t| {
@@ -285,7 +284,7 @@ impl RuntimeKernel {
         }
         self.browser_rows(&mut response);
         if let Some(effects) = response.client_effects_by_trait.as_mut() {
-            let defs = self.registry.trait_definitions.read();
+            let defs = self.program().trait_definitions.clone();
             effects.retain(|e| {
                 defs.get(&e.trait_name)
                     .is_none_or(|d| self.dispatch_mode_of(d) != DispatchMode::HybridClientOnly)
@@ -316,7 +315,7 @@ impl RuntimeKernel {
         if response.fetched_by.is_empty() {
             return;
         }
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let client_run = |name: &str| {
             defs.get(name)
                 .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
@@ -370,7 +369,7 @@ impl RuntimeKernel {
         let Some(emitter) = source.r#trait.as_deref() else {
             return Some(true);
         };
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let client_run = |name: &str| {
             defs.get(name)
                 .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
@@ -388,7 +387,7 @@ impl RuntimeKernel {
                         )
                 })
             });
-        let listeners = self.listener_manager.matching(&emitted.event, source);
+        let listeners = self.program().listeners.matching(&emitted.event, source);
         let heard = client_run(emitter)
             || (external && listeners.is_empty())
             || listeners.iter().any(|l| browser_listener(&l.trait_name));
@@ -403,7 +402,7 @@ impl RuntimeKernel {
         &self,
         response: &EventResponse,
     ) -> Vec<orbital_core_base::bus_event::EmittedEvent> {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let browser_run = |name: &str| {
             !self.program_wide(name)
                 && defs
@@ -422,7 +421,8 @@ impl RuntimeKernel {
                     .as_deref()
                     .is_some_and(|emitter| self.program_wide(emitter))
                     && self
-                        .listener_manager
+                        .program()
+                        .listeners
                         .matching(&emitted.event, source)
                         .iter()
                         .any(|l| browser_run(&l.trait_name))
@@ -436,9 +436,8 @@ impl RuntimeKernel {
     /// A client-only trait steps only here and an optimistic one commits here first (EXEC-DIST-3): the host's report
     /// of either is the continuation of this client's state only when the host ran it from `now` (EXEC-DIST-4).
     fn committed_here(&self, trait_name: &str) -> bool {
-        self.registry
+        self.program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .is_some_and(|d| {
                 matches!(
@@ -519,9 +518,8 @@ impl RuntimeKernel {
     /// trait runs on the client, `Null` (no payload) when it runs on the server.
     pub fn browser_completion_payload(&self, trait_name: &str, payload: &Value) -> Value {
         let server_run = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .is_some_and(|d| self.dispatch_mode_of(d) == DispatchMode::PersistedAwaited);
         if server_run {
@@ -537,7 +535,7 @@ impl crate::kernel::Turn<'_> {
     /// `_awaitingInit` a leg carries: a client-only trait's INIT never posts, so the host would hold its
     /// deliveries forever (twin of `withMountedSet`, `almadar-runtime/src/evaluation/client-role.ts`).
     pub fn awaiting_init_value(&self) -> Value {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let mut names: Vec<String> = self
             .mount_awaiting()
             .into_iter()
@@ -596,8 +594,8 @@ impl crate::kernel::Turn<'_> {
         let begin = (orbital.to_string(), trait_name.to_string(), entity_id.map(str::to_string), event.to_string(), client_id.map(str::to_string));
         let begun = self.run_entry(move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
         let through = self
-            .settings.dispatch_kernel
-            .read()
+            .program()
+            .dispatch_kernel
             .as_ref()
             .filter(|kernel| kernel.trait_name != trait_name && !kernel.mount.iter().any(|name| name == trait_name))
             .map(|kernel| kernel.trait_name.clone());
@@ -636,9 +634,8 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
         let trait_def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
@@ -760,9 +757,8 @@ impl crate::kernel::Turn<'_> {
                             .as_deref()
                             .is_some_and(|e| self.guards_read_viewer(t, e))
                         && !self
-                            .registry
+                            .program()
                             .trait_definitions
-                            .read()
                             .get(t.as_str())
                             .is_some_and(|def| {
                                 matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
@@ -778,7 +774,7 @@ impl crate::kernel::Turn<'_> {
         // The browser holds no rows of a host-stored entity, so the options of a relation field are the host's to give:
         // a step of a trait the host reports that paints one is the host's to paint.
         let relation_painters: Vec<String> = if self.effect_executor.environment().is_client() {
-            let defs = self.registry.entity_definitions.read();
+            let defs = self.program().entity_definitions.clone();
             let residence = orbital_core_base::runs_on::Residence::of_entities(defs.values());
             outcomes
                 .iter()
@@ -862,9 +858,8 @@ impl crate::kernel::Turn<'_> {
                 }
                 let traits = (!traits.is_empty()).then_some(traits);
                 let client_only = |name: &str| {
-                    self.registry
+                    self.program()
                         .trait_definitions
-                        .read()
                         .get(name)
                         .is_some_and(|def| {
                             matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
@@ -1249,7 +1244,7 @@ impl crate::kernel::Turn<'_> {
             let Effect::Emit { event, payload } = &effect.effect else {
                 continue;
             };
-            for listener in self.local_only(self.listener_manager.matching(event, &source)) {
+            for listener in self.local_only(self.program().listeners.matching(event, &source)) {
                 let stepped = outcomes.iter().any(|(name, ran)| {
                     *name == listener.trait_name
                         && ran.executed
@@ -1342,8 +1337,9 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Vec<EventRequest>, KernelError> {
         self.admit_entry()?;
         let _ = self.drain_server_leg_collector();
+        let registered = self.program();
         let residence = orbital_core_base::runs_on::Residence::of_entities(
-            self.registry.entity_definitions.read().values(),
+            registered.entity_definitions.values(),
         );
         let delegates = |result: &ProcessEventResult| {
             result.executed
@@ -1384,9 +1380,7 @@ impl crate::kernel::Turn<'_> {
             })
             .collect();
         let client_only = |name: &str| {
-            self.registry
-                .trait_definitions
-                .read()
+            registered.trait_definitions
                 .get(name)
                 .is_some_and(|def| {
                     matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
@@ -1604,9 +1598,8 @@ impl crate::kernel::Turn<'_> {
 
         let client_only: HashSet<String> = {
             let defs: Vec<Arc<TraitDefinition>> = self
-                .registry
+                .program()
                 .trait_definitions
-                .read()
                 .values()
                 .cloned()
                 .collect();
@@ -1856,8 +1849,9 @@ impl crate::kernel::Turn<'_> {
         }
         // A browser-run seed's host copy is stale once the browser took its own steps, so its lifecycle event runs from
         // the state and row the mount carries, the browser's (EXEC-DIST-9).
+        let registered = self.program();
         let browser_seeds: Vec<TraitFrom> = {
-            let defs = self.registry.trait_definitions.read();
+            let defs = &registered.trait_definitions;
             traits
                 .into_iter()
                 .flatten()
@@ -1884,7 +1878,7 @@ impl crate::kernel::Turn<'_> {
         // A browser-run trait that is no seed of this mount still runs here when a seed's cascade reaches it
         // (EXEC-DIST-10): the row its lifecycle step wrote in the browser is folded, or it runs over defaults.
         let riders: ValueMap = {
-            let defs = self.registry.trait_definitions.read();
+            let defs = &registered.trait_definitions;
             entity_by_trait
                 .iter()
                 .flat_map(|rows| rows.iter())
@@ -1986,12 +1980,10 @@ impl crate::kernel::Turn<'_> {
         entity_by_trait: Option<&ValueMap>,
         entity_id: Option<&str>,
     ) {
+        let registered = self.program();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         for carried in traits {
-            if !self
-                .registry
-                .trait_definitions
-                .read()
+            if !registered.trait_definitions
                 .contains_key(&carried.r#trait)
             {
                 continue;
@@ -2000,10 +1992,7 @@ impl crate::kernel::Turn<'_> {
             let _ = self.create_instance_then(&carried.r#trait, eid, now_ms, |state| state.transition_to(&carried.from, now_ms));
         }
         for (trait_name, row) in entity_by_trait.into_iter().flatten() {
-            let entity_type = match self
-                .registry
-                .trait_definitions
-                .read()
+            let entity_type = match registered.trait_definitions
                 .get(trait_name.as_str())
             {
                 Some(def) => def
@@ -2022,10 +2011,8 @@ impl crate::kernel::Turn<'_> {
                 .map(str::to_string);
             // A persisted `[shared]` entity's frame is its one working instance: a detail row's id never addresses it.
             // A `[runtime]` row has no store behind it, so the client's copy is the row and always folds.
-            let persisted_shared = self
-                .registry
+            let persisted_shared = registered
                 .entity_definitions
-                .read()
                 .get(&entity_type)
                 .is_some_and(|d| d.shared && d.persistence != Some(Persistence::Runtime));
             if persisted_shared && carried_id.is_some() {

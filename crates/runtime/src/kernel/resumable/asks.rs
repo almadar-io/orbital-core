@@ -322,11 +322,25 @@ pub struct Asker {
     client: Option<Arc<str>>,
     #[cfg(feature = "std")]
     lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>,
+    /// The context of the asking run: work a host begins for the ask steps in it ([`crate::kernel::RuntimeKernel::asked_turn`]).
+    #[cfg(feature = "std")]
+    context: Option<Arc<crate::kernel::viewer_dispatch::RunContext>>,
 }
 
 impl Asker {
     pub(crate) fn new(session: Option<Arc<str>>) -> Self {
         Asker { session, ..Asker::default() }
+    }
+
+    /// This asker for a run stepping in `context`.
+    #[cfg(feature = "std")]
+    pub(crate) fn in_context(self, context: Arc<crate::kernel::viewer_dispatch::RunContext>) -> Self {
+        Asker { context: Some(context), ..self }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn context(&self) -> Option<&Arc<crate::kernel::viewer_dispatch::RunContext>> {
+        self.context.as_ref()
     }
 
     /// The asking session; `None` is the program session.

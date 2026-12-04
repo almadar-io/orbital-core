@@ -88,9 +88,7 @@ pub(super) enum NowCall {
 /// The tables the kernel's own answerer checks the rows it answers against, shared with the kernel's registry.
 #[derive(Clone)]
 pub(crate) struct KernelRowChecks {
-    pub(crate) shapes: Arc<crate::kernel::row_intake::RowShapes>,
-    pub(crate) definitions: Arc<crate::kernel::row_intake::EntityDefinitions>,
-    pub(crate) schemas: Arc<crate::kernel::row_intake::Schemas>,
+    pub(crate) program: crate::kernel::program_snapshot::ProgramSlot,
 }
 
 /// An answerer installed on a port: a step gives it the asks no journal entry answers, at the ask point, and journals
@@ -684,7 +682,8 @@ impl IoPort {
         let answered = match &installed {
             NowCall::Host(call) => call(request),
             NowCall::Kernel(checks) => {
-                let check = crate::kernel::row_intake::RowCheck { shapes: &checks.shapes, definitions: &checks.definitions, schemas: &checks.schemas };
+                let program = Arc::clone(&checks.program.read());
+                let check = crate::kernel::row_intake::RowCheck { program: &program };
                 Some(check.checked_answer(request, self.answer_here(request)))
             }
         };

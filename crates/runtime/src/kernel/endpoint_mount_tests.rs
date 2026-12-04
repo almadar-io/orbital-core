@@ -196,7 +196,7 @@ fn control_a_child_its_composer_has_composed_is_mounted_again() {
 #[test]
 fn a_traits_embedded_refs_are_read_once_at_registration_and_walked_from_the_registry() {
     let kernel = composer_kernel(true);
-    let refs = kernel.registry.embedded_trait_refs.read();
+    let refs = kernel.program().embedded_trait_refs.clone();
     assert_eq!(refs.get("Host").map(|r| r.as_slice()), Some(&["Child".to_string()][..]));
     assert_eq!(refs.get("Child").map(|r| r.len()), Some(0), "control: a trait that embeds nothing has an empty entry");
     drop(refs);

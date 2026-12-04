@@ -78,9 +78,8 @@ impl crate::kernel::Turn<'_> {
                 return Err(invalid("the library and the symbol must be text"));
             };
             let signature = self
-                .grants
+                .program()
                 .os_grants
-                .read()
                 .for_orbital(orbital)
                 .ffi_signature(library, symbol)
                 .ok_or_else(|| OsError::new(OsErrorKind::Denied, format!("no ffi grant covers {library} {symbol}")))?;

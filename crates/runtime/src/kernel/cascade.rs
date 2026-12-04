@@ -7,10 +7,10 @@ impl RuntimeKernel {
     /// The re-renders a step's composition calls for: each capture child of `trait_name` that the fired
     /// arm's effects compose, to be re-fired under the step's payload, on either role.
     pub(super) fn first_repaints(&self, trait_name: &str, result: &ProcessEventResult) -> Vec<CascadeItem> {
-        let Some(children) = self.capture_children.read().get(trait_name).cloned() else {
+        let Some(children) = self.program().capture_children.get(trait_name).cloned() else {
             return Vec::new();
         };
-        let Some(def) = self.registry.trait_definitions.read().get(trait_name).cloned() else {
+        let Some(def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return Vec::new();
         };
         let authored: Vec<&SExpression> =
@@ -57,7 +57,7 @@ impl RuntimeKernel {
     /// Whether an orbital the client program leaves out listens for `event` from `source` (`_metadata.serverListens`,
     /// matched by the delivery's own source rule): only the host can deliver it, so the emitting step is server work.
     pub(super) fn heard_off_client(&self, event: &str, source: &BusEventSource) -> bool {
-        self.registry.server_listens.read().iter().any(|server| {
+        self.program().server_listens.iter().any(|server| {
             let (pattern, declared) = match &server.listen.source {
                 Some(declared) => (server.listen.event.clone(), Some(declared.clone())),
                 None => orbital_core_base::schema::types::split_event_address(&server.listen.event),
@@ -88,8 +88,8 @@ impl RuntimeKernel {
 
     /// Whether `trait_name` has an arm for `event` from `state`.
     pub(super) fn trait_handles(&self, trait_name: &str, state: &str, event: &str) -> bool {
-        self.registry.trait_definitions
-            .read()
+        self.program()
+            .trait_definitions
             .get(trait_name)
             .is_some_and(|d| {
                 d.state_machine
@@ -105,7 +105,7 @@ impl RuntimeKernel {
     }
 
     /// Record which payload fields each of `trait_def`'s emit contracts declares as a sealed type, once at load.
-    pub(super) fn register_sealed_emit_fields(&self, trait_def: &TraitDefinition) {
+    pub(super) fn register_sealed_emit_fields(next: &mut super::program_snapshot::ProgramSnapshot, trait_def: &TraitDefinition) {
         let mut by_event: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for contract in trait_def.emits.iter().flat_map(|emits| emits.iter()) {
             let sealed: Vec<(String, String)> = contract
@@ -119,8 +119,7 @@ impl RuntimeKernel {
                 by_event.insert(contract.event.clone(), sealed);
             }
         }
-        let mut table_held = self.registry.sealed_emit_fields.write();
-        let table = Arc::make_mut(&mut *table_held);
+        let table = Arc::make_mut(&mut next.sealed_emit_fields);
         if by_event.is_empty() {
             table.remove(&trait_def.name);
         } else {
@@ -132,7 +131,7 @@ impl RuntimeKernel {
     /// sealed type becomes `{ sealed: <type> }`, its claims never leaving the kernel (EXEC-IDENTITY-2). Decided from
     /// the declared type table, not from the value.
     pub fn redact_sealed_payload(&self, trait_name: &str, event: &str, payload: &mut Option<Value>) {
-        let table = self.registry.sealed_emit_fields.read();
+        let table = self.program().sealed_emit_fields.clone();
         let Some(sealed) = table.get(trait_name).and_then(|events| events.get(event)) else {
             return;
         };
@@ -183,9 +182,8 @@ impl RuntimeKernel {
 
     /// The id of `trait_name`'s emit contract for `event`, when the schema carries one.
     pub(super) fn emit_event_id(&self, trait_name: &str, event: &str) -> Option<String> {
-        self.registry
+        self.program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .and_then(|def| def.emits.as_ref())
             .and_then(|emits| emits.iter().find(|e| e.event == event))
@@ -195,8 +193,9 @@ impl RuntimeKernel {
     /// The envelope this trait stamps on its emits: `{ orbital, trait }` plus the ids the schema carries.
     pub(super) fn emit_source(&self, trait_name: &str) -> BusEventSource {
         let mut source = BusEventSource::from_trait(trait_name);
-        let schemas = self.registry.schemas.read();
-        let homes = self.registry.trait_homes.read();
+        let registered = self.program();
+        let schemas = &registered.schemas;
+        let homes = &registered.trait_homes;
         let Some((schema, index)) = homes.get(trait_name) else {
             return source;
         };
@@ -223,7 +222,7 @@ impl RuntimeKernel {
             return listeners;
         }
         let client_only: HashSet<String> = {
-            let defs = self.registry.trait_definitions.read();
+            let defs = self.program().trait_definitions.clone();
             listeners.iter().filter(|l| self.is_client_only_in(&defs, &l.trait_name)).map(|l| l.trait_name.clone()).collect()
         };
         if client_only.is_empty() {
@@ -240,7 +239,7 @@ impl RuntimeKernel {
             return HashSet::new();
         }
         let routed = self.route_page_traits();
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         routed.into_iter().filter(|name| self.is_client_only_in(&defs, name)).collect()
     }
 
@@ -390,7 +389,7 @@ impl crate::kernel::Turn<'_> {
         direct_scopes: &[String],
         out: &mut Vec<CascadeItem>,
     ) {
-        let listeners = self.local_only(self.listener_manager.matching(event, source));
+        let listeners = self.local_only(self.program().listeners.matching(event, source));
         let listeners = self.without_browser_listeners(listeners);
         for listener in &listeners {
             if let Err(error) = self.ensure_trait_loaded(&listener.trait_name) {

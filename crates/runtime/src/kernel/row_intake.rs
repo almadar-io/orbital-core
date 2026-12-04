@@ -7,10 +7,7 @@ use super::resumable::{IoAnswer, IoRequest};
 use super::row_query::RowWriteOutcome;
 use super::RuntimeKernel;
 use orbital_core_base::ir::types::{declared_alias_shape, entity_row_type, DeclaredShape, ShapeError};
-use orbital_core_base::schema::types::{EntityDefinition, OrbitalSchema};
-use orbital_core_base::sync::RwLock;
 use orbital_core_base::value::Value;
-use std::collections::HashMap;
 use orbital_core_eval::evaluator::operators::arg_types::misfit_of_shape;
 use std::sync::Arc;
 
@@ -44,28 +41,21 @@ impl UncheckedWrites {
     }
 }
 
-/// Each entity's declared row shape, built on its first row check and dropped on every registration.
-pub(crate) type RowShapes = RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>;
-pub(crate) type EntityDefinitions = RwLock<Arc<HashMap<String, Arc<EntityDefinition>>>>;
-pub(crate) type Schemas = RwLock<Arc<HashMap<String, Arc<OrbitalSchema>>>>;
-
-/// The one row check, over the registry's tables: a row read from a store and a row about to be written to one are
-/// checked by the same declaration (EXEC-EVAL-10).
+/// The one row check, over one registered program: a row read from a store and a row about to be written to one are
+/// checked by the same declaration (EXEC-EVAL-10). The program's row shapes are built on first check and dropped with it.
 pub(crate) struct RowCheck<'a> {
-    pub(crate) shapes: &'a RowShapes,
-    pub(crate) definitions: &'a EntityDefinitions,
-    pub(crate) schemas: &'a Schemas,
+    pub(crate) program: &'a super::program_snapshot::ProgramSnapshot,
 }
 
 impl RowCheck<'_> {
     /// The declared shape of a row of `entity_type`, closed over the entities and program types it names; `None` for
     /// an entity no registered program declares.
     pub(super) fn shape(&self, entity_type: &str) -> Result<Option<Arc<DeclaredShape>>, ShapeError> {
-        if let Some(shape) = self.shapes.read().get(entity_type) {
+        if let Some(shape) = self.program.row_shapes.read().get(entity_type) {
             return Ok(shape.clone());
         }
         let shape = self.build(entity_type)?.map(Arc::new);
-        self.shapes.write().insert(entity_type.to_string(), shape.clone());
+        self.program.row_shapes.write().insert(entity_type.to_string(), shape.clone());
         Ok(shape)
     }
 
@@ -93,10 +83,10 @@ impl RowCheck<'_> {
     }
 
     fn build(&self, entity_type: &str) -> Result<Option<DeclaredShape>, ShapeError> {
-        let definitions = self.definitions.read();
+        let definitions = &self.program.entity_definitions;
         let Some(definition) = definitions.get(entity_type) else { return Ok(None) };
         let row = entity_row_type(definition)?;
-        let schemas = self.schemas.read();
+        let schemas = &self.program.schemas;
         DeclaredShape::with_resolver(
             Some(entity_type.to_string()),
             row,
@@ -127,16 +117,8 @@ impl RowCheck<'_> {
 }
 
 impl RuntimeKernel {
-    fn row_check(&self) -> RowCheck<'_> {
-        RowCheck {
-            shapes: &self.registry.row_shapes,
-            definitions: &self.registry.entity_definitions,
-            schemas: &self.registry.schemas,
-        }
-    }
-
     fn row_misfit(&self, entity_type: &str, row: &Value) -> Option<String> {
-        self.row_check().misfit(entity_type, row_id(row), row)
+        RowCheck { program: &self.program() }.misfit(entity_type, row_id(row), row)
     }
 
     /// Why one of `rows` does not fit `entity_type`'s declaration, when one does not.
@@ -168,7 +150,7 @@ impl RuntimeKernel {
     /// `answer` to `request`, with a row that does not fit its entity's declaration turned into the store failure
     /// the asking effect answers.
     pub(crate) fn checked_answer(&self, request: &IoRequest, answer: IoAnswer) -> IoAnswer {
-        self.row_check().checked_answer(request, answer)
+        RowCheck { program: &self.program() }.checked_answer(request, answer)
     }
 }
 
@@ -246,7 +228,7 @@ impl RowCheck<'_> {
 }
 
 /// What makes a stored row of one entity whole (EXEC-EVAL-10, G-CROSS-724): the declared defaults of its stored
-/// fields and the fields a create must carry ([`EntityDefinition::required_create_field_names`]).
+/// fields and the fields a create must carry ([`orbital_core_base::schema::types::EntityDefinition::required_create_field_names`]).
 struct WholeRow {
     defaults: Vec<(String, Value)>,
     required: Vec<String>,
@@ -273,7 +255,7 @@ impl WholeRow {
 
 impl RowCheck<'_> {
     fn whole_row(&self, entity_type: &str) -> Option<WholeRow> {
-        let definitions = self.definitions.read();
+        let definitions = &self.program.entity_definitions;
         let definition = definitions.get(entity_type)?;
         let defaults: Vec<(String, Value)> = definition
             .fields
@@ -304,6 +286,7 @@ fn row_misfit_against(entity_type: &str, id: &str, shape: &DeclaredShape, row: &
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+    use orbital_core_base::schema::types::EntityDefinition;
     use orbital_core_base::json_value::from_json_value;
 
     fn entity(fields: serde_json::Value) -> EntityDefinition {
@@ -346,12 +329,10 @@ impl super::RuntimeKernel {
     /// across the start of a dispatch and its drive so the first step is answered too. Every answer passes the same row check a resumed
     /// reply passes.
     pub fn answer_now(&self, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
-        let shapes = Arc::clone(&self.registry.row_shapes);
-        let definitions = Arc::clone(&self.registry.entity_definitions);
-        let schemas = Arc::clone(&self.registry.schemas);
+        let program = Arc::clone(&self.registry.program);
         let checked: Arc<crate::resumable::NowFn> = Arc::new(move |request: &crate::resumable::IoRequest| {
-            let check = RowCheck { shapes: &shapes, definitions: &definitions, schemas: &schemas };
-            answer(request).map(|answer| check.checked_answer(request, answer))
+            let snapshot = Arc::clone(&program.read());
+            answer(request).map(|answer| RowCheck { program: &snapshot }.checked_answer(request, answer))
         });
         self.io.answer_now(checked)
     }
@@ -360,11 +341,7 @@ impl super::RuntimeKernel {
     /// dispatch no host drives: its own source, service, substrate and `os` answerer. It gives what the host may give
     /// ([`Self::answer_now`]) and passes every answer through the same row check.
     pub(crate) fn answer_kernel_now(&self) -> crate::resumable::AnswerNow<'_> {
-        self.io.answer_kernel(super::resumable::KernelRowChecks {
-            shapes: Arc::clone(&self.registry.row_shapes),
-            definitions: Arc::clone(&self.registry.entity_definitions),
-            schemas: Arc::clone(&self.registry.schemas),
-        })
+        self.io.answer_kernel(super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program) })
     }
 
     /// Hold the rows of `[runtime]` entities in the kernel's own memory, never a host ask: what a host that answers this

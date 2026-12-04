@@ -91,6 +91,14 @@ impl RequestRun {
         self.session.as_deref()
     }
 
+    /// The session the request's run steps in: the client's, or the scratch one it was given; `None` the program session.
+    pub fn runs_in(&self) -> Option<&str> {
+        match &self._admitted {
+            RequestSession::Scratch(entry) => entry.scratch_id(),
+            _ => self.session(),
+        }
+    }
+
     /// The admission the run holds, for a host that queues the run behind a process a parked dispatch holds.
     pub fn admitted(&self) -> &RequestSession {
         &self._admitted
@@ -211,7 +219,7 @@ impl crate::kernel::Turn<'_> {
         } else if request.mount_batch().is_some() {
             RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), restored_rows: ValueMap::new() }
         } else if let Some(trait_name) = request.target_trait.clone() {
-            if !self.registry.trait_definitions.read().contains_key(&trait_name) {
+            if !self.program().trait_definitions.contains_key(&trait_name) {
                 let refusal = orbital_core_base::failure::Refusal::TRAIT_NOT_FOUND;
                 return Err(RequestFailure::of(refusal.code, refusal.status, format!("Trait not found: {trait_name}")));
             }

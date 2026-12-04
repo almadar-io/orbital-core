@@ -364,7 +364,7 @@ impl crate::kernel::Turn<'_> {
         };
         match self.trait_dispatch_mode(trait_name) {
             Some(DispatchMode::HybridClientOnly) => true,
-            Some(DispatchMode::RuntimeOptimistic) => !self.registry.endpoint_traits.read().contains(trait_name),
+            Some(DispatchMode::RuntimeOptimistic) => !self.program().endpoint_traits.contains(trait_name),
             _ => false,
         }
     }
@@ -797,13 +797,13 @@ impl crate::kernel::Turn<'_> {
     /// Give each form/detail/column-bearing node of a server-role `render-ui` the options of its relation
     /// fields (`relationsData`); the browser role reads its own store.
     pub(super) fn inject_relation_options(&self, trait_name: &str, results: &mut [EffectResult]) {
-        let linked = self
-            .registry.trait_definitions
-            .read()
+        let registered = self.program();
+        let linked = registered
+            .trait_definitions
             .get(trait_name)
             .and_then(|def| def.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
-        let defs = self.registry.entity_definitions.read();
+        let defs = &registered.entity_definitions;
         // A form whose fields a knob names reaches here as bare names the compiler's resolve-time stamp never saw.
         // Built on the first render of the step: a step that renders nothing reads no field meta.
         let mut stamps: Option<Option<orbital_core_base::language::field_stamp::EntityFieldStamps>> = None;
@@ -972,7 +972,7 @@ impl crate::kernel::Turn<'_> {
     fn null_refused_by(&self, field: &str) -> Option<String> {
         let (trait_name, _) = self.scratch().step_site.read().clone()?;
         let entity = self.linked_entity_of(&trait_name).unwrap_or(trait_name);
-        let definitions = self.registry.entity_definitions.read();
+        let definitions = self.program().entity_definitions.clone();
         let declared = definitions
             .get(&entity)?
             .fields

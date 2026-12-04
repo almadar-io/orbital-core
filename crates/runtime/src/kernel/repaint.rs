@@ -113,24 +113,22 @@ impl crate::kernel::Turn<'_> {
         let user = self.session_user().ok();
         // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
         let locale = self.session_locale().map(|code| Value::string(&*code));
+        let registered = self.program();
         let stale = self.renders.write().stale(
             mine,
             |trait_name| {
-                let entity_type = self
-                    .registry.trait_definitions
-                    .read()
+                let entity_type = registered
+                    .trait_definitions
                     .get(trait_name)
                     .and_then(|d| d.linked_entity.clone())
                     .unwrap_or_else(|| trait_name.to_string());
-                self.registry.entity_definitions
-                    .read()
+                registered.entity_definitions
                     .get(&entity_type)
                     .is_none_or(|d| d.shared || d.is_client_resident())
             },
             |trait_name, entity_id| {
-                let entity_type = self
-                    .registry.trait_definitions
-                    .read()
+                let entity_type = registered
+                    .trait_definitions
                     .get(trait_name)
                     .and_then(|d| d.linked_entity.clone())
                     .unwrap_or_else(|| trait_name.to_string());
@@ -172,7 +170,7 @@ impl crate::kernel::Turn<'_> {
             |trait_name, flushed, user| {
                 let mut ctx = flushed.clone();
                 ctx.set_user(user.clone());
-                let def = self.registry.trait_definitions.read().get(trait_name).cloned();
+                let def = registered.trait_definitions.get(trait_name).cloned();
                 if let Some(def) = def {
                     ctx.set_config(self.step_config(&def, user));
                 }

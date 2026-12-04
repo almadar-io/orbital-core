@@ -360,7 +360,7 @@ pub struct EffectExecutor {
     /// entity name. Checked in `do_persist` before every mutation — the
     /// un-bypassable twin of the read-side policy `FetchHandler`s apply via
     /// `apply_read_access`. `None` when no kernel has wired a schema yet.
-    entity_policies: Option<Arc<RwLock<Arc<EntityAccessTable>>>>,
+    entity_policies: Option<crate::kernel::program_snapshot::TableView<EntityAccessTable>>,
 
     /// The dispatch mode of a registered trait by name: what places a trace subscription (EXEC-DIST-14).
     trait_modes: Option<Arc<TraitModes>>,

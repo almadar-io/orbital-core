@@ -111,7 +111,7 @@ impl EffectExecutor {
 
     /// The entities' access table as it stands: one `Arc` clone, held for the whole persist.
     pub(super) fn access_table(&self) -> Arc<EntityAccessTable> {
-        self.entity_policies.as_ref().map(|table| Arc::clone(&*table.read())).unwrap_or_default()
+        self.entity_policies.as_ref().map(|table| table.read()).unwrap_or_default()
     }
 
     /// Who acts in a write of the step `ctx` belongs to (EXEC-FIELD-1/2/4): `declared` is whether the access table holds

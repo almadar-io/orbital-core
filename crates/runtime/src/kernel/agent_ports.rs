@@ -87,7 +87,7 @@ impl RuntimeKernel {
     /// The persisted entities of every registered program, once, in schema order.
     pub fn readable_entities(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for schema in self.registry.schemas.read().values() {
+        for schema in self.program().schemas.values() {
             for name in readable_entities_of(schema) {
                 if !out.contains(&name) {
                     out.push(name);
@@ -101,7 +101,7 @@ impl RuntimeKernel {
     /// sessions they are held under, the entities they key and how many sit in each state, so a count that keeps climbing
     /// names its trait and where its instances stopped.
     pub(super) fn instances_by_trait(&self) -> Vec<Value> {
-        let mut names: Vec<String> = self.registry.trait_definitions.read().keys().cloned().collect();
+        let mut names: Vec<String> = self.program().trait_definitions.keys().cloned().collect();
         names.sort();
         #[derive(Default)]
         struct Held {
@@ -449,22 +449,23 @@ impl crate::kernel::Turn<'_> {
     fn running_program(&self) -> Result<Value, String> {
         let (caller_orbital, _) = self.caller_position();
         let orbital = caller_orbital.ok_or("program/self: no orbital is running")?;
+        let program = self.program();
         let (key, schema) = {
-            let schemas = self.registry.schemas.read();
-            schemas
+            program
+                .schemas
                 .iter()
                 .find(|(_, schema)| schema.orbitals.iter().any(|o| o.name == orbital))
                 .map(|(key, schema)| (key.clone(), std::sync::Arc::clone(schema)))
                 .ok_or_else(|| format!("program/self: '{orbital}' belongs to no registered program"))?
         };
-        if let Some((held, value)) = self.registry.program_values.read().get(&key) {
+        if let Some((held, value)) = program.program_values.read().get(&key) {
             if std::sync::Arc::ptr_eq(held, &schema) {
                 return Ok(value.clone());
             }
         }
         let value = orbital_core_base::value_serialize::to_value(schema.as_ref())
             .map_err(|e| format!("program/self: the program does not serialize: {e}"))?;
-        self.registry.program_values.write().insert(key, (schema, value.clone()));
+        program.program_values.write().insert(key, (schema, value.clone()));
         Ok(value)
     }
 

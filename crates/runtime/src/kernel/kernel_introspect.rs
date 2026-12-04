@@ -5,7 +5,6 @@ use super::*;
 use orbital_core_base::os::OsOp;
 use orbital_core_base::os_grants::{KernelKind, OsRequirement};
 use orbital_core_eval::evaluator::context::KernelIntrospect;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 struct WorklistEntry {
@@ -30,10 +29,10 @@ pub(super) struct Position {
 
 /// What a step's pure `kernel/*` reads see; one instance serves every step, and each run's [`Position`] is held by its own scratch.
 pub(super) struct StepKernel {
-    enabled: AtomicBool,
     scratches: super::run_scratch::ScratchKey,
     io: Arc<IoPort>,
-    grants: Arc<RwLock<Arc<OsGrantTable>>>,
+    /// The registered program: its os grants answer each read, and a declared `kernel` grant turns the reads on.
+    program: super::program_snapshot::ProgramSlot,
     /// The kernel's open guests, which `kernel/step` steps (EXEC-METAL-7).
     guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     /// The kernel this is the step reader of, which `kernel/step "self"` steps; set once the kernel is shared.
@@ -53,22 +52,23 @@ impl StepKernel {
     pub(super) fn new(
         scratches: super::run_scratch::ScratchKey,
         io: Arc<IoPort>,
-        grants: Arc<RwLock<Arc<OsGrantTable>>>,
+        program: super::program_snapshot::ProgramSlot,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { enabled: AtomicBool::new(false), scratches, io, grants, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None) }
+        Self { scratches, io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None) }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
         let _ = self.owner.set(owner);
     }
 
-    pub(super) fn enable(&self) {
-        self.enabled.store(true, Ordering::SeqCst);
+    /// A registered program declares a `kernel` grant: each step records the position its reads answer from.
+    pub(super) fn enabled(&self) -> bool {
+        self.program.read().kernel_grants
     }
 
-    pub(super) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+    fn grants(&self) -> Arc<OsGrantTable> {
+        Arc::clone(&self.program.read().os_grants)
     }
 
     fn position<R>(&self, read: impl FnOnce(&Position) -> R) -> R {
@@ -98,7 +98,7 @@ fn count(value: u64) -> Value {
 
 impl KernelIntrospect for StepKernel {
     fn may_read(&self) -> bool {
-        self.enabled() && self.position(|position| self.grants.read().allows(position.orbital.as_deref(), &read_need()))
+        self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &read_need()))
     }
 
     fn worklist(&self) -> Value {
@@ -143,7 +143,7 @@ impl KernelIntrospect for StepKernel {
 
     fn may_apply(&self, operator: &str) -> bool {
         let need = OsRequirement::Kernel { kind: KernelKind::Call, operator: Some(operator.to_string()) };
-        self.position(|position| self.grants.read().allows(position.orbital.as_deref(), &need))
+        self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))
     }
 
     fn step(&self, guest: &Value, request: &Value) -> Result<Value, String> {
@@ -161,7 +161,7 @@ impl StepKernel {
     fn prepared(&self, guest: &Value, request: &Value, committing: bool) -> Result<PreparedStep, String> {
         let op = if committing { "kernel/commit" } else { "kernel/step" };
         let need = OsRequirement::Kernel { kind: KernelKind::Step, operator: None };
-        if !(self.enabled() && self.position(|position| self.grants.read().allows(position.orbital.as_deref(), &need))) {
+        if !(self.enabled() && self.position(|position| self.grants().allows(position.orbital.as_deref(), &need))) {
             return Err(format!("{op}: denied: no `kernel: {{ \"guest\": [step] }}` grant covers it"));
         }
         let Value::String(handle) = guest else {
@@ -502,9 +502,8 @@ impl crate::kernel::Turn<'_> {
     /// `from --event-->` arms hold an ask is refused before anything runs.
     pub(super) fn step_isolated(&self, mut input: IsolatedStep<'_>) -> Result<Value, String> {
         let trait_def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(input.trait_name)
             .cloned()
             .ok_or_else(|| format!("the guest has no trait \"{}\"", input.trait_name))?;
@@ -732,7 +731,7 @@ impl crate::kernel::Turn<'_> {
         let result = ran.map_err(|fault| fault.into_kernel().to_string())?;
         let residence = input
             .facts
-            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.registry.entity_definitions.read().values()));
+            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()));
         let mut answer = step_answer(&result, keyed.as_deref(), before, residence.as_ref());
         if let (true, Value::Object(fields)) = (input.facts, &mut answer) {
             fields.insert("owesHost".into(), Value::Bool(self.step_owes_host(input.trait_name, &result)));
@@ -793,13 +792,14 @@ impl crate::kernel::Turn<'_> {
     /// The call-site repaints a step's composition calls for (EXEC-RENDER-8), run on this guest as a native dispatch
     /// runs them right after the step; a step that is not kept leaves every child it repainted as it was.
     fn step_repaints(&self, trait_name: &str, row: &str, result: &ProcessEventResult, commit: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
-        if !result.executed || !self.capture_children.read().contains_key(trait_name) {
+        let capture_children = Arc::clone(&self.program().capture_children);
+        if !result.executed || !capture_children.contains_key(trait_name) {
             return Ok(Vec::new());
         }
         let mut reached: Vec<String> = Vec::new();
         let mut walk = vec![trait_name.to_string()];
         while let Some(name) = walk.pop() {
-            for child in self.capture_children.read().get(&name).cloned().unwrap_or_default() {
+            for child in capture_children.get(&name).cloned().unwrap_or_default() {
                 if !reached.contains(&child) {
                     reached.push(child.clone());
                     walk.push(child);
@@ -1077,7 +1077,7 @@ impl RuntimeKernel {
         };
         let repaint_seen = self.records.count(|record| record.repaint_seen.values().map(HashMap::len).sum());
         let removed_rows = self.records.count(|record| record.removed_rows.len());
-        let capture_children: usize = self.capture_children.read().values().map(Vec::len).sum();
+        let capture_children: usize = self.program().capture_children.values().map(Vec::len).sum();
         let guests = self.guests.read().len();
         let reply_waiters = self.reply_waiters.lock().len();
         let render_slots = self.renders.read().slot_count();
@@ -1199,20 +1199,6 @@ impl RuntimeKernel {
         counted
     }
 
-    /// A loaded program declares a `kernel` grant: from now on each step records the position its reads answer from.
-    pub(super) fn note_kernel_grants(&self, schema: &OrbitalSchema) {
-        let declared = |grants: &Option<OsGrants>| grants.as_ref().is_some_and(|grants| !grants.kernel.is_empty());
-        if declared(&schema.os_grants) || schema.orbitals.iter().any(|orbital| declared(&orbital.os_grants)) {
-            self.introspect.enable();
-        }
-    }
-
-    pub(super) fn copy_kernel_grants(&self, from: &Self) {
-        if from.introspect.enabled() {
-            self.introspect.enable();
-        }
-    }
-
     /// The step about to run is the `step`th delivery of its dispatch, with `pending` still on the worklist. Only an
     /// orbital whose grants cover `kernel/*` reads gets the worklist copied.
     pub(super) fn note_step<'a>(&self, trait_name: &str, step: usize, pending: impl Iterator<Item = &'a CascadeItem>) {
@@ -1220,7 +1206,7 @@ impl RuntimeKernel {
             return;
         }
         let orbital = self.emit_source(trait_name).orbital;
-        let worklist: Vec<WorklistEntry> = if self.grants.os_grants.read().allows(orbital.as_deref(), &read_need()) {
+        let worklist: Vec<WorklistEntry> = if self.program().os_grants.allows(orbital.as_deref(), &read_need()) {
             pending
                 .map(|item| WorklistEntry {
                     event: item.event.clone(),
@@ -1307,7 +1293,7 @@ impl crate::kernel::Turn<'_> {
         };
         let stage = || -> Result<Value, OsError> {
             let need = OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None };
-            if !self.grants.os_grants.read().allows(orbital, &need) {
+            if !self.program().os_grants.allows(orbital, &need) {
                 return Err(OsError::new(OsErrorKind::Denied, "no kernel grant covers it"));
             }
             let Some(Value::String(event)) = args.first() else {

@@ -427,7 +427,8 @@ impl crate::kernel::Turn<'_> {
         };
         let source = self.emit_source(source_trait);
         let Some(guard) = self
-            .listener_manager
+            .program()
+            .listeners
             .matching(&listen.event, &source)
             .into_iter()
             .find(|l| l.trait_name == target && l.triggers == envelope.event)

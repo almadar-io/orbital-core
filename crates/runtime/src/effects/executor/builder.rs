@@ -133,7 +133,12 @@ impl EffectExecutor {
     /// Set the schema-derived entity access policy table, shared with the
     /// kernel's `FetchHandler` so both the read and write sides check the
     /// same declared directives.
-    pub fn with_entity_policies(mut self, table: Arc<RwLock<Arc<EntityAccessTable>>>) -> Self {
+    pub fn with_entity_policies(self, table: Arc<RwLock<Arc<EntityAccessTable>>>) -> Self {
+        self.with_policy_view(crate::kernel::program_snapshot::TableView::cell(table))
+    }
+
+    /// [`Self::with_entity_policies`] read through a view: the kernel's is the registered program's table.
+    pub(crate) fn with_policy_view(mut self, table: crate::kernel::program_snapshot::TableView<EntityAccessTable>) -> Self {
         self.entity_policies = Some(table);
         self
     }

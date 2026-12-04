@@ -48,8 +48,8 @@ impl Life {
 /// What a session's end needs to delete the entity rows of the keyed rows only it held.
 pub(super) struct RowEntities {
     source: Arc<dyn crate::entity_source::EntitySource>,
-    listeners: Arc<ListenerManager>,
-    definitions: Arc<RwLock<Arc<HashMap<String, Arc<TraitDefinition>>>>>,
+    listeners: super::program_snapshot::TableView<crate::listener::ListenerTable>,
+    definitions: super::program_snapshot::TableView<HashMap<String, Arc<TraitDefinition>>>,
 }
 
 /// Every client session's lifetime, and what freeing one drops.
@@ -90,7 +90,7 @@ impl RowEntities {
     /// Delete the entity row of each keyed `(trait, row)` that no instance of the trait holds now.
     fn delete_unheld(&self, records: &dispatch_scope::ProcessRecords, rows: &[(String, String)]) {
         for (trait_name, row) in rows {
-            if row == RUNTIME_SINGLETON || !self.listeners.is_keyed(trait_name) {
+            if row == RUNTIME_SINGLETON || !self.listeners.read().is_keyed(trait_name) {
                 continue;
             }
             if records.row_held_by_another_record(trait_name, row, None) {
@@ -380,8 +380,8 @@ impl RuntimeKernel {
     pub(super) fn bind_session_ends(&self) {
         self.session_lives.rows.get_or_init(|| RowEntities {
             source: Arc::clone(&self.entity_source),
-            listeners: Arc::clone(&self.listener_manager),
-            definitions: Arc::clone(&self.registry.trait_definitions),
+            listeners: super::program_snapshot::TableView::of(&self.registry.program, |p| &p.listeners),
+            definitions: super::program_snapshot::TableView::of(&self.registry.program, |p| &p.trait_definitions),
         });
     }
 

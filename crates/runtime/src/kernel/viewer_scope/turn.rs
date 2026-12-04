@@ -110,6 +110,10 @@ impl RuntimeKernel {
     /// the program session once the thread table is gone (P-058 step 11 W2).
     pub fn host_turn(&self, session: Option<&str>) -> Turn<'_> {
         let Some(session) = session else {
+            // Migration oracle only (P-058 step 11 B3), deleted with `host_turn(None)`: the flip run sets it.
+            if std::env::var_os("ORB_B3_FLIP").is_some() {
+                return self.program_turn();
+            }
             return Turn::of_thread(self);
         };
         let root = ThreadEntry::Session(self.enter_session(session));
@@ -118,6 +122,21 @@ impl RuntimeKernel {
             None => Arc::new(RunContext { session: self.step.unit.session(), ..RunContext::with_scratch(self.scratch()) }),
         };
         Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, Some(root))
+    }
+
+    /// A host's turn for work an ask asked for: in the asking run's context, carried by the ask; an ask that carries none
+    /// is in its asking session (`None` the program session).
+    pub fn asked_turn(&self, asker: &crate::resumable::Asker) -> Turn<'_> {
+        match (asker.context(), asker.session()) {
+            (Some(context), _) => self.turn(Arc::clone(context)),
+            (None, Some(session)) => self.host_turn(Some(session)),
+            (None, None) => self.program_turn(),
+        }
+    }
+
+    /// A host's turn for a held completion's run: in the context of the run that deferred its ask (EXEC-FIELD-3).
+    pub fn requester_turn(&self, requester: &crate::os_host::completion::Requester) -> Turn<'_> {
+        self.turn_of(&requester.context)
     }
 
     /// A host's turn in the program session, whatever session its thread entered (P-058 step 11 port step 2b): a host

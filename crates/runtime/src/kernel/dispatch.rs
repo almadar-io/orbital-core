@@ -15,9 +15,8 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::create_instance`] with `f` applied to the instance under the same hold of its record.
     pub(super) fn create_instance_then<R>(&self, trait_name: &str, row: &str, now_ms: i64, f: impl FnOnce(&mut TraitState) -> R) -> Result<R, OrbitalError> {
         let trait_def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()
             .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
@@ -44,9 +43,8 @@ impl RuntimeKernel {
     /// chosen (P-057).
     pub(super) fn evaluator_for(&self, trait_name: &str) -> Result<(StateMachineCore, Arc<TraitDefinition>), OrbitalError> {
         let trait_def = self
-            .registry
+            .program()
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()
             .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
@@ -72,7 +70,7 @@ impl RuntimeKernel {
         payload: &Value,
     ) -> Option<String> {
         let mut failures = Vec::new();
-        let definitions = self.registry.trait_definitions.read();
+        let definitions = self.program().trait_definitions.clone();
         for (trait_name, event) in targets {
             let Some(schema) = definitions
                 .get(trait_name)
@@ -94,7 +92,7 @@ impl RuntimeKernel {
     /// reads through (EXEC-EVAL-10).
     pub(crate) fn emit_rejection(&self, trait_name: &str, result: Option<&ProcessEventResult>) -> Option<String> {
         let result = result?;
-        let definition = self.registry.trait_definitions.read().get(trait_name).cloned()?;
+        let definition = self.program().trait_definitions.get(trait_name).cloned()?;
         let declared = definition.emits.as_deref()?;
         result.effect_results.iter().find_map(|er| {
             let Effect::Emit { event, payload } = &er.effect else {
@@ -121,9 +119,10 @@ impl RuntimeKernel {
         payload: &Value,
     ) -> Vec<crate::payload_validation::PayloadFailure> {
         use orbital_core_base::ir::types::declared_alias_shape;
-        let entities = self.registry.entity_definitions.read();
-        let schemas = self.registry.schemas.read();
-        let homes = self.registry.trait_homes.read();
+        let registered = self.program();
+        let entities = &registered.entity_definitions;
+        let schemas = &registered.schemas;
+        let homes = &registered.trait_homes;
         let home = homes.get(trait_name).and_then(|(name, index)| schemas.get(name).map(|program| (program, *index)));
         let resolve = |name: &str| {
             let alias = home.and_then(|(program, index)| {
@@ -169,8 +168,7 @@ impl RuntimeKernel {
         trait_name: &str,
         event: &str,
     ) -> Option<orbital_core_base::value::Shared<Vec<orbital_core_base::schema::types::PayloadField>>> {
-        self.registry.trait_definitions
-            .read()
+        self.program().trait_definitions
             .get(trait_name)?
             .state_machine
             .events
@@ -210,7 +208,7 @@ impl crate::kernel::Turn<'_> {
             state: Value::string(state.to_string()),
             user: user.clone(),
             current_theme: Value::String(self.current_theme_key_for_trait(&trait_def.name).into()),
-            pages: self.presentation.nav_pages.read().clone(),
+            pages: self.program().nav_pages.0.clone(),
             config: self.step_config(trait_def, user),
         }
     }
@@ -337,8 +335,7 @@ impl crate::kernel::Turn<'_> {
         self.ensure_trait_loaded(trait_name)?;
         self.settle_deferred_asks(trait_name, entity_id, event_name, &payload);
         let trait_def = self
-            .registry.trait_definitions
-            .read()
+            .program().trait_definitions
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;

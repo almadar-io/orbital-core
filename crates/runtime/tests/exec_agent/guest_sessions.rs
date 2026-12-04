@@ -1903,7 +1903,7 @@ mod host_ticks_unwatched_guests {
     struct CountingHosting(Arc<CountingHost>);
 
     impl GuestHosting for CountingHosting {
-        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool, _: Option<&str>) -> Arc<dyn GuestHost> {
             Arc::clone(&self.0) as Arc<dyn GuestHost>
         }
     }
@@ -2972,7 +2972,7 @@ mod hosted_step {
     struct ReadingHosting(Arc<ReadingHost>);
 
     impl GuestHosting for ReadingHosting {
-        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool, _: Option<&str>) -> Arc<dyn GuestHost> {
             Arc::clone(&self.0) as Arc<dyn GuestHost>
         }
     }

@@ -286,7 +286,7 @@ impl crate::kernel::Turn<'_> {
     /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait, each in the session
     /// that owns the row: the session this dispatch stepped in, or the program session for a program-wide trait.
     pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
-        let defs = self.registry.trait_definitions.read();
+        let defs = self.program().trait_definitions.clone();
         let mut touched: Vec<(Arc<TraitDefinition>, String, String)> = Vec::new();
         for (trait_name, result) in outcomes {
             let Some(def) = defs.get(trait_name) else { continue };

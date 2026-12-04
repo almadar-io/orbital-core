@@ -352,7 +352,7 @@ impl RuntimeKernel {
                 } else {
                     serde_json::json!({ "user": viewer, "state": "idle" })
                 };
-                let policy = crate::entity_access::read_gate(self.registry.entity_policies.read().get(&entity), &entity, crate::entity_access::ReadSite::VIEWER)
+                let policy = crate::entity_access::read_gate(self.program().entity_policies.get(&entity), &entity, crate::entity_access::ReadSite::VIEWER)
                     .policy()
                     .cloned();
                 let policy_json = match &policy {
@@ -385,10 +385,9 @@ impl RuntimeKernel {
         use crate::effects::response::LifecycleEvent;
         let owners = crate::trait_owners::TraitOwners::from_kernel(self);
         let orbital_name = owners.owning_orbital(trait_name)?;
-        let def = self
-            .registry
+        let registered = self.program();
+        let def = registered
             .trait_definitions
-            .read()
             .get(trait_name)
             .cloned()
             .ok_or_else(|| format!("unknown trait: {trait_name}"))?;
@@ -414,9 +413,8 @@ impl RuntimeKernel {
                 })
         });
         let browser = entity.as_deref().is_some_and(|name| {
-            self.registry
+            registered
                 .entity_definitions
-                .read()
                 .get(name)
                 .is_some_and(|d| d.browser)
         });
@@ -524,9 +522,8 @@ impl RuntimeKernel {
             .map(|(name, _)| self.trait_surface_with(name, false))
             .collect::<Result<Vec<_>, _>>()?;
         let mut browser_entities: Vec<String> = self
-            .registry
+            .program()
             .entity_definitions
-            .read()
             .iter()
             .filter(|(_, d)| d.browser)
             .map(|(name, _)| name.clone())

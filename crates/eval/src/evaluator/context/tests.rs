@@ -793,10 +793,10 @@ fn a_child_scope_shares_its_parents_roots_instead_of_copying_them() {
         .set_payload(sample_payload())
         .set_local("x", Value::Number(1.0));
     let mut child = parent.child();
-    assert!(Arc::ptr_eq(&parent.roots, &child.roots));
+    assert!(Arc::ptr_eq(&parent.payload, &child.payload) && Arc::ptr_eq(&parent.state, &child.state));
     child.set_local("y", Value::Number(2.0));
     assert!(
-        Arc::ptr_eq(&parent.roots, &child.roots),
+        Arc::ptr_eq(&parent.payload, &child.payload) && Arc::ptr_eq(&parent.state, &child.state),
         "a local is the scope's own, never a copy of the roots"
     );
 }
@@ -807,7 +807,8 @@ fn control_a_child_that_writes_a_root_leaves_its_parent_untouched() {
     parent.set_payload(sample_payload());
     let mut child = parent.child();
     child.set_payload(Value::Number(7.0));
-    assert!(!Arc::ptr_eq(&parent.roots, &child.roots));
+    assert!(!Arc::ptr_eq(&parent.payload, &child.payload));
+    assert!(Arc::ptr_eq(&parent.state, &child.state), "a root the child did not write stays shared");
     assert_eq!(*child.payload, Value::Number(7.0));
     assert_eq!(*parent.payload, sample_payload());
     assert!(

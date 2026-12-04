@@ -452,7 +452,7 @@ fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
         let _viewer = served.kernel.host_turn(Some("a"));
         served
             .kernel
-            .post_route_mount(mount, Some("a".to_string()), None, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer)
+            .post_route_mount(&_viewer, mount, Some("a".to_string()), None, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer)
             .wait()
             .expect("the mount runs");
     }

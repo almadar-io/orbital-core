@@ -276,16 +276,15 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let owners = TraitOwners::from_kernel(self.kernel());
-        let wires: Vec<EventWire> = self
-            .registry
+        let registered = self.program();
+        let wires: Vec<EventWire> = registered
             .schemas
-            .read()
             .values()
             .flat_map(|schema| orbital_core_base::event_wires::event_wires(schema))
             .collect();
         let linked = self.linked_traits(&mounted, &owners, &wires);
-        let defs = self.registry.trait_definitions.read();
-        let refs = self.registry.embedded_trait_refs.read();
+        let defs = &registered.trait_definitions;
+        let refs = &registered.embedded_trait_refs;
         let children = |name: &str| -> Vec<String> {
             refs.get(name)
                 .map(|list| {

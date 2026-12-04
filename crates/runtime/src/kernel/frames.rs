@@ -6,8 +6,7 @@ impl RuntimeKernel {
     /// The key of the frame `trait_name` reads: its own name, or the shared entity's group key.
     pub fn trait_frame_key(&self, trait_name: &str) -> String {
         let entity_type = self
-            .registry.trait_definitions
-            .read()
+            .program().trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
@@ -25,14 +24,14 @@ impl RuntimeKernel {
 
     /// Whether `trait_name` reads its entity's one `[shared]` frame.
     pub fn reads_shared_frame(&self, trait_name: &str) -> bool {
-        let entity_type = self
-            .registry.trait_definitions
-            .read()
+        let registered = self.program();
+        let entity_type = registered
+            .trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
-        self.registry.entity_definitions
-            .read()
+        registered
+            .entity_definitions
             .get(&entity_type)
             .is_some_and(|d| d.shared)
     }
@@ -46,13 +45,13 @@ impl RuntimeKernel {
 
     /// Whether `entity_type` is `[shared]`: its traits read one group frame.
     pub(super) fn entity_is_shared(&self, entity_type: &str) -> bool {
-        self.registry.entity_definitions.read().get(entity_type).is_some_and(|d| d.shared)
+        self.program().entity_definitions.get(entity_type).is_some_and(|d| d.shared)
     }
 
     /// The `@intrinsic` field names of `entity_type` when it is `[shared]` and declares any: those fields are each
     /// trait's own frame (G-ORB-540), never the one `$shared::<Entity>` frame.
     pub(super) fn shared_intrinsic_fields(&self, entity_type: &str) -> Option<Vec<String>> {
-        let defs = self.registry.entity_definitions.read();
+        let defs = self.program().entity_definitions.clone();
         let def = defs.get(entity_type).filter(|d| d.shared)?;
         let names = crate::entity_access::intrinsic_field_names(def);
         (!names.is_empty()).then_some(names)
@@ -124,7 +123,7 @@ impl RuntimeKernel {
 
     /// Get the initial state for a trait.
     pub fn get_initial_state(&self, trait_name: &str) -> Option<String> {
-        let schemas = self.registry.schemas.read();
+        let schemas = self.program().schemas.clone();
 
         for schema in schemas.values() {
             for orbital in &schema.orbitals {
@@ -276,8 +275,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::unframed_trait_entity`] for the frame found under `key`.
     fn unframed_entity_under(&self, key: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
         let defaults = self
-            .registry.entity_defaults
-            .read()
+            .program().entity_defaults
             .get(entity_type)
             .cloned()
             .unwrap_or_default();
@@ -295,8 +293,7 @@ impl crate::kernel::Turn<'_> {
     /// first exists and kept in that frame, so a read before the first write and every later read show one instant.
     fn stamp_new_instance(&self, key: &str, entity_type: &str, entity_id: &str) {
         let Some(def) = self
-            .registry.entity_definitions
-            .read()
+            .program().entity_definitions
             .get(entity_type)
             .filter(|def| crate::entity_access::has_runtime_now_defaults(def))
             .cloned()
@@ -333,8 +330,7 @@ impl crate::kernel::Turn<'_> {
     /// The trait's `@entity` as the step about to run reads it, as the kernel holds it.
     pub(super) fn step_frame(&self, trait_name: &str, entity_id: &str) -> SharedEntity {
         let entity_type = self
-            .registry.trait_definitions
-            .read()
+            .program().trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
@@ -401,8 +397,7 @@ impl crate::kernel::Turn<'_> {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let state = self.with_held_state(trait_name, eid, |state| state.current_state.clone()).unwrap_or_default();
         let entity_type = self
-            .registry.trait_definitions
-            .read()
+            .program().trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
@@ -444,8 +439,7 @@ impl crate::kernel::Turn<'_> {
             let _ = self.create_instance_then(trait_name, eid, now_ms, |state| state.transition_to(&snapshot.state, now_ms));
         }
         let entity_type = self
-            .registry.trait_definitions
-            .read()
+            .program().trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
@@ -481,7 +475,7 @@ impl crate::kernel::Turn<'_> {
     ) -> BTreeMap<String, (String, DispatchMode)> {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let defs: Vec<Arc<TraitDefinition>> =
-            self.registry.trait_definitions.read().values().cloned().collect();
+            self.program().trait_definitions.values().cloned().collect();
         defs.iter()
             .map(|def| {
                 let state = self.current_state_name(&def.name, Some(eid));
@@ -509,7 +503,7 @@ impl crate::kernel::Turn<'_> {
     pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {
         let row = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let now_ms = self.entry_ms();
-        let Some(trait_def) = self.registry.trait_definitions.read().get(trait_name).cloned() else {
+        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return;
         };
         let _ = self.with_row_process(trait_name, row, |process| {
@@ -522,8 +516,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(state) = self.with_held_state(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON), |state| state.current_state.clone()) {
             return state;
         }
-        self.registry.trait_definitions
-            .read()
+        self.program().trait_definitions
             .get(trait_name)
             .and_then(|d| {
                 orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(d)

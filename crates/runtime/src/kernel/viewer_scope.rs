@@ -621,7 +621,7 @@ impl RuntimeKernel {
     /// Whether `trait_name` is mounted only on a `boot` endpoint: one program-wide instance, stepped in the program
     /// session whichever session reached it (EXEC-DIST-9).
     pub fn program_wide(&self, trait_name: &str) -> bool {
-        self.registry.boot_traits.read().contains(trait_name)
+        self.program().boot_traits.contains(trait_name)
     }
 
     /// Step in the program session from this thread until the guard drops: the deliveries a viewer's dispatch made to
@@ -735,15 +735,14 @@ impl RuntimeKernel {
     }
 
     /// Add a registered program's declared locales (the first registered stays the default) and its messages.
-    pub(super) fn install_messages(&self, schema: &OrbitalSchema) {
-        let mut i18n = self.i18n.write();
+    pub(super) fn install_messages(next: &mut super::program_snapshot::ProgramSnapshot, schema: &OrbitalSchema) {
         for locale in schema.locales.iter().flatten() {
-            if !i18n.locales.contains(locale) {
-                i18n.locales.push(locale.clone());
+            if !next.locales.contains(locale) {
+                Arc::make_mut(&mut next.locales).push(locale.clone());
             }
         }
         for (locale, messages) in schema.messages.iter().flatten() {
-            Arc::make_mut(Arc::make_mut(&mut i18n.catalogs).entry(locale.clone()).or_default())
+            Arc::make_mut(Arc::make_mut(&mut next.catalogs).entry(locale.clone()).or_default())
                 .extend(messages.iter().map(|(key, text)| (key.clone(), text.clone())));
         }
     }
@@ -777,7 +776,7 @@ impl RuntimeKernel {
     /// Why `locale` cannot be a viewer's: the program declares locales and this is not one of them.
     pub fn locale_refusal(&self, locale: Option<&str>) -> Option<String> {
         let locale = locale?;
-        let i18n = self.i18n.read();
+        let i18n = self.program();
         (!i18n.locales.is_empty() && !i18n.locales.iter().any(|l| l == locale)).then(|| {
             format!(
                 "locale \"{locale}\" is not one of the program's declared locales [{}]",
@@ -878,9 +877,8 @@ impl RuntimeKernel {
 
     /// The trait names `orbital` lists, in every registered program.
     fn traits_of_orbital(&self, orbital: &str) -> Vec<String> {
-        self.registry
+        self.program()
             .schemas
-            .read()
             .values()
             .flat_map(|schema| schema.orbitals.iter().filter(|o| o.name == orbital))
             .flat_map(|o| o.traits.iter().filter_map(|t| t.trait_name().map(str::to_string)))
@@ -908,7 +906,7 @@ impl RuntimeKernel {
     ///
     /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
     pub fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) {
-        let policy = crate::entity_access::read_gate(self.registry.entity_policies.read().get(entity_type), entity_type, crate::entity_access::ReadSite::VIEWER)
+        let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity_type), entity_type, crate::entity_access::ReadSite::VIEWER)
             .policy()
             .cloned();
         if policy.is_none() {
@@ -968,7 +966,7 @@ impl crate::kernel::Turn<'_> {
             .map(|locale| locale.to_string())
             .or_else(|| self.scratch().dispatch_locale.read().clone())
             .or_else(|| i18n.viewer.clone())
-            .or_else(|| i18n.locales.first().cloned())
+            .or_else(|| self.program().locales.first().cloned())
     }
 
     /// `@locale` and its catalog for `i18n/t`: the dispatch's locale, else the viewer's, else the first declared. The
@@ -983,7 +981,7 @@ impl crate::kernel::Turn<'_> {
             ..StepRole::default()
         });
         let locale = self.effective_locale();
-        let i18n = self.i18n.read();
+        let i18n = self.program();
         match locale {
             Some(locale) => {
                 let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
@@ -999,7 +997,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::with_viewer_i18n`] for a context already built (a repaint reusing a recorded render's scope).
     pub(super) fn apply_viewer_i18n(&self, ctx: &mut BindingContext) {
         if let Some(locale) = self.effective_locale() {
-            let i18n = self.i18n.read();
+            let i18n = self.program();
             let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
             ctx.set_i18n(Value::string(locale), messages, Arc::clone(&i18n.catalogs));
         }
@@ -1015,9 +1013,9 @@ impl crate::kernel::Turn<'_> {
             return bound;
         }
         let mode = *self.presentation.theme_mode.read();
-        match self.registry.schemas.read().values().next() {
-            Some(schema) => resolve_theme(schema, None, &self.presentation.theme_presets.read(), mode),
-            None => resolve_theme_default(&self.presentation.theme_presets.read(), mode.unwrap_or_default()),
+        match self.program().schemas.values().next() {
+            Some(schema) => resolve_theme(schema, None, &self.program().theme_presets, mode),
+            None => resolve_theme_default(&self.program().theme_presets, mode.unwrap_or_default()),
         }
     }
 
@@ -1029,21 +1027,22 @@ impl crate::kernel::Turn<'_> {
             return bound;
         }
         let mode = *self.presentation.theme_mode.read();
-        let schemas = self.registry.schemas.read();
-        let homes = self.registry.trait_homes.read();
+        let registered = self.program();
+        let schemas = &registered.schemas;
+        let homes = &registered.trait_homes;
         if let Some((schema_name, index)) = homes.get(trait_name) {
             if let Some(schema) = schemas.get(schema_name) {
                 if let Some(orbital) = schema.orbitals.get(*index) {
                     return orbital_core_base::theme::resolve_theme_key(
                         schema,
                         Some(&orbital.name),
-                        &self.presentation.theme_presets.read(),
+                        &self.program().theme_presets,
                         mode,
                     );
                 }
             }
         }
-        orbital_core_base::theme::resolve_theme_default_key(&self.presentation.theme_presets.read(), mode.unwrap_or_default())
+        orbital_core_base::theme::resolve_theme_default_key(&self.program().theme_presets, mode.unwrap_or_default())
     }
 }
 

@@ -16,8 +16,7 @@ use orbital_core_base::inbound::{
 impl RuntimeKernel {
     /// The handler a registered program declares for `name`, or the answer for a hook it does not serve.
     pub fn inbound_route(&self, name: &str) -> Result<InboundRoute, InboundAnswer> {
-        self.registry.schemas
-            .read()
+        self.program().schemas
             .values()
             .find_map(|schema| find_inbound(schema, name).ok())
             .ok_or_else(|| unknown_hook(name))
@@ -83,7 +82,7 @@ impl RuntimeKernel {
         trait_name: Option<&str>,
         event: &str,
     ) -> Option<String> {
-        self.registry.schemas.read().values().find_map(|schema| {
+        self.program().schemas.values().find_map(|schema| {
             orbital_core_base::inbound::inbound_only_trait(schema, orbital, trait_name, event)
         })
     }

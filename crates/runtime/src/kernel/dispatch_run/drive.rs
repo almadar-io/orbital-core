@@ -481,7 +481,7 @@ impl crate::kernel::Turn<'_> {
             // while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256).
             let outer_commit = std::mem::replace(&mut *self.scratch().suspended_commit.write(), c.run.provisional.take().and_then(|p| p.reach()));
             let journal = std::mem::take(&mut c.journal);
-            let asker = crate::resumable::Asker::new(self.asking_session());
+            let asker = crate::resumable::Asker::new(self.asking_session()).in_context(self.thread_context());
             let (result, mut end) =
                 self.io
                     .run_step_as(journal, std::mem::take(&mut c.reads), asker, |io| {
@@ -656,7 +656,7 @@ impl crate::kernel::Turn<'_> {
         if run.program_deliveries.iter().filter(|item| item.listen_key.is_some()).take(2).count() < 2 {
             return Ok(());
         }
-        let boot = self.registry.boot_traits.read().clone();
+        let boot = self.program().boot_traits.clone();
         let mut rows: Vec<Option<(String, String)>> = Vec::with_capacity(run.program_deliveries.len());
         for item in run.program_deliveries.iter() {
             let row = match item.listen_key.as_ref().filter(|_| boot.contains(&item.trait_name)) {
@@ -828,10 +828,10 @@ impl crate::kernel::Turn<'_> {
                 )
             })?,
         };
+        let registered = self.program();
         let candidates: Vec<String> = {
-            let schemas = self.registry.schemas.read();
-            self.registry.trait_homes
-                .read()
+            let schemas = &registered.schemas;
+            registered.trait_homes
                 .iter()
                 .filter(|(_, (schema, at))| {
                     schemas

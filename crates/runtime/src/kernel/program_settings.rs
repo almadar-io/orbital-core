@@ -28,9 +28,6 @@ pub(crate) struct ProgramSettings {
     /// The trait a guest's opener named as its seed writer (`program/open { seed }`): its `persist create` is not held
     /// to the entity's `@create` policy (EXEC-CONC-7).
     pub(super) seed_writer: Mutex<Option<String>>,
-    /// The trait that runs the program's client dispatches and the traits mounted at load (`dispatchKernel`); `None`
-    /// runs each client dispatch's cascade natively.
-    pub(super) dispatch_kernel: RwLock<Option<orbital_core_base::schema::DispatchKernel>>,
     /// The host each guest the program opens runs under, when the kernel's own host offers one (EXEC-CONC-7).
     pub(super) guest_hosting: RwLock<Option<Arc<dyn super::guest_hosting::GuestHosting>>>,
     /// What the host runs once a guest's open or close has freed memory, to give the freed pages back (EXEC-CONC-7).

@@ -21,28 +21,29 @@ pub(super) struct BrowserFacts {
 impl RuntimeKernel {
     /// What the browser can use of the program, built on first use after a registration.
     pub(super) fn browser_facts(&self) -> Arc<BrowserFacts> {
-        if let Some(facts) = self.registry.browser_reads.read().as_ref() {
+        let program = self.program();
+        if let Some(facts) = program.browser_reads.read().as_ref() {
             return Arc::clone(facts);
         }
-        let origin = self.client_origin_table();
+        let origin = self.client_origin_table(&program);
         let mut reads: HashMap<String, BrowserFields> = HashMap::new();
         for (trait_name, fields) in &origin.reads {
             reads.entry(self.trait_frame_key(trait_name)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
             reads.entry(trait_name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
         }
         let facts = Arc::new(BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), origin });
-        *self.registry.browser_reads.write() = Some(Arc::clone(&facts));
+        *program.browser_reads.write() = Some(Arc::clone(&facts));
         facts
     }
 
     /// The program's client origin table, over the registered traits, the traits a route page places and the
     /// declared external inputs.
-    fn client_origin_table(&self) -> ClientOrigin {
-        let defs: Vec<Arc<TraitDefinition>> = self.registry.trait_definitions.read().values().cloned().collect();
+    fn client_origin_table(&self, registered: &super::program_snapshot::ProgramSnapshot) -> ClientOrigin {
+        let defs: Vec<Arc<TraitDefinition>> = registered.trait_definitions.values().cloned().collect();
         let traits: Vec<&TraitDefinition> = defs.iter().map(|def| def.as_ref()).collect();
-        let residence = Residence::of_entities(self.registry.entity_definitions.read().values());
-        let inputs = self.external_inputs().into_iter().map(|input| (input.trait_name, input.event));
-        client_origin(&traits, &residence, &self.route_page_traits(), inputs)
+        let residence = Residence::of_entities(registered.entity_definitions.values());
+        let inputs = registered.external_inputs().into_iter().map(|input| (input.trait_name, input.event));
+        client_origin(&traits, &residence, &registered.route_page_traits(self.lazy_routed_traits()), inputs)
     }
 
     /// `{ entries: [{ trait, event, origin }] }`: every (trait, event) a client may send and why, sorted by trait and

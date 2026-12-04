@@ -33,7 +33,7 @@ impl OwnerClass {
 impl RuntimeKernel {
     /// The owner class of `trait_name`'s state. A keyed trait is a row owner wherever it is mounted.
     pub fn owner_class(&self, trait_name: &str) -> OwnerClass {
-        if self.listener_manager.is_keyed(trait_name) {
+        if self.program().listeners.is_keyed(trait_name) {
             OwnerClass::Row
         } else if self.program_wide(trait_name) || self.orbital_of_trait(trait_name).is_some_and(|orbital| self.io.is_store_driver(&orbital)) {
             OwnerClass::Shared
@@ -47,7 +47,7 @@ impl RuntimeKernel {
     /// owner class differs from its source's, or when it names no source trait and its target is not a session
     /// trait (any emitter may reach that shared owner).
     pub fn owners_fact(&self) -> Value {
-        let mut names: Vec<String> = self.registry.trait_definitions.read().keys().cloned().collect();
+        let mut names: Vec<String> = self.program().trait_definitions.keys().cloned().collect();
         names.sort();
         let traits: Vec<Value> = names
             .iter()
@@ -59,7 +59,7 @@ impl RuntimeKernel {
             })
             .collect();
         let mut edges: Vec<(String, String, String, String, bool, bool)> = Vec::new();
-        for (target, listeners) in self.listener_manager.all_listeners() {
+        for (target, listeners) in self.program().listeners.all().clone() {
             let to = self.owner_class(&target);
             for listener in listeners {
                 let from_trait = match &listener.source {
@@ -1551,7 +1551,7 @@ impl OwnerPool {
             }
             (Unrun::Refused, _, OwnerMessage::Completion(completion)) => self.refuse_call_of(&completion.key),
             (Unrun::SessionEnded, _, OwnerMessage::Continue(turn)) => match kernel {
-                Some(kernel) => kernel.host_turn(None).end_abandoned(*turn),
+                Some(kernel) => kernel.program_turn().end_abandoned(*turn),
                 None => drop(turn),
             },
             (_, _, message) => drop(message),
@@ -1788,7 +1788,7 @@ impl OwnerPool {
     fn refuse_call_of(&self, key: &str) {
         if let Some(program) = self.program.upgrade() {
             program.store_calls.fail_call(key, &super::call::Down::Refused(refused_text()));
-            program.host_turn(None).end_store_frame(key);
+            program.program_turn().end_store_frame(key);
         }
     }
 
@@ -2008,7 +2008,7 @@ impl OwnerPool {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %owner_label(to), message = %point, cause = %cause, "crashed: an owner's message panicked; it is dropped and the mailbox goes on");
             // A pass that panicked inside its runner's turn was already failed when the turn's hold dropped.
             if let Some(call) = pass_call.filter(|call| !call.ready()) {
-                kernel.host_turn(None).fail_driver_pass(&call, super::call::Down::Crashed(format!("store driver pass for ask {} panicked: {cause}", call.key())));
+                kernel.program_turn().fail_driver_pass(&call, super::call::Down::Crashed(format!("store driver pass for ask {} panicked: {cause}", call.key())));
             }
             let sent_again = due.as_ref().map(|(trait_name, tick)| Restarted::Tick(trait_name.clone(), tick.clone())).or(guest_pass);
             if let Some(what) = sent_again.filter(|what| self.due_ticks.crashed(what)) {
@@ -2091,7 +2091,7 @@ impl OwnerPool {
             // A store driver's first pass runs on its row kernel, in bounded turns that park on the calls it waits for,
             // apart from the detachment of whoever asked (P-058 L5).
             OwnerMessage::Pass(pass) => {
-                kernel.host_turn(None).run_driver_pass(*pass, runner);
+                kernel.program_turn().run_driver_pass(*pass, runner);
                 return;
             }
             OwnerMessage::GuestTickPass { handle, host } => {
@@ -2103,7 +2103,7 @@ impl OwnerPool {
             // must wait for (P-058 L4).
             OwnerMessage::DueTick { trait_name, tick } => {
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                match kernel.host_turn(None).start_dispatch_tick(&trait_name, None, &tick) {
+                match kernel.program_turn().start_dispatch_tick(&trait_name, None, &tick) {
                     Ok(progress) => kernel.drive_owned(runner, (&trait_name, "", &event), progress),
                     Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start"),
                 }
@@ -2131,7 +2131,7 @@ impl OwnerPool {
                 }
                 if turn.abandoned {
                     tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of an abandoned viewer's dispatch dropped");
-                    kernel.host_turn(None).end_abandoned(*turn);
+                    kernel.program_turn().end_abandoned(*turn);
                     return;
                 }
                 drop(turn.session_turn.take());
@@ -2143,7 +2143,7 @@ impl OwnerPool {
         };
         {
             // A completion sets its own scope from who asked; every other message is nobody's answer.
-            let entered = kernel.host_turn(None);
+            let entered = kernel.program_turn();
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
             let started = match next {
                 OwnerMessage::Continue(mut turn) => {
@@ -2156,7 +2156,7 @@ impl OwnerPool {
                     }
                     if turn.abandoned {
                         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner message: the rest of an abandoned cascade dropped");
-                        kernel.host_turn(None).end_abandoned(*turn);
+                        kernel.program_turn().end_abandoned(*turn);
                         return;
                     }
                     if !frame {
@@ -2928,7 +2928,7 @@ impl RuntimeKernel {
     /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait mounted on a server endpoint (`boot`,
     /// `http`, `stdio`), so one instance per row for the program's life.
     fn scheduled_rows(&self, trait_name: &str) -> bool {
-        self.listener_manager.is_keyed(trait_name) && self.registry.server_endpoint_traits.read().contains(trait_name)
+        self.program().listeners.is_keyed(trait_name) && self.program().server_endpoint_traits.contains(trait_name)
     }
 
     /// The owner of `trait_name`'s state on `row` as stepped by a unit `in_session` (a viewer's session, not the program
@@ -3486,7 +3486,7 @@ mod posted_dispatch_tests {
     #[test]
     fn a_posted_route_mount_is_sent_and_its_one_reply_answers_the_mount_deliveries_then_the_seeds() {
         let kernel = mounting_desk();
-        let reply = kernel.post_route_mount(desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program);
+        let reply = kernel.post_route_mount(&kernel.program_turn(), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program);
         assert!(reply.resend.is_some(), "the mount was sent to an owner, not run on the host's thread");
         let outcomes = reply.wait().expect("the mount runs");
         let traits: Vec<&str> = outcomes.iter().map(|(name, _)| name.as_str()).collect();
@@ -3497,7 +3497,7 @@ mod posted_dispatch_tests {
     #[test]
     fn a_posted_route_mount_on_the_calling_thread_answers_the_mount_deliveries_then_the_seeds() {
         let kernel = mounting_desk_on(true);
-        let outcomes = kernel.post_route_mount(desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program).wait().expect("the mount runs");
+        let outcomes = kernel.post_route_mount(&kernel.program_turn(), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program).wait().expect("the mount runs");
         let traits: Vec<&str> = outcomes.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!((traits.first(), traits.last()), (Some(&"Seeder"), Some(&"Page")), "{traits:?}");
     }
@@ -3506,7 +3506,7 @@ mod posted_dispatch_tests {
     #[test]
     fn control_a_route_less_posted_mount_answers_only_its_seeds() {
         let kernel = mounting_desk();
-        let reply = kernel.post_route_mount(desk_mount(None), None, None, super::super::viewer_dispatch::PostTo::Program);
+        let reply = kernel.post_route_mount(&kernel.program_turn(), desk_mount(None), None, None, super::super::viewer_dispatch::PostTo::Program);
         assert!(reply.resend.is_some());
         let outcomes = reply.wait().expect("the mount runs");
         assert!(outcomes.iter().all(|(name, _)| name == "Page"), "{outcomes:?}");

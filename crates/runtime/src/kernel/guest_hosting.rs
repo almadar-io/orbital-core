@@ -28,7 +28,8 @@ pub trait GuestHosting: Send + Sync {
     /// directory the guest's `cwd` anchor names instead of the opener's (`program/open { cwd }`). Each `env` entry is what
     /// this guest reads for that variable, `None` being unset (`program/open { env }`). With `program`, the guest's
     /// `program/*` and `behavior/*` operators are answered by the opener's program port (`program/open { program }`).
-    fn open(&self, integrations: GuestIntegrations, cwd: Option<&str>, env: &[(String, Option<String>)], program: bool) -> Arc<dyn GuestHost>;
+    /// The guest's work steps in `viewer`, the session that opened it (`None`: the program), which alone addresses it (EXEC-CONC-7).
+    fn open(&self, integrations: GuestIntegrations, cwd: Option<&str>, env: &[(String, Option<String>)], program: bool, viewer: Option<&str>) -> Arc<dyn GuestHost>;
 
     /// The resolved program at `path` and the lazy programs it carries, by the file each lazy page names: how
     /// `program/open { path }` reads its program on the host's worker instead of taking it as a value (EXEC-CONC-7).

@@ -1,7 +1,7 @@
 //! Lazy orbitals (EXEC-LOAD-2): a stub per `uses lazy` orbital, loaded by the first request or event that reaches it.
 
 use super::*;
-use super::call::CallSlot;
+use super::program_snapshot::ProgramSnapshot;
 use orbital_core_base::schema::types::LazyPage;
 
 /// A lazy orbital's program as its host read it: the resolved schema, which carries its own messages.
@@ -37,7 +37,7 @@ impl LazySource for FileLazySource {
 }
 
 #[derive(Clone)]
-struct Stub {
+pub(super) struct Stub {
     schema: String,
     after: Option<String>,
     listeners_registered: bool,
@@ -55,52 +55,22 @@ impl Stub {
     }
 }
 
-/// One kernel's claim on loading an orbital; dropping it fills the load's reply slot, which the kernels waiting for that orbital are parked on.
-pub(super) struct Loading<'a> {
-    lazy: &'a LazyOrbitals,
+/// A lazy program a registration loaded: handed to the host once the program holding it is published.
+pub(super) struct LazyLoaded {
+    schema: String,
+    orbitals: Vec<String>,
     orbital: String,
-    slot: Arc<CallSlot<()>>,
-}
-
-impl Drop for Loading<'_> {
-    fn drop(&mut self) {
-        self.lazy.loading.lock().remove(&self.orbital);
-        self.slot.fill(Ok(()));
-    }
-}
-
-impl LazyOrbitals {
-    /// Claim `orbital`'s load; while another kernel sharing this registry loads it, wait on that load's reply slot and look again.
-    fn claim(&self, orbital: &str) -> Loading<'_> {
-        loop {
-            let slot = {
-                let mut loading = self.loading.lock();
-                match loading.get(orbital) {
-                    Some(open) => Arc::clone(open),
-                    None => {
-                        let slot = Arc::new(CallSlot::new(format!("lazy-load {orbital}"), None));
-                        loading.insert(orbital.to_string(), Arc::clone(&slot));
-                        return Loading { lazy: self, orbital: orbital.to_string(), slot };
-                    }
-                }
-            };
-            slot.wait_landed();
-        }
-    }
+    file: String,
 }
 
 /// What a host does with a lazy program the kernel has just registered (its per-schema declarations).
 pub type LazyObserver = dyn Fn(&RuntimeKernel, &OrbitalSchema) + Send + Sync;
 
-/// The lazy orbitals not yet loaded, in declaration order, and the source that loads them.
+/// The source that loads the lazy orbitals the registered program holds stubs of, and who hears of each load.
 #[derive(Default)]
 pub(super) struct LazyOrbitals {
     source: RwLock<Option<Arc<dyn LazySource>>>,
     observer: RwLock<Option<Arc<LazyObserver>>>,
-    pending: RwLock<Vec<Stub>>,
-    /// The orbitals being loaded now, each with its reply slot: an owner kernel sharing this registry that needs one waits on that slot
-    /// (as Erlang's `code:ensure_loaded` lets one process load a module while the others wait). A fork has its own registry and copy.
-    loading: orbital_core_base::sync::Mutex<std::collections::HashMap<String, Arc<CallSlot<()>>>>,
 }
 
 fn joined(importer_file: &str, orb_ref: &str) -> String {
@@ -110,21 +80,26 @@ fn joined(importer_file: &str, orb_ref: &str) -> String {
     }
 }
 
-impl LazyOrbitals {
-    pub(super) fn copy_of(&self) -> Self {
-        Self {
-            source: RwLock::new(self.source.read().clone()),
-            observer: RwLock::new(self.observer.read().clone()),
-            pending: RwLock::new(self.pending.read().clone()),
-            loading: Default::default(),
-        }
-    }
+/// Whether a pending stub of `program` holds `trait_name`'s listeners.
+pub(super) fn holds_listeners_of(program: &ProgramSnapshot, trait_name: &str) -> bool {
+    program.lazy_pending.iter().any(|s| s.traits.iter().any(|t| t.name == trait_name))
+}
 
-    pub(super) fn holds_listeners_of(&self, trait_name: &str) -> bool {
-        self.pending
-            .read()
-            .iter()
-            .any(|s| s.traits.iter().any(|t| t.name == trait_name))
+/// Refuse a program whose lazy orbital follows an orbital the program does not hold.
+pub(super) fn require_stub_listeners_placed(program: &ProgramSnapshot, schema: &str) -> Result<(), KernelError> {
+    match program.lazy_pending.iter().find(|s| !s.listeners_registered && s.schema == schema) {
+        Some(stub) => Err(KernelError::LazyLoad {
+            orbital: stub.orbital.clone(),
+            reason: format!("program '{schema}': it follows `{}`, which the program does not hold", stub.after.as_deref().unwrap_or("")),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Drop the stubs `schema` resolves: its orbitals are registered now.
+pub(super) fn resolve_lazy_stubs(next: &mut ProgramSnapshot, schema: &OrbitalSchema) {
+    if next.lazy_pending.iter().any(|s| schema.orbitals.iter().any(|o| o.name == s.orbital)) {
+        Arc::make_mut(&mut next.lazy_pending).retain(|s| !schema.orbitals.iter().any(|o| o.name == s.orbital));
     }
 }
 
@@ -142,18 +117,14 @@ impl RuntimeKernel {
 
     /// The lazy orbitals not loaded yet, in declaration order.
     pub fn lazy_pending(&self) -> Vec<String> {
-        self.lazy
-            .pending
-            .read()
-            .iter()
-            .map(|s| s.orbital.clone())
-            .collect()
+        self.program().lazy_pending.iter().map(|s| s.orbital.clone()).collect()
     }
 
     /// Record a stub for each lazy orbital `schema` lists; its listeners register in the registration loop, where the orbital's
     /// traits would have registered them ([`Self::register_stub_listeners`]). Returns the orbitals that must be loaded now: a lazy orbital that ticks or serves an endpoint.
     pub(super) fn register_lazy_stubs(
         &self,
+        next: &mut ProgramSnapshot,
         schema: &OrbitalSchema,
         importer_file: &str,
     ) -> Result<Vec<String>, KernelError> {
@@ -163,14 +134,15 @@ impl RuntimeKernel {
         let mut boot = Vec::new();
         let mut stubs: Vec<Stub> = Vec::new();
         for page in schema.lazy_pages.iter().flatten() {
-            self.add_stub_page(&mut stubs, &mut boot, page, &schema.name, importer_file)?;
+            self.add_stub_page(next, &mut stubs, &mut boot, page, &schema.name, importer_file)?;
         }
-        self.lazy.pending.write().extend(stubs);
+        Arc::make_mut(&mut next.lazy_pending).extend(stubs);
         Ok(boot)
     }
 
     fn add_stub_page(
         &self,
+        next: &ProgramSnapshot,
         stubs: &mut Vec<Stub>,
         boot: &mut Vec<String>,
         page: &LazyPage,
@@ -184,13 +156,7 @@ impl RuntimeKernel {
             }
             return Ok(());
         }
-        if self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .any(|s| s.orbital == page.orbital)
-            || self.registry.schemas.read().contains_key(&page.orbital)
+        if next.lazy_pending.iter().any(|s| s.orbital == page.orbital) || next.schemas.contains_key(&page.orbital)
         {
             return Ok(());
         }
@@ -217,47 +183,28 @@ impl RuntimeKernel {
 
     /// Register the listeners of the pending stubs of `schema` that follow orbital `after` (`None`: those that were first),
     /// so a lazy orbital's listeners hold the position its eager twin's would.
-    pub(super) fn register_stub_listeners(
-        &self,
-        schema: &str,
-        after: Option<&str>,
-    ) -> Result<(), KernelError> {
-        let mut pending = self.lazy.pending.write();
-        for stub in pending.iter_mut().filter(|s| {
+    pub(super) fn register_stub_listeners(next: &mut ProgramSnapshot, schema: &str, after: Option<&str>) {
+        if !next.lazy_pending.iter().any(|s| !s.listeners_registered && s.schema == schema && s.after.as_deref() == after) {
+            return;
+        }
+        let mut pending = Arc::clone(&next.lazy_pending);
+        let listeners = Arc::make_mut(&mut next.listeners);
+        for stub in Arc::make_mut(&mut pending).iter_mut().filter(|s| {
             !s.listeners_registered && s.schema == schema && s.after.as_deref() == after
         }) {
             for lazy_trait in &stub.traits {
                 for listen in &lazy_trait.listens {
-                    self.listener_manager
-                        .register(&lazy_trait.name, &stub.orbital, listen)
-                        .map_err(KernelError::Internal)?;
+                    listeners.register(&lazy_trait.name, &stub.orbital, listen);
                 }
             }
             stub.listeners_registered = true;
         }
-        Ok(())
-    }
-
-    /// Refuse a program whose lazy orbital follows an orbital the program does not hold.
-    pub(super) fn require_stub_listeners_placed(&self, schema: &str) -> Result<(), KernelError> {
-        match self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .find(|s| !s.listeners_registered && s.schema == schema)
-        {
-            Some(stub) => Err(KernelError::LazyLoad {
-                orbital: stub.orbital.clone(),
-                reason: format!("program '{schema}': it follows `{}`, which the program does not hold", stub.after.as_deref().unwrap_or("")),
-            }),
-            None => Ok(()),
-        }
+        next.lazy_pending = pending;
     }
 
     /// The dispatch mode a pending lazy trait declared, `None` for a trait no pending stub owns.
     pub(super) fn lazy_trait_mode(&self, trait_name: &str) -> Option<DispatchMode> {
-        self.lazy.pending.read().iter().find_map(|s| {
+        self.program().lazy_pending.iter().find_map(|s| {
             s.traits
                 .iter()
                 .find(|t| t.name == trait_name)
@@ -267,63 +214,32 @@ impl RuntimeKernel {
 
     /// The traits pending lazy orbitals place on a route page.
     pub(super) fn lazy_routed_traits(&self) -> Vec<String> {
-        self.lazy
-            .pending
-            .read()
-            .iter()
-            .flat_map(|s| s.places.iter().cloned())
-            .collect()
+        self.program().lazy_pending.iter().flat_map(|s| s.places.iter().cloned()).collect()
     }
 
-    /// The pending stubs and source of `parent` (a fork's); the fork's listener order follows the parent's. A fork that
-    /// shares its parent's listeners already holds the stubs' (the parent registered them) and its order.
-    pub(super) fn inherit_lazy_stubs(&self, parent: &RuntimeKernel, shares_listeners: bool) -> Result<(), KernelError> {
-        let copy = parent.lazy.copy_of();
-        for stub in copy.pending.read().iter().filter(|_| !shares_listeners) {
-            for lazy_trait in &stub.traits {
-                for listen in &lazy_trait.listens {
-                    self.listener_manager
-                        .register(&lazy_trait.name, &stub.orbital, listen)
-                        .map_err(KernelError::Internal)?;
-                }
-            }
-        }
-        *self.lazy.source.write() = copy.source.read().clone();
-        *self.lazy.observer.write() = copy.observer.read().clone();
-        *self.lazy.pending.write() = copy.pending.read().clone();
-        if !shares_listeners {
-            self.listener_manager.follow_order(&parent.listener_manager.order());
-        }
-        Ok(())
+    /// The lazy source and observer of `parent` (a fork's); the stubs come with its program.
+    pub(super) fn inherit_lazy_source(&self, parent: &RuntimeKernel) {
+        *self.lazy.source.write() = parent.lazy.source.read().clone();
+        *self.lazy.observer.write() = parent.lazy.observer.read().clone();
     }
 
-    /// Load the lazy orbital `orbital` if it is still pending: read its file and register it as any program.
+    /// Load the lazy orbital `orbital` if it is still pending: read its file and register it as any program. A
+    /// registration of the program, so one at a time: a process that needed it meanwhile finds it loaded.
     pub fn ensure_orbital_loaded(&self, orbital: &str) -> Result<(), KernelError> {
-        if !self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .any(|s| s.orbital == orbital)
-        {
+        if !self.program().lazy_pending.iter().any(|s| s.orbital == orbital) {
             return Ok(());
         }
-        let Some(stub) = self
-            .lazy
-            .pending
-            .read()
-            .iter()
-            .find(|s| s.orbital == orbital)
-            .cloned()
-        else {
-            return Ok(());
-        };
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("lazy-load");
-        let _loading = self.lazy.claim(&stub.orbital);
-        if !self.lazy.pending.read().iter().any(|s| s.orbital == orbital) {
-            return Ok(());
-        }
+        self.build_program(|next, landed| self.load_lazy_into(next, orbital, landed))
+    }
+
+    /// Read the still pending lazy orbital `orbital`'s file and register its program into `next`; `false` when it is
+    /// no longer pending.
+    pub(super) fn load_lazy_into(&self, next: &mut ProgramSnapshot, orbital: &str, landed: &mut super::registration::Landed) -> Result<bool, KernelError> {
+        let Some(stub) = next.lazy_pending.iter().find(|s| s.orbital == orbital).cloned() else {
+            return Ok(false);
+        };
         let failed = |reason: String| KernelError::LazyLoad {
             orbital: stub.orbital.clone(),
             reason,
@@ -354,22 +270,31 @@ impl RuntimeKernel {
                     .join(", ")
             )));
         }
-        let schema_name = program.schema.name.clone();
-        self.register_schema_from(program.schema, &stub.file)?;
+        let schema = program.schema.name.clone();
+        let orbitals = program.schema.orbitals.iter().map(|o| o.name.clone()).collect();
+        self.register_schema_body(next, program.schema, &stub.file, false, landed)?;
+        landed.lazy.push(LazyLoaded { schema, orbitals, orbital: stub.orbital, file: stub.file });
+        Ok(true)
+    }
+
+    /// The lazy programs a published registration loaded: a store driver among them answers none of its earlier
+    /// definition's open calls (EXEC-STORE-4), and the host hears of each.
+    pub(super) fn lazy_landed(&self, loaded: Vec<LazyLoaded>) {
         let observer = self.lazy.observer.read().clone();
-        if let (Some(observer), Some(schema)) = (observer, self.registered_schema(&schema_name)) {
-            observer(self, &schema);
+        for lazy in loaded {
+            self.store_calls.end_driven_by(&lazy.orbitals);
+            if let (Some(observer), Some(schema)) = (&observer, self.registered_schema(&lazy.schema)) {
+                observer(self, &schema);
+            }
+            info!(orbital = %lazy.orbital, file = %lazy.file, "loaded lazy orbital");
         }
-        info!(orbital = %stub.orbital, file = %stub.file, "loaded lazy orbital");
-        Ok(())
     }
 
     /// Load the lazy orbital that owns `trait_name`, when there is one still pending.
     pub fn ensure_trait_loaded(&self, trait_name: &str) -> Result<(), KernelError> {
         let owner = self
-            .lazy
-            .pending
-            .read()
+            .program()
+            .lazy_pending
             .iter()
             .find(|s| s.traits.iter().any(|t| t.name == trait_name))
             .map(|s| s.orbital.clone());
@@ -384,20 +309,13 @@ impl RuntimeKernel {
     pub fn ensure_route_loaded(&self, route_path: &str) -> Result<(), KernelError> {
         let loaded = self.route_patterns();
         let owners: Vec<String> = {
-            let pending = self.lazy.pending.read();
+            let registered = self.program();
+            let pending = &registered.lazy_pending;
             let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
             let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns) else { return Ok(()) };
             pending.iter().filter(|s| s.route_patterns().any(|path| path == best)).map(|s| s.orbital.clone()).collect()
         };
         owners.iter().try_for_each(|orbital| self.ensure_orbital_loaded(orbital))
-    }
-
-    /// Drop the stubs `schema` resolves: its orbitals are registered now.
-    pub(super) fn resolve_lazy_stubs(&self, schema: &OrbitalSchema) {
-        let mut pending = self.lazy.pending.write();
-        if !pending.is_empty() {
-            pending.retain(|s| !schema.orbitals.iter().any(|o| o.name == s.orbital));
-        }
     }
 }
 
@@ -838,9 +756,10 @@ mod tests {
 
     /// What a kernel holds of the registered program: its schemas, traits and entity definitions, by name.
     fn registered(kernel: &RuntimeKernel) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let mut schemas: Vec<String> = kernel.registry.schemas.read().keys().cloned().collect();
-        let mut traits: Vec<String> = kernel.registry.trait_definitions.read().keys().cloned().collect();
-        let mut entities: Vec<String> = kernel.registry.entity_definitions.read().keys().cloned().collect();
+        let registered = kernel.program();
+        let mut schemas: Vec<String> = registered.schemas.keys().cloned().collect();
+        let mut traits: Vec<String> = registered.trait_definitions.keys().cloned().collect();
+        let mut entities: Vec<String> = registered.entity_definitions.keys().cloned().collect();
         schemas.sort();
         traits.sort();
         entities.sort();
@@ -859,6 +778,65 @@ mod tests {
         assert!(matches!(refused, Err(KernelError::LazyLoad { .. })), "the boot-loaded lazy file is missing: {refused:?}");
         assert_eq!(registered(&kernel), before, "a refused registration published part of its program");
         assert_eq!(registered(&scheduler), before, "a scheduler kernel sees the program the refused registration left");
+    }
+
+    /// What a kernel holds of the registered program beside its tables: egress, lazy stubs, os grants, the dispatch
+    /// kernel, locales, nav pages and listeners.
+    fn program_state(kernel: &RuntimeKernel) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {}",
+            kernel.egress(),
+            kernel.lazy_pending(),
+            kernel.os_grants(),
+            kernel.dispatch_kernel_mounts(),
+            kernel.locale_refusal(Some("xx")),
+            kernel.program().nav_pages.0,
+            kernel.program().listeners.count(),
+        )
+    }
+
+    fn declaring(mut schema: OrbitalSchema) -> OrbitalSchema {
+        let declared: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [],
+            "egress": ["https://a.example"], "locales": ["en", "ar"], "messages": { "en": { "hi": "Hi" } },
+            "osGrants": { "exec": ["git"] }, "dispatchKernel": { "trait": "Emitter", "mount": ["Emitter"] },
+            "deployment": { "unit-a": ["Main"] }
+        }))
+        .unwrap();
+        schema.egress = declared.egress;
+        schema.locales = declared.locales;
+        schema.messages = declared.messages;
+        schema.os_grants = declared.os_grants;
+        schema.dispatch_kernel = declared.dispatch_kernel;
+        schema.deployment = declared.deployment;
+        schema
+    }
+
+    #[test]
+    fn w15_a_refused_registration_leaves_no_program_state_outside_the_snapshot() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, true));
+        let scheduler = kernel.owner_kernel();
+        let before = program_state(&kernel);
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "label": "Home", "traits": [{ "ref": "Emitter" }] }]));
+        let refused = kernel.register_schema(declaring(program(vec![main], late_page(true))));
+        assert!(matches!(refused, Err(KernelError::LazyLoad { .. })), "the boot-loaded lazy file is missing: {refused:?}");
+        assert_eq!(program_state(&kernel), before, "a refused registration left program state written");
+        assert_eq!(program_state(&scheduler), before, "a scheduler kernel sees the program state the refused registration left");
+    }
+
+    #[test]
+    fn w15_control_a_registration_that_succeeds_writes_its_program_state() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(files(true, false));
+        let scheduler = kernel.owner_kernel();
+        let before = program_state(&kernel);
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "label": "Home", "traits": [{ "ref": "Emitter" }] }]));
+        kernel.register_schema(declaring(program(vec![main], late_page(true)))).unwrap();
+        let after = program_state(&kernel);
+        assert_ne!(after, before);
+        assert!(after.contains("https://a.example") && after.contains("Emitter") && after.contains("Home"), "{after}");
+        assert_eq!(program_state(&scheduler), after);
     }
 
     #[test]

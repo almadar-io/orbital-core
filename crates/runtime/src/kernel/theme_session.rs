@@ -34,14 +34,14 @@ impl RuntimeKernel {
     /// `theme`, a registry key as written and each mode of a theme defined inline. Only these ship a stylesheet
     /// (ORB_THEME_UNDECLARED), so only these may be bound.
     fn declared_theme_keys(&self) -> Vec<String> {
-        self.registry.schemas.read().values().flat_map(|schema| declared_theme_keys(schema)).collect()
+        self.program().schemas.values().flat_map(|schema| declared_theme_keys(schema)).collect()
     }
 
     /// The app-level theme a session with no bound key reads.
     fn declared_app_theme(&self) -> String {
         let mode = *self.presentation.theme_mode.read();
-        let presets = self.presentation.theme_presets.read();
-        match self.registry.schemas.read().values().next() {
+        let presets = Arc::clone(&self.program().theme_presets);
+        match self.program().schemas.values().next() {
             Some(schema) => resolve_theme(schema, None, &presets, mode).key,
             None => resolve_theme_default(&presets, mode.unwrap_or_default()).key,
         }
@@ -85,15 +85,15 @@ impl crate::kernel::Turn<'_> {
     /// The key of [`Self::session_resolved_theme`], without building the theme.
     pub(super) fn session_theme_key(&self) -> Option<String> {
         let key = self.run_theme()?;
-        let schemas = self.registry.schemas.read();
-        Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.presentation.theme_presets.read(), &key))
+        let schemas = self.program().schemas.clone();
+        Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.program().theme_presets, &key))
     }
 
     /// `@currentTheme` from the session's bound key, when one is bound: it overrides every declared theme.
     pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
         let key = self.run_theme()?;
-        let schemas = self.registry.schemas.read();
-        Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.presentation.theme_presets.read(), &key))
+        let schemas = self.program().schemas.clone();
+        Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.program().theme_presets, &key))
     }
 
     /// `theme/set` and `theme/clear` (`runsOn: any`): the kernel the step runs on binds the key for its session, so a
