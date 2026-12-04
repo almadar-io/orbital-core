@@ -24,28 +24,6 @@ pub(crate) struct ClientDispatchBegun {
 }
 
 impl RuntimeKernel {
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_with_server_leg(
-        &self,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event: &str,
-        payload: Value,
-        client_id: Option<&str>,
-    ) -> Result<ClientDispatch, KernelError> {
-        self.turn_here().dispatch_with_server_leg(orbital, trait_name, entity_id, event, payload, client_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn announce_with_server_leg(
-        &self,
-        route: &str,
-        crumb: Option<&str>,
-        client_id: Option<&str>,
-    ) -> Result<Option<ClientDispatch>, KernelError> {
-        self.turn_here().announce_with_server_leg(route, crumb, client_id)
-    }
 
     /// The legs posted, since the process started, only because the host owns the state of the trait they reach: the
     /// browser's own run predicted they needed no server (G-CROSS-862, G-CROSS-851).
@@ -65,17 +43,6 @@ impl RuntimeKernel {
             && delivery_emitter(result).is_some_and(|emitter| {
                 emitter != trait_name && self.trait_dispatch_mode(&emitter) == Some(DispatchMode::HybridClientOnly)
             })
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn fold_follow_on_legs(
-        &self,
-        outcomes: &[(String, ProcessEventResult)],
-        client_id: Option<&str>,
-        pushed: bool,
-        host_left: &[String],
-    ) -> Result<Vec<EventRequest>, KernelError> {
-        self.turn_here().fold_follow_on_legs(outcomes, client_id, pushed, host_left)
     }
 
     /// Whether every effect is a data effect on a browser-stored entity (the host's store holds the data).
@@ -169,68 +136,6 @@ impl RuntimeKernel {
             .delegate()
             .and_then(|d| d.as_any())
             .and_then(|a| a.downcast_ref::<ServerLegCollector>())
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn apply_server_response(
-        &self,
-        response: &EventResponse,
-        already_delivered: &HashSet<(String, String)>,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().apply_server_response(response, already_delivered)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn apply_server_response_with(
-        &self,
-        response: &EventResponse,
-        already_delivered: &HashSet<(String, String)>,
-        flight: FoldFlight,
-    ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
-        self.turn_here().apply_server_response_with(response, already_delivered, flight)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn deliver_emit_to_listeners(
-        &self,
-        emitted: &orbital_core_base::bus_event::EmittedEvent,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().deliver_emit_to_listeners(emitted)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn deliver_origin_emit_to_listeners(
-        &self,
-        emitted: &orbital_core_base::bus_event::EmittedEvent,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().deliver_origin_emit_to_listeners(emitted)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn prepare_mount(
-        &self,
-        restored: &std::collections::BTreeSet<String>,
-        seeds: &[crate::effects::MountSeed],
-        traits: Option<&[TraitFrom]>,
-        entity_by_trait: Option<&ValueMap>,
-        entity_id: Option<&str>,
-    ) -> MountPlan {
-        self.turn_here().prepare_mount(restored, seeds, traits, entity_by_trait, entity_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn seed_carried_request(&self, request: &EventRequest) -> Option<String> {
-        self.turn_here().seed_carried_request(request)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn seed_leg(
-        &self,
-        traits: &[TraitFrom],
-        entity_by_trait: Option<&ValueMap>,
-        entity_id: Option<&str>,
-    ) {
-        self.turn_here().seed_leg(traits, entity_by_trait, entity_id)
     }
 
     /// A stateful host's browser holds only the fields it reads of a frame (EXEC-DIST-8), so of a carried row only those
@@ -484,11 +389,6 @@ impl RuntimeKernel {
             return true;
         }
         Self::host_reached(trait_name, now, response).is_some()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn stale_host_paints(&self, response: &EventResponse) -> HashSet<usize> {
-        self.turn_here().stale_host_paints(response)
     }
 
     /// The response a host sends the tab that asked for a deferred completion (EXEC-QUEUE-10, EXEC-DIST-9): `None` when no

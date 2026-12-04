@@ -302,25 +302,6 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refusal {
 }
 
 impl RuntimeKernel {
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn session_identity(&self) -> Option<Arc<str>> {
-        self.turn_here().session_identity()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn seed_cached_identity(&self, identity: &FrameIdentity) -> bool {
-        self.turn_here().seed_cached_identity(identity)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn session_identity_frame(&self) -> Option<FrameIdentity> {
-        self.turn_here().session_identity_frame()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn identity_pending(&self) -> bool {
-        self.turn_here().identity_pending()
-    }
 
     fn identity_decl(&self) -> Option<IdentityDecl> {
         let schemas = self.program().schemas.clone();
@@ -342,11 +323,6 @@ impl RuntimeKernel {
     /// The identity of the run this thread drives, while it drives one.
     pub(crate) fn run_identity(&self) -> Option<Arc<RunIdentity>> {
         self.step.unit.innermost().and_then(|context| context.identity().cloned())
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn session_viewer(&self) -> Result<Value, KernelError> {
-        self.turn_here().session_viewer()
     }
 
     /// The row of a `[runtime]` identity: its declared defaults, `id` the subject, and each declared field a verified

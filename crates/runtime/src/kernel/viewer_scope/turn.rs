@@ -130,6 +130,7 @@ impl RuntimeKernel {
     }
 
     /// A host's turn for a held completion's run: in the context of the run that deferred its ask (EXEC-FIELD-3).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn requester_turn(&self, requester: &crate::os_host::completion::Requester) -> Turn<'_> {
         self.turn_of(&requester.context)
     }

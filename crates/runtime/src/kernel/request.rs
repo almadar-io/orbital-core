@@ -112,30 +112,7 @@ pub enum Opened {
 }
 
 impl RuntimeKernel {
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn admit_or_refuse(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, RequestFailure> {
-        self.turn_here().admit_or_refuse(client, mounting, wire)
-    }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn answer_frames_since(&self, request: &EventRequest) -> Option<EventResponse> {
-        self.turn_here().answer_frames_since(request)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
-        self.turn_here().open_request(orbital, request, caller)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn finish_request(&self, run: &RequestRun, outcomes: &[(String, ProcessEventResult)]) -> EventResponse {
-        self.turn_here().finish_request(run, outcomes)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn echo_held_states(&self, response: &mut EventResponse, seed_trait: &str, entity_id: Option<&str>) {
-        self.turn_here().echo_held_states(response, seed_trait, entity_id)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

@@ -88,39 +88,6 @@ impl RuntimeKernel {
         entity.merged(&id)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn snapshot_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
-        self.turn_here().snapshot_trait(trait_name, entity_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn restore_trait(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        snapshot: TraitSnapshot,
-    ) {
-        self.turn_here().restore_trait(trait_name, entity_id, snapshot)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn trait_snapshot(
-        &self,
-        entity_id: Option<&str>,
-    ) -> BTreeMap<String, (String, DispatchMode)> {
-        self.turn_here().trait_snapshot(entity_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> Option<TraitState> {
-        self.turn_here().get_state(trait_name, entity_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {
-        self.turn_here().reset_state(trait_name, entity_id)
-    }
-
     /// Get the initial state for a trait.
     pub fn get_initial_state(&self, trait_name: &str) -> Option<String> {
         let schemas = self.program().schemas.clone();

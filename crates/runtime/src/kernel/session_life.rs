@@ -403,11 +403,6 @@ impl RuntimeKernel {
         SessionStream { lives: Arc::clone(&self.session_lives), session: session.to_string() }
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
-        self.turn_here().admit_request(client, mounting, wire)
-    }
-
     /// How long a session whose live stream never opened may stay quiet before it is freed (EXEC-DIST-9). The host
     /// declares it; `None`, the default, never frees such a session.
     pub fn set_unconnected_session_expiry(&self, expiry: Option<std::time::Duration>) {

@@ -10,20 +10,12 @@ use orbital_core_base::viewer::is_locale_effect;
 
 
 impl RuntimeKernel {
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn session_locale(&self) -> Option<Arc<str>> {
-        self.turn_here().session_locale()
-    }
 
     /// `session`'s bound locale as the table holds it now; `None` is the program session.
     pub(super) fn live_locale(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
         self.records.locale(&table_key(session.map(|session| &**session))?)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn seed_cached_locale(&self, code: &str) -> bool {
-        self.turn_here().seed_cached_locale(code)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

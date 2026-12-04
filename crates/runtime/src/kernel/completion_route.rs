@@ -32,19 +32,6 @@ impl RuntimeKernel {
         completion_event(site, key, outcome).map(|(event, payload)| (event, payload, failed))
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_route(
-        &self,
-        site: &CallSite,
-        key: &str,
-        event: String,
-        payload: Value,
-        failed: bool,
-        answer: &dyn Fn(&IoRequest) -> IoAnswer,
-    ) -> DeliveredCompletion {
-        self.turn_here().dispatch_route(site, key, event, payload, failed, answer)
-    }
-
     /// The refusal of a late answer to an ask a dropped parked dispatch ended: it steps nothing.
     pub(crate) fn refused_route(&self, site: &CallSite, key: &str, event: &str) -> Option<DispatchError> {
         let terminal = site.emit.on_message.as_deref() != Some(event);

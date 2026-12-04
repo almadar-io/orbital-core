@@ -20,10 +20,6 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refused {
 }
 
 impl RuntimeKernel {
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn session_theme(&self) -> Option<Arc<str>> {
-        self.turn_here().session_theme()
-    }
 
     /// `session`'s bound theme key as the table holds it now; `None` is the program session.
     pub(super) fn live_theme(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {

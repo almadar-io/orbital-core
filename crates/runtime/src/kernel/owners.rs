@@ -757,7 +757,15 @@ impl PendingCall {
     pub(crate) fn wait(self) -> Result<super::dispatch_run::CalledReply, super::dispatch_run::Fault> {
         use super::dispatch_run::Fault;
         let pool = self.pool.upgrade();
-        OwnerPool::wait_in_place(pool.as_deref(), &format!("the call for {}", self.slot.what()), || self.slot.ready(), || self.slot.wait_landed()).map_err(Fault::Kernel)?;
+        // A call made inside a host ask (a guest's dispatch run in place while its opener's turn is parked on it) waits as
+        // part of the host's answer (EXEC-CONC-2).
+        let what = format!("the call for {}", self.slot.what());
+        let waited = match pool.as_deref() {
+            #[cfg(feature = "std")]
+            Some(threaded) if threaded.threads && super::scheduler::in_host_ask() => OwnerPool::wait_on_host(Some(threaded), &what, || self.slot.ready(), || self.slot.wait_landed()),
+            _ => OwnerPool::wait_in_place(pool.as_deref(), &what, || self.slot.ready(), || self.slot.wait_landed()),
+        };
+        waited.map_err(Fault::Kernel)?;
         match self.slot.wait() {
             Ok(called) => called.map_err(Fault::Kernel),
             Err(down) => Err(Fault::Down(down)),
@@ -2801,26 +2809,6 @@ impl RuntimeKernel {
             let procs = pool.procs.lock();
             waiting.into_iter().filter(|who| !procs.map.get(who).is_some_and(|proc| proc.queued)).count()
         })
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn send_viewer_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.turn_here().send_viewer_dispatch(dispatch)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.turn_here().send_program_dispatch(dispatch)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.turn_here().send_guest_dispatch(dispatch, calls_back)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn send_guest_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        self.turn_here().send_guest_program_dispatch(dispatch, calls_back)
     }
 
     /// Whether this thread runs another program's owner's turn; `None` when a guest that calls back must run here.

@@ -193,14 +193,17 @@ fn the_sidecar_never_reaches_payload_bindings() {
     assert!(!blob.contains("_awaitingInit"), "{blob}");
 }
 
+// Without a declared mount the mount holds nothing: the SEED reaches idle Body, which has no transition for it, so it waits
+// for Body's next state change (EXEC-QUEUE-14), never runs an INIT Body did not get.
 #[test]
-fn control_without_a_declared_mount_nothing_is_held() {
+fn control_without_a_declared_mount_an_unhandled_seed_waits_for_the_next_state_change() {
     let kernel = kernel();
     kernel
         .program_turn().dispatch("Seeder", None, "INIT", Value::Null)
         .unwrap();
+    assert_eq!(body_state(&kernel), "idle");
     kernel.program_turn().dispatch("Body", None, "INIT", Value::Null).unwrap();
-    assert_eq!(body_state(&kernel), "ready");
+    assert_eq!(body_state(&kernel), "seeded");
 }
 
 #[test]

@@ -22,11 +22,6 @@ impl RuntimeKernel {
         self.turn_here().mount_traits(traits)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn seeded_past_lifecycle(&self, trait_name: &str) {
-        self.turn_here().seeded_past_lifecycle(trait_name)
-    }
-
     pub fn remount_traits<I, S>(&self, traits: I)
     where
         I: IntoIterator<Item = S>,

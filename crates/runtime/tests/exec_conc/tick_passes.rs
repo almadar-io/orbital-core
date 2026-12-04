@@ -518,7 +518,7 @@ mod guest_ticker {
     struct Hosting(Arc<Host>);
 
     impl GuestHosting for Hosting {
-        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool, _: Option<&str>) -> Arc<dyn GuestHost> {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
             Arc::clone(&self.0) as Arc<dyn GuestHost>
         }
     }

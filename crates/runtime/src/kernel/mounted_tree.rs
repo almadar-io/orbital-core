@@ -87,26 +87,6 @@ fn machine_entry(def: &TraitDefinition) -> (Value, Value) {
 
 impl RuntimeKernel {
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn record_route_page(&self, route: &str) -> Result<(), String> {
-        self.turn_here().record_route_page(route)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn session_page(&self) -> Option<Arc<str>> {
-        self.turn_here().session_page()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn session_route(&self) -> Option<Arc<str>> {
-        self.turn_here().session_route()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn request_payload(&self, request: &EventRequest, payload: Value) -> Value {
-        self.turn_here().request_payload(request, payload)
-    }
-
     fn boot_traits(&self) -> Vec<String> {
         use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
         let mut out: Vec<String> = Vec::new();

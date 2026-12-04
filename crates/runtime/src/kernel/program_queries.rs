@@ -80,16 +80,6 @@ impl RuntimeKernel {
         self.program().route_page_traits(self.lazy_routed_traits())
     }
 
-    /// The lifecycle seeds of the kept pages: each page's listed traits, then the traits they embed through `@trait.X`
-    /// (mounted with the page, EXEC-EVAL-9), each trait once.
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn boot_mounts(
-        &self,
-        side: orbital_core_base::protocols::ProtocolSide,
-    ) -> Vec<crate::effects::response::MountSeed> {
-        self.turn_here().boot_mounts(side)
-    }
-
     fn route_mount_targets(&self, route: &str, crumb: Option<&str>) -> Result<(Option<String>, VecDeque<CascadeItem>), KernelError> {
         self.turn_here().route_mount_targets(route, crumb)
     }
@@ -104,11 +94,6 @@ impl RuntimeKernel {
             .into_iter()
             .map(|delivery| delivery.trait_name)
             .find(|name| !browser_run.contains(name)))
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
-        self.turn_here().route_mounts(route_path)
     }
 
     /// The entity a registered trait is bound to.
@@ -140,10 +125,6 @@ impl RuntimeKernel {
         Some(self.dispatch_mode_of(&def))
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn trait_config(&self, trait_name: &str) -> Result<Option<Value>, KernelError> {
-        self.turn_here().trait_config(trait_name)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

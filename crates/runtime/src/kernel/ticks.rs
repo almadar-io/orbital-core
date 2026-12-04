@@ -64,21 +64,6 @@ impl RuntimeKernel {
         covered
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn pending_background_ticks(&self) -> Vec<(String, String)> {
-        self.turn_here().pending_background_ticks()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn process_tick(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-    ) -> Result<ProcessEventResult, KernelError> {
-        self.turn_here().process_tick(trait_name, entity_id, tick_name)
-    }
-
     /// Whether a deadline tick's `at` names an instant at or before `now` (EXEC-TICK-9); null or a value that is no
     /// instant leaves the row unarmed.
     pub(super) fn instant_reached(
@@ -114,54 +99,6 @@ impl RuntimeKernel {
                 None
             }
         }
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_tick(
-        &self,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        client_id: Option<&str>,
-    ) -> Result<TickDispatch, KernelError> {
-        self.turn_here().dispatch_tick(orbital, trait_name, entity_id, tick_name, client_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_tick_unrepainted(
-        &self,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        client_id: Option<&str>,
-    ) -> Result<TickDispatch, KernelError> {
-        self.turn_here().dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_tick_own(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        client_id: Option<&str>,
-    ) -> Result<TickDispatch, KernelError> {
-        self.turn_here().dispatch_tick_own(trait_name, entity_id, tick_name, client_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_tick_emits(
-        &self,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-        client_id: Option<&str>,
-        outcome: &ProcessEventResult,
-    ) -> Result<Vec<TickEmit>, KernelError> {
-        self.turn_here().dispatch_tick_emits(orbital, trait_name, entity_id, tick_name, client_id, outcome)
     }
 
 }

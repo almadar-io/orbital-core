@@ -382,71 +382,10 @@ enum Cursor {
 
 impl RuntimeKernel {
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn seal_frames(&self, response: &mut EventResponse, writes: Vec<(String, FrameWrite)>) {
-        self.turn_here().seal_frames(response, writes)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn diff_frames(&self, writes: Vec<(String, FrameWrite)>) -> Option<FrameDelta> {
-        self.turn_here().diff_frames(writes)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn frames_since(&self, since: u64) -> Option<FrameDelta> {
-        self.turn_here().frames_since(since)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn frames_since_at(&self, since: u64, epoch: Option<FrameEpoch>) -> Option<FrameDelta> {
-        self.turn_here().frames_since_at(since, epoch)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn frames_since_for(&self, since: u64, protocol: u8) -> Option<FrameDelta> {
-        self.turn_here().frames_since_for(since, protocol)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn declare_frames_protocol(&self, protocol: u8) {
-        self.turn_here().declare_frames_protocol(protocol)
-    }
-
     /// The boot id every record this kernel makes from now on counts its epochs under; a host declares one so its
     /// restarts are told apart by something other than its clock.
     pub fn set_frames_boot(&self, boot: u64) {
         *self.view_records.epochs.boot.lock() = Some(boot);
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn frame_writes(
-        &self,
-        outcomes: &[(String, ProcessEventResult)],
-        entity_id: Option<&str>,
-        whole_frames: bool,
-    ) -> Vec<(String, FrameWrite)> {
-        self.turn_here().frame_writes(outcomes, entity_id, whole_frames)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn seal_outcomes(
-        &self,
-        response: &mut EventResponse,
-        outcomes: &[(String, ProcessEventResult)],
-        entity_id: Option<&str>,
-        whole_frames: bool,
-    ) {
-        self.turn_here().seal_outcomes(response, outcomes, entity_id, whole_frames)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn response_for(
-        &self,
-        outcomes: &[(String, ProcessEventResult)],
-        seed_trait: &str,
-        event: &str,
-    ) -> EventResponse {
-        self.turn_here().response_for(outcomes, seed_trait, event)
     }
 
     /// Sessions that keep a view record now.
@@ -961,16 +900,6 @@ impl RuntimeKernel {
         client && !host
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn apply_server_frames(
-        &self,
-        delta: Option<&FrameDelta>,
-        kept_here: &dyn Fn(&str) -> bool,
-        flight: FoldFlight,
-    ) -> Result<FramesApplied, KernelError> {
-        self.turn_here().apply_server_frames(delta, kept_here, flight)
-    }
-
     /// A delta that writes a frame this program does not declare, a row its entity refuses, or the state of a trait it
     /// does not declare is refused whole, before anything folds.
     fn check_server_delta(&self, delta: &FrameDelta, kept_here: &dyn Fn(&str) -> bool) -> Result<(), KernelError> {
@@ -1039,11 +968,6 @@ impl RuntimeKernel {
         self.trait_dispatch_mode(state_instance_parts(instance).0) != Some(DispatchMode::PersistedAwaited)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn note_moves(&self, outcomes: &[(String, ProcessEventResult)]) {
-        self.turn_here().note_moves(outcomes)
-    }
-
     /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
     pub(super) fn client_frame_key(&self, slot: &(String, String)) -> String {
         if slot.1 == RUNTIME_SINGLETON {
@@ -1071,20 +995,6 @@ impl RuntimeKernel {
         self.inbound_views.track(&predictions);
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn end_prediction(&self, flight: Option<u64>, rolls_back: bool) {
-        self.turn_here().end_prediction(flight, rolls_back)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn drop_prediction(&self, flight: u64) -> RolledBack {
-        self.turn_here().drop_prediction(flight)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn confirmed_trait(&self, trait_name: &str, entity_id: Option<&str>) -> TraitSnapshot {
-        self.turn_here().confirmed_trait(trait_name, entity_id)
-    }
 }
 
 impl crate::kernel::Turn<'_> {

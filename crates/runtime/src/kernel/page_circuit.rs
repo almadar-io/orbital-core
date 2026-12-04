@@ -127,15 +127,6 @@ impl RuntimeKernel {
             .map_or(Value::Null, Value::object)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn page_circuit(
-        &self,
-        page: Option<&str>,
-        route: Option<&str>,
-    ) -> Result<PageCircuit, String> {
-        self.turn_here().page_circuit(page, route)
-    }
-
     fn route_ancestors(&self, route: Option<&str>, pages: &[RoutePage]) -> Vec<PageAncestor> {
         let Some(route) = route else { return Vec::new() };
         let patterns: Vec<&str> = pages.iter().map(|p| p.path.as_str()).collect();

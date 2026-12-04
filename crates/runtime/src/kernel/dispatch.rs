@@ -51,17 +51,6 @@ impl RuntimeKernel {
         Ok((self.machine.clone(), trait_def))
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn process_event(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<ProcessEventResult, KernelError> {
-        self.turn_here().process_event(trait_name, entity_id, event_name, payload)
-    }
-
     /// The refusal text when `payload` does not satisfy the `payloadSchema` any of `targets` (trait, the event it
     /// receives) declares, including nested fields and program-defined types. `None` when it does.
     pub fn payload_rejection<'a>(

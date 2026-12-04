@@ -1907,7 +1907,7 @@ mod host_ticks_unwatched_guests {
     struct CountingHosting(Arc<CountingHost>);
 
     impl GuestHosting for CountingHosting {
-        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool, _: Option<&str>) -> Arc<dyn GuestHost> {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
             Arc::clone(&self.0) as Arc<dyn GuestHost>
         }
     }
@@ -2976,7 +2976,7 @@ mod hosted_step {
     struct ReadingHosting(Arc<ReadingHost>);
 
     impl GuestHosting for ReadingHosting {
-        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool, _: Option<&str>) -> Arc<dyn GuestHost> {
+        fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
             Arc::clone(&self.0) as Arc<dyn GuestHost>
         }
     }
@@ -4059,6 +4059,54 @@ mod guest_anonymous_writes {
     #[test]
     fn control_the_guests_own_program_step_writes() {
         assert_eq!(native("Main.Booter.SEED", None), "wrote");
+    }
+
+    // A host's `program/dispatch` naming no session is the guest program's own step, whichever session the opener runs
+    // in: the opener's session is the host's, never one of the guest's (EXEC-IDENTITY-3; project-friday-m1-2's sign-in
+    // was refused "not-program-session" when a viewer-session opener's dispatch ran under that session).
+    #[test]
+    fn a_dispatch_from_a_viewer_session_opener_naming_no_session_is_the_guests_program_step() {
+        let guest = json!({
+            "name": "Signer", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "out" }, { "name": "refused" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", "tab-9", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
+                        { "from": "idle", "to": "out", "event": "OUT_OK" },
+                        { "from": "idle", "to": "refused", "event": "OUT_FAIL" }
+                    ] } }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Signer" }] }]
+            }]
+        });
+        let all = vec![
+            open_transition(),
+            json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] }),
+            json!({ "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] }),
+            json!({ "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }),
+            json!({ "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Main.Signer.OUT", {}, { "guest": "@entity.guest", "emit": emit() }]] }),
+        ];
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "Host", "typeContractVersion": 1,
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
+                "pages": [{ "name": "Tab", "path": "/", "traits": [{ "ref": "Opener" }] }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
+        kernel.host_turn(Some("tab-1")).dispatch("Opener", None, "GO", program).unwrap();
+        kernel.host_turn(Some("tab-1")).dispatch("Opener", None, "ASK", Value::Null).unwrap();
+        let after = entity_in(&kernel, "tab-1");
+        assert!(after["refused"].is_null(), "{after}");
+        assert_eq!(after["got"]["states"]["Signer"], "out", "{after}");
     }
 
     /// The answer of `kernel/commit` stepping the guest's `trait` on `event` in `session` (else its program session).

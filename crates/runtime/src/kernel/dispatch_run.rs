@@ -270,10 +270,6 @@ pub enum InboundStart {
 }
 
 impl RuntimeKernel {
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
-        self.turn_here().dispatch_envelope(envelope)
-    }
 
     fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
         tracing::error!(
@@ -286,11 +282,6 @@ impl RuntimeKernel {
             kind: DeliverRefusalKind::Down,
             id: envelope.id.clone(),
         })
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
-        self.turn_here().start_dispatch_envelope(envelope)
     }
 
     /// Post an inbound [`Envelope`] to this unit's kernel as a message of its program process (P-058 step 11 W13: a routed

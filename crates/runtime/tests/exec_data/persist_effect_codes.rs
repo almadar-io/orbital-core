@@ -113,7 +113,7 @@ fn mirror_batch_field() -> serde_json::Value {
         "ops": { "type": "array", "items": op },
         "entityType": text(),
         "indexes": { "type": "array", "items": index },
-        "fields": { "type": "array", "items": column },
+        "fields": { "type": "array", "items": column, "nullable": true },
     } })
 }
 

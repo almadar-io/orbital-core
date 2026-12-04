@@ -132,83 +132,6 @@ impl RuntimeKernel {
         self.turn_here().restore_after_crash()
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch(trait_name, entity_id, event_name, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_continuing(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_continuing(trait_name, entity_id, event_name, payload, delivery, log)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn discover_handlers(
-        &self,
-        candidates: &[String],
-        entity_id: Option<&str>,
-        event_name: &str,
-    ) -> Vec<String> {
-        self.turn_here().discover_handlers(candidates, entity_id, event_name)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn held_states(
-        &self,
-        traits: &[String],
-        entity_id: Option<&str>,
-    ) -> HashMap<String, String> {
-        self.turn_here().held_states(traits, entity_id)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_each(
-        &self,
-        traits: &[String],
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_each(traits, entity_id, event_name, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_dispatch_each(
-        &self,
-        traits: &[String],
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_each(traits, entity_id, event_name, payload, delivery, log)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_mount(
-        &self,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_mount(seeds, entity_id, payload)
-    }
-
     /// A route mount's payload with the params of the route it opens: a leg's payload may lack them (a browser posts
     /// the mount with a carried leg's), and every seed of a route mount runs with them (EXEC-ENDPOINT-3); a key the
     /// payload carries wins.
@@ -230,75 +153,6 @@ impl RuntimeKernel {
             (params @ Value::Object(_), Value::Null) => params,
             (_, payload) => payload,
         }
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_route_mount(
-        &self,
-        route: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_route_mount(route, seeds, entity_id, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn dispatch_route_mount_crumbed(
-        &self,
-        route: Option<&str>,
-        crumb: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_dispatch(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch(trait_name, entity_id, event_name, payload, delivery, log)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_dispatch_mount(
-        &self,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_mount(seeds, entity_id, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_dispatch_route_mount(
-        &self,
-        route: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_route_mount(route, seeds, entity_id, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_dispatch_route_mount_crumbed(
-        &self,
-        route: Option<&str>,
-        crumb: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload)
     }
 
     /// EXEC-SEED-7, posted by a host for the tab `client_id` in the route mount `lineage` as `to` names (P-058 step 11 W9):
@@ -475,16 +329,6 @@ impl RuntimeKernel {
             && self.program().server_endpoint_traits.contains(trait_name)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_dispatch_tick(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        tick_name: &str,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_tick(trait_name, entity_id, tick_name)
-    }
-
     /// One step's firing of `tick_name` on `row` (the singleton for none): its state on the row for a keyed trait and
     /// on the singleton otherwise, as the row it covers in a tick's run (EXEC-TICK-5, [`RuntimeKernel::tick_rows`]).
     fn step_tick_plan(&self, trait_name: &str, row: Option<&str>, tick_name: &str) -> SeedPlan {
@@ -521,18 +365,6 @@ impl RuntimeKernel {
             }),
             program: false,
         }
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn start_isolated_step(
-        &self,
-        trait_name: &str,
-        row: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        tick: Option<&str>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_isolated_step(trait_name, row, event_name, payload, tick)
     }
 
     /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).

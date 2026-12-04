@@ -71,13 +71,6 @@ pub struct GuestSession {
     served: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
-fn guest_turn<'k>(kernel: &'k RuntimeKernel, session: &GuestSession) -> crate::kernel::Turn<'k> {
-    match session.opener_session.as_deref() {
-        Some(opener) => kernel.host_turn(Some(opener)),
-        None => kernel.program_turn(),
-    }
-}
-
 /// The kernel a browser host embeds (`EmbeddedKernel::new`), opened as a guest, and the topology of the host it posts to.
 #[derive(Clone)]
 pub(crate) struct ClientGuest {
@@ -461,12 +454,11 @@ pub(crate) fn run_session(
             );
             continue;
         }
-        let kernel = &session.kernel;
-        let turn = match session.opener_session.as_deref() {
-            Some(opener) => kernel.host_turn(Some(opener)),
-            None => kernel.program_turn(),
-        };
-        let progress = turn
+        // A host's `program/dispatch` into a guest is the guest program's own step (EXEC-IDENTITY-3: it may name the
+        // session it signs in); the opener's session is the host's, not one of the guest's.
+        let progress = session
+            .kernel
+            .program_turn()
             .start_dispatch(trait_name, row, event, payload.clone(), None, None)
             .map_err(|e| io(format!("program/dispatch: {e}")))?;
         let ran = crate::resumable::drive_concurrent(&session.kernel, progress, answer)
@@ -1737,8 +1729,8 @@ impl RuntimeKernel {
                     _ => return Err(failure(format!("program/dispatch: a client-role guest's address is `Trait.EVENT`, not '{}'", address.as_str()))),
                 };
                 let orbital = embedded.owning_orbital(&trait_name).map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                let seed_row = guest_turn(kernel, session).snapshot_trait(&trait_name, None).entity;
-                let dispatch = guest_turn(kernel, session)
+                let seed_row = kernel.program_turn().snapshot_trait(&trait_name, None).entity;
+                let dispatch = kernel.program_turn()
                     .dispatch_with_server_leg(&orbital, &trait_name, None, &event, payload, Some(embedded.client_id()))
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?;
                 let ran = dispatch.outcomes.clone();
@@ -1755,10 +1747,10 @@ impl RuntimeKernel {
             _ => return Err(failure("program/dispatch: a client-role guest's address is `Trait.EVENT`, or \"\" for a mount")),
         };
         if let Value::Object(fields) = &mut answer {
-            fields.insert("states".into(), client_states(&guest_turn(kernel, session)));
+            fields.insert("states".into(), client_states(&kernel.program_turn()));
             fields.insert("legs".into(), Value::array(legs));
             fields.insert("awaiting".into(), Value::array(awaiting));
-            fields.insert("awaitingInit".into(), guest_turn(kernel, session).awaiting_init_value());
+            fields.insert("awaitingInit".into(), kernel.program_turn().awaiting_init_value());
         }
         Ok(answer)
     }
@@ -1771,11 +1763,6 @@ impl RuntimeKernel {
     /// The kernel the open guest `handle` runs on, for a host or test that sends it messages of its own.
     pub fn guest_kernel(&self, handle: &str) -> Option<Arc<RuntimeKernel>> {
         self.guests.read().get(handle).map(|session| Arc::clone(&session.kernel))
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
-        self.turn_here().guest_tick_pass(handle)
     }
 
     /// The opener may read this guest's declared values, and the guest has a host to read them from.
@@ -2013,7 +2000,7 @@ impl crate::kernel::Turn<'_> {
             }
             let host = hosting
                 .as_ref()
-                .map(|hosting| hosting.open(integrations, cwd.as_deref(), &env, give_program, opener_session.as_deref()));
+                .map(|hosting| hosting.open(integrations, cwd.as_deref(), &env, give_program));
             if lolo {
                 let Some(host) = &host else {
                     return Err(guest_refusal(

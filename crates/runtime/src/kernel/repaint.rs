@@ -24,10 +24,6 @@ impl RuntimeKernel {
             .collect())
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub fn rerender_stale(&self) -> Vec<Rerender> {
-        self.turn_here().rerender_stale()
-    }
 }
 
 impl crate::kernel::Turn<'_> {
