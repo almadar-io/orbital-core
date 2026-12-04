@@ -796,7 +796,7 @@ impl crate::kernel::Turn<'_> {
         let mut creates = false;
         if item.listen_key.is_none() && item.repaint.is_none() {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
-            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), parks, scope.session().is_some()).map_err(Fault::from)? {
+            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
                 super::owners::UnitOwner::Send(pool, owner) => {
                     tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
                     let emitter = RuntimeKernel::delivery_emitter(&item);
@@ -860,7 +860,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 Ok(row) => {
                     drop(key_steps);
-                    let here = match self.unit_owner_in(&item.trait_name, Some(&row), parks, scope.session().is_some()).map_err(Fault::from)? {
+                    let here = match self.unit_owner_in(&item.trait_name, Some(&row), parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
                             tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
                             let at = Box::new((item.trait_name.clone(), row));
@@ -922,7 +922,7 @@ impl crate::kernel::Turn<'_> {
     /// Step `unit` on its owner, row kernel `to` or the program's kernel (`None`), and wait for what it did (EXEC-CONC-13,
     /// steps 4c and 4d). The sender's visits go with it and come back with the reply; the callee steps in the session,
     /// asker, program step, stamp, locale and host scope this thread steps in now.
-    fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> Result<UnitReply, UnitFailed> {
+    fn call_unit(&self, pool: &Arc<super::owners::OwnerPool>, to: super::process::ProcessId, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> Result<UnitReply, UnitFailed> {
         // Inside a host ask the call and the wait for its reply are part of the host's answer (`PendingCall::wait`).
         if !super::scheduler::in_host_ask() {
             if let Err(error) = pool.refuse_hold_of_a_scheduler_thread(&format!("a call to {}", unit.item.trait_name)) {
@@ -934,7 +934,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Send `unit` to its owner as [`RuntimeKernel::call_unit`] does, the sender's visits with it, without waiting for the reply.
-    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: Option<usize>, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> super::owners::PendingCall {
+    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: super::process::ProcessId, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> super::owners::PendingCall {
         let runner = self.host_runner();
         let token = runner.as_ref().map(|runner| runner.new_token());
         let called = CalledUnit { unit, creates, visited: std::mem::take(visited), context: self.carrier(&scope.context), token };
@@ -952,7 +952,7 @@ impl crate::kernel::Turn<'_> {
     fn send_unit(
         &self,
         pool: &Arc<super::owners::OwnerPool>,
-        to: Option<usize>,
+        to: super::process::ProcessId,
         item: CascadeItem,
         at: Option<Box<(String, String)>>,
         emitter: Option<String>,
@@ -970,7 +970,7 @@ impl crate::kernel::Turn<'_> {
             memory: memory.clone(),
             context: self.carrier(&scope.context),
         };
-        if pool.send(to, super::owners::OwnerMessage::Deliver(Box::new(sent))) {
+        if pool.mail(to, super::owners::OwnerMessage::Deliver(Box::new(sent))) {
             return;
         }
         let Some(emitter) = emitter else { return };

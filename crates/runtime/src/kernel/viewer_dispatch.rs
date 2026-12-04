@@ -169,7 +169,7 @@ pub struct ViewerReply {
 /// The mailbox a viewer's dispatch was sent to and the context it runs in, taken by value when it was sent.
 #[derive(Clone)]
 pub(crate) struct Resend {
-    pub(crate) to: Option<usize>,
+    pub(crate) to: super::process::ProcessId,
     pub(crate) viewer: String,
     pub(crate) thread: ViewerThread,
 }
