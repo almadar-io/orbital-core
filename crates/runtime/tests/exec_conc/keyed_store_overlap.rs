@@ -36,7 +36,7 @@ fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
     };
     from_json_value(&json!({ "name": "overlap", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] },
           "traits": [], "pages": [] },
         { "name": "Work",
@@ -371,7 +371,7 @@ fn mount_program_reading(other: &str) -> OrbitalSchema {
             { "from": "reading", "to": "idle", "event": "MISSED" }] } });
     from_json_value(&json!({ "name": "mounted", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] },
           "traits": [], "pages": [] },
         { "name": "Work",

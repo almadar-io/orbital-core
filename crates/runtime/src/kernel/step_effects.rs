@@ -567,7 +567,11 @@ impl crate::kernel::Turn<'_> {
                 let Some(resolved) = resolved_custom_or_failed(&effect, ctx, effect_results) else {
                     return Ok(());
                 };
-                effect_results.push(self.effect_executor.execute(&resolved, ctx));
+                let result = match self.leaving_url_refusal(&resolved) {
+                    Some(refused) => refused,
+                    None => self.effect_executor.execute(&resolved, ctx),
+                };
+                effect_results.push(result);
             }
             Effect::RandomBytes { emit, .. }
             | Effect::CredentialStatus { emit, .. }
@@ -743,6 +747,20 @@ impl crate::kernel::Turn<'_> {
         push_with_completion(effect_results, result, completion);
     }
 
+    /// A `browser/beacon` whose url the program's egress does not admit: failed `denied` before any host hears it.
+    fn leaving_url_refusal(&self, effect: &Effect) -> Option<EffectResult> {
+        let Effect::Custom { name, args, .. } = effect else { return None };
+        if name != "browser/beacon" {
+            return None;
+        }
+        let (orbital, _) = self.caller_position();
+        let refusal = self.egress_refusal(name, args.first(), orbital.as_deref())?;
+        let failure = crate::agent_ports::guest_failure(refusal.kind, refusal.message);
+        let mut refused = EffectResult::failed(effect.clone(), &failure.message);
+        refused.return_value = Some(Value::array(failure.errors));
+        Some(refused)
+    }
+
     /// A routed substrate operator (`emit:` or `onMessage`): a substrate call; a deferred call completes later.
     fn exec_substrate_op(
         &self,
@@ -757,7 +775,10 @@ impl crate::kernel::Turn<'_> {
         let key = custom_key(&resolved);
         let io = self.step_io();
         io.set_substrate_call(self.call_site_of(Some(op_emit)), key.clone());
-        let mut result = self.effect_executor.execute(&resolved, ctx);
+        let mut result = match self.leaving_url_refusal(&resolved) {
+            Some(refused) => refused,
+            None => self.effect_executor.execute(&resolved, ctx),
+        };
         let verdict = io.take_call_verdict();
         io.set_call_site(None);
         if verdict == Some(CallVerdict::Deferred) {

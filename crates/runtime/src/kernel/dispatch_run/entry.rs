@@ -2007,6 +2007,7 @@ mod dispatch_peak_tests {
         let schema = from_json_value(&json!({ "name": "peaks", "typeContractVersion": 1, "orbitals": [
             { "name": "Tickets",
               "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+                  "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                   "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
               "traits": [], "pages": [] },
             { "name": "Work",

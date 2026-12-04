@@ -13,6 +13,7 @@ fn exec_data_4_a_create_never_re_addresses_the_trait_that_ran_it() {
         "typeContractVersion": 1, "orbitals": [{
             "name": "NotesOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "scratch", "type": "string" }] },
             "traits": [{ "name": "Composer", "linkedEntity": "Note",
                 "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
@@ -105,6 +106,7 @@ fn carried_kernel(shared: bool) -> orbital_core_runtime::kernel::RuntimeKernel {
         "typeContractVersion": 1, "orbitals": [{
             "name": "NotesOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "shared": shared,
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" },
                     { "name": "fromA", "type": "string" }, { "name": "fromB", "type": "string" },
                     { "name": "seenA", "type": "string", "nullable": true }, { "name": "seenB", "type": "string", "nullable": true }] },
@@ -246,6 +248,7 @@ fn now_defaulted_kernel() -> (std::sync::Arc<orbital_core_runtime::entity_source
         "typeContractVersion": 1, "orbitals": [{
             "name": "SeenOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "at", "type": "datetime", "nullable": true },
                     { "name": "seenAt", "type": "datetime", "default": "@now" },
                     { "name": "createdAt", "type": "datetime", "default": "@now" },
@@ -302,6 +305,7 @@ fn seeded_note_kernel() -> orbital_core_runtime::embed::EmbeddedKernel {
         "typeContractVersion": 1, "orbitals": [{
             "name": "NotesOrbital",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" },
                     { "name": "createdAt", "type": "datetime" },
                     { "name": "status", "type": "string", "default": "open" }] },
@@ -340,6 +344,9 @@ fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::Atom
             { "name": "n", "type": "number", "nullable": true }] });
     if persistence != "runtime" {
         entity["collection"] = json!("pulses");
+    }
+    if persistence == "persistent" {
+        entity["access_waivers"] = json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" });
     }
     TestKernel::server()
         .config(orbital_core_runtime::config::KernelConfig {

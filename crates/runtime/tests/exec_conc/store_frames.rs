@@ -30,15 +30,15 @@ fn payload(value: serde_json::Value) -> Value {
 fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "store-frames", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Cards",
-          "entity": { "name": "Card", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Card", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Notes",
-          "entity": { "name": "Note", "persistence": "persistent", "store": "Quick",
+          "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Quick",
               "fields": [{ "name": "id", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Work",

@@ -531,16 +531,7 @@ pub(super) fn agent_port_completion_emit(
                 payload: super::keyed(crate::resumable::CompletionKind::Substrate, false, value, key),
             }))
         }
-        EffectOutcome::Failed => super::substrate_completion_emit(emit, result, key).map(|mut done| {
-            let kind = match &result.return_value {
-                Some(Value::Array(issues)) => crate::agent_ports::guest_failure_kind(issues),
-                _ => None,
-            };
-            if let (Effect::Emit { payload: Value::Object(fields), .. }, Some(kind)) = (&mut done.effect, kind) {
-                fields.insert("kind".into(), kind);
-            }
-            done
-        }),
+        EffectOutcome::Failed => super::substrate_completion_emit(emit, result, key),
         EffectOutcome::NoOp(_) | EffectOutcome::Delegated(_) | EffectOutcome::HostAsked => None,
     }
 }

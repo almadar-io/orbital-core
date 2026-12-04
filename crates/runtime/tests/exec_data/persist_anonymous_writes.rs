@@ -201,8 +201,8 @@ fn control_a_program_with_no_identity_entity_keeps_todays_writes() {
     let kernel = kernel(&cache, false);
     let _session = kernel.enter_session("s1");
     executed(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "anonymous") })));
-    executed(&step(&kernel, "ADD_Note", json!({ "data": row("n1", "x") })));
-    executed(&step(&kernel, "DROP_Note", json!({ "id": "n1" })));
+    executed(&step(&kernel, "ADD_Waived", json!({ "data": row("w1", "x") })));
+    executed(&step(&kernel, "DROP_Waived", json!({ "id": "w1" })));
 }
 
 fn served(event: &str, data: serde_json::Value) -> (InMemoryEntityCache, Vec<IoRequest>) {
@@ -265,5 +265,5 @@ fn control_a_signed_in_subject_whose_id_is_anonymous_is_not_the_anonymous_viewer
     let _session = kernel.enter_session("s1");
     identity::sign_in(&kernel.host_turn(Some("s1")), "anonymous", json!({}));
     executed(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "anonymous") })));
-    executed(&step(&kernel, "ADD_Note", json!({ "data": row("n1", "anonymous") })));
+    executed(&step(&kernel, "ADD_Waived", json!({ "data": row("w1", "anonymous") })));
 }

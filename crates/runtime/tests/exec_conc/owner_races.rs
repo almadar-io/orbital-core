@@ -120,7 +120,7 @@ fn a_session_to_shared_to_session_reply_returns_to_the_asking_session_only() {
 fn ticket_desk() -> OrbitalSchema {
     from_json_value(&json!({ "name": "tickets", "typeContractVersion": 1, "orbitals": [{
         "name": "Tickets",
-        "entity": { "name": "Ticket", "persistence": "persistent", "collection": "tickets", "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean", "default": false }] },
+        "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tickets", "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean", "default": false }] },
         "traits": [{ "name": "Desk", "linkedEntity": "Ticket",
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                 { "from": "idle", "to": "idle", "event": "TAKE", "effects": [["persist", "delete", "Ticket", "@payload.id", { "where": ["fn", "row", ["=", "@row.used", false]] }]] }] } }],

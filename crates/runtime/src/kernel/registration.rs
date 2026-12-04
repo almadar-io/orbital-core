@@ -265,6 +265,11 @@ impl RuntimeKernel {
                                 create_anyone: def.access_waivers.as_ref().is_some_and(|w| w.create_anyone),
                                 update_anyone: def.access_waivers.as_ref().is_some_and(|w| w.update_anyone),
                                 delete_anyone: def.access_waivers.as_ref().is_some_and(|w| w.delete_anyone),
+                                persistent: def.persistence == Some(orbital_core_base::schema::Persistence::Persistent),
+                                read_waived: def.access_waivers.as_ref().is_some_and(|w| w.read.is_some()),
+                                create_waived: def.access_waivers.as_ref().is_some_and(|w| w.create.is_some()),
+                                update_waived: def.access_waivers.as_ref().is_some_and(|w| w.update.is_some()),
+                                delete_waived: def.access_waivers.as_ref().is_some_and(|w| w.delete.is_some()),
                             },
                         );
                     }
@@ -973,8 +978,14 @@ impl RuntimeKernel {
     /// declares in `egress`. An ask no orbital makes is held to the union the deployment unit declares.
     /// `None` lets the host perform the fetch.
     pub(super) fn fetch_refusal(&self, op: orbital_core_base::os::OsOp, args: &[Value], orbital: Option<&str>) -> Option<orbital_core_base::os::OsError> {
-        let Some(Value::String(url)) = args.get(1) else {
-            return Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Invalid, format!("{}: the url must be text", op.name())));
+        self.egress_refusal(op.name(), args.get(1), orbital)
+    }
+
+    /// The one egress policy of a call that leaves for a url (`os/fetch`, `browser/beacon`): the url is text and its origin
+    /// one the asking orbital's program declares in `egress`, else the union the deployment unit declares.
+    pub(super) fn egress_refusal(&self, op: &str, url: Option<&Value>, orbital: Option<&str>) -> Option<orbital_core_base::os::OsError> {
+        let Some(Value::String(url)) = url else {
+            return Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Invalid, format!("{op}: the url must be text")));
         };
         let own = orbital.and_then(|name| {
             let schemas = self.registry.schemas.read();
@@ -987,7 +998,7 @@ impl RuntimeKernel {
         if allowed {
             return None;
         }
-        Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Denied, format!("{}: {url} is not an origin the program declares in egress", op.name())))
+        Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Denied, format!("{op}: {url} is not an origin the program declares in egress")))
     }
 }
 

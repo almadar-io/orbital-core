@@ -195,8 +195,8 @@ fn facts_program() -> Json {
         "typeContractVersion": 1,
         "orbitals": [{
             "name": "Shop",
-            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
-            "auxiliaryEntities": [{ "name": "Draft", "persistence": "persistent", "collection": "drafts", "browser": true, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] }],
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+            "auxiliaryEntities": [{ "name": "Draft", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "drafts", "browser": true, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] }],
             "traits": [{
                 "name": "Lister",
                 "linkedEntity": "Item",

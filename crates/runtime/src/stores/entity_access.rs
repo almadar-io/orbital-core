@@ -270,6 +270,13 @@ pub struct EntityAccessPolicies {
     pub create_anyone: bool,
     pub update_anyone: bool,
     pub delete_anyone: bool,
+    /// `[persistent]`: its rows outlive a session, so an operation it states nothing about is refused to a viewer.
+    pub persistent: bool,
+    /// `@<op> none "<reason>"`: the program states that no predicate holds that operation, so every viewer may make it.
+    pub read_waived: bool,
+    pub create_waived: bool,
+    pub update_waived: bool,
+    pub delete_waived: bool,
 }
 
 impl EntityAccessPolicies {
@@ -289,6 +296,24 @@ impl EntityAccessPolicies {
         }
     }
 
+    /// Whether the program states who may make `op`: a policy, a waiver, `server` or `anyone`. A runtime entity's rows
+    /// end with their session and state it by being one. A viewer's operation the program states nothing about is
+    /// refused (deny by default); a program-session step is not held to it (EXEC-FIELD-3).
+    pub fn states(&self, op: PersistOperation) -> bool {
+        if !self.persistent {
+            return true;
+        }
+        let create = self.create.is_some() || self.create_waived || self.create_server.is_some() || self.create_anyone;
+        let update = self.update.is_some() || self.update_waived || self.update_anyone;
+        match op {
+            PersistOperation::Read => self.read.is_some() || self.read_waived || self.read_server.is_some(),
+            PersistOperation::Create => create,
+            PersistOperation::Upsert => create && update,
+            PersistOperation::Update => update,
+            PersistOperation::Delete => self.delete.is_some() || self.delete_waived || self.delete_anyone,
+        }
+    }
+
     /// Whether **this entity's author** declared any of the four directives.
     /// An entity that declared none is a candidate to inherit its collection's
     /// policy (`R-SHADOW-ENTITY-SHARES-COLLECTION-DIRECTIVES-DONT-APPLY`); one
@@ -302,7 +327,11 @@ impl EntityAccessPolicies {
                 || self.delete.is_some()
                 || self.create_anyone
                 || self.update_anyone
-                || self.delete_anyone)
+                || self.delete_anyone
+                || self.read_waived
+                || self.create_waived
+                || self.update_waived
+                || self.delete_waived)
     }
 }
 
@@ -363,6 +392,10 @@ pub fn resolve_collection_inheritance(table: &mut EntityAccessTable) {
         policies.create_anyone = source.create_anyone;
         policies.update_anyone = source.update_anyone;
         policies.delete_anyone = source.delete_anyone;
+        policies.read_waived = source.read_waived;
+        policies.create_waived = source.create_waived;
+        policies.update_waived = source.update_waived;
+        policies.delete_waived = source.delete_waived;
         policies.inherited = true;
     }
 }

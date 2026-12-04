@@ -84,7 +84,7 @@ fn viewer_program_json(pages: serde_json::Value) -> serde_json::Value {
 fn store_program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "viewer-store", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Work",

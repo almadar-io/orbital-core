@@ -19,7 +19,8 @@ fn program_with(effects: serde_json::Value, nullable_title: bool) -> serde_json:
         "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [
-                { "name": "id", "type": "string" }, { "name": "title", "type": "string", "nullable": nullable_title }] },
+                { "name": "id", "type": "string" }, { "name": "title", "type": "string", "nullable": nullable_title }],
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
             "traits": [{
                 "name": "Notes", "linkedEntity": "Note",
                 "stateMachine": {

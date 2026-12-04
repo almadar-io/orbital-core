@@ -8,7 +8,7 @@
         "typeContractVersion": 1,
         "orbitals": [{
           "name": "Bench",
-          "entity": { "name": "Run", "persistence": "persistent", "collection": "runs",
+          "entity": { "name": "Run", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "runs",
             "fields": [{ "name": "id", "type": "string" }, { "name": "decision", "type": "string" }] },
           "traits": [
             { "name": "Page", "dispatch": "client",
@@ -56,7 +56,7 @@
         "typeContractVersion": 1,
         "orbitals": [{
           "name": "Bench",
-          "entity": { "name": "Run", "persistence": "persistent", "collection": "runs",
+          "entity": { "name": "Run", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "runs",
             "fields": [{ "name": "id", "type": "string" }, { "name": "decision", "type": "string" }] },
           "traits": [
             { "name": "Page", "dispatch": "client",
@@ -185,7 +185,7 @@
         "typeContractVersion": 1,
         "orbitals": [{
           "name": "Shop",
-          "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+          "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items",
             "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
             { "name": "Lister", "linkedEntity": "Item",
@@ -258,7 +258,7 @@
         "typeContractVersion": 1,
         "orbitals": [{
           "name": "Board",
-          "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+          "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
             "fields": [{ "name": "id", "type": "string" }] },
           "traits": [
             { "name": "Pager", "linkedEntity": "Invoice", "dispatch": "client",
@@ -296,7 +296,7 @@
         "orbitals": [{
           "name": "Setup",
           "entity": { "name": "Probe", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "auxiliaryEntities": [{ "name": "Draft", "persistence": "persistent", "collection": "drafts", "browser": true,
+          "auxiliaryEntities": [{ "name": "Draft", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "drafts", "browser": true,
             "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] }],
           "traits": [
             { "name": "Page", "dispatch": "client",

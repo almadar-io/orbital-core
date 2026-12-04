@@ -418,7 +418,7 @@ impl Completions {
             site,
             move |_| {
                 work()
-                    .map_err(|failure| crate::agent_ports::guest_failure_payload(&failure))
+                    .map_err(|failure| crate::agent_ports::failure_payload(&failure))
             },
             |completions, key, site, outcome| {
                 completions.deliver_with(key, |sink| sink.settle(site, key, outcome))

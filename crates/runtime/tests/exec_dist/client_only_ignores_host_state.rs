@@ -120,7 +120,7 @@ fn confirm_kernel() -> RuntimeKernel {
         "name": "crm",
         "typeContractVersion": 1, "orbitals": [
             { "name": "ContactOrbital",
-              "entity": { "name": "Contact", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+              "entity": { "name": "Contact", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
               "traits": [
                 { "name": "Delete", "linkedEntity": "Contact",
                   "emits": [{ "event": "CONFIRM", "scope": "external" }],
@@ -539,7 +539,7 @@ fn fetched_rows_schema(reader_dispatch: &str, view_entity: &str) -> OrbitalSchem
         "name": "rows",
         "typeContractVersion": 1, "orbitals": [
             { "name": "Events",
-              "entity": { "name": "Event", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }],
+              "entity": { "name": "Event", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }],
                   "instances": [{ "id": "e1" }, { "id": "e2" }] },
               "traits": [{ "name": "Reader", "linkedEntity": "Event", "dispatch": reader_dispatch,
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],

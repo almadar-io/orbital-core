@@ -22,7 +22,7 @@ fn schema() -> OrbitalSchema {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "ChatOrbital",
-            "entity": { "name": "Message", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "content", "type": "string" }] },
+            "entity": { "name": "Message", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "content", "type": "string" }] },
             "traits": [
                 { "name": "Composer", "linkedEntity": "Message",
                   "stateMachine": {
@@ -274,7 +274,7 @@ fn carried_rows_schema() -> OrbitalSchema {
                     "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["set", "@entity.seen", { "label": "@entity.label", "createdAt": ["object/get", "@entity", "createdAt"] }]] }] } }]
         }, {
             "name": "ChatOrbital",
-            "entity": { "name": "Draft", "persistence": "persistent", "collection": "drafts", "shared": true, "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" }] },
+            "entity": { "name": "Draft", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "drafts", "shared": true, "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" }] },
             "traits": [
                 { "name": "Writer", "linkedEntity": "Draft",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],

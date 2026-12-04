@@ -37,7 +37,8 @@ fn program(defers: bool) -> OrbitalSchema {
     from_json_value(&json!({ "name": "resolve-parks", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
           "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
-              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+              "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }],
+              "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
           "traits": [], "pages": [] },
         { "name": "Rows",
           "entity": { "name": "Mirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },

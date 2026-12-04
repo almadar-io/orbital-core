@@ -595,7 +595,7 @@ pub fn step_answer(
         }
     }
     if let IoRequest::GuestWork { work, key: Some(key), site: Some(site), .. } = request {
-        let outcome = work.run().map_err(|failure| crate::agent_ports::guest_failure_payload(&failure));
+        let outcome = work.run().map_err(|failure| crate::agent_ports::failure_payload(&failure));
         answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Settle(outcome)));
         return IoAnswer::ServiceDeferred;
     }
@@ -1187,10 +1187,10 @@ mod tests {
     ]}}]}]}"#;
 
     const SERVED: &str = r#"{"name":"App","typeContractVersion":1,"orbitals":[
-        {"name":"Ui","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
+        {"name":"Ui","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it","read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
          "traits":[{"name":"Viewer","linkedEntity":"Invite","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"ASK","effects":[["emit","CLAIM",{}]]}]},"emits":[{"event":"CLAIM","scope":"external"}]}],
          "pages":[{"name":"Home","path":"/","traits":[{"ref":"Viewer"}]}]},
-        {"name":"Jobs","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
+        {"name":"Jobs","entity":{"name":"Invite","persistence":"persistent","collection":"invites","access_waivers":{"create_server":"created after the server checks it","read":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"},{"name":"name","type":"string"}]},
          "traits":[{"name":"Claimer","linkedEntity":"Invite","listens":[{"event":"CLAIM","triggers":"CLAIMED","source":{"kind":"orbital","orbital":"Ui","trait":"Viewer"}}],
            "stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[{"from":"idle","to":"idle","event":"CLAIMED","effects":[["persist","create","Invite",{"id":["str/concat","by-","@user.id"],"name":"x"}]]}]}}],
          "pages":[{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Claimer"}]}]}]}"#;
@@ -1974,7 +1974,7 @@ mod tests {
     }
 
     fn batching(persistence: &str, ops: serde_json::Value) -> String {
-        serde_json::json!({"name":"BatchApp","typeContractVersion":1,"orbitals":[{"name":"Batches","entity":{"name":"Row","persistence":persistence,"fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Stager","linkedEntity":"Row","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+        serde_json::json!({"name":"BatchApp","typeContractVersion":1,"orbitals":[{"name":"Batches","entity":{"name":"Row","persistence":persistence,"access_waivers":{"read":"test fixture: access is not under test","create":"test fixture: access is not under test","update":"test fixture: access is not under test","delete":"test fixture: access is not under test"},"fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Stager","linkedEntity":"Row","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
             {"from":"idle","to":"idle","event":"GO","effects":[["persist","batch",ops,{"emit":{"success":"STAGED","failure":"STAGE_FAILED"}}]]},
             {"from":"idle","to":"idle","event":"STAGED","effects":[["set","@entity.id","ok"]]},
             {"from":"idle","to":"idle","event":"STAGE_FAILED","effects":[["set","@entity.id","failed"]]}

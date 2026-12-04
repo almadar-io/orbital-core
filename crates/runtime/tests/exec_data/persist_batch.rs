@@ -20,7 +20,7 @@ fn kernel() -> RuntimeKernel {
         "name": "persist-batch",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string", "required": true }, { "name": "status", "type": "string" }] },
             "traits": [{
                 "name": "Notes", "linkedEntity": "Note",
@@ -216,7 +216,7 @@ fn a_create_stores_the_same_row_through_a_single_persist_and_through_a_batch() {
             "name": "persist-plan",
             "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
-                "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+                "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                     "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" },
                         { "name": "qty", "type": "number", "default": 1 }, { "name": "tag", "type": "string", "default": "x" },
                         { "name": "createdAt", "type": "number" }, { "name": "updatedAt", "type": "number" },

@@ -16,7 +16,7 @@ fn kernel() -> RuntimeKernel {
         "name": "persist-success",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [{
                 "name": "Notes", "linkedEntity": "Note",
                 "stateMachine": {
@@ -136,6 +136,7 @@ fn guarded_kernel() -> RuntimeKernel {
             "entity": {
                 "name": "Note", "persistence": "persistent", "collection": "notes",
                 "create_policy": ["=", "@entity.title", "allowed"],
+                "access_waivers": { "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                 "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }]
             },
             "traits": [{

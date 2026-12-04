@@ -290,13 +290,14 @@ pub const FETCH_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string
 pub const KEYED_FETCH_FAILURE_SHAPE: &[ShapeField] =
     &[required_field("error", "string"), omittable_field("code", "string"), field("key", "string")];
 
-/// An agent-port or program-host failure: the message, and a program's validator issues when it has any.
-pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string"), omittable_field("errors", "array")];
+/// An agent-port or program-host failure, keyed or not: the message, its typed issues when it has any, and the first
+/// issue's `kind` (`crashed` when the host's work for the call panicked, EXEC-CONC-3).
+pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
+    &[required_field("error", "string"), omittable_field("errors", "array"), omittable_field("kind", "string")];
 
-/// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it, and the failure's
-/// `kind` when the host names one (`crashed` when the host's work for the call panicked, EXEC-CONC-3).
+/// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it.
 pub const KEYED_SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), omittable_field("errors", "array"), field("key", "string"), omittable_field("kind", "string")];
+    &[required_field("error", "string"), omittable_field("errors", "array"), omittable_field("kind", "string"), field("key", "string")];
 
 /// A `persist batch` failure: the persist failure (message and the failing operation's store code, absent for a cause
 /// that has none), the failing operation's position in the batch (absent when no single operation is at fault, such
@@ -395,6 +396,10 @@ fn credential_success(operator: &str) -> Option<ProducedPayload> {
     CREDENTIAL_OPS.iter().position(|op| *op == operator).map(|at| payloads[at].clone())
 }
 
+/// The field a host-answered call's success payload carries the answer in (EXEC-QUEUE-10): the kernel's completion,
+/// this contract and the compiler's build-time answers all write it.
+pub const ANSWER_FIELD: &str = "value";
+
 /// A host answer as its route reads it (EXEC-QUEUE-10): the op's record under `value`, beside the call's `key`. An op
 /// whose table record is only the key answers nothing, so its payload is `{ key }`.
 fn answered(declared: ProducedPayload) -> ProducedPayload {
@@ -402,7 +407,7 @@ fn answered(declared: ProducedPayload) -> ProducedPayload {
     let record: Vec<ShapeField> = fields.iter().filter(|f| f.name != "key").copied().collect();
     let mut shape = Vec::with_capacity(2);
     if !record.is_empty() {
-        shape.push(ShapeField { name: "value", field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: true, omittable: false });
+        shape.push(ShapeField { name: ANSWER_FIELD, field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: true, omittable: false });
     }
     shape.push(field("key", "string"));
     ProducedPayload::Shape(Box::leak(shape.into_boxed_slice()))

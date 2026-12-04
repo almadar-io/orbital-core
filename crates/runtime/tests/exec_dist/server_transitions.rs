@@ -13,7 +13,7 @@ fn schema() -> OrbitalSchema {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Item", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Bridge", "linkedEntity": "Item",
                   "stateMachine": {

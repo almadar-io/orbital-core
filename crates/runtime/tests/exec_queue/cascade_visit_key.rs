@@ -235,7 +235,8 @@ fn persisting_fanner(n_value: Json) -> RuntimeKernel {
             "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [
                 { "name": "id", "type": "string" },
                 { "name": "n", "type": "number", "default": 0 }
-            ] },
+            ],
+                "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" } },
             "traits": [{
                 "name": "Fanner", "linkedEntity": "Item",
                 "listens": [{ "event": "STEP_NEXT", "triggers": "STEP", "source": { "kind": "trait", "trait": "Fanner" } }],

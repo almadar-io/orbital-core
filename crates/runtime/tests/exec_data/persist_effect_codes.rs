@@ -118,7 +118,7 @@ fn mirror_batch_field() -> serde_json::Value {
 }
 
 fn store_program_json(bound: bool, seeded: bool, query: Option<bool>) -> serde_json::Value {
-    let mut ticket = serde_json::json!({ "name": "Ticket", "persistence": "persistent",
+    let mut ticket = serde_json::json!({ "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
         "fields": [{ "name": "id", "type": "string" }, { "name": "used", "type": "boolean" }] });
     if bound {
         ticket["store"] = serde_json::json!("Rows");
@@ -142,7 +142,7 @@ fn store_program_json(bound: bool, seeded: bool, query: Option<bool>) -> serde_j
                     { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["fetch", "Ticket",
                         { "id": "@payload.id", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] }
                 ] } }] },
-        { "name": "Rows", "pages": [], "entity": { "name": "Mirror", "persistence": "persistent",
+        { "name": "Rows", "pages": [], "entity": { "name": "Mirror", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
             "fields": [{ "name": "id", "type": "string" }, mirror_batch_field()] },
           "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
             "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],

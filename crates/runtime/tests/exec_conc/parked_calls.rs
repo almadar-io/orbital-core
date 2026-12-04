@@ -72,7 +72,7 @@ fn nothing_left(kernel: &RuntimeKernel, after: &str) {
 fn store_program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "parked-calls", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Work",
@@ -824,11 +824,11 @@ fn owner_store_program() -> OrbitalSchema {
     let fetch = |entity: &str, id: &str, success: &str| json!(["fetch", entity, { "id": id, "emit": { "success": success, "failure": "UNSEEN" } }]);
     from_json_value(&json!({ "name": "parked-owner-turns", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Fasts",
-          "entity": { "name": "Fast", "persistence": "persistent", "store": "Quick",
+          "entity": { "name": "Fast", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Quick",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
@@ -1066,7 +1066,7 @@ fn called_store_program() -> OrbitalSchema {
     let outcome = json!([{ "name": "outcome", "type": "string" }]);
     from_json_value(&json!({ "name": "parked-called-units", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
@@ -1192,7 +1192,7 @@ fn claims_program() -> OrbitalSchema {
     let asked = json!({ "claim": "@payload.claim", "owner": "@payload.owner" });
     from_json_value(&json!({ "name": "parked-claims", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
@@ -1207,7 +1207,7 @@ fn claims_program() -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "auxiliaryEntities": [{ "name": "Claim", "persistence": "persistent", "collection": "claims",
+          "auxiliaryEntities": [{ "name": "Claim", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "claims",
               "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }, { "name": "by", "type": "string" }],
               "create_policy": ["=", "@entity.owner", "@user.id"] }],
           "traits": [
@@ -1302,7 +1302,7 @@ fn hops_program() -> OrbitalSchema {
     let claim = |id: &str| json!(["persist", "create", "Claim", { "id": id, "owner": "u1", "by": "@user.id" }]);
     from_json_value(&json!({ "name": "parked-hops", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
@@ -1314,7 +1314,7 @@ fn hops_program() -> OrbitalSchema {
           "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
         { "name": "Back",
           "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-          "auxiliaryEntities": [{ "name": "Claim", "persistence": "persistent", "collection": "claims",
+          "auxiliaryEntities": [{ "name": "Claim", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "claims",
               "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }, { "name": "by", "type": "string" }],
               "create_policy": ["=", "@entity.owner", "@user.id"] }],
           "traits": [
@@ -1460,7 +1460,7 @@ fn nudge_program() -> OrbitalSchema {
     let key = json!([{ "name": "key", "type": "string" }]);
     from_json_value(&json!({ "name": "parked-called-cycle", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Nudger",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Nudger",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
@@ -1546,7 +1546,7 @@ fn routes(hopping: bool) -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "HOP", "effects": [["emit", "HOPPED", {}]] }] } }],
           "pages": [{ "name": "Side", "path": "", "protocol": "boot", "traits": [{ "ref": "Hop" }] }] },
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
@@ -1686,7 +1686,7 @@ fn drifting_route_program() -> OrbitalSchema {
     let failed = |state: &str| json!({ "from": state, "to": "failed", "event": "KF" });
     from_json_value(&json!({ "name": "parked-routes-drifting", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
@@ -1807,11 +1807,11 @@ fn audited_program(peeker_hears_hops: bool) -> OrbitalSchema {
     let wait = json!(["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]);
     from_json_value(&json!({ "name": "frame-calls", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Rows",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Cards",
-          "entity": { "name": "Card", "persistence": "persistent", "store": "Plain",
+          "entity": { "name": "Card", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "store": "Plain",
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",

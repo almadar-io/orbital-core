@@ -498,7 +498,7 @@ impl CompletionPayload {
             CompletionOutcome::Failed(Value::Object(fields)) => fields,
             CompletionOutcome::Answered(Value::Object(fields)) if kind == CompletionKind::Fetch => fields,
             CompletionOutcome::Answered(Value::Null) => ValueMap::new().into(),
-            CompletionOutcome::Answered(value) => ValueMap::from_iter([("value".into(), value)]).into(),
+            CompletionOutcome::Answered(value) => ValueMap::from_iter([(orbital_core_base::emit_contract::ANSWER_FIELD.into(), value)]).into(),
             CompletionOutcome::Failed(error) => ValueMap::from_iter([("error".into(), error)]).into(),
             CompletionOutcome::Cancelled if kind == CompletionKind::CallService && key.is_some() => ValueMap::new().into(),
             CompletionOutcome::Cancelled => return None,

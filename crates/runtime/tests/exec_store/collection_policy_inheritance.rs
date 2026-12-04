@@ -45,6 +45,11 @@ fn declared(collection: &str, read: &str) -> EntityAccessPolicies {
         update_anyone: false,
         delete_anyone: false,
         read_server: None,
+        persistent: true,
+        read_waived: false,
+        create_waived: false,
+        update_waived: false,
+        delete_waived: false,
     }
 }
 
@@ -70,6 +75,11 @@ fn undeclared(collection: Option<&str>) -> EntityAccessPolicies {
         update_anyone: false,
         delete_anyone: false,
         read_server: None,
+        persistent: true,
+        read_waived: false,
+        create_waived: false,
+        update_waived: false,
+        delete_waived: false,
     }
 }
 

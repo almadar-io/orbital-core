@@ -13,7 +13,7 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
         "name": "Chat",
         "typeContractVersion": 1, "orbitals": [{
             "name": "ChatOrbital",
-            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "fields": [
+            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                 { "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                 { "name": "content", "type": "string" }, { "name": "activeChannel", "type": "string" }
             ] },
@@ -115,7 +115,7 @@ fn scoped_loads_with(config: serde_json::Value) -> Vec<String> {
         "name": "Chat",
         "typeContractVersion": 1, "orbitals": [{
             "name": "ChatOrbital",
-            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "fields": [
+            "entity": { "name": "Message", "persistence": "persistent", "shared": true, "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                 { "name": "id", "type": "string" }, { "name": "channel", "type": "string" }
             ] },
             "traits": [

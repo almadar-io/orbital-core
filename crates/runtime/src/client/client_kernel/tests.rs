@@ -1159,7 +1159,7 @@ fn books_schema() -> OrbitalSchema {
     from_json_value(&(serde_json::json!({
         "name": "books", "typeContractVersion": 1, "orbitals": [{
             "name": "Books",
-            "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+            "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice",
                 "emits": [{ "event": "ADDED", "scope": "external" }],
@@ -1342,7 +1342,7 @@ fn browser_chain_kernel(direct: bool) -> (ClientKernel, Arc<RecordingBridge>) {
         "name": "linked",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Links",
-            "entity": { "name": "Person", "persistence": "persistent", "collection": "people",
+            "entity": { "name": "Person", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "people",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Link", "dispatch": "client",
@@ -1400,7 +1400,7 @@ fn mount_announce_schema() -> OrbitalSchema {
         "name": "Trail",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Docs",
-            "entity": { "name": "Person", "persistence": "persistent", "collection": "people", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Person", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "people", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Nav", "dispatch": "client", "linkedEntity": "Trail",
                   "listens": [{ "event": "$MOUNT", "triggers": "SEEN" }],
@@ -1470,7 +1470,7 @@ fn library_kernel(emits_read: bool) -> (ClientKernel, Arc<RecordingServer>, Orbi
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "library", "typeContractVersion": 1, "orbitals": [{
             "name": "LibraryPage",
-            "entity": { "name": "Playlist", "persistence": "persistent", "collection": "playlists",
+            "entity": { "name": "Playlist", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "playlists",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Library", "dispatch": "client",
@@ -1767,7 +1767,7 @@ fn vault_chain_kernel() -> (ClientKernel, Arc<RecordingServer>) {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "vault", "typeContractVersion": 1, "orbitals": [{
             "name": "LivePage",
-            "entity": { "name": "Track", "persistence": "persistent", "collection": "tracks",
+            "entity": { "name": "Track", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "tracks",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Reader", "dispatch": "client",
@@ -1927,7 +1927,7 @@ fn shop_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "shop", "typeContractVersion": 1, "orbitals": [{
             "name": "Shop",
-            "entity": { "name": "Item", "persistence": "persistent", "collection": "items",
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Lister", "linkedEntity": "Item", "stateMachine": {
@@ -2050,7 +2050,7 @@ fn editor_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "EditApp", "typeContractVersion": 1, "orbitals": [{
             "name": "Desk",
-            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items", "fields": [
                 { "name": "id", "type": "string" }, { "name": "note", "type": "string" }, { "name": "count", "type": "number" }] },
             "traits": [{ "name": "Editor", "linkedEntity": "Item", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
@@ -2098,7 +2098,7 @@ fn writer_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "WriteApp", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Doc", "persistence": "persistent", "collection": "docs", "fields": [
+            "entity": { "name": "Doc", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "docs", "fields": [
                 { "name": "id", "type": "string" }, { "name": "v", "type": "string" }] },
             "traits": [{ "name": "Writer", "linkedEntity": "Doc", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
@@ -2171,13 +2171,13 @@ fn two_group_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "TwoGroups", "typeContractVersion": 1, "orbitals": [{
             "name": "First",
-            "entity": { "name": "Item", "persistence": "persistent", "collection": "items", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Item", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "items", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Alpha", "linkedEntity": "Item", "dispatch": "optimistic", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
                 "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Item", {}]] }] } }]
         }, {
             "name": "Second",
-            "entity": { "name": "Thing", "persistence": "persistent", "collection": "things", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Thing", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "things", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Beta", "linkedEntity": "Thing", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }],
                 "transitions": [{ "from": "idle", "to": "ready", "event": "INIT", "effects": [["fetch", "Thing", {}]] }] } }]
@@ -2261,7 +2261,7 @@ fn stepped_past_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "docs", "typeContractVersion": 1, "orbitals": [{
             "name": "Page",
-            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": { "name": "Note", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "List", "linkedEntity": "Note", "stateMachine": {
                     "states": [{ "name": "loading", "isInitial": true }, { "name": "ready" }],
@@ -2696,7 +2696,7 @@ fn books_with_tally(count: serde_json::Value) -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "books", "typeContractVersion": 1, "orbitals": [{
             "name": "Books",
-            "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+            "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "InvoiceList", "linkedEntity": "Invoice",
@@ -3031,7 +3031,7 @@ fn books_in_two_locales() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "books", "locales": ["en", "sl"], "typeContractVersion": 1, "orbitals": [{
             "name": "Books",
-            "entity": { "name": "Invoice", "persistence": "persistent", "collection": "invoices",
+            "entity": { "name": "Invoice", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "invoices",
                 "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "InvoiceList", "linkedEntity": "Invoice",
@@ -3220,7 +3220,7 @@ fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
             "entity": { "name": "Draft", "persistence": "runtime",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "saved", "type": "number" }] },
             "auxiliaryEntities": [
-                { "name": "Notes", "persistence": "persistent", "collection": "notes", "browser": true,
+                { "name": "Notes", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "collection": "notes", "browser": true,
                   "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] }
             ],
             "traits": [{

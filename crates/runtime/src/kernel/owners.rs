@@ -4487,6 +4487,7 @@ mod store_ask_frame_tests {
         json!({ "name": "tick-parks", "typeContractVersion": 1, "orbitals": [
             { "name": "Tickets",
               "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+                  "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
                   "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
               "traits": [], "pages": [] },
             { "name": "Main",

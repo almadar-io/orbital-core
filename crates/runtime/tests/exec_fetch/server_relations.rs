@@ -14,6 +14,7 @@ use std::collections::HashMap;
 fn note_entity() -> Json {
     json!({
         "name": "Note", "persistence": "persistent",
+        "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" },
         "fields": [
             { "name": "id", "type": "string", "primaryKey": true },
             { "name": "content", "type": "string" },
@@ -34,7 +35,7 @@ fn list_trait() -> Json {
 }
 
 fn notes_schema(note_is_primary: bool) -> OrbitalSchema {
-    let task = json!({ "name": "Task", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] });
+    let task = json!({ "name": "Task", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }] });
     let mut orbital = json!({ "name": "NotesOrbital", "traits": [list_trait()] });
     if note_is_primary {
         orbital["entity"] = note_entity();
@@ -216,10 +217,10 @@ fn editor_schema(display: Option<&str>) -> OrbitalSchema {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [
             { "name": "StaffOrbital",
-              "entity": { "name": "Staff", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
+              "entity": { "name": "Staff", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] },
               "traits": [] },
             { "name": "TaskOrbital",
-              "entity": { "name": "Task", "persistence": "persistent", "fields": [
+              "entity": { "name": "Task", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                   { "name": "id", "type": "string" }, { "name": "title", "type": "string" },
                   { "name": "assignee", "type": "relation", "relation": relation }
               ] },
@@ -346,10 +347,10 @@ fn scoped_open(form: Json) -> Json {
         "name": "App",
         "typeContractVersion": 1, "orbitals": [
             { "name": "StaffOrbital",
-              "entity": { "name": "Staff", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }, { "name": "team", "type": "string" }] },
+              "entity": { "name": "Staff", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }, { "name": "team", "type": "string" }] },
               "traits": [] },
             { "name": "TaskOrbital",
-              "entity": { "name": "Task", "persistence": "persistent", "fields": [
+              "entity": { "name": "Task", "persistence": "persistent", "access_waivers": { "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" }, "fields": [
                   { "name": "id", "type": "string" }, { "name": "team", "type": "string" },
                   { "name": "assignee", "type": "relation", "relation": { "entity": "Staff", "cardinality": "one", "display": "name" } }
               ] },

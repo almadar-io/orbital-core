@@ -101,10 +101,14 @@ pub fn program_answer(op: &str, args: &[Value], answer: Value) -> Result<Value, 
     Ok(dispatch_outcome(&response))
 }
 
-/// The failure payload of a substrate or program op's completion: `{ error }`, plus `errors` when the op gave any.
+/// The failure payload of every substrate, program or guest op, keyed or not: `{ error, kind?, errors? }`, `kind` the
+/// first typed issue's, the issues kept so a coded refusal (`SESSION_ENDED`) reaches the asker.
 pub fn failure_payload(failure: &crate::effects::executor::SubstrateFailure) -> Value {
     let mut payload = ValueMap::default();
     payload.insert("error".into(), Value::string(failure.message.clone()));
+    if let Some(kind) = guest_failure_kind(&failure.errors) {
+        payload.insert("kind".into(), kind);
+    }
     if !failure.errors.is_empty() {
         payload.insert("errors".into(), Value::array(failure.errors.clone()));
     }
@@ -134,19 +138,6 @@ pub fn no_host_failure(message: impl Into<String>) -> crate::effects::executor::
 /// The `kind` a [`guest_failure`] names, from its typed issues.
 pub fn guest_failure_kind(errors: &[Value]) -> Option<Value> {
     errors.first().and_then(|issue| issue.get("kind")).filter(|kind| kind.as_str().is_some()).cloned()
-}
-
-/// The failure payload of a guest dispatch's completion: `{ error, kind?, errors? }`, the issues kept so a coded refusal (`SESSION_ENDED`) reaches the asker.
-pub fn guest_failure_payload(failure: &crate::effects::executor::SubstrateFailure) -> Value {
-    let mut payload = ValueMap::default();
-    payload.insert("error".into(), Value::string(failure.message.clone()));
-    if let Some(kind) = guest_failure_kind(&failure.errors) {
-        payload.insert("kind".into(), kind);
-    }
-    if !failure.errors.is_empty() {
-        payload.insert("errors".into(), Value::array(failure.errors.clone()));
-    }
-    Value::object(payload)
 }
 
 #[cfg(test)]
@@ -230,6 +221,21 @@ mod tests {
             ..EventResponse::default()
         };
         assert_eq!(dispatch_failure(&response), None);
+    }
+
+    #[test]
+    fn a_host_answered_failure_names_its_first_issues_kind_as_an_in_place_failure_does() {
+        let failure = guest_failure(orbital_core_base::os::OsErrorKind::Denied, "no".to_string());
+        let payload = failure_payload(&failure);
+        assert_eq!(payload.get("kind").and_then(Value::as_str), Some("denied"), "{payload:?}");
+        assert_eq!(payload.get("error").and_then(Value::as_str), Some("no"));
+        assert!(payload.get("errors").is_some(), "the issues are kept: {payload:?}");
+    }
+
+    #[test]
+    fn control_a_failure_with_no_typed_issue_names_no_kind() {
+        let payload = failure_payload(&crate::effects::executor::SubstrateFailure { message: "bad".to_string(), errors: Vec::new() });
+        assert!(payload.get("kind").is_none() && payload.get("errors").is_none(), "{payload:?}");
     }
 }
 
