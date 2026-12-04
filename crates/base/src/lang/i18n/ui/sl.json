@@ -1035,6 +1035,8 @@
   "subagentTrace.unattached": "(nepovezano)",
   "dashboard.defaultAppName": "Aplikacija",
   "dashboard.defaultUserName": "Uporabnik",
+  "dashboardLayout.noNotifications": "Vse je prebrano",
+  "dashboardLayout.seeAllNotifications": "Prikaži vse",
   "auth.defaultAppName": "Moja aplikacija",
   "counter.title": "Števec",
   "counter.resetToZero": "Ponastavi na 0",

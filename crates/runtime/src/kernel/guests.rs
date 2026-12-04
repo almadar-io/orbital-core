@@ -2684,20 +2684,23 @@ impl crate::kernel::Turn<'_> {
             }
         }
         // A `.lolo` leg's begin and finish name the leg or held completion they open or answer, not an address.
-        if let Some(Value::Object(options)) = args.get(2) {
-            if options.contains_key("lolo") && options.contains_key("session") {
+        // An option given as null is not given: a native leg says `lolo: null`.
+        let lolo_leg = match args.get(2) {
+            Some(Value::Object(options)) if options.get("lolo").is_some_and(|lolo| !matches!(lolo, Value::Null)) => Some(options),
+            _ => None,
+        };
+        if let Some(options) = lolo_leg {
+            if options.contains_key("session") {
                 return Err(failure("program/dispatch: a leg names its client (clientId), not a session"));
             }
-            if options.get("plain").and_then(Value::as_bool) == Some(true) && options.contains_key("lolo") {
+            if options.get("plain").and_then(Value::as_bool) == Some(true) {
                 return self.plain_leg(&session, args, options);
             }
-            if options.contains_key("lolo") {
-                let mut leg = options.clone();
-                leg.shift_remove("guest");
-                let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
-                let payload = self.copy_into(&session, &given)?;
-                return serve_leg(&session, &payload, &Value::object(leg));
-            }
+            let mut leg = options.clone();
+            leg.shift_remove("guest");
+            let given = orbital_core_base::agent_ports::dispatch_arguments(args.get(1)).map_err(failure)?;
+            let payload = self.copy_into(&session, &given)?;
+            return self.serve_leg_parked(&session, payload, Value::object(leg), args);
         }
         let Some(Value::String(address)) = args.first() else {
             return Err(failure(
@@ -2826,6 +2829,25 @@ impl crate::kernel::Turn<'_> {
         self.run_in_guest(session, handle, vec![target], &event, payload, None, None, args)
     }
 
+    /// A leg answered in the asking dispatch is guest work the opener's turn parks on (EXEC-CONC-2): the guest's own waits
+    /// (a mount lineage, a child's reply) run where the host answers the ask, never on the opener's scheduler thread.
+    fn serve_leg_parked(&self, session: &GuestSession, payload: Value, leg: Value, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        let session = session.clone();
+        let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
+            serve_leg(&session, &payload, &leg).map_err(|refused| crate::effects::executor::SubstrateFailure {
+                message: refused.error,
+                errors: refused.errors,
+            })
+        }));
+        self.step_io()
+            .guest_work_at("program/dispatch", work, args.to_vec(), None, None)
+            .map(|answer| answer.unwrap_or(Value::Null))
+            .map_err(|refused| AgentPortFailure {
+                error: refused.message,
+                errors: refused.errors,
+            })
+    }
+
     /// Dispatch `event` to `targets` in the guest as its client would, on the lane the call's key decides.
     fn run_in_guest(
         &self,
@@ -2878,24 +2900,8 @@ impl crate::kernel::Turn<'_> {
                     errors: refused.errors,
                 });
         }
-        // An unkeyed leg is guest work the opener's turn parks on (EXEC-CONC-2): the guest's own waits (a mount
-        // lineage, a child's reply) run where the host answers the ask, never on the opener's scheduler thread.
         if let Some(leg) = leg {
-            let (session, payload) = (session.clone(), payload.clone());
-            let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
-                serve_leg(&session, &payload, &leg).map_err(|refused| crate::effects::executor::SubstrateFailure {
-                    message: refused.error,
-                    errors: refused.errors,
-                })
-            }));
-            return self
-                .step_io()
-                .guest_work_at("program/dispatch", work, args.to_vec(), None, None)
-                .map(|answer| answer.unwrap_or(Value::Null))
-                .map_err(|refused| AgentPortFailure {
-                    error: refused.message,
-                    errors: refused.errors,
-                });
+            return self.serve_leg_parked(session, payload, leg, args);
         }
         let cost = match args.get(2) {
             Some(Value::Object(options)) => match options.get("cost") {

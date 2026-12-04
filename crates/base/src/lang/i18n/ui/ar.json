@@ -1035,6 +1035,8 @@
   "subagentTrace.unattached": "(غير مرتبط)",
   "dashboard.defaultAppName": "التطبيق",
   "dashboard.defaultUserName": "مستخدم",
+  "dashboardLayout.noNotifications": "لا توجد إشعارات جديدة",
+  "dashboardLayout.seeAllNotifications": "عرض الكل",
   "auth.defaultAppName": "تطبيقي",
   "counter.title": "العداد",
   "counter.resetToZero": "إعادة التعيين إلى 0",
