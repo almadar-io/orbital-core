@@ -7,7 +7,6 @@ pub use orbital_core_base::collections;
 pub use orbital_core_base::read_set;
 pub use orbital_core_base::value_key;
 pub use orbital_core_runtime::sidecar_store;
-pub use orbital_core_runtime::vector_store;
 pub mod codec {
     pub use orbital_core_base::codec::*;
     pub mod jwt {
