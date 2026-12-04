@@ -143,7 +143,7 @@ fn the_frame_delta_carries_a_changed_locale_and_the_client_mirrors_it() {
     assert!(read.frames.as_ref().is_some_and(|d| d.locale.is_none()), "an unchanged locale is not resent");
     client.apply_server_response(&set, &HashSet::new()).unwrap();
     assert_eq!(client.kernel().host_turn(None).session_locale().as_deref(), Some("sl"));
-    assert_eq!(client.kernel().effective_locale().as_deref(), Some("sl"), "the client renders in the bound locale");
+    assert_eq!(client.kernel().host_turn(None).effective_locale().as_deref(), Some("sl"), "the client renders in the bound locale");
 }
 
 #[test]

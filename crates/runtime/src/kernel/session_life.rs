@@ -673,8 +673,8 @@ mod tests {
     fn a_scratch_sessions_armed_deadline_goes_with_its_guard() {
         let kernel = program();
         {
-            let _scratch = kernel.enter_scratch_session();
-            kernel.dispatch("Ask", None, "ASK", Value::Null).unwrap();
+            let scratch = kernel.enter_scratch_session();
+            kernel.host_turn(scratch.scratch_id()).dispatch("Ask", None, "ASK", Value::Null).unwrap();
             assert_eq!(kernel.armed_rows(), 1, "the scratch session armed its row");
         }
         assert_eq!(kernel.armed_rows(), 0, "the dropped scratch session's deadline row is still armed");

@@ -1993,7 +1993,7 @@ fn begin_on_row(kernel: &Arc<RuntimeKernel>, row: &str, event: &'static str) -> 
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, row) = (Arc::clone(kernel), row.to_string());
     std::thread::spawn(move || {
-        let (program, target) = (Arc::clone(&kernel), row.clone());
+        let target = row.clone();
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Line", Some(&target), event, payload(json!({ "key": target })), None, None));
         let begun = match kernel.host_turn(None).send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", &row)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),

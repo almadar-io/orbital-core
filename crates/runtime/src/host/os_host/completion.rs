@@ -847,7 +847,7 @@ impl DispatchScope {
             let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
             return Arc::new(Requester { client_id: self.requester.client_id.clone(), lineage: self.requester.lineage.clone(), store_frame: None, context });
         };
-        let asked = kernel.ask_context(key);
+        let asked = kernel.host_turn(None).ask_context(key);
         let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
         let detached = session.is_none() && asker.is_none() && self.requester.lineage.is_none();
         let context = asked.stepping_as(session.clone(), asker.clone(), detached);
@@ -1451,8 +1451,7 @@ impl KernelCompletionSink {
         if requester.session().is_some_and(|session| kernel.session_ended(session)) {
             return;
         }
-        let _session = requester.session().map(|session| kernel.enter_session(session));
-        if let Err(error) = kernel.end_keyed_ask(&site.trait_name, &site.entity_id, key) {
+        if let Err(error) = kernel.host_turn(requester.session()).end_keyed_ask(&site.trait_name, &site.entity_id, key) {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call that ended with no route could not settle its row");
         }
     }
@@ -1546,7 +1545,8 @@ impl KernelCompletionSink {
         let _ticket = ticket;
         // It resumes in the context of the run that made the ask (EXEC-FIELD-3): its session, asker, who it steps as,
         // whether it was a program step, on the seam, or detached, whoever the session is signed in as now.
-        let _context = kernel.enter_context(&requester.context);
+        let turn = kernel.host_turn(None);
+        let _context = turn.enter_context(&requester.context);
         let scope = self.scope(requester.clone());
         // Run as its owner's mailbox message, the route is driven on that owner's turns and parks on the calls it waits on
         // (P-058 L3); anywhere else (one kernel, no owners served) each run is driven whole here.
@@ -1557,7 +1557,7 @@ impl KernelCompletionSink {
             }
             let Some(runner) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
             let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = runner;
-            let route = kernel.begin_route(site, event, payload, failed);
+            let route = turn.begin_route(site, event, payload, failed);
             let end = crate::kernel::process_drive::RouteReply {
                 site: site.clone(),
                 key: key.to_string(),
@@ -1572,7 +1572,7 @@ impl KernelCompletionSink {
             return kernel.drive_route(&runner, scope, end);
         }
         let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-        let delivered = kernel.dispatch_route(site, key, event, payload, failed, &answer);
+        let delivered = turn.dispatch_route(site, key, event, payload, failed, &answer);
         (self.done)(site, &delivered.event, &delivered.payload, requester.client_id.as_deref(), delivered.result);
     }
 }
@@ -2132,7 +2132,7 @@ mod tests {
         let told = Mutex::new(told);
         let seen = Arc::downgrade(&kernel);
         let done: Arc<CompletionDone> = Arc::new(move |_, event, _, client_id, _| {
-            let viewer = seen.upgrade().map(|k| k.session_viewer().expect("the session's viewer"));
+            let viewer = seen.upgrade().map(|k| k.host_turn(None).session_viewer().expect("the session's viewer"));
             let _ = told.lock().send((event.to_string(), client_id.map(str::to_string), viewer));
         });
         (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, asked)
@@ -3434,7 +3434,7 @@ mod tests {
     fn an_awaited_hook_answered_inside_a_keyed_program_dispatchs_cascade_reaches_its_caller() {
         let (sink, kernel, delivery) = hook_sink();
         let answer = deliver_hook(&sink, &kernel, &delivery, |kernel| {
-            kernel.dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
+            kernel.host_turn(None).dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
         }, |_| {});
         assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
     }

@@ -102,13 +102,13 @@ impl RuntimeKernel {
     /// Step the one unit `unit` another owner called this kernel for (a row kernel's row, or the program's own state),
     /// on this kernel, its asks answered by `runner` in the caller's host scope, and answer `call` with what
     /// it did.
-    pub(crate) fn run_called_unit(self: &Arc<Self>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
+    pub(crate) fn run_called_unit(self: &Arc<Self>, turn: &crate::kernel::Turn<'_>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
         let CalledUnit { unit, creates, visited, context, token } = unit;
-        let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
+        let identity = context.identity().cloned().unwrap_or_else(|| turn.starting_identity(context.asker().or(context.session_held())));
         let (now, program, seam, host) = (context.now(), context.program_step(), context.seam(), context.host().cloned());
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
-        let mut run = self.run_of(Vec::new());
+        let mut run = turn.run_of(Vec::new());
         run.context = context.as_run(true, identity);
         run.locale = context.locale().cloned();
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
@@ -145,7 +145,7 @@ impl RuntimeKernel {
         let called = super::owners::CalledAnswer { call, replied };
         // The unit is driven on this kernel's turns and its caller answered when its run ends: one that waits on a store
         // call parks there, holding its instance (P-058 L2).
-        match self.admit_entry().map_err(DispatchError::from).and_then(|()| self.drive_entry(Self::continuation_of(run))) {
+        match self.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(Self::continuation_of(run))) {
             Err(error) => called.finish(Err(error)),
             Ok(progress) => {
                 let progress = if token.is_some() { Self::owned_by(progress, self) } else { progress };

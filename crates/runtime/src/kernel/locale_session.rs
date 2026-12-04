@@ -15,11 +15,6 @@ impl RuntimeKernel {
         self.turn_here().session_locale()
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn run_locale(&self) -> Option<Arc<str>> {
-        self.turn_here().run_locale()
-    }
-
     /// `session`'s bound locale as the table holds it now; `None` is the program session.
     pub(super) fn live_locale(&self, session: Option<&Arc<str>>) -> Option<Arc<str>> {
         self.records.locale(&table_key(session.map(|session| &**session))?)
@@ -29,7 +24,9 @@ impl RuntimeKernel {
     pub fn seed_cached_locale(&self, code: &str) -> bool {
         self.turn_here().seed_cached_locale(code)
     }
+}
 
+impl crate::kernel::Turn<'_> {
     fn locale_set(&self, args: &[Value]) -> Result<String, (&'static str, String)> {
         let (code, if_unbound) = match args {
             [Value::String(code)] => (code.to_string(), false),
@@ -49,9 +46,7 @@ impl RuntimeKernel {
         *self.scratch().locale_change.write() = Some((session.record().to_string(), Arc::from(code.as_str())));
         Ok(code)
     }
-}
 
-impl crate::kernel::Turn<'_> {
     /// The locale this thread's session is bound to; `None` when none is bound and the request's locale applies.
     pub fn session_locale(&self) -> Option<Arc<str>> {
         self.records.locale(&self.session_key()?)

@@ -583,24 +583,24 @@ impl ClientKernel {
 
     /// The locale the kernel resolves `@locale` to now (`RuntimeKernel::effective_locale`).
     pub fn effective_locale(&self) -> Option<String> {
-        self.embedded.kernel().effective_locale()
+        self.embedded.kernel().host_turn(None).effective_locale()
     }
 
     pub fn resolved_theme(&self) -> orbital_core_base::theme::ResolvedTheme {
-        self.embedded.kernel().resolved_theme()
+        self.embedded.kernel().host_turn(None).resolved_theme()
     }
 
     /// The resolved theme's `canvasTheme` (orbital-core `canvas_theme`): what the Rust-drawn scenes
     /// paint with, as the mobile hosts read it from the kernel snapshot.
     pub fn canvas_theme(&self) -> serde_json::Value {
-        let theme = self.embedded.kernel().resolved_theme();
+        let theme = self.embedded.kernel().host_turn(None).resolved_theme();
         serde_json::to_value(crate::canvas_theme::canvas_theme(&theme.tokens)).unwrap_or_default()
     }
 
     /// The theme's busy delay for awaiting skeletons, or `None` when the theme leaves them off
     /// (`motion.awaitingSkeleton`, default off as on the web).
     pub fn awaiting_motion(&self) -> Option<std::time::Duration> {
-        let theme = self.embedded.kernel().resolved_theme();
+        let theme = self.embedded.kernel().host_turn(None).resolved_theme();
         let motion = theme.tokens.motion.as_ref();
         if !motion.and_then(|m| m.awaiting_skeleton).unwrap_or(false) {
             return None;

@@ -747,11 +747,11 @@ fn the_viewer_locale_paints_a_dispatch_that_names_none() {
 #[test]
 fn the_effective_locale_reads_what_the_viewer_set_else_the_first_declared() {
     let kernel = server_kernel_with(i18n_schema(true));
-    assert_eq!(kernel.effective_locale().as_deref(), Some("en"), "control: unset answers the first declared");
+    assert_eq!(kernel.host_turn(None).effective_locale().as_deref(), Some("en"), "control: unset answers the first declared");
     kernel.set_viewer_locale(Some("ar".into())).unwrap();
-    assert_eq!(kernel.effective_locale().as_deref(), Some("ar"));
+    assert_eq!(kernel.host_turn(None).effective_locale().as_deref(), Some("ar"));
     let _locale = kernel.enter_locale(Some("en")).unwrap();
-    assert_eq!(kernel.effective_locale().as_deref(), Some("en"), "a dispatch's own locale wins, as for i18n/t");
+    assert_eq!(kernel.host_turn(None).effective_locale().as_deref(), Some("en"), "a dispatch's own locale wins, as for i18n/t");
 }
 
 #[test]
@@ -2773,26 +2773,25 @@ fn boot_init_kernel() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
 #[test]
 fn a_host_starts_boot_mount_in_the_signed_out_program_session_is_a_program_step() {
     let (kernel, cache) = boot_init_kernel();
-    let seeds = kernel.boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
-    kernel.dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
+    let seeds = kernel.program_turn().boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
+    kernel.program_turn().dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
     assert!(cache.find("Invite", "i-boot").unwrap().is_some(), "the boot mount's INIT created the server-created row");
 }
 
 #[test]
 fn control_a_viewer_sessions_mount_of_a_boot_trait_is_not_a_program_step() {
     let (kernel, cache) = boot_init_kernel();
-    let seeds = kernel.boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
-    let _session = kernel.enter_session("s1");
-    kernel.dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
+    let seeds = kernel.program_turn().boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
+    kernel.host_turn(Some("s1")).dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
     assert!(cache.find("Invite", "i-boot").unwrap().is_none(), "a viewer's own mount stays a viewer step (EXEC-FIELD-3)");
 }
 
 #[test]
 fn control_a_signed_in_program_sessions_boot_mount_keeps_its_viewer() {
     let (kernel, cache) = boot_init_kernel();
-    let seeds = kernel.boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
+    let seeds = kernel.program_turn().boot_mounts(orbital_core_base::protocols::ProtocolSide::Server);
     kernel.host_turn(None).bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::string("u1")), ("role".into(), Value::string("member"))])));
-    kernel.dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
+    kernel.program_turn().dispatch_route_mount(None, &seeds, None, Value::Null).unwrap();
     assert!(cache.find("Invite", "i-boot").unwrap().is_none(), "a signed-in program session acts as its viewer");
 }
 

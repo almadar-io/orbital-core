@@ -155,11 +155,6 @@ impl RuntimeKernel {
         self.turn_here().boot_mounts(side)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn route_mount_deliveries(&self, route: &str, crumb: Option<&str>) -> Result<VecDeque<CascadeItem>, KernelError> {
-        self.turn_here().route_mount_deliveries(route, crumb)
-    }
-
     fn route_mount_targets(&self, route: &str, crumb: Option<&str>) -> Result<(Option<String>, VecDeque<CascadeItem>), KernelError> {
         self.turn_here().route_mount_targets(route, crumb)
     }

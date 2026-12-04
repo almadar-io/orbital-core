@@ -1183,7 +1183,7 @@ fn a_dispatch_retains_only_the_rows_it_persists() {
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&cache) as Arc<dyn EntitySource>, Default::default());
     k.register_schema(from_json_value(&fixture["schema"]).unwrap()).unwrap();
     support::identity::enable(&k, &[]);
-    support::identity::sign_in(&k, "u-1", json!({}));
+    support::identity::sign_in(&k.program_turn(), "u-1", json!({}));
     let init = retained_per_dispatch(&k, "ContactForm", "INIT", 500);
     let rows_before = cache.list("AuditEntry").unwrap().len();
     let save = retained_per_dispatch(&k, "ContactForm", "SAVE", 500);

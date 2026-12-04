@@ -70,7 +70,7 @@ fn caller_of(signed_in: Option<(&str, serde_json::Value)>) -> Option<ServiceCall
     let k = kernel(Arc::clone(&handler));
     if let Some((subject, claims)) = signed_in {
         identity::enable(&k, &["role"]);
-        identity::sign_in(&k, subject, claims);
+        identity::sign_in(&k.program_turn(), subject, claims);
     }
     k.host_turn(None).dispatch("Runner", None, "GO", Value::Null).unwrap();
     let callers = handler.callers.lock();

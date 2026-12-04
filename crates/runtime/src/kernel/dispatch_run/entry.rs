@@ -157,26 +157,6 @@ impl RuntimeKernel {
     }
 
     #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn dispatch_program(
-        &self,
-        trait_name: &str,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.turn_here().dispatch_program(trait_name, event_name, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn start_dispatch_program(
-        &self,
-        trait_name: &str,
-        event_name: &str,
-        payload: Value,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_dispatch_program(trait_name, event_name, payload)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn discover_handlers(
         &self,
         candidates: &[String],
@@ -341,13 +321,13 @@ impl RuntimeKernel {
         if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload) {
             return ViewerReply::answered(Err(error.into()));
         }
-        let announced = match route.as_deref().map(|route| self.route_mount_deliveries(route, crumb.as_deref())).transpose() {
+        let announced = match route.as_deref().map(|route| self.host_turn(None).route_mount_deliveries(route, crumb.as_deref())).transpose() {
             Err(error) => return ViewerReply::answered(Err(error.into())),
             Ok(deliveries) => deliveries.unwrap_or_default(),
         };
         let seeding: DispatchStart = {
-            let (kernel, row) = (Arc::clone(self), entity_id.clone());
-            Box::new(move |_| kernel.start_dispatch_mount(&seeds, row.as_deref(), payload))
+            let row = entity_id.clone();
+            Box::new(move |turn| turn.start_dispatch_mount(&seeds, row.as_deref(), payload))
         };
         let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>, announces: bool| {
             let dispatch = ViewerDispatch::new(client_id.clone(), lineage, None, start);
@@ -413,14 +393,6 @@ impl RuntimeKernel {
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.turn_of(&continuation.run.context).resume(continuation, replies)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn drive_entry(
-        &self,
-        continuation: DispatchContinuation,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().drive_entry(continuation)
     }
 
     /// The run of `parked` that made the store ask it waits on: itself, or the first child that did.
@@ -559,23 +531,6 @@ impl RuntimeKernel {
         tick: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.turn_here().start_isolated_step(trait_name, row, event_name, payload, tick)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn step_self_run(
-        &self,
-        trait_name: &str,
-        row: Option<&str>,
-        event_name: &str,
-        payload: Value,
-        tick: Option<&str>,
-    ) -> Result<DispatchOutcomes, String> {
-        self.turn_here().step_self_run(trait_name, row, event_name, payload, tick)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn run_of(&self, plans: Vec<SeedPlan>) -> DispatchRun {
-        self.turn_here().run_of(plans)
     }
 
     /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).

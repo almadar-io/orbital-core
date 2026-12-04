@@ -2170,7 +2170,7 @@ impl OwnerPool {
                     return;
                 }
                 OwnerMessage::Call(unit, call) => {
-                    kernel.run_called_unit(*unit, call, runner);
+                    kernel.run_called_unit(&entered, *unit, call, runner);
                     return;
                 }
                 OwnerMessage::Deliver(sent) => {

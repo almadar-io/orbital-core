@@ -420,6 +420,13 @@ pub struct SessionEntry {
     scratch: Option<(Arc<super::session_life::SessionLives>, String)>,
 }
 
+impl SessionEntry {
+    /// The id of the scratch session this entry made, for a turn that names it (P-058 step 11 2b).
+    pub fn scratch_id(&self) -> Option<&str> {
+        self.scratch.as_ref().map(|(_, id)| id.as_str())
+    }
+}
+
 enum EntryHeld {
     Frame(#[allow(dead_code)] FrameGuard),
     Host { stack: Arc<UnitStack>, thread: orbital_core_base::sync::ThreadKey, outer: Option<Arc<str>> },
@@ -444,17 +451,6 @@ pub struct RunEntry {
 }
 
 impl RuntimeKernel {
-    /// The context the calling thread starts a fresh dispatch in: its session, asker, host scope and seam, who it steps as,
-    /// never its program step (a run's step is the program's only by its recorded context),
-    /// and the locale and theme its session is bound to now, all fixed for the run (EXEC-FIELD-3, EXEC-SEED-1).
-    pub(super) fn starting_context(&self) -> RunContext {
-        let (session, asker) = (self.thread_session(), self.thread_asker());
-        let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
-        let scratch = if self.step.unit.innermost().is_some() { self.scratch() } else { Arc::default() };
-        let context = RunContext { session, asker, host: self.current_host_scope(), identity: Some(identity), seam: self.on_seam(), ..RunContext::with_scratch(scratch) };
-        self.fix_starting_view(&context);
-        context
-    }
 
     /// Take the locale and theme the run's own session is bound to now, unless an outer run already fixed them.
     fn fix_starting_view(&self, context: &RunContext) {
@@ -891,6 +887,78 @@ impl RuntimeKernel {
             .collect()
     }
 
+    /// Set the kernel's tracked light/dark toggle. Overrides the mode
+    /// encoded in a declared theme's key suffix on every subsequent
+    /// `@currentTheme` resolution (`resolve_theme`'s `requested_mode`).
+    pub fn set_theme_mode(&self, mode: ThemeMode) {
+        *self.presentation.theme_mode.write() = Some(mode);
+    }
+
+    /// Get the kernel's tracked light/dark toggle, defaulting to `Light`
+    /// when no explicit mode was ever set. External-facing convenience
+    /// (status/introspection); theme RESOLUTION uses the raw `Option`
+    /// directly (below) so an unset toggle still lets `resolve_theme` honor
+    /// a declared theme key's own `-light`/`-dark` suffix instead of this
+    /// default silently overriding it.
+    pub fn get_theme_mode(&self) -> ThemeMode {
+        self.presentation.theme_mode.read().unwrap_or_default()
+    }
+
+    /// Narrow `rows` to the ones `user` may read, using the entity's declared `@read` policy.
+    ///
+    /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
+    pub fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) {
+        let policy = crate::entity_access::read_gate(self.registry.entity_policies.read().get(entity_type), entity_type, crate::entity_access::ReadSite::VIEWER)
+            .policy()
+            .cloned();
+        if policy.is_none() {
+            return;
+        }
+        let mut ctx = BindingContext::new();
+        ctx.set_user(user.clone());
+        apply_read_access(rows, policy.as_ref(), None, &ctx, entity_type);
+    }
+
+    /// Whether `viewer` may read the row a live item carries: the `@read` policy of the entity the emitting trait is
+    /// bound to (the JS twin: `isRowVisibleToViewer`). An item whose entity does not resolve, or whose entity declares no
+    /// policy, is visible to everyone.
+    pub fn live_item_visible_to(
+        &self,
+        item: &crate::effects::LiveBroadcastItem,
+        viewer: &Value,
+    ) -> bool {
+        let Some(entity) = item
+            .source
+            .r#trait
+            .as_deref()
+            .and_then(|t| self.linked_entity_of(t))
+        else {
+            return true;
+        };
+        let row = match &item.payload {
+            Some(Value::Object(fields)) => Value::Object(fields.clone()),
+            _ => Value::object(ValueMap::default()),
+        };
+        let mut rows = vec![row];
+        self.retain_readable_by(&entity, &mut rows, viewer);
+        !rows.is_empty()
+    }
+}
+
+
+impl crate::kernel::Turn<'_> {
+    /// The context the calling thread starts a fresh dispatch in: its session, asker, host scope and seam, who it steps as,
+    /// never its program step (a run's step is the program's only by its recorded context),
+    /// and the locale and theme its session is bound to now, all fixed for the run (EXEC-FIELD-3, EXEC-SEED-1).
+    pub(super) fn starting_context(&self) -> RunContext {
+        let (session, asker) = (self.thread_session(), self.thread_asker());
+        let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
+        let scratch = if self.step.unit.innermost().is_some() { self.scratch() } else { Arc::default() };
+        let context = RunContext { session, asker, host: self.current_host_scope(), identity: Some(identity), seam: self.on_seam(), ..RunContext::with_scratch(scratch) };
+        self.fix_starting_view(&context);
+        context
+    }
+
     /// The locale `i18n/t` and `@locale` resolve to now: the locale the run in hand fixed when it started (a session's
     /// bound `locale/set`; with no run, the session's binding now), else the dispatch's, else the viewer's, else the
     /// first declared.
@@ -937,23 +1005,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// Set the kernel's tracked light/dark toggle. Overrides the mode
-    /// encoded in a declared theme's key suffix on every subsequent
-    /// `@currentTheme` resolution (`resolve_theme`'s `requested_mode`).
-    pub fn set_theme_mode(&self, mode: ThemeMode) {
-        *self.presentation.theme_mode.write() = Some(mode);
-    }
-
-    /// Get the kernel's tracked light/dark toggle, defaulting to `Light`
-    /// when no explicit mode was ever set. External-facing convenience
-    /// (status/introspection); theme RESOLUTION uses the raw `Option`
-    /// directly (below) so an unset toggle still lets `resolve_theme` honor
-    /// a declared theme key's own `-light`/`-dark` suffix instead of this
-    /// default silently overriding it.
-    pub fn get_theme_mode(&self) -> ThemeMode {
-        self.presentation.theme_mode.read().unwrap_or_default()
-    }
-
     /// Resolve the app-level `@currentTheme` (orbital precedence not
     /// applied — see [`Self::current_theme_key_for_trait`] for the
     /// per-trait resolution `process_event`/`process_tick` bind into
@@ -993,46 +1044,6 @@ impl RuntimeKernel {
             }
         }
         orbital_core_base::theme::resolve_theme_default_key(&self.presentation.theme_presets.read(), mode.unwrap_or_default())
-    }
-
-    /// Narrow `rows` to the ones `user` may read, using the entity's declared `@read` policy.
-    ///
-    /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
-    pub fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) {
-        let policy = crate::entity_access::read_gate(self.registry.entity_policies.read().get(entity_type), entity_type, crate::entity_access::ReadSite::VIEWER)
-            .policy()
-            .cloned();
-        if policy.is_none() {
-            return;
-        }
-        let mut ctx = BindingContext::new();
-        ctx.set_user(user.clone());
-        apply_read_access(rows, policy.as_ref(), None, &ctx, entity_type);
-    }
-
-    /// Whether `viewer` may read the row a live item carries: the `@read` policy of the entity the emitting trait is
-    /// bound to (the JS twin: `isRowVisibleToViewer`). An item whose entity does not resolve, or whose entity declares no
-    /// policy, is visible to everyone.
-    pub fn live_item_visible_to(
-        &self,
-        item: &crate::effects::LiveBroadcastItem,
-        viewer: &Value,
-    ) -> bool {
-        let Some(entity) = item
-            .source
-            .r#trait
-            .as_deref()
-            .and_then(|t| self.linked_entity_of(t))
-        else {
-            return true;
-        };
-        let row = match &item.payload {
-            Some(Value::Object(fields)) => Value::Object(fields.clone()),
-            _ => Value::object(ValueMap::default()),
-        };
-        let mut rows = vec![row];
-        self.retain_readable_by(&entity, &mut rows, viewer);
-        !rows.is_empty()
     }
 }
 
@@ -1075,7 +1086,7 @@ mod program_step_tests {
     fn a_dispatch_started_inside_a_program_step_is_not_a_program_step_but_its_recorded_context_is() {
         let kernel = kernel();
         let _parent = kernel.enter_program_step(true);
-        assert!(!kernel.starting_context().program_step(), "a fresh nested dispatch is a viewer's step");
+        assert!(!kernel.host_turn(None).starting_context().program_step(), "a fresh nested dispatch is a viewer's step");
         let recorded = kernel.host_turn(None).ask_context("k");
         assert!(recorded.program_step(), "control: the context recorded for a completion of this step is the program's");
     }
@@ -1108,10 +1119,10 @@ mod program_step_tests {
     fn a_step_context_carries_the_units_own_role() {
         let kernel = kernel();
         let _parent = kernel.enter_program_step(true);
-        let program = kernel.with_viewer_i18n(BindingContextBuilder::new()).build();
+        let program = kernel.host_turn(None).with_viewer_i18n(BindingContextBuilder::new()).build();
         assert!(program.step_role().program_step);
         let _nested = kernel.enter_program_step(false);
-        let nested = kernel.with_viewer_i18n(BindingContextBuilder::new()).build();
+        let nested = kernel.host_turn(None).with_viewer_i18n(BindingContextBuilder::new()).build();
         assert!(!nested.step_role().program_step, "the nested step's context is its own, not its parent's");
         assert!(program.step_role().program_step, "control: the parent's context keeps its role");
     }

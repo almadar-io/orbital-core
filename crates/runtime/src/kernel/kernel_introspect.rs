@@ -293,13 +293,13 @@ impl StepKernel {
         };
         let payload = request.payload.clone().unwrap_or(Value::Null);
         let entity = request.entity.clone();
-        let entered = session.as_deref().map(|name| step_kernel.enter_session(name));
+        let entered = step_kernel.host_turn(session.as_deref());
         // A client request's lifecycle step runs with the payload the host's request runs with (EXEC-DIST-18): the params
         // of the `route` its mount opens, which the session keeps; with none, those of the page the session opened.
         let payload = match &requested {
             Some(route) => {
                 if let Some(route) = route {
-                    step_kernel.record_route_page(route)?;
+                    entered.record_route_page(route)?;
                 }
                 let asked = crate::effects::response::EventRequest {
                     event: event.clone(),
@@ -308,7 +308,7 @@ impl StepKernel {
                     route: route.clone(),
                     ..Default::default()
                 };
-                step_kernel.request_payload(&asked, payload)
+                entered.request_payload(&asked, payload)
             }
             None => payload,
         };
@@ -410,7 +410,7 @@ impl super::guest_hosting::GuestHost for SelfHost {
         Ok(Vec::new())
     }
     fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>) -> Result<crate::resumable::DispatchOutcomes, String> {
-        self.owner()?.step_self_run(trait_name, row, event, payload, tick)
+        self.owner()?.host_turn(None).step_self_run(trait_name, row, event, payload, tick)
     }
 }
 

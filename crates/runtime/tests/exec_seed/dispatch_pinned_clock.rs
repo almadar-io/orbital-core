@@ -162,7 +162,7 @@ fn a_listener_guard_reads_the_signed_in_viewer() {
     let guard = serde_json::json!(["=", "@user.role", "admin"]);
     let kernel = kernel_over(Some(PINNED), schema_with(Some(guard)));
     crate::support::identity::enable(&kernel, &["role"]);
-    crate::support::identity::sign_in(&kernel, "u1", serde_json::json!({ "role": "admin" }));
+    crate::support::identity::sign_in(&kernel.program_turn(), "u1", serde_json::json!({ "role": "admin" }));
     assert!(heard(&go(&kernel)), "@user.role in the guard is the signed-in viewer's");
 }
 
@@ -171,6 +171,6 @@ fn control_a_listener_guard_blocks_a_viewer_of_another_role() {
     let guard = serde_json::json!(["=", "@user.role", "admin"]);
     let kernel = kernel_over(Some(PINNED), schema_with(Some(guard)));
     crate::support::identity::enable(&kernel, &["role"]);
-    crate::support::identity::sign_in(&kernel, "u2", serde_json::json!({ "role": "member" }));
+    crate::support::identity::sign_in(&kernel.program_turn(), "u2", serde_json::json!({ "role": "member" }));
     assert!(!heard(&go(&kernel)));
 }

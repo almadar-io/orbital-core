@@ -640,8 +640,9 @@ pub fn replay_dispatch(
     event: &str,
     payload: Value,
 ) -> Result<DispatchOutcomes, String> {
+    let turn = kernel.host_turn(None);
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
-    let dispatched = kernel
+    let dispatched = turn
         .start_dispatch(trait_name, None, event, payload, None, None)
         .and_then(|progress| drive_blocking(kernel, progress, &answer))
         .map_err(|e| e.to_string())?;
@@ -665,7 +666,7 @@ pub fn replay_dispatch(
                 }
             };
             let Some((event, payload, failed)) = routed else { continue };
-            let delivered = kernel.dispatch_route(&site, &key, event, payload, failed, &answer);
+            let delivered = turn.dispatch_route(&site, &key, event, payload, failed, &answer);
             if let Ok(hops) = &delivered.result {
                 asks.extend(host_asks(hops));
             }
@@ -678,7 +679,7 @@ pub fn replay_dispatch(
         }
         for (ask, outcome) in answered {
             let (Some((event, payload)), Some(completion)) = (route(&ask, &outcome), ask.completion.as_ref()) else { continue };
-            let hops = kernel
+            let hops = turn
                 .start_dispatch(&completion.trait_name, completion.entity_id.as_deref(), &event, payload.clone(), None, None)
                 .and_then(|progress| drive_blocking(kernel, progress, &answer));
             if let Ok(hops) = &hops {
@@ -825,6 +826,7 @@ fn play_step(
         _ => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in")),
     };
     let in_session = session.is_some();
+    let turn = kernel.host_turn(None);
     let identity = match &step["identity"] {
         serde_json::Value::Null => None,
         user @ serde_json::Value::Object(_) => Some(to_value(user)?),
@@ -880,10 +882,10 @@ fn play_step(
         }
     };
     if step["from"].is_string() || seed.is_some() {
-        let snapshot = seeded_snapshot(kernel.snapshot_trait(trait_name, None), step["from"].as_str(), seed)?;
-        kernel.restore_trait(trait_name, None, snapshot);
+        let snapshot = seeded_snapshot(turn.snapshot_trait(trait_name, None), step["from"].as_str(), seed)?;
+        turn.restore_trait(trait_name, None, snapshot);
         if step["from"].is_string() {
-            kernel.seeded_past_lifecycle(trait_name);
+            turn.seeded_past_lifecycle(trait_name);
         }
     }
     clock.pin(now);
@@ -892,7 +894,7 @@ fn play_step(
         p => to_value(p)?,
     };
     let viewing = identity
-        .map(|user| kernel.hold_replay_identity(user))
+        .map(|user| turn.hold_replay_identity(user))
         .transpose()
         .map_err(|e| format!("step {i}: {e}"))?;
     credentials.hold(held);
@@ -913,7 +915,7 @@ fn play_step(
     let outcomes = match outcomes {
         Ok(outcomes) => outcomes,
         Err(refusal) => {
-            let snapshot = kernel.snapshot_trait(trait_name, None);
+            let snapshot = turn.snapshot_trait(trait_name, None);
             let orbital = kernel
                 .orbital_of_trait(trait_name)
                 .ok_or_else(|| format!("step {i}: the trait \"{trait_name}\" belongs to no orbital"))?;
@@ -935,7 +937,7 @@ fn play_step(
             });
             return Ok(StepResult {
                 outcomes: std::mem::take(partial),
-                states: if keep_states { every_state(kernel) } else { BTreeMap::new() },
+                states: if keep_states { every_state(&turn) } else { BTreeMap::new() },
                 entities: serde_json::Map::new(),
                 entity_after: serde_json::to_value(snapshot.entity).unwrap_or(serde_json::Value::Null),
                 pending_asks: kernel.pending_asks_since(asks_mark),
@@ -945,7 +947,7 @@ fn play_step(
     if !unused.is_empty() {
         return Err(format!("step {i}: no ask took {}", unused.join(", ")));
     }
-    let entity_after = serde_json::to_value(kernel.snapshot_trait(trait_name, None).entity)
+    let entity_after = serde_json::to_value(turn.snapshot_trait(trait_name, None).entity)
         .unwrap_or(serde_json::Value::Null);
     let entities: serde_json::Map<String, serde_json::Value> = outcomes
         .iter()
@@ -953,7 +955,7 @@ fn play_step(
         .map(|(t, _)| {
             // A program-wide trait's frame is the program session's, whichever session the step ran in.
             let _program = (in_session && kernel.program_wide(t)).then(|| kernel.enter_program_session());
-            let row = kernel.snapshot_trait(t, None).entity;
+            let row = turn.snapshot_trait(t, None).entity;
             (
                 t.to_string(),
                 serde_json::to_value(&row).unwrap_or(serde_json::Value::Null),
@@ -975,7 +977,7 @@ fn play_step(
         return Err(format!("step {i}: {}", cut.message()));
     }
     let outcomes = std::mem::take(partial);
-    let states = if keep_states { every_state(kernel) } else { BTreeMap::new() };
+    let states = if keep_states { every_state(&turn) } else { BTreeMap::new() };
     let pending_asks = kernel.pending_asks_since(asks_mark);
     Ok(StepResult {
         outcomes,
@@ -987,7 +989,7 @@ fn play_step(
 }
 
 /// The state of every trait, as a step's `states` reports it.
-fn every_state(kernel: &RuntimeKernel) -> BTreeMap<String, String> {
+fn every_state(kernel: &crate::kernel::Turn<'_>) -> BTreeMap<String, String> {
     kernel.trait_snapshot(None).into_iter().map(|(name, (state, _))| (name, state)).collect()
 }
 
@@ -1007,7 +1009,7 @@ pub fn play_steps(
     dispatch: &mut dyn FnMut(&str, &str, Value, Option<f64>) -> Result<DispatchOutcomes, String>,
 ) -> Result<StepReport, StepRefusal> {
     kernel.set_record_entity_after(true);
-    let known = kernel.trait_snapshot(None);
+    let known = kernel.host_turn(None).trait_snapshot(None);
     let mut reports = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let mut partial: Vec<StepOutcome> = Vec::new();
@@ -1043,6 +1045,7 @@ pub fn play_steps(
         }
     }
     let dispatch_modes = kernel
+        .host_turn(None)
         .trait_snapshot(None)
         .into_iter()
         .map(|(name, (_, mode))| (name, mode))

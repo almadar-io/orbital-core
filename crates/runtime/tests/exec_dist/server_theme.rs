@@ -252,11 +252,11 @@ fn a_client_reads_the_servers_bound_theme_from_the_frame_that_carries_it() {
     let set = rig.respond("SET", "tab-a", json!({ "key": "scandi-light" }));
     client.apply_server_response(&set, &HashSet::new()).unwrap();
     assert_eq!(client.kernel().host_turn(None).session_theme().as_deref(), Some("scandi-light"));
-    assert_eq!(client.kernel().resolved_theme().key, "scandi-light", "the client resolves the app theme through the mirror");
+    assert_eq!(client.kernel().host_turn(None).resolved_theme().key, "scandi-light", "the client resolves the app theme through the mirror");
     let cleared = rig.respond("CLEAR", "tab-a", json!({}));
     client.apply_server_response(&cleared, &HashSet::new()).unwrap();
     assert_eq!(client.kernel().host_turn(None).session_theme(), None);
-    assert_eq!(client.kernel().resolved_theme().key, "gazette-light");
+    assert_eq!(client.kernel().host_turn(None).resolved_theme().key, "gazette-light");
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn a_client_trait_binds_the_theme_on_its_own_kernel_with_no_server_leg() {
     let dispatch = client.host_turn(None).dispatch_with_server_leg("Main", "Picker", None, "SET", payload, Some("c1")).unwrap();
     assert!(dispatch.server_legs.is_empty(), "runsOn any: the client runs it: {:?}", dispatch.server_legs);
     assert_eq!(client.host_turn(None).session_theme().as_deref(), Some("ink-wash-dark"));
-    assert_eq!(client.resolved_theme().key, "ink-wash-dark");
+    assert_eq!(client.host_turn(None).resolved_theme().key, "ink-wash-dark");
     let refused: Value = from_json_value(&json!({ "key": "neon-dark" })).unwrap();
     client.host_turn(None).dispatch_with_server_leg("Main", "Picker", None, "SET", refused, Some("c1")).unwrap();
     assert_eq!(client.host_turn(None).session_theme().as_deref(), Some("ink-wash-dark"), "an undeclared key is refused on the client too");

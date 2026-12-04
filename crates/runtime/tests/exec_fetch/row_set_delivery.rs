@@ -77,7 +77,7 @@ fn seeded(kernel_env: RuntimeEnvironment, schema: OrbitalSchema) -> (RuntimeKern
     );
     k.register_schema(schema).unwrap();
     identity::enable(&k, &[]);
-    identity::sign_in(&k, "u1", json!({}));
+    identity::sign_in(&k.program_turn(), "u1", json!({}));
     // Seeded AFTER registering: the cache keys its store by the entity's bound collection.
     for row in [
         json!({ "id": "t1", "status": "open", "score": 3, "owner": "u1" }),
@@ -375,7 +375,7 @@ fn host_requests_with(
         .register_schema(schema(extra_fetch, "persistent"))
         .unwrap();
     identity::enable(&host_kernel, &[]);
-    identity::sign_in(&host_kernel, "u1", json!({}));
+    identity::sign_in(&host_kernel.program_turn(), "u1", json!({}));
     if let Some(capabilities) = capabilities {
         host_kernel.set_query_capabilities("Ticket", capabilities);
     }

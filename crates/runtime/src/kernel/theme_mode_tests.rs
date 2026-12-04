@@ -40,7 +40,7 @@ fn schema_with_theme(theme_key: &str) -> OrbitalSchema {
 #[test]
 fn theme_key_suffix_selects_mode() {
     let kernel = kernel_with(schema_with_theme("clay-dark"));
-    let resolved = kernel.resolved_theme();
+    let resolved = kernel.program_turn().resolved_theme();
     assert_eq!(
         resolved.key, "clay-dark",
         "an unset toggle must honor the declared key's own -dark suffix, not force Light"
@@ -54,7 +54,7 @@ fn theme_key_suffix_selects_mode() {
 fn explicit_theme_mode_overrides_key_suffix() {
     let kernel = kernel_with(schema_with_theme("clay-dark"));
     kernel.set_theme_mode(ThemeMode::Light);
-    let resolved = kernel.resolved_theme();
+    let resolved = kernel.program_turn().resolved_theme();
     assert_eq!(resolved.key, "clay-light");
     assert_eq!(resolved.mode, ThemeMode::Light);
 }

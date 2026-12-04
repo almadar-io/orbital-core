@@ -50,10 +50,6 @@ pub(super) fn table_key(session: Option<&str>) -> Option<SessionKey> {
 }
 
 impl RuntimeKernel {
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn session_key(&self) -> Option<SessionKey> {
-        self.turn_here().session_key()
-    }
 
 }
 
@@ -1134,7 +1130,7 @@ mod session_end_tests {
 
     fn hold_view(kernel: &RuntimeKernel, session: &str) {
         let _session = kernel.enter_session(session);
-        kernel.create_instance("View", RUNTIME_SINGLETON, 0).expect("the instance is made");
+        kernel.host_turn(Some(session)).create_instance("View", RUNTIME_SINGLETON, 0).expect("the instance is made");
     }
 
     fn views_in(kernel: &RuntimeKernel, session: &str) -> Option<usize> {

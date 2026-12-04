@@ -47,16 +47,6 @@ impl RuntimeKernel {
         }
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn session_theme_key(&self) -> Option<String> {
-        self.turn_here().session_theme_key()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
-        self.turn_here().session_resolved_theme()
-    }
-
 }
 
 impl crate::kernel::Turn<'_> {

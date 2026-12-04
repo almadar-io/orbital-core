@@ -861,7 +861,7 @@ impl ClientPort {
     /// Tell the host to keep the session's identity and locale when they changed since it was last told.
     fn keep(&self) {
         let identity = self.kernel.embedded.session_identity_frame();
-        let locale = self.kernel.embedded.kernel().session_locale().map(|code| code.to_string());
+        let locale = self.kernel.embedded.kernel().host_turn(None).session_locale().map(|code| code.to_string());
         let mut state = self.state.lock();
         if let Some(identity) = identity {
             if state.kept.identity.as_ref() != Some(&identity) {

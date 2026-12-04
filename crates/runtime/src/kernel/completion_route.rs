@@ -82,33 +82,6 @@ impl RuntimeKernel {
         self.session_lives.ask_calls.closed_count()
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn begin_route(&self, site: &CallSite, event: String, payload: Value, failed: bool) -> RouteRun {
-        self.turn_here().begin_route(site, event, payload, failed)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.turn_here().start_route(site, route)
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn route_parked(&self, site: &CallSite, route: &mut RouteRun) {
-        self.turn_here().route_parked(site, route)
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn route_resumed(&self, site: &CallSite, route: &mut RouteRun) {
-        self.turn_here().route_resumed(site, route)
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(crate) fn finish_route(&self, site: &CallSite, key: &str, route: &mut RouteRun, result: Result<DispatchOutcomes, DispatchError>) -> RouteEnd {
-        self.turn_here().finish_route(site, key, route, result)
-    }
-
     fn to_failure_route(route: &mut RouteRun, key: &str, failure: String, error: String, kind: FailureKind) {
         let mut fields = ValueMap::default();
         fields.insert("error".into(), Value::string(error));

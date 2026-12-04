@@ -122,11 +122,6 @@ impl RuntimeKernel {
         self.turn_here().reset_state(trait_name, entity_id)
     }
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn current_state_name(&self, trait_name: &str, entity_id: Option<&str>) -> String {
-        self.turn_here().current_state_name(trait_name, entity_id)
-    }
-
     /// Get the initial state for a trait.
     pub fn get_initial_state(&self, trait_name: &str) -> Option<String> {
         let schemas = self.registry.schemas.read();

@@ -88,12 +88,12 @@ fn a_session_instance_key_holds_no_session_separator() {
     let kernel = kernel_with_program();
     {
         let _ana = kernel.enter_session("ana");
-        kernel.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
+        kernel.host_turn(Some("ana")).create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
         let id = held_id(&kernel);
         assert!(!id.contains(SESSION_SEPARATOR), "the session is part of the instance's key: {id:?}");
         assert_eq!(id, RUNTIME_SINGLETON);
     }
-    kernel.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the program's instance is made");
+    kernel.program_turn().create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the program's instance is made");
     assert_eq!(held_id(&kernel), RUNTIME_SINGLETON, "control: the program's instance is keyed by its row too");
     assert_eq!(kernel.records.state_count(), 2, "control: the two sessions' instances are two instances");
 }
@@ -101,12 +101,12 @@ fn a_session_instance_key_holds_no_session_separator() {
 #[test]
 fn a_fork_holds_its_own_records_and_none_of_the_templates_instances() {
     let template = kernel_with_program();
-    template.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
+    template.program_turn().create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
     assert_eq!(template.records.state_count(), 1, "control: the template holds an instance");
     let fork = fork_of(&template);
     assert_eq!(fork.records.state_count(), 0, "the fork starts with the template's instances");
     assert!(fork.host_turn(None).get_state("NoteView", None).is_none());
-    fork.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the fork's instance is made");
+    fork.program_turn().create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the fork's instance is made");
     assert_eq!(template.records.state_count(), 1, "the fork's instance went into the template's records");
 }
 

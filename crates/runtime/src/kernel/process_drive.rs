@@ -207,7 +207,7 @@ impl RuntimeKernel {
 
     /// A host's answer's route run as its owner's message (P-058 L3), its asks answered in `scope`.
     pub(crate) fn drive_route(&self, runner: &Arc<dyn OwnerRunner>, scope: Box<dyn AskScope>, end: RouteReply) {
-        let started = self.start_route(&end.site, &end.route);
+        let started = self.turn(Arc::clone(&end.context)).start_route(&end.site, &end.route);
         let held = self.held(runner, ReplyTo::Completion(Box::new(end)), scope, None);
         match started {
             Err(error) => self.end_held(runner, held, Err(error)),
@@ -251,7 +251,7 @@ impl RuntimeKernel {
         };
         held.scope.enter_thread();
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
-            self.route_resumed(&end.site, &mut end.route);
+            self.turn(Arc::clone(&end.context)).route_resumed(&end.site, &mut end.route);
         }
         let replies = match asked.map(|asked| asked.replies) {
             None => Vec::new(),
@@ -300,7 +300,7 @@ impl RuntimeKernel {
             return self.answer_held_here(runner, held, continuation, &requests);
         }
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
-            self.route_parked(&end.site, &mut end.route);
+            self.turn(Arc::clone(&end.context)).route_parked(&end.site, &mut end.route);
         }
         held.scope.leave_thread();
         let what = held.what();
@@ -314,7 +314,7 @@ impl RuntimeKernel {
         if let Err((mut turn, requests)) = parked {
             let Some(mut held) = turn.held.take() else { return };
             if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
-                self.route_resumed(&end.site, &mut end.route);
+                self.turn(Arc::clone(&end.context)).route_resumed(&end.site, &mut end.route);
             }
             held.scope.enter_thread();
             self.answer_held_here(runner, held, turn.continuation, &requests);
@@ -343,7 +343,7 @@ impl RuntimeKernel {
 
     fn yield_held(&self, runner: &Arc<dyn OwnerRunner>, mut held: Held, continuation: DispatchContinuation, parked: bool) {
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
-            self.route_parked(&end.site, &mut end.route);
+            self.turn(Arc::clone(&end.context)).route_parked(&end.site, &mut end.route);
         }
         held.scope.leave_thread();
         let (what, frame) = (held.what(), held.frame());
@@ -366,14 +366,14 @@ impl RuntimeKernel {
     /// route starts and is driven on, or the route has ended and is reported; any other cascade's reply hears now.
     pub(crate) fn end_held(&self, runner: &Arc<dyn OwnerRunner>, mut held: Held, result: Result<DispatchOutcomes, DispatchError>) {
         match held.reply.take() {
-            Some(ReplyTo::Completion(mut end)) => match self.finish_route(&end.site, &end.key, &mut end.route, result) {
+            Some(ReplyTo::Completion(mut end)) => match self.turn(Arc::clone(&end.context)).finish_route(&end.site, &end.key, &mut end.route, result) {
                 RouteEnd::Done(result) => {
                     runner.report(&end.site, &end.route.event, &end.route.payload, end.client_id.as_deref(), result);
                     drop(held);
                     drop(end);
                 }
                 RouteEnd::Again => {
-                    let started = self.start_route(&end.site, &end.route);
+                    let started = self.turn(Arc::clone(&end.context)).start_route(&end.site, &end.route);
                     held.reply = Some(ReplyTo::Completion(end));
                     match started {
                         Err(error) => self.end_held(runner, held, Err(error)),

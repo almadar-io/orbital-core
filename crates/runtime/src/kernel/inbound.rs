@@ -48,7 +48,7 @@ impl RuntimeKernel {
         raw_body: &str,
         credential: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
+        self.program_turn().start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
     }
 
     /// [`Self::start_inbound`] run straight through, for a blocking host: the delivery's whole answer.
@@ -68,7 +68,7 @@ impl RuntimeKernel {
             Err(failed) => return failed,
         };
         let payload = inbound_payload(&route, headers, raw_body, credential.as_deref());
-        match self.dispatch_program(&route.trait_name, &route.event, payload) {
+        match self.program_turn().dispatch_program(&route.trait_name, &route.event, payload) {
             Ok(outcomes) => Self::inbound_answer(&route, &outcomes),
             Err(error) => dispatch_failed(&error.to_string()),
         }

@@ -4,7 +4,7 @@ use super::*;
 use orbital_core_eval::evaluator::context::StepFacts;
 use orbital_core_eval::state_machine::core::StateMachineCore;
 
-impl RuntimeKernel {
+impl crate::kernel::Turn<'_> {
     /// The one place a trait instance of row `row` is created: held in the record of the process that owns the row at its
     /// initial state, and, when `row` is an open store frame's key, held by that frame's record so the frame's exit drops
     /// it (EXEC-STORE-4). The instance, made or already there, is a copy.
@@ -36,12 +36,9 @@ impl RuntimeKernel {
         }
         Ok(applied)
     }
+}
 
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
-        self.turn_here().write_states(trait_name, row, f)
-    }
-
+impl RuntimeKernel {
     /// What evaluating `trait_name`'s guards and transitions needs, held apart from the states: the step evaluates with
     /// no lock on them, so owners stepping other instances evaluate at once, and `commit_transition` writes the state
     /// chosen (P-057).

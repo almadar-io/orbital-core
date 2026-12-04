@@ -759,7 +759,7 @@ mod agent_ports {
         );
         kernel.register_schema(schema).unwrap();
         crate::support::identity::enable(&kernel, &[]);
-        crate::support::identity::sign_in(&kernel, user["id"].as_str().unwrap(), json!({}));
+        crate::support::identity::sign_in(&kernel.program_turn(), user["id"].as_str().unwrap(), json!({}));
         kernel.host_turn(None).dispatch("Reader", None, "GO", Value::Null).unwrap();
         let entity = serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Reader", None).entity).unwrap();
         norm(entity["got"].clone())

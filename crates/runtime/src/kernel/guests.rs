@@ -456,6 +456,7 @@ pub(crate) fn run_session(
         }
         let progress = session
             .kernel
+            .host_turn(None)
             .start_dispatch(trait_name, row, event, payload.clone(), None, None)
             .map_err(|e| io(format!("program/dispatch: {e}")))?;
         let ran = crate::resumable::drive_concurrent(&session.kernel, progress, answer)
@@ -693,7 +694,7 @@ fn guest_event_request(
 /// Admit `request` into its session as a host admits one (EXEC-DIST-19): a mount sets the session up or revives it and is
 /// recorded in the mount ledger; any other request to a session this guest never set up, or that ended, is refused
 /// `SESSION_ENDED`, its reason also given as data.
-fn admit_guest_request(guest: &RuntimeKernel, request: &crate::effects::response::EventRequest) -> Result<impl Sized, AgentPortFailure> {
+fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects::response::EventRequest) -> Result<impl Sized, AgentPortFailure> {
     let admitted = guest
         .admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), false)
         .map_err(|refused| AgentPortFailure {
@@ -715,7 +716,7 @@ fn admit_guest_request(guest: &RuntimeKernel, request: &crate::effects::response
 /// Run an admitted request in its session as a host runs it: with the payload the host's request runs with
 /// (`request_payload`, EXEC-DIST-18), a mount through the route mount, anything else to its target.
 fn run_guest_request(
-    guest: &RuntimeKernel,
+    guest: &crate::kernel::Turn<'_>,
     request: &crate::effects::response::EventRequest,
     payload: Value,
 ) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
@@ -774,16 +775,15 @@ fn dispatch_served(
     for kernel in guest.program_kernels() {
         kernel.take_key_refusal();
     }
-    let _viewer = viewer.map(|name| guest.enter_session(name));
-    let program = Arc::clone(guest);
+    let turn = guest.host_turn(viewer);
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
-        Box::new(move |_| program.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+        Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
     let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, None, start).naming(trait_name, event);
     if let Some(row) = row {
         dispatch = dispatch.addressed_to(trait_name, row);
     }
-    let ran = match guest.send_guest_dispatch(dispatch, false) {
+    let ran = match turn.send_guest_dispatch(dispatch, false) {
         Ok(reply) => guest.await_served_entry(reply),
         Err(_) => Err(super::KernelError::Internal("a served guest's dispatch was answered back to run in place".to_string()).into()),
     };
@@ -1063,7 +1063,7 @@ fn json_value(json: serde_json::Value) -> Value {
 }
 
 /// Every trait of a client-role guest's kernel and the state it is in now.
-fn client_states(kernel: &RuntimeKernel) -> Value {
+fn client_states(kernel: &crate::kernel::Turn<'_>) -> Value {
     let mut names: Vec<String> = kernel.registry.trait_definitions.read().keys().cloned().collect();
     names.sort();
     Value::object(
@@ -1339,7 +1339,7 @@ struct RoutedPage {
 
 /// The page `route` resolves to in `guest` (`page_circuit`: the `[initial]` or first route page for none).
 fn routed_mounts(
-    guest: &RuntimeKernel,
+    guest: &crate::kernel::Turn<'_>,
     route: Option<&str>,
     op: &str,
 ) -> Result<RoutedPage, AgentPortFailure> {
@@ -1364,7 +1364,7 @@ fn routed_mounts(
 
 /// Mount `seeds` in `guest` as the route mount of `route` (EXEC-SEED-7: its `$MOUNT` listeners run first) and collect what moved.
 fn mount_seeds(
-    guest: &RuntimeKernel,
+    guest: &crate::kernel::Turn<'_>,
     host: Option<&dyn super::guest_hosting::GuestHost>,
     route: Option<&str>,
     seeds: &[MountSeed],
@@ -1730,8 +1730,9 @@ impl RuntimeKernel {
                     _ => return Err(failure(format!("program/dispatch: a client-role guest's address is `Trait.EVENT`, not '{}'", address.as_str()))),
                 };
                 let orbital = embedded.owning_orbital(&trait_name).map_err(|e| failure(format!("program/dispatch: {e}")))?;
-                let seed_row = kernel.snapshot_trait(&trait_name, None).entity;
+                let seed_row = kernel.host_turn(None).snapshot_trait(&trait_name, None).entity;
                 let dispatch = kernel
+                    .host_turn(None)
                     .dispatch_with_server_leg(&orbital, &trait_name, None, &event, payload, Some(embedded.client_id()))
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?;
                 let ran = dispatch.outcomes.clone();
@@ -1748,10 +1749,10 @@ impl RuntimeKernel {
             _ => return Err(failure("program/dispatch: a client-role guest's address is `Trait.EVENT`, or \"\" for a mount")),
         };
         if let Value::Object(fields) = &mut answer {
-            fields.insert("states".into(), client_states(kernel));
+            fields.insert("states".into(), client_states(&kernel.host_turn(None)));
             fields.insert("legs".into(), Value::array(legs));
             fields.insert("awaiting".into(), Value::array(awaiting));
-            fields.insert("awaitingInit".into(), kernel.awaiting_init_value());
+            fields.insert("awaitingInit".into(), kernel.host_turn(None).awaiting_init_value());
         }
         Ok(answer)
     }
@@ -2115,13 +2116,13 @@ impl crate::kernel::Turn<'_> {
                     .map_err(|e| guest_refusal(e.kind, e.message))?;
                 arenas.push((id, handle));
             }
-            let mut seeds = guest.boot_mounts(ProtocolSide::Server);
+            let mut seeds = guest.program_turn().boot_mounts(ProtocolSide::Server);
             let RoutedPage {
                 route: resolved,
                 mounts: routed,
                 embedded,
                 access,
-            } = routed_mounts(&guest, route.as_deref(), "program/open")?;
+            } = routed_mounts(&guest.host_turn(None), route.as_deref(), "program/open")?;
             let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
             if !split {
                 for seed in routed {
@@ -2136,7 +2137,7 @@ impl crate::kernel::Turn<'_> {
             };
             let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let outcomes = if mount {
-                mount_seeds(&guest, host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
+                mount_seeds(&guest.host_turn(None), host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
             } else {
                 Vec::new()
             };
@@ -2307,7 +2308,7 @@ impl crate::kernel::Turn<'_> {
             Some(_) => return Err(invalid("program/open: `drawSeed` is non-empty text".to_string())),
         }
         let mut seeds = embedded.boot_mounts(ProtocolSide::Client);
-        let RoutedPage { route: resolved, mounts: routed, embedded: embeds, access } = routed_mounts(&kernel, route.as_deref(), "program/open")?;
+        let RoutedPage { route: resolved, mounts: routed, embedded: embeds, access } = routed_mounts(&kernel.host_turn(None), route.as_deref(), "program/open")?;
         let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
         for seed in routed {
             if !seeds.iter().any(|held| held.r#trait == seed.r#trait) {
@@ -2371,7 +2372,7 @@ impl crate::kernel::Turn<'_> {
                 })
                 .collect::<Vec<_>>();
             fields.insert("role".into(), Value::string("client"));
-            fields.insert("states".into(), client_states(&kernel));
+            fields.insert("states".into(), client_states(&kernel.host_turn(None)));
             fields.insert("seeds".into(), Value::array(seeds));
             fields.insert("route".into(), resolved.map_or(Value::Null, Value::string));
             fields.insert("framesProtocol".into(), Value::Int(i64::from(crate::kernel::FRAMES_PROTOCOL_LOG)));
@@ -2482,7 +2483,7 @@ impl crate::kernel::Turn<'_> {
             mounts: routed,
             embedded,
             access,
-        } = routed_mounts(guest, Some(route.as_str()), "program/navigate")?;
+        } = routed_mounts(&guest.host_turn(None), Some(route.as_str()), "program/navigate")?;
         if matches!(
             access,
             super::page_circuit::PageAccessVerdict::Denied { .. }
@@ -2514,7 +2515,7 @@ impl crate::kernel::Turn<'_> {
         };
         let _stamp = self.stamp_guest(guest, session.host.is_some());
         let outcomes = if mount {
-            mount_seeds(guest, session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
+            mount_seeds(&guest.host_turn(None), session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
         } else {
             Vec::new()
         };
@@ -2877,8 +2878,24 @@ impl crate::kernel::Turn<'_> {
                     errors: refused.errors,
                 });
         }
-        if let Some(leg) = &leg {
-            return serve_leg(session, &payload, leg);
+        // An unkeyed leg is guest work the opener's turn parks on (EXEC-CONC-2): the guest's own waits (a mount
+        // lineage, a child's reply) run where the host answers the ask, never on the opener's scheduler thread.
+        if let Some(leg) = leg {
+            let (session, payload) = (session.clone(), payload.clone());
+            let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
+                serve_leg(&session, &payload, &leg).map_err(|refused| crate::effects::executor::SubstrateFailure {
+                    message: refused.error,
+                    errors: refused.errors,
+                })
+            }));
+            return self
+                .step_io()
+                .guest_work_at("program/dispatch", work, args.to_vec(), None, None)
+                .map(|answer| answer.unwrap_or(Value::Null))
+                .map_err(|refused| AgentPortFailure {
+                    error: refused.message,
+                    errors: refused.errors,
+                });
         }
         let cost = match args.get(2) {
             Some(Value::Object(options)) => match options.get("cost") {
@@ -2896,8 +2913,9 @@ impl crate::kernel::Turn<'_> {
             }
             _ => None,
         };
+        let admitting = guest.host_turn(None);
         let _admitted = match &request {
-            Some(request) => Some(admit_guest_request(guest, request)?),
+            Some(request) => Some(admit_guest_request(&admitting, request)?),
             None => None,
         };
         if let (GuestAsk::End, Some(client)) = (&asked, viewer.as_deref()) {
@@ -2906,10 +2924,10 @@ impl crate::kernel::Turn<'_> {
             }
             guest.free_session(client);
         }
-        let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
+        let turn = guest.host_turn(viewer.as_deref());
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         if let Some(request) = &request {
-            outcomes.extend(run_guest_request(guest, request, payload.clone())?);
+            outcomes.extend(run_guest_request(&turn, request, payload.clone())?);
         }
         for trait_name in targets.iter().filter(|_| matches!(asked, GuestAsk::Dispatch)) {
             let ran = match &session.host {
@@ -2920,7 +2938,7 @@ impl crate::kernel::Turn<'_> {
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
                 None => {
                     guest.take_key_refusal();
-                    guest.host_turn(None).dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
+                    turn.dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
                         error: format!("program/dispatch: {e}"),
                         errors: guest.take_key_refusal().into_iter().collect(),
                     })?

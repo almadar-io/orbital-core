@@ -269,7 +269,7 @@ fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || {
             let _viewer = kernel.enter_session("doomed");
-            (0..200).map(|_| kernel.dispatch("View", None, "HIT", payload(json!({}))).map(|_| ()).map_err(|e| e.to_string())).collect::<Vec<_>>()
+            (0..200).map(|_| kernel.host_turn(Some("doomed")).dispatch("View", None, "HIT", payload(json!({}))).map(|_| ()).map_err(|e| e.to_string())).collect::<Vec<_>>()
         })
     };
     let held = schedule.await_parked(1);

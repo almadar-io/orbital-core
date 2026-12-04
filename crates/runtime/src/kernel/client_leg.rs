@@ -47,24 +47,6 @@ impl RuntimeKernel {
         self.turn_here().announce_with_server_leg(route, crumb, client_id)
     }
 
-    /// The server-backed traits of the client's mount still awaiting their lifecycle event, as the
-    /// `_awaitingInit` a leg carries: a client-only trait's INIT never posts, so the host would hold its
-    /// deliveries forever (twin of `withMountedSet`, `almadar-runtime/src/evaluation/client-role.ts`).
-    pub fn awaiting_init_value(&self) -> Value {
-        let defs = self.registry.trait_definitions.read();
-        let mut names: Vec<String> = self
-            .mount_awaiting()
-            .into_iter()
-            .filter(|name| {
-                defs.get(name.as_str()).is_none_or(|def| {
-                    !matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
-                })
-            })
-            .collect();
-        names.sort();
-        Value::Array(names.into_iter().map(Value::string).collect())
-    }
-
     /// The legs posted, since the process started, only because the host owns the state of the trait they reach: the
     /// browser's own run predicted they needed no server (G-CROSS-862, G-CROSS-851).
     pub fn owner_decided_legs(&self) -> usize {
@@ -551,6 +533,24 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// The server-backed traits of the client's mount still awaiting their lifecycle event, as the
+    /// `_awaitingInit` a leg carries: a client-only trait's INIT never posts, so the host would hold its
+    /// deliveries forever (twin of `withMountedSet`, `almadar-runtime/src/evaluation/client-role.ts`).
+    pub fn awaiting_init_value(&self) -> Value {
+        let defs = self.registry.trait_definitions.read();
+        let mut names: Vec<String> = self
+            .mount_awaiting()
+            .into_iter()
+            .filter(|name| {
+                defs.get(name.as_str()).is_none_or(|def| {
+                    !matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
+                })
+            })
+            .collect();
+        names.sort();
+        Value::Array(names.into_iter().map(Value::string).collect())
+    }
+
     /// Dispatch through the SEED trait's declared [`DispatchMode`], collecting
     /// whatever server-only effects (`persist`/`fetch`/`call-service`) the
     /// `EffectExecutor` delegated instead of executing — the `RuntimeEnvironment::

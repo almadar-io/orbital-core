@@ -873,7 +873,7 @@ impl EmbeddedKernel {
                         // Every seed has run by now: what the host must still hold is what is left.
                         leg.payload = Some(with_awaiting_init(
                             leg.payload.take().unwrap_or(Value::Null),
-                            self.kernel.awaiting_init_value(),
+                            self.kernel.host_turn(None).awaiting_init_value(),
                         ));
                         leg
                     },
@@ -1453,7 +1453,7 @@ impl EmbeddedKernel {
                 serde_json::Value::String(self.get_state(trait_name, None)),
             );
         }
-        let theme = self.kernel.resolved_theme();
+        let theme = self.kernel.host_turn(None).resolved_theme();
         let canvas_theme = crate::canvas_theme::canvas_theme(&theme.tokens);
         let motion = crate::motion::resolve_motion(&theme.tokens);
         SnapshotWire {

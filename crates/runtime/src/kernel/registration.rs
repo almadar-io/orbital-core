@@ -14,11 +14,6 @@ impl RuntimeKernel {
     }
 
     #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
-    pub(super) fn mount_awaiting(&self) -> Vec<String> {
-        self.turn_here().mount_awaiting()
-    }
-
-    #[deprecated(note = "P-058 2b: name the turn (program_turn / host_turn(Some))")]
     pub fn seeded_past_lifecycle(&self, trait_name: &str) {
         self.turn_here().seeded_past_lifecycle(trait_name)
     }

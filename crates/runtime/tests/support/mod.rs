@@ -138,11 +138,11 @@ pub mod identity {
             .expect("the sign-in program registers");
     }
 
-    /// Sign the session this thread is in as `subject`, its claims carrying the identity row's fields.
-    pub fn sign_in(kernel: &RuntimeKernel, subject: &str, claims: Json) {
+    /// Sign the session `turn` steps in as `subject`, its claims carrying the identity row's fields.
+    pub fn sign_in(turn: &orbital_core_runtime::kernel::Turn<'_>, subject: &str, claims: Json) {
         let payload: Value =
             from_json_value(&json!({ "token": token(subject, claims) })).expect("payload");
-        kernel
+        turn
             .dispatch(SIGNER, None, "SIGN_IN", payload)
             .expect("the sign-in dispatches");
     }
@@ -150,7 +150,7 @@ pub mod identity {
     /// [`sign_in`] in the session `client`.
     pub fn sign_in_as(kernel: &RuntimeKernel, client: &str, subject: &str, claims: Json) {
         let _session = kernel.enter_session(client);
-        sign_in(kernel, subject, claims);
+        sign_in(&kernel.host_turn(Some(client)), subject, claims);
     }
 
     /// Sign the client session `client` of an embedded server in as `subject`, once a mount set the session up; the

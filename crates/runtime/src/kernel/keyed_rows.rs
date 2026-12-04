@@ -620,7 +620,7 @@ mod session_end_tests {
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
 
-    fn defer_in_thread_session(kernel: &RuntimeKernel, key: &str) {
+    fn defer_in_thread_session(kernel: &crate::kernel::Turn<'_>, key: &str) {
         let ask = DeferredAsk {
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
@@ -632,8 +632,7 @@ mod session_end_tests {
     }
 
     fn defer_in(kernel: &RuntimeKernel, session: &str, key: &str) {
-        let _session = kernel.enter_session(session);
-        defer_in_thread_session(kernel, key);
+        defer_in_thread_session(&kernel.host_turn(Some(session)), key);
     }
 
     #[test]
@@ -658,8 +657,8 @@ mod session_end_tests {
     fn a_scratch_sessions_open_keyed_asks_go_with_its_guard() {
         let kernel = kernel();
         {
-            let _scratch = kernel.enter_scratch_session();
-            defer_in_thread_session(&kernel, "k1");
+            let scratch = kernel.enter_scratch_session();
+            defer_in_thread_session(&kernel.host_turn(scratch.scratch_id()), "k1");
             assert_eq!(kernel.pending_asks().len(), 1, "control: the scratch session deferred its ask");
         }
         assert!(kernel.pending_asks().is_empty(), "a dropped scratch session's keyed ask is still pending");
@@ -783,21 +782,21 @@ mod session_end_tests {
         assert!(kernel.records.holds(other.key_ref()));
     }
 
-    fn made(kernel: &RuntimeKernel, trait_name: &str, row: &str) {
-        kernel.create_instance(trait_name, row, 0).expect("the instance is made");
+    fn made(turn: &crate::kernel::Turn<'_>, trait_name: &str, row: &str) {
+        turn.create_instance(trait_name, row, 0).expect("the instance is made");
     }
 
     #[test]
     fn a_keyed_row_is_gone_unless_this_sessions_record_or_the_rows_own_holds_it() {
         let kernel = rows_kernel();
         assert!(kernel.host_turn(None).keyed_row_gone("C", "r1"), "control: nothing holds it");
-        made(&kernel, "C", "r1");
+        made(&kernel.program_turn(), "C", "r1");
         assert!(!kernel.host_turn(None).keyed_row_gone("C", "r1"), "the keyed row's own record holds it");
         assert_eq!(kernel.records.state_in(KeyRef::Row("C", "r1"), "C", "r1").map(|state| state.current_state), Some("idle".to_string()));
         {
             let turn = kernel.host_turn(Some("ana"));
             assert!(turn.keyed_row_gone("C", "r2"), "control: ana holds no r2");
-            made(&kernel, "C", "r2");
+            made(&turn, "C", "r2");
             assert!(!turn.keyed_row_gone("C", "r2"), "ana's record holds it");
         }
         let turn = kernel.host_turn(Some("ben"));

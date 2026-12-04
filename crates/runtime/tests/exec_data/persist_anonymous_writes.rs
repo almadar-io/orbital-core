@@ -153,7 +153,7 @@ fn control_a_signed_in_viewer_is_unchanged() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
     let _session = kernel.enter_session("s1");
-    identity::sign_in(&kernel, "u1", json!({}));
+    identity::sign_in(&kernel.host_turn(Some("s1")), "u1", json!({}));
     executed(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "u1") })));
     let other = step(&kernel, "ADD_Message", json!({ "data": row("m2", "u2") }));
     assert!(matches!(other.outcome, EffectOutcome::Failed), "the owner predicate still decides: {other:?}");
@@ -180,7 +180,7 @@ fn a_persist_read_of_another_viewers_row_is_refused_and_returns_no_row() {
     cache.write("Message", "m1", &v(row("m1", "u1"))).unwrap();
     let other = {
         let _session = kernel.enter_session("s2");
-        identity::sign_in(&kernel, "u2", json!({}));
+        identity::sign_in(&kernel.host_turn(Some("s2")), "u2", json!({}));
         step(&kernel, "READ_Message", json!({ "id": "m1" }))
     };
     assert!(matches!(other.outcome, EffectOutcome::Failed), "{other:?}");
@@ -188,7 +188,7 @@ fn a_persist_read_of_another_viewers_row_is_refused_and_returns_no_row() {
     assert!(other.return_value.is_none(), "no row: {other:?}");
     let owner = {
         let _session = kernel.enter_session("s1");
-        identity::sign_in(&kernel, "u1", json!({}));
+        identity::sign_in(&kernel.host_turn(Some("s1")), "u1", json!({}));
         step(&kernel, "READ_Message", json!({ "id": "m1" }))
     };
     executed(&owner);
@@ -263,7 +263,7 @@ fn control_a_signed_in_subject_whose_id_is_anonymous_is_not_the_anonymous_viewer
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache, true);
     let _session = kernel.enter_session("s1");
-    identity::sign_in(&kernel, "anonymous", json!({}));
+    identity::sign_in(&kernel.host_turn(Some("s1")), "anonymous", json!({}));
     executed(&step(&kernel, "ADD_Message", json!({ "data": row("m1", "anonymous") })));
     executed(&step(&kernel, "ADD_Note", json!({ "data": row("n1", "anonymous") })));
 }
