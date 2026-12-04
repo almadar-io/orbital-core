@@ -846,3 +846,22 @@ fn control_a_step_stamped_for_another_owner_keys_apart() {
     let other = std::thread::scope(|threads| threads.spawn(|| step_key(&port, Some(("MembersInvite", "")))).join().unwrap());
     assert_ne!(recorded, other);
 }
+
+fn fixed_random(port: &IoPort) -> AnswerNow<'_> {
+    port.answer_now(Arc::new(|request: &IoRequest| matches!(request, IoRequest::Random { .. }).then(|| IoAnswer::Random(Ok(vec![9, 9, 9, 9].into())))))
+}
+
+#[test]
+fn an_answerer_one_drive_installs_is_not_seen_by_another_threads_asks_on_the_same_port() {
+    let port = scoped_port();
+    let _installed = fixed_random(&port);
+    let elsewhere = std::thread::scope(|threads| threads.spawn(|| port.random(4)).join().unwrap());
+    assert_ne!(elsewhere, Ok(vec![9, 9, 9, 9]), "another drive's answerer answered this thread's ask");
+}
+
+#[test]
+fn control_the_installing_thread_is_answered_by_its_answerer() {
+    let port = scoped_port();
+    let _installed = fixed_random(&port);
+    assert_eq!(port.random(4), Ok(vec![9, 9, 9, 9]));
+}

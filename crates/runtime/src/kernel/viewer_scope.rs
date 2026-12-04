@@ -323,6 +323,11 @@ impl UnitStack {
         }
     }
 
+    /// The scratch the host's entry on this thread writes on `kernel`.
+    pub(in crate::kernel) fn entry_scratch(&self, kernel: u64) -> Arc<super::run_scratch::RunScratch> {
+        Arc::clone(self.entry.lock().entry((orbital_core_base::sync::current_thread(), kernel)).or_default())
+    }
+
     /// Every scratch a unit installed now or a host's entry holds on `kernel`.
     pub(in crate::kernel) fn scratches(&self, kernel: u64) -> Vec<Arc<super::run_scratch::RunScratch>> {
         let mut all: Vec<Arc<super::run_scratch::RunScratch>> = Vec::new();

@@ -80,7 +80,7 @@ pub type NowFn = dyn Fn(&IoRequest) -> Option<IoAnswer> + Send + Sync;
 
 /// Who answers: a host's closure, or the kernel itself ([`IoPort::answer_here`]) with the row check of its registry.
 #[derive(Clone)]
-pub(super) enum NowCall {
+pub(crate) enum NowCall {
     Host(Arc<NowFn>),
     Kernel(KernelRowChecks),
 }
@@ -96,6 +96,14 @@ pub(crate) struct KernelRowChecks {
 pub struct AnswerNow<'a> {
     port: &'a IoPort,
     previous: Option<NowCall>,
+    slot: NowSlot,
+}
+
+/// Where a port keeps its installed answerer: per thread for a kernel's port, so a drive's answerer answers only the asks
+/// of the thread that drives (P-058 W14); on the port itself for a port outside any kernel.
+enum NowSlot {
+    Port,
+    Thread(Arc<crate::kernel::run_scratch::RunScratch>),
 }
 
 /// Whether answering `request` cannot start a dispatch on a kernel: rows, `os`, the clock, randomness, secrets and plain
@@ -121,7 +129,8 @@ fn cannot_enter_a_kernel(request: &IoRequest) -> bool {
 
 impl Drop for AnswerNow<'_> {
     fn drop(&mut self) {
-        *self.port.now.lock() = self.previous.take();
+        let previous = self.previous.take();
+        self.port.with_now(&self.slot, |now| *now = previous);
     }
 }
 
@@ -679,18 +688,33 @@ impl IoPort {
     }
 
     fn install_now(&self, call: NowCall) -> AnswerNow<'_> {
-        let previous = self.now.lock().replace(call);
-        AnswerNow { port: self, previous }
+        let slot = self.now_slot();
+        let previous = self.with_now(&slot, |now| now.replace(call));
+        AnswerNow { port: self, previous, slot }
+    }
+
+    fn now_slot(&self) -> NowSlot {
+        match &self.call_scope {
+            Some(scope) => NowSlot::Thread(scope.scratches.entry()),
+            None => NowSlot::Port,
+        }
+    }
+
+    fn with_now<R>(&self, slot: &NowSlot, f: impl FnOnce(&mut Option<NowCall>) -> R) -> R {
+        match slot {
+            NowSlot::Port => f(&mut self.now.lock()),
+            NowSlot::Thread(scratch) => f(&mut scratch.answerer.lock()),
+        }
     }
 
     /// Whether the kernel's own answerer is installed: it answers from the port's source, so the source's own query and
     /// batch writes are used where the host declared no capabilities.
     pub(super) fn kernel_answers(&self) -> bool {
-        self.now.lock().as_ref().is_some_and(|call| matches!(call, NowCall::Kernel(_)))
+        self.with_now(&self.now_slot(), |now| now.as_ref().is_some_and(|call| matches!(call, NowCall::Kernel(_))))
     }
 
     fn now_installed(&self) -> bool {
-        self.now.lock().is_some()
+        self.with_now(&self.now_slot(), |now| now.is_some())
     }
 
     /// The installed answerer's answer to `request`, or `None` when none is installed, the ask is of a kind that can start
@@ -700,7 +724,8 @@ impl IoPort {
         if !cannot_enter_a_kernel(request) || self.local_entity(request).is_some() {
             return None;
         }
-        let installed = self.now.lock().take()?;
+        let slot = self.now_slot();
+        let installed = self.with_now(&slot, Option::take)?;
         let answered = match &installed {
             NowCall::Host(call) => call(request),
             NowCall::Kernel(checks) => {
@@ -709,7 +734,7 @@ impl IoPort {
                 Some(check.checked_answer(request, self.answer_here(request)))
             }
         };
-        *self.now.lock() = Some(installed);
+        self.with_now(&slot, |now| *now = Some(installed));
         answered.filter(|answer| answer.answers(request))
     }
 

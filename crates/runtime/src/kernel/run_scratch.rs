@@ -10,6 +10,9 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct RunScratch {
+    /// The answerer a drive on this thread installed for its asks ([`crate::resumable::IoPort::answer_now`]), held on the
+    /// thread's entry scratch so two drives on one kernel never answer each other's asks.
+    pub(crate) answerer: orbital_core_base::sync::Mutex<Option<crate::resumable::NowCall>>,
     /// Where an introspected run is stepping (`kernel/step`).
     pub(super) position: RwLock<super::kernel_introspect::Position>,
     /// Keyed rows this run settled whose quiet check is pending.
@@ -62,6 +65,11 @@ pub(crate) struct ScratchKey {
 impl ScratchKey {
     pub(super) fn of(id: u64, units: Arc<viewer_scope::UnitStack>) -> Self {
         Self { id, units }
+    }
+
+    /// The scratch of this thread's host entry on the kernel: the same object whatever unit frames the thread pushes.
+    pub(crate) fn entry(&self) -> Arc<RunScratch> {
+        self.units.entry_scratch(self.id)
     }
 
     /// A key on a kernel no thread has installed a unit for: every thread reads its default scratch.
