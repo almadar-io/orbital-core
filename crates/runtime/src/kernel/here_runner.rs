@@ -22,6 +22,8 @@ struct AskedCallee {
     requests: Vec<PendingRequest>,
     held: Held,
     kernel: Arc<RuntimeKernel>,
+    /// The process the callee steps as, resumed as it again.
+    acting: Option<super::process::ProcessId>,
 }
 
 /// The asks of a dispatch on a kernel no host drives: answered by the kernel's own port.
@@ -83,12 +85,13 @@ impl HereRunner {
 
     /// A called unit's host asks: it parks holding them, its caller's flight hands them to the host and the host's answers
     /// come back through [`Self::answer_asked`].
-    pub(crate) fn park_asked(&self, token: u64, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
-        let Some(kernel) = continuation.owner.clone() else {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a called unit asked the host with no owner kernel to resume on; its call ends");
+    pub(crate) fn park_asked(&self, kernel: &RuntimeKernel, token: u64, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
+        let Some(kernel) = kernel.self_ref.read().clone().and_then(|own| own.upgrade()) else {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a called unit asked the host on a kernel no host holds; its call ends");
             return drop(held);
         };
-        self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel });
+        let acting = continuation.owner.clone().or_else(|| kernel.acting());
+        self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel, acting });
     }
 
     /// Give the host's answers to the called unit parked on `token`: it resumes and runs on; false when none is parked on it.
@@ -97,8 +100,9 @@ impl HereRunner {
             let mut asked = self.asked.lock();
             asked.iter().position(|asked| asked.token == token).map(|at| asked.remove(at))
         };
-        let Some(AskedCallee { continuation, held, kernel, .. }) = taken else { return false };
+        let Some(AskedCallee { continuation, held, kernel, acting, .. }) = taken else { return false };
         let Some(runner) = held.runner() else { return true };
+        let _acting = acting.map(|process| kernel.act_as(process));
         match kernel.resume(continuation, replies) {
             Err(error) => kernel.end_held(&runner, held, Err(error)),
             Ok(progress) => kernel.drive_held(&runner, progress, held),

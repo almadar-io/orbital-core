@@ -261,8 +261,7 @@ fn a_rows_answer_on_its_row_kernel_calls_the_programs_singleton() {
     let served = host(true);
     let schedule = following(&served.kernel);
     let asked = ask(&served, Some("s1"), "View", "ASKROW", json!({ "key": "k5" }));
-    let row_owner = served.kernel.owner_of_site("Line", "k5");
-    assert!(!Arc::ptr_eq(&row_owner, &served.kernel), "the row runs on a row kernel");
+    assert!(served.kernel.place_of_site("Line", "k5").is_some(), "the row runs on an owner place");
     let before = foreign_steps(&served.kernel);
     let ran = answer_and_wait(&served, asked);
     assert_eq!(foreign_steps(&served.kernel), before, "the row's answer stepped the program's state in place");
@@ -365,14 +364,16 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
     until("the answer waits for the reply with its thread given up, keeping its session's turn", || {
         !passed_with(&schedule, ":reply-wait").is_empty() && table(&served.kernel, "sessionsWaitingOnCalls") == 1
     });
-    let session_kernel = served.kernel.viewer_owner("s1").expect("a served program has session kernels");
+    let session_place = served.kernel.place_of_viewer("s1");
+    assert!(session_place.is_some(), "a served program has session places");
     let neighbour = (0..512)
         .map(|i| format!("b{i}"))
-        .find(|b| served.kernel.viewer_owner(b).is_some_and(|other| Arc::ptr_eq(&other, &session_kernel)))
+        .find(|b| served.kernel.place_of_viewer(b) == session_place)
         .expect("a session on the same kernel");
     let entered = {
-        let kernel = Arc::clone(&session_kernel);
+        let kernel = Arc::clone(&served.kernel);
         std::thread::spawn(move || {
+            let _on = kernel.act_as_viewer(&neighbour);
             let turn = kernel.host_turn(Some(&neighbour));
             turn.start_dispatch("View", None, "READ", Value::Null, None, None).map(|_| ()).map_err(|error| error.to_string())
         })

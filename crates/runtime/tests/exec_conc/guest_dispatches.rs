@@ -64,7 +64,7 @@ fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSi
         Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
     ));
     handles.completions.set_sink(sink.clone());
-    let _ = kernel.viewer_owner("warm");
+    let _ = kernel.start_owners();
     (kernel, sink, handles)
 }
 

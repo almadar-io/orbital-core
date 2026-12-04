@@ -222,35 +222,6 @@ impl IoPort {
         step.as_any().downcast_ref::<StepHandle>().cloned()
     }
 
-    /// The port of an owner kernel (EXEC-CONC-10): the step in flight, its journal and its call site are its own, and
-    /// every table is the parent's (the rows the kernel holds, its store bindings, its host's answerers), so an
-    /// owner reads and writes the same rows as every other owner, as Erlang processes share ETS tables.
-    pub(crate) fn owner_port(&self, call_scope: CallScope) -> Self {
-        Self::of(PortShared {
-            source: Arc::clone(&self.source),
-            service: self.service.clone(),
-            substrate: self.substrate.clone(),
-            outside: Scratch::default(),
-            query_capabilities: Arc::clone(&self.query_capabilities),
-            write_capabilities: Arc::clone(&self.write_capabilities),
-            noticed: Arc::clone(&self.noticed),
-            clock: self.clock.clone(),
-            draws: Arc::clone(&self.draws),
-            runtime_in_kernel: std::sync::atomic::AtomicBool::new(self.runtime_in_kernel.load(std::sync::atomic::Ordering::Relaxed)),
-            index_failures: Arc::clone(&self.index_failures),
-            runtime_types: Arc::clone(&self.runtime_types),
-            memory: Arc::clone(&self.memory),
-            store_drivers: Arc::clone(&self.store_drivers),
-            collections: Arc::clone(&self.collections),
-            index_paths: Arc::clone(&self.index_paths),
-            store_seq: Arc::clone(&self.store_seq),
-            entropy: Arc::clone(&self.entropy),
-            call_scope: Some(call_scope),
-            direct_os: Arc::clone(&self.direct_os),
-            now: Mutex::new(None),
-        })
-    }
-
     /// Answer the `os/` asks made with no journal in flight through `direct`; `None` leaves them unanswered.
     pub(crate) fn set_direct_os(&self, direct: Option<Arc<dyn DirectOs>>) {
         *self.direct_os.write() = direct;

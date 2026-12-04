@@ -981,8 +981,8 @@ fn a_program_mailbox_delivery_that_reads_a_store_parks_and_a_viewers_call_to_the
 }
 
 /// A row `<prefix><n>` of `Line` owned by `owner`, none of `apart_from`.
-fn row_on(kernel: &Arc<RuntimeKernel>, owner: &Arc<RuntimeKernel>, prefix: &str, apart_from: &[&str]) -> String {
-    (0..4096).map(|i| format!("{prefix}{i}")).find(|row| !apart_from.contains(&row.as_str()) && Arc::ptr_eq(&kernel.owner_of_site("Line", row), owner)).expect("another row on the same row kernel")
+fn row_on(kernel: &Arc<RuntimeKernel>, place: Option<usize>, prefix: &str, apart_from: &[&str]) -> String {
+    (0..4096).map(|i| format!("{prefix}{i}")).find(|row| !apart_from.contains(&row.as_str()) && kernel.place_of_site("Line", row) == place).expect("another row on the same row kernel")
 }
 
 /// The first events of the owner messages whose cascades ended, among `events`, in the order they ended.
@@ -998,8 +998,8 @@ fn ended_in_order(served: &Served, events: &[&str]) -> Vec<String> {
 fn a_row_kernel_delivery_that_reads_a_store_parks_and_another_rows_call_on_that_kernel_is_answered() {
     let served = served_for(owner_store_program());
     ended(&begin_call(&served.kernel, "warm-r", "HIT", json!({})), "the warm-up");
-    let row_kernel = served.kernel.owner_of_site("Line", "y");
-    let (z, touched) = (row_on(&served.kernel, &row_kernel, "z", &["y"]), row_on(&served.kernel, &row_kernel, "t", &["y"]));
+    let row_place = served.kernel.place_of_site("Line", "y");
+    let (z, touched) = (row_on(&served.kernel, row_place, "z", &["y"]), row_on(&served.kernel, row_place, "t", &["y"]));
     detached(&served.kernel, "Sender", "SEND_READ", json!({ "key": "y" }));
     until("the row's delivery is parked on its store call and holds its row", || {
         table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "rowInstancesHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
@@ -2035,8 +2035,8 @@ fn row_in_place(served: &Served, row: &str, event: &'static str) -> DispatchOutc
 fn a_keyed_dispatch_from_a_hosts_thread_runs_on_its_rows_owner_and_another_rows_dispatch_ends_while_it_is_parked() {
     let served = served_for(owner_store_program());
     ended(&begin_call(&served.kernel, "warm-k", "HIT", json!({})), "the warm-up");
-    let row_kernel = served.kernel.owner_of_site("Line", "y");
-    let z = row_on(&served.kernel, &row_kernel, "z", &["y"]);
+    let row_place = served.kernel.place_of_site("Line", "y");
+    let z = row_on(&served.kernel, row_place, "z", &["y"]);
     let before = row_lock_path(&served.kernel);
     let read = begin_on_row(&served.kernel, "y", "POKE_READ");
     until("the row's dispatch is parked on its store read and holds its row only", || {

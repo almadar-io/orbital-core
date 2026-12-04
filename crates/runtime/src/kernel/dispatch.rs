@@ -221,7 +221,7 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
     ) -> Result<ProcessEventResult, KernelError> {
         if let Some(owner) = self.session_entry_owner() {
-            return self.on(&owner).process_event(trait_name, entity_id, event_name, payload);
+            return self.acting_as(owner).process_event(trait_name, entity_id, event_name, payload);
         }
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         self.run_entry(move |kernel| kernel.process_event_in_turn(&trait_name, entity_id.as_deref(), &event_name, payload))
@@ -279,8 +279,9 @@ impl crate::kernel::Turn<'_> {
         let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
         let spent = super::scheduler::clock_ns().saturating_sub(began);
         {
+            let place = self.place_label();
             let mut costs = self.step_costs.lock();
-            let entry = costs.entry((trait_name.to_string(), event_name.to_string())).or_default();
+            let entry = costs.entry((place, trait_name.to_string(), event_name.to_string())).or_default();
             entry.0 += 1;
             entry.1 += spent;
         }

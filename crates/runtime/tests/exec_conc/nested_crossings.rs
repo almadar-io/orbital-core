@@ -127,7 +127,7 @@ fn line_state(kernel: &RuntimeKernel) -> Option<String> {
 #[test]
 fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answered_is_refused_as_busy() {
     let (kernel, answer, sink, _handles) = served();
-    let _ = kernel.viewer_owner("warm");
+    let _ = kernel.start_owners();
     let before = alarms(&kernel);
     let (outer, nested) = {
         let scope = sink.begin_dispatch();
@@ -160,7 +160,7 @@ fn control_an_unserved_kernel_runs_the_same_nested_dispatch_in_place() {
 #[test]
 fn control_an_outermost_program_dispatch_reaching_the_row_is_not_refused() {
     let (kernel, answer, sink, _handles) = served();
-    let _ = kernel.viewer_owner("warm");
+    let _ = kernel.start_owners();
     let scope = sink.begin_dispatch();
     let other = |request: &IoRequest| scope.answer(&*answer, request);
     let go = kernel.program_turn()

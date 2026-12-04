@@ -86,7 +86,7 @@ fn lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
 #[test]
 fn a_host_threads_resolve_on_a_served_program_steps_no_owners_state_and_answers_the_unserved_page() {
     let (kernel, _sink, _handles) = served();
-    let _ = kernel.viewer_owner("warm");
+    let _ = kernel.start_owners();
     with_rows(&kernel);
     let before = lock_path(&kernel);
     let signed_out = resolved_from_a_host(&kernel, None);

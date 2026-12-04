@@ -151,8 +151,8 @@ fn control_a_kernel_with_no_owners_steps_the_row_on_the_dispatching_thread() {
 /// Two rows of `Line` that two different row kernels own.
 fn two_rows_apart(kernel: &Arc<RuntimeKernel>) -> Option<(String, String)> {
     let first = "a0".to_string();
-    let owner = kernel.owner_of_site("Line", &first);
-    let second = (0..512).map(|i| format!("b{i}")).find(|row| !Arc::ptr_eq(&kernel.owner_of_site("Line", row), &owner))?;
+    let owner = kernel.place_of_site("Line", &first);
+    let second = (0..512).map(|i| format!("b{i}")).find(|row| kernel.place_of_site("Line", row) != owner)?;
     Some((first, second))
 }
 

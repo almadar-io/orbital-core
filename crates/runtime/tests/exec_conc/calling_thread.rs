@@ -167,11 +167,11 @@ fn chain_state(kernel: &RuntimeKernel, session: &str) -> Option<String> {
 /// A session other than `of` that runs on another session kernel. A kernel no host serves has none, so every session is
 /// apart and the first is taken.
 fn apart_from(kernel: &RuntimeKernel, of: &str) -> String {
-    let own = kernel.viewer_owner(of);
+    let own = kernel.place_of_viewer(of);
     (0..512)
         .map(|i| format!("b{i}"))
-        .find(|other| match (&own, kernel.viewer_owner(other)) {
-            (Some(own), Some(other)) => !Arc::ptr_eq(own, &other),
+        .find(|other| match (&own, kernel.place_of_viewer(other)) {
+            (Some(own), Some(other)) => *own != other,
             _ => true,
         })
         .expect("a session on another session kernel")

@@ -210,6 +210,7 @@ pub mod dispatch_run;
 pub(crate) mod envelope;
 pub mod inbound;
 pub(crate) mod run_scratch;
+pub use run_scratch::Acting;
 pub(crate) mod keyed_parks;
 pub(crate) mod store_park;
 pub(crate) mod call;
@@ -541,13 +542,11 @@ pub struct RuntimeKernel {
     /// The scheduler kernels that run program-wide rows (EXEC-CONC-10), made the first time a row needs one; shared by
     /// the program's kernel and its schedulers.
     owners: Arc<std::sync::OnceLock<Arc<owners::OwnerPool>>>,
-    /// Which scheduler this kernel is; `None` for the program's own kernel.
-    owner_index: Option<usize>,
     /// The controlled schedule this kernel stops for, and its label there (tests of interleaving, `kernel/schedule.rs`).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
-    step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(String, String), (u64, u64)>>,
+    step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(String, String, String), (u64, u64)>>,
     /// The most evaluation steps one unit took, over the program's kernels, for `program/inputs { turns }`.
     unit_steps_peak: Arc<std::sync::atomic::AtomicU64>,
     /// The refusals the program's kernels made at a declared boundary, by kind (`kernel/refusals.rs`).
@@ -722,7 +721,7 @@ impl RuntimeKernel {
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
     ) -> Self {
-        Self::assemble(environment, entity_source, config, None, None)
+        Self::assemble(environment, entity_source, config)
     }
 
     /// This kernel behind the `Arc` every host holds, knowing that `Arc` and served by the calling-thread runner from the
@@ -738,27 +737,15 @@ impl RuntimeKernel {
         kernel
     }
 
-    /// An owner kernel of this one (EXEC-CONC-10): its own step scope, journal and effect executor, over this
-    /// kernel's program and instance tables. Each owner's state is touched only by the kernel that owns it, so two
-    /// owner kernels run their dispatches in parallel without sharing one.
-    pub fn owner_kernel(&self) -> Self {
-        Self::assemble(self.effect_executor.environment(), Arc::clone(&self.entity_source), self.config.clone(), Some(self), Some(usize::MAX))
-    }
-
-    /// Build a kernel; with `parent`, an owner kernel of it that shares its tables (see [`Self::owner_kernel`]).
+    /// Build the program's one kernel (P-058 W16: there are no owner copies; a process is who steps).
     fn assemble(
         environment: RuntimeEnvironment,
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
-        parent: Option<&Self>,
-        owner_index: Option<usize>,
     ) -> Self {
-        fn share<T: ?Sized>(parent: Option<&RuntimeKernel>, pick: impl Fn(&RuntimeKernel) -> &Arc<T>, fresh: impl FnOnce() -> Arc<T>) -> Arc<T> {
-            parent.map(|p| Arc::clone(pick(p))).unwrap_or_else(fresh)
-        }
-        let event_bus = parent.map(|p| p.event_bus.clone()).unwrap_or_else(shared_bus);
-        let program: program_snapshot::ProgramSlot = share(parent, |p| &p.registry.program, Arc::default);
-        let unit_stack: Arc<viewer_scope::UnitStack> = share(parent, |p| &p.step.unit, Arc::default);
+        let event_bus = shared_bus();
+        let program: program_snapshot::ProgramSlot = Arc::default();
+        let unit_stack: Arc<viewer_scope::UnitStack> = Arc::default();
         let id = NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let scratches = run_scratch::ScratchKey::of(id, Arc::clone(&unit_stack));
         let call_scope = crate::resumable::CallScope {
@@ -768,28 +755,23 @@ impl RuntimeKernel {
             },
             scratches: scratches.clone(),
         };
-        let io = Arc::new(match parent {
-            Some(parent) => parent.io.owner_port(call_scope),
-            None => IoPort::new(
-                entity_source,
-                config.service_handler.clone(),
-                config.substrate_handler.clone(),
-            )
-            .with_clock(config.clock.clone())
-            .with_runtime_rows(config.runtime_rows_in_kernel)
-            .with_call_scope(call_scope),
-        });
+        let io = Arc::new(
+            IoPort::new(entity_source, config.service_handler.clone(), config.substrate_handler.clone())
+                .with_clock(config.clock.clone())
+                .with_runtime_rows(config.runtime_rows_in_kernel)
+                .with_call_scope(call_scope),
+        );
         let entity_source: Arc<dyn EntitySource> = io.clone();
-        let records: Arc<dispatch_scope::ProcessRecords> = share(parent, |p| &p.records, Arc::default);
+        let records: Arc<dispatch_scope::ProcessRecords> = Arc::default();
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
             io: io.clone(),
             program: Arc::clone(&program),
-            written: share(parent, |p| &p.rows.written, Arc::default),
+            written: Arc::default(),
             records: Arc::clone(&records),
-            unchecked: share(parent, |p| &p.rows.unchecked, Arc::default),
+            unchecked: Arc::default(),
         });
-        let settings: Arc<program_settings::ProgramSettings> = share(parent, |p| &p.settings, Arc::default);
+        let settings: Arc<program_settings::ProgramSettings> = Arc::default();
         let mode_table = Arc::clone(&program);
         let mut executor = EffectExecutor::new(environment)
             .with_trait_modes(Arc::new(move |name: &str| {
@@ -819,20 +801,20 @@ impl RuntimeKernel {
         }
         let effect_executor = Arc::new(executor);
 
-        let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = share(parent, |p| &p.sessions.ended_sessions, Arc::default);
-        let mem: Arc<RwLock<mem_table::MemTable>> = share(parent, |p| &p.mem, Arc::default);
+        let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = Arc::default();
+        let mem: Arc<RwLock<mem_table::MemTable>> = Arc::default();
         let mem_view = Arc::new(mem_table::StepMem::new(Arc::clone(&mem), scratches.clone()));
-        let view_records: Arc<view_record::ViewRecords> = share(parent, |p| &p.view_records, Arc::default);
-        let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = share(parent, |p| &p.mount_ledger, Arc::default);
-        let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = share(parent, |p| &p.guests, Arc::default);
+        let view_records: Arc<view_record::ViewRecords> = Arc::default();
+        let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = Arc::default();
+        let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = Arc::default();
         let introspect = Arc::new(kernel_introspect::StepKernel::new(scratches.clone(), Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
-        let renders: Arc<RwLock<RenderStore>> = share(parent, |p| &p.renders, Arc::default);
-        let deadlines: Arc<deadlines::Deadlines> = share(parent, |p| &p.deadlines, Arc::default);
-        let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = share(parent, |p| &p.self_ref, Arc::default);
-        let postponed: Arc<RwLock<PostponedMail>> = share(parent, |p| &p.postponed, Arc::default);
+        let renders: Arc<RwLock<RenderStore>> = Arc::default();
+        let deadlines: Arc<deadlines::Deadlines> = Arc::default();
+        let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = Arc::default();
+        let postponed: Arc<RwLock<PostponedMail>> = Arc::default();
         #[cfg(feature = "wire-drivers")]
-        let tls: Arc<tls_sockets::TlsSockets> = share(parent, |p| &p.tls, Arc::default);
-        let session_lives =parent.map(|p| Arc::clone(&p.session_lives)).unwrap_or_else(|| Arc::new(session_life::SessionLives::new(
+        let tls: Arc<tls_sockets::TlsSockets> = Arc::default();
+        let session_lives = Arc::new(session_life::SessionLives::new(
             Arc::clone(&guests),
             Arc::clone(&mount_ledger),
             Arc::clone(&view_records),
@@ -844,69 +826,68 @@ impl RuntimeKernel {
             },
             Arc::clone(&ended_sessions),
             Arc::clone(&self_ref),
-        )));
-        let store_calls = parent.map(|p| p.store_calls.clone()).unwrap_or_else(|| crate::kernel::store_park::StoreCalls::clocked(config.clock.clone()));
+        ));
+        let store_calls = crate::kernel::store_park::StoreCalls::clocked(config.clock.clone());
         let kernel = Self {
             config,
             machine: StateMachineCore::new(),
             effect_executor,
             event_bus,
-            registry: Registry::over(program, share(parent, |p| &p.registry.registering, Arc::default)),
+            registry: Registry::over(program, Arc::default()),
             settings,
-            reply_waiters: share(parent, |p| &p.reply_waiters, Arc::default),
+            reply_waiters: Arc::default(),
             entity_source,
             io,
             rows: entity_handler,
             mem,
             mem_view,
-            gpu: share(parent, |p| &p.gpu, Arc::default),
+            gpu: Arc::default(),
             introspect,
             sessions: Sessions {
-                scratch_sessions: share(parent, |p| &p.sessions.scratch_sessions, Arc::default),
+                scratch_sessions: Arc::default(),
                 anonymous: identity_session::anonymous_user(),
                 ended_sessions,
             },
             session_lives,
             mount_ledger,
             view_records,
-            inbound_views: share(parent, |p| &p.inbound_views, Arc::default),
-            keyed_parks: share(parent, |p| &p.keyed_parks, Arc::default),
+            inbound_views: Arc::default(),
+            keyed_parks: Arc::default(),
             deadlines,
-            owners: share(parent, |p| &p.owners, Arc::default),
-            owner_index,
+            owners: Arc::default(),
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             schedule: RwLock::new(None),
             step_costs: Default::default(),
-            unit_steps_peak: share(parent, |p| &p.unit_steps_peak, Arc::default),
-            refusals: share(parent, |p| &p.refusals, Arc::default),
-            heaviest_unit: share(parent, |p| &p.heaviest_unit, Arc::default),
+            unit_steps_peak: Arc::default(),
+            refusals: Arc::default(),
+            heaviest_unit: Arc::default(),
             id,
-            owner_runner: share(parent, |p| &p.owner_runner, Arc::default),
-            here_runner: share(parent, |p| &p.here_runner, Arc::default),
-            host_scopes: share(parent, |p| &p.host_scopes, Arc::default),
+            owner_runner: Arc::default(),
+            here_runner: Arc::default(),
+            host_scopes: Arc::default(),
             self_ref,
             #[cfg(feature = "wire-drivers")]
             tls,
-            i18n: share(parent, |p| &p.i18n, Arc::default),
+            i18n: Arc::default(),
             step: StepScope { unit: unit_stack, scratches },
             grants: Grants {
                 #[cfg(feature = "std")]
-                os_anchors: share(parent, |p| &p.grants.os_anchors, Arc::default),
-                managed_credentials: share(parent, |p| &p.grants.managed_credentials, Arc::default),
-                denials: share(parent, |p| &p.grants.denials, Arc::default),
+                os_anchors: Arc::default(),
+                managed_credentials: Arc::default(),
+                denials: Arc::default(),
             },
-            deliveries: share(parent, |p| &p.deliveries, Arc::default),
-            lazy: share(parent, |p| &p.lazy, Arc::default),
-            store_seeds: share(parent, |p| &p.store_seeds, Arc::default),
+            deliveries: Arc::default(),
+            lazy: Arc::default(),
+            store_seeds: Arc::default(),
             store_calls,
             presentation: Presentation {
-                theme_mode: share(parent, |p| &p.presentation.theme_mode, Arc::default),
+                theme_mode: Arc::default(),
             },
-            deferred_seq: share(parent, |p| &p.deferred_seq, Arc::default),
+            deferred_seq: Arc::default(),
             postponed,
             records,
             guests,
-            guest_seq: share(parent, |p| &p.guest_seq, Arc::default),
+            guest_seq: Arc::default(),
             renders,
         }
         ;
@@ -1369,7 +1350,7 @@ pub use deadlines::HostWake;
 pub mod owners;
 mod here_runner;
 pub mod process_drive;
-mod process;
+pub(crate) mod process;
 pub mod viewer_dispatch;
 pub(crate) mod scheduler;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

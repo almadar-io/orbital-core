@@ -1657,16 +1657,6 @@ mod os_anchor_tests {
     }
 
     #[test]
-    fn a_host_s_anchors_are_held_by_the_kernel_and_shared_with_its_owner_kernels() {
-        let server = listener();
-        let owner = server.kernel().owner_kernel();
-        server.set_os_anchors_json(&json!({ "start": "/srv/app", "env": { "PORT": "8080" } }).to_string()).unwrap();
-        assert_eq!(server.kernel().os_anchors().start, Some(std::path::PathBuf::from("/srv/app")));
-        assert_eq!(owner.os_anchors().start, Some(std::path::PathBuf::from("/srv/app")), "an owner kernel reads the same anchors");
-        assert!(owner.os_anchors().env.get("PORT").is_some());
-    }
-
-    #[test]
     fn edge_an_unset_env_anchor_is_reported_and_its_argument_is_absent() {
         let server = listener();
         let problems = server.set_os_anchors_json(&json!({ "start": "/srv/app", "env": {} }).to_string()).unwrap();

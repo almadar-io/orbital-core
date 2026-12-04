@@ -144,7 +144,10 @@ impl RuntimeKernel {
         match self.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(Self::continuation_of(run))) {
             Err(error) => called.finish(Err(error)),
             Ok(progress) => {
-                let progress = if token.is_some() { Self::owned_by(progress, self) } else { progress };
+                let progress = match (token, self.acting()) {
+                    (Some(_), Some(acting)) => Self::owned_by(progress, &acting),
+                    _ => progress,
+                };
                 self.drive_called(runner, progress, host.as_ref(), called, token)
             }
         }
@@ -353,9 +356,9 @@ impl crate::kernel::Turn<'_> {
 
     /// The request's locale held on `owner` while it starts the run, so the run it builds keeps it (EXEC-SEED-1): the
     /// slot is per kernel, and a dispatch handed to its session's owner would otherwise start with none.
-    pub(in crate::kernel) fn carry_locale(&self, owner: &RuntimeKernel) -> Option<LocaleGuard> {
+    pub(in crate::kernel) fn carry_locale(&self, owner: &super::process::ProcessId) -> Option<LocaleGuard> {
         let locale = self.scratch().dispatch_locale.read().clone();
-        self.on(&owner).hold_locale(locale.as_deref())
+        self.acting_as(owner.clone()).hold_locale(locale.as_deref())
     }
 
     /// The deliveries a viewer's dispatch made to the server's traits, stepped as one seed in the program session.
@@ -798,7 +801,7 @@ impl crate::kernel::Turn<'_> {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
             match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
                 super::owners::UnitOwner::Send(pool, owner) => {
-                    tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
+                    tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index(), "owner:send");
                     let emitter = RuntimeKernel::delivery_emitter(&item);
                     self.send_unit(&pool, owner, item, None, emitter, cascade, visited, memory, scope);
                     return Ok(true);
@@ -862,13 +865,13 @@ impl crate::kernel::Turn<'_> {
                     drop(key_steps);
                     let here = match self.unit_owner_in(&item.trait_name, Some(&row), parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
-                            tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index, "owner:send");
+                            tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index(), "owner:send");
                             let at = Box::new((item.trait_name.clone(), row));
                             self.send_unit(&pool, owner, item, Some(at), Some(listen_key.emitter.clone()), cascade, visited, memory, scope);
                             return Ok(true);
                         }
                         super::owners::UnitOwner::Here => {
-                            tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, on = ?self.owner_index, "owner:here");
+                            tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, on = ?self.owner_index(), "owner:here");
                             true
                         }
                         super::owners::UnitOwner::Call(pool, to) => {
@@ -1142,10 +1145,10 @@ impl crate::kernel::Turn<'_> {
         let mut postponed = None;
         if let Some(r) = result.as_ref().filter(|r| !r.executed) {
             if self.is_postponed_delivery(&item, r) {
-                debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index, "delivery:postponed");
+                debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index(), "delivery:postponed");
                 postponed = Some(CascadeItem { listen_key: None, row: Some(row.clone()), ..item.clone() });
             } else {
-                debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index, "delivery:no-transition");
+                debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index(), "delivery:no-transition");
             }
         }
         let CascadeItem {

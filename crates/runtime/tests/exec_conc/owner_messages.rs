@@ -69,11 +69,11 @@ fn units_alternate(passed: &[String], label: &str) -> bool {
     own.chunks(2).all(|pair| pair[0] == "unit-begin" && pair.get(1).is_none_or(|end| *end == "unit-end"))
 }
 
-/// A row `<prefix><n>` of `trait_name` whose owner is none of `apart_from`; `None` when the pool has too few schedulers.
-fn row_apart(kernel: &Arc<RuntimeKernel>, trait_name: &str, prefix: &str, apart_from: &[Arc<RuntimeKernel>]) -> Option<String> {
+/// A row `<prefix><n>` of `trait_name` whose place is none of `apart_from`; `None` when the pool has too few places.
+fn row_apart(kernel: &Arc<RuntimeKernel>, trait_name: &str, prefix: &str, apart_from: &[Option<usize>]) -> Option<String> {
     (0..512).map(|i| format!("{prefix}{i}")).find(|row| {
-        let owner = kernel.owner_of_site(trait_name, row);
-        apart_from.iter().all(|other| !Arc::ptr_eq(other, &owner))
+        let place = kernel.place_of_site(trait_name, row);
+        apart_from.iter().all(|other| *other != place)
     })
 }
 
@@ -122,7 +122,7 @@ fn rows_program() -> OrbitalSchema {
 #[test]
 fn two_senders_messages_to_one_row_are_stepped_one_after_the_other_never_interleaved() {
     let kernel = served_with(rows_program());
-    let relay = kernel.owner_of_site("Relay", "r0");
+    let relay = kernel.place_of_site("Relay", "r0");
     let Some(y) = row_apart(&kernel, "Line", "y", &[relay]) else {
         eprintln!("skipped: one scheduler cannot hold the relay and the row apart");
         return;
@@ -149,12 +149,12 @@ fn two_senders_messages_to_one_row_are_stepped_one_after_the_other_never_interle
 #[test]
 fn control_two_senders_messages_to_rows_on_different_owners_overlap() {
     let kernel = served_with(rows_program());
-    let relay = kernel.owner_of_site("Relay", "r0");
-    let Some(y1) = row_apart(&kernel, "Line", "y", &[relay.clone()]) else {
+    let relay = kernel.place_of_site("Relay", "r0");
+    let Some(y1) = row_apart(&kernel, "Line", "y", &[relay]) else {
         eprintln!("skipped: too few schedulers");
         return;
     };
-    let Some(y2) = row_apart(&kernel, "Line", "z", &[relay, kernel.owner_of_site("Line", &y1)]) else {
+    let Some(y2) = row_apart(&kernel, "Line", "z", &[relay, kernel.place_of_site("Line", &y1)]) else {
         eprintln!("skipped: three owners need three schedulers");
         return;
     };
@@ -308,9 +308,9 @@ fn row_asked(served: &Served) -> (String, CallSite) {
 fn a_completion_arriving_while_its_rows_owner_is_busy_runs_after_the_message_in_hand() {
     let served = served_deferring(asking_rows_program());
     let asked = row_asked(&served);
-    let row_owner = served.kernel.owner_of_site("Line", "y");
+    let row_owner = served.kernel.place_of_site("Line", "y");
     let site_entity = asked.1.entity_id.clone();
-    let routed_to_row_owner = Arc::ptr_eq(&served.kernel.owner_of_site(&asked.1.trait_name, &site_entity), &row_owner);
+    let routed_to_row_owner = served.kernel.place_of_site(&asked.1.trait_name, &site_entity) == row_owner;
     let schedule = Schedule::new();
     served.kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
@@ -730,7 +730,7 @@ fn rally_program() -> OrbitalSchema {
 /// The rally served, its `Ping` row `p` and a `Pong` row on another row kernel; `None` when no row kernel is apart.
 fn rally_served() -> Option<(Arc<RuntimeKernel>, serde_json::Value)> {
     let kernel = served_with(rally_program());
-    let pong = row_apart(&kernel, "Pong", "q", &[kernel.owner_of_site("Ping", "p")])?;
+    let pong = row_apart(&kernel, "Pong", "q", &[kernel.place_of_site("Ping", "p")])?;
     Some((kernel, json!({ "ping": "p", "pong": pong })))
 }
 

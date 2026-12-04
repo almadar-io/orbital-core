@@ -546,18 +546,23 @@ mod tests {
         );
     }
 
-    /// Two owner kernels that need the lazy trait at the same moment, each held after it saw the orbital still pending;
+    /// Two owners that need the lazy trait at the same moment, each held after it saw the orbital still pending;
     /// answers how many times the file was read.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn reads_when_two_owners_load_at_once() -> usize {
         let source = files(false, false);
         let kernel = kernel_with(Some(source.clone()), false);
-        let (a, b) = (Arc::new(kernel.owner_kernel()), Arc::new(kernel.owner_kernel()));
+        let kernel = Arc::new(kernel);
         let schedule = crate::kernel::schedule::Schedule::new();
-        a.follow_schedule(schedule.clone(), "a");
-        b.follow_schedule(schedule.clone(), "b");
-        let load = |kernel: Arc<RuntimeKernel>| std::thread::spawn(move || kernel.ensure_trait_loaded("Hear").unwrap());
-        let (loading_a, loading_b) = (load(a), load(b));
+        kernel.follow_schedule(schedule.clone(), "program");
+        let load = |label: &'static str| {
+            let kernel = kernel.clone();
+            std::thread::spawn(move || {
+                let _owner = kernel.act_apart(label);
+                kernel.ensure_trait_loaded("Hear").unwrap()
+            })
+        };
+        let (loading_a, loading_b) = (load("a"), load("b"));
         schedule.await_at("a:lazy-load");
         schedule.await_at("b:lazy-load");
         schedule.run_free();
@@ -570,7 +575,7 @@ mod tests {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     #[test]
     fn a_lazy_orbital_two_owners_need_at_once_is_loaded_once() {
-        assert_eq!(reads_when_two_owners_load_at_once(), 1, "two owner kernels each loaded and registered the lazy orbital");
+        assert_eq!(reads_when_two_owners_load_at_once(), 1, "two owners each loaded and registered the lazy orbital");
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -578,9 +583,14 @@ mod tests {
     fn control_a_lazy_orbital_two_owners_need_one_after_the_other_is_loaded_once() {
         let source = files(false, false);
         let kernel = kernel_with(Some(source.clone()), false);
-        let (a, b) = (kernel.owner_kernel(), kernel.owner_kernel());
-        a.ensure_trait_loaded("Hear").unwrap();
-        b.ensure_trait_loaded("Hear").unwrap();
+        {
+            let _a = kernel.act_apart("a");
+            kernel.ensure_trait_loaded("Hear").unwrap();
+        }
+        {
+            let _b = kernel.act_apart("b");
+            kernel.ensure_trait_loaded("Hear").unwrap();
+        }
         assert_eq!(source.reads.load(Ordering::SeqCst), 1);
     }
 
@@ -771,13 +781,11 @@ mod tests {
     fn w15_a_registration_refused_part_way_leaves_the_registered_program_as_it_was() {
         let kernel = bare_kernel();
         kernel.set_lazy_source(files(true, true));
-        let scheduler = kernel.owner_kernel();
         let before = registered(&kernel);
         let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
         let refused = kernel.register_schema(program(vec![main], late_page(true)));
         assert!(matches!(refused, Err(KernelError::LazyLoad { .. })), "the boot-loaded lazy file is missing: {refused:?}");
         assert_eq!(registered(&kernel), before, "a refused registration published part of its program");
-        assert_eq!(registered(&scheduler), before, "a scheduler kernel sees the program the refused registration left");
     }
 
     /// What a kernel holds of the registered program beside its tables: egress, lazy stubs, os grants, the dispatch
@@ -816,40 +824,34 @@ mod tests {
     fn w15_a_refused_registration_leaves_no_program_state_outside_the_snapshot() {
         let kernel = bare_kernel();
         kernel.set_lazy_source(files(true, true));
-        let scheduler = kernel.owner_kernel();
         let before = program_state(&kernel);
         let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "label": "Home", "traits": [{ "ref": "Emitter" }] }]));
         let refused = kernel.register_schema(declaring(program(vec![main], late_page(true))));
         assert!(matches!(refused, Err(KernelError::LazyLoad { .. })), "the boot-loaded lazy file is missing: {refused:?}");
         assert_eq!(program_state(&kernel), before, "a refused registration left program state written");
-        assert_eq!(program_state(&scheduler), before, "a scheduler kernel sees the program state the refused registration left");
     }
 
     #[test]
     fn w15_control_a_registration_that_succeeds_writes_its_program_state() {
         let kernel = bare_kernel();
         kernel.set_lazy_source(files(true, false));
-        let scheduler = kernel.owner_kernel();
         let before = program_state(&kernel);
         let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "label": "Home", "traits": [{ "ref": "Emitter" }] }]));
         kernel.register_schema(declaring(program(vec![main], late_page(true)))).unwrap();
         let after = program_state(&kernel);
         assert_ne!(after, before);
         assert!(after.contains("https://a.example") && after.contains("Emitter") && after.contains("Home"), "{after}");
-        assert_eq!(program_state(&scheduler), after);
     }
 
     #[test]
     fn w15_control_a_registration_that_succeeds_is_seen_whole() {
         let kernel = bare_kernel();
         kernel.set_lazy_source(files(true, false));
-        let scheduler = kernel.owner_kernel();
         let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
         kernel.register_schema(program(vec![main], late_page(true))).unwrap();
         let (schemas, traits, _) = registered(&kernel);
         assert!(schemas.contains(&"App".to_string()), "{schemas:?}");
         assert!(traits.contains(&"Emitter".to_string()) && traits.contains(&"Hear".to_string()), "{traits:?}");
-        assert_eq!(registered(&scheduler), registered(&kernel));
     }
 
     #[test]

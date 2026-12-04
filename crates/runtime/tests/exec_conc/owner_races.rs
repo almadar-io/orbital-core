@@ -261,7 +261,7 @@ fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
 fn a_session_freed_while_its_dispatch_runs_is_freed_after_it_and_others_carry_on() {
     let kernel = served_with(shared_counter());
     let _ = field(&kernel, Some("doomed"), "View", "answer");
-    let _owner = kernel.viewer_owner("doomed").expect("a host serves the program's owners");
+    assert!(kernel.place_of_viewer("doomed").is_some(), "a host serves the program's owners");
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");

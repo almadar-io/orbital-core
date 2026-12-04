@@ -240,8 +240,8 @@ fn burn(served: &Served, n: usize) {
 
 /// The first `n` with frames `n` and `n + 1` on the same row kernel (`same`), or on two (`!same`).
 fn pair(served: &Served, same: bool) -> Option<usize> {
-    let owner = |n: usize| served.kernel.owner_of_frame(&frame(n));
-    (0..4096).find(|n| Arc::ptr_eq(&owner(*n), &owner(n + 1)) == same)
+    let owner = |n: usize| served.kernel.place_of_frame(&frame(n));
+    (0..4096).find(|n| (owner(*n) == owner(n + 1)) == same)
 }
 
 fn deferred_for(served: &Served, frame: &str) -> (String, CallSite) {

@@ -286,7 +286,7 @@ impl RuntimeKernel {
             Asking::Asked(continuation, requests) if pooled => return self.park_held_on_host_asks(runner, held, continuation, requests),
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
-                return here.park_asked(token, held, continuation, requests);
+                return here.park_asked(self, token, held, continuation, requests);
             }
         };
         self.yield_held(runner, held, continuation, parked);

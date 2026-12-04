@@ -112,7 +112,7 @@ fn lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
 #[test]
 fn a_host_threads_program_dispatch_reaching_a_keyed_row_is_a_program_message_whose_crossing_is_a_call() {
     let (kernel, _sink, _handles) = served();
-    let _ = kernel.viewer_owner("warm");
+    let _ = kernel.start_owners();
     let before = lock_path(&kernel);
     let (sent_first, first) = touch_from_a_host(&kernel, "h1");
     let (sent_second, second) = touch_from_a_host(&kernel, "h1");

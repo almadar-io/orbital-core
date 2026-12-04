@@ -554,8 +554,9 @@ fn touch_on_a_thread(served: &Served, session: String) -> Receiver<Result<(), St
 
 /// A session other than `tab-a` whose dispatches run on `tab-a`'s session kernel.
 fn neighbour_of_tab_a(served: &Served) -> String {
-    let owner = served.kernel.viewer_owner("tab-a").expect("a served program has session kernels");
-    (0..512).map(|i| format!("b{i}")).find(|b| served.kernel.viewer_owner(b).is_some_and(|other| Arc::ptr_eq(&other, &owner))).expect("a session on tab-a's kernel")
+    let place = served.kernel.place_of_viewer("tab-a");
+    assert!(place.is_some(), "a served program has session places");
+    (0..512).map(|i| format!("b{i}")).find(|b| served.kernel.place_of_viewer(b) == place).expect("a session on tab-a's place")
 }
 
 // EXEC-CONC-13 (owner 2026-11-30, Q1: a process in a call handles nothing else): while a session's dispatch waits on a

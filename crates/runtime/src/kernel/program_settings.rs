@@ -1,5 +1,4 @@
-//! What a host sets for the whole program (P-058 W14): held once and read by every kernel of the program, so a setting
-//! made after a scheduler kernel exists reaches it.
+//! What a host sets for the whole program (P-058 W14): held once and read by every kernel of the program.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -37,53 +36,4 @@ pub(crate) struct ProgramSettings {
     pub(super) asks_viewer: Arc<AtomicBool>,
     /// The trace and event streams the client host holds, by key: a `cancel-call` from any kernel of the program ends one.
     pub(super) host_streams: Arc<Mutex<std::collections::HashSet<String>>>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::*;
-    use crate::entity_source::{EntitySource, InMemoryEntityCache};
-
-    fn program() -> RuntimeKernel {
-        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
-    }
-
-    fn settings_of(kernel: &RuntimeKernel) -> (bool, bool, bool, bool, bool, bool) {
-        let ordering = std::sync::atomic::Ordering::SeqCst;
-        (
-            kernel.runs_client_traits(),
-            kernel.hop_effects(),
-            kernel.settings.stateful.load(ordering),
-            kernel.settings.host_fans_out.load(ordering),
-            kernel.is_seed_writer("Seed"),
-            kernel.settings.log_tags.read().is_some(),
-        )
-    }
-
-    #[test]
-    fn w14_a_setting_made_after_a_scheduler_kernel_exists_reaches_it() {
-        let program = program();
-        let scheduler = program.owner_kernel();
-        program.set_runs_client_traits(true);
-        program.set_hop_effects(true);
-        program.set_stateful(true);
-        program.set_host_fans_out(true);
-        program.set_seed_writer(Some("Seed".to_string()));
-        program.set_log_tags(Some(serde_json::Map::new()));
-        assert_eq!(settings_of(&scheduler), settings_of(&program), "a scheduler kernel kept the settings it was made with");
-        assert_eq!(settings_of(&scheduler), (true, true, true, true, true, true));
-    }
-
-    #[test]
-    fn w14_control_a_scheduler_kernel_made_after_a_setting_has_it() {
-        let program = program();
-        program.set_runs_client_traits(true);
-        program.set_hop_effects(true);
-        program.set_stateful(true);
-        program.set_host_fans_out(true);
-        program.set_seed_writer(Some("Seed".to_string()));
-        program.set_log_tags(Some(serde_json::Map::new()));
-        let scheduler = program.owner_kernel();
-        assert_eq!(settings_of(&scheduler), (true, true, true, true, true, true));
-    }
 }

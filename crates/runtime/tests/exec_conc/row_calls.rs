@@ -209,9 +209,9 @@ fn called_on(schedule: &Schedule, unit: &str) -> String {
 
 /// A row of `B` a row kernel other than `a1`'s of `A` owns.
 fn row_elsewhere(kernel: &Arc<RuntimeKernel>) -> String {
-    let a = kernel.owner_of_site("A", "a1");
-    assert!(!Arc::ptr_eq(&a, kernel), "the row a1 runs on a row kernel");
-    (0..512).map(|i| format!("b{i}")).find(|row| !Arc::ptr_eq(&kernel.owner_of_site("B", row), &a)).expect("two row kernels")
+    let a = kernel.place_of_site("A", "a1");
+    assert!(a.is_some(), "the row a1 runs on an owner place");
+    (0..512).map(|i| format!("b{i}")).find(|row| kernel.place_of_site("B", row) != a).expect("two owner places")
 }
 
 // P-058 L6, cycle 3, decided by the schedule: the answers of two rows on two row kernels each call the other's row, on one

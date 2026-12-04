@@ -61,14 +61,12 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 }
 
 #[test]
-fn two_owner_kernels_step_two_rows_in_parallel_and_the_program_reads_both() {
+fn two_owners_step_two_rows_in_parallel_and_the_program_reads_both() {
     let program = Arc::new(crate::support::TestKernel::server().register(program()));
-    let (one, two) = (Arc::new(program.owner_kernel()), Arc::new(program.owner_kernel()));
     let schedule = Schedule::new();
-    one.follow_schedule(schedule.clone(), "one");
-    two.follow_schedule(schedule.clone(), "two");
-    let a = { let one = Arc::clone(&one); std::thread::spawn(move || work(&one, "a", 1)) };
-    let b = { let two = Arc::clone(&two); std::thread::spawn(move || work(&two, "b", 1)) };
+    program.follow_schedule(schedule.clone(), "program");
+    let a = { let p = Arc::clone(&program); std::thread::spawn(move || { let _one = p.act_apart("one"); work(&p, "a", 1) }) };
+    let b = { let p = Arc::clone(&program); std::thread::spawn(move || { let _two = p.act_apart("two"); work(&p, "b", 1) }) };
     // Each owner is inside a unit of its own while the other is: neither waited for the other.
     schedule.await_at("one:unit-begin");
     schedule.await_at("two:unit-begin");
@@ -76,7 +74,8 @@ fn two_owner_kernels_step_two_rows_in_parallel_and_the_program_reads_both() {
     (a.join().unwrap(), b.join().unwrap());
     assert_eq!(state(&program, "a"), "done", "the program reads row a as owner one committed it");
     assert_eq!(state(&program, "b"), "done");
-    assert_eq!(state(&two, "a"), "done", "and so does every other owner");
+    let _other = program.act_apart("other");
+    assert_eq!(state(&program, "a"), "done", "and so does every other owner");
 }
 
 /// S9 (owner 2026-12-02): a kernel is no unit of exclusion. A second thread's entry into a kernel one thread stands inside
@@ -184,15 +183,18 @@ fn a_served_http_endpoints_keyed_rows_are_owned_by_schedulers_and_run_in_paralle
     let kernel = served_with(http_program());
     let rows: Vec<String> = (0..16).map(|i| format!("h{i}")).collect();
     for row in &rows {
-        assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", row), &kernel), "row {row} of an http page's keyed trait is a scheduler's");
+        assert!(kernel.place_of_site("Line", row).is_some(), "row {row} of an http page's keyed trait is a scheduler's");
     }
-    assert!(Arc::ptr_eq(&kernel.owner_of_site("Desk", "singleton"), &kernel), "control: a singleton stays on the program's kernel");
+    assert!(kernel.place_of_site("Desk", "singleton").is_none(), "control: a singleton stays on the program's own");
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
     let runs: Vec<_> = rows.iter().map(|row| {
-        let (owner, row) = (kernel.owner_of_site("Line", row), row.clone());
-        std::thread::spawn(move || owner.program_turn().dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap())
+        let (kernel, row) = (Arc::clone(&kernel), row.clone());
+        std::thread::spawn(move || {
+            let _on = kernel.act_as_site("Line", &row);
+            kernel.program_turn().dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap()
+        })
     }).collect();
     // With two schedulers or more, two of them are inside a unit of an http row of theirs at once.
     if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
@@ -314,10 +316,10 @@ fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
         }
     }
     let kernel = served_with(guarded_session_program());
-    let scheduler = |session: &str| kernel.viewer_owner(session).expect("a host serves the program's owners");
+    let scheduler = |session: &str| kernel.place_of_viewer(session).expect("a host serves the program's owners");
     let first = "g0".to_string();
     // Two sessions on two schedulers, when there are two (three cores or more); else they take turns on one.
-    let second = (1..256).map(|i| format!("g{i}")).find(|session| !Arc::ptr_eq(&scheduler(first.as_str()), &scheduler(session.as_str())));
+    let second = (1..256).map(|i| format!("g{i}")).find(|session| scheduler(first.as_str()) != scheduler(session.as_str()));
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
@@ -444,10 +446,10 @@ fn control_unserved_singletons_run_one_after_the_other() {
 #[test]
 fn no_row_is_owned_by_a_viewers_session_kernel() {
     let kernel = served();
-    let sessions: Vec<Arc<RuntimeKernel>> = (0..64).map(|s| kernel.viewer_owner(&format!("s{s}")).expect("a host serves the program's owners")).collect();
+    let sessions: Vec<usize> = (0..64).map(|s| kernel.place_of_viewer(&format!("s{s}")).expect("a host serves the program's owners")).collect();
     for row in (0..64).map(|r| format!("k{r}")) {
-        let owner = kernel.owner_of_site("Line", &row);
-        assert!(!sessions.iter().any(|session| Arc::ptr_eq(session, &owner)), "row {row} is owned by a viewer's session kernel");
+        let place = kernel.place_of_site("Line", &row);
+        assert!(!sessions.iter().any(|session| Some(*session) == place), "row {row} is owned by a viewer's session place");
     }
 }
 
@@ -456,7 +458,7 @@ fn no_row_is_owned_by_a_viewers_session_kernel() {
 fn control_sessions_and_rows_are_both_owned_by_schedulers() {
     let kernel = served();
     for i in 0..64 {
-        assert!(!Arc::ptr_eq(&kernel.viewer_owner(&format!("s{i}")).expect("served"), &kernel), "session s{i} runs on the program's kernel");
-        assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", &format!("k{i}")), &kernel), "row k{i} is owned by the program's kernel");
+        assert!(kernel.place_of_viewer(&format!("s{i}")).is_some(), "session s{i} runs on the program's own place");
+        assert!(kernel.place_of_site("Line", &format!("k{i}")).is_some(), "row k{i} is owned by the program's own place");
     }
 }

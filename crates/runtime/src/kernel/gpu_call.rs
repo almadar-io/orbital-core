@@ -925,7 +925,7 @@ impl RuntimeKernel {
     }
 
     pub(super) fn stage_key(&self) -> StageKey {
-        (self.id, orbital_core_base::sync::current_thread())
+        (self.step.scratches.kernel(), orbital_core_base::sync::current_thread())
     }
 
     /// End the step: its gpu table changes take hold when `committed`, and are dropped otherwise.
@@ -1275,21 +1275,50 @@ mod owner_staging_tests {
 
     /// `a` stages a gpu change in a step still running; `b`'s step fails and settles. Answers whether `a` still holds
     /// what it staged.
-    fn a_keeps_its_staging_after_bs_failed_step(a: &RuntimeKernel, b: &RuntimeKernel) -> bool {
-        a.gpu.staged(a.stage_key(), |_| ());
-        b.settle_gpu(false);
-        a.gpu.inner.lock().staged.contains_key(&a.stage_key())
+    fn a_keeps_its_staging_after_bs_failed_step(a_kernel: &RuntimeKernel, a: &Owner, b_kernel: &RuntimeKernel, b: &Owner) -> bool {
+        a.staged_gpu(a_kernel, |_| ());
+        b.settle_gpu(b_kernel, false);
+        a.holds_staging(a_kernel)
     }
 
     #[test]
     fn an_owners_staged_gpu_change_survives_another_owners_failed_step() {
         let program = program();
-        assert!(a_keeps_its_staging_after_bs_failed_step(&program.owner_kernel(), &program.owner_kernel()), "another owner's failed step dropped this owner's staged gpu change");
+        assert!(a_keeps_its_staging_after_bs_failed_step(&program, &Owner::new("a"), &program, &Owner::new("b")), "another owner's failed step dropped this owner's staged gpu change");
     }
 
     #[test]
     fn control_two_programs_never_share_gpu_staging() {
-        assert!(a_keeps_its_staging_after_bs_failed_step(&program(), &program()));
+        let (one, other) = (program(), program());
+        assert!(a_keeps_its_staging_after_bs_failed_step(&one, &Owner::new("a"), &other, &Owner::new("b")));
+    }
+
+    /// An owner apart from the others on one kernel: entering it again resumes the same scratch.
+    struct Owner(crate::kernel::owners::Apart);
+
+    impl Owner {
+        fn new(label: &'static str) -> Self {
+            Self(crate::kernel::owners::Apart::new(label))
+        }
+
+        fn act(&self, kernel: &RuntimeKernel) -> crate::kernel::run_scratch::Acting {
+            self.0.act(kernel)
+        }
+
+        fn settle_gpu(&self, kernel: &RuntimeKernel, committed: bool) {
+            let _acting = self.act(kernel);
+            kernel.settle_gpu(committed);
+        }
+
+        fn staged_gpu<R>(&self, kernel: &RuntimeKernel, f: impl FnOnce(&mut GpuTable) -> R) -> R {
+            let _acting = self.act(kernel);
+            kernel.gpu.staged(kernel.stage_key(), f)
+        }
+
+        fn holds_staging(&self, kernel: &RuntimeKernel) -> bool {
+            let _acting = self.act(kernel);
+            kernel.gpu.inner.lock().staged.contains_key(&kernel.stage_key())
+        }
     }
 
     fn committed(kernel: &RuntimeKernel) -> GpuTable {
@@ -1310,18 +1339,18 @@ mod owner_staging_tests {
         }
     }
 
-    fn adds_device(kernel: &RuntimeKernel, id: i64) {
-        kernel.gpu.staged(kernel.stage_key(), |table| table.add_device(id, 64)).expect("add device");
+    fn adds_device(kernel: &RuntimeKernel, owner: &Owner, id: i64) {
+        owner.staged_gpu(kernel, |table| table.add_device(id, 64)).expect("add device");
     }
 
     #[test]
     fn overlapping_owner_steps_both_keep_the_devices_they_added() {
         let program = program();
-        let (a, b) = (program.owner_kernel(), program.owner_kernel());
-        adds_device(&a, 1);
-        adds_device(&b, 2);
-        a.settle_gpu(true);
-        b.settle_gpu(true);
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        adds_device(&program, &a, 1);
+        adds_device(&program, &b, 2);
+        a.settle_gpu(&program, true);
+        b.settle_gpu(&program, true);
         let table = committed(&program);
         assert!(live_device(&table, 1), "the later settle erased the device the earlier step committed");
         assert!(live_device(&table, 2));
@@ -1330,11 +1359,11 @@ mod owner_staging_tests {
     #[test]
     fn control_owner_steps_one_after_the_other_keep_both_devices() {
         let program = program();
-        let (a, b) = (program.owner_kernel(), program.owner_kernel());
-        adds_device(&a, 1);
-        a.settle_gpu(true);
-        adds_device(&b, 2);
-        b.settle_gpu(true);
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        adds_device(&program, &a, 1);
+        a.settle_gpu(&program, true);
+        adds_device(&program, &b, 2);
+        b.settle_gpu(&program, true);
         let table = committed(&program);
         assert!(live_device(&table, 1) && live_device(&table, 2));
     }
@@ -1342,16 +1371,16 @@ mod owner_staging_tests {
     fn handle_add_and_device_close(overlap: bool) -> GpuTable {
         let program = program();
         seed_devices(&program, &[1, 2]);
-        let (a, b) = (program.owner_kernel(), program.owner_kernel());
-        a.gpu.staged(a.stage_key(), |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        a.staged_gpu(&program, |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
         if !overlap {
-            a.settle_gpu(true);
+            a.settle_gpu(&program, true);
         }
-        b.gpu.staged(b.stage_key(), |table| table.close_device(2));
+        b.staged_gpu(&program, |table| table.close_device(2));
         if overlap {
-            a.settle_gpu(true);
+            a.settle_gpu(&program, true);
         }
-        b.settle_gpu(true);
+        b.settle_gpu(&program, true);
         committed(&program)
     }
 
@@ -1374,17 +1403,17 @@ mod owner_staging_tests {
     /// right after `a`'s commit and after `b`'s failed settle.
     fn failed_step_after_a_commit(overlap: bool) -> (String, String) {
         let program = program();
-        let (a, b) = (program.owner_kernel(), program.owner_kernel());
-        adds_device(&a, 1);
+        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        adds_device(&program, &a, 1);
         if overlap {
-            adds_device(&b, 2);
+            adds_device(&program, &b, 2);
         }
-        a.settle_gpu(true);
+        a.settle_gpu(&program, true);
         let after_a = format!("{:?}", committed(&program));
         if !overlap {
-            adds_device(&b, 2);
+            adds_device(&program, &b, 2);
         }
-        b.settle_gpu(false);
+        b.settle_gpu(&program, false);
         (after_a, format!("{:?}", committed(&program)))
     }
 
@@ -1405,9 +1434,9 @@ mod owner_staging_tests {
     fn completion_during_a_step(overlap: bool) -> GpuTable {
         let program = program();
         seed_devices(&program, &[1]);
-        let a = program.owner_kernel();
-        let step = |a: &RuntimeKernel| {
-            a.gpu.staged(a.stage_key(), |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
+        let a = Owner::new("a");
+        let step = |a: &Owner| {
+            a.staged_gpu(&program, |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
         };
         if overlap {
             step(&a);
@@ -1417,7 +1446,7 @@ mod owner_staging_tests {
         if !overlap {
             step(&a);
         }
-        a.settle_gpu(true);
+        a.settle_gpu(&program, true);
         committed(&program)
     }
 

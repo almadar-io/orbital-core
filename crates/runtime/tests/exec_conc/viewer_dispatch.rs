@@ -212,18 +212,18 @@ fn steps_of(outcomes: &DispatchOutcomes) -> Vec<Step> {
 
 /// Viewers whose dispatches run on the same session kernel as `first`, `first` included.
 fn viewers_with(kernel: &RuntimeKernel, first: &str, count: usize) -> Vec<String> {
-    let owner = kernel.viewer_owner(first).expect("a served program has session kernels");
+    let place = kernel.place_of_viewer(first).expect("a served program has session places");
     std::iter::once(first.to_string())
         .chain((0..100_000).map(|i| format!("{first}-{i}")))
-        .filter(|viewer| kernel.viewer_owner(viewer).is_some_and(|other| Arc::ptr_eq(&other, &owner)))
+        .filter(|viewer| kernel.place_of_viewer(viewer) == Some(place))
         .take(count)
         .collect()
 }
 
 /// A viewer whose dispatches run on another session kernel than `first`'s: `None` with one session kernel.
 fn viewer_apart(kernel: &RuntimeKernel, first: &str) -> Option<String> {
-    let owner = kernel.viewer_owner(first)?;
-    (0..512).map(|i| format!("apart-{i}")).find(|viewer| kernel.viewer_owner(viewer).is_some_and(|other| !Arc::ptr_eq(&other, &owner)))
+    let place = kernel.place_of_viewer(first)?;
+    (0..512).map(|i| format!("apart-{i}")).find(|viewer| kernel.place_of_viewer(viewer).is_some_and(|other| other != place))
 }
 
 /// Every owner's mailbox message under `schedule`, in the order they started, as `(owner, kind…)`.

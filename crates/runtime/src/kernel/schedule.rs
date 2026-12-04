@@ -180,9 +180,8 @@ impl RuntimeKernel {
     /// Stop at this kernel's points under `schedule`, each named `<label>:<point>`. The scheduler kernels a served
     /// program runs its owners on follow it too, as `scheduler-<n>`.
     pub fn follow_schedule(&self, schedule: Arc<Schedule>, label: &str) {
-        *self.schedule.write() = Some((schedule.clone(), label.to_string()));
+        *self.schedule.write() = Some((schedule, label.to_string()));
         self.store_calls.follow(self.schedule_tap());
-        self.schedulers_follow(&schedule);
     }
 
     /// The schedule this kernel follows, for the scheduler kernels made after it began to.
@@ -190,15 +189,27 @@ impl RuntimeKernel {
         self.schedule.read().as_ref().map(|(schedule, _)| schedule.clone())
     }
 
-    /// Label this kernel for `schedule` without reaching its schedulers (it is one).
-    pub(super) fn follow_as_scheduler(&self, schedule: Arc<Schedule>, index: usize) {
-        *self.schedule.write() = Some((schedule, format!("scheduler-{index}")));
+    /// The label this thread's steps go by in the schedule: the kernel's own for the program, `scheduler-<n>` for the
+    /// place of the process it acts as (P-058 W16: one kernel, the place names the scheduler).
+    fn schedule_label(&self, own: &str, place: Option<usize>) -> String {
+        if let Some(label) = super::run_scratch::acting_label(self.id) {
+            return label.to_string();
+        }
+        place.map_or_else(|| own.to_string(), |index| format!("scheduler-{index}"))
     }
 
     pub(crate) fn schedule_point(&self, point: &str) {
         let followed = self.schedule.read().clone();
         if let Some((schedule, label)) = followed {
-            schedule.at(format!("{label}:{point}"));
+            schedule.at(format!("{}:{point}", self.schedule_label(&label, self.owner_index())));
+        }
+    }
+
+    /// [`Self::schedule_note`] for the place `place`, whichever this thread acts at.
+    pub(crate) fn schedule_note_as(&self, place: Option<usize>, point: &str) {
+        let followed = self.schedule.read().clone();
+        if let Some((schedule, label)) = followed {
+            schedule.note(format!("{}:{point}", self.schedule_label(&label, place)));
         }
     }
 
@@ -212,7 +223,8 @@ impl RuntimeKernel {
     /// The means to record points in the schedule this kernel follows, for a call slot that lands on another thread;
     /// `None` when it follows none.
     pub(crate) fn schedule_tap(&self) -> Option<ScheduleTap> {
-        self.schedule.read().clone().map(|(schedule, label)| ScheduleTap { schedule, label })
+        let place = self.owner_index();
+        self.schedule.read().clone().map(|(schedule, label)| ScheduleTap { label: self.schedule_label(&label, place), schedule })
     }
 }
 
@@ -337,23 +349,44 @@ mod tests {
         })
     }
 
-    /// Two kernels, each stopped inside a unit of its own dispatch; answers what `a` reads as the dispatch whose unit
-    /// it is running before and after `b` began its unit.
-    fn origin_seen_by_a_around_bs_unit(a: Arc<RuntimeKernel>, b: Arc<RuntimeKernel>) -> (Option<u64>, Option<u64>) {
-        let held = |kernel: &RuntimeKernel| match kernel.held_dispatches().as_slice() {
+    /// [`work`] on a thread that acts as `owner`.
+    fn work_as(kernel: Arc<RuntimeKernel>, row: &'static str, owner: Arc<crate::kernel::owners::Apart>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let _owner = owner.act(&kernel);
+            kernel.program_turn().dispatch("Line", Some(row), "WORK", from_json_value(&json!({})).unwrap()).unwrap();
+        })
+    }
+
+    fn one_held(kernel: &RuntimeKernel) -> Option<u64> {
+        match kernel.held_dispatches().as_slice() {
             [one] => Some(*one),
             [] => None,
-            many => panic!("one unit runs on the kernel, yet it holds {} origins", many.len()),
-        };
+            many => panic!("one unit runs for the owner, yet it holds {} origins", many.len()),
+        }
+    }
+
+    /// Two owners, each stopped inside a unit of its own dispatch; answers what `a` reads as the dispatch whose unit it
+    /// is running before and after `b` began its unit. With `b` absent, both are owners of the one program `a`.
+    fn origin_seen_by_a_around_bs_unit(a: Arc<RuntimeKernel>, b: Option<Arc<RuntimeKernel>>) -> (Option<u64>, Option<u64>) {
         let schedule = Schedule::new();
+        let (owner_a, owner_b) = (Arc::new(crate::kernel::owners::Apart::new("a")), Arc::new(crate::kernel::owners::Apart::new("b")));
         a.follow_schedule(schedule.clone(), "a");
-        b.follow_schedule(schedule.clone(), "b");
-        let ran_a = work(a.clone(), "row-a");
+        let ran_a = work_as(a.clone(), "row-a", owner_a.clone());
         schedule.await_at("a:unit-begin");
-        let before = held(&a);
-        let ran_b = work(b.clone(), "row-b");
+        let read_a = || {
+            let _a = owner_a.act(&a);
+            one_held(&a)
+        };
+        let before = read_a();
+        let ran_b = match b {
+            Some(b) => {
+                b.follow_schedule(schedule.clone(), "b");
+                work(b, "row-b")
+            }
+            None => work_as(a.clone(), "row-b", owner_b),
+        };
         schedule.await_at("b:unit-begin");
-        let after = held(&a);
+        let after = read_a();
         schedule.run_free();
         ran_a.join().unwrap();
         ran_b.join().unwrap();
@@ -362,15 +395,14 @@ mod tests {
 
     #[test]
     fn an_owners_unit_keeps_its_dispatch_origin_while_another_owner_steps() {
-        let program = program();
-        let (before, after) = origin_seen_by_a_around_bs_unit(Arc::new(program.owner_kernel()), Arc::new(program.owner_kernel()));
+        let (before, after) = origin_seen_by_a_around_bs_unit(program(), None);
         assert!(before.is_some(), "a unit in flight holds its dispatch's origin");
         assert_eq!(after, before, "another owner's unit replaced the origin of the unit this owner is running");
     }
 
     #[test]
     fn control_two_programs_never_share_a_dispatch_origin() {
-        let (before, after) = origin_seen_by_a_around_bs_unit(program(), program());
+        let (before, after) = origin_seen_by_a_around_bs_unit(program(), Some(program()));
         assert!(before.is_some());
         assert_eq!(after, before);
     }

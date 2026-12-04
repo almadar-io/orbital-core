@@ -251,7 +251,7 @@ fn served_keyed() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let kernel = served_keyed_kernel();
     for row in ROWS {
-        assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", row), &kernel), "row {row} is a scheduler's");
+        assert!(kernel.place_of_site("Line", row).is_some(), "row {row} is a scheduler's");
     }
     let bodies: Vec<Value> = ROWS.iter().map(|row| payload(json!({ "key": row }))).collect();
     bench("served_keyed", |i| {
@@ -267,7 +267,7 @@ fn served_keyed() {
 fn served_two_owners() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let kernel = served_keyed_kernel();
-    assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", ROWS[0]), &kernel.owner_of_site("Line", ROWS[1])), "rows r0 and r1 are two schedulers'");
+    assert_ne!(kernel.place_of_site("Line", ROWS[0]), kernel.place_of_site("Line", ROWS[1]), "rows r0 and r1 are two schedulers'");
     let bodies: Vec<Value> = ROWS[..2].iter().map(|row| payload(json!({ "key": row }))).collect();
     let run = |count: usize| {
         std::thread::scope(|scope| {

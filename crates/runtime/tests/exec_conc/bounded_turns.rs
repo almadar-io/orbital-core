@@ -132,9 +132,9 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 
 /// A row of `Line` on the same row kernel as `row`, and one on another: `None` when the pool has one row kernel.
 fn neighbour_and_stranger(kernel: &Arc<RuntimeKernel>, row: &str) -> Option<(String, String)> {
-    let owner = kernel.owner_of_site("Line", row);
-    let neighbour = (0..512).map(|i| format!("n{i}")).find(|other| Arc::ptr_eq(&kernel.owner_of_site("Line", other), &owner))?;
-    let stranger = (0..512).map(|i| format!("s{i}")).find(|other| !Arc::ptr_eq(&kernel.owner_of_site("Line", other), &owner))?;
+    let owner = kernel.place_of_site("Line", row);
+    let neighbour = (0..512).map(|i| format!("n{i}")).find(|other| kernel.place_of_site("Line", other) == owner)?;
+    let stranger = (0..512).map(|i| format!("s{i}")).find(|other| kernel.place_of_site("Line", other) != owner)?;
     Some((neighbour, stranger))
 }
 

@@ -78,8 +78,8 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 
 /// A session other than `of` whose dispatches run on `of`'s session kernel.
 fn neighbour_of(kernel: &RuntimeKernel, of: &str) -> String {
-    let owner = kernel.viewer_owner(of).expect("a served program has session kernels");
-    (0..512).map(|i| format!("b{i}")).find(|b| kernel.viewer_owner(b).is_some_and(|other| Arc::ptr_eq(&other, &owner))).expect("a session on the same kernel")
+    let place = kernel.place_of_viewer(of).expect("a served program has session places");
+    (0..512).map(|i| format!("b{i}")).find(|b| kernel.place_of_viewer(b) == Some(place)).expect("a session on the same kernel")
 }
 
 /// `session`'s `TOUCH` held by the schedule inside its unit on its session kernel.

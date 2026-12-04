@@ -172,10 +172,10 @@ fn twin(viewer: &str, event: &str, body: serde_json::Value) -> Vec<Step> {
 
 /// Viewers whose dispatches run on the same session kernel as `first`, `first` included.
 fn viewers_with(kernel: &RuntimeKernel, first: &str, count: usize) -> Vec<String> {
-    let owner = kernel.viewer_owner(first).expect("a served program has session kernels");
+    let place = kernel.place_of_viewer(first).expect("a served program has session places");
     std::iter::once(first.to_string())
         .chain((0..100_000).map(|i| format!("{first}-{i}")))
-        .filter(|viewer| kernel.viewer_owner(viewer).is_some_and(|other| Arc::ptr_eq(&other, &owner)))
+        .filter(|viewer| kernel.place_of_viewer(viewer) == Some(place))
         .take(count)
         .collect()
 }

@@ -1253,22 +1253,30 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
 }
 
 impl KernelCompletionSink {
+    /// The program's kernel, acting as the process that owns `site`'s row unless this thread already does (P-058 W16).
+    fn owner_turn(&self, site: &CallSite, key: &str) -> Option<(Arc<RuntimeKernel>, Option<crate::kernel::run_scratch::Acting>)> {
+        let owner = self.owner_kernel(site, key)?;
+        let kernel = self.kernel.upgrade()?;
+        let acting = (kernel.acting().as_ref() != Some(&owner)).then(|| kernel.act_as(owner));
+        Some((kernel, acting))
+    }
+
     /// The kernel that owns `site`'s row (EXEC-CONC-10): a scheduler for a program-wide row, else the program's.
     /// A store driver's work belongs to the driver's frame, a program-session row: the row kernel the frame's key chose,
     /// never chosen through the session that asked the store.
-    fn owner_kernel(&self, site: &CallSite, key: &str) -> Option<Arc<RuntimeKernel>> {
+    fn owner_kernel(&self, site: &CallSite, key: &str) -> Option<crate::kernel::process::ProcessId> {
         let kernel = self.kernel.upgrade()?;
         let frame = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.store_frame.clone());
         if let Some(frame) = frame.or_else(|| kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone())) {
-            return Some(kernel.owner_of_frame(&frame));
+            return Some(crate::kernel::process::ProcessId::Frame(frame));
         }
         let owner = kernel.owner_of_site(&site.trait_name, &site.entity_id);
-        if !Arc::ptr_eq(&owner, &kernel) {
+        if owner != crate::kernel::process::ProcessId::Program {
             return Some(owner);
         }
-        // An ask a viewer's dispatch made completes on that viewer's scheduler, as the rest of its work runs there.
+        // An ask a viewer's dispatch made completes in that viewer's session, as the rest of its work runs there.
         let viewer = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session_held().or_else(|| requester.asker_held()));
-        Some(viewer.and_then(|viewer| kernel.viewer_owner(&viewer)).unwrap_or(kernel))
+        Some(viewer.and_then(|viewer| kernel.viewer_owner(&viewer)).unwrap_or(owner))
     }
 }
 
@@ -1331,7 +1339,7 @@ impl KernelCompletionSink {
     /// `Down` ([`Self::drop_completion`]).
     fn to_owner(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind, taken: Option<Taken>) {
         enum To {
-            Owner(Arc<RuntimeKernel>),
+            Owner(crate::kernel::process::ProcessId),
             Frame(String),
         }
         let ticket = self.handed_ticket(key);
@@ -1381,8 +1389,8 @@ impl KernelCompletionSink {
             receipt: Some(crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket, taken))),
         };
         let sent = match to {
-            To::Owner(owner) => kernel.mail_completion(&owner, None, completion),
-            To::Frame(frame) => kernel.mail_completion(&kernel.owner_of_frame(&frame), Some(&frame), completion),
+            To::Owner(owner) => kernel.mail_completion(owner, completion),
+            To::Frame(frame) => kernel.mail_completion(crate::kernel::process::ProcessId::Frame(frame), completion),
         };
         if let Err(refused) = sent {
             let crate::kernel::owners::OwnerCompletion { key, receipt, .. } = refused;
@@ -1415,7 +1423,7 @@ impl KernelCompletionSink {
 
     fn complete_now(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
         let outcome = self.finish_tls(key, outcome);
-        let Some(kernel) = self.owner_kernel(site, key) else { return };
+        let Some((kernel, _acting)) = self.owner_turn(site, key) else { return };
         match kernel.completion_route(site, key, outcome) {
             Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed),
             None => self.answer_unrouted(key),
@@ -1444,7 +1452,7 @@ impl KernelCompletionSink {
     }
 
     fn ended_now(&self, site: &CallSite, key: &str) {
-        let Some(kernel) = self.owner_kernel(site, key) else { return };
+        let Some((kernel, _acting)) = self.owner_turn(site, key) else { return };
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
         let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
@@ -1513,7 +1521,7 @@ impl KernelCompletionSink {
     /// it defers again keeps that requester. The route itself runs through [`RuntimeKernel::dispatch_route`].
     fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool) {
         // A completion that outlives its kernel has nothing to dispatch into.
-        let Some(kernel) = self.owner_kernel(site, key) else { return };
+        let Some((kernel, _acting)) = self.owner_turn(site, key) else { return };
         let (requester, ticket) = self.requester_of(key);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
         let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
@@ -1707,9 +1715,9 @@ mod tests {
         assert_eq!(booked.0.store_frame.as_deref(), Some("store-9"));
         assert_eq!((booked.0.session(), booked.0.asker(), booked.0.client_id.as_deref(), booked.1), (None, None, None, false));
         let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
-        assert!(Arc::ptr_eq(&ran_on, &kernel.owner_of_frame("store-9")), "a store frame's completion runs on its frame's kernel");
+        assert_eq!(ran_on, crate::kernel::process::ProcessId::Frame("store-9".to_string()), "a store frame's completion runs as its frame");
         let viewers = kernel.viewer_owner("tab-a").expect("a served program has session kernels");
-        assert!(!Arc::ptr_eq(&ran_on, &viewers), "a store frame's completion runs on the asking session's kernel");
+        assert_ne!(ran_on, viewers, "a store frame's completion runs as the asking session");
     }
 
     #[test]
@@ -1725,10 +1733,10 @@ mod tests {
 
     #[test]
     fn control_a_completion_with_no_store_leg_runs_on_its_sites_owner() {
-        let (sink, kernel) = served_sink();
+        let (sink, _kernel) = served_sink();
         sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
         let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
-        assert!(Arc::ptr_eq(&ran_on, &kernel));
+        assert_eq!(ran_on, crate::kernel::process::ProcessId::Program);
     }
 
     fn opened_ago(sink: &KernelCompletionSink, key: &str, ms: f64) {

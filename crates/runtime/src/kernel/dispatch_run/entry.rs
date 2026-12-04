@@ -121,7 +121,7 @@ impl RuntimeKernel {
     /// The dispatches that crashed on the program's kernels.
     pub(crate) fn dispatches_crashed(&self) -> usize {
         let crashed = DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.program_kernels().iter().map(|kernel| crashed.get(&kernel.id).copied().unwrap_or(0)).sum()
+        crashed.get(&self.id).copied().unwrap_or(0)
     }
 
     /// A route mount's payload with the params of the route it opens: a leg's payload may lack them (a browser posts
@@ -188,8 +188,11 @@ impl RuntimeKernel {
         let announce_lineage = Arc::new(super::mount_barrier::MountLineage::default());
         let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
-            let (kernel, row) = (Arc::clone(self), entity_id);
-            Box::new(move |turn| turn.on(&kernel).start_dispatch_announce(announced, row.as_deref()))
+            let (acting, row) = (self.acting(), entity_id);
+            Box::new(move |turn| match acting {
+                Some(process) => turn.acting_as(process).start_dispatch_announce(announced, row.as_deref()),
+                None => turn.start_dispatch_announce(announced, row.as_deref()),
+            })
         };
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)), true);
         match (announce.resend.clone(), self.owners.get().cloned()) {
@@ -450,7 +453,7 @@ impl crate::kernel::Turn<'_> {
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_entry_owner() {
-            return self.on(&owner).dispatch_entered(trait_name, entity_id, event_name, payload, delivery, log);
+            return self.acting_as(owner.clone()).dispatch_entered(trait_name, entity_id, event_name, payload, delivery, log);
         }
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let (delivery, log) = (delivery.cloned(), log.cloned());
@@ -544,7 +547,7 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_entry_owner() {
-            return self.on(&owner).dispatch_each(traits, entity_id, event_name, payload);
+            return self.acting_as(owner.clone()).dispatch_each(traits, entity_id, event_name, payload);
         }
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.map(str::to_string), event_name.to_string());
         self.run_here(move |kernel| kernel.start_dispatch_each(&traits, entity_id.as_deref(), &event_name, payload, None, None))
@@ -562,7 +565,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).start_dispatch_each(traits, entity_id, event_name, payload, delivery, log).map(|progress| RuntimeKernel::owned_by(progress, &owner));
+            return self.acting_as(owner.clone()).start_dispatch_each(traits, entity_id, event_name, payload, delivery, log).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.admit_entry()?;
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
@@ -583,7 +586,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).dispatch_mount(seeds, entity_id, payload);
+            return self.acting_as(owner.clone()).dispatch_mount(seeds, entity_id, payload);
         }
         self.dispatch_route_mount(None, seeds, entity_id, payload)
     }
@@ -599,7 +602,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).dispatch_route_mount(route, seeds, entity_id, payload);
+            return self.acting_as(owner.clone()).dispatch_route_mount(route, seeds, entity_id, payload);
         }
         self.dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
@@ -626,7 +629,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
+            return self.acting_as(owner.clone()).dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
         }
         let payload = self.with_route_params(route, payload);
         self.require_payload(
@@ -710,7 +713,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner().or_else(|| self.row_dispatch_owner(trait_name, entity_id)) {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step).map(|progress| RuntimeKernel::owned_by(progress, &owner));
+            return self.acting_as(owner.clone()).start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
@@ -731,7 +734,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).start_dispatch_mount(seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
+            return self.acting_as(owner.clone()).start_dispatch_mount(seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.start_dispatch_route_mount(None, seeds, entity_id, payload)
     }
@@ -746,7 +749,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).start_dispatch_route_mount(route, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
+            return self.acting_as(owner.clone()).start_dispatch_route_mount(route, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.start_dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
@@ -762,7 +765,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
+            return self.acting_as(owner.clone()).start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         let payload = self.with_route_params(route, payload);
         self.admit_entry()?;
@@ -781,7 +784,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
-            return self.on(&owner).start_dispatch_announce(deliveries, entity_id).map(|progress| RuntimeKernel::owned_by(progress, &owner));
+            return self.acting_as(owner.clone()).start_dispatch_announce(deliveries, entity_id).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         self.admit_entry()?;
         let mut run = self.run_of_mount(&[], entity_id, Value::Null);
@@ -828,8 +831,8 @@ impl crate::kernel::Turn<'_> {
         mut continuation: DispatchContinuation,
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = continuation.owner.clone().filter(|owner| !std::ptr::eq(Arc::as_ptr(owner), self.kernel())) {
-            return self.on(&owner).resume(continuation, replies).map(|progress| RuntimeKernel::owned_by(progress, &owner));
+        if let Some(owner) = continuation.owner.clone().filter(|owner| self.acting().as_ref() != Some(owner)) {
+            return self.acting_as(owner.clone()).resume(continuation, replies).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
         if let Some(asks) = continuation.run.context.take_asks() {
             asks.resumed();
@@ -1385,16 +1388,18 @@ mod dispatch_context_tests {
     #[test]
     fn w14_a_mount_announcing_for_a_session_is_seen_by_every_kernel_that_runs_it() {
         let (program, _) = asking_page();
-        let scheduler = program.owner_kernel();
+        let _scheduler = program.act_apart("scheduler");
         let _announcing = Announcing::enter(&program.records, crate::kernel::dispatch_scope::table_key(None));
-        assert!(scheduler.program_turn().mount_announcing(), "a scheduler kernel running the announce did not see it announcing");
+        assert!(program.program_turn().mount_announcing(), "a scheduler place running the announce did not see it announcing");
     }
 
     #[test]
     fn w14_control_no_mount_announcing_holds_nothing_back() {
         let (program, _) = asking_page();
-        let scheduler = program.owner_kernel();
-        assert!(!scheduler.program_turn().mount_announcing());
+        {
+            let _scheduler = program.act_apart("scheduler");
+            assert!(!program.program_turn().mount_announcing());
+        }
         assert!(!program.program_turn().mount_announcing());
     }
 
@@ -1859,7 +1864,7 @@ mod dispatch_peak_tests {
     }
 
     fn open_peaks(kernel: &RuntimeKernel) -> usize {
-        kernel.program_kernels().iter().map(|owner| owner.dispatch_peaks_count()).sum()
+        kernel.dispatch_peaks_count()
     }
 
     fn desk_state(kernel: &RuntimeKernel, session: &str) -> String {

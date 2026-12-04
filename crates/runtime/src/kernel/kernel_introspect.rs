@@ -1148,16 +1148,16 @@ impl RuntimeKernel {
         let (mut program_inbox, mut asker_inbox) = (0, 0);
         let (mut settled_rows, mut render_scopes, mut step_costs, mut dispatch_peaks) = (0, 0, 0, 0);
         let client_run = self.introspect.client_run.lock().as_ref().map_or(0, Vec::len);
-        for kernel in self.program_kernels() {
-            for scratch in kernel.step.scratches.all() {
+        for id in self.place_scratch_ids() {
+            for scratch in self.step.unit.scratches(id) {
                 program_inbox += scratch.program_inbox.read().len();
                 asker_inbox += scratch.asker_inbox.read().len();
                 render_scopes += scratch.render_scopes.read().len();
                 settled_rows += scratch.settled_rows.read().len();
             }
-            step_costs += kernel.step_costs.lock().len();
-            dispatch_peaks += kernel.dispatch_peaks_count();
         }
+        step_costs += self.step_costs.lock().len();
+        dispatch_peaks += self.dispatch_peaks_count();
         counted.extend([
             ("mountHeld", mount_held),
             ("mountAwaiting", mount_awaiting),

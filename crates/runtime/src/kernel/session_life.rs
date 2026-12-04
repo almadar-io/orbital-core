@@ -437,9 +437,8 @@ impl RuntimeKernel {
 
     pub(super) fn end_session_in_turn(&self, session: &str) {
         self.bind_session_ends();
-        let owner = self.viewer_owner(session);
-        let kernel = owner.as_deref().unwrap_or(self);
-        if kernel.admit_entry().is_err() {
+        let _acting = self.viewer_owner(session).map(|owner| self.act_as(owner));
+        if self.admit_entry().is_err() {
             return;
         }
         self.session_lives.end_asked_for(session);
@@ -595,7 +594,10 @@ mod tests {
         let stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
-        let stepping = owner.hold_session_turn(Some("ana")).expect("a session kernel holds its session's turn");
+        let stepping = {
+            let _on = kernel.act_as(owner);
+            kernel.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn")
+        };
         let freeing = std::thread::spawn(move || drop(stream));
         until("the stream's end neither queued behind the session's turn nor freed", || freeing.is_finished() || !kernel.queued_session_ends("ana").is_empty());
         assert_eq!(kernel.armed_rows(), 1, "the quiet path freed the session while its own message was parked");
@@ -617,14 +619,16 @@ mod tests {
         let _stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
-        let parked = owner.hold_session_turn(Some("ana")).expect("a session kernel holds its session's turn");
-        let stepping = owner.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));
+        let on = kernel.act_as(owner);
+        let parked = kernel.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn");
+        let stepping = kernel.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));
         kernel.free_session("ana");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the end is queued behind the session's parked message");
         assert!(kernel.program_turn().admit_request(Some("ana"), true, true).is_err(), "the mount ran past the queued end");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the refused mount dropped or ran the queued end");
         drop(stepping);
         drop(parked);
+        drop(on);
         until("the queued end ran in its scheduler's turn", || !kernel.owner_work_in_flight() && kernel.queued_session_ends("ana").is_empty());
         assert!(kernel.program_turn().admit_request(Some("ana"), true, true).is_ok(), "the mount after the end was refused");
     }
