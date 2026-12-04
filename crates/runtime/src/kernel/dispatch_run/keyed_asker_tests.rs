@@ -28,10 +28,12 @@ fn kernel_with(answered_from: &str) -> Arc<RuntimeKernel> {
     let asker = trait_def(
         "Asker",
         "Question",
-        &["idle", "waiting", "done"],
+        &["idle", "waiting", "done", "twice"],
         serde_json::json!([
             { "from": "idle", "to": "waiting", "event": "GO", "effects": [["emit", "ASK", { "key": "@payload.key" }]] },
-            { "from": "waiting", "to": "done", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.key"]] }
+            { "from": "waiting", "to": "done", "event": "ANSWERED",
+              "effects": [["set", "@entity.got", "@payload.key"], ["emit", "ASK", { "key": "again" }]] },
+            { "from": "done", "to": "twice", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.key"]] }
         ]),
         serde_json::json!([{ "event": "ASK", "scope": "external", "payloadSchema": key_field() }]),
         serde_json::json!([{ "event": "ANSWERED", "triggers": "ANSWERED",
@@ -156,4 +158,49 @@ fn edge_a_reply_after_the_row_closed_reaches_no_viewer() {
     ask_as(&kernel, "tab-2", "k9");
     frame(&kernel, "FRAME", "k1");
     assert_eq!(asker_in(&kernel, Some("tab-2")).0, "waiting", "a closed row's key remembers no viewer");
+}
+
+#[test]
+fn edge_a_request_the_viewer_makes_while_hearing_a_reply_opens_a_row_that_answers_it_too() {
+    let kernel = kernel_with("Calls");
+    ask_as(&kernel, "tab-1", "k1");
+    frame(&kernel, "FRAME", "k1");
+    assert_eq!(asker_in(&kernel, Some("tab-1")).0, "done", "the first reply reached tab-1, which asked again");
+    frame(&kernel, "FRAME", "again");
+    let (state, entity) = asker_in(&kernel, Some("tab-1"));
+    assert_eq!(state, "twice", "the row tab-1's second request opened answers tab-1: {entity}");
+    assert_eq!(entity["got"], serde_json::json!("again"));
+}
+
+fn key_session(kernel: &RuntimeKernel) -> Option<String> {
+    let key = kernel.io.host_key("ask-1");
+    crate::resumable::call_key_session(&key).flatten().map(str::to_string)
+}
+
+#[test]
+fn exec_dist_9_an_ask_a_program_step_makes_for_a_viewer_names_that_viewer() {
+    let kernel = kernel_with("Calls");
+    let _asker = kernel.enter_asker(Some(Arc::from("tab-1")));
+    assert_eq!(key_session(&kernel).as_deref(), Some("tab-1"));
+}
+
+#[test]
+fn control_an_ask_a_program_step_makes_for_no_viewer_names_none() {
+    let kernel = kernel_with("Calls");
+    assert_eq!(key_session(&kernel), None);
+}
+
+#[test]
+fn control_a_store_drivers_ask_names_no_viewer_even_inside_a_viewers_step() {
+    let kernel = kernel_with("Calls");
+    let _asker = kernel.enter_asker(Some(Arc::from("tab-1")));
+    let _seam = kernel.enter_store_seam();
+    assert_eq!(key_session(&kernel), None);
+}
+
+#[test]
+fn control_an_ask_a_viewers_own_step_makes_names_its_session() {
+    let kernel = kernel_with("Calls");
+    let _session = kernel.enter_session("tab-2");
+    assert_eq!(key_session(&kernel).as_deref(), Some("tab-2"));
 }

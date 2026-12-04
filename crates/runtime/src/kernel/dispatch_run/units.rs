@@ -579,6 +579,9 @@ impl RuntimeKernel {
         };
         if self.thread_session().is_some() && self.registry.boot_traits.read().contains(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:program-session");
+            if item.asker.is_none() {
+                item.asker = self.thread_session();
+            }
             self.step.program_inbox.write().push_back(item);
             return Ok(true);
         }
@@ -796,7 +799,7 @@ impl RuntimeKernel {
         self.note_step(&item.trait_name, memory.delivered(), cascade.queue.iter());
         // A step of a keyed row a viewer's request opened works for that viewer, whoever started it (EXEC-DIST-9).
         let works_for = if self.thread_session().is_none() {
-            item.asker.clone().or_else(|| keyed.then(|| self.row_asker(&item.trait_name, eid)).flatten())
+            item.asker.clone().or_else(|| keyed.then(|| self.row_asker(&item.trait_name, eid)).flatten()).or_else(|| self.thread_asker())
         } else {
             None
         };

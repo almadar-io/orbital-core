@@ -545,8 +545,9 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 424: plus `FrameDelta.identity` (`Option<FrameIdentity>`, 16 bytes, the client identity mirror, EXEC-IDENTITY-4).
     // 448: a route mount names its route (`EventRequest.route`, EXEC-SEED-7).
     // 496: a request names the orbitals it releases and its crumb (`EventRequest.unmount`, `EventRequest.crumb`).
-    assert_eq!(size_of::<ServerProgress>(), 496, "ServerProgress");
-    assert_eq!(size_of::<ServerProgressWire>(), 496, "ServerProgressWire");
+    // 520: +24, the seed names the viewer whose session it steps in (`SeedRun.for_asker`, an `Arc<str>` where a flag was; EXEC-DIST-9, G-CROSS-996).
+    assert_eq!(size_of::<ServerProgress>(), 520, "ServerProgress");
+    assert_eq!(size_of::<ServerProgressWire>(), 520, "ServerProgressWire");
     // 704: a dispatch continuation keeps the rows the host has answered for it (`ReadCache`, one `Arc`: a row is asked
     // once) (its viewer, one `Arc`, is gone: `@user` is the session's bound identity, EXEC-IDENTITY-1). 712: plus the
     // transition its suspended step committed (one `Box`, G-CROSS-259). 720: plus the store ask it is parked on and its
@@ -562,7 +563,9 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 960: +40, re-pinned 2026-11-21 on the owner ruling (all-tests checkpoint), not attributed (G-ORBITAL-CORE-225).
     // 968: +8, the run's boxed asker deliveries, re-pinned 2026-11-25 on the owner ruling (G-ORBITAL-CORE-240).
     // 976: +8, the continuation's owner kernel (EXEC-CONC-10, P-057 Phase 4, owner-approved 2026-11-28).
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 976, "Progress");
+    // 1008: +32, the seed's viewer (`SeedRun.for_asker`) and the viewer a delivery works for (`CascadeItem.asker`), EXEC-DIST-9,
+    // G-CROSS-996 (owner ruling 2026-12-04); the split between the two fields was not bisected.
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 1008, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
     assert_eq!(size_of::<ResolveProgress>(), 384, "ResolveProgress");

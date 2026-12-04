@@ -571,11 +571,13 @@ impl DispatchScope {
             _ => None,
         };
         let lineage = store_leg.or_else(|| self.requester.lineage.clone());
-        let same = session == self.requester.session && asker == self.requester.asker && lineage.as_ref().map(Arc::as_ptr) == self.requester.lineage.as_ref().map(Arc::as_ptr);
+        // The session is the tab's client id (EXEC-DIST-9): a dispatch no tab sent answers the viewer its step asked for.
+        let client_id = self.requester.client_id.clone().or_else(|| session.as_deref().map(str::to_string));
+        let same = client_id == self.requester.client_id && session == self.requester.session && asker == self.requester.asker && lineage.as_ref().map(Arc::as_ptr) == self.requester.lineage.as_ref().map(Arc::as_ptr);
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id: self.requester.client_id.clone(), session, lineage, asker })
+        Arc::new(Requester { client_id, session, lineage, asker })
     }
 
     fn release(&self, key: &str) {
@@ -1079,6 +1081,32 @@ mod tests {
         let mut scope = scope_of(None, Some("viewer-5"));
         scope.requester = Arc::new(Requester { lineage: Some(leg.clone()), ..(*scope.requester).clone() });
         assert_eq!(scope.requester_of_ask(&key, Some(leg)).asker, None);
+    }
+
+    // EXEC-DIST-9: a dispatch no tab sent (a frame read off a shared socket) whose step asked for a viewer names that
+    // viewer's tab, so the completion reaches the tab that is waiting on it.
+    #[test]
+    fn an_ask_scoped_to_a_viewer_in_a_dispatch_no_tab_sent_is_answered_to_that_viewers_tab() {
+        let key = crate::resumable::host_call_key(Some("tab-1"), "T", "", "k");
+        let mut scope = scope_of(None, None);
+        scope.requester = Arc::new(Requester { client_id: None, ..(*scope.requester).clone() });
+        let next = scope.requester_of_ask(&key, None);
+        assert_eq!(next.client_id.as_deref(), Some("tab-1"));
+        assert_eq!(next.session.as_deref(), Some("tab-1"));
+    }
+
+    #[test]
+    fn control_an_unscoped_ask_in_a_dispatch_no_tab_sent_is_answered_to_no_tab() {
+        let key = crate::resumable::host_call_key(None, "T", "", "k");
+        let mut scope = scope_of(None, None);
+        scope.requester = Arc::new(Requester { client_id: None, ..(*scope.requester).clone() });
+        assert_eq!(scope.requester_of_ask(&key, None).client_id, None);
+    }
+
+    #[test]
+    fn control_a_tabs_own_dispatch_keeps_its_tab() {
+        let key = crate::resumable::host_call_key(Some("tab-1"), "T", "", "k");
+        assert_eq!(scope_of(Some("tab-1"), None).requester_of_ask(&key, None).client_id.as_deref(), Some("c"));
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {

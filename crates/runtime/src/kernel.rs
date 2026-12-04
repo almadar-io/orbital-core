@@ -196,6 +196,9 @@ struct RepaintJob {
     visited: Arc<orbital_core_base::sync::Mutex<HashSet<String>>>,
 }
 
+/// The viewer whose request opened a program-session keyed row, by (trait, row).
+type RowAskers = HashMap<(String, String), Arc<str>>;
+
 /// In which session a dispatch runs and who that session is: each request thread's session, each session's bound
 /// identity, and the sessions that have ended.
 struct Sessions {
@@ -206,7 +209,7 @@ struct Sessions {
     asker_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
     /// The viewer whose request opened each keyed row of a program-session trait, by trait and row (EXEC-DIST-9): a later
     /// step of that row works for that viewer, whoever started it.
-    row_askers: Arc<RwLock<HashMap<(String, String), Arc<str>>>>,
+    row_askers: Arc<RwLock<RowAskers>>,
     /// Threads stepping work that belongs to no viewer: a store driver's run (EXEC-STORE-4) and a tick in the program
     /// session (EXEC-IDENTITY-1). `@user` there is the anonymous viewer whichever session holds an identity (set by
     /// [`SeamGuard`](dispatch_scope::SeamGuard)).
@@ -787,10 +790,14 @@ impl RuntimeKernel {
         let state_manager = share(parent, |p| &p.state_manager, || Arc::new(RwLock::new(StateMachineManager::new())));
         let entity_policies: Arc<RwLock<Arc<EntityAccessTable>>> = share(parent, |p| &p.registry.entity_policies, Arc::default);
         let session_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>> = share(parent, |p| &p.sessions.session_by_thread, Arc::default);
+        let asker_by_thread: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>> = share(parent, |p| &p.sessions.asker_by_thread, Arc::default);
+        let seam_threads: Arc<RwLock<HashSet<orbital_core_base::sync::ThreadKey>>> = share(parent, |p| &p.sessions.seam_threads, Arc::default);
         let step_site: Arc<RwLock<Option<(String, bool)>>> = Arc::new(RwLock::new(None));
         let step_frame: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let call_scope = crate::resumable::CallScope {
             sessions: session_by_thread.clone(),
+            askers: asker_by_thread.clone(),
+            seam_threads: seam_threads.clone(),
             step_site: step_site.clone(),
             step_frame: step_frame.clone(),
         };
@@ -915,9 +922,9 @@ impl RuntimeKernel {
             introspect,
             sessions: Sessions {
                 session_by_thread,
-                asker_by_thread: share(parent, |p| &p.sessions.asker_by_thread, Arc::default),
+                asker_by_thread,
                 row_askers: share(parent, |p| &p.sessions.row_askers, Arc::default),
-                seam_threads: share(parent, |p| &p.sessions.seam_threads, Arc::default),
+                seam_threads,
                 scratch_sessions: share(parent, |p| &p.sessions.scratch_sessions, Arc::default),
                 anonymous: identity_session::anonymous_user(),
                 identities,

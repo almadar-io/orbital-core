@@ -70,6 +70,8 @@ pub(crate) struct IoPort {
 /// frame the step runs on (EXEC-QUEUE-10).
 pub(crate) struct CallScope {
     pub(crate) sessions: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
+    pub(crate) askers: Arc<RwLock<HashMap<orbital_core_base::sync::ThreadKey, Arc<str>>>>,
+    pub(crate) seam_threads: Arc<RwLock<std::collections::HashSet<orbital_core_base::sync::ThreadKey>>>,
     pub(crate) step_site: Arc<RwLock<Option<(String, bool)>>>,
     pub(crate) step_frame: Arc<RwLock<Option<String>>>,
 }
@@ -168,7 +170,11 @@ impl IoPort {
     /// the host the program's key as it stands.
     pub(crate) fn host_key(&self, key: &str) -> String {
         let Some(scope) = &self.call_scope else { return key.to_string() };
-        let session = scope.sessions.read().get(&orbital_core_base::sync::current_thread()).cloned();
+        let thread = orbital_core_base::sync::current_thread();
+        // A program-session step a viewer asked for names that viewer (EXEC-DIST-9); a store driver's step names none.
+        let session = scope.sessions.read().get(&thread).cloned().or_else(|| {
+            (!scope.seam_threads.read().contains(&thread)).then(|| scope.askers.read().get(&thread).cloned()).flatten()
+        });
         let trait_name = scope.step_site.read().as_ref().map(|(name, _)| name.clone()).unwrap_or_default();
         // The singleton frame is the empty row: its reserved key holds a NUL a host thread name refuses, and a row id is
         // never empty (EXEC-STEP-1a), so no row reads as it.
