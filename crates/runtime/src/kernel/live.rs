@@ -136,7 +136,7 @@ impl RuntimeKernel {
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
         let key = dispatch_scope::table_key(Some(client))?;
         if self.session_lives.end_asked(client) {
-            self.turn_here().end_session_by_message(client);
+            self.program_turn().end_session_by_message(client);
         }
         let session = self.open_session_stream(client);
         let cursor = self.records.write(&key, |record| record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY))).resume(client, since));
