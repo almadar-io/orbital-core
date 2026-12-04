@@ -165,6 +165,13 @@ pub(super) struct ProcessRecords {
     records: RwLock<HashMap<ProcessKey, Slot>>,
     /// Bumped when something every frame reads changes (the registered entity defaults): a record not made yet reads it too.
     frame_epoch: std::sync::atomic::AtomicU64,
+    /// The processes that may hold a row armed on each deadline tick: every one that does, and perhaps some emptied since
+    /// (pruned when a take finds them empty or their record goes). Written under the record's lock, after it, so the
+    /// lock order is the table, a record, then this; a reader copies it out before it locks a record.
+    armed_by: RwLock<HashMap<(String, String), std::collections::HashSet<ProcessKey>>>,
+    /// How many records a deadline read locked, for the tests that pin which records it visits.
+    #[cfg(test)]
+    deadline_visits: std::sync::atomic::AtomicUsize,
 }
 
 impl ProcessRecords {
@@ -218,6 +225,7 @@ impl ProcessRecords {
         let mut record = slot.write();
         if spent(&record) {
             record.gone = true;
+            self.unindex_deadlines(&key);
             drop(record);
             records.remove(by(&key));
         }
@@ -410,6 +418,7 @@ impl ProcessRecords {
         let mut record = slot.write();
         let taken = std::mem::take(&mut *record);
         record.gone = true;
+        self.unindex_deadlines(&key);
         Some(taken)
     }
 
@@ -639,7 +648,8 @@ impl ProcessRecords {
             let slot = (trait_name.to_string(), tick.to_string());
             match due {
                 Some(due) => {
-                    deadlines.rows.entry(slot).or_default().insert(row.clone(), due);
+                    deadlines.rows.entry(slot.clone()).or_default().insert(row.clone(), due);
+                    self.armed_by.write().entry(slot).or_default().insert(ProcessKey::from(session));
                 }
                 None => {
                     if let Some(armed) = deadlines.rows.get_mut(&slot) {
@@ -660,37 +670,70 @@ impl ProcessRecords {
     pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: &str, now: f64) -> Vec<(ProcessKey, (String, String))> {
         let key = (trait_name.to_string(), tick.to_string());
         let mut taken = Vec::new();
-        self.each_mut(|session, record| {
-            let deadlines = &mut record.deadlines;
-            let Some(armed) = deadlines.rows.get_mut(&key) else { return };
-            let due: Vec<((String, String), f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
-            for (row, at) in due {
-                armed.remove(&row);
-                deadlines.fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
-                taken.push((session.clone(), row));
-            }
-        });
+        for session in self.armed_on(&key) {
+            self.write_existing(session.key_ref(), |record| {
+                #[cfg(test)]
+                self.deadline_visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let deadlines = &mut record.deadlines;
+                let Some(armed) = deadlines.rows.get_mut(&key) else { return };
+                let due: Vec<((String, String), f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
+                for (row, at) in due {
+                    armed.remove(&row);
+                    deadlines.fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
+                    taken.push((session.clone(), row));
+                }
+                if armed.is_empty() {
+                    if let Some(set) = self.armed_by.write().get_mut(&key) {
+                        set.remove(&session);
+                    }
+                }
+            });
+        }
         taken
     }
 
     /// The deadline ticks some process has a row due for by `now`.
     pub(super) fn due_deadline_ticks(&self, now: f64) -> std::collections::BTreeSet<(String, String)> {
         let mut ticks = std::collections::BTreeSet::new();
-        self.each(|_, record| ticks.extend(record.deadlines.rows.iter().filter(|(_, armed)| armed.values().any(|at| *at <= now)).map(|(key, _)| key.clone())));
+        for (key, session) in self.armed_index() {
+            if ticks.contains(&key) {
+                continue;
+            }
+            let due = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).is_some_and(|armed| armed.values().any(|at| *at <= now)));
+            if due == Some(true) {
+                ticks.insert(key);
+            }
+        }
         ticks
     }
 
     /// The earliest instant each deadline tick has a row due, over every process.
     pub(super) fn next_deadlines(&self) -> std::collections::BTreeMap<(String, String), f64> {
         let mut next: std::collections::BTreeMap<(String, String), f64> = std::collections::BTreeMap::new();
-        self.each(|_, record| {
-            for (key, armed) in &record.deadlines.rows {
-                let Some(soonest) = armed.values().copied().reduce(f64::min) else { continue };
-                let at = next.entry(key.clone()).or_insert(soonest);
-                *at = at.min(soonest);
-            }
-        });
+        for (key, session) in self.armed_index() {
+            let soonest = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).and_then(|armed| armed.values().copied().reduce(f64::min))).flatten();
+            let Some(soonest) = soonest else { continue };
+            let at = next.entry(key).or_insert(soonest);
+            *at = at.min(soonest);
+        }
         next
+    }
+
+    /// The processes that may hold a row armed on `key`, copied out of the index.
+    fn armed_on(&self, key: &(String, String)) -> Vec<ProcessKey> {
+        self.armed_by.read().get(key).map(|set| set.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Every `(tick, process)` pair of the index, copied out.
+    fn armed_index(&self) -> Vec<((String, String), ProcessKey)> {
+        self.armed_by.read().iter().flat_map(|(key, set)| set.iter().map(move |process| (key.clone(), process.clone()))).collect()
+    }
+
+    /// The process `key` names leaves the deadline index (its record is going).
+    fn unindex_deadlines(&self, key: &KeyRef<'_>) {
+        for set in self.armed_by.write().values_mut() {
+            set.remove(by(key));
+        }
     }
 
     pub(super) fn armed_rows(&self) -> usize {
@@ -1549,3 +1592,44 @@ mod record_lock_tests {
     }
 }
 
+
+#[cfg(test)]
+mod deadline_index_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn key(session: &str) -> SessionKey {
+        SessionKey::viewer(session).expect("an ordinary viewer id")
+    }
+
+    fn armed(records: &ProcessRecords, session: &str, row: &str, due: f64) {
+        records.rearm_deadline(&key(session), "Line", "due", ("Row".to_string(), row.to_string()), Some(due));
+    }
+
+    #[test]
+    fn a_due_take_locks_only_the_records_with_a_row_armed_on_its_tick() {
+        let records = ProcessRecords::default();
+        for i in 0..50 {
+            records.write(&key(&format!("idle{i}")), |_| ());
+        }
+        armed(&records, "armed", "r1", 10.0);
+        records.deadline_visits.store(0, SeqCst);
+        let taken = records.take_due_deadlines("Line", "due", 20.0);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(records.deadline_visits.load(SeqCst), 1, "a tick's take locked records holding no row of it");
+    }
+
+    #[test]
+    fn control_every_armed_process_is_still_found_and_a_row_fires_once() {
+        let records = ProcessRecords::default();
+        armed(&records, "a", "r1", 10.0);
+        armed(&records, "b", "r2", 30.0);
+        assert_eq!(records.next_deadlines().get(&("Line".to_string(), "due".to_string())), Some(&10.0));
+        assert_eq!(records.take_due_deadlines("Line", "due", 20.0).len(), 1);
+        assert!(records.take_due_deadlines("Line", "due", 20.0).is_empty(), "a row fires once per instant");
+        assert_eq!(records.take_due_deadlines("Line", "due", 40.0).len(), 1);
+        assert!(records.due_deadline_ticks(50.0).is_empty());
+        armed(&records, "a", "r3", 60.0);
+        assert_eq!(records.next_deadlines().get(&("Line".to_string(), "due".to_string())), Some(&60.0), "a process emptied once is armed again");
+    }
+}
