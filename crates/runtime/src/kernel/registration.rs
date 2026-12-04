@@ -14,30 +14,6 @@ pub(super) struct Landed {
 }
 
 impl RuntimeKernel {
-    pub fn mount_traits<I, S>(&self, traits: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.turn_here().mount_traits(traits)
-    }
-
-    pub fn remount_traits<I, S>(&self, traits: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.turn_here().remount_traits(traits)
-    }
-
-    pub fn unmount_traits<I, S>(&self, traits: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.turn_here().unmount_traits(traits)
-    }
-
     /// The credentials every registered program declares (`secret` knobs its `http` auth, `credential-status` and `hash/scrypt` salt slots
     /// read), by registered schema name: the program half of the catalog the credential effects check names against.
     pub(super) fn program_credentials(

@@ -6,8 +6,7 @@ use super::*;
 /// `let` scope of each `render-ui` result by its position.
 pub(super) type StepRun = (Vec<EffectResult>, Value, Vec<EffectRun>, Option<String>, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>);
 
-impl RuntimeKernel {
-
+impl crate::kernel::Turn<'_> {
     /// `ctx` as the running step's effects read it: where the step runs, whether its trait is the guest's declared seed
     /// writer, and whether only the server's own endpoints mount it (EXEC-FIELD-2), on top of the program-step flag and run
     /// its context already carries.
@@ -23,21 +22,6 @@ impl RuntimeKernel {
         std::borrow::Cow::Owned(stepped)
     }
 
-    fn step_is_seed_writer(&self) -> bool {
-        self.turn_here().step_is_seed_writer()
-    }
-
-    fn step_is_endpoint(&self) -> bool {
-        self.turn_here().step_is_endpoint()
-    }
-
-    fn step_runs_in_client(&self) -> bool {
-        self.turn_here().step_runs_in_client()
-    }
-
-}
-
-impl crate::kernel::Turn<'_> {
     /// Execute effects and capture Set-effect data.
     pub(super) fn execute_effects_with_entity(
         &self,
