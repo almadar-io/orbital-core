@@ -78,6 +78,11 @@ impl RunContext {
         self.session.as_ref()
     }
 
+    /// What the run writes while it steps, whichever thread drives it.
+    pub(crate) fn run_scratch(&self) -> &Arc<super::run_scratch::RunScratch> {
+        &self.scratch
+    }
+
     /// Who asked for the program-session step the run continues; `None` outside one.
     pub(crate) fn asker(&self) -> Option<&Arc<str>> {
         self.asker.as_ref()

@@ -148,6 +148,9 @@ pub(super) struct Scratch {
     pub(super) verdict: Mutex<Option<CallVerdict>>,
     pub(super) deferred_call: Mutex<Option<DeferredCall>>,
     pub(super) substrate_key: Mutex<Option<String>>,
+    /// The trait and row whose transition the step runs, stamped while its effects run: what its keyed asks are scoped
+    /// by, whichever thread records or replays it (G-ORBITAL-CORE-319).
+    pub(super) owner: Mutex<Option<(String, String)>>,
 }
 
 pub(super) struct StepInner {

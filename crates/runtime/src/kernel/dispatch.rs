@@ -443,7 +443,14 @@ impl crate::kernel::Turn<'_> {
             ctx.to_state = Some(std::sync::Arc::from(new_state.as_str()));
             *self.scratch().step_site.write() = Some((trait_name.to_string(), follow_on));
             *self.scratch().step_frame.write() = Some(entity_id.to_string());
+            let ledger = ctx.step_role().ledger.clone();
+            if let Some(step) = &ledger {
+                crate::resumable::IoPort::stamp_step_owner(step.as_ref(), Some((trait_name, entity_id)));
+            }
             let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name));
+            if let Some(step) = &ledger {
+                crate::resumable::IoPort::stamp_step_owner(step.as_ref(), None);
+            }
             *self.scratch().step_site.write() = None;
             *self.scratch().step_frame.write() = None;
             let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
