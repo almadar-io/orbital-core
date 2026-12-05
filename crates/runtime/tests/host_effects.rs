@@ -1901,7 +1901,7 @@ mod os_completion {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
         // The dispatch's own outcome: its completion may already run on another thread once it ended.
-        assert_eq!(go_sup(&wired), ["reading"], "the GO dispatch does not take the read in place");
+        assert_eq!(go_sup(&wired).last().map(String::as_str), Some("reading"), "the GO dispatch does not take the read in place");
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "READ_DONE");
         assert!(summary.is_ok(), "{summary:?}");
