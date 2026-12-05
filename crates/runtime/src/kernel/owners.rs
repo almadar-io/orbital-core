@@ -2689,10 +2689,10 @@ impl RuntimeKernel {
     /// to wait): its process keeps its turn, the bounded I/O pool answers the asks in the turn's own scope, and the turn
     /// goes to the front of its mailbox with the replies. Answered back when this kernel has no mailbox to come back to.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub(crate) fn park_on_host_asks(&self, mut turn: YieldedTurn, requests: Vec<crate::resumable::PendingRequest>) -> Result<(), (YieldedTurn, Vec<crate::resumable::PendingRequest>)> {
+    pub(crate) fn park_on_host_asks(&self, mut turn: YieldedTurn, frame: Option<String>, requests: Vec<crate::resumable::PendingRequest>) -> Result<(), (YieldedTurn, Vec<crate::resumable::PendingRequest>)> {
         let pool = Arc::clone(&self.owners);
         let session = turn.continuation.run.session().map(str::to_string);
-        let Some(who) = self.running_process(session.as_deref()) else { return Err((turn, requests)) };
+        let Some(who) = frame.map(ProcessId::Frame).or_else(|| self.running_process(session.as_deref())) else { return Err((turn, requests)) };
         let kernel = self.self_ref.read().clone().and_then(|own| own.upgrade());
         pool.procs.lock().proc_mut(&who).asking += 1;
         let hold = AskingHold { pool: Arc::clone(&pool), process: who.clone() };

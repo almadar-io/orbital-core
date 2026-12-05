@@ -836,6 +836,30 @@ fn file_reading_driver_program() -> OrbitalSchema {
     from_json_value(&program).unwrap()
 }
 
+// EXEC-CONC-3 (P-058 W19b-2): a store driver's frame turn that asks the host for a row or a file parks in its frame, and
+// the I/O pool answers the ask; the scheduler thread running the frame never waits on raw I/O itself.
+#[test]
+fn a_store_frames_host_asks_are_answered_on_the_io_pool_never_on_its_scheduler_thread() {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(file_reading_driver_program()).unwrap();
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let answered_on = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = crate::support::hosted(&kernel, {
+        let (host_rows, answered_on) = (Arc::clone(&host_rows), Arc::clone(&answered_on));
+        Arc::new(move |request: &IoRequest| {
+            let file = matches!(request, IoRequest::Os { op: orbital_core_base::os::OsOp::ReadFile, .. });
+            answered_on.lock().unwrap().push((file, std::thread::current().name().unwrap_or_default().to_string()));
+            BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
+        })
+    });
+    let payload: Value = from_json_value(&(serde_json::json!({ "id": "t1" }))).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Desk", None, "LOOK", payload, None, None).unwrap();
+    sink.drive(progress).unwrap();
+    let answered_on = answered_on.lock().unwrap().clone();
+    assert!(answered_on.iter().any(|(file, _)| *file), "the driver's file read reached the host: {answered_on:?}");
+    assert!(answered_on.iter().all(|(_, thread)| thread == "os-worker"), "a frame's host ask was answered off the I/O pool: {answered_on:?}");
+}
+
 #[test]
 fn a_driver_that_reads_a_host_file_before_replying_answers_the_fetch() {
     let (seen, asked) = store_run_program(file_reading_driver_program(), true, "LOOK", "t1");
