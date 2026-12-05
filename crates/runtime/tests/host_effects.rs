@@ -1638,7 +1638,7 @@ mod os_completion {
 
     fn asks_left_after_the_child_exits(success_route: bool) -> Vec<String> {
         let wired = wired_with(failure_routed_waiter(success_route));
-        go_sup(&wired);
+        let _ = go_sup(&wired);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let left: Vec<String> = wired.kernel.pending_asks().into_iter().map(|ask| ask.key).collect();
@@ -1749,9 +1749,11 @@ mod os_completion {
         assert_eq!(got.get("key"), None);
     }
 
-    fn go_sup(wired: &Wired) {
+    /// The states `Sup` ended its GO dispatch in.
+    fn go_sup(wired: &Wired) -> Vec<String> {
         let progress = wired.kernel.program_turn().start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
-        wired.sink.drive(progress).unwrap();
+        let outcomes = wired.sink.drive(progress).unwrap();
+        outcomes.iter().filter(|(name, _)| name == "Sup").map(|(_, step)| step.new_state.clone()).collect()
     }
 
     fn reader() -> OrbitalSchema {
@@ -1795,7 +1797,7 @@ mod os_completion {
     fn two_keyed_reads_on_two_pipes_are_outstanding_together_and_both_complete() {
         let wired = wired_with(reader());
         let started = std::time::Instant::now();
-        go_sup(&wired);
+        let _ = go_sup(&wired);
         assert!(started.elapsed() < Duration::from_millis(700), "the dispatch blocked on a pipe read: {:?}", started.elapsed());
         assert_eq!(wired.kernel.program_turn().snapshot_trait("Sup", None).state, "reading");
         let (first, _) = wired.done.recv_timeout(Duration::from_secs(10)).expect("the stderr read completes while stdout is still empty");
@@ -1898,8 +1900,8 @@ mod os_completion {
     fn a_keyed_routed_read_of_a_regular_file_is_delivered_as_its_own_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
-        go_sup(&wired);
-        assert_eq!(wired.kernel.program_turn().snapshot_trait("Sup", None).state, "reading", "the GO dispatch does not take the read in place");
+        // The dispatch's own outcome: its completion may already run on another thread once it ended.
+        assert_eq!(go_sup(&wired), ["reading"], "the GO dispatch does not take the read in place");
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "READ_DONE");
         assert!(summary.is_ok(), "{summary:?}");
@@ -1928,8 +1930,10 @@ mod os_completion {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
         let progress = wired.kernel.program_turn().start_dispatch("Sup", None, "SLURP", Value::Null, None, None).unwrap();
-        wired.sink.drive(progress).unwrap();
-        assert_eq!(wired.kernel.program_turn().snapshot_trait("Sup", None).state, "slurping", "the SLURP dispatch does not take the read in place");
+        let outcomes = wired.sink.drive(progress).unwrap();
+        // The dispatch's own outcome: its completion may already run on another thread once it ended.
+        let ended: Vec<&str> = outcomes.iter().filter(|(name, _)| name == "Sup").map(|(_, step)| step.new_state.as_str()).collect();
+        assert_eq!(ended, ["slurping"], "the SLURP dispatch does not take the read in place");
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "SLURPED");
         assert!(summary.is_ok(), "{summary:?}");
@@ -1943,7 +1947,7 @@ mod os_completion {
     #[test]
     fn a_deferred_wait_dispatches_the_child_exit_through_the_kernel_sink_into_a_second_transition() {
         let wired = wired("exit 3");
-        go_sup(&wired);
+        let _ = go_sup(&wired);
         let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("one completion dispatch");
         assert_eq!(event, "CHILD_EXITED");
         assert!(summary.is_ok(), "{summary:?}");
@@ -1957,7 +1961,7 @@ mod os_completion {
     #[test]
     fn cancelling_the_key_before_the_child_ends_dispatches_no_completion_and_the_trait_keeps_waiting() {
         let wired = wired("sleep 30");
-        go_sup(&wired);
+        let _ = go_sup(&wired);
         assert_eq!(wired.kernel.program_turn().snapshot_trait("Sup", None).state, "waiting");
         assert!(wired
             .handles
@@ -2028,7 +2032,7 @@ mod os_completion {
     fn a_keyed_read_only_fs_chain_past_the_step_cap_finishes_across_dispatches() {
         let dir = tempfile::tempdir().unwrap();
         let wired = chain_wired(dir.path(), Some("k"), CHAIN_LIMIT);
-        go_sup(&wired);
+        let _ = go_sup(&wired);
         let mut completions = 0usize;
         while wired.kernel.program_turn().snapshot_trait("Sup", None).state != "done" {
             let (event, summary) = wired.done.recv_timeout(Duration::from_secs(20)).expect("the chain stalled");
@@ -2057,7 +2061,7 @@ mod os_completion {
         let refused = |key: Option<&str>| {
             let grants = OsGrants::default();
             let wired = wired_granted(stat_chain(dir.path().join("denied").to_str().unwrap(), key, 0), grants);
-            go_sup(&wired);
+            let _ = go_sup(&wired);
             if key.is_some() {
                 let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("deferred refusal");
                 assert_eq!((event.as_str(), summary.is_ok()), ("BAD", true));
@@ -2109,7 +2113,7 @@ mod os_completion {
             ..OsGrants::default()
         };
         let wired = wired_granted(schema, grants);
-        go_sup(&wired);
+        let _ = go_sup(&wired);
         for expected in ["WROTE", "RENAMED"] {
             let (event, summary) = wired.done.recv_timeout(Duration::from_secs(10)).expect("chained completion");
             assert_eq!(event, expected);
