@@ -1557,7 +1557,7 @@ impl KernelCompletionSink {
         let _context = turn.enter_context(&requester.context);
         let scope = self.scope(requester.clone());
         // Run as its owner's mailbox message, the route is driven on that owner's turns and parks on the calls it waits on
-        // (P-058 L3); anywhere else (one kernel, no owners served) each run is driven whole here.
+        // (P-058 L3); anywhere else (outside a parking turn) each run is driven whole here.
         if kernel.parks_here() {
             if let Some(refused) = kernel.refused_route(site, key, &event) {
                 (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));

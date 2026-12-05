@@ -547,7 +547,7 @@ pub struct RuntimeKernel {
     deadlines: Arc<deadlines::Deadlines>,
     /// The scheduler kernels that run program-wide rows (EXEC-CONC-10), made the first time a row needs one; shared by
     /// the program's kernel and its schedulers.
-    owners: Arc<std::sync::OnceLock<Arc<owners::OwnerPool>>>,
+    owners: Arc<owners::OwnerPool>,
     /// The controlled schedule this kernel stops for, and its label there (tests of interleaving, `kernel/schedule.rs`).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
@@ -738,8 +738,16 @@ impl RuntimeKernel {
     fn served(self) -> Arc<Self> {
         let kernel = Arc::new_cyclic(|own| {
             *self.self_ref.write() = Some(own.clone());
-            self
+            let mut kernel = self;
+            kernel.owners = owners::OwnerPool::new(own.clone());
+            kernel
         });
+        let woken = Arc::downgrade(&kernel.owners);
+        kernel.keyed_parks.on_settled(Box::new(move || {
+            if let Some(pool) = woken.upgrade() {
+                pool.wake();
+            }
+        }));
         kernel.serve_here();
         kernel
     }
@@ -861,7 +869,7 @@ impl RuntimeKernel {
             inbound_views: Arc::default(),
             keyed_parks: Arc::default(),
             deadlines,
-            owners: Arc::default(),
+            owners: owners::OwnerPool::new(std::sync::Weak::new()),
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             schedule: RwLock::new(None),
             step_costs: Default::default(),

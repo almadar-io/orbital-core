@@ -416,7 +416,7 @@ impl RuntimeKernel {
         self.session_lives.free_quiet();
     }
 
-    /// Ask for `session`'s end (EXEC-DIST-9); `false` when it ended here, with no owners served.
+    /// Ask for `session`'s end (EXEC-DIST-9); `false` when it ended here, its host no longer serving the kernel.
     pub(super) fn request_session_end(&self, session: &str) -> bool {
         self.session_lives.request_end(session)
     }
@@ -433,15 +433,6 @@ impl RuntimeKernel {
         }
         self.session_lives.end_asked_for(session);
         true
-    }
-
-    pub(super) fn end_session_in_turn(&self, session: &str) {
-        self.bind_session_ends();
-        let _acting = self.viewer_owner(session).map(|owner| self.act_as(owner));
-        if self.admit_entry().is_err() {
-            return;
-        }
-        self.session_lives.end_asked_for(session);
     }
 }
 
@@ -469,19 +460,16 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// A host's thread waits for `session`'s asked-for end (P-058 L8, owner 2026-12-01): on a served kernel it is a message
-    /// to the session's scheduler run after the end already queued, the caller waiting on its reply. Where no owners are
-    /// served it ends in place. Answers whether the end has run: a thread running a step on the session's kernel cannot wait
+    /// to the session's scheduler run after the end already queued, the caller waiting on its reply. Answers whether the end has run: a thread running a step on the session's kernel cannot wait
     /// for a turn that needs it, so the end stays queued, nothing blocks, and the caller is refused.
     pub(super) fn end_session_by_message(&self, session: &str) -> bool {
         match self.send_end_session_waited(session) {
             Some(ended) => {
-                let pool = self.owners.get().cloned();
-                let waited = super::owners::OwnerPool::wait_in_place(pool.as_deref(), "a session's asked-for end", || ended.ready(), || ended.wait_landed());
+                let waited = super::owners::OwnerPool::wait_in_place(Some(&*self.owners), "a session's asked-for end", || ended.ready(), || ended.wait_landed());
                 if let Err(down) = waited.map_err(|refused| super::call::Down::Refused(refused.to_string())).and_then(|()| ended.wait()) {
                     tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, session, down = %down, "a session's asked-for end did not run");
                 }
             }
-            None if self.owners.get().is_none() => self.end_session_in_turn(session),
             None => {}
         }
         !self.session_lives.end_asked(session)

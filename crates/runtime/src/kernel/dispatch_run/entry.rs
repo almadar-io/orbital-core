@@ -197,8 +197,9 @@ impl RuntimeKernel {
             })
         };
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)), true);
-        match (announce.resend.clone(), self.owners.get().cloned()) {
-            (Some(resend), Some(pool)) => {
+        match announce.resend.clone() {
+            Some(resend) => {
+                let pool = Arc::clone(&self.owners);
                 let (outer, mut waiting) = pool.viewer_dispatches_reply_to();
                 waiting.resend = Some(resend.clone());
                 announce.when_ready(move |announced| {
@@ -215,7 +216,7 @@ impl RuntimeKernel {
                 });
                 waiting
             }
-            _ => {
+            None => {
                 let mut outcomes = match announce.wait() {
                     Err(error) => return ViewerReply::answered(Err(error)),
                     Ok(announced) => announced,
@@ -884,7 +885,7 @@ impl crate::kernel::Turn<'_> {
                 // A run whose children (EXEC-CONC-1a) are all parked, each on its store call or its call to another owner,
                 // parks on all of them with one wake, or its outermost drive waits in place for the first reply (P-058 L7).
                 Progress::Await { continuation: parked, requests }
-                    if requests.is_empty() && outermost && self.owners.get().is_some() && RuntimeKernel::parked_on_children(&parked) =>
+                    if requests.is_empty() && outermost && RuntimeKernel::parked_on_children(&parked) =>
                 {
                     let waits = RuntimeKernel::child_waits(&parked);
                     if !RuntimeKernel::parked_reply_ready(&parked) {
@@ -931,8 +932,7 @@ impl crate::kernel::Turn<'_> {
                                 crate::kernel::owners::stash_parked_session_turn(session);
                                 return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                             }
-                            let pool = self.owners.get().map(|pool| &**pool);
-                            if let Err(error) = crate::kernel::owners::OwnerPool::wait_in_place(pool, "a dispatch's wait on a call", || call.ready(), || call.wait()) {
+                            if let Err(error) = crate::kernel::owners::OwnerPool::wait_in_place(Some(&*self.owners), "a dispatch's wait on a call", || call.ready(), || call.wait()) {
                                 call.give_up();
                                 self.end_asking_frame(&parked);
                                 self.observe_dispatch(&parked.run, Some(error.to_string()));

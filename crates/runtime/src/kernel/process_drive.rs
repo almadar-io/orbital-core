@@ -174,7 +174,7 @@ impl Drop for Held {
 
 impl RuntimeKernel {
     fn held(&self, runner: &Arc<dyn OwnerRunner>, reply: ReplyTo, scope: Box<dyn AskScope>, token: Option<u64>) -> Held {
-        let program = self.owners.get().map(|pool| pool.program()).unwrap_or_default();
+        let program = self.owners.program();
         Held { reply: Some(reply), scope, runner: Arc::downgrade(runner), program, token }
     }
 
@@ -230,7 +230,7 @@ impl RuntimeKernel {
     /// in the viewer's thread state on the program's kernel, in a scope for the viewer's tab and route mount, one bounded
     /// turn at a time.
     pub(crate) fn run_viewer_message(&self, runner: &Arc<dyn OwnerRunner>, dispatch: ViewerDispatch, thread: ViewerThread, reply: ViewerReplyTo) {
-        let program = self.owners.get().and_then(|pool| pool.program().upgrade());
+        let program = self.owners.program().upgrade();
         let on = program.as_deref().unwrap_or(self);
         let entered = on.viewer_turn(&thread);
         let ViewerDispatch { client_id, lineage, start, _ticket, .. } = dispatch;

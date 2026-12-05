@@ -152,7 +152,7 @@ impl RuntimeKernel {
     pub fn await_inbound(&self, route: &InboundRoute) -> InboundWait {
         let (waiter, enrolled) = self.await_inbound_reply(route);
         let lineage = Arc::new(super::mount_barrier::MountLineage::default());
-        let pool = self.owners.get().map(Arc::downgrade).unwrap_or_default();
+        let pool = Arc::downgrade(&self.owners);
         InboundWait { waiter, lineage, pool, _enrolled: enrolled }
     }
 

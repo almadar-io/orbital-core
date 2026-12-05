@@ -143,7 +143,7 @@ impl RuntimeKernel {
                 woken.1.wait(&mut ready);
             }
         };
-        crate::kernel::owners::OwnerPool::wait_in_place(self.owners.get().map(|pool| &**pool), "a run's wait on its children", ready, block)
+        crate::kernel::owners::OwnerPool::wait_in_place(Some(&*self.owners), "a run's wait on its children", ready, block)
     }
 
     /// Every registered seed not yet landed, each under a fresh ask key: a run writes them before its first step,

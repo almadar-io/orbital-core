@@ -95,8 +95,7 @@ impl super::RuntimeKernel {
     pub fn await_lineage(&self, lineage: &Arc<MountLineage>, done: impl Fn(usize) -> bool + Send + Sync + 'static) -> Result<(), super::KernelError> {
         let slot = Arc::new(CallSlot::<()>::new("a mount lineage settling".to_string(), None));
         fill_when(Arc::clone(lineage), Arc::clone(&slot), Arc::new(done));
-        let pool = self.owners.get().cloned();
-        super::owners::OwnerPool::wait_on_host(pool.as_deref(), slot.what(), || slot.ready(), || slot.wait_landed())
+        super::owners::OwnerPool::wait_on_host(Some(&*self.owners), slot.what(), || slot.ready(), || slot.wait_landed())
     }
 }
 

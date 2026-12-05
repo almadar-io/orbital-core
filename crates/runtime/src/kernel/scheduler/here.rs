@@ -170,7 +170,7 @@ mod tests {
         let threads: Vec<_> = (0..2)
             .map(|_| {
                 let (queue, turns) = (queue.clone(), turns.clone());
-                std::thread::spawn(move || drop(queue.drain_until(|| turns.load(Ordering::SeqCst) == 50)))
+                std::thread::spawn(move || { let _ = queue.drain_until(|| turns.load(Ordering::SeqCst) == 50); })
             })
             .collect();
         for thread in threads {
