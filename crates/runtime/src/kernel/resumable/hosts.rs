@@ -248,36 +248,26 @@ impl BlockingHost<'_> {
             }),
             IoRequest::GuestWork { work, .. } => IoAnswer::Substrate(work.run()),
             IoRequest::Guest { .. } => IoAnswer::Substrate(Err(unprovided(request).substrate_failure())),
-            IoRequest::PageFacts { .. }
-            | IoRequest::Prompt { .. }
-            | IoRequest::Embed { .. }
-            | IoRequest::Tab { .. }
-            | IoRequest::Secret { .. }
-            | IoRequest::SecretSet { .. }
-            | IoRequest::SecretRotate { .. }
-            | IoRequest::Random { .. }
-            | IoRequest::Clock
-            | IoRequest::Sealed { .. }
-            | IoRequest::Os { .. }
-            | IoRequest::CredentialStatus { .. }
-            | IoRequest::CredentialForget { .. }
-            | IoRequest::CredentialConnect { .. }
-            | IoRequest::CredentialStoreList
-            | IoRequest::CredentialEnvTails { .. }
-            | IoRequest::CredentialStoreRead { .. }
-            | IoRequest::CredentialStoreWrite { .. }
-            | IoRequest::CredentialStoreRemove { .. }
-            | IoRequest::CredentialStoreRotate
-            | IoRequest::CredentialModeRead
-            | IoRequest::CredentialModeWrite { .. }
-            | IoRequest::Deliver { .. } => answer_ports_at(None, clock, request),
+            _ => answer_ports_at(None, clock, request),
         }
     }
 
     /// [`Self::answer`], with the host's own asks answered by `ports`.
     pub fn answer_with_ports(&self, ports: &PortHost<'_>, request: &IoRequest) -> IoAnswer {
         match request {
-            IoRequest::PageFacts { .. }
+            request if is_port_ask(request) => answer_ports(Some(ports), request),
+            IoRequest::CancelCall { key } if os_completion_cancelled(ports, key) => IoAnswer::Cancelled(Ok(())),
+            other => self.answer(other),
+        }
+    }
+}
+
+/// Whether `request` is one of the host's own port asks (secret, random, clock, credential, `os/`, prompt, tab, page
+/// facts, delivery): the one table both blocking answers and the kernel's own answerer read.
+pub(crate) fn is_port_ask(request: &IoRequest) -> bool {
+    matches!(
+        request,
+        IoRequest::PageFacts { .. }
             | IoRequest::Prompt { .. }
             | IoRequest::Embed { .. }
             | IoRequest::Tab { .. }
@@ -299,11 +289,8 @@ impl BlockingHost<'_> {
             | IoRequest::CredentialStoreRotate
             | IoRequest::CredentialModeRead
             | IoRequest::CredentialModeWrite { .. }
-            | IoRequest::Deliver { .. } => answer_ports(Some(ports), request),
-            IoRequest::CancelCall { key } if os_completion_cancelled(ports, key) => IoAnswer::Cancelled(Ok(())),
-            other => self.answer(other),
-        }
-    }
+            | IoRequest::Deliver { .. }
+    )
 }
 
 /// What a blocking host holds to answer the kernel's secret, random, clock, credential and `os/` asks.

@@ -48,7 +48,7 @@ pub struct SeedWire {
 pub struct DispatchWire {
     pub orbital: String,
     /// The flight this dispatch holds while it owes the host a leg: its answers fold in flight order
-    /// (`foldInOrder`) and the host ends it when the last is folded (`endFlight`). Absent when nothing is owed.
+    /// (the client port orders them) and the host ends it when the last is folded (`endFlight`). Absent when nothing is owed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flight: Option<u64>,
     pub seed: SeedWire,
@@ -173,26 +173,6 @@ pub struct AppliedWire {
     ///
     /// [`TransitionRejectionCode::is_failure`]: crate::effects::response::TransitionRejectionCode::is_failure
     pub surfaced: Vec<crate::effects::response::TransitionRejection>,
-}
-
-/// Where an answer folded in flight order stands: folded, or queued behind an older flight.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-#[expect(clippy::large_enum_variant, reason = "mirrors ServerProgressWire's unboxed layout")]
-pub enum FoldProgressWire {
-    Applied { fold: AppliedWire },
-    Queued { ticket: u64 },
-}
-
-/// A queued answer the kernel folded once its flight was the oldest open one, under the ticket `foldInOrder` answered with.
-#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "outcome", rename_all = "camelCase")]
-#[expect(clippy::large_enum_variant, reason = "mirrors NextWire's unboxed layout")]
-pub enum FoldedNextWire {
-    Applied { ticket: u64, fold: AppliedWire },
-    Failed { ticket: u64, error: String },
 }
 
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]

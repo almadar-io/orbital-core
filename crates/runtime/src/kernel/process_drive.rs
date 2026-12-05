@@ -89,6 +89,16 @@ impl Held {
         self.runner.upgrade()
     }
 
+    /// Whether this cascade is a viewer's dispatch.
+    pub(crate) fn is_viewer(&self) -> bool {
+        matches!(self.reply, Some(ReplyTo::Viewer { .. }))
+    }
+
+    /// Whether the turn is its process's own message (a viewer's dispatch or a due tick), which a park on host asks holds.
+    pub(crate) fn holds_its_process(&self) -> bool {
+        matches!(self.reply, Some(ReplyTo::Viewer { .. } | ReplyTo::Owned { .. }))
+    }
+
     fn frame(&self) -> Option<String> {
         match &self.reply {
             Some(ReplyTo::StorePass(call)) => Some(call.key().to_string()),
@@ -121,7 +131,7 @@ impl Held {
         replies
     }
 
-    fn viewer_thread(&self) -> Option<ViewerThread> {
+    pub(crate) fn viewer_thread(&self) -> Option<ViewerThread> {
         match &self.reply {
             Some(ReplyTo::Viewer { thread, .. }) => Some(thread.clone()),
             _ => None,
@@ -179,15 +189,15 @@ impl RuntimeKernel {
     /// A message's cascade (a delivery, a tick, a due tick), first at `(trait, row, event)`, driven as the program's own
     /// work: its keyed asks are booked as a completion's are, and the runner reports what it did.
     pub(crate) fn drive_owned(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>) {
-        self.drive_owned_waited(runner, first, progress, None);
+        self.drive_owned_waited(runner, first, progress, None, None);
     }
 
     /// A due tick's program-session firing driven on its turns; `waiter`, when a host's own pass waits on it, hears it.
-    pub(crate) fn drive_due_tick(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>) {
-        self.drive_owned_waited(runner, (first.0, "", first.1), progress, waiter);
+    pub(crate) fn drive_due_tick(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>) {
+        self.drive_owned_waited(runner, (first.0, "", first.1), progress, waiter, asked_by_host);
     }
 
-    fn drive_owned_waited(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>) {
+    fn drive_owned_waited(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>) {
         let (trait_name, row, event) = first;
         let site = CallSite {
             orbital: None,
@@ -196,7 +206,7 @@ impl RuntimeKernel {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter }, runner.scope(AskScopeOf::Program), None);
+        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter }, runner.scope(AskScopeOf::Program), asked_by_host);
         self.drive_held(runner, progress, held);
     }
 
@@ -231,10 +241,10 @@ impl RuntimeKernel {
         let program = self.owners.program().upgrade();
         let on = program.as_deref().unwrap_or(self);
         let entered = on.viewer_turn(&thread);
-        let ViewerDispatch { client_id, lineage, start, _ticket, .. } = dispatch;
+        let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, .. } = dispatch;
         let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
         let _serving = entered.serving(scope.handle());
-        let held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, None);
+        let held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);
         let started = {
             let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
             start(&entered)

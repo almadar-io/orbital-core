@@ -461,6 +461,18 @@ fn told(seen: &Seen, count: usize) -> Vec<serde_json::Value> {
     seen.lock().unwrap().clone()
 }
 
+/// Wait for `count` completions the sink holds for a `.lolo` kernel: its owner's mailbox parks them after `complete` returns.
+fn parked_n(sink: &orbital_core_runtime::os_host::completion::KernelCompletionSink, count: usize) -> Vec<orbital_core_runtime::os_host::completion::ParkedCompletion> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut held = Vec::new();
+    while held.len() < count {
+        held.extend(sink.take_parked());
+        assert!(std::time::Instant::now() < deadline, "the completion was never parked");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    held
+}
+
 /// Resume a parked dispatch to its end: its service ask answered `service`, its row asks by `store`.
 fn finish(
     kernel: &RuntimeKernel,
@@ -1202,9 +1214,9 @@ fn a_sink_parking_completions_holds_each_for_a_lolo_kernel_and_runs_nothing() {
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
+    let parked = parked_n(&sink, 1);
     assert!(seen.lock().unwrap().is_empty(), "a parked completion is told as done");
     assert_eq!(tally_n(&kernel), serde_json::Value::Null, "a parked completion ran natively: the trait was touched");
-    let parked = sink.take_parked();
     assert_eq!(parked.len(), 1);
     assert_eq!((parked[0].event.as_str(), parked[0].key.as_str(), parked[0].site.trait_name.as_str()), ("BUMP", "k9", "Counter"));
     assert!(sink.take_parked().is_empty(), "a parked completion is handed over once");
@@ -1229,7 +1241,7 @@ fn a_parked_completion_finished_by_its_runner_is_told_as_a_dispatched_one() {
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
-    let parked = sink.take_parked().remove(0);
+    let parked = parked_n(&sink, 1).remove(0);
     let outcomes = kernel.program_turn().dispatch("Counter", None, &parked.event, parked.payload.clone()).unwrap();
     sink.finish_parked(&parked, Ok(outcomes));
     assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);

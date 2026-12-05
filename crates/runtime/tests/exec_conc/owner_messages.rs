@@ -562,12 +562,12 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 // A key cancelled while its completion is postponed: the completion still runs as its asker once woken, and leaves no
-// requester or owner gate behind.
+// requester or held key behind.
 #[test]
 fn a_cancelled_key_whose_completion_is_postponed_leaves_no_requester_once_it_runs() {
     let served = served_deferring(asking_rows_program());
     served.kernel.set_session_pending(Arc::new(OsSessionPending::new(Arc::clone(&served._handles.completions), Arc::clone(&served.sink))));
-    let (requesters, owners) = (table(&served.kernel, "completionRequesters"), table(&served.kernel, "completionOwners"));
+    let (requesters, owners) = (table(&served.kernel, "completionRequesters"), table(&served.kernel, "keyedParks"));
     let (asked, scope) = row_asked_held_open(&served);
     let key = asked.0.clone();
     complete_on_a_thread(&served, asked).join().unwrap();
@@ -575,7 +575,7 @@ fn a_cancelled_key_whose_completion_is_postponed_leaves_no_requester_once_it_run
     drop(scope);
     until("the woken completion ran", || line_state(&served.kernel, "y") == "answered" && !served.kernel.owner_work_in_flight());
     assert_eq!(table(&served.kernel, "completionRequesters"), requesters, "the cancelled key's requester was kept");
-    assert_eq!(table(&served.kernel, "completionOwners"), owners, "the ended dispatch's owner gate was kept");
+    assert_eq!(table(&served.kernel, "keyedParks"), owners, "the ended dispatch's keys stayed held");
 }
 
 /// The mailbox messages each owner started, in order, for one row: the program's two host entries, two deliveries and the completion of its ask.

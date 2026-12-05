@@ -529,7 +529,7 @@ impl Default for FeedState {
     }
 }
 
-/// What waits in the port's inbox: a host's message, or an answer the host already read under its own scope (a framed
+/// What waits in the port's input list: a host's message, or an answer the host already read under its own scope (a framed
 /// answer's blobs, EXEC-DIST-16b).
 enum Posted {
     In(ClientIn),
@@ -538,6 +538,9 @@ enum Posted {
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
     /// The session's locale changed under the open page: it enters again (EXEC-SEED-9).
     Reenter,
+    /// A job ready to advance: it runs once the register answer is in and, when it holds a flight, once every older
+    /// flight is done. `flight` is its place in the order.
+    Job { flight: Option<u64>, job: Job },
 }
 
 /// What waits for the answer to a post.
@@ -562,7 +565,8 @@ struct PendingOpen {
 
 #[derive(Default)]
 struct PortState {
-    inbox: VecDeque<(u64, Posted)>,
+    /// Every input and job not yet run, in arrival order; [`ClientPort::runnable`] picks the one that runs next.
+    inputs: Vec<(u64, Posted)>,
     outbox: VecDeque<ClientOut>,
     next_input: u64,
     next_ask: u64,
@@ -571,8 +575,6 @@ struct PortState {
     parked: HashMap<u64, Parked>,
     /// Lazy orbitals whose file a prefetch asked for and the host has not answered.
     prefetching: std::collections::HashSet<String>,
-    /// The input each ordered job settles, by its place in the order.
-    ordered: HashMap<u64, u64>,
     /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock.
     wake: Option<Option<u64>>,
     feed: FeedState,
@@ -581,9 +583,8 @@ struct PortState {
     folding: HashMap<u64, FeedFolded>,
     /// The page's locale when each input's job was queued: its legs carry it.
     locales: HashMap<u64, Option<String>>,
-    /// Before the register answer: the jobs that wait for no flight, the release legs of the pages left, and what each
-    /// input begun meanwhile awaits beyond the traits it named, by the topology the host will declare.
-    unstarted: VecDeque<(u64, Job)>,
+    /// Before the register answer: the release legs of the pages left, and what each input begun meanwhile awaits
+    /// beyond the traits it named, by the topology the host will declare.
     unreleased: Vec<crate::embed::wire::Left>,
     beyond: Vec<(u64, ByTopology<Vec<AwaitingTrait>>)>,
     pages: Pages,
@@ -633,7 +634,7 @@ impl ClientPort {
         let mut state = self.state.lock();
         let number = state.next_input;
         state.next_input += 1;
-        state.inbox.push_back((number, input));
+        state.inputs.push((number, input));
         number
     }
 
@@ -647,9 +648,7 @@ impl ClientPort {
             self.ask_register();
             while let Some((input, message)) = self.next_input() {
                 self.handle(input, message, now_ms);
-                self.pump();
             }
-            self.pump();
             self.feed_due(now_ms);
             self.keep();
             self.reenter_on_locale();
@@ -672,7 +671,7 @@ impl ClientPort {
         state.pages.entered_locale = locale;
         let number = state.next_input;
         state.next_input += 1;
-        state.inbox.push_back((number, Posted::Reenter));
+        state.inputs.push((number, Posted::Reenter));
     }
 
     fn session_locale(&self) -> Option<String> {
@@ -703,20 +702,43 @@ impl ClientPort {
     }
 
     fn next_input(&self) -> Option<(u64, Posted)> {
-        self.state.lock().inbox.pop_front()
+        let mut state = self.state.lock();
+        let at = self.runnable(&state)?;
+        Some(state.inputs.remove(at))
     }
 
     fn has_runnable_input(&self) -> bool {
-        !self.state.lock().inbox.is_empty()
+        self.runnable(&self.state.lock()).is_some()
+    }
+
+    /// The place of the input that runs next, by selective receive: a job waits for the register answer, and one that
+    /// holds a flight also for every older flight to be done; a job that waits for no flight runs first, then the
+    /// front flight's job, then the other inputs in arrival order.
+    fn runnable(&self, state: &PortState) -> Option<usize> {
+        state
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (_, posted))| {
+                let rank = match posted {
+                    Posted::Job { flight: None, .. } if state.registered => 0,
+                    Posted::Job { flight: Some(number), .. } if state.registered && self.kernel.flights.is_front(*number) => 1,
+                    Posted::Job { .. } => return None,
+                    _ => 2,
+                };
+                Some((rank, at))
+            })
+            .min()
+            .map(|(_, at)| at)
     }
 
     /// The host answered the register with `topology` (none: it has no host): name what the inputs begun before it
     /// await on such a host beyond what they named, then post what waited for it.
     fn declared(&self, topology: Option<HostTopology>) {
-        let (beyond, unreleased, unstarted) = {
+        let (beyond, unreleased) = {
             let mut state = self.state.lock();
             state.registered = true;
-            (std::mem::take(&mut state.beyond), std::mem::take(&mut state.unreleased), std::mem::take(&mut state.unstarted))
+            (std::mem::take(&mut state.beyond), std::mem::take(&mut state.unreleased))
         };
         if let Some(topology) = topology {
             for (input, awaiting) in beyond {
@@ -727,10 +749,6 @@ impl ClientPort {
             }
         }
         self.release(unreleased);
-        for (input, mut job) in unstarted {
-            let advance = job.advance(&self.kernel);
-            self.stepped(input, None, job, advance);
-        }
     }
 
     /// Keep what input `input`, begun before the register answer, awaits beyond what it named on a host of each topology.
@@ -782,18 +800,26 @@ impl ClientPort {
                     let mut state = self.state.lock();
                     state.asked = false;
                     state.beyond.clear();
-                    std::mem::take(&mut state.unstarted)
+                    let (unstarted, kept): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut state.inputs).into_iter().partition(|(_, posted)| matches!(posted, Posted::Job { flight: None, .. }));
+                    state.inputs = kept;
+                    unstarted
                 };
                 self.out(ClientOut::failed_by(input, None, &e));
                 for (waiting, _) in unstarted {
                     self.out(ClientOut::failed_by(waiting, None, &e));
                 }
-                while let Some((number, _)) = self.kernel.flights.take_front() {
+                loop {
+                    let front = {
+                        let mut state = self.state.lock();
+                        let at = state.inputs.iter().position(|(_, posted)| {
+                            matches!(posted, Posted::Job { flight: Some(number), .. } if self.kernel.flights.is_front(*number))
+                        });
+                        at.map(|at| state.inputs.remove(at))
+                    };
+                    let Some((waiting, Posted::Job { flight: Some(number), .. })) = front else { break };
                     self.kernel.flights.finish(number);
-                    let waiting = self.state.lock().ordered.remove(&number);
-                    if let Some(waiting) = waiting {
-                        self.out(ClientOut::failed_by(waiting, None, &e));
-                    }
+                    self.out(ClientOut::failed_by(waiting, None, &e));
                 }
             }
         }
@@ -1048,6 +1074,10 @@ impl ClientPort {
             Posted::In(message) => message,
             Posted::Read { ask, answer } => return self.answered(input, ask, answer),
             Posted::Registered(declared) => return self.registered_with(input, declared),
+            Posted::Job { flight, mut job } => {
+                let advance = job.advance(&self.kernel);
+                return self.stepped(input, flight, job, advance);
+            }
             Posted::Reenter => {
                 let current = self.state.lock().pages.current.take();
                 return match current {
@@ -1437,38 +1467,22 @@ impl ClientPort {
         self.state.lock().locales.insert(input, locale);
         match flight {
             Some(flight) => {
-                if let Err(e) = self.kernel.flights.fill(flight, job) {
+                if let Err(e) = self.kernel.flights.claim(flight) {
                     self.out(ClientOut::failed_by(input, None, &e));
                     return;
                 }
-                self.state.lock().ordered.insert(flight.number, input);
+                self.state.lock().inputs.push((input, Posted::Job { flight: Some(flight.number), job }));
             }
             None => {
                 let mut state = self.state.lock();
                 if !state.registered {
-                    state.unstarted.push_back((input, job));
+                    state.inputs.push((input, Posted::Job { flight: None, job }));
                     return;
                 }
                 drop(state);
                 let advance = job.advance(&self.kernel);
                 self.stepped(input, None, job, advance);
             }
-        }
-    }
-
-    /// Run the front job while it is ready, each to its first post or its end; none before the register answer.
-    fn pump(&self) {
-        if !self.state.lock().registered {
-            return;
-        }
-        while let Some((number, mut job)) = self.kernel.flights.take_front() {
-            let Some(input) = self.state.lock().ordered.remove(&number) else {
-                tracing::error!(target: orbital_core_base::logging::ns::BRIDGE, number, "a flight no input of this port filled was run");
-                self.kernel.flights.finish(number);
-                continue;
-            };
-            let advance = job.advance(&self.kernel);
-            self.stepped(input, Some(number), job, advance);
         }
     }
 

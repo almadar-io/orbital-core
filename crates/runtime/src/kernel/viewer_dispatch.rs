@@ -37,6 +37,9 @@ pub struct ViewerDispatch {
     /// The host's thread that sent it while answering a parked turn's ask (P-058 W19b, EXEC-CONC-1): the asking process
     /// admits it beside that turn, as it admits a call, while this thread answers its ask.
     pub(crate) for_ask: Option<std::thread::ThreadId>,
+    /// The token a host-answered kernel's host answers this dispatch's asks under: its turn parks on host asks with it
+    /// ([`super::here_runner::HereRunner::park_asked`]) instead of answering them in a scope.
+    pub(crate) asked_by_host: Option<u64>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
@@ -46,7 +49,7 @@ impl ViewerDispatch {
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, for_ask: None, _ticket }
+        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.
@@ -59,6 +62,12 @@ impl ViewerDispatch {
     /// This dispatch as one of the mount that opens `route`.
     pub fn routing(mut self, route: &str) -> Self {
         self.route = Some(route.to_string());
+        self
+    }
+
+    /// This dispatch with its host asks answered under `token` (a host-answered kernel's embedded server).
+    pub fn asked_by_host(mut self, token: u64) -> Self {
+        self.asked_by_host = Some(token);
         self
     }
 
@@ -245,6 +254,18 @@ impl ViewerReply {
         let landed = self.slot.wait();
         self.landed(landed)
     }
+}
+
+/// Where a dispatch posted for a host-answered kernel stands after its poster drained the calling-thread queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostWait {
+    /// Its reply landed.
+    Replied,
+    /// A turn it reached parked on host asks under the token named: its own, or a called unit's (the callee is its own
+    /// process and its asks are its own flight, P-058 W19b A4).
+    Asking(u64),
+    /// Nothing runnable is left and it did neither: its process holds other work, which runs it once it ends.
+    Idle,
 }
 
 /// A viewer's dispatch sent and not yet answered.

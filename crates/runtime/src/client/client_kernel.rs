@@ -91,32 +91,21 @@ impl Order {
         Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false), layered })
     }
 
-    /// Put `job` in `flight`'s place, ready to run once every earlier job is done.
-    fn fill(&self, flight: &Flight, job: jobs::Job) -> Result<(), BridgeError> {
+    /// Settle `flight` with a job its caller holds: the place stays open until [`Self::finish`], so no later job runs
+    /// before it.
+    fn claim(&self, flight: &Flight) -> Result<(), BridgeError> {
         if flight.claimed.swap(true, Ordering::AcqRel) {
             return Err(BridgeError::InvalidRequest("a server flight was already settled".into()));
         }
-        self.state.lock().slots.insert(flight.number, Slot::Ready(job));
-        self.ready.notify_all();
         Ok(())
     }
 
-    /// The front job, when it is ready to run; its place is held as running until [`Self::finish`].
-    fn take_front(&self) -> Option<(u64, jobs::Job)> {
-        let mut state = self.state.lock();
-        let number = state
-            .slots
-            .iter()
-            .find(|(_, slot)| !matches!(slot, Slot::Done(_)))
-            .filter(|(_, slot)| matches!(slot, Slot::Ready(_)))
-            .map(|(number, _)| *number)?;
-        match state.slots.insert(number, Slot::Running) {
-            Some(Slot::Ready(job)) => Some((number, job)),
-            _ => None,
-        }
+    /// Whether `number` is the oldest place still open.
+    fn is_front(&self, number: u64) -> bool {
+        self.state.lock().slots.iter().find(|(_, slot)| !matches!(slot, Slot::Done(_))).is_some_and(|(front, _)| *front == number)
     }
 
-    /// A job that was taken is done: the next one may run.
+    /// A job is done: the next one may run.
     fn finish(&self, number: u64) {
         self.state.lock().slots.remove(&number);
         self.ready.notify_all();

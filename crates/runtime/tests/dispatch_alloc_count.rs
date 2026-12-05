@@ -1283,7 +1283,7 @@ fn guest_stage() -> orbital_core_runtime::embed::EmbeddedKernel {
 }
 
 /// What folding a server answer that emits a large program to a client trait (the viewer's GUEST_CLIENT) peaks at,
-/// as a multiple of the program's JSON size, from the answer's text to the fold's text (orbital-wasm `foldInOrder`).
+/// as a multiple of the program's JSON size, from the answer's text to the fold's text (the client port's answer fold).
 fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     use orbital_core_runtime::effects::response::EventResponse;
@@ -1311,12 +1311,10 @@ fn fold_peak(program: serde_json::Value) -> (usize, isize, isize, usize) {
     let out = {
         let response: EventResponse = from_json_str(&text).unwrap();
         mark("parsed");
-        let progress = kernel.fold_in_order(flight, response, Default::default()).unwrap();
+        let fold = kernel.apply_server_response_since(&response, &Default::default(), Some(flight)).unwrap();
         mark("folded");
-        let orbital_core_runtime::embed::FoldProgress::Applied(fold) = progress else { panic!("the only flight folds now") };
-        let wire = orbital_core_runtime::embed::wire::FoldProgressWire::Applied { fold: *fold };
         let mut held = orbital_core_base::held_values::HeldValues::new();
-        let out = orbital_core_base::held_values::to_js_readable_json_held(&wire, &mut held).unwrap();
+        let out = orbital_core_base::held_values::to_js_readable_json_held(&fold, &mut held).unwrap();
         mark("written as the browser kernel writes it");
         out
     };

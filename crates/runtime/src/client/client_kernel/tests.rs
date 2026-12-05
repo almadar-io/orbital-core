@@ -3638,7 +3638,7 @@ fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
     entries.iter().map(|(h, l)| (h.to_string(), l.to_string())).collect()
 }
 
-/// The port keeps each orbital's trail: a deep link starts from the page's declared ancestors, a crumbed navigate names
+/// EXEC-NAV-1: the port keeps each orbital's trail: a deep link starts from the page's declared ancestors, a crumbed navigate names
 /// its entry, and `navigate-back` opens the entry before the last, popping the history when it is the page left.
 #[test]
 fn a_ported_trail_starts_from_the_ancestors_and_navigate_back_follows_it() {
@@ -3933,4 +3933,190 @@ fn edge_a_driven_port_with_no_lazy_source_fails_a_lazy_page_by_name() {
     let outs = driver.run_blocking(0);
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("lazy/Late.orb"))), "{outs:?}");
     assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+}
+
+/// EXEC-CONC-2 analogue for the client port: a post waits for the register answer while a later local input runs, and
+/// once the answer is in the later input's job runs ahead of the earlier post.
+#[test]
+fn a_post_input_before_the_register_answer_waits_and_a_later_local_input_runs_first() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    let add = port.post(add_invoice());
+    port.run(0);
+    let mut outs = taken(&port);
+    let init = port.post(tally_init());
+    port.run(0);
+    outs.extend(taken(&port));
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "nothing posts before the register answer: {outs:?}");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    outs.extend(taken(&port));
+    let at = |wanted: &dyn Fn(&ClientOut) -> bool| outs.iter().position(wanted);
+    let local = at(&|out| matches!(out, ClientOut::Local { input, .. } if *input == init)).expect("the later input paints");
+    let done = at(&|out| matches!(out, ClientOut::Done { input, .. } if *input == init)).expect("the later input settles");
+    let post = at(&|out| matches!(out, ClientOut::Post { .. })).expect("the earlier post goes once registered");
+    assert!(local < post && done < post, "the later local input ran first: {outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Local { input, .. } if *input == add)), "{outs:?}");
+}
+
+/// EXEC-CONC-1 analogue for the client port: a dispatch behind an older open flight keeps its place while a later
+/// arrival that waits for no flight runs, and goes once the older one settles.
+#[test]
+fn an_input_behind_an_older_open_flight_keeps_its_place_ahead_of_later_arrivals() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    let init = port.post(tally_init());
+    port.run(0);
+    let outs = taken(&port);
+    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "only the oldest flight's leg is out: {outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == init)), "the later arrival ran: {outs:?}");
+    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
+    port.run(0);
+    let after = taken(&port);
+    let done = after.iter().position(|out| matches!(out, ClientOut::Done { input, .. } if *input == first)).expect("the first settles");
+    let post = after.iter().position(|out| matches!(out, ClientOut::Post { .. })).expect("the second goes after it");
+    assert!(done < post, "{after:?}");
+    assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
+}
+
+fn posted_asks(outs: &[ClientOut]) -> Vec<u64> {
+    outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect()
+}
+
+fn done_at(outs: &[ClientOut], input: u64) -> Option<usize> {
+    outs.iter().position(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input))
+}
+
+/// EXEC-CONC-8 on the port (D2): the later dispatch's leg is not out while the earlier flight is open, so its answer
+/// cannot arrive first; it settles after the earlier one, and the host orders nothing.
+#[test]
+fn a_later_flights_answer_posted_first_folds_after_the_earlier_one_through_the_port() {
+    let port = registered_port();
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    port.run(0);
+    let outs = taken(&port);
+    let asks = posted_asks(&outs);
+    assert_eq!(asks.len(), 1, "only the earlier flight's leg is out: {outs:?}");
+    assert!(done_at(&outs, second).is_none(), "{outs:?}");
+    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
+    port.run(0);
+    let after = taken(&port);
+    let done = done_at(&after, first).expect("the earlier flight settles first");
+    let post = after.iter().position(|out| matches!(out, ClientOut::Post { .. })).expect("then the later flight's leg goes");
+    assert!(done < post && done_at(&after, second).is_none(), "{after:?}");
+}
+
+#[test]
+fn answers_in_dispatch_order_fold_at_once() {
+    let port = registered_port();
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        port.run(0);
+        let outs = taken(&port);
+        for ask in posted_asks(&outs) {
+            port.post(ClientIn::Answer { ask, answer: ok_answer() });
+        }
+        seen.extend(outs);
+    }
+    port.run(0);
+    seen.extend(taken(&port));
+    let first_done = done_at(&seen, first).expect("the first settles");
+    let second_done = done_at(&seen, second).expect("the second settles");
+    assert!(first_done < second_done, "{seen:?}");
+    assert!(!seen.iter().any(|out| matches!(out, ClientOut::Failed { .. })), "{seen:?}");
+}
+
+#[test]
+fn a_flight_the_host_abandons_frees_the_ones_behind_it() {
+    let port = registered_port();
+    let first = port.post(add_invoice());
+    let second = port.post(add_invoice());
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    port.post(ClientIn::Answer { ask: asks[0], answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    let after = taken(&port);
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Failed { input, .. } if *input == first)), "{after:?}");
+    assert_eq!(posted_asks(&after).len(), 1, "the later flight's leg goes: {after:?}");
+    assert!(done_at(&after, second).is_none(), "{after:?}");
+}
+
+#[test]
+fn a_flight_of_no_legs_opens_no_flight() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    let init = port.post(tally_init());
+    port.run(0);
+    let outs = taken(&port);
+    assert!(done_at(&outs, init).is_some(), "{outs:?}");
+    assert!(posted_asks(&outs).is_empty(), "{outs:?}");
+    assert!(!port.kernel().embedded.end_flight(0), "no flight was opened for it");
+}
+
+fn self_listening_port() -> ClientPort {
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "app", "typeContractVersion": 1, "orbitals": [{
+            "name": "O",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Caller", "linkedEntity": "E", "dispatch": "client", "emits": [{ "event": "PROGRESS" }],
+                  "listens": [{ "event": "PROGRESS", "triggers": "PROGRESS", "source": { "kind": "trait", "trait": "Caller" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "once" }, { "name": "twice" }],
+                      "transitions": [
+                          { "from": "idle", "to": "once", "event": "PROGRESS", "effects": [] },
+                          { "from": "once", "to": "twice", "event": "PROGRESS", "effects": [] }] } },
+                { "name": "Watcher", "linkedEntity": "E", "dispatch": "client",
+                  "listens": [{ "event": "PROGRESS", "triggers": "SEEN", "source": { "kind": "trait", "trait": "Caller" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "seen" }],
+                      "transitions": [{ "from": "idle", "to": "seen", "event": "SEEN", "effects": [] }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port
+}
+
+fn caller_progress_frame(target: Option<&str>) -> ClientIn {
+    let mut frame = serde_json::json!({ "type": "bus", "event": "PROGRESS", "source": { "orbital": "O", "trait": "Caller" } });
+    if let Some(target) = target {
+        frame["target"] = serde_json::json!(target);
+    }
+    ClientIn::FeedFrame { id: None, data: frame.to_string() }
+}
+
+fn state_of(port: &ClientPort, trait_name: &str) -> String {
+    port.kernel().embedded.get_state(trait_name, None)
+}
+
+/// A live message of the running call runs the caller's own arm once and does not run a self-listening caller a second
+/// time through its own listener route; every other listener hears it.
+#[test]
+fn an_origin_frame_does_not_run_a_self_listening_caller_a_second_time() {
+    let port = self_listening_port();
+    port.post(caller_progress_frame(Some("origin")));
+    port.run(0);
+    taken(&port);
+    assert_eq!(state_of(&port, "Caller"), "once");
+    assert_eq!(state_of(&port, "Watcher"), "seen");
+}
+
+#[test]
+fn control_a_peer_frame_after_the_callers_own_arm_ran_runs_the_self_route_again() {
+    let port = self_listening_port();
+    port.post(ClientIn::Dispatch { trait_name: "Caller".into(), entity_id: None, event: "PROGRESS".into(), payload: None });
+    port.run(0);
+    taken(&port);
+    assert_eq!(state_of(&port, "Caller"), "once");
+    port.post(caller_progress_frame(None));
+    port.run(0);
+    taken(&port);
+    assert_eq!(state_of(&port, "Caller"), "twice", "the double run the origin delivery removes");
+    assert_eq!(state_of(&port, "Watcher"), "seen");
 }

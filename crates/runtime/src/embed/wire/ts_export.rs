@@ -11,7 +11,7 @@
 use std::prelude::v1::*;
 
 use super::{
-    AppliedWire, DispatchWire, Entered, FoldProgressWire, FoldedNextWire, FrameWire, IoReplyWire, MountWire, NextWire, ResolveProgressWire, ServerProgressWire,
+    AppliedWire, DispatchWire, Entered, FrameWire, IoReplyWire, MountWire, NextWire, ResolveProgressWire, ServerProgressWire,
     SnapshotWire,
 };
 use crate::effects::response::{EventRequest, EventResponse};
@@ -132,8 +132,6 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<SnapshotWire>();
     collect.visit::<ServerProgressWire>();
     collect.visit::<NextWire>();
-    collect.visit::<FoldProgressWire>();
-    collect.visit::<FoldedNextWire>();
     collect.visit::<ResolveProgressWire>();
     collect.visit::<IoReplyWire>();
     collect.visit::<crate::embed::HeldGpuCompletion>();
@@ -1074,8 +1072,6 @@ const GUARDED: &[&str] = &[
     "SnapshotWire",
     "ServerProgressWire",
     "NextWire",
-    "FoldProgressWire",
-    "FoldedNextWire",
     "ResolveProgressWire",
     "IoReplyWire",
     "IoAnswerWire",

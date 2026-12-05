@@ -421,11 +421,12 @@ fn a_due_tick_a_full_program_mailbox_refuses_is_dropped_and_counted() {
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Refused, "a refused tick was left open");
     assert_eq!(table(&served.kernel, "dueTicksRefused"), 2);
     assert_eq!(table(&served.kernel, "dueTicksOpen"), MAILBOX_BOUND as u64);
-    // `let_pass` wakes no waiting picker; running free does, and picks the mailbox ready longest as `pick` would.
-    schedule.run_free();
-    until("the mailbox drained", || settled(&served.kernel));
+    // One pick lets exactly one filler's turn run, which is room for one message; the rest stay held at the pick point.
+    schedule.allow("pick:program");
+    until("one filler ran", || table(&served.kernel, "dueTicksOpen") == MAILBOX_BOUND as u64 - 1);
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Sent, "control: with room again the tick is sent");
-    until("the tick ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(1.0));
+    assert_eq!(table(&served.kernel, "dueTicksRefused"), 2, "a sent tick was counted as refused");
+    schedule.run_free();
 }
 
 // P-058 L4: a due tick whose cascade reaches a keyed row a row kernel owns reaches it, and whatever of that crossing is

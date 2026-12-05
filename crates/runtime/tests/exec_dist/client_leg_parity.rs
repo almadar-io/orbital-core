@@ -17,7 +17,7 @@ use orbital_core_runtime::client::ClientKernel;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::wire::{AppliedWire, DispatchWire};
-use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, FoldProgress, ServerProgress};
+use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, ServerProgress};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 use orbital_core_runtime::DispatchMode;
 use serde_json::{json, Map, Value as Json};
@@ -262,9 +262,8 @@ impl Web {
     }
 
     fn fold(&self, flight: u64, answer: EventResponse, already: &[(String, String)]) -> AppliedWire {
-        match self.client.fold_in_order(flight, answer, already.iter().cloned().collect()) {
-            Ok(FoldProgress::Applied(applied)) => *applied,
-            Ok(FoldProgress::Queued { ticket }) => panic!("the answer was queued behind an older flight (ticket {ticket})"),
+        match self.client.apply_server_response_since(&answer, &already.iter().cloned().collect(), Some(flight)) {
+            Ok(applied) => applied,
             Err(e) => panic!("the fold failed: {e}"),
         }
     }

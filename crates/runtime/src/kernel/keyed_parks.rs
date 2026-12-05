@@ -1,8 +1,9 @@
 use orbital_core_base::sync::Mutex;
 use std::sync::Arc;
 
-/// The keys of keyed calls whose asking dispatch is parked, each with the number of open parks.
-/// A completion for such a key is postponed in its owner's mailbox until the asking dispatch has ended (EXEC-CONC-1).
+/// The keys of keyed calls whose asking dispatch is open (parked or running), each with the number of open holds: the one
+/// table of asking dispatches. A completion for such a key is postponed in its owner's mailbox until the asking dispatch
+/// has ended (EXEC-CONC-1).
 #[derive(Default)]
 pub(crate) struct KeyedParks {
     open: Mutex<std::collections::HashMap<String, usize>>,

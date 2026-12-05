@@ -478,20 +478,15 @@ fn tool_steps_after_a_gap_in(resync: bool, loop_in_client: bool) -> Vec<String> 
         })).unwrap();
         client.apply_server_response(&snapshot, &HashSet::new()).unwrap();
     }
-    let flight = client.open_flight();
-    let heard = client.deliver_emit_to_listeners(flight, serde_json::from_value(json!({
+    let fold = client.apply_peer_emit(serde_json::from_value(json!({
         "event": "TEXT", "payload": { "key": "agent:c1" }, "source": { "orbital": "Reader", "trait": "Reader", "dispatched": true }
     })).unwrap()).unwrap();
-    client.end_flight(flight);
-    match heard {
-        orbital_core_runtime::embed::FoldProgress::Applied(fold) => fold
-            .applied
-            .iter()
-            .map(|(t, s)| format!("{t}:{s}"))
-            .chain(fold.server_legs.iter().map(|l| format!("leg {}.{}", l.leg.target_trait.clone().unwrap_or_default(), l.leg.event)))
-            .collect(),
-        orbital_core_runtime::embed::FoldProgress::Queued { .. } => vec!["queued".to_string()],
-    }
+    fold
+        .applied
+        .iter()
+        .map(|(t, s)| format!("{t}:{s}"))
+        .chain(fold.server_legs.iter().map(|l| format!("leg {}.{}", l.leg.target_trait.clone().unwrap_or_default(), l.leg.event)))
+        .collect()
 }
 
 #[test]

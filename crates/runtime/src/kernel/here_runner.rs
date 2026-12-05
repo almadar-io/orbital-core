@@ -24,6 +24,8 @@ struct AskedCallee {
     kernel: Arc<RuntimeKernel>,
     /// The process the callee steps as, resumed as it again.
     acting: Option<super::process::ProcessId>,
+    /// The process a parked viewer's dispatch holds until it ends or is dropped (EXEC-CONC-13).
+    hold: Option<super::owners::SessionCallTurn>,
 }
 
 /// The asks of a dispatch on a kernel no host drives: answered by the kernel's own port.
@@ -46,6 +48,8 @@ pub(crate) struct HereRunner {
     asked: Mutex<Vec<AskedCallee>>,
     /// The call each pending call's slot (its address) sent, by token.
     calls: Mutex<Vec<(usize, u64)>>,
+    /// The hold of a parked viewer's dispatch the host just answered, kept until its resume ends or parks again.
+    carried: Mutex<Vec<(u64, super::owners::SessionCallTurn)>>,
 }
 
 impl HereRunner {
@@ -79,6 +83,16 @@ impl HereRunner {
         self.asked.lock().iter().any(|asked| asked.token == token)
     }
 
+    /// The tokens of the turns parked on host asks, in the order they parked.
+    pub(crate) fn asking_tokens(&self) -> Vec<u64> {
+        self.asked.lock().iter().map(|asked| asked.token).collect()
+    }
+
+    /// Whether the turn parked on `token` holds its process while the host answers (an unkeyed ask does, EXEC-CONC-13).
+    pub(crate) fn holds_of(&self, token: u64) -> bool {
+        self.asked.lock().iter().any(|asked| asked.token == token && asked.continuation.holds_process())
+    }
+
     pub(crate) fn requests_of(&self, token: u64) -> Vec<PendingRequest> {
         self.asked.lock().iter().find(|asked| asked.token == token).map(|asked| asked.requests.clone()).unwrap_or_default()
     }
@@ -91,7 +105,26 @@ impl HereRunner {
             return drop(held);
         };
         let acting = continuation.owner.as_deref().cloned().or_else(|| kernel.acting());
-        self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel, acting });
+        let carried = {
+            let mut carried = self.carried.lock();
+            carried.iter().position(|(carried, _)| *carried == token).map(|at| carried.swap_remove(at).1)
+        };
+        let hold = match carried {
+            Some(hold) => Some(hold),
+            None if held.holds_its_process() && continuation.holds_process() => kernel.hold_parked_owner(continuation.run.session()),
+            None => None,
+        };
+        self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel, acting, hold });
+    }
+
+    /// End the turn parked on `token` unanswered: its rest is dropped and its reply hears that it ended; false when none is
+    /// parked on it.
+    pub(crate) fn drop_asked(&self, token: u64) -> bool {
+        let taken = {
+            let mut asked = self.asked.lock();
+            asked.iter().position(|asked| asked.token == token).map(|at| asked.remove(at))
+        };
+        taken.is_some()
     }
 
     /// Give the host's answers to the called unit parked on `token`: it resumes and runs on; false when none is parked on it.
@@ -100,13 +133,24 @@ impl HereRunner {
             let mut asked = self.asked.lock();
             asked.iter().position(|asked| asked.token == token).map(|at| asked.remove(at))
         };
-        let Some(AskedCallee { continuation, held, kernel, acting, .. }) = taken else { return false };
+        let Some(AskedCallee { mut continuation, held, kernel, acting, hold, .. }) = taken else { return false };
+        let replies = kernel.answer_callee(&mut continuation, replies).unwrap_or_default();
+        if let Some(hold) = hold {
+            self.carried.lock().push((token, hold));
+        }
         let Some(runner) = held.runner() else { return true };
+        let _viewer = held.viewer_thread().map(|thread| kernel.enter_viewer_thread(&thread));
         let _acting = acting.map(|process| kernel.act_as(process));
+        let _now = kernel.io.kernel_answers().then(|| kernel.answer_kernel_now());
         match kernel.resume(continuation, replies) {
             Err(error) => kernel.end_held(&runner, held, Err(error)),
             Ok(progress) => kernel.drive_held(&runner, progress, held),
         }
+        let left = {
+            let mut carried = self.carried.lock();
+            carried.iter().position(|(carried, _)| *carried == token).map(|at| carried.swap_remove(at).1)
+        };
+        drop(left);
         true
     }
 }
@@ -141,6 +185,47 @@ impl RuntimeKernel {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// A fresh token a dispatch posted for this host-answered kernel parks its host asks under; `None` when the host does
+    /// not answer through this kernel's runner.
+    pub(crate) fn host_token(&self) -> Option<u64> {
+        self.host_runner().map(|runner| runner.new_token())
+    }
+
+    /// Run the calling-thread queue until `reply` lands or the dispatch posted under `token` parks on host asks.
+    /// A turn parked on host asks whose token no flight names yet (`claimed`): the dispatch's own, else a unit it called.
+    pub(crate) fn wait_posted(&self, token: u64, reply: &super::viewer_dispatch::ViewerReply, claimed: &[u64]) -> super::viewer_dispatch::HostWait {
+        use super::viewer_dispatch::HostWait;
+        let Some(runner) = self.host_runner() else { return HostWait::Idle };
+        let asking = || if runner.is_asking(token) { Some(token) } else { runner.asking_tokens().into_iter().find(|asked| !claimed.contains(asked)) };
+        match runner.queue().drain_until(|| reply.ready() || asking().is_some()) {
+            super::scheduler::here::Drained::Ready if reply.ready() => HostWait::Replied,
+            super::scheduler::here::Drained::Ready => asking().map_or(HostWait::Idle, HostWait::Asking),
+            super::scheduler::here::Drained::Idle => HostWait::Idle,
+        }
+    }
+
+    /// The host asks the dispatch parked under `token` waits on.
+    pub(crate) fn posted_requests(&self, token: u64) -> Vec<PendingRequest> {
+        self.host_runner().map(|runner| runner.requests_of(token)).unwrap_or_default()
+    }
+
+    /// The host's `replies` to the dispatch parked under `token`: it resumes with them; false when none is parked on it.
+    pub(crate) fn answer_posted(&self, token: u64, replies: Vec<IoReply>) -> bool {
+        self.host_runner().is_some_and(|runner| runner.answer_asked(token, replies))
+    }
+
+    /// Whether the dispatch parked under `token` holds its process until the host answers it.
+    pub(crate) fn posted_holds(&self, token: u64) -> bool {
+        self.host_runner().is_some_and(|runner| runner.holds_of(token))
+    }
+
+    /// End the dispatch parked under `token` unanswered.
+    pub(crate) fn drop_posted(&self, token: u64) {
+        if let Some(runner) = self.host_runner() {
+            runner.drop_asked(token);
+        }
     }
 
     /// The requests the unit called on `slot` is parked on, when it asked the host.

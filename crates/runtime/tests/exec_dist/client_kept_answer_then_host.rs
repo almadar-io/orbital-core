@@ -218,10 +218,10 @@ fn host(server: &orbital_core_runtime::embed::EmbeddedServer, orbital: &str, leg
     }
 }
 
-// As the browser host does: the kept read's own leg (the page's step that paints it owes the host a context) answers
-// first and queues behind the mount's flight; the mount's answer folds, its flight ends, then the queued answer folds.
+// The kept read's own leg (the page's step that paints it owes the host a context) is answered after the mount's: the
+// mount's answer folds and its flight ends, then the kept read's answer folds (the order the client port keeps).
 fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKernel {
-    use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, FoldProgress};
+    use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer};
     let browser = EmbeddedKernel::new(browser_schema(), "c1").unwrap();
     let server = EmbeddedServer::new(browser_schema()).unwrap();
     let seeds = browser.route_mounts("/path");
@@ -231,32 +231,26 @@ fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKe
     let mount_flight = mount.seeds.iter().filter_map(|w| w.flight).min().expect("the mount opened a flight");
     // The host answers the mount, posted first, before the kept read's leg: it refuses a session never mounted (G-CROSS-706).
     let mount_answers: Vec<EventResponse> = groups.iter().map(|group| host(&server, &group.orbital, group.leg.clone())).collect();
-    let mut kept_flight = None;
+    let mut kept_answer = None;
     if kept_first {
         let kept = browser.dispatch("Bridge", None, "READ", from_json_value(&json!({ "found": true, "value": { "n": 1 }, "key": "k1" })).unwrap()).unwrap();
         assert_eq!((browser.get_state("Body", None), embedded_n(&browser)), ("ready".to_string(), Value::from(1.0)), "the kept answer paints first");
         assert_eq!(kept.server_legs.len(), 1, "the painted page's context leaves as a leg");
         let flight = kept.flight.expect("the kept read's leg opened a flight");
         let response = host(&server, &kept.server_legs[0].orbital, kept.server_legs[0].leg.clone());
-        let delivered = kept.already_delivered.iter().cloned().collect();
-        assert!(matches!(browser.fold_in_order(flight, response, delivered).unwrap(), FoldProgress::Queued { .. }), "it waits for the mount");
-        kept_flight = Some(flight);
+        let delivered: std::collections::HashSet<(String, String)> = kept.already_delivered.iter().cloned().collect();
+        kept_answer = Some((flight, response, delivered));
     }
     for (group, response) in groups.iter().zip(mount_answers) {
         let delivered = group.already_delivered.iter().cloned().collect();
-        assert!(matches!(browser.fold_in_order(mount_flight, response, delivered).unwrap(), FoldProgress::Applied(_)));
+        browser.apply_server_response_since(&response, &delivered, Some(mount_flight)).unwrap();
     }
     for w in &mount.seeds {
         if let Some(f) = w.flight { browser.end_flight(f); }
     }
-    while let Some(next) = browser.next_fold() {
-        next.outcome.unwrap();
-    }
-    if let Some(f) = kept_flight {
-        browser.end_flight(f);
-        while let Some(next) = browser.next_fold() {
-            next.outcome.unwrap();
-        }
+    if let Some((flight, response, delivered)) = kept_answer {
+        browser.apply_server_response_since(&response, &delivered, Some(flight)).unwrap();
+        browser.end_flight(flight);
     }
     browser
 }

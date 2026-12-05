@@ -15,7 +15,6 @@ pub mod server;
 pub mod wire;
 
 pub use crate::kernel::contract_query::contract_query_without_program;
-pub use fold_order::{FoldProgress, FoldedNext};
 pub use server::{
     os_deferring_ops_json, os_stream_ops_json, tab_url_matches,
     CallOutcomeWire, CompletionRequestWire, CompletionWire, EmbeddedServer, HeldGpuAsk, HeldGpuCompletion, ServerProgress, ServerRefusal, ServerResolve,
@@ -904,7 +903,7 @@ impl EmbeddedKernel {
 
     /// Fold a server response, skipping every `(trait, event)` in `already_delivered`, for a host that posts and folds
     /// synchronously: it has no overlapping dispatch, so the answer ends every flight its dispatches opened. A host
-    /// that posts concurrently folds through [`Self::fold_in_order`] and ends flights itself.
+    /// that posts concurrently folds through the client port, which orders the flights.
     pub fn apply_server_response(
         &self,
         response: &EventResponse,
@@ -936,17 +935,17 @@ impl EmbeddedKernel {
         }
     }
 
-    /// [`Self::deliver_emit_to_listeners`] for a host that folds as it goes (the native client), as
+    /// An emit delivered to its declared listeners for a host that folds as it goes (the native client), as
     /// [`Self::apply_server_response`] is for an answer: another client's persist reaches its declared listeners here.
     pub fn apply_peer_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
-        let applied = self.fold_ready(fold_order::Work::Emit(emitted, fold_order::EmitOrigin::Peer));
+        let applied = self.fold_emit(emitted, fold_order::EmitOrigin::Peer);
         self.fold_order.end_all();
         applied
     }
 
-    /// [`Self::apply_peer_emit`] for a live message of this client's own running call ([`Self::deliver_origin_emit`]).
+    /// [`Self::apply_peer_emit`] for a live message of this client's own running call (its emitter's own arm ran as that call's progress dispatch).
     pub fn apply_origin_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
-        let applied = self.fold_ready(fold_order::Work::Emit(emitted, fold_order::EmitOrigin::Own));
+        let applied = self.fold_emit(emitted, fold_order::EmitOrigin::Own);
         self.fold_order.end_all();
         applied
     }
@@ -1089,73 +1088,23 @@ impl EmbeddedKernel {
         })
     }
 
-    /// [`Self::fold_in_order`] for an emit that entered from outside the kernel (another client's push): it is delivered
-    /// to its declared listeners only, guards and payload mapping included, whatever the emit's
-    /// `dispatched` stamp say. Folded now or queued behind older flights, exactly as an answer is.
-    pub fn deliver_emit_to_listeners(&self, flight: u64, emitted: EmittedEvent) -> Result<FoldProgress, String> {
-        self.deliver_emit(flight, emitted, fold_order::EmitOrigin::Peer)
-    }
-
-    /// [`Self::deliver_emit_to_listeners`] for a live message of this client's own running call, whose emitter ran its own
-    /// arm as that call's progress dispatch: a listener route back to the emitter under the emitted name is that arm again
-    /// and does not run twice; every other listener hears the emit.
-    pub fn deliver_origin_emit(&self, flight: u64, emitted: EmittedEvent) -> Result<FoldProgress, String> {
-        self.deliver_emit(flight, emitted, fold_order::EmitOrigin::Own)
-    }
-
-    fn deliver_emit(&self, flight: u64, emitted: EmittedEvent, origin: fold_order::EmitOrigin) -> Result<FoldProgress, String> {
-        match self.fold_order.admit(flight, fold_order::Work::Emit(emitted, origin))? {
-            Ok(ready) => self.fold_ready(ready.work).map(|applied| FoldProgress::Applied(Box::new(applied))),
-            Err(ticket) => Ok(FoldProgress::Queued { ticket }),
-        }
-    }
-
-    fn fold_ready(&self, work: fold_order::Work) -> Result<AppliedWire, String> {
+    fn fold_emit(&self, emitted: EmittedEvent, origin: fold_order::EmitOrigin) -> Result<AppliedWire, String> {
         let turn = self.kernel.program_turn();
-        match work {
-            fold_order::Work::Answer { response, already_delivered, flight } => {
-                self.fold_answer(&response, &already_delivered, crate::kernel::FoldFlight::One(flight))
-            }
-            fold_order::Work::Emit(emitted, origin) => {
-                let pushed = matches!(origin, fold_order::EmitOrigin::Peer);
-                let outcomes = match origin {
-                    fold_order::EmitOrigin::Peer => turn.deliver_emit_to_listeners(&emitted),
-                    fold_order::EmitOrigin::Own => turn.deliver_origin_emit_to_listeners(&emitted),
-                }
-                .map_err(|e| e.to_string())?;
-                turn.note_moves(&outcomes);
-                let mut merged = EventResponse::from_process_results(&outcomes, "", "");
-                turn.seal_outcomes(&mut merged, &outcomes, None, false);
-                self.applied_wire(outcomes, merged, Vec::new(), None, pushed, &[])
-            }
+        let pushed = matches!(origin, fold_order::EmitOrigin::Peer);
+        let outcomes = match origin {
+            fold_order::EmitOrigin::Peer => turn.deliver_emit_to_listeners(&emitted),
+            fold_order::EmitOrigin::Own => turn.deliver_origin_emit_to_listeners(&emitted),
         }
+        .map_err(|e| e.to_string())?;
+        turn.note_moves(&outcomes);
+        let mut merged = EventResponse::from_process_results(&outcomes, "", "");
+        turn.seal_outcomes(&mut merged, &outcomes, None, false);
+        self.applied_wire(outcomes, merged, Vec::new(), None, pushed, &[])
     }
 
     /// Open a flight for work the kernel did not wire (a dispatch the host ran on its own, a frame's browser leg).
     pub fn open_flight(&self) -> u64 {
         self.fold_order.open()
-    }
-
-    /// [`Self::apply_server_response_since`] in flight order (EXEC-CONC-8): folded now when `flight` is the oldest
-    /// flight still open, else queued behind the older ones and folded by [`Self::next_fold`] once they end.
-    pub fn fold_in_order(
-        &self,
-        flight: u64,
-        response: EventResponse,
-        already_delivered: HashSet<(String, String)>,
-    ) -> Result<FoldProgress, String> {
-        match self.fold_order.admit(flight, fold_order::Work::Answer { response, already_delivered, flight })? {
-            Ok(ready) => self.fold_ready(ready.work).map(|applied| FoldProgress::Applied(Box::new(applied))),
-            Err(ticket) => Ok(FoldProgress::Queued { ticket }),
-        }
-    }
-
-    /// The oldest queued answer that can fold now, folded, with the ticket [`Self::fold_in_order`] queued it under.
-    /// The host calls it after each flight ends until it is `None`.
-    pub fn next_fold(&self) -> Option<FoldedNext> {
-        let (ticket, ready) = self.fold_order.take_next()?;
-        let outcome = self.fold_ready(ready.work);
-        Some(FoldedNext { ticket, outcome })
     }
 
     /// `flight` is done (its answers are folded, or the host gave up on them): the next flight's answers may fold. An
