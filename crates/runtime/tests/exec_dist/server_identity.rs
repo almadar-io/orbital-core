@@ -825,7 +825,7 @@ fn a_ported_client_asks_its_host_to_keep_the_identity_only_when_it_changes() {
     };
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     assert!(kept(&port).is_empty(), "a pending identity is not kept");
-    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None });
+    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None });
     let ada = kept(&port);
     assert_eq!(ada.len(), 1);
     assert_eq!(ada[0].as_ref().map(|u| u["name"].clone()), Some(json!("Ada")));

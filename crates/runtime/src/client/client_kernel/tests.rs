@@ -3530,3 +3530,119 @@ fn a_ported_page_names_the_traits_its_predecessor_left() {
     let outs = taken(&port);
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Page { left, .. } if left == &["ListTrait".to_string()])), "{outs:?}");
 }
+
+fn trail_of(outs: &[ClientOut]) -> Option<Vec<(String, String)>> {
+    outs.iter().rev().find_map(|out| match out {
+        ClientOut::Page { trail, .. } | ClientOut::Trail { trail, .. } => Some(trail.iter().map(|c| (c.href.clone(), c.label.clone())).collect()),
+        _ => None,
+    })
+}
+
+fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    entries.iter().map(|(h, l)| (h.to_string(), l.to_string())).collect()
+}
+
+/// The port keeps each orbital's trail: a deep link starts from the page's declared ancestors, a crumbed navigate names
+/// its entry, and `navigate-back` opens the entry before the last, popping the history when it is the page left.
+#[test]
+fn a_ported_trail_starts_from_the_ancestors_and_navigate_back_follows_it() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    assert_eq!(trail_of(&taken(&port)), Some(pairs(&[("/notes", "ListPage"), ("/notes/42", "DetailPage")])));
+    port.post(ClientIn::NavigateBack);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Push, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(trail_of(&outs), Some(pairs(&[("/notes", "ListPage")])));
+    port.post(ClientIn::Navigate { path: "/notes/7".into(), params: None, crumb: Some("Groceries".into()) });
+    port.run(0);
+    assert_eq!(trail_of(&taken(&port)), Some(pairs(&[("/notes", "ListPage"), ("/notes/7", "Groceries")])));
+    port.post(ClientIn::NavigateBack);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).first().map(|(_, step, _)| *step), Some(HistoryStep::Back), "the page left is popped: {outs:?}");
+}
+
+/// The open page relabels its entry, the shell's navigation items label the entries that have no label of their own,
+/// and a later start takes the kept trails; edge: `navigate-back` from a trail's first page opens nothing.
+#[test]
+fn a_ported_trail_takes_labels_and_kept_trails_and_edge_back_from_the_root_opens_nothing() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::NavigateBack);
+    port.run(0);
+    assert!(pages_opened(&taken(&port)).is_empty());
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::NavLabel { label: "Shopping".into() });
+    port.post(ClientIn::NavItems { items: vec![NavItem { href: "/notes".into(), label: "All notes".into() }] });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(trail_of(&outs), Some(pairs(&[("/notes", "All notes"), ("/notes/42", "Shopping")])));
+    let kept = outs.iter().rev().find_map(|out| if let ClientOut::KeepTrails { trails } = out { Some(trails.clone()) } else { None }).expect("trails kept");
+
+    let next = routed_port();
+    next.post(ClientIn::Kept { identity: None, locale: None, trails: Some(kept) });
+    next.post(navigate("/notes/42"));
+    next.run(0);
+    assert_eq!(trail_of(&taken(&next)), Some(pairs(&[("/notes", "ListPage"), ("/notes/42", "Shopping")])), "kept labels return; item labels are the shell's to send again");
+}
+
+fn gated_port() -> ClientPort {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["site"] = serde_json::json!({ "signIn": "/notes" });
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "gate-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn verdicts(outs: &[ClientOut]) -> Vec<(Option<String>, &'static str)> {
+    use crate::kernel::page_circuit::PageAccessVerdict as V;
+    outs.iter()
+        .filter_map(|out| match out {
+            ClientOut::Page { page, access, .. } => Some((page.clone(), match access { V::Admitted { .. } => "admitted", V::Denied { .. } => "denied", V::Pending => "pending" })),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A client kernel decides an `access: authenticated` page from whether its host holds a credential: until the host
+/// says, the page is pending and mounts nothing; a held credential opens it where it waits.
+#[test]
+fn a_ported_gated_page_waits_for_the_hosts_credential_then_opens() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(navigate("/vault"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "pending")]);
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"]);
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.run(0);
+    assert!(verdicts(&taken(&port)).is_empty(), "control: an unchanged credential opens nothing");
+}
+
+/// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.
+#[test]
+fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(navigate("/vault"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"]);
+}

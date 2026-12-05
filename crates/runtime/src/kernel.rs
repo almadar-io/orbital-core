@@ -926,6 +926,12 @@ impl RuntimeKernel {
             .store(fans_out, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The client's host says whether it holds a credential: a client kernel decides an `access: authenticated`
+    /// page's verdict from it until the server's identity frame lands (EXEC-ENDPOINT-3). Answers whether it changed.
+    pub fn set_host_credential(&self, credential: page_circuit::HostCredential) -> bool {
+        self.settings.host_credential.write().replace(credential) != Some(credential)
+    }
+
     pub fn set_dispatch_observer(
         &self,
         observer: Option<Arc<crate::dispatch_trace::DispatchObserver>>,

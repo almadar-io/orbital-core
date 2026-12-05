@@ -20,6 +20,9 @@ pub struct PageCircuit {
     /// The resolved page's declared nav `@label`; absent when it declares none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The orbital that declares the resolved page; absent when no page resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orbital: Option<String>,
     pub not_found: bool,
     pub mounts: Vec<MountSeed>,
     pub embedded: Vec<String>,
@@ -51,8 +54,22 @@ pub enum PageAccessVerdict {
         sign_in: Option<String>,
         return_to: String,
     },
-    /// A browser kernel that holds no signed-in identity yet: only the server can answer (EXEC-IDENTITY-4).
+    /// A client kernel that holds no signed-in identity yet while its host has not said whether it holds a credential
+    /// (EXEC-IDENTITY-4): nothing mounts until it does.
     Pending,
+}
+
+/// Whether a client's host holds a credential the server can bind a viewer from: data the host passes through, never
+/// a viewer (EXEC-IDENTITY-4).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(rename_all = "camelCase"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostCredential {
+    /// The host is still restoring a stored sign-in.
+    Restoring,
+    Held,
+    /// The host holds none: the viewer is anonymous.
+    Absent,
 }
 
 /// One ancestor of a route: the concrete prefix and the page declared for it.
@@ -68,6 +85,7 @@ pub struct PageAncestor {
 }
 
 struct RoutePage {
+    orbital: String,
     name: String,
     path: String,
     traits: Vec<String>,
@@ -85,9 +103,10 @@ impl RuntimeKernel {
 
     fn route_pages(&self) -> Vec<RoutePage> {
         let mut pages = Vec::new();
-        self.each_inline_page(|page| {
+        self.each_inline_page_of(|orbital, page| {
             if page.is_route() {
                 pages.push(RoutePage {
+                    orbital: orbital.to_string(),
                     name: page.name.clone(),
                     path: page.path.clone(),
                     traits: page
@@ -207,6 +226,7 @@ impl crate::kernel::Turn<'_> {
                 page: None,
                 pattern: None,
                 label: None,
+                orbital: None,
                 not_found,
                 mounts: Vec::new(),
                 embedded: Vec::new(),
@@ -248,6 +268,7 @@ impl crate::kernel::Turn<'_> {
             page: Some(resolved.name.clone()),
             pattern: Some(resolved.path.clone()),
             label: resolved.label.clone(),
+            orbital: Some(resolved.orbital.clone()),
             not_found,
             mounts,
             embedded,
@@ -267,7 +288,11 @@ impl crate::kernel::Turn<'_> {
             return PageAccessVerdict::Admitted { viewer };
         }
         if self.effect_executor.environment().is_client() {
-            return PageAccessVerdict::Pending;
+            match *self.settings.host_credential.read() {
+                Some(HostCredential::Held) => return PageAccessVerdict::Admitted { viewer: None },
+                Some(HostCredential::Absent) => {}
+                Some(HostCredential::Restoring) | None => return PageAccessVerdict::Pending,
+            }
         }
         let sign_in = self.program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
         PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }

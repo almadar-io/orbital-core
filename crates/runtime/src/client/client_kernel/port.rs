@@ -20,7 +20,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -130,6 +130,9 @@ pub enum ClientIn {
         identity: Option<FrameIdentity>,
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         locale: Option<String>,
+        /// The trails kept from [`ClientOut::KeepTrails`]: taken only while no page has opened.
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        trails: Option<BTreeMap<String, Vec<TrailEntry>>>,
     },
     /// The host went to the background: the kernel's clock stops, keeping each tick's phase.
     Pause,
@@ -162,8 +165,17 @@ pub enum ClientIn {
     /// The viewer changed (signed in, out or as someone else): the open page enters again as a new mount, so every
     /// trait on it runs from the top for that viewer (EXEC-SEED-8).
     ViewerChanged,
-    /// Return to the page before the current one, with its params (`navigate-back`).
+    /// Whether the host holds a credential (EXEC-IDENTITY-4): an `access: authenticated` page waiting on it opens.
+    Credential { credential: crate::kernel::page_circuit::HostCredential },
+    /// Return to the page visited before the current one, with its params (a system back).
     Back,
+    /// Open the entry before the current page in its orbital's trail (`navigate-back`); nothing when there is none.
+    NavigateBack,
+    /// The open page names itself `label` in its trail (the title of the record it shows).
+    NavLabel { label: String },
+    /// The app shell's declared navigation items: a trail entry for a page one of them reaches, with no label of its
+    /// own or declared, shows the item's label.
+    NavItems { items: Vec<NavItem> },
     /// The host's address moved to `path` outside the kernel (an address-bar back or forward): its page opens as by
     /// [`ClientIn::Navigate`], and the host is asked to change nothing in its address.
     Location { path: String },
@@ -226,6 +238,8 @@ pub enum ClientOut {
         history: HistoryStep,
         /// The traits of the page left behind that no longer run: the host clears what they painted.
         left: Vec<String>,
+        /// The open page's orbital trail, root first, the open page last; empty for a page no orbital owns.
+        trail: Vec<Crumb>,
     },
     /// One answer of input `input` was folded: what it added, to paint now.
     Folded { input: u64, response: EventResponse },
@@ -283,6 +297,10 @@ pub enum ClientOut {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         identity: Option<FrameIdentity>,
     },
+    /// The trails changed: keep them where the next start reads them ([`ClientIn::Kept`]).
+    KeepTrails { trails: BTreeMap<String, Vec<TrailEntry>> },
+    /// The open page's trail changed (a label): the host shows `trail`.
+    Trail { input: u64, trail: Vec<Crumb> },
     /// The session's bound locale changed: keep `locale`, or, absent, drop the kept one.
     KeepLocale {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -326,6 +344,50 @@ pub enum HistoryStep {
     Keep,
 }
 
+/// One entry of an orbital's trail: the breadcrumb band reads it and `navigate-back` opens the entry before the last.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailEntry {
+    pub href: String,
+    pub page: String,
+    /// The entry's own label: the crumb of the navigate that opened it, or the title its page gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+    pub label: Option<String>,
+    /// The page's declared nav `@label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+    pub page_label: Option<String>,
+}
+
+/// A trail entry as the host shows it: its own label, else its page's declared label, else the label of a navigation
+/// item reaching it, else its page's name as written.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Crumb {
+    pub href: String,
+    pub label: String,
+}
+
+/// A navigation item the app shell declares; a nested item is sent beside its parent.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NavItem {
+    pub href: String,
+    pub label: String,
+}
+
+/// A trail's address form: one leading slash, no trailing one.
+fn trail_href(path: &str) -> String {
+    let trimmed = path.trim();
+    let mut href = if trimmed.starts_with('/') { trimmed.to_string() } else { format!("/{trimmed}") };
+    if href.len() > 1 && href.ends_with('/') {
+        href.pop();
+    }
+    href
+}
+
 /// One page the port opened: its address, its page and its params.
 #[derive(Debug, Clone, PartialEq)]
 struct Visit {
@@ -341,6 +403,32 @@ struct Pages {
     history: Vec<Visit>,
     /// Bumped when the viewer changes, so the page it re-enters is a new mount.
     viewer_generation: u64,
+    /// Each orbital's trail.
+    trails: BTreeMap<String, Vec<TrailEntry>>,
+    /// The orbital whose trail the open page is on; none for a page no orbital owns.
+    trail_orbital: Option<String>,
+    /// The navigation items' labels, by the page each one reaches.
+    nav_labels: BTreeMap<String, String>,
+    /// The session's locale when the open page was entered.
+    entered_locale: Option<String>,
+}
+
+impl Pages {
+    fn crumbs(&self) -> Vec<Crumb> {
+        let Some(trail) = self.trail_orbital.as_ref().and_then(|orbital| self.trails.get(orbital)) else { return Vec::new() };
+        trail
+            .iter()
+            .map(|entry| Crumb {
+                href: entry.href.clone(),
+                label: entry
+                    .label
+                    .clone()
+                    .or_else(|| entry.page_label.clone())
+                    .or_else(|| self.nav_labels.get(&entry.page).cloned())
+                    .unwrap_or_else(|| entry.page.clone()),
+            })
+            .collect()
+    }
 }
 
 /// Why a post failed.
@@ -439,6 +527,8 @@ impl Default for FeedState {
 enum Posted {
     In(ClientIn),
     Read { ask: u64, answer: Result<EventResponse, BridgeError> },
+    /// The session's locale changed under the open page: it enters again (EXEC-SEED-9).
+    Reenter,
 }
 
 /// What waits for the answer to a post.
@@ -538,12 +628,31 @@ impl ClientPort {
             self.pump();
             self.feed_due(now_ms);
             self.keep();
+            self.reenter_on_locale();
             self.name_next_wake(now_ms);
             self.draining.store(false, Ordering::Release);
             if !self.has_runnable_input() {
                 return;
             }
         }
+    }
+
+    /// The open page enters again when the session's locale is no longer the one it was entered under; the kernel's
+    /// enter decides whether that is a new mount (EXEC-SEED-9).
+    fn reenter_on_locale(&self) {
+        let locale = self.session_locale();
+        let mut state = self.state.lock();
+        if state.pages.current.is_none() || state.pages.entered_locale == locale {
+            return;
+        }
+        state.pages.entered_locale = locale;
+        let number = state.next_input;
+        state.next_input += 1;
+        state.inbox.push_back((number, Posted::Reenter));
+    }
+
+    fn session_locale(&self) -> Option<String> {
+        self.kernel.embedded.kernel().program_turn().session_locale().map(|code| code.to_string())
     }
 
     /// The next thing the host must do, in order.
@@ -654,6 +763,53 @@ impl ClientPort {
         }
     }
 
+    /// Put the opened page on its orbital's trail: a page already on it cuts the trail back to it (taking the crumb when
+    /// one is given), and an orbital's first page starts from the page's declared ancestors. Answers the open trail.
+    fn follow_trail(&self, circuit: &crate::kernel::page_circuit::PageCircuit, path: &str, crumb: Option<&str>) -> Vec<Crumb> {
+        let mut state = self.state.lock();
+        let (Some(orbital), Some(page), false) = (circuit.orbital.clone(), circuit.page.clone(), circuit.not_found) else {
+            state.pages.trail_orbital = None;
+            return Vec::new();
+        };
+        let href = trail_href(path);
+        let crumb = crumb.filter(|crumb| !crumb.is_empty()).map(str::to_string);
+        let trail = state.pages.trails.entry(orbital.clone()).or_default();
+        if trail.is_empty() {
+            trail.extend(circuit.ancestors.iter().map(|ancestor| TrailEntry {
+                href: trail_href(&ancestor.path),
+                page: ancestor.page.clone(),
+                label: None,
+                page_label: ancestor.label.clone(),
+            }));
+        }
+        match trail.iter().position(|entry| entry.href == href) {
+            Some(at) => {
+                trail.truncate(at + 1);
+                if crumb.is_some() {
+                    trail[at].label = crumb;
+                }
+            }
+            None => trail.push(TrailEntry { href, page, label: crumb, page_label: circuit.label.clone() }),
+        }
+        state.pages.trail_orbital = Some(orbital);
+        let trails = state.pages.trails.clone();
+        state.outbox.push_back(ClientOut::KeepTrails { trails });
+        state.pages.crumbs()
+    }
+
+    /// The page each navigation item reaches, with the item's label; an item reaching no page is skipped.
+    fn nav_item_labels(&self, items: &[NavItem], labels: &mut BTreeMap<String, String>) {
+        for item in items {
+            if !item.label.is_empty() {
+                if let Ok(circuit) = self.kernel.embedded.page_circuit(None, Some(&item.href)) {
+                    if let (Some(page), false) = (circuit.page, circuit.not_found) {
+                        labels.insert(page, item.label.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Mount `seeds` for `route`: each seed's lifecycle event, then one mount leg per owning orbital ([`ClientIn::Mount`]).
     fn mount(&self, input: u64, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) {
         match self.kernel.begin_route_mount_seeded(route, crumb, seeds, payload) {
@@ -718,6 +874,7 @@ impl ClientPort {
                 ancestors: Vec::new(),
                 history,
                 left: Vec::new(),
+                trail: Vec::new(),
             });
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
@@ -725,7 +882,7 @@ impl ClientPort {
             Ok(circuit) => circuit,
             Err(e) => return self.out(ClientOut::failed_by(input, None, &e)),
         };
-        let page_out = |params: &orbital_core_base::value::ValueMap, history: HistoryStep, left: Vec<String>| ClientOut::Page {
+        let page_out = |params: &orbital_core_base::value::ValueMap, history: HistoryStep, left: Vec<String>, trail: Vec<Crumb>| ClientOut::Page {
             input,
             path: path.to_string(),
             page: circuit.page.clone(),
@@ -737,14 +894,15 @@ impl ClientPort {
             ancestors: circuit.ancestors.clone(),
             history,
             left,
+            trail,
         };
         let Some(page) = circuit.page.clone() else {
             tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
-            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new()));
+            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         };
         if let crate::kernel::page_circuit::PageAccessVerdict::Denied { sign_in, .. } = &circuit.access {
-            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new()));
+            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
             return match sign_in.as_deref().filter(|sign_in| !redirected && *sign_in != path) {
                 Some(sign_in) => self.open_page(input, sign_in, None, None, step, true),
                 None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
@@ -758,13 +916,21 @@ impl ClientPort {
         if self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
+        if circuit.access == crate::kernel::page_circuit::PageAccessVerdict::Pending {
+            let history = self.record_visit(visit.clone(), step);
+            self.out(page_out(&visit.params, history, Vec::new(), Vec::new()));
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
         self.kernel.follow_route_locale(path);
         let mount_key = format!("{path}#{}", self.state.lock().pages.viewer_generation);
         match self.kernel.embedded.enter(Some(path), &mount_key, circuit.traits.clone()) {
             Ok(entered) => {
+                let locale = self.session_locale();
+                self.state.lock().pages.entered_locale = locale;
                 let history = self.record_visit(visit.clone(), step);
+                let trail = self.follow_trail(&circuit, path, crumb);
                 let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
-                self.out(page_out(&visit.params, history, left));
+                self.out(page_out(&visit.params, history, left, trail));
                 self.release(entered.left);
                 self.mount(input, Some(path), crumb, &entered.seeds, Value::object(visit.params));
             }
@@ -776,6 +942,13 @@ impl ClientPort {
         let message = match message {
             Posted::In(message) => message,
             Posted::Read { ask, answer } => return self.answered(input, ask, answer),
+            Posted::Reenter => {
+                let current = self.state.lock().pages.current.take();
+                return match current {
+                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
+                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                };
+            }
         };
         match message {
             ClientIn::Registered { answer } => {
@@ -833,6 +1006,82 @@ impl ClientPort {
                     None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
                 }
             }
+            ClientIn::Credential { credential } => {
+                let reopen = if self.kernel.embedded.kernel().set_host_credential(credential) { self.state.lock().pages.current.take() } else { None };
+                match reopen {
+                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
+                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                }
+            }
+            ClientIn::NavigateBack => {
+                let target = {
+                    let state = self.state.lock();
+                    let pages = &state.pages;
+                    pages
+                        .trail_orbital
+                        .as_ref()
+                        .and_then(|orbital| pages.trails.get(orbital))
+                        .filter(|trail| trail.len() >= 2)
+                        .map(|trail| trail[trail.len() - 2].href.clone())
+                };
+                match target {
+                    Some(href) => {
+                        let visited = {
+                            let mut state = self.state.lock();
+                            let last = state.pages.history.last().is_some_and(|visit| trail_href(&visit.path) == href);
+                            if last { state.pages.history.pop() } else { None }
+                        };
+                        match visited {
+                            Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Back, false),
+                            None => self.open_page(input, &href, None, None, HistoryStep::Push, false),
+                        }
+                    }
+                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                }
+            }
+            ClientIn::NavLabel { label } => {
+                let trail = {
+                    let mut state = self.state.lock();
+                    let href = state.pages.current.as_ref().map(|visit| trail_href(&visit.path));
+                    let orbital = state.pages.trail_orbital.clone();
+                    let entry = match (href, orbital) {
+                        (Some(href), Some(orbital)) if !label.is_empty() => state
+                            .pages
+                            .trails
+                            .get_mut(&orbital)
+                            .and_then(|trail| trail.iter_mut().find(|entry| entry.href == href)),
+                        _ => None,
+                    };
+                    match entry {
+                        Some(entry) if entry.label.as_deref() != Some(label.as_str()) => {
+                            entry.label = Some(label);
+                            let trails = state.pages.trails.clone();
+                            state.outbox.push_back(ClientOut::KeepTrails { trails });
+                            Some(state.pages.crumbs())
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(trail) = trail {
+                    self.out(ClientOut::Trail { input, trail });
+                }
+                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+            }
+            ClientIn::NavItems { items } => {
+                let mut labels = BTreeMap::new();
+                self.nav_item_labels(&items, &mut labels);
+                let trail = {
+                    let mut state = self.state.lock();
+                    (state.pages.nav_labels != labels).then(|| {
+                        state.pages.nav_labels = labels;
+                        state.pages.crumbs()
+                    })
+                };
+                if let Some(trail) = trail {
+                    self.out(ClientOut::Trail { input, trail });
+                }
+                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+            }
             ClientIn::Back => {
                 let visit = self.state.lock().pages.history.pop();
                 match visit {
@@ -868,7 +1117,13 @@ impl ClientPort {
                 self.release(left);
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
-            ClientIn::Kept { identity, locale } => {
+            ClientIn::Kept { identity, locale, trails } => {
+                if let Some(trails) = trails {
+                    let mut state = self.state.lock();
+                    if state.pages.current.is_none() {
+                        state.pages.trails = trails;
+                    }
+                }
                 if let Some(identity) = identity {
                     self.kernel.embedded.seed_cached_identity(&identity);
                 }
@@ -1135,7 +1390,7 @@ impl ClientPort {
     /// Tell the host to keep the session's identity and locale when they changed since it was last told.
     fn keep(&self) {
         let identity = self.kernel.embedded.session_identity_frame();
-        let locale = self.kernel.embedded.kernel().program_turn().session_locale().map(|code| code.to_string());
+        let locale = self.session_locale();
         let mut state = self.state.lock();
         if let Some(identity) = identity {
             if state.kept.identity.as_ref() != Some(&identity) {

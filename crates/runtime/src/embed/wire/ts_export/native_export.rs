@@ -783,3 +783,23 @@ fn a_field_naming_an_unknown_type_is_refused_loudly() {
     let source = "#[derive(Serialize)] struct S { a: Mystery }";
     model_of_source(source, &[("S", "type S = { a: Mystery, }")], &["S"], &[]);
 }
+
+#[test]
+fn a_type_that_holds_a_list_of_itself_is_modelled_once() {
+    let source = "#[derive(Serialize)] struct Item { label: String, children: Vec<Item> }";
+    let decl = "type Item = { label: string, children: Array<Item>, }";
+    let model = model_of_source(source, &[("Item", decl)], &["Item"], &[]);
+    let (swift, kotlin) = (swift(&model), kotlin(&model));
+    assert!(swift.contains("let children: [KernelItem]"), "{swift}");
+    assert!(kotlin.contains("val children: List<KernelItem>"), "{kotlin}");
+}
+
+#[test]
+fn a_type_that_may_hold_a_list_of_itself_is_modelled_once() {
+    let source = "#[derive(Serialize)] struct Item { label: String, #[serde(default)] #[ts(optional)] children: Option<Vec<Item>> }";
+    let decl = "type Item = { label: string, children?: Array<Item>, }";
+    let model = model_of_source(source, &[("Item", decl)], &["Item"], &[]);
+    let (swift, kotlin) = (swift(&model), kotlin(&model));
+    assert!(swift.contains("var children: [KernelItem]? = nil"), "{swift}");
+    assert!(kotlin.contains("val children: List<KernelItem>? = null"), "{kotlin}");
+}

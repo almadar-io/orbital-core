@@ -31,6 +31,8 @@ pub(crate) struct ProgramSettings {
     pub(super) guest_hosting: RwLock<Option<Arc<dyn super::guest_hosting::GuestHosting>>>,
     /// What the host runs once a guest's open or close has freed memory, to give the freed pages back (EXEC-CONC-7).
     pub(super) memory_settler: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Whether the client's host holds a credential ([`RuntimeKernel::set_host_credential`]); `None` until it says.
+    pub(super) host_credential: RwLock<Option<super::page_circuit::HostCredential>>,
     pub(super) dispatch_observer: RwLock<Option<Arc<crate::dispatch_trace::DispatchObserver>>>,
     /// Every kernel's effect executor lists its client host asks for the opener's viewer when this is set (a guest).
     pub(super) asks_viewer: Arc<AtomicBool>,

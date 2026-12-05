@@ -74,6 +74,10 @@ impl RuntimeKernel {
         self.program().each_inline_page(visit)
     }
 
+    pub(super) fn each_inline_page_of(&self, visit: impl FnMut(&str, &orbital_core_base::schema::types::PageDefinition)) {
+        self.program().each_inline_page_of(visit)
+    }
+
     /// Every trait a route page places, whatever it handles, and every trait those embed through `@trait.X` (a client
     /// frame on that page, EXEC-EVAL-9).
     pub(super) fn route_page_traits(&self) -> HashSet<String> {

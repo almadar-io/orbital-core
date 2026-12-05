@@ -1387,7 +1387,7 @@ mod jobs;
 mod legs;
 mod port;
 
-pub use port::{ClientIn, ClientOut, ClientPort, FailedCause, FeedFolded, HistoryStep, LazyAnswer, LegAnswer, MountedSeed};
+pub use port::{ClientIn, ClientOut, ClientPort, Crumb, FailedCause, FeedFolded, HistoryStep, LazyAnswer, LegAnswer, MountedSeed, NavItem, TrailEntry};
 
 #[cfg(test)]
 mod tests;

@@ -247,7 +247,34 @@ fn a_ported_client_asks_its_host_to_keep_the_locale_only_when_it_changes() {
     };
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     assert!(kept(&port).is_empty(), "a session naming no locale keeps nothing");
-    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()) });
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None });
     assert_eq!(kept(&port), vec![Some("sl".to_string())]);
     assert!(kept(&port).is_empty(), "control: an unchanged locale asks nothing");
+}
+
+/// P-058 W19b-5: a port enters its open page again itself when the session's locale changes (EXEC-SEED-9), so no host
+/// watches the locale to re-enter; control: an unchanged locale enters nothing.
+#[test]
+fn a_ported_page_enters_again_when_the_session_locale_changes() {
+    use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+    let port = ClientPort::new(schema(), "tab-a").unwrap();
+    let mounted = |port: &ClientPort| -> Vec<String> {
+        port.run(0);
+        std::iter::from_fn(|| port.take())
+            .filter_map(|out| if let ClientOut::Mounted { seeds, .. } = out { Some(seeds) } else { None })
+            .flatten()
+            .map(|seed| seed.trait_name)
+            .collect()
+    };
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Navigate { path: "/".into(), params: None, crumb: None });
+    let mut first = mounted(&port);
+    first.sort();
+    assert_eq!(first, ["Header", "Shower"]);
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None });
+    let mut again = mounted(&port);
+    again.sort();
+    assert_eq!(again, ["Header", "Shower"], "the page runs from the top under the new locale");
+    port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None });
+    assert!(mounted(&port).is_empty(), "control: the same locale enters nothing");
 }

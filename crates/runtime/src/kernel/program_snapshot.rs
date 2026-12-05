@@ -117,11 +117,16 @@ impl ProgramSnapshot {
 
     /// Every inline page of every registered schema, in schema-name order.
     pub(super) fn each_inline_page(&self, mut visit: impl FnMut(&orbital_core_base::schema::types::PageDefinition)) {
+        self.each_inline_page_of(|_, page| visit(page));
+    }
+
+    /// Every inline page with the name of the orbital that declares it.
+    pub(super) fn each_inline_page_of(&self, mut visit: impl FnMut(&str, &orbital_core_base::schema::types::PageDefinition)) {
         let mut names: Vec<&String> = self.schemas.keys().collect();
         names.sort();
         for name in names {
             for orbital in &self.schemas[name].orbitals {
-                orbital.pages.iter().flatten().filter_map(|p| p.as_inline()).for_each(&mut visit);
+                orbital.pages.iter().flatten().filter_map(|p| p.as_inline()).for_each(|page| visit(&orbital.name, page));
             }
         }
     }
