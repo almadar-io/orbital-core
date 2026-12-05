@@ -3273,7 +3273,7 @@ fn routed_program() -> OrbitalSchema {
             "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "ListTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows("list") } },
-                { "name": "DetailTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows("detail") } }
+                { "name": "DetailTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows("@payload.id") } }
             ],
             "pages": [
                 { "name": "ListPage", "path": "/notes", "traits": [{ "ref": "ListTrait" }] },
@@ -3334,6 +3334,18 @@ fn a_ported_navigate_opens_the_page_the_kernel_resolves_and_mounts_it() {
     let outs = taken(&port);
     assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Back, Value::object(ValueMap::default()))], "back returns to the page left: {outs:?}");
     assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+}
+
+/// The page's params are its seeds' lifecycle payload, as a host mounting the page itself passes them.
+#[test]
+fn a_ported_navigate_mounts_the_page_with_its_params_as_the_payload() {
+    let port = ClientPort::new(routed_program(), "nav-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    let outs = taken(&port);
+    let painted = serde_json::to_string(&outs.iter().find_map(|out| if let ClientOut::Mounted { seeds, .. } = out { Some(seeds.clone()) } else { None })).unwrap();
+    assert!(painted.contains("\"title\":\"42\""), "{painted}");
 }
 
 /// Control: the open page with the same params opens nothing; explicit params win over the route's.

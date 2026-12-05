@@ -655,7 +655,7 @@ impl ClientPort {
         match self.kernel.embedded.enter(Some(path), path, circuit.traits.clone()) {
             Ok(entered) => {
                 self.release(entered.left);
-                self.mount(input, Some(path), crumb, &entered.seeds, Value::Null);
+                self.mount(input, Some(path), crumb, &entered.seeds, Value::object(visit.params));
             }
             Err(e) => self.out(ClientOut::failed(input, None, e)),
         }
