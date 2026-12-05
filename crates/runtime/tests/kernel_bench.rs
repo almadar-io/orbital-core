@@ -176,7 +176,6 @@ fn bare_user_step() {
     let kernel = kernel_over(store.clone(), step_program());
     support::identity::enable(&kernel, &[]);
     support::identity::sign_in_as(&kernel, "tab-a", "u1", json!({}));
-    let _session = kernel.enter_session("tab-a");
     let body = payload(json!({ "q": "kernel" }));
     bench("bare_user_step", |_| step_on(&kernel, &store, Some("tab-a"), "Step", "STEP", &body));
 }

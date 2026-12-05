@@ -3310,7 +3310,7 @@ impl crate::kernel::Turn<'_> {
         let scope = runner.scope(super::process_drive::AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: self.thread_session() });
         let kernel = self.kernel();
         let answer = |request: &crate::resumable::IoRequest| scope.answer(kernel, request);
-        let ran = start(&kernel.turn_here()).and_then(|progress| crate::resumable::drive_concurrent(kernel, progress, &answer));
+        let ran = start(self).and_then(|progress| crate::resumable::drive_concurrent(kernel, progress, &answer));
         self.ring_host();
         ran
     }

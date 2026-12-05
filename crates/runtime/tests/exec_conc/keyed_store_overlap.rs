@@ -208,8 +208,8 @@ fn go_following(
     }
     let (tx, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _viewer = kernel.enter_session("tab-a");
-        let progress = start(&kernel);
+        let turn = kernel.host_turn(Some("tab-a"));
+        let progress = start(&turn);
         if let Ok(outcomes) = sink.drive(progress) {
             let _ = tx.send(outcomes);
         }

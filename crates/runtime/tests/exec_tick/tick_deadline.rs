@@ -231,7 +231,6 @@ fn a_deadline_armed_in_a_viewers_session_is_held_for_that_sessions_row() {
     let clock = Arc::new(AtomicU64::new(1_000));
     let kernel = kernel(Arc::clone(&clock));
     {
-        let _session = kernel.enter_session("ana");
         arm(&kernel, Some("ana"), 500);
     }
     assert!(kernel.next_deadline_ms().is_some(), "the row a viewer's session armed holds no deadline");
@@ -247,7 +246,6 @@ fn control_a_deadline_armed_in_the_program_session_is_held() {
 
 
 fn arm_in(kernel: &RuntimeKernel, session: &str, ms: u64) {
-    let _viewer = kernel.enter_session(session);
     arm(kernel, Some(session), ms);
 }
 

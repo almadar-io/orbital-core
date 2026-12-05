@@ -1526,7 +1526,6 @@ fn page_kernel() -> Arc<RuntimeKernel> {
 /// Bytes this thread still holds once `session` has rendered `Page` with `tag` (the dispatch's answer dropped):
 /// what the kernel keeps of the render, and of the session when it is new.
 fn retained_by_render(k: &RuntimeKernel, session: &str, tag: &str) -> isize {
-    let _in_session = k.enter_session(session);
     let payload = from_json_value::<Value>(&json!({ "tag": tag })).unwrap();
     let before = alloc_meter::thread_held().live;
     let turn = k.host_turn(Some(session));

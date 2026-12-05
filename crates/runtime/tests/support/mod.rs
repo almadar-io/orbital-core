@@ -149,8 +149,8 @@ pub mod identity {
 
     /// [`sign_in`] in the session `client`.
     pub fn sign_in_as(kernel: &RuntimeKernel, client: &str, subject: &str, claims: Json) {
-        let _session = kernel.enter_session(client);
-        sign_in(&kernel.host_turn(Some(client)), subject, claims);
+        let turn = kernel.host_turn(Some(client));
+        sign_in(&turn, subject, claims);
     }
 
     /// Sign the client session `client` of an embedded server in as `subject`, once a mount set the session up; the

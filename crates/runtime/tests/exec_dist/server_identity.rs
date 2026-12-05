@@ -532,7 +532,6 @@ impl Counted {
 #[test]
 fn a_persistent_identity_row_is_held_after_sign_in_and_not_read_again_per_step() {
     let held = Counted::new();
-    let _tab = held.kernel.enter_session("tab-a");
     held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
     let after_sign_in = held.reads();
     for _ in 0..3 {
@@ -545,7 +544,6 @@ fn a_persistent_identity_row_is_held_after_sign_in_and_not_read_again_per_step()
 #[test]
 fn control_a_write_to_the_identity_entity_reads_the_row_again() {
     let held = Counted::new();
-    let _tab = held.kernel.enter_session("tab-a");
     held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
     held.run(Some("tab-a"), "PROMOTE", json!({}));
     let after_write = held.reads();
