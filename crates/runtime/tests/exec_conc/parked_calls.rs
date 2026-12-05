@@ -2062,12 +2062,11 @@ fn a_keyed_dispatch_from_a_hosts_thread_runs_on_its_rows_owner_and_another_rows_
 }
 
 // A host's answerer for an UNKEYED ask that itself dispatches to the very trait and session that is waiting on the ask
-// before it answers, and waits for that dispatch. A message to a busy process queues behind it, so the answer would wait for
-// the process and the process for the answer: that host thread's own request is refused with a named Down (EXEC-CALL-1),
-// so the kernel never hangs on it. Any other thread's request queues (see the control below). The deadline makes a hang
-// fail.
+// before it answers, and waits for that dispatch. The asking process admits that thread's dispatch beside the parked turn,
+// as it admits a call (P-058 W19b, EXEC-CONC-1): it runs as a message, never in place, and the answer then lands. Any
+// other thread's request queues behind the turn (see the control below). The deadline makes a hang fail.
 #[test]
-fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_before_answering_does_not_hang() {
+fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_before_answering_runs_it_beside_the_parked_turn() {
     const DEADLINE: Duration = Duration::from_secs(10);
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig {
@@ -2104,10 +2103,7 @@ fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_befo
     let ended = ask.recv_timeout(DEADLINE + Duration::from_secs(2));
     assert!(ended.is_ok(), "the parked ask and the answerer's own dispatch to the same trait waited on each other: deadlock");
     let dispatched = dispatched.lock().unwrap().clone();
-    assert!(
-        matches!(dispatched.as_slice(), [Err(why)] if why.contains("waits on the host's answer")),
-        "the answerer's dispatch to the waiting trait was not refused with a named end: {dispatched:?}"
-    );
+    assert_eq!(dispatched, vec![Ok(())], "the answerer's dispatch to the waiting trait did not run beside the parked turn");
 }
 
 // Control: a request from another thread while the ask is open is a message to a busy process: it queues, and runs after

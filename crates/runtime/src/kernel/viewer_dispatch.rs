@@ -34,6 +34,9 @@ pub struct ViewerDispatch {
     pub(crate) route: Option<String>,
     /// Whether it is that mount's announce of the route's `$MOUNT`, recorded as that event; else its seeds.
     pub(crate) announces: bool,
+    /// The host's thread that sent it while answering a parked turn's ask (P-058 W19b, EXEC-CONC-1): the asking process
+    /// admits it beside that turn, as it admits a call, while this thread answers its ask.
+    pub(crate) for_ask: Option<std::thread::ThreadId>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
@@ -43,7 +46,7 @@ impl ViewerDispatch {
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, _ticket }
+        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, for_ask: None, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.

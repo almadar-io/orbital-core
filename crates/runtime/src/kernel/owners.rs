@@ -1910,6 +1910,8 @@ impl OwnerPool {
         let at = proc.queue.iter().position(|message| match (message, runner) {
             // A turn waiting on host asks waits on nobody's caller: only its own rest runs (S9).
             (OwnerMessage::Continue(turn), _) if asking => turn.asked.is_some(),
+            // A dispatch the thread answering that turn's ask sent: the answer waits on it, as a call (EXEC-CONC-1).
+            (OwnerMessage::Dispatch(message), _) if asking => message.dispatch.for_ask.is_some_and(|thread| proc.answering.contains(&thread)),
             _ if asking => false,
             // The rest of a dispatch is its process's own next message: it runs whatever its owner's hold, which is its
             // own (P5-4, P-058 L1), and the process's other messages stay behind it in the mailbox until it has ended.
@@ -3203,7 +3205,8 @@ impl crate::kernel::Turn<'_> {
 
     fn send_viewer_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch, opener_turn: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
         let (session, asker) = (self.thread_session(), self.thread_asker());
-        if let Some(viewer) = session.clone().or_else(|| asker.clone()) {
+        dispatch.for_ask = self.answers_a_parked_ask();
+        if let Some(viewer) = session.clone().or_else(|| asker.clone()).filter(|_| dispatch.for_ask.is_none()) {
             if let Some(refused) = self.refuse_wait_on_answering(&self.owners, &ProcessId::Session(viewer.to_string())) {
                 return Ok(refused);
             }
@@ -3240,6 +3243,7 @@ impl crate::kernel::Turn<'_> {
         if pool.inside_unit_of_a_scheduler() {
             return Err(dispatch);
         }
+        dispatch.for_ask = self.answers_a_parked_ask();
         let thread = super::viewer_dispatch::ViewerThread::of_thread(self.kernel(), dispatch.host.take());
         // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
         // the program's.
@@ -3248,7 +3252,7 @@ impl crate::kernel::Turn<'_> {
             Some((trait_name, row)) => (pool.row_id(trait_name, row), format!("row {trait_name}#{row}")),
             None => (ProcessId::Program, PROGRAM_DISPATCHES.to_string()),
         };
-        if row.is_none() {
+        if row.is_none() && dispatch.for_ask.is_none() {
             if let Some(refused) = self.refuse_wait_on_answering(pool, &ProcessId::Program) {
                 return Ok(refused);
             }
@@ -3322,8 +3326,13 @@ impl crate::kernel::Turn<'_> {
         if opener_turn {
             return self.owners.inside_unit_of_a_scheduler();
         }
-        let pool = Arc::as_ptr(&self.owners) as usize;
-        super::scheduler::on_scheduler_thread() || super::scheduler::answering_parked_for() == Some(pool) || current_turn().is_some()
+        super::scheduler::on_scheduler_thread() || current_turn().is_some()
+    }
+
+    /// This thread, when it answers an ask of a turn parked on this pool (P-058 W19b): what it posts is sent, never run
+    /// here, and the asking process admits it beside the parked turn.
+    fn answers_a_parked_ask(&self) -> Option<std::thread::ThreadId> {
+        (super::scheduler::answering_parked_for() == Some(Arc::as_ptr(&self.owners) as usize)).then(|| std::thread::current().id())
     }
 
     /// Whether someone waits on the cascade this thread runs, so a delivery to another owner in it steps here under that

@@ -118,13 +118,13 @@ fn store_program() -> OrbitalSchema {
 }
 
 /// A program on a kernel whose host runs its owners. `PROBE` is answered with a failure and recorded with the name of
-/// the thread it was asked on, after that thread tried to send a viewer's dispatch of its own (recorded: whether it was
-/// refused); every keyed, routed `os/*` ask defers and is recorded with its call site.
+/// the thread it was asked on, after that thread tried to send a viewer's dispatch of its own (recorded: whether it ran,
+/// was refused or was answered back to run in place); every keyed, routed `os/*` ask defers and is recorded with its call site.
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
     probed: Arc<Mutex<Vec<String>>>,
-    nested_refused: Arc<Mutex<Vec<bool>>>,
+    nested: Arc<Mutex<Vec<&'static str>>>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
@@ -140,18 +140,18 @@ fn served(program: OrbitalSchema) -> Served {
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let (probed, nested_refused, asked): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<bool>>>, Arc<Mutex<Vec<(String, CallSite)>>>) = Default::default();
+    let (probed, nested, asked): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<Vec<(String, CallSite)>>>) = Default::default();
     let answer: Arc<CompletionAnswerer> = {
-        let (probed, nested_refused, asked, program) = (Arc::clone(&probed), Arc::clone(&nested_refused), Arc::clone(&asked), Arc::downgrade(&kernel));
+        let (probed, nested, asked, program) = (Arc::clone(&probed), Arc::clone(&nested), Arc::clone(&asked), Arc::downgrade(&kernel));
         Arc::new(move |request: &IoRequest| {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
-                    let nested = ViewerDispatch::new(None, None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
-                    let refused = match program.host_turn(Some("tab-a")).send_viewer_dispatch(nested) {
-                        Ok(reply) => reply.wait().is_err(),
-                        Err(_) => false,
+                    let dispatch = ViewerDispatch::new(None, None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
+                    let ended = match program.host_turn(Some("tab-a")).send_viewer_dispatch(dispatch) {
+                        Ok(reply) => if reply.wait().is_ok() { "ran" } else { "refused" },
+                        Err(_) => "in place",
                     };
-                    nested_refused.lock().unwrap().push(refused);
+                    nested.lock().unwrap().push(ended);
                 }
                 probed.lock().unwrap().push(std::thread::current().name().unwrap_or("unnamed").to_string());
                 return IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "probed")));
@@ -168,7 +168,7 @@ fn served(program: OrbitalSchema) -> Served {
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, probed, nested_refused, asked, _handles: handles }
+    Served { kernel, sink, probed, nested, asked, _handles: handles }
 }
 
 /// What a begun dispatch came to: whether it was sent to its owner, and its outcomes or failure.
@@ -237,8 +237,8 @@ fn messages(schedule: &Schedule) -> Vec<(String, String)> {
 
 // P5-3, S9: a viewer's dispatch begun off the scheduler threads on a served kernel runs on a scheduler thread, which
 // parks it on its probe ask; the I/O pool answers the ask. Control: a dispatch begun by the thread answering its own
-// process's ask (the probe's ask, answered inside the first) is refused, never queued behind the dispatch it would wait
-// for (EXEC-CALL-1).
+// process's ask (the probe's ask, answered inside the first) is admitted beside the parked turn and ends, never queued
+// behind the dispatch it would wait for nor run in place (P-058 W19b).
 #[test]
 fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread_and_its_ask_on_the_io_pool() {
     let served = served(viewer_program());
@@ -250,7 +250,7 @@ fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread_and_its_ask_
     assert_eq!(probed.len(), 1, "{probed:?}");
     assert_eq!(probed[0], "os-worker", "the viewer's probe ask was answered on `{}`", probed[0]);
     assert!(table(&served.kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the dispatch on its ask");
-    assert_eq!(*served.nested_refused.lock().unwrap(), [true], "a dispatch begun while its thread answered its own process's ask was queued or run instead of refused");
+    assert_eq!(*served.nested.lock().unwrap(), ["ran"], "a dispatch begun while its thread answered its own process's ask did not run as a message");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
 
