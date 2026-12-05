@@ -133,7 +133,7 @@ pub struct StoredReference {
 pub fn stored_columns(def: &EntityDefinition, same_store: &dyn Fn(&str) -> Option<Option<String>>) -> Vec<StoredColumn> {
     def.fields
         .iter()
-        .filter(|f| f.intrinsic != Some(true) && f.derived.is_none())
+        .filter(|f| f.intrinsic != Some(true))
         .filter_map(|f| {
             let many = f.relation.as_ref().is_some_and(|r| r.is_to_many());
             let references = f.relation.as_ref().filter(|_| !many).and_then(|r| {
@@ -383,6 +383,31 @@ mod tests {
                 on_failure: RowWriteFailureMode::Stop,
             },
         }
+    }
+
+    fn budget_def() -> EntityDefinition {
+        serde_json::from_value(serde_json::json!({
+            "name": "Budget",
+            "fields": [
+                {"name": "hours", "type": "number"},
+                {"name": "usedPercent", "type": "number", "derived": ["+", 1, 1]},
+                {"name": "browsePage", "type": "number", "intrinsic": true}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_derived_field_is_a_stored_column_because_the_store_keeps_its_value() {
+        let names: Vec<String> = stored_columns(&budget_def(), &|_| None).into_iter().map(|c| c.name).collect();
+        assert!(names.contains(&"usedPercent".to_string()), "{names:?}");
+        assert!(names.contains(&"hours".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn control_an_intrinsic_field_is_never_a_stored_column() {
+        let names: Vec<String> = stored_columns(&budget_def(), &|_| None).into_iter().map(|c| c.name).collect();
+        assert!(!names.contains(&"browsePage".to_string()), "{names:?}");
     }
 
     #[test]
