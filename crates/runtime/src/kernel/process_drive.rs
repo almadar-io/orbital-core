@@ -43,8 +43,9 @@ pub(crate) struct RouteReply {
 
 /// Where a cascade's end goes.
 pub(crate) enum ReplyTo {
-    /// A delivery's, a tick's or a due tick's cascade: the runner reports it; nobody waits on it.
-    Owned { site: CallSite, event: String },
+    /// A delivery's, a tick's or a due tick's cascade: the runner reports it, or, for a due tick a host's own pass
+    /// waits on, its waiter hears it.
+    Owned { site: CallSite, event: String, waiter: Option<Box<super::owners::DueWaiter>> },
     /// A store driver's pass: its call lands, parks or fails.
     StorePass(super::store_park::StoreCall),
     /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits on the result.
@@ -58,7 +59,7 @@ pub(crate) enum ReplyTo {
 impl ReplyTo {
     fn what(&self) -> String {
         match self {
-            ReplyTo::Owned { site, event } => format!("{}:{event}", site.trait_name),
+            ReplyTo::Owned { site, event, .. } => format!("{}:{event}", site.trait_name),
             ReplyTo::StorePass(call) => format!("store-pass:{}", call.key()),
             ReplyTo::Viewer { thread, .. } => format!("viewer:{}", thread.context.session().or(thread.context.asker().map(|asker| &**asker)).unwrap_or("program")),
             ReplyTo::Called(called) => format!("called:{}", called.what()),
@@ -131,7 +132,8 @@ impl Held {
 
     fn report(&self, kernel: Option<&RuntimeKernel>, reply: ReplyTo, result: Result<DispatchOutcomes, DispatchError>) {
         match reply {
-            ReplyTo::Owned { site, event } => {
+            ReplyTo::Owned { waiter: Some(waiter), .. } => waiter.reply.send(result),
+            ReplyTo::Owned { site, event, waiter: None } => {
                 if let Some(runner) = self.runner.upgrade() {
                     runner.report(&site, &event, &Value::Null, None, result);
                 }
@@ -179,6 +181,15 @@ impl RuntimeKernel {
     /// A message's cascade (a delivery, a tick, a due tick), first at `(trait, row, event)`, driven as the program's own
     /// work: its keyed asks are booked as a completion's are, and the runner reports what it did.
     pub(crate) fn drive_owned(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>) {
+        self.drive_owned_waited(runner, first, progress, None);
+    }
+
+    /// A due tick's program-session firing driven on its turns; `waiter`, when a host's own pass waits on it, hears it.
+    pub(crate) fn drive_due_tick(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>) {
+        self.drive_owned_waited(runner, (first.0, "", first.1), progress, waiter);
+    }
+
+    fn drive_owned_waited(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>) {
         let (trait_name, row, event) = first;
         let site = CallSite {
             orbital: None,
@@ -187,7 +198,7 @@ impl RuntimeKernel {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string() }, runner.scope(AskScopeOf::Program), None);
+        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter }, runner.scope(AskScopeOf::Program), None);
         self.drive_held(runner, progress, held);
     }
 

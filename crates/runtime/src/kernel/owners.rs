@@ -122,6 +122,12 @@ impl RuntimeKernel {
 
 /// What one owner sends another (EXEC-CONC-11): deliveries along crossing edges, in the order the sender made them,
 /// or a tick's firing on rows the receiver owns, in the session that armed them (`None` for the program session).
+/// Who waits on a due tick a host's own pass sent: its program session's outcomes, and the route mount it holds open.
+pub(crate) struct DueWaiter {
+    pub(crate) reply: super::viewer_dispatch::ViewerReplyTo,
+    pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
+}
+
 pub(crate) enum OwnerMessage {
     /// A delivery along a crossing edge: a call nobody waits on. It carries what a call carries but the reply (P-058 W3).
     Deliver(Box<SentUnit>),
@@ -132,9 +138,10 @@ pub(crate) enum OwnerMessage {
     Completion(OwnerCompletion),
     /// One unit of a viewer's dispatch on state this owner runs: stepped here and replied to its caller, who waits.
     Call(Box<super::dispatch_run::CalledUnit>, OwnerCall),
-    /// One tick a tick pass found due (P-058 L4): fired over its trait's rows in the program session, as the pass fired
-    /// it, as a message of its own.
-    DueTick { trait_name: String, tick: String },
+    /// One tick a tick pass found due (P-058 L4): fired over its trait's rows in the program session, as a message of
+    /// its own. The one door of every due tick: the timer's and a host's own pass alike; a pass that wants what the
+    /// tick moved waits on `waiter`.
+    DueTick { trait_name: String, tick: String, waiter: Option<Box<DueWaiter>> },
     /// The rest of a cascade this owner's turn yielded (P5-1b): at the front of its mailbox, never refused by the bound.
     Continue(Box<YieldedTurn>),
     /// The end of a session this scheduler runs (EXEC-DIST-9): run in the owner's turn, never refused by the bound.
@@ -363,8 +370,6 @@ pub enum DueTickSent {
     Coalesced,
     /// The program's mailbox is full: this firing is dropped and counted.
     Refused,
-    /// No owners are served: the host fires it where it is.
-    Unserved,
     /// It crashed more than `supervise::MAX_RESTARTS` times within `supervise::RESTART_WINDOW` (EXEC-TICK-10): it is not
     /// sent again.
     GivenUp,
@@ -474,7 +479,7 @@ impl DueTicks {
     /// The chain of a due tick's firing `message`, about to run, starts or goes on.
     fn of(&self, message: &OwnerMessage) -> Option<Firing> {
         match message {
-            OwnerMessage::DueTick { trait_name, tick } => Some(Firing { tick: (trait_name.clone(), tick.clone()), resumed: None, part: false }),
+            OwnerMessage::DueTick { trait_name, tick, .. } => Some(Firing { tick: (trait_name.clone(), tick.clone()), resumed: None, part: false }),
             OwnerMessage::Tick { trait_name, tick, due: true, .. } => Some(Firing { tick: (trait_name.clone(), tick.clone()), resumed: None, part: true }),
             OwnerMessage::Continue(turn) => {
                 let id = turn.continuation.dispatch_id();
@@ -581,11 +586,10 @@ impl OwnerMessage {
             OwnerMessage::Tick { trait_name, tick, .. } => named("tick", trait_name, None, Some(tick)),
             OwnerMessage::Completion(completion) => super::process::RecordedEntry { completion: Some(completion.kind.as_str()), ..keyed("completion", &completion.key) },
             OwnerMessage::Call(unit, _) => named("call", unit.trait_name(), Some(unit.event()), None),
-            OwnerMessage::DueTick { trait_name, tick } => named("due-tick", trait_name, None, Some(tick)),
+            OwnerMessage::DueTick { trait_name, tick, .. } => named("due-tick", trait_name, None, Some(tick)),
             OwnerMessage::Continue(turn) => keyed("continue", &turn.what),
             OwnerMessage::EndSession { session, .. } => keyed("end-session", session),
             OwnerMessage::Dispatch(message) => match &message.dispatch.named {
-                Some((trait_name, _)) if message.dispatch.tick.is_some() => named("due-tick", trait_name, None, message.dispatch.tick.as_deref()),
                 Some((trait_name, event)) => named("dispatch", trait_name, Some(event), None),
                 None => super::process::RecordedEntry {
                     route: message.dispatch.route.clone(),
@@ -2162,11 +2166,16 @@ impl OwnerPool {
             }
             // A due tick runs as the pass ran it, not detached and not in place, in bounded turns that park on a call it
             // must wait for (P-058 L4).
-            OwnerMessage::DueTick { trait_name, tick } => {
+            OwnerMessage::DueTick { trait_name, tick, waiter } => {
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
                 match kernel.program_turn().start_due_tick(&trait_name, &tick) {
-                    Ok(progress) => kernel.drive_owned(runner, (&trait_name, "", &event), progress),
-                    Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start"),
+                    Ok(progress) => kernel.drive_due_tick(runner, (&trait_name, &event), progress, waiter),
+                    Err(error) => {
+                        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start");
+                        if let Some(waiter) = waiter {
+                            waiter.reply.send(Err(error));
+                        }
+                    }
                 }
                 return;
             }
@@ -2465,7 +2474,25 @@ impl RuntimeKernel {
     /// queued or running is not sent again, and one a full mailbox refuses is dropped and counted; neither waits. With
     /// no owners served the host fires it where it is.
     pub fn send_due_tick(&self, trait_name: &str, tick: &str) -> DueTickSent {
-        let Some(pool) = self.owner_pool() else { return DueTickSent::Unserved };
+        self.send_due_tick_waited(trait_name, tick, None)
+    }
+
+    /// [`Self::send_due_tick`] for a host's own pass that wants what the tick moved: the same message, its program
+    /// session's outcomes answered once that dispatch ends, and the whole firing ended before this returns on the
+    /// calling-thread scheduler. `lineage` is the route mount the asking work holds open while the tick runs.
+    pub fn fire_due_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>>) {
+        let Some(pool) = self.owner_pool() else { return (DueTickSent::Refused, None) };
+        let (reply, waiting) = pool.viewer_dispatches_reply_to();
+        let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()) });
+        let sent = self.send_due_tick_waited(trait_name, tick, Some(waiter));
+        match sent {
+            DueTickSent::Sent => (sent, Some(waiting.wait())),
+            _ => (sent, None),
+        }
+    }
+
+    fn send_due_tick_waited(&self, trait_name: &str, tick: &str, waiter: Option<Box<DueWaiter>>) -> DueTickSent {
+        let Some(pool) = self.owner_pool() else { return DueTickSent::Refused };
         let key = (trait_name.to_string(), tick.to_string());
         if pool.due_ticks.is_given_up(&Restarted::Tick(key.0.clone(), key.1.clone())) {
             return DueTickSent::GivenUp;
@@ -2474,7 +2501,7 @@ impl RuntimeKernel {
             pool.due_ticks.coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return DueTickSent::Coalesced;
         }
-        if pool.send(None, OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone() }) {
+        if pool.send(None, OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter }) {
             pool.drain_here_until(|| !pool.due_ticks.book.lock().open.contains_key(&key));
             return DueTickSent::Sent;
         }
