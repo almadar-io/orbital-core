@@ -3515,3 +3515,18 @@ fn edge_an_unreadable_lazy_file_fails_the_navigation_and_an_eager_page_asks_for_
     let outs = taken(&port);
     assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })) && pages_opened(&outs).len() == 1, "{outs:?}");
 }
+
+/// The page opened names the traits of the page left that no longer run, so the host clears their paint; control: the
+/// first page opened leaves none.
+#[test]
+fn a_ported_page_names_the_traits_its_predecessor_left() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    let first = taken(&port);
+    assert!(first.iter().any(|out| matches!(out, ClientOut::Page { left, .. } if left.is_empty())), "{first:?}");
+    port.post(navigate("/notes/7"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Page { left, .. } if left == &["ListTrait".to_string()])), "{outs:?}");
+}

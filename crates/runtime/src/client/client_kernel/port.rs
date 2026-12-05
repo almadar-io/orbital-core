@@ -224,6 +224,8 @@ pub enum ClientOut {
         access: crate::kernel::page_circuit::PageAccessVerdict,
         ancestors: Vec<crate::kernel::page_circuit::PageAncestor>,
         history: HistoryStep,
+        /// The traits of the page left behind that no longer run: the host clears what they painted.
+        left: Vec<String>,
     },
     /// One answer of input `input` was folded: what it added, to paint now.
     Folded { input: u64, response: EventResponse },
@@ -715,6 +717,7 @@ impl ClientPort {
                 access: crate::kernel::page_circuit::PageAccessVerdict::Admitted { viewer: None },
                 ancestors: Vec::new(),
                 history,
+                left: Vec::new(),
             });
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
@@ -722,7 +725,7 @@ impl ClientPort {
             Ok(circuit) => circuit,
             Err(e) => return self.out(ClientOut::failed_by(input, None, &e)),
         };
-        let page_out = |params: &orbital_core_base::value::ValueMap, history: HistoryStep| ClientOut::Page {
+        let page_out = |params: &orbital_core_base::value::ValueMap, history: HistoryStep, left: Vec<String>| ClientOut::Page {
             input,
             path: path.to_string(),
             page: circuit.page.clone(),
@@ -733,14 +736,15 @@ impl ClientPort {
             access: circuit.access.clone(),
             ancestors: circuit.ancestors.clone(),
             history,
+            left,
         };
         let Some(page) = circuit.page.clone() else {
             tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
-            self.out(page_out(&Default::default(), HistoryStep::Keep));
+            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new()));
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         };
         if let crate::kernel::page_circuit::PageAccessVerdict::Denied { sign_in, .. } = &circuit.access {
-            self.out(page_out(&Default::default(), HistoryStep::Keep));
+            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new()));
             return match sign_in.as_deref().filter(|sign_in| !redirected && *sign_in != path) {
                 Some(sign_in) => self.open_page(input, sign_in, None, None, step, true),
                 None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
@@ -754,12 +758,13 @@ impl ClientPort {
         if self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
-        let history = self.record_visit(visit.clone(), step);
         self.kernel.follow_route_locale(path);
-        self.out(page_out(&visit.params, history));
         let mount_key = format!("{path}#{}", self.state.lock().pages.viewer_generation);
         match self.kernel.embedded.enter(Some(path), &mount_key, circuit.traits.clone()) {
             Ok(entered) => {
+                let history = self.record_visit(visit.clone(), step);
+                let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
+                self.out(page_out(&visit.params, history, left));
                 self.release(entered.left);
                 self.mount(input, Some(path), crumb, &entered.seeds, Value::object(visit.params));
             }
