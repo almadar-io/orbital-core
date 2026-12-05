@@ -19,13 +19,18 @@ pub(crate) struct Deadlines {
     kept: orbital_core_base::sync::Mutex<KeptClock>,
 }
 
+/// What a guest's host takes the due `(trait, tick)` pairs with, in place of the kernel sending each to its own mailbox.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+type DueHook = Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>;
+
 /// The program's clock as the kernel keeps it on a host's scheduler threads ([`RuntimeKernel::keep_clock`]): the kernel
 /// it fires for, the instant its one timer is armed for, and that timer's generation (a timer armed again earlier
-/// supersedes it).
+/// supersedes it). A guest's kernel also keeps the hook its host takes the due ticks with.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[derive(Default)]
 struct KeptClock {
     kernel: Option<std::sync::Weak<RuntimeKernel>>,
+    due: Option<DueHook>,
     armed: Option<u64>,
     generation: u64,
 }
@@ -131,6 +136,29 @@ impl RuntimeKernel {
         true
     }
 
+    /// Keep a guest's clock in its own kernel: the kernel is served here, and each wake hands the due ticks to `due`
+    /// (the guest's host) instead of sending them itself. Stopped by [`Self::stop_clock`].
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn keep_guest_clock(self: &Arc<Self>, due: DueHook) {
+        self.serve_here();
+        {
+            let mut kept = self.deadlines.kept.lock();
+            kept.kernel = Some(Arc::downgrade(self));
+            kept.due = Some(due);
+        }
+        self.arm_kept_clock();
+    }
+
+    /// Stop a kept clock: its armed timer fires nothing and no wake arms another.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn stop_clock(&self) {
+        let mut kept = self.deadlines.kept.lock();
+        kept.kernel = None;
+        kept.due = None;
+        kept.armed = None;
+        kept.generation += 1;
+    }
+
     /// Arm the kept clock's one timer for the next wake, unless one is armed no later.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn arm_kept_clock(&self) {
@@ -149,16 +177,23 @@ impl RuntimeKernel {
         };
         super::scheduler::clock::Clock::shared().after(std::time::Duration::from_millis(wait), move || {
             let Some(kernel) = kernel.upgrade() else { return };
-            {
+            let hook = {
                 let mut kept = kernel.deadlines.kept.lock();
                 if kept.generation != generation {
                     return;
                 }
                 kept.armed = None;
-            }
+                kept.due.clone()
+            };
             let calendar = crate::tick_clock::Calendar::at(kernel.clock_now() as i64);
-            for (trait_name, tick) in kernel.due_ticks_at(kernel.monotonic_ms(), || calendar) {
-                kernel.send_due_tick(&trait_name, &tick);
+            let due = kernel.due_ticks_at(kernel.monotonic_ms(), || calendar);
+            match hook {
+                Some(hook) => hook(due),
+                None => {
+                    for (trait_name, tick) in due {
+                        kernel.send_due_tick(&trait_name, &tick);
+                    }
+                }
             }
             kernel.arm_kept_clock();
         });
@@ -194,13 +229,13 @@ impl RuntimeKernel {
     }
 
     /// The one fact a host's clock needs: how many milliseconds after monotonic `now_ms` the next [`Self::due_ticks_at`]
-    /// can answer anything, the declared ticks and the armed deadlines alike; `None` while nothing is ever due (no tick
+    /// can answer anything, the declared ticks, the armed deadlines and a quiet session's expiry alike; `None` while nothing is ever due (no tick
     /// declared, or the clock paused with no deadline armed). A host sleeps until then.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
         let clock = self.deadlines.clock.lock();
         let ticks = clock.next_due_in_ms(now_ms);
         let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
-        ticks.into_iter().chain(deadline).min()
+        ticks.into_iter().chain(deadline).chain(self.session_lives.next_expiry_in_ms()).min()
     }
 
     /// How many milliseconds until the next armed deadline tick is due; `None` with none armed. A client's embedded
@@ -427,6 +462,42 @@ mod clock_tests {
         assert!(!kernel.keep_clock(), "unserved");
         kernel.serve_here();
         assert!(!kernel.keep_clock(), "served on the calling thread");
+    }
+
+    // A guest's kernel keeps its own clock: a served-here kernel hands its due ticks to the host's hook at the wake it names.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_served_here_guest_kernel_keeps_a_clock_that_hands_its_due_ticks_to_the_host() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [] }]));
+        let (sent, due) = std::sync::mpsc::channel();
+        let sent = std::sync::Mutex::new(sent);
+        kernel.keep_guest_clock(Arc::new(move |ticks| {
+            for tick in ticks {
+                let _ = sent.lock().unwrap().send(tick);
+            }
+        }));
+        let tick = due.recv_timeout(std::time::Duration::from_secs(5)).expect("the kept clock fires the declared tick");
+        assert_eq!(tick, ("Pulse".to_string(), "beat".to_string()));
+        kernel.stop_clock();
+    }
+
+    // Control: a stopped clock fires no more and a wake arms nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn control_a_stopped_guest_clock_fires_no_more() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [] }]));
+        let (sent, due) = std::sync::mpsc::channel();
+        let sent = std::sync::Mutex::new(sent);
+        kernel.keep_guest_clock(Arc::new(move |ticks| {
+            for tick in ticks {
+                let _ = sent.lock().unwrap().send(tick);
+            }
+        }));
+        due.recv_timeout(std::time::Duration::from_secs(5)).expect("the kept clock fires before it is stopped");
+        kernel.stop_clock();
+        while due.recv_timeout(std::time::Duration::from_millis(100)).is_ok() {}
+        kernel.wake_moved();
+        assert!(due.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a stopped clock fires nothing");
     }
 
     // Control: a sleep that names its next wake returns once it comes, with nothing rung.

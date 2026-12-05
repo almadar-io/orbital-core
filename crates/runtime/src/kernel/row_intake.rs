@@ -329,7 +329,7 @@ impl super::RuntimeKernel {
     /// across the start of a dispatch and its drive so the first step is answered too. Every answer passes the same row check a resumed
     /// reply passes.
     pub fn answer_now(&self, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
-        self.io.answer_now(self.row_checked(answer))
+        self.io.answer_now_in(self.scratch(), self.row_checked(answer))
     }
 
     /// [`Self::answer_now`] for the run whose scratch is `run`.
@@ -345,14 +345,10 @@ impl super::RuntimeKernel {
         })
     }
 
-    /// Let the kernel answer the asks its steps make at the ask point until the guard drops, with what it answers a
-    /// dispatch no host drives: its own source, service, substrate and `os` answerer. It gives what the host may give
-    /// ([`Self::answer_now`]) and passes every answer through the same row check.
-    pub(crate) fn answer_kernel_now(&self) -> crate::resumable::AnswerNow<'_> {
-        self.io.answer_kernel(super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program) })
-    }
-
-    /// [`Self::answer_kernel_now`] for the run whose scratch is `run`: only the asks of that run's turns are answered.
+    /// Let the kernel answer the asks of the run whose scratch is `run` at the ask point until the guard drops, with what it
+    /// answers a dispatch no host drives: its own source, service, substrate and `os` answerer. It gives what the host may
+    /// give ([`Self::answer_now`]) and passes every answer through the same row check; only the asks of that run's turns
+    /// are answered.
     pub(crate) fn answer_kernel_now_in(&self, run: Arc<super::run_scratch::RunScratch>) -> crate::resumable::AnswerNow<'_> {
         self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program) })
     }

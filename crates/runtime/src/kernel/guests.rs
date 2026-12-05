@@ -63,6 +63,8 @@ pub struct GuestSession {
     route: Arc<RwLock<GuestRoute>>,
     /// When a viewer's stream last ticked the guest ([`guest_ticks_now_ms`]); its host ticks it while none has lately.
     viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// What the guest kernel's due ticks moved while a viewer watched, taken by that viewer's next pass.
+    outbox: Arc<orbital_core_base::sync::Mutex<super::resumable::DispatchOutcomes>>,
     /// The tags (`program/open { log }`, e.g. app and release) every JSON log line of the guest's work carries.
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
     /// A client-role guest (`program/open { role: "client" }`): its dispatches answer the legs it plans.
@@ -79,9 +81,6 @@ pub(crate) struct ClientGuest {
     pub(crate) holds: bool,
 }
 
-/// How often a hosted split guest's host ticks it while no viewer streams it (G-CROSS-708, EXEC-CONC-7).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const UNWATCHED_TICK_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 /// How long after a viewer's last tick the host still leaves the ticking to the viewer.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const VIEWER_TICKS_FOR_MS: u64 = 250;
@@ -92,53 +91,65 @@ fn guest_ticks_now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// A served program's server ticks with no viewer, so a hosted split guest does too: its host fires every
-/// [`UNWATCHED_TICK_EVERY`] while no viewer's stream has ticked it for [`VIEWER_TICKS_FOR_MS`]. Each firing is a timer in
-/// the kernel's one clock that only sends: the pass is a message in the guest kernel's program mailbox, a firing while
-/// one is queued or running is coalesced, and the paints and pushes no viewer is there to take are dropped. The timer
-/// is not armed again once the guest is closed.
-fn tick_while_unwatched(
+/// What a guest kernel's due ticks moved, for the viewer's next pass to paint ([`RuntimeKernel::guest_tick_pass`]).
+pub(crate) type DueSink = Arc<dyn Fn(&super::resumable::DispatchOutcomes) + Send + Sync>;
+
+impl RuntimeKernel {
+    /// Where the outcomes of this kernel's due ticks go when no waiter hears them (set at guest open).
+    pub(crate) fn set_due_sink(&self, sink: Option<DueSink>) {
+        *self.settings.due_sink.write() = sink;
+    }
+
+    pub(crate) fn due_sink(&self) -> Option<DueSink> {
+        self.settings.due_sink.read().clone()
+    }
+}
+
+/// Whether a viewer's stream has ticked the guest within [`VIEWER_TICKS_FOR_MS`].
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn viewer_watching(viewer_ticked_ms: &std::sync::atomic::AtomicU64) -> bool {
+    let last = viewer_ticked_ms.load(Ordering::Relaxed);
+    last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS
+}
+
+/// A hosted guest's kernel keeps its own clock (G-CROSS-708, EXEC-CONC-7): at each instant its next declared tick
+/// is due, the kernel finds the due ticks and hands them to the guest's host ([`super::guest_hosting::GuestHost::due`]).
+/// What they move while a viewer's stream watches goes to the guest's outbox for that stream's next pass; unwatched, it
+/// is dropped. The clock stops when the guest closes or is no longer open.
+fn keep_guest_clock(
+    guest: &Arc<RuntimeKernel>,
     guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
     handle: String,
-    host: Arc<dyn super::guest_hosting::GuestHost>,
+    host: &Arc<dyn super::guest_hosting::GuestHost>,
     viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
+    outbox: Arc<orbital_core_base::sync::Mutex<super::resumable::DispatchOutcomes>>,
 ) {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
-        let kernel = host.kernel();
-        arm_unwatched_tick(UnwatchedTick { guests, handle, host, kernel, viewer_ticked_ms });
+        guest.set_due_sink(Some(Arc::new(move |outcomes: &super::resumable::DispatchOutcomes| {
+            if viewer_watching(&viewer_ticked_ms) {
+                outbox.lock().extend(outcomes.iter().cloned());
+            }
+        })));
+        let kernel = Arc::downgrade(guest);
+        let host = Arc::downgrade(host);
+        guest.keep_guest_clock(Arc::new(move |due| {
+            let open = guests.upgrade().is_some_and(|open| open.read().contains_key(&handle));
+            match (open, host.upgrade()) {
+                (true, Some(host)) => host.due(due),
+                _ => {
+                    if let Some(kernel) = kernel.upgrade() {
+                        kernel.stop_clock();
+                    }
+                }
+            }
+        }));
     }
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     {
-        drop((guests, handle, host, viewer_ticked_ms));
-        tracing::error!("the unwatched-guest ticker could not start: this target runs no host threads");
+        drop((guest, guests, handle, host, viewer_ticked_ms, outbox));
+        tracing::error!("the guest clock could not start: this target runs no host threads");
     }
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-struct UnwatchedTick {
-    guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
-    handle: String,
-    host: Arc<dyn super::guest_hosting::GuestHost>,
-    kernel: Arc<RuntimeKernel>,
-    viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-fn arm_unwatched_tick(tick: UnwatchedTick) {
-    super::scheduler::clock::Clock::shared().after(UNWATCHED_TICK_EVERY, move || {
-        let Some(open) = tick.guests.upgrade() else { return };
-        if !open.read().contains_key(&tick.handle) {
-            return;
-        }
-        drop(open);
-        let last = tick.viewer_ticked_ms.load(std::sync::atomic::Ordering::Relaxed);
-        let watched = last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS;
-        if !watched && tick.kernel.send_guest_tick_pass(&tick.handle, &tick.host) == super::owners::GuestTickSent::GivenUp {
-            return;
-        }
-        arm_unwatched_tick(tick);
-    });
 }
 
 type OpenedProgram = (
@@ -2203,18 +2214,20 @@ impl crate::kernel::Turn<'_> {
                     mounted,
                 })),
                 viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            outbox: Arc::default(),
                 log_tags: log_tags.clone(),
                 client: None,
                 served,
             };
-            let ticker = match (&session.host, split) {
-                (Some(host), true) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms))),
+            // Every hosted guest's kernel keeps its own clock, split or not: no viewer pass runs its ticks.
+            let ticker = match &session.host {
+                Some(host) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms), Arc::clone(&session.outbox))),
                 _ => None,
             };
             lives.link_guest(session.opener_session.as_deref(), &handle);
             guests.write().insert(handle.clone(), session);
-            if let Some((host, viewer_ticked_ms)) = ticker {
-                tick_while_unwatched(Arc::downgrade(&guests), handle.clone(), host, viewer_ticked_ms);
+            if let Some((host, viewer_ticked_ms, outbox)) = ticker {
+                keep_guest_clock(&opened_kernel, Arc::downgrade(&guests), handle.clone(), &host, viewer_ticked_ms, outbox);
             }
             let seed_trait = seeds.first().map(|s| s.r#trait.clone()).unwrap_or_default();
             let mut answer = guest_answer(
@@ -2384,6 +2397,7 @@ impl crate::kernel::Turn<'_> {
                 mounted: seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
             })),
             viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            outbox: Arc::default(),
             log_tags: None,
             client: Some(ClientGuest { embedded, holds }),
             served: None,
@@ -2619,7 +2633,9 @@ impl crate::kernel::Turn<'_> {
                 "program/live: guest {handle} runs in this kernel with no host of its own, so nothing ticks it"
             ));
         };
-        let outcomes = host.tick_pass()?;
+        let moved = host.tick_pass()?;
+        let mut outcomes = std::mem::take(&mut *session.outbox.lock());
+        outcomes.extend(moved);
         let dispatches = host.take_host_dispatches();
         let runs = host.take_parked_runs();
         if outcomes.is_empty() && dispatches.is_empty() && runs.is_empty() {
@@ -2673,6 +2689,8 @@ impl crate::kernel::Turn<'_> {
             let closed = self.guests.write().remove(name.as_str());
             if let Some(closed) = &closed {
                 closed.kernel.end_reply_waits(name.as_str());
+                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                closed.kernel.stop_clock();
             }
             drop(closed);
         }
@@ -3448,6 +3466,7 @@ impl GuestSession {
                 read: orbital_core_base::sync::Mutex::new(Default::default()),
             }),
             viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            outbox: Arc::default(),
             client: None,
             served: None,
         }

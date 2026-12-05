@@ -163,10 +163,14 @@ fn served_broken(broken: Arc<AtomicBool>) -> Served {
 }
 
 fn served_clocked(clock: Option<orbital_core_runtime::config::DispatchClock>) -> Served {
+    served_program(due_program(), clock)
+}
+
+fn served_program(schema: OrbitalSchema, clock: Option<orbital_core_runtime::config::DispatchClock>) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig { clock, ..Default::default() };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
-    kernel.register_schema(due_program()).unwrap();
+    kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -438,15 +442,17 @@ fn a_due_tick_whose_cascade_reaches_a_row_touches_it_and_never_counts_as_a_hosts
     until("the tick touched its row", || settled(&served.kernel) && line_state(&served.kernel, "ticked") == "touched");
 }
 
-// One scheduler: an unwatched hosted guest's tick pass is a message in its own kernel's program mailbox, recorded by a
-// schedule that follows that kernel, never work a timer thread queues or runs itself.
+// One scheduler: a hosted guest's kernel keeps its own clock, and each tick it finds due is a message in its own
+// kernel's program mailbox, recorded by a schedule that follows that kernel, never work a timer thread queues or runs
+// itself.
 mod guest_ticker {
     use super::*;
     use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations};
 
     struct Host {
         kernel: Arc<RuntimeKernel>,
-        crashing: bool,
+        /// Armed around each due tick this host sends, so its dispatch's first clock read panics.
+        crash: Option<Arc<AtomicBool>>,
     }
 
     impl GuestHost for Host {
@@ -475,10 +481,18 @@ mod guest_ticker {
             Ok(Value::Null)
         }
         fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
-            if self.crashing {
-                panic!("an injected tick pass crash");
-            }
             Ok(Default::default())
+        }
+        fn due(&self, due: Vec<(String, String)>) {
+            for (trait_name, tick) in due {
+                if let Some(armed) = &self.crash {
+                    armed.store(true, Ordering::SeqCst);
+                }
+                self.kernel.send_due_tick(&trait_name, &tick);
+                if let Some(armed) = &self.crash {
+                    armed.store(false, Ordering::SeqCst);
+                }
+            }
         }
     }
 
@@ -490,11 +504,31 @@ mod guest_ticker {
         }
     }
 
-    fn opener(guest_kernel: Arc<RuntimeKernel>) -> (Arc<RuntimeKernel>, String) {
-        opener_of(guest_kernel, false)
+    /// A guest whose declared tick `beat` of trait `Beat` fires every 20 ms: it counts and emits.
+    fn ticking_guest() -> OrbitalSchema {
+        from_json_value(&json!({ "name": "beating", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
+            "traits": [{ "name": "Beat", "linkedEntity": "Job",
+                "emits": [{ "event": "BEAT", "scope": "external" }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                "ticks": [{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [
+                    ["set", "@entity.count", ["+", "@entity.count", 1]],
+                    ["emit", "BEAT", {}]] }] }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Beat" }] }] }] }))
+        .unwrap()
     }
 
-    fn opener_of(guest_kernel: Arc<RuntimeKernel>, crashing: bool) -> (Arc<RuntimeKernel>, String) {
+    /// The guest's kernel, following a free-running schedule as `guest`.
+    fn guest_served(clock: Option<orbital_core_runtime::config::DispatchClock>) -> (Served, Arc<Schedule>) {
+        let guest = served_program(ticking_guest(), clock);
+        let schedule = Schedule::new();
+        schedule.run_free();
+        guest.kernel.follow_schedule(schedule.clone(), "guest");
+        (guest, schedule)
+    }
+
+    fn opener_of(guest_kernel: Arc<RuntimeKernel>, crash: Option<Arc<AtomicBool>>) -> (Arc<RuntimeKernel>, String) {
         let schema = from_json_value(&json!({ "name": "opener", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string", "default": "" }] },
@@ -503,71 +537,129 @@ mod guest_ticker {
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [
                         ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
-                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] }] } }] }] }))
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] },
+                    { "from": "idle", "to": "idle", "event": "SHUT", "effects": [["program/close", "@entity.guest", { "emit": { "success": "REFUSED", "failure": "REFUSED" } }]] }] } }] }] }))
         .unwrap();
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
         kernel.register_schema(schema).unwrap();
-        kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(Host { kernel: guest_kernel, crashing }))));
-        let guest = kernel.program_turn().dispatch("Opener", None, "GO", payload(json!({ "program": serde_json::to_value(program()).unwrap() }))).unwrap();
+        kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(Host { kernel: guest_kernel, crash }))));
+        let guest = kernel.program_turn().dispatch("Opener", None, "GO", payload(json!({ "program": serde_json::to_value(ticking_guest()).unwrap() }))).unwrap();
         drop(guest);
         let handle = serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
         (kernel, handle)
     }
 
-    fn passes(schedule: &Schedule) -> usize {
-        schedule.passed().iter().filter(|point| point.starts_with("guest:message:guest-tick-pass")).count()
+    fn beats(schedule: &Schedule) -> usize {
+        schedule.passed().iter().filter(|point| *point == "guest:message:due-tick:Beat:beat").count()
     }
 
-    #[test]
-    fn an_unwatched_guests_tick_pass_is_recorded_as_a_message_of_its_kernel() {
-        let guest_kernel = served_with(program());
-        let schedule = Schedule::new();
-        schedule.run_free();
-        guest_kernel.follow_schedule(schedule.clone(), "guest");
-        let (_opener, handle) = opener(guest_kernel);
-        assert!(handle.starts_with("guest-"), "{handle}");
-        until("the unwatched guest's tick pass was a recorded message", || passes(&schedule) >= 2);
-    }
-
-    // EXEC-TICK-10: a guest whose tick pass panics every time is given up on after the restart limit: its passes stop,
-    // it is counted, and the guest itself goes on.
-    #[test]
-    fn a_guests_tick_pass_that_panics_every_time_is_given_up_after_the_restart_limit() {
-        use orbital_core_runtime::os_host::supervise::MAX_RESTARTS;
-        let guest_kernel = served_with(program());
-        let schedule = Schedule::new();
-        schedule.run_free();
-        guest_kernel.follow_schedule(schedule.clone(), "guest");
-        let (_opener, _handle) = opener_of(Arc::clone(&guest_kernel), true);
-        until("the guest's tick pass was given up on", || table(&guest_kernel, "ticksGivenUp") == 1);
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(passes(&schedule), MAX_RESTARTS + 1, "a given-up pass was sent again: {:?}", schedule.passed());
-    }
-
-    // Control: a pass that never panics is never given up on.
-    #[test]
-    fn control_a_guests_tick_pass_that_does_not_panic_is_never_given_up() {
-        let guest_kernel = served_with(program());
-        let schedule = Schedule::new();
-        schedule.run_free();
-        guest_kernel.follow_schedule(schedule.clone(), "guest");
-        let (_opener, _handle) = opener(Arc::clone(&guest_kernel));
-        until("twelve passes ran", || passes(&schedule) >= 12);
-        assert_eq!(table(&guest_kernel, "ticksGivenUp"), 0);
-    }
-
-    // Control: while a viewer's stream ticks the guest, the timer sends nothing.
-    #[test]
-    fn control_a_watched_guest_is_not_ticked_by_the_timer() {
-        let guest_kernel = served_with(program());
-        let schedule = Schedule::new();
-        schedule.run_free();
-        guest_kernel.follow_schedule(schedule.clone(), "guest");
-        let (opener, handle) = opener(guest_kernel);
-        for _ in 0..30 {
-            opener.program_turn().guest_tick_pass(&handle).unwrap();
-            std::thread::sleep(Duration::from_millis(10));
+    /// The `emitted` items a pass painted, none when it was idle.
+    fn emitted(kernel: &RuntimeKernel, handle: &str) -> usize {
+        match kernel.program_turn().guest_tick_pass(handle).unwrap() {
+            orbital_core_runtime::kernel::GuestTicks::Painted(answer) => value_to_json(&answer)["emitted"].as_array().map_or(0, Vec::len),
+            _ => 0,
         }
-        assert_eq!(passes(&schedule), 0, "{:?}", schedule.passed());
+    }
+
+    #[test]
+    fn an_unwatched_guests_due_tick_is_recorded_as_a_message_of_its_kernel() {
+        let (guest, schedule) = guest_served(None);
+        let (_opener, handle) = opener_of(Arc::clone(&guest.kernel), None);
+        assert!(handle.starts_with("guest-"), "{handle}");
+        until("the guest's declared tick was a recorded message", || beats(&schedule) >= 2);
+    }
+
+    // EXEC-TICK-10: a guest whose declared tick panics every time is given up on after the restart limit, per tick: its
+    // firings stop, it is counted, and the guest itself goes on.
+    #[test]
+    fn a_guests_declared_tick_that_panics_every_time_is_given_up_after_the_restart_limit() {
+        use orbital_core_runtime::os_host::supervise::MAX_RESTARTS;
+        let armed = Arc::new(AtomicBool::new(false));
+        let clock: orbital_core_runtime::config::DispatchClock = {
+            let armed = Arc::clone(&armed);
+            Arc::new(move || {
+                // The tick's run crashes; the clock's own timer, which reads the time to find what is due, does not.
+                if armed.load(Ordering::SeqCst) && std::thread::current().name() != Some("orb-clock") {
+                    panic!("an injected tick crash");
+                }
+                1_000.0
+            })
+        };
+        let (guest, schedule) = guest_served(Some(clock));
+        let (_opener, _handle) = opener_of(Arc::clone(&guest.kernel), None);
+        armed.store(true, Ordering::SeqCst);
+        until("the guest's tick was given up on", || table(&guest.kernel, "ticksGivenUp") == 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(beats(&schedule), MAX_RESTARTS + 1, "a given-up tick was sent again: {:?}", schedule.passed());
+    }
+
+    // Control: a tick that never panics is never given up on.
+    #[test]
+    fn control_a_guests_declared_tick_that_does_not_panic_is_never_given_up() {
+        let (guest, schedule) = guest_served(None);
+        let (_opener, _handle) = opener_of(Arc::clone(&guest.kernel), None);
+        until("twelve ticks ran", || beats(&schedule) >= 12);
+        assert_eq!(table(&guest.kernel, "ticksGivenUp"), 0);
+    }
+
+    // While a viewer's stream watches the guest the kernel's clock still runs its ticks, and what they moved waits in the
+    // outbox for that stream's pass; the pass runs none itself.
+    #[test]
+    fn control_a_watched_guests_ticks_run_in_its_kernel_and_land_in_the_outbox() {
+        let (guest, schedule) = guest_served(None);
+        let (opener, handle) = opener_of(Arc::clone(&guest.kernel), None);
+        let painted = std::cell::Cell::new(0);
+        until("a viewer's pass painted a tick the kernel's clock ran", || {
+            painted.set(painted.get() + emitted(&opener, &handle));
+            painted.get() > 0
+        });
+        let painted = painted.get();
+        assert!(beats(&schedule) >= painted, "the pass painted more than the kernel ran: {:?}", schedule.passed());
+    }
+
+    // A tick fires while a viewer polls: the kernel runs it once and the viewer paints it once, never a second run by
+    // the pass.
+    #[test]
+    fn a_guests_declared_tick_that_fires_while_a_viewer_polls_paints_exactly_once() {
+        let (guest, _schedule) = guest_served(None);
+        let (opener, handle) = opener_of(Arc::clone(&guest.kernel), None);
+        let painted = std::cell::Cell::new(0);
+        until("five ticks ran", || {
+            painted.set(painted.get() + emitted(&opener, &handle));
+            field(&guest.kernel, "Beat", "count").as_f64().is_some_and(|count| count >= 5.0)
+        });
+        let mut painted = painted.get();
+        guest.kernel.stop_clock();
+        std::thread::sleep(Duration::from_millis(50));
+        until("the ticks sent ended", || settled(&guest.kernel));
+        painted += emitted(&opener, &handle);
+        let ran = field(&guest.kernel, "Beat", "count").as_f64().unwrap() as usize;
+        assert_eq!(painted, ran, "each tick that ran is painted once");
+    }
+
+    // Control: with no viewer polling, what a tick moved is dropped, not kept for a viewer that comes later.
+    #[test]
+    fn control_an_unwatched_guests_tick_outcomes_are_dropped_not_kept() {
+        let (guest, schedule) = guest_served(None);
+        let (opener, handle) = opener_of(Arc::clone(&guest.kernel), None);
+        until("the unwatched guest's ticks ran", || beats(&schedule) >= 3);
+        guest.kernel.stop_clock();
+        std::thread::sleep(Duration::from_millis(50));
+        until("the ticks sent ended", || settled(&guest.kernel));
+        assert_eq!(emitted(&opener, &handle), 0, "a viewer that comes late painted what ran unwatched");
+    }
+
+    // A closed guest's clock stops: its kernel is ticked no more.
+    #[test]
+    fn edge_a_closed_guests_kernel_is_ticked_no_more() {
+        let (guest, schedule) = guest_served(None);
+        let (opener, _handle) = opener_of(Arc::clone(&guest.kernel), None);
+        until("the guest ticked", || beats(&schedule) >= 2);
+        opener.program_turn().dispatch("Opener", None, "SHUT", Value::Null).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        until("the ticks sent ended", || settled(&guest.kernel));
+        let closed = beats(&schedule);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(beats(&schedule), closed, "a closed guest's clock kept firing");
     }
 }

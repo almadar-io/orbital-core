@@ -143,14 +143,17 @@ pub trait GuestHost: Send + Sync {
         let _ = (leg, error);
         Err("this guest's host opens no .lolo leg".to_string())
     }
-    /// One tick pass of the guest on its host's clock: every due tick of a trait the guest's page holds, `[client]` ones
-    /// included since a guest has no browser (EXEC-ENDPOINT-3a), and every due `[background]` tick; what they moved.
+    /// One viewer pass of the guest: what its host's deferred completions moved since the last pass. The due ticks run
+    /// in the guest kernel ([`Self::due`]); the kernel adds what they moved while this viewer watched.
     fn tick_pass(&self) -> Result<DispatchOutcomes, String>;
-    /// One tick pass of the guest while no viewer watches it (P-058 L4): each due tick goes to the guest kernel's mailbox
-    /// as a message of its own, which parks on a call it must wait for, and what it moves goes where a served program's
-    /// ticks go. A host that serves its guest no owners runs [`Self::tick_pass`] and drops what it moved.
-    fn send_tick_pass(&self) -> Result<(), String> {
-        self.tick_pass().map(drop)
+    /// The guest kernel's own clock found `due` (trait, tick) ticks due: each goes to the guest kernel's mailbox as a
+    /// message of its own (P-058 L4), and what it moves goes to the guest's outbox while a viewer watches. A host
+    /// overrides this only to hold ticks a `.lolo` kernel runs instead.
+    fn due(&self, due: Vec<(String, String)>) {
+        let kernel = self.kernel();
+        for (trait_name, tick) in due {
+            kernel.send_due_tick(&trait_name, &tick);
+        }
     }
     /// The dispatches this guest's host ran on its own for a viewer since the last call (a completion that ran in a
     /// viewer's session), each `{ clientId, orbitalName, request, response }` as the host's live stream carries it: a

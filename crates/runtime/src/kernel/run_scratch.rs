@@ -123,11 +123,6 @@ impl ScratchKey {
         Self { id, units }
     }
 
-    /// The scratch of this thread's host entry on the kernel: the same object whatever unit frames the thread pushes.
-    pub(crate) fn entry(&self) -> Arc<RunScratch> {
-        self.units.entry_scratch(self.kernel())
-    }
-
     /// A key on a kernel no thread has installed a unit for: every thread reads its default scratch.
     #[cfg(test)]
     pub(crate) fn detached(id: u64) -> Self {

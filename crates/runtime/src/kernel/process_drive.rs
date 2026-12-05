@@ -45,7 +45,7 @@ pub(crate) struct RouteReply {
 pub(crate) enum ReplyTo {
     /// A delivery's, a tick's or a due tick's cascade: the runner reports it, or, for a due tick a host's own pass
     /// waits on, its waiter hears it.
-    Owned { site: CallSite, event: String, waiter: Option<Box<super::owners::DueWaiter>> },
+    Owned { site: CallSite, event: String, waiter: Option<Box<super::owners::DueWaiter>>, due_tick: bool },
     /// A store driver's pass: its call lands, parks or fails.
     StorePass(super::store_park::StoreCall),
     /// A viewer's dispatch sent to its session's owner (P5-3): its caller waits on the result.
@@ -141,7 +141,13 @@ impl Held {
     fn report(&self, kernel: Option<&RuntimeKernel>, reply: ReplyTo, result: Result<DispatchOutcomes, DispatchError>) {
         match reply {
             ReplyTo::Owned { waiter: Some(waiter), .. } => waiter.reply.send(result),
-            ReplyTo::Owned { site, event, waiter: None } => {
+            ReplyTo::Owned { site, event, waiter: None, due_tick } => {
+                let program = self.program.upgrade();
+                // A guest's due tick's cascade goes to its outbox, the one path its viewer's pass reads.
+                if let (true, Some(sink), Ok(outcomes)) = (due_tick, program.as_deref().or(kernel).and_then(RuntimeKernel::due_sink), &result) {
+                    sink(outcomes);
+                    return;
+                }
                 if let Some(runner) = self.runner.upgrade() {
                     runner.report(&site, &event, &Value::Null, None, result);
                 }
@@ -188,16 +194,16 @@ impl RuntimeKernel {
 
     /// A message's cascade (a delivery, a tick, a due tick), first at `(trait, row, event)`, driven as the program's own
     /// work: its keyed asks are booked as a completion's are, and the runner reports what it did.
-    pub(crate) fn drive_owned(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>) {
-        self.drive_owned_waited(runner, first, progress, None, None);
+    pub(crate) fn drive_owned(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>) {
+        self.drive_owned_waited(message, runner, first, progress, None, None, false);
     }
 
     /// A due tick's program-session firing driven on its turns; `waiter`, when a host's own pass waits on it, hears it.
-    pub(crate) fn drive_due_tick(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>) {
-        self.drive_owned_waited(runner, (first.0, "", first.1), progress, waiter, asked_by_host);
+    pub(crate) fn drive_due_tick(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>) {
+        self.drive_owned_waited(message, runner, (first.0, "", first.1), progress, waiter, asked_by_host, true);
     }
 
-    fn drive_owned_waited(&self, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>) {
+    fn drive_owned_waited(&self, _message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>, due_tick: bool) {
         let (trait_name, row, event) = first;
         let site = CallSite {
             orbital: None,
@@ -206,7 +212,7 @@ impl RuntimeKernel {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter }, runner.scope(AskScopeOf::Program), asked_by_host);
+        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick }, runner.scope(AskScopeOf::Program), asked_by_host);
         self.drive_held(runner, progress, held);
     }
 
@@ -237,7 +243,7 @@ impl RuntimeKernel {
     /// A viewer's dispatch sent to its session's owner (P5-3), started and driven as the host's request thread drove it:
     /// in the viewer's thread state on the program's kernel, in a scope for the viewer's tab and route mount, one bounded
     /// turn at a time.
-    pub(crate) fn run_viewer_message(&self, runner: &Arc<dyn OwnerRunner>, dispatch: ViewerDispatch, thread: ViewerThread, reply: ViewerReplyTo) {
+    pub(crate) fn run_viewer_message(&self, _message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, dispatch: ViewerDispatch, thread: ViewerThread, reply: ViewerReplyTo) {
         let program = self.owners.program().upgrade();
         let on = program.as_deref().unwrap_or(self);
         let entered = on.viewer_turn(&thread);
@@ -250,7 +256,7 @@ impl RuntimeKernel {
             Err(error) => return self.end_held(runner, held, Err(DispatchError::Kernel(error))),
         };
         let started = {
-            let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
+            let _now = self.io.kernel_answers().then(|| self.answer_kernel_now_in(entered.scratch()));
             start(&entered)
         };
         match started {
@@ -260,7 +266,7 @@ impl RuntimeKernel {
     }
 
     /// The next turn of a cascade a turn yielded or parked: resumed where it stopped, in its own scope and thread state.
-    pub(crate) fn continue_held(&self, runner: &Arc<dyn OwnerRunner>, turn: YieldedTurn) {
+    pub(crate) fn continue_held(&self, _message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, turn: YieldedTurn) {
         let YieldedTurn { continuation, held, asked, .. } = turn;
         let Some(mut held) = held else {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a yielded cascade that held nothing was dropped");
@@ -276,7 +282,7 @@ impl RuntimeKernel {
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
             self.turn(Arc::clone(&end.context)).route_resumed(&end.site, &mut end.route);
         }
-        let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
+        let _now = self.io.kernel_answers().then(|| self.answer_kernel_now_in(Arc::clone(continuation.run.run_scratch())));
         let replies = match asked.map(|asked| asked.replies) {
             None => Vec::new(),
             Some(Ok(replies)) => replies,
@@ -291,7 +297,10 @@ impl RuntimeKernel {
     /// Drive `progress` for the rest of this scheduler turn (P5-1b): ended, its reply hears; yielded at a unit boundary or
     /// parked on a call, the rest goes to the front of its owner's or its frame's mailbox with what it holds.
     pub(crate) fn drive_held(&self, runner: &Arc<dyn OwnerRunner>, progress: Progress<DispatchOutcomes>, held: Held) {
-        let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
+        let _now = match &progress {
+            Progress::Await { continuation, .. } if self.io.kernel_answers() => Some(self.answer_kernel_now_in(Arc::clone(continuation.run.run_scratch()))),
+            _ => None,
+        };
         let flight = held.token.and_then(|token| held.program.upgrade().and_then(|program| program.host_runner()).map(|here| (token, here)));
         let pooled = flight.is_none() && runner.threads() && super::scheduler::on_scheduler_thread();
         let driven = match flight {
@@ -375,7 +384,8 @@ impl RuntimeKernel {
         };
         if let Err(turn) = sent {
             let _whole = super::scheduler::TurnBudget::off();
-            self.continue_held(runner, turn);
+            let message = self.message_turn(self.acting().unwrap_or(super::process::ProcessId::Program));
+            self.continue_held(&message, runner, turn);
         }
     }
 

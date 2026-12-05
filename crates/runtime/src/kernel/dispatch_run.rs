@@ -236,6 +236,11 @@ pub(crate) struct DispatchRun {
 }
 
 impl DispatchRun {
+    /// The scratch of this run: its answerer and outside-step call facts.
+    pub(crate) fn run_scratch(&self) -> &Arc<super::run_scratch::RunScratch> {
+        self.context.run_scratch()
+    }
+
     pub(crate) fn dispatch_id(&self) -> u64 {
         self.origin.seq
     }

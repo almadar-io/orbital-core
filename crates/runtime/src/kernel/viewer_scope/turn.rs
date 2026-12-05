@@ -296,7 +296,7 @@ impl<'k> Turn<'k> {
 
     /// The port as the step this turn's unit runs in sees it.
     pub(crate) fn step_io(&self) -> IoPort {
-        self.kernel.io.view(self.step_handle())
+        self.kernel.io.view_in(self.step_handle(), self.scratch())
     }
 
     /// What the work this turn steps writes while it runs.

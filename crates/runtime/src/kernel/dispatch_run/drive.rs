@@ -26,7 +26,7 @@ impl RuntimeKernel {
         start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
     ) -> Result<DispatchOutcomes, KernelError> {
         let _nested = self.nest(&run);
-        let _now = self.answer_kernel_now();
+        let _now = self.answer_kernel_now_in(self.scratch());
         let _in_place = crate::kernel::scheduler::TurnBudget::off();
         let started = start().map_err(Self::kernel_error)?;
         crate::resumable::drive_blocking(self, started, &|request| self.io.answer_here(request)).map_err(Self::kernel_error)

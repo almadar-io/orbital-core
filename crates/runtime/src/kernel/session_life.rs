@@ -209,6 +209,8 @@ impl SessionLives {
                 let closed = self.guests.write().remove(&name);
                 if let Some(guest) = closed {
                     guest.kernel.end_reply_waits(&name);
+                    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                    guest.kernel.stop_clock();
                 }
             }
         });
@@ -270,6 +272,19 @@ impl SessionLives {
             let ended = life.dropped || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry));
             ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session))
         }
+    }
+
+    /// How many milliseconds until the first stream-less session's declared expiry passes; `None` with no expiry declared
+    /// or no such session. The kernel's clock wakes then to free it (EXEC-DIST-9).
+    pub(super) fn next_expiry_in_ms(&self) -> Option<u64> {
+        let expiry = (*self.unconnected_expiry_ms.read())?;
+        let now = orbital_core_base::time_util::now_millis();
+        self.lives
+            .lock()
+            .values()
+            .filter(|life| !life.opened && !life.dropped && life.active == 0)
+            .map(|life| u64::try_from(life.idle_since_ms.saturating_add(expiry).saturating_sub(now)).unwrap_or(0))
+            .min()
     }
 
     /// Ask for the end of every quiet session (EXEC-DIST-9, EXEC-CONC-11): chosen and marked ending under the lives lock,
@@ -361,6 +376,12 @@ impl Drop for SessionActive {
             }
         }
         self.lives.free_quiet();
+        // A session gone quiet moves the clock's next wake to its expiry.
+        if self.lives.unconnected_expiry_ms.read().is_some() {
+            if let Some(kernel) = self.lives.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+                kernel.wake_moved();
+            }
+        }
     }
 }
 

@@ -190,9 +190,6 @@ pub(crate) enum OwnerMessage {
     /// A store ask's driver pass, the first message of its frame (EXEC-STORE-4): every completion of the frame's asks
     /// runs after it has ended.
     Pass(Box<super::store_park::DriverPass>),
-    /// One tick pass of an unwatched hosted guest, a message of the program's own mailbox; its guest's last pass still
-    /// queued or running coalesces the next.
-    GuestTickPass { handle: String, host: Arc<dyn super::guest_hosting::GuestHost> },
     /// A host's raw run (a start, or the resume of a run parked without holding its process) waiting for its process to
     /// be free (EXEC-CONC-2): it runs as the process's message, and a run it starts takes its process's hold as a host's
     /// raw start does (P-058 W19b-3, one queue).
@@ -441,27 +438,11 @@ pub enum DueTickSent {
     GivenUp,
 }
 
-/// What became of a tick pass of an unwatched hosted guest ([`RuntimeKernel::send_guest_tick_pass`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuestTickSent {
-    /// Sent to the program's mailbox as a message of its own.
-    Sent,
-    /// The guest's last pass is still queued or running: this one is not sent.
-    Coalesced,
-    /// The program's mailbox is full: this pass is dropped and counted.
-    Refused,
-    /// Its passes crashed more than `supervise::MAX_RESTARTS` times within `supervise::RESTART_WINDOW` (EXEC-TICK-10): it
-    /// is not sent again.
-    GivenUp,
-}
-
 /// The due ticks sent to the program's mailbox (P-058 L4), each from its send until its dispatch ends, and the firings
 /// not sent.
 #[derive(Default)]
 struct DueTicks {
     book: orbital_core_base::sync::Mutex<DueTickBook>,
-    /// The guests whose tick pass is queued or running.
-    guests: orbital_core_base::sync::Mutex<std::collections::HashSet<String>>,
     coalesced: std::sync::atomic::AtomicU64,
     refused: std::sync::atomic::AtomicU64,
     ticks_given_up: std::sync::atomic::AtomicU64,
@@ -499,11 +480,10 @@ struct Firing {
     part: bool,
 }
 
-/// What a pool re-sends after a crash: a program's due tick, or an unwatched guest's tick pass.
+/// What a pool re-sends after a crash: a program's due tick.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Restarted {
     Tick(String, String),
-    Guest(String),
 }
 
 /// Record a crash of something a pool sends again, and answer whether it has now crashed more than
@@ -664,7 +644,6 @@ impl OwnerMessage {
                 },
             },
             OwnerMessage::Pass(pass) => keyed("pass", pass.call.key()),
-            OwnerMessage::GuestTickPass { handle, .. } => keyed("guest-tick-pass", handle),
             OwnerMessage::HostRun(_) => super::process::RecordedEntry::of(id.spelled(), "host-run"),
         }
     }
@@ -681,7 +660,7 @@ impl OwnerMessage {
             OwnerMessage::Deliver(sent) => sent.context.session(),
             OwnerMessage::Continue(turn) if !turn.completion => turn.continuation.run.session(),
             OwnerMessage::Dispatch(message) => message.thread.context.session(),
-            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } | OwnerMessage::HostRun(_) => None,
+            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun(_) => None,
         }
     }
 }
@@ -1027,26 +1006,6 @@ pub struct DetachedScope(#[allow(dead_code)] super::viewer_scope::FrameGuard);
 impl DetachedScope {
     pub(super) fn of(frame: super::viewer_scope::FrameGuard) -> Self {
         DetachedScope(frame)
-    }
-}
-
-/// One tick pass of a hosted guest, whoever runs it: the host's pass, its answers to no viewer dropped.
-fn run_guest_tick_pass(handle: &str, host: &Arc<dyn super::guest_hosting::GuestHost>) {
-    if let Err(error) = host.send_tick_pass() {
-        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, guest = %handle, error = %error, "an unwatched guest's tick pass failed");
-    }
-    drop(host.take_host_dispatches());
-}
-
-/// A guest's tick pass counted as queued or running until the guard drops, whether its message ended or panicked.
-struct GuestTickOpen<'a> {
-    guests: &'a orbital_core_base::sync::Mutex<std::collections::HashSet<String>>,
-    handle: &'a str,
-}
-
-impl Drop for GuestTickOpen<'_> {
-    fn drop(&mut self) {
-        self.guests.lock().remove(self.handle);
     }
 }
 
@@ -1441,7 +1400,7 @@ impl OwnerPool {
                 Some((trait_name, at)) => row(trait_name, at),
                 None => row("", &dispatch.viewer),
             },
-            OwnerMessage::DueTick { .. } | OwnerMessage::Continue(_) | OwnerMessage::GuestTickPass { .. } | OwnerMessage::HostRun(_) => ProcessId::Program,
+            OwnerMessage::DueTick { .. } | OwnerMessage::Continue(_) | OwnerMessage::HostRun(_) => ProcessId::Program,
         }
     }
 
@@ -2095,7 +2054,7 @@ impl OwnerPool {
         super::scheduler::note_message();
         let entry = next.recorded(id);
         let point = entry.point();
-        let budgeted = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::GuestTickPass { .. });
+        let budgeted = !matches!(next, OwnerMessage::EndSession { .. });
         let next_is_dispatch = matches!(next, OwnerMessage::Dispatch(_));
         let due = self.due_ticks.of(&next);
         let kind = match &next {
@@ -2110,17 +2069,13 @@ impl OwnerPool {
             OwnerMessage::Pass(pass) => Some(pass.call.clone()),
             _ => None,
         };
-        let guest_pass = match &next {
-            OwnerMessage::GuestTickPass { handle, .. } => Some(Restarted::Guest(handle.clone())),
-            _ => None,
-        };
         let frame = id.is_frame();
-        let dispatches = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::GuestTickPass { .. });
+        let dispatches = !matches!(next, OwnerMessage::EndSession { .. });
         let began = (frame && matches!(next, OwnerMessage::Pass(_) | OwnerMessage::Continue(_))).then(super::scheduler::clock_ns);
         let turn_began = super::scheduler::clock_ns();
         let in_turn = InMailboxTurn::enter(MailboxTurn { pool: self as *const Self as usize, to, kind, process: Some(id.clone()), row_dispatch });
         let acting = kernel.act_as(id.clone());
-        let _message_turn = kernel.message_turn(id.clone());
+        let message_turn = kernel.message_turn(id.clone());
         // A message that panics is dropped, a call's caller answered with the crash, and the mailbox goes on (R3).
         let ran = contained(|| {
             // The rest of a dispatch that was running when its session's end was asked ends whole (owner 2026-12-01); one
@@ -2138,7 +2093,7 @@ impl OwnerPool {
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
             // parks on a call it must wait for (P-058 L1-L5, P5-3, P5-4).
             let turn = budgeted.then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
-            Self::run_message(&kernel, &runner, next, self, id);
+            Self::run_message(&kernel, &message_turn, &runner, next, self, id);
             Some(turn.as_ref().map_or(0, super::scheduler::TurnBudget::spent))
         });
         if let Err(cause) = &ran {
@@ -2150,7 +2105,7 @@ impl OwnerPool {
             if let Some(call) = pass_call.filter(|call| !call.ready()) {
                 kernel.program_turn().fail_driver_pass(&call, super::call::Down::Crashed(format!("store driver pass for ask {} panicked: {cause}", call.key())));
             }
-            let sent_again = due.as_ref().filter(|firing| !firing.part).map(|firing| Restarted::Tick(firing.tick.0.clone(), firing.tick.1.clone())).or(guest_pass);
+            let sent_again = due.as_ref().filter(|firing| !firing.part).map(|firing| Restarted::Tick(firing.tick.0.clone(), firing.tick.1.clone()));
             if let Some(what) = sent_again.filter(|what| self.due_ticks.crashed(what)) {
                 self.give_up(&what, &cause);
             }
@@ -2204,7 +2159,6 @@ impl OwnerPool {
                 };
                 (format!("{trait_name}:{tick}"), waiting.into_iter().map(|message| (message, down.clone())).collect::<Vec<_>>())
             }
-            Restarted::Guest(handle) => (format!("guest {handle}"), Vec::new()),
         };
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, tick = %name, cause, waiters = waiters.len(), "crashed too often: a restarted tick is given up on and is no longer sent");
         for (message, down) in waiters {
@@ -2226,18 +2180,13 @@ impl OwnerPool {
     }
 
     /// Run one message `kernel`'s mailbox handed it.
-    fn run_message(kernel: &Arc<RuntimeKernel>, runner: &Arc<dyn OwnerRunner>, next: OwnerMessage, pool: &OwnerPool, id: &ProcessId) {
+    fn run_message(kernel: &Arc<RuntimeKernel>, in_turn: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, next: OwnerMessage, pool: &OwnerPool, id: &ProcessId) {
         let frame = id.is_frame();
         let next = match next {
             // A store driver's first pass runs on its row kernel, in bounded turns that park on the calls it waits for,
             // apart from the detachment of whoever asked (P-058 L5).
             OwnerMessage::Pass(pass) => {
                 kernel.program_turn().run_driver_pass(*pass, runner);
-                return;
-            }
-            OwnerMessage::GuestTickPass { handle, host } => {
-                let _open = GuestTickOpen { guests: &pool.due_ticks.guests, handle: &handle };
-                run_guest_tick_pass(&handle, &host);
                 return;
             }
             OwnerMessage::HostRun(work) => {
@@ -2250,7 +2199,7 @@ impl OwnerPool {
             OwnerMessage::DueTick { trait_name, tick, waiter, asked_by_host } => {
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
                 match kernel.program_turn().start_due_tick(&trait_name, &tick) {
-                    Ok(progress) => kernel.drive_due_tick(runner, (&trait_name, &event), progress, waiter, asked_by_host),
+                    Ok(progress) => kernel.drive_due_tick(in_turn, runner, (&trait_name, &event), progress, waiter, asked_by_host),
                     Err(error) => {
                         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start");
                         if let Some(waiter) = waiter {
@@ -2267,7 +2216,7 @@ impl OwnerPool {
                 let began = super::scheduler::clock_ns();
                 pool.viewer_dispatches.times.queue.since(message.reply.sent_ns);
                 let super::viewer_dispatch::ViewerMessage { dispatch, thread, reply, .. } = *message;
-                kernel.run_viewer_message(runner, dispatch, thread, reply);
+                kernel.run_viewer_message(in_turn, runner, dispatch, thread, reply);
                 pool.viewer_dispatches.times.run.since(began);
                 return;
             }
@@ -2286,7 +2235,7 @@ impl OwnerPool {
                     return;
                 }
                 drop(turn.session_turn.take());
-                kernel.continue_held(runner, *turn);
+                kernel.continue_held(in_turn, runner, *turn);
                 pool.viewer_dispatches.times.run.since(began);
                 return;
             }
@@ -2313,7 +2262,7 @@ impl OwnerPool {
                     if !frame {
                         drop(turn.session_turn.take());
                     }
-                    kernel.continue_held(runner, *turn);
+                    kernel.continue_held(in_turn, runner, *turn);
                     return;
                 }
                 OwnerMessage::Completion(completion) => {
@@ -2334,7 +2283,7 @@ impl OwnerPool {
                     let started = entered.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
                 }
-                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } | OwnerMessage::HostRun(_) => return,
+                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun(_) => return,
                 OwnerMessage::EndSession { session, ended } => {
                     if !kernel.end_session_now(&session) {
                         kernel.send_end_session_with(&session, ended);
@@ -2345,7 +2294,7 @@ impl OwnerPool {
                 }
             };
             match started {
-                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(runner, (&trait_name, &row, &event), progress),
+                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress),
                 ((trait_name, _, event), Err(error)) => tracing::error!(trait_name, event, error = %error, "an owner could not start a message it was sent"),
             }
         }
@@ -2601,30 +2550,6 @@ impl RuntimeKernel {
         pool.due_ticks.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, tick, bound = MAILBOX_BOUND, "the program's mailbox is full: a due tick is dropped");
         DueTickSent::Refused
-    }
-
-    /// Send one tick pass of the unwatched hosted guest `handle` to the program's mailbox as a message of its own. A pass
-    /// whose guest's last one is still queued or running is not sent again, and one a full mailbox refuses is dropped,
-    /// logged and counted; neither waits. A kernel no host serves is served here first ([`Self::serve_here`]), so its pass
-    /// is the same message in its Program mailbox, run by the calling-thread scheduler: the guest always ticks.
-    pub fn send_guest_tick_pass(self: &Arc<Self>, handle: &str, host: &Arc<dyn super::guest_hosting::GuestHost>) -> GuestTickSent {
-        self.serve_here();
-        let pool = self.owner_pool();
-        if pool.due_ticks.is_given_up(&Restarted::Guest(handle.to_string())) {
-            return GuestTickSent::GivenUp;
-        }
-        if !pool.due_ticks.guests.lock().insert(handle.to_string()) {
-            pool.due_ticks.coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return GuestTickSent::Coalesced;
-        }
-        if pool.send(None, OwnerMessage::GuestTickPass { handle: handle.to_string(), host: Arc::clone(host) }) {
-            pool.drain_here_until(|| !pool.due_ticks.guests.lock().contains(handle));
-            return GuestTickSent::Sent;
-        }
-        pool.due_ticks.guests.lock().remove(handle);
-        pool.due_ticks.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, guest = %handle, bound = MAILBOX_BOUND, "the program's mailbox is full: a guest's tick pass is dropped");
-        GuestTickSent::Refused
     }
 
     /// Whether a due tick sent to the program's mailbox has not ended yet.

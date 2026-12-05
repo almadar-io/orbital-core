@@ -131,6 +131,20 @@ pub enum ContractQuery {
         rows: Vec<Value>,
         viewer: serde_json::Value,
     },
+    /// The answer a dispatch of `request` to `orbital` is owed by a kernel that holds no such orbital (a host with no
+    /// program, or mid-swap): the response `open_request` refuses it with. An orbital the kernel holds is no question
+    /// for this query; dispatch it.
+    #[serde(rename_all = "camelCase")]
+    DispatchRefusal {
+        orbital: String,
+        request: crate::effects::response::EventRequest,
+        #[serde(default)]
+        input: bool,
+        #[serde(default)]
+        wire: bool,
+        #[serde(default)]
+        client: Option<bool>,
+    },
 }
 
 /// The emitter a listen hears, its orbital resolved: the declared one, else the listening trait's own.
@@ -285,6 +299,17 @@ impl RuntimeKernel {
                     ..Default::default()
                 };
                 json(&serde_json::json!({ "admitted": admitted }))
+            }
+            ContractQuery::DispatchRefusal { orbital, request, input, wire, client } => {
+                if self.get_orbital(&orbital).is_some() {
+                    return Err(format!("dispatchRefusal: orbital {orbital} is registered"));
+                }
+                let caller = super::request::RequestCaller { wire, input, client };
+                match self.program_turn().open_request(&orbital, &request, caller) {
+                    Ok(super::request::Opened::Answered(answer)) => json(&answer),
+                    Ok(super::request::Opened::Run(_)) => Err(format!("dispatchRefusal: {orbital} opened to run")),
+                    Err(failure) => json(&crate::effects::response::EventResponse::error(failure.message)),
+                }
             }
             ContractQuery::FindInputByAddress { address, caller } => {
                 let found = self.registered_programs().iter().find_map(|schema| {
@@ -618,6 +643,16 @@ mod tests {
         .unwrap();
         kernel.register_schema(schema).unwrap();
         kernel
+    }
+
+    #[test]
+    fn a_dispatch_to_an_orbital_the_kernel_does_not_hold_is_answered_with_the_kernels_404() {
+        let answer = contract_query_without_program(
+            from_json_value(&json!({ "kind": "dispatchRefusal", "orbital": "Gone", "request": { "event": "INIT" } })).expect("query"),
+        )
+        .expect("answer");
+        assert_eq!(answer["success"], json!(false));
+        assert_eq!(answer["error"], json!("Orbital not found: Gone"));
     }
 
     fn ask(k: &RuntimeKernel, query: serde_json::Value) -> serde_json::Value {

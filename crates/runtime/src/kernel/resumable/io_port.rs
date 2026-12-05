@@ -105,12 +105,11 @@ pub struct AnswerNow<'a> {
     slot: NowSlot,
 }
 
-/// The call facts an ask is stamped with: its step's, else, outside any step, its run's ([`IoPort::view_in`]), else (until
-/// every view carries its run) the asking thread's on a kernel's port, else the port's own.
+/// The call facts an ask is stamped with: its step's, else, outside any step, its run's ([`IoPort::view_in`]), else the
+/// port's own.
 pub(super) enum ScratchRef<'a> {
     Step(&'a Scratch),
     Run(&'a Arc<crate::kernel::run_scratch::RunScratch>),
-    Thread(Arc<crate::kernel::run_scratch::RunScratch>),
 }
 
 impl std::ops::Deref for ScratchRef<'_> {
@@ -119,18 +118,15 @@ impl std::ops::Deref for ScratchRef<'_> {
         match self {
             ScratchRef::Step(scratch) => scratch,
             ScratchRef::Run(run) => &run.outside,
-            ScratchRef::Thread(run) => &run.outside,
         }
     }
 }
 
 /// Where a port keeps its installed answerer: on the scratch of the run that drives, so a drive's answerer answers only the
-/// asks of its own run; until every view carries its run, per thread for a kernel's port (P-058 W14); on the port itself
-/// for a port with no turn, outside any kernel.
+/// asks of its own run; on the port itself for a port with no run, outside any kernel.
 enum NowSlot {
     Port,
     Run(Arc<crate::kernel::run_scratch::RunScratch>),
-    Thread(Arc<crate::kernel::run_scratch::RunScratch>),
 }
 
 /// Whether answering `request` cannot start a dispatch on a kernel: rows, `os`, the clock, randomness, secrets and plain
@@ -211,7 +207,18 @@ impl IoPort {
 
     /// This port seen from the step `step` names (`None`: from outside any step). A step's asks go through the view of it.
     pub(crate) fn view(&self, step: Option<StepHandle>) -> IoPort {
-        IoPort { shared: Arc::clone(&self.shared), step, run: None }
+        let run = step.as_ref().and_then(|step| self.run_of(step));
+        IoPort { shared: Arc::clone(&self.shared), step, run }
+    }
+
+    /// The run a step's asks belong to: the run its asker names, else, on a kernel's port, the run this thread steps.
+    #[cfg_attr(not(feature = "std"), allow(unused_variables))]
+    fn run_of(&self, step: &StepHandle) -> Option<Arc<crate::kernel::run_scratch::RunScratch>> {
+        #[cfg(feature = "std")]
+        if let Some(context) = step.asker().context() {
+            return Some(Arc::clone(context.run_scratch()));
+        }
+        self.call_scope.as_ref().map(|scope| scope.scratches.current())
     }
 
     /// [`Self::view`] for a turn: the asks made outside a step, and the answerer, are the scratch of the run `run`.
@@ -226,11 +233,10 @@ impl IoPort {
 
     /// The call facts of the step this view asks for, or of an ask outside any step.
     pub(super) fn scratch(&self) -> ScratchRef<'_> {
-        match (&self.step, &self.run, &self.call_scope) {
-            (Some(step), _, _) => ScratchRef::Step(&step.0.scratch),
-            (None, Some(run), _) => ScratchRef::Run(run),
-            (None, None, Some(scope)) => ScratchRef::Thread(scope.scratches.entry()),
-            (None, None, None) => ScratchRef::Step(&self.shared.outside),
+        match (&self.step, &self.run) {
+            (Some(step), _) => ScratchRef::Step(&step.0.scratch),
+            (None, Some(run)) => ScratchRef::Run(run),
+            (None, None) => ScratchRef::Step(&self.shared.outside),
         }
     }
 
@@ -712,13 +718,8 @@ impl IoPort {
         self.install_now(NowSlot::Run(run), NowCall::Host(answer))
     }
 
-    /// Install the kernel's own answerer ([`Self::answer_here`]) for the steps this port's views run, until the guard
-    /// drops. Every answer passes the row check of `checks`, as a resumed reply does.
-    pub(crate) fn answer_kernel(&self, checks: KernelRowChecks) -> AnswerNow<'_> {
-        self.install_now(self.now_slot(), NowCall::Kernel(checks))
-    }
-
-    /// [`Self::answer_kernel`] on the scratch of `run`.
+    /// Install the kernel's own answerer ([`Self::answer_here`]) on the scratch of `run`, until the guard drops. Every
+    /// answer passes the row check of `checks`, as a resumed reply does.
     pub(crate) fn answer_kernel_in(&self, run: Arc<crate::kernel::run_scratch::RunScratch>, checks: KernelRowChecks) -> AnswerNow<'_> {
         self.install_now(NowSlot::Run(run), NowCall::Kernel(checks))
     }
@@ -729,17 +730,16 @@ impl IoPort {
     }
 
     fn now_slot(&self) -> NowSlot {
-        match (&self.run, &self.call_scope) {
-            (Some(run), _) => NowSlot::Run(Arc::clone(run)),
-            (None, Some(scope)) => NowSlot::Thread(scope.scratches.entry()),
-            (None, None) => NowSlot::Port,
+        match &self.run {
+            Some(run) => NowSlot::Run(Arc::clone(run)),
+            None => NowSlot::Port,
         }
     }
 
     fn with_now<R>(&self, slot: &NowSlot, f: impl FnOnce(&mut Option<NowCall>) -> R) -> R {
         match slot {
             NowSlot::Port => f(&mut self.now.lock()),
-            NowSlot::Run(scratch) | NowSlot::Thread(scratch) => f(&mut scratch.answerer.lock()),
+            NowSlot::Run(scratch) => f(&mut scratch.answerer.lock()),
         }
     }
 

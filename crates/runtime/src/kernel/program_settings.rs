@@ -32,6 +32,8 @@ pub(crate) struct ProgramSettings {
     /// Whether the client's host holds a credential ([`RuntimeKernel::set_host_credential`]); `None` until it says.
     pub(super) host_credential: RwLock<Option<super::page_circuit::HostCredential>>,
     pub(super) dispatch_observer: RwLock<Option<Arc<crate::dispatch_trace::DispatchObserver>>>,
+    /// Where this kernel's due-tick outcomes go when no waiter hears them (a guest's, set at open).
+    pub(super) due_sink: RwLock<Option<super::guests::DueSink>>,
     /// Every kernel's effect executor lists its client host asks for the opener's viewer when this is set (a guest).
     pub(super) asks_viewer: Arc<AtomicBool>,
     /// The trace and event streams the client host holds, by key: a `cancel-call` from any kernel of the program ends one.

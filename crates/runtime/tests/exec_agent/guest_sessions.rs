@@ -1861,16 +1861,51 @@ fn control_a_guest_answer_with_no_sealed_field_is_unchanged() {
     assert_eq!(guest_emit(&after, "PLAIN_DONE"), json!({ "note": "plain" }), "{after}");
 }
 
-// G-CROSS-708 (owner 2026-11-19): a hosted split guest is ticked by its host while no viewer streams it, so a guest a hook
-// drives finishes its timers; a viewer's stream ticks it as before, and a closed guest is ticked no more.
+// G-CROSS-708 (owner 2026-11-19), P-058 W19b: a hosted split guest's kernel keeps its own clock and hands each due tick to
+// its host, so a guest a hook drives finishes its timers whether or not a viewer streams it; a viewer's stream paints what
+// they moved and runs none itself, and a closed guest's clock stops.
 mod host_ticks_unwatched_guests {
     use super::*;
     use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Default)]
+    struct Counts {
+        passes: AtomicUsize,
+        dues: AtomicUsize,
+    }
+
     struct CountingHost {
         kernel: Arc<RuntimeKernel>,
-        ticks: Arc<AtomicUsize>,
+        counts: Arc<Counts>,
+    }
+
+    fn until(what: &str, ready: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "never reached: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn ticking_guest() -> serde_json::Value {
+        json!({
+            "name": "Beating",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Work",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
+                "traits": [{ "name": "Beat", "linkedEntity": "Job",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                    "ticks": [{ "name": "beat", "interval": 20, "runsInBackground": true, "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] }] }],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Beat" }] }]
+            }]
+        })
+    }
+
+    fn open_ticking(kernel: &RuntimeKernel) -> String {
+        kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": ticking_guest() })).unwrap()).unwrap();
+        entity(kernel)["guest"].as_str().unwrap().to_string()
     }
 
     impl GuestHost for CountingHost {
@@ -1899,8 +1934,14 @@ mod host_ticks_unwatched_guests {
             Ok(Value::Null)
         }
         fn tick_pass(&self) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
-            self.ticks.fetch_add(1, Ordering::SeqCst);
+            self.counts.passes.fetch_add(1, Ordering::SeqCst);
             Ok(Default::default())
+        }
+        fn due(&self, due: Vec<(String, String)>) {
+            self.counts.dues.fetch_add(1, Ordering::SeqCst);
+            for (trait_name, tick) in due {
+                self.kernel.send_due_tick(&trait_name, &tick);
+            }
         }
     }
 
@@ -1912,7 +1953,7 @@ mod host_ticks_unwatched_guests {
         }
     }
 
-    fn hosted_opener(ticks: &Arc<AtomicUsize>) -> Arc<RuntimeKernel> {
+    fn hosted_opener(counts: &Arc<Counts>) -> Arc<RuntimeKernel> {
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -1920,43 +1961,46 @@ mod host_ticks_unwatched_guests {
             { "from": "idle", "to": "idle", "event": "SHUT", "effects": [["program/close", "@entity.guest", { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]] }
         ]));
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
-        kernel.set_guest_hosting(Arc::new(CountingHosting(Arc::new(CountingHost { kernel: guest_kernel, ticks: Arc::clone(ticks) }))));
+        kernel.set_guest_hosting(Arc::new(CountingHosting(Arc::new(CountingHost { kernel: guest_kernel, counts: Arc::clone(counts) }))));
         kernel
     }
 
     #[test]
-    fn an_unwatched_split_guest_is_ticked_by_its_host() {
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let kernel = hosted_opener(&ticks);
-        let after = run(&kernel, "GO");
-        assert!(after["guest"].as_str().is_some_and(|g| g.starts_with("guest-")), "{after}");
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        assert!(ticks.load(Ordering::SeqCst) >= 3, "no viewer streams the guest, so its host ticks it: {}", ticks.load(Ordering::SeqCst));
+    fn an_unwatched_split_guest_is_ticked_by_its_kernels_own_clock() {
+        let counts = Arc::new(Counts::default());
+        let kernel = hosted_opener(&counts);
+        let handle = open_ticking(&kernel);
+        assert!(handle.starts_with("guest-"), "{handle}");
+        until("no viewer streams the guest, so its own clock hands its host the due ticks", || counts.dues.load(Ordering::SeqCst) >= 3);
+        assert_eq!(counts.passes.load(Ordering::SeqCst), 0, "the clock needs no viewer's pass");
     }
 
     #[test]
-    fn control_a_watched_guest_is_ticked_only_by_its_viewer() {
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let kernel = hosted_opener(&ticks);
-        let handle = run(&kernel, "GO")["guest"].as_str().unwrap().to_string();
-        let before = ticks.load(Ordering::SeqCst);
-        for _ in 0..30 {
+    fn control_a_watched_guest_still_runs_its_ticks_in_its_kernel_and_its_viewer_runs_none() {
+        let counts = Arc::new(Counts::default());
+        let kernel = hosted_opener(&counts);
+        let handle = open_ticking(&kernel);
+        let polls = std::cell::Cell::new(0);
+        until("the clock handed its host due ticks while a viewer polled", || {
             kernel.program_turn().guest_tick_pass(&handle).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(ticks.load(Ordering::SeqCst) - before, 30, "while a viewer polls, the host leaves the ticking to it");
+            polls.set(polls.get() + 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            counts.dues.load(Ordering::SeqCst) >= 3
+        });
+        assert_eq!(counts.passes.load(Ordering::SeqCst), polls.get(), "each poll is one host pass, and the pass fires no tick");
     }
 
     #[test]
     fn edge_a_closed_guest_is_ticked_no_more() {
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let kernel = hosted_opener(&ticks);
-        run(&kernel, "GO");
+        let counts = Arc::new(Counts::default());
+        let kernel = hosted_opener(&counts);
+        open_ticking(&kernel);
+        until("the guest ticked", || counts.dues.load(Ordering::SeqCst) >= 1);
         run(&kernel, "SHUT");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let closed = ticks.load(Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        assert_eq!(ticks.load(Ordering::SeqCst), closed, "a closed guest's ticker stopped");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let closed = counts.dues.load(Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(counts.dues.load(Ordering::SeqCst), closed, "a closed guest's clock stopped");
     }
 }
 
