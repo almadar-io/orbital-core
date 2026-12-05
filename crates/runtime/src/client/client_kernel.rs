@@ -392,8 +392,9 @@ impl ClientKernel {
 
     /// A client kernel whose host answers its posts through a [`ClientPort`]: it is told the program, and every leg
     /// waits for the host's register answer.
-    fn ported(schema: OrbitalSchema, client_id: String) -> Result<Self, crate::kernel::EntryError> {
-        let mut kernel = Self::named(schema.clone(), None, client_id, Some(Arc::new(crate::HostReadLazy)))?;
+    fn ported(schema: OrbitalSchema, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
+        let lazy = lazy.unwrap_or_else(|| Arc::new(crate::HostReadLazy));
+        let mut kernel = Self::named(schema.clone(), None, client_id, Some(lazy))?;
         kernel.program = Some(schema);
         kernel.ported = true;
         Ok(kernel)
@@ -1386,7 +1387,9 @@ fn server_own(
 mod jobs;
 mod legs;
 mod port;
+mod port_driver;
 
+pub use port_driver::{PortDriver, PortWork};
 pub use port::{ClientIn, ClientOut, ClientPort, Crumb, FailedCause, FeedFolded, HistoryStep, LazyAnswer, LegAnswer, MountedSeed, NavItem, TrailEntry};
 
 #[cfg(test)]

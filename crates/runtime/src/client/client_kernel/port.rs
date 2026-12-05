@@ -531,6 +531,8 @@ impl Default for FeedState {
 enum Posted {
     In(ClientIn),
     Read { ask: u64, answer: Result<EventResponse, BridgeError> },
+    /// A typed host's answer to [`ClientOut::Register`]: the topology its bridge read, or why it could not.
+    Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
     /// The session's locale changed under the open page: it enters again (EXEC-SEED-9).
     Reenter,
 }
@@ -593,7 +595,13 @@ pub struct ClientPort {
 impl ClientPort {
     /// A port over a fresh client kernel for `schema`, whose session the host names `client_id`.
     pub fn new(schema: OrbitalSchema, client_id: impl Into<String>) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { kernel: ClientKernel::ported(schema, client_id.into())?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
+        Self::reading_lazy(schema, client_id, None)
+    }
+
+    /// A port whose kernel reads the program's lazy files through `lazy` where it stands (a native host's files); with
+    /// none, each one is asked of the host ([`ClientOut::ReadLazy`]).
+    pub fn reading_lazy(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
+        Ok(Self { kernel: ClientKernel::ported(schema, client_id.into(), lazy)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
     }
 
     /// The kernel behind the port, for the direct reads (state, circuits, theme).
@@ -610,6 +618,12 @@ impl ClientPort {
     /// (EXEC-DIST-16b), where [`ClientIn::Answer`] carries the text for the port to read.
     pub fn post_read_answer(&self, ask: u64, answer: Result<EventResponse, BridgeError>) -> u64 {
         self.enqueue_input(Posted::Read { ask, answer })
+    }
+
+    /// Answer [`ClientOut::Register`] from a host whose bridge registers the program itself and reads the topology (a
+    /// native host); a web host answers with [`ClientIn::Registered`] and the kernel reads the reply.
+    pub fn post_registered(&self, topology: Result<crate::client::bridge::HostTopology, BridgeError>) -> u64 {
+        self.enqueue_input(Posted::Registered(topology))
     }
 
     fn enqueue_input(&self, input: Posted) -> u64 {
@@ -748,6 +762,21 @@ impl ClientPort {
         }
         let (orbital, file) = files.remove(0);
         self.read_lazy(input, orbital, file, files, None);
+    }
+
+    /// The host's register answer, read: the kernel learns the topology and the posts that waited go out; a refusal is
+    /// asked again on the next run.
+    fn registered_with(&self, input: u64, declared: Result<crate::client::bridge::HostTopology, BridgeError>) {
+        match declared {
+            Ok(topology) => {
+                self.kernel.registered(topology);
+                self.declared(Some(topology));
+            }
+            Err(e) => {
+                self.state.lock().asked = false;
+                self.out(ClientOut::failed_by(input, None, &e));
+            }
+        }
     }
 
     /// The host read a lazy file: load its program and continue the navigation that waited on it.
@@ -991,6 +1020,7 @@ impl ClientPort {
         let message = match message {
             Posted::In(message) => message,
             Posted::Read { ask, answer } => return self.answered(input, ask, answer),
+            Posted::Registered(declared) => return self.registered_with(input, declared),
             Posted::Reenter => {
                 let current = self.state.lock().pages.current.take();
                 return match current {
@@ -1015,16 +1045,7 @@ impl ClientPort {
                         return;
                     }
                 };
-                match declared {
-                    Ok(topology) => {
-                        self.kernel.registered(topology);
-                        self.declared(Some(topology));
-                    }
-                    Err(e) => {
-                        self.state.lock().asked = false;
-                        self.out(ClientOut::failed_by(input, None, &e));
-                    }
-                }
+                self.registered_with(input, declared);
             }
             ClientIn::Dispatch { trait_name, entity_id, event, payload } => {
                 self.dispatch(input, &trait_name, entity_id.as_deref(), &event, payload.unwrap_or(Value::Null));

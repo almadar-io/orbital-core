@@ -3763,3 +3763,48 @@ fn a_ported_prefetch_reads_a_lazy_page_once_and_the_navigation_reads_nothing_and
     assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "{outs:?}");
     assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
 }
+
+struct RegisterCountingBridge {
+    registers: Mutex<u32>,
+}
+impl ServerBridge for RegisterCountingBridge {
+    fn register(&self, _schema: &OrbitalSchema) -> Result<crate::client::bridge::HostTopology, BridgeError> {
+        *self.registers.lock() += 1;
+        Ok(crate::client::bridge::HostTopology::CarriesCircuitState)
+    }
+    fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        Ok(EventResponse { success: true, ..Default::default() })
+    }
+}
+
+/// P-058 W19b-5: a native host drives the port through [`PortDriver`]: the program registers on the host's bridge once,
+/// however many pages open, and the host paints the pages the port opens from its outs; control: a driver with no bridge
+/// registers nowhere and opens the same pages.
+#[test]
+fn a_driven_port_registers_on_its_bridge_once_and_control_a_driver_with_no_bridge_opens_the_pages_alone() {
+    let bridge = Arc::new(RegisterCountingBridge { registers: Mutex::new(0) });
+    let driver = PortDriver::new(routed_program(), "driver-test", Some(bridge.clone() as Arc<dyn ServerBridge>), None).unwrap();
+    let opened = |driver: &PortDriver| {
+        driver.post(navigate("/notes"));
+        driver.post(navigate("/notes/42"));
+        let outs = driver.run_blocking(0);
+        assert_eq!(seeds_mounted(&outs), ["ListTrait", "DetailTrait"], "{outs:?}");
+        pages_opened(&outs).into_iter().map(|(page, ..)| page).collect::<Vec<_>>()
+    };
+    let pages = [Some("ListPage".to_string()), Some("DetailPage".to_string())];
+    assert_eq!(opened(&driver), pages);
+    assert_eq!(*bridge.registers.lock(), 1);
+    assert_eq!(opened(&PortDriver::new(routed_program(), "driver-test", None, None).unwrap()), pages);
+}
+
+/// Edge: a driven host with no lazy source fails a navigation to a lazy page by name and opens nothing.
+#[test]
+fn edge_a_driven_port_with_no_lazy_source_fails_a_lazy_page_by_name() {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly" }] }]);
+    let driver = PortDriver::new(from_json_value(&program).unwrap(), "driver-test", None, None).unwrap();
+    driver.post(navigate("/late"));
+    let outs = driver.run_blocking(0);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("lazy/Late.orb"))), "{outs:?}");
+    assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+}
