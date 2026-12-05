@@ -34,7 +34,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::bridge::{seed_into, ByTopology, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge};
+use crate::client::bridge::{seed_into, seed_trait_into, ByTopology, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use crate::embed::wire::{MountLegWire, RoutedLeg};
@@ -452,6 +452,21 @@ impl ClientKernel {
         }
     }
 
+    /// The rows of `entity_type` this client's kernel holds; `None` for an entity a server holds, whose rows only reach
+    /// the client in a response.
+    pub fn held_rows(&self, entity_type: &str) -> Option<Vec<Value>> {
+        if self.server_hosted.contains(entity_type) {
+            return None;
+        }
+        match crate::entity_source::EntitySource::list(self.embedded.entities().as_ref(), entity_type) {
+            Ok(rows) => Some(rows.into_iter().map(|row| (*row).clone()).collect()),
+            Err(error) => {
+                tracing::warn!(target: "almadar::client", entity = %entity_type, %error, "the client kernel's rows were not read");
+                None
+            }
+        }
+    }
+
     pub fn seed(&self, entity_type: &str, rows: Vec<Value>) -> Result<(), String> {
         seed_into(
             self.embedded.kernel(),
@@ -459,6 +474,17 @@ impl ClientKernel {
             entity_type,
             &rows,
         )
+    }
+
+    /// Hold `trait_name` in `from` with `entity` written over its row on this client's kernel (the shared
+    /// [`seed_trait_into`] body of `KernelBridge::seed_trait`).
+    pub fn seed_trait(
+        &self,
+        trait_name: &str,
+        from: &str,
+        entity: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<(), String> {
+        seed_trait_into(self.embedded.kernel(), trait_name, from, entity)
     }
 
     /// Set the client's tracked light/dark toggle for every subsequent

@@ -106,7 +106,7 @@ impl RuntimeKernel {
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
         let mut run = turn.run_of(Vec::new());
-        run.context = context.as_run(true, identity);
+        run.context = Box::new(context.as_run(true, identity));
         run.locale = context.locale().cloned();
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
         run.seed = Some(SeedRun {
@@ -990,7 +990,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn begin_sent(&self, sent: super::owners::SentUnit, run: &mut DispatchRun) -> SeedRun {
         let super::owners::SentUnit { item, at: _, visited, steps, memory, context } = sent;
         let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
-        run.context = context.as_run(false, identity);
+        run.context = Box::new(context.as_run(false, identity));
         run.locale = context.locale().cloned();
         SeedRun {
             now: context.now(),

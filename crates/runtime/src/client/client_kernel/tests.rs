@@ -3435,6 +3435,58 @@ fn a_ported_start_opens_the_programs_first_page() {
     assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
 }
 
+fn two_orbital_port() -> ClientPort {
+    let shows = |title: &str| {
+        serde_json::json!([
+            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": title }]] }
+        ])
+    };
+    let client_trait = |name: &str| {
+        serde_json::json!({ "name": name, "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows(name) } })
+    };
+    let entity = |name: &str| serde_json::json!({ "name": name, "fields": [{ "name": "id", "type": "string" }] });
+    let program = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [
+            {
+                "name": "Main", "entity": entity("Note"), "traits": [client_trait("MainTrait")],
+                "pages": [{ "name": "ListPage", "path": "/notes", "traits": [{ "ref": "MainTrait" }] }]
+            },
+            {
+                "name": "Other", "entity": entity("Thing"), "traits": [client_trait("OtherTrait")],
+                "pages": [
+                    { "name": "OtherFirst", "path": "/other-a", "traits": [{ "ref": "OtherTrait" }] },
+                    { "name": "OtherInitial", "path": "/other-b", "isInitial": true, "traits": [{ "ref": "OtherTrait" }] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    let port = ClientPort::new(program, "orbital-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+/// An orbital opens on its own first page by the rule `Start` uses for the program; an unknown orbital fails the input.
+#[test]
+fn a_ported_open_orbital_opens_that_orbitals_initial_page_else_its_first() {
+    let port = two_orbital_port();
+    port.post(ClientIn::OpenOrbital { orbital: "Other".into() });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("OtherInitial".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "the first page opened replaces the host's entry: {outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["OtherTrait"], "{outs:?}");
+    port.post(ClientIn::OpenOrbital { orbital: "Main".into() });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).into_iter().map(|(page, step, _)| (page, step)).collect::<Vec<_>>(), [(Some("ListPage".to_string()), HistoryStep::Push)], "a later orbital pushes: {outs:?}");
+    let input = port.post(ClientIn::OpenOrbital { orbital: "Nope".into() });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && outs.iter().any(|o| matches!(o, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+}
+
 /// A changed viewer enters the open page again as a new mount, keeping the address; control: with no page open it
 /// opens nothing.
 #[test]

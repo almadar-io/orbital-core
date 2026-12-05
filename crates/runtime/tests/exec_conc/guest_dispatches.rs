@@ -4,7 +4,7 @@
 //! is, counted, since the opener's turn would wait holding what the call back needs.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
-use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -18,11 +18,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const BOUND: Duration = Duration::from_secs(30);
-
-fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
-    let tables = value_to_json(&kernel.tables_fact());
-    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64
-}
 
 /// The guest's `boot` singleton `Sender` sends `TOUCH` to the keyed row `Line` its payload names; a row touched again goes
 /// on to `again`.
@@ -102,16 +97,6 @@ fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
     keys.iter().map(|key| steps(&kernel.program_turn().dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
 }
 
-const LOCK_PATH: [&str; 5] = ["lockPathForeignProgramHost", "lockPathForeignHeldLane", "lockPathHostEntries", "lockPathForeignSteps", "lockPathHeldLaneFallbacks"];
-
-fn lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
-    LOCK_PATH.iter().map(|name| table(kernel, name)).collect()
-}
-
-fn deltas(kernel: &RuntimeKernel, before: &[u64]) -> Vec<(&'static str, u64)> {
-    LOCK_PATH.iter().zip(lock_path(kernel).iter().zip(before)).map(|(name, (now, was))| (*name, now - was)).collect()
-}
-
 // P-058: a guest's unkeyed dispatch begun in a turn of its opener's program mailbox, on a scheduler thread that holds
 // only the opener's owners. It is the guest's program mailbox's message: its crossing into a keyed row is a call, no
 // thread steps the guest's state in place, and two in sequence end as on a kernel with no owners.
@@ -119,7 +104,6 @@ fn deltas(kernel: &RuntimeKernel, before: &[u64]) -> Vec<(&'static str, u64)> {
 fn a_guest_dispatch_from_its_openers_owner_turn_is_a_message_to_the_guests_mailbox() {
     let (opener, _opener_sink, _opener_handles) = served(guest_program());
     let (guest, _sink, _handles) = served(guest_program());
-    let before = lock_path(&guest);
     let ran: Vec<Vec<(String, String, String)>> = ["o1", "o1"]
         .iter()
         .map(|key| match touch_from_an_openers_turn(&opener, &guest, key, false) {
@@ -127,7 +111,6 @@ fn a_guest_dispatch_from_its_openers_owner_turn_is_a_message_to_the_guests_mailb
             FromOpener::RunHere => panic!("a guest's dispatch from its opener's turn was answered back to run in place"),
         })
         .collect();
-    assert_eq!(deltas(&guest, &before), LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "the opener's thread entered the guest's owners or stepped one in place");
     assert_eq!(guest.program_turn().get_state("Line", Some("o1")).map(|s| s.current_state).unwrap_or_default(), "again");
     assert_eq!(ran, unserved(&["o1", "o1"]), "the guest's messages differ from the same dispatches in place");
 }

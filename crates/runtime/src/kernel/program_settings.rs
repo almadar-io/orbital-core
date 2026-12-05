@@ -10,8 +10,6 @@ use orbital_core_base::sync::{Mutex, RwLock};
 /// The program's settings: shared by design, one value for every kernel of the program.
 #[derive(Default)]
 pub(crate) struct ProgramSettings {
-    /// The host runs an emit's listeners whenever it marks the emit `dispatched`, so a fold runs only the client-only ones.
-    pub(super) host_fans_out: AtomicBool,
     /// Record each step's `@entity` after its effects (`DeliveryEntry::entity_after`); off unless a verifier asks.
     pub(super) record_entity_after: AtomicBool,
     /// Carry each executed hop's effects on the answer's `transitions`; off unless a verifier or debugger asks (P-049).

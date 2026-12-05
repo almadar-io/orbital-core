@@ -232,7 +232,7 @@ pub(crate) struct DispatchRun {
     span: tracing::Span,
     /// Who the run steps for, fixed when it starts (the thread that drives it later decides nothing). Boxed: the layout
     /// pins hold the run's size.
-    context: viewer_scope::RunContext,
+    context: Box<viewer_scope::RunContext>,
 }
 
 impl DispatchRun {

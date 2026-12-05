@@ -576,7 +576,9 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // 984: +8, the continuation's boxed socket leg (a TLS operation is a call to its connection, P-058 Phase 4).
     // 968: -16, the continuation holds no kernel lane (an `Option<LaneHold>`; the lane is gone, S9, owner 2026-12-02) and
     // marks a yield with one bool beside `asks_open`; not yet re-measured.
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 968, "Progress");
+    // 984: measured 2026-12-05 (G-ORBITAL-CORE-332). The -16 above was never measured; W19b had grown it to 1408 by
+    // holding the run context inline (re-boxed) and two 112-byte process holds inline (now boxed: most parks hold none).
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 984, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
     assert_eq!(size_of::<ResolveProgress>(), 384, "ResolveProgress");

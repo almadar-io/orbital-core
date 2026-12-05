@@ -1314,24 +1314,6 @@ pub(crate) struct TurnStats {
     pub(crate) held_ns: u64,
 }
 
-/// The lock path keys of the foreign steps, of the old lane's wait, of the host entries and of the held-lane fallbacks, each
-/// now 0: no turn steps another process's state in place, and there is no lane to wait for or to hold.
-const RETIRED_LOCK_PATH_KEYS: [&str; 13] = [
-    "lockPathLaneWaits",
-    "lockPathHostEntries",
-    "lockPathHeldLaneFallbacks",
-    "lockPathForeignSteps",
-    "lockPathForeignChild",
-    "lockPathForeignCompletionRow",
-    "lockPathForeignFrameProgram",
-    "lockPathForeignFrameRow",
-    "lockPathForeignProgramTick",
-    "lockPathForeignProgramHost",
-    "lockPathForeignRowKernel",
-    "lockPathForeignNested",
-    "lockPathForeignHeldLane",
-];
-
 /// How many schedulers run sessions, and as many again rows: one per core the program kernel does not already hold, at
 /// least one.
 fn scheduler_count() -> usize {
@@ -3042,12 +3024,6 @@ impl RuntimeKernel {
         self.parks_here()
     }
 
-    /// The keys of the foreign steps a kernel once took in place, kept so a report that reads them reads 0 (EXEC-CONC-11:
-    /// a crossing is a message).
-    pub(crate) fn lock_path_reason_tables(&self) -> Vec<(&'static str, usize)> {
-        RETIRED_LOCK_PATH_KEYS.iter().map(|key| (*key, 0)).collect()
-    }
-
     /// The program's mailbox, when a parked turn holds it now (P-058 L1).
     pub(crate) fn owner_hold_count(&self) -> usize {
         usize::from(self.owners.program_held())
@@ -4508,7 +4484,7 @@ mod store_ask_frame_tests {
     }
 
     // S9 (owner 2026-12-02): a kernel is no unit of exclusion. A step on one thread leaves another thread's entry on the
-    // same kernel admitted, and the retired lock path keys read 0.
+    // same kernel admitted.
     #[test]
     fn a_step_on_one_thread_leaves_another_threads_entry_on_the_kernel_admitted() {
         let kernel = keyed_rows();
@@ -4519,9 +4495,6 @@ mod store_ask_frame_tests {
             let _on = other.act_as_site("Line", "k1");
             other.admit_entry().is_ok()
         }).join().unwrap(), "a step on another thread refused an entry");
-        for key in ["lockPathLaneWaits", "lockPathHostEntries", "lockPathHeldLaneFallbacks"] {
-            assert!(kernel.lock_path_reason_tables().contains(&(key, 0)), "the retired key {key} no longer reads 0");
-        }
     }
 
     // P-058 slice 1, now by the process: a message for a process whose own message is parked stays in its mailbox, the

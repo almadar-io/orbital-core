@@ -3,7 +3,7 @@
 //! row or holds the program's turn. The caller waits on the reply; a kernel no host serves owners for runs it in place.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
-use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -16,11 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const BOUND: Duration = Duration::from_secs(30);
-
-fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
-    let tables = value_to_json(&kernel.tables_fact());
-    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64
-}
 
 /// The program's `boot` singleton `Sender` sends `TOUCH` to the keyed row `Line` its payload names; a row touched again
 /// goes on to `again`.
@@ -98,12 +93,6 @@ fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
     keys.iter().map(|key| steps(&kernel.program_turn().dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": key })).unwrap()).unwrap())).collect()
 }
 
-const LOCK_PATH: [&str; 5] = ["lockPathForeignProgramHost", "lockPathForeignHeldLane", "lockPathHostEntries", "lockPathForeignSteps", "lockPathHeldLaneFallbacks"];
-
-fn lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
-    LOCK_PATH.iter().map(|name| table(kernel, name)).collect()
-}
-
 // P-058 L8, the box's shape: a host's thread begins a program-session dispatch on the `boot` singleton `Sender`, whose
 // step sends `TOUCH` per key to a keyed row a row kernel owns. It is sent to the program's mailbox; the program's turn
 // steps on the store seam and calls the row's kernel, parking on the call; no host's thread steps an owner's state and
@@ -113,12 +102,9 @@ fn lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
 fn a_host_threads_program_dispatch_reaching_a_keyed_row_is_a_program_message_whose_crossing_is_a_call() {
     let (kernel, _sink, _handles) = served();
     let _ = kernel.start_owners();
-    let before = lock_path(&kernel);
     let (sent_first, first) = touch_from_a_host(&kernel, "h1");
     let (sent_second, second) = touch_from_a_host(&kernel, "h1");
     assert!(sent_first && sent_second, "a host's thread's program dispatch was answered back to run in place");
-    let deltas: Vec<(&str, u64)> = LOCK_PATH.iter().zip(lock_path(&kernel).iter().zip(&before)).map(|(name, (now, was))| (*name, now - was)).collect();
-    assert_eq!(deltas, LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "a host's thread entered an owner or stepped one in place");
     assert_eq!(line_state(&kernel, "h1"), "again");
     assert_eq!(vec![steps(&first), steps(&second)], unserved(&["h1", "h1"]), "the program's messages differ from the same dispatches in place");
 }

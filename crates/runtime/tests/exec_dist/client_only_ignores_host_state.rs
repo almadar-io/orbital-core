@@ -436,7 +436,6 @@ fn twin_a_server_legs_emit_reaches_the_browsers_embedded_client_listener_when_th
         KernelConfig::for_environment(RuntimeEnvironment::Client),
     );
     browser.register_schema(embedded_stage_schema()).unwrap();
-    browser.set_host_fans_out(true);
     let guest: Value = from_json_value(&json!({ "program": {
         "name": "Tiny", "typeContractVersion": 1,
         "orbitals": [{ "name": "Tiny", "entity": { "name": "T", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },

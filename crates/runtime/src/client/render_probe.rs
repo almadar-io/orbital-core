@@ -158,7 +158,7 @@ where
         .map(|names| names.iter().map(String::as_str).collect());
     let build_app = |idx: usize| -> Result<ClientCore, String> {
         let bridge = make_bridge(&schema, idx)?;
-        let mut app = ClientCore::painting_server(schema.clone(), bridge);
+        let mut app = ClientCore::new(schema.clone(), Some(bridge));
         app.set_orbital(idx);
         app.init_all_traits_blocking();
         app.settle(8);
@@ -446,6 +446,7 @@ pub fn played_render_facts<F>(
     payload: Value,
     target: &dyn RenderTarget,
     with_props: bool,
+    rows: &[(String, Vec<Value>)],
     make_bridge: F,
 ) -> Result<Vec<RenderedSlot>, String>
 where
@@ -463,8 +464,11 @@ where
         .ok_or_else(|| format!("the program has no trait \"{trait_name}\""))?;
     let build_app = |idx: usize| -> Result<ClientCore, String> {
         let bridge = make_bridge(schema, idx)?;
-        let mut app = ClientCore::painting_server(schema.clone(), bridge);
+        let mut app = ClientCore::new(schema.clone(), Some(bridge));
         app.set_orbital(idx);
+        for (entity, held) in rows {
+            app.seed_rows(trait_name, entity, held.clone())?;
+        }
         app.init_all_traits_blocking();
         app.settle(8);
         Ok(app)
@@ -473,12 +477,7 @@ where
     let (trait_union, trait_empty) = facts.trait_union(schema.orbitals.len(), &build_app)?;
     let mut app = build_app(idx)?;
     if event != "INIT" || entity.is_some() {
-        let bridge = app
-            .bridge()
-            .ok_or_else(|| "the render probe holds no bridge to seed".to_string())?;
-        bridge
-            .seed_trait(trait_name, from, entity)
-            .map_err(|e| e.to_string())?;
+        app.seed_trait(trait_name, from, entity)?;
         app.drive_blocking(event, Some(trait_name), payload);
         app.settle(8);
     }
@@ -1142,6 +1141,7 @@ mod tests {
             supported: &["stack", "data-list"],
             stubs: &[],
         };
+        let note: Value = from_json_value(&(serde_json::json!({ "id": "n1", "title": "Note 1" }))).unwrap();
         let slots = played_render_facts(
             &schema,
             "NotesView",
@@ -1151,13 +1151,8 @@ mod tests {
             Value::Null,
             &target,
             false,
-            |s, _| {
-                let bridge = KernelBridge::new(s.clone()).map_err(|e| format!("kernel bridge: {e}"))?;
-                let note: Value = from_json_value(&(serde_json::json!({ "id": "n1", "title": "Note 1" })))
-                    .map_err(|e| e.to_string())?;
-                bridge.seed("Note", vec![note])?;
-                Ok(Arc::new(bridge) as Arc<dyn ServerBridge>)
-            },
+            &[("Note".to_string(), vec![note])],
+            |s, _| probe_kernel(s),
         )
         .unwrap();
         assert_eq!(slots.len(), 1, "{slots:?}");
@@ -1192,6 +1187,7 @@ mod tests {
             Value::Null,
             &target,
             false,
+            &[],
             |s, _| probe_kernel(s),
         );
         assert!(
@@ -1230,7 +1226,7 @@ mod tests {
     fn shown(from: &str, entity: Option<serde_json::Value>) -> Vec<RenderedSlot> {
         let target = Target { supported: &["stack"], stubs: &[] };
         let seed = entity.map(|e| e.as_object().cloned().unwrap());
-        played_render_facts(&show_program(), "NotesView", from, seed.as_ref(), "SHOW", Value::Null, &target, true, |s, _| probe_kernel(s)).unwrap()
+        played_render_facts(&show_program(), "NotesView", from, seed.as_ref(), "SHOW", Value::Null, &target, true, &[], |s, _| probe_kernel(s)).unwrap()
     }
 
     #[test]
@@ -1287,7 +1283,7 @@ mod tests {
     fn render_props_hold_the_text_the_programs_catalog_gives_in_its_first_declared_locale() {
         let target = Target { supported: &["stack"], stubs: &[] };
         let title = |with_catalog: bool| {
-            let slots = played_render_facts(&translated_program(with_catalog), "NotesView", "idle", None, "INIT", Value::Null, &target, true, |s, _| probe_kernel(s)).unwrap();
+            let slots = played_render_facts(&translated_program(with_catalog), "NotesView", "idle", None, "INIT", Value::Null, &target, true, &[], |s, _| probe_kernel(s)).unwrap();
             slots[0].props.as_ref().unwrap()["title"].clone()
         };
         assert_eq!(title(true), serde_json::json!("Pozdravljeni"));
@@ -1298,7 +1294,7 @@ mod tests {
         embedded.messages = translated_program(true).messages;
         let schema = serde_json::to_string(&embedded).unwrap().replace(r#""initialData":"@entity""#, r#""title":["i18n/t","t:greeting"]"#);
         let embedded: OrbitalSchema = from_json_value(&serde_json::from_str::<serde_json::Value>(&schema).unwrap()).unwrap();
-        let slots = played_render_facts(&embedded, "NotesView", "idle", None, "SHOW", Value::Null, &target, true, |s, _| probe_kernel(s)).unwrap();
+        let slots = played_render_facts(&embedded, "NotesView", "idle", None, "SHOW", Value::Null, &target, true, &[], |s, _| probe_kernel(s)).unwrap();
         assert_eq!(slots[0].props.as_ref().unwrap()["title"], serde_json::json!("Pozdravljeni"), "an embedded trait's text too: {slots:?}");
     }
 
@@ -1342,11 +1338,11 @@ mod tests {
     fn an_embedded_traits_main_render_is_reported_as_its_own_main_slot() {
         let target = Target { supported: &["stack"], stubs: &[] };
         let seed = serde_json::json!({ "title": "seeded" }).as_object().cloned().unwrap();
-        let slots = played_render_facts(&embedded_program(true), "NotesView", "idle", Some(&seed), "SHOW", Value::Null, &target, true, |s, _| probe_kernel(s)).unwrap();
+        let slots = played_render_facts(&embedded_program(true), "NotesView", "idle", Some(&seed), "SHOW", Value::Null, &target, true, &[], |s, _| probe_kernel(s)).unwrap();
         assert_eq!(slots.iter().map(|s| (s.slot.as_str(), s.source_trait.as_str())).collect::<Vec<_>>(), [("main", "NotesView")], "{slots:?}");
         assert_eq!(slots[0].props.as_ref().unwrap()["initialData"]["title"], "seeded");
 
-        let plain = played_render_facts(&embedded_program(false), "NotesView", "idle", Some(&seed), "SHOW", Value::Null, &target, true, |s, _| probe_kernel(s)).unwrap();
+        let plain = played_render_facts(&embedded_program(false), "NotesView", "idle", Some(&seed), "SHOW", Value::Null, &target, true, &[], |s, _| probe_kernel(s)).unwrap();
         assert_eq!(plain.len(), 1, "control: a trait that is not embedded writes main itself: {plain:?}");
         assert_eq!(plain[0].props.as_ref().unwrap()["initialData"]["title"], "seeded");
     }
@@ -1375,7 +1371,7 @@ mod tests {
 
     fn facts(schema: &OrbitalSchema, with_props: bool) -> Vec<RenderedSlot> {
         let target = Target { supported: &["stack"], stubs: &[] };
-        played_render_facts(schema, "NotesView", "idle", None, "INIT", Value::Null, &target, with_props, |s, _| probe_kernel(s)).unwrap()
+        played_render_facts(schema, "NotesView", "idle", None, "INIT", Value::Null, &target, with_props, &[], |s, _| probe_kernel(s)).unwrap()
     }
 
     #[test]

@@ -1186,7 +1186,6 @@ impl RuntimeKernel {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         counted.extend(super::scheduler::run_next_tables());
         counted.push(("dispatchesCrashed", self.dispatches_crashed()));
-        counted.extend(self.lock_path_reason_tables());
         counted.push(("ownersHeldByParks", self.owner_hold_count()));
         counted.push(("rowChecksSkippedNoShape", self.rows.unchecked.count()));
         counted.extend(self.refusals.tables());

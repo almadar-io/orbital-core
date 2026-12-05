@@ -128,9 +128,9 @@ pub struct DispatchContinuation {
     /// Whether this dispatch is parked on host asks: it holds only its own process, whose other messages wait for it.
     pub(crate) asks_open: bool,
     /// The process hold the parked dispatch keeps on an owner pool's mailbox (selective receive); given back when it resumes.
-    pub(crate) held: Option<crate::kernel::owners::SessionCallTurn>,
+    pub(crate) held: Option<Box<crate::kernel::owners::SessionCallTurn>>,
     /// The hold a host-driven run keeps on its process from its start to its end, or to its being dropped (EXEC-CONC-1).
-    pub(crate) host_hold: Option<crate::kernel::owners::SessionCallTurn>,
+    pub(crate) host_hold: Option<Box<crate::kernel::owners::SessionCallTurn>>,
     /// The keyed calls this dispatch is parked on: their completions wait for it to end.
     pub(crate) keyed: Option<Box<crate::kernel::keyed_parks::KeyedHold>>,
     /// Program deliveries to distinct keyed rows, each its own run, driven whenever one is ready (EXEC-CONC-1a).
@@ -296,3 +296,4 @@ pub enum ResolveProgress {
         requests: Vec<PendingRequest>,
     },
 }
+

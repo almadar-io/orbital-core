@@ -727,7 +727,7 @@ impl crate::kernel::Turn<'_> {
                 continues_program_step: false,
                 isolated: true,
                 span: tracing::Span::none(),
-                context: self.starting_context(),
+                context: Box::new(self.starting_context()),
             };
             c.children.push_back(RuntimeKernel::continuation_of(held));
             return;

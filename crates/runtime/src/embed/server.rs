@@ -398,25 +398,37 @@ impl EmbeddedServer {
         schema: OrbitalSchema,
         lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
     ) -> Result<Self, EntryError> {
-        Self::built(schema, lazy, KernelConfig::default().load_check)
+        Self::built(schema, lazy, KernelConfig::default().load_check, None)
+    }
+
+    /// [`Self::new`] whose dispatches stamp `@now` from `clock` instead of the wall clock.
+    pub fn with_clock(schema: OrbitalSchema, clock: crate::config::DispatchClock) -> Result<Self, EntryError> {
+        Self::built(schema, None, KernelConfig::default().load_check, Some(clock))
+    }
+
+    /// The entries the schedule this server's kernel follows recorded, as the kernel recorded them
+    /// ([`RuntimeKernel::recorded_schedule`]); empty while it follows none.
+    pub fn recorded_schedule(&self) -> Vec<crate::kernel::schedule::RecordedEntry> {
+        self.kernel.recorded_schedule()
     }
 
     /// [`Self::new`] whose registration runs the check at load in `load_check` mode (EXEC-LOAD-3).
     pub fn with_load_check(schema: OrbitalSchema, load_check: crate::config::LoadCheck) -> Result<Self, EntryError> {
-        Self::built(schema, None, load_check)
+        Self::built(schema, None, load_check, None)
     }
 
     fn built(
         schema: OrbitalSchema,
         lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
         load_check: crate::config::LoadCheck,
+        clock: Option<crate::config::DispatchClock>,
     ) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
         let (host, config) = host_answered();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, ..config });
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, clock, ..config });
         kernel.answer_calls_by_host();
         if let Some(lazy) = lazy {
             kernel.set_lazy_source(lazy);

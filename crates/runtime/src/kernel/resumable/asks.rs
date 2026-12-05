@@ -342,10 +342,22 @@ impl IoRequest {
     /// scheduler thread hands to the I/O pool (S9, P-058 W19b-2).
     pub fn answers_without_io(&self) -> bool {
         match self {
-            IoRequest::Os { op, key, site, .. } => key.is_some() && site.is_some() && (op.defers_completion() || op.is_stream()),
-            IoRequest::CallService { key, site, .. } | IoRequest::Substrate { key, site, .. } | IoRequest::Guest { key, site, .. } | IoRequest::GuestWork { key, site, .. } => key.is_some() && site.is_some(),
+            IoRequest::CallService { key, site, .. } => key.is_some() && site.is_some(),
             IoRequest::CancelCall { .. } | IoRequest::Random { .. } | IoRequest::Clock => true,
-            _ => false,
+            _ => self.completes_later().is_some(),
+        }
+    }
+
+    /// The one rule for an ask whose outcome arrives after the dispatch that asked it: its key, its call site, and whether
+    /// it opens a stream. An `os` op qualifies when it defers or streams ([`OsOp::defers_completion`], [`OsOp::is_stream`]);
+    /// a substrate, guest or guest-work ask qualifies when keyed and at a call site, and a substrate ask routed `onMessage`
+    /// is a stream (EXEC-QUEUE-13).
+    pub fn completes_later(&self) -> Option<(&String, &CallSite, bool)> {
+        match self {
+            IoRequest::Os { op, key: Some(key), site: Some(site), .. } if op.defers_completion() || op.is_stream() => Some((key, site, op.is_stream())),
+            IoRequest::Substrate { key: Some(key), site: Some(site), .. } => Some((key, site, site.emit.on_message.is_some())),
+            IoRequest::Guest { key: Some(key), site: Some(site), .. } | IoRequest::GuestWork { key: Some(key), site: Some(site), .. } => Some((key, site, false)),
+            _ => None,
         }
     }
 }
@@ -747,17 +759,11 @@ impl IoAnswer {
         if let (IoRequest::Os { op, key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
             return key.is_some() && (site.is_some() || !op.defers_completion());
         }
-        if let (IoRequest::Substrate { key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
-            return key.is_some() && site.is_some();
-        }
-        if let (IoRequest::Guest { key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
-            return key.is_some() && site.is_some();
+        if let (IoRequest::Substrate { .. } | IoRequest::Guest { .. } | IoRequest::GuestWork { .. }, IoAnswer::ServiceDeferred) = (request, self) {
+            return request.completes_later().is_some();
         }
         if let (IoRequest::Guest { .. }, IoAnswer::Substrate(_)) = (request, self) {
             return true;
-        }
-        if let (IoRequest::GuestWork { key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
-            return key.is_some() && site.is_some();
         }
         if let (IoRequest::GuestWork { .. }, IoAnswer::Substrate(_)) = (request, self) {
             return true;
@@ -940,5 +946,19 @@ mod call_completion_tests {
         assert!(!unkeyed.answers_without_io());
         let unrouted = IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: Some("k".into()), site: None, principal: None, orbital: None };
         assert!(!unrouted.answers_without_io());
+    }
+
+    #[test]
+    fn completes_later_is_keyed_and_site_and_an_os_op_that_defers_or_streams() {
+        let wait = keyed_os(OsOp::Wait);
+        let (key, _, stream) = wait.completes_later().expect("a keyed wait");
+        assert_eq!((key.as_str(), stream), ("k", false));
+        assert_eq!(keyed_os(OsOp::TcpListen).completes_later().map(|(_, _, stream)| stream), Some(true));
+        assert!(keyed_os(OsOp::TcpConnect).completes_later().is_none(), "a connect is answered when made");
+        let at = site(Some("DONE"), None, None);
+        let substrate = IoRequest::Substrate { op: "o".into(), args: Vec::new(), key: Some("k".into()), site: Some(at.clone()), asker: Asker::default() };
+        assert_eq!(substrate.completes_later().map(|(key, _, stream)| (key.as_str(), stream)), Some(("k", false)));
+        let unkeyed = IoRequest::Substrate { op: "o".into(), args: Vec::new(), key: None, site: Some(at), asker: Asker::default() };
+        assert!(unkeyed.completes_later().is_none());
     }
 }

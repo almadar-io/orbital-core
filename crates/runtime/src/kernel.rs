@@ -579,7 +579,6 @@ impl std::fmt::Debug for RuntimeKernel {
             .field("event_bus", &self.event_bus)
             .field("schemas", &self.program().schemas)
             .field("trait_definitions", &self.program().trait_definitions)
-            .field("host_fans_out", &self.settings.host_fans_out)
             .finish()
     }
 }
@@ -918,14 +917,6 @@ impl RuntimeKernel {
     }
 
     /// Set the current user.
-    /// Declare that the host runs the listeners of every emit it marks `dispatched` (a worklist host:
-    /// the JS runtime, `orbital-server`). Default `false`: a generated server delivers no listener, so
-    /// the fold runs them all.
-    pub fn set_host_fans_out(&self, fans_out: bool) {
-        self.settings.host_fans_out
-            .store(fans_out, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// The client's host says whether it holds a credential: a client kernel decides an `access: authenticated`
     /// page's verdict from it until the server's identity frame lands (EXEC-ENDPOINT-3). Answers whether it changed.
     pub fn set_host_credential(&self, credential: page_circuit::HostCredential) -> bool {

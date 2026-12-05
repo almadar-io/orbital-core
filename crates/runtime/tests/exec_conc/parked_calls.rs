@@ -1877,12 +1877,10 @@ fn peek_ended(served: &Served, begun: Receiver<Begun>) -> Result<DispatchOutcome
 fn a_store_frame_whose_work_reaches_the_program_calls_it_and_the_viewers_call_completes() {
     let served = served_for(audited_program(false));
     let schedule = picking(&served);
-    let (frame_program, frame_row, owner_parks) = (table(&served.kernel, "lockPathForeignFrameProgram"), table(&served.kernel, "lockPathForeignFrameRow"), table(&served.kernel, "parksOnOwnerCalls"));
+    let owner_parks = table(&served.kernel, "parksOnOwnerCalls");
     let outcomes = peek_ended(&served, begin_call(&served.kernel, "audit-a", "ASKPEEK", json!({}))).unwrap_or_else(|error| panic!("the peek failed: {error}"));
     assert_eq!(peeked(&outcomes), Some("seen".to_string()));
     assert_eq!(hops(&served.kernel), json!(1.0), "the driver's work did not reach the program's Audit once");
-    assert_eq!(table(&served.kernel, "lockPathForeignFrameProgram"), frame_program, "a store frame stepped the program's state in place");
-    assert_eq!(table(&served.kernel, "lockPathForeignFrameRow"), frame_row, "a store frame stepped another owner's row in place");
     assert!(table(&served.kernel, "parksOnOwnerCalls") >= owner_parks + 2, "the frame's message did not park on its call to the program");
     assert!(schedule.passed().iter().any(|p| p == "program:message:call:Audit:HOPPED"), "the frame did not call the program: {:?}", schedule.passed());
     assert!(!schedule.passed().iter().any(|p| p.ends_with(":message:call:Hop:HOP")), "the frame's own row was called, not stepped in its turn");
@@ -1959,24 +1957,6 @@ fn a_store_frame_that_reaches_the_program_instance_its_parked_caller_holds_is_re
     assert_eq!(table(&served.kernel, "ownersHeldByParks"), 0);
 }
 
-const ROW_LOCK_PATH: [&str; 11] = [
-    "lockPathHostEntries",
-    "lockPathHeldLaneFallbacks",
-    "lockPathForeignSteps",
-    "lockPathForeignChild",
-    "lockPathForeignCompletionRow",
-    "lockPathForeignFrameProgram",
-    "lockPathForeignFrameRow",
-    "lockPathForeignProgramTick",
-    "lockPathForeignProgramHost",
-    "lockPathForeignRowKernel",
-    "lockPathForeignNested",
-];
-
-fn row_lock_path(kernel: &RuntimeKernel) -> Vec<(&'static str, u64)> {
-    ROW_LOCK_PATH.iter().map(|name| (*name, table(kernel, name))).collect()
-}
-
 /// `event` to `Line` on the keyed row `row`, begun on a host's thread of its own with no viewer and addressed to that row
 /// (a hosted app's keyed `program/dispatch { guest, entityId }`, as the shell hands it to the kernel).
 fn begin_on_row(kernel: &Arc<RuntimeKernel>, row: &str, event: &'static str) -> Receiver<Begun> {
@@ -2027,7 +2007,6 @@ fn a_keyed_dispatch_from_a_hosts_thread_runs_on_its_rows_owner_and_another_rows_
     ended(&begin_call(&served.kernel, "warm-k", "HIT", json!({})), "the warm-up");
     let row_place = served.kernel.place_of_site("Line", "y");
     let z = row_on(&served.kernel, row_place, "z", &["y"]);
-    let before = row_lock_path(&served.kernel);
     let read = begin_on_row(&served.kernel, "y", "POKE_READ");
     until("the row's dispatch is parked on its store read and holds its row only", || {
         table(&served.kernel, "parkedCalls") == 1 && table(&served.kernel, "rowInstancesHeldByParks") == 1 && served.asked.lock().unwrap().len() == 1
@@ -2047,8 +2026,6 @@ fn a_keyed_dispatch_from_a_hosts_thread_runs_on_its_rows_owner_and_another_rows_
     assert!(sent_read && sent_same, "a keyed dispatch was answered back to run in place");
     let (parked, behind) = (parked.expect("the parked dispatch succeeded"), behind.expect("the dispatch behind it succeeded"));
     assert_eq!(line_state(&served.kernel, "y"), "read", "the parked row's own dispatch did not wait for its rest");
-    let after = row_lock_path(&served.kernel);
-    assert_eq!(after, before, "a host's thread entered an owner or a dispatch stepped another owner in place");
     nothing_left(&served.kernel, "the keyed dispatches ended");
     assert_eq!(table(&served.kernel, "rowInstancesHeldByParks"), 0);
     let read_in_place = row_in_place(&served, "w", "POKE_READ");

@@ -498,7 +498,7 @@ impl crate::kernel::Turn<'_> {
         let mut run = self.run_of_dispatch(trait_name, None, event_name, payload, None, None);
         run.program = true;
         let mut continuation = RuntimeKernel::continuation_of(run);
-        continuation.host_hold = hold;
+        continuation.host_hold = hold.map(Box::new);
         self.drive_entry(continuation)
     }
 
@@ -725,7 +725,7 @@ impl crate::kernel::Turn<'_> {
         let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
         run.continues_program_step |= program_step;
         let mut continuation = RuntimeKernel::continuation_of(run);
-        continuation.host_hold = hold;
+        continuation.host_hold = hold.map(Box::new);
         self.drive_entry(continuation)
     }
 
@@ -974,7 +974,7 @@ impl crate::kernel::Turn<'_> {
                         continuation.running = true;
                     } else if outermost {
                         continuation.asks_open = true;
-                        continuation.held = self.hold_parked_owner(continuation.run.context.session());
+                        continuation.held = self.hold_parked_owner(continuation.run.context.session()).map(Box::new);
                     }
                 }
                 // The host answers these asks outside this drive: each keyed one is held as made by this run (EXEC-FIELD-3).
@@ -1312,7 +1312,7 @@ impl crate::kernel::Turn<'_> {
             continues_program_step: false,
             isolated: false,
             span,
-            context: self.starting_context(),
+            context: Box::new(self.starting_context()),
         };
         if peaks_tracked() {
             let key = (self.kernel() as *const RuntimeKernel as usize, run.dispatch_id());

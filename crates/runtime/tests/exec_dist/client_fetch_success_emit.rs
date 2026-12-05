@@ -111,7 +111,12 @@ fn generated_server_answer(dispatched: bool) -> EventResponse {
     };
     EventResponse {
         success: true,
-        states: HashMap::from([("Browse".to_string(), "loading".to_string())]),
+        // A host that ran the emit's listeners answers their states too.
+        states: if dispatched {
+            HashMap::from([("Browse".to_string(), "loading".to_string()), ("Relay".to_string(), "shown".to_string())])
+        } else {
+            HashMap::from([("Browse".to_string(), "loading".to_string())])
+        },
         emitted_events: vec![EmittedEvent {
             event: "Loaded".to_string(),
             payload: Some(

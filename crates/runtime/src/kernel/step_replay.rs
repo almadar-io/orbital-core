@@ -561,10 +561,10 @@ pub fn step_answer(
     answers: &StepAnswers,
     request: &IoRequest,
 ) -> IoAnswer {
-    if let IoRequest::Os { op, key, site, .. } = request {
+    if let IoRequest::Os { op, .. } = request {
         if let Some(outcome) = answers.take(*op) {
-            return match (key, site) {
-                (Some(key), Some(site)) if op.defers_completion() => {
+            return match request.completes_later() {
+                Some((key, site, false)) => {
                     answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Complete(outcome)));
                     IoAnswer::ServiceDeferred
                 }

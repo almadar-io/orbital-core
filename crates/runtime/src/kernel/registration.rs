@@ -624,10 +624,6 @@ impl RuntimeKernel {
             fork.tls = self.tls.clone();
         }
         fork.view_records.keep_none();
-        fork.settings.host_fans_out.store(
-            self.settings.host_fans_out.load(std::sync::atomic::Ordering::SeqCst),
-            std::sync::atomic::Ordering::SeqCst,
-        );
         fork.settings.record_entity_after.store(
             self.settings.record_entity_after
                 .load(std::sync::atomic::Ordering::SeqCst),

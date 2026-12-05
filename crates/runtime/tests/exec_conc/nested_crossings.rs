@@ -4,7 +4,7 @@
 //! the same nesting in place, as the one-kernel schedule always has.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
-use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -67,17 +67,6 @@ fn served() -> (Arc<RuntimeKernel>, Arc<CompletionAnswerer>, Arc<KernelCompletio
     (kernel, answer, sink, handles)
 }
 
-fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
-    let tables = value_to_json(&kernel.tables_fact());
-    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64
-}
-
-const ALARMS: [&str; 4] = ["lockPathForeignSteps", "lockPathForeignNested", "lockPathHeldLaneFallbacks", "lockPathForeignProgramHost"];
-
-fn alarms(kernel: &RuntimeKernel) -> Vec<(&'static str, u64)> {
-    ALARMS.iter().map(|name| (*name, table(kernel, name))).collect()
-}
-
 fn steps(outcomes: &DispatchOutcomes) -> Vec<(String, String, String)> {
     outcomes.iter().filter(|(_, r)| r.executed).map(|(t, r)| (t.clone(), r.event.clone().unwrap_or_default(), r.new_state.clone())).collect()
 }
@@ -114,7 +103,6 @@ fn line_state(kernel: &RuntimeKernel) -> Option<String> {
 fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answered_is_refused_as_busy() {
     let (kernel, answer, sink, _handles) = served();
     let _ = kernel.start_owners();
-    let before = alarms(&kernel);
     let (outer, nested) = {
         let scope = sink.begin_dispatch();
         let other = |request: &IoRequest| scope.answer(&*answer, request);
@@ -126,7 +114,6 @@ fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answ
         other => panic!("the host's dispatch was not refused as busy: {other:?}"),
     }
     assert_eq!(line_state(&kernel), None, "the refused dispatch reached the keyed row");
-    assert_eq!(alarms(&kernel), before, "a crossing was counted as stepped in place");
 }
 
 // Control: on a served kernel the same `GO` from an outermost dispatch on the program's kernel, nested in nothing, is not

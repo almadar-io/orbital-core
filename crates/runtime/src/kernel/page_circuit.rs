@@ -193,6 +193,13 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// The path of `orbital`'s first page, by the rule that picks the program's: its `[initial]` route page, else its
+    /// first route page; `None` when it has none.
+    pub fn first_page_of_orbital(&self, orbital: &str) -> Option<String> {
+        let pages: Vec<RoutePage> = self.route_pages().into_iter().filter(|p| p.orbital == orbital).collect();
+        orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial).map(|p| p.path.clone())
+    }
+
     /// Which page a client shows and what mounts for it: the named page, else the most specific page a route matches,
     /// else the `[initial]` page, else the first route page in declaration order; an unmatched route resolves to the `[notFound]` page.
     pub fn page_circuit(
@@ -215,10 +222,7 @@ impl crate::kernel::Turn<'_> {
                     not_found = true;
                     pages.iter().find(|p| p.is_not_found)
                 }),
-            (None, None) => pages
-                .iter()
-                .find(|p| p.is_initial)
-                .or_else(|| pages.first()),
+            (None, None) => orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial),
         };
         let Some(resolved) = resolved else {
             return Ok(PageCircuit {

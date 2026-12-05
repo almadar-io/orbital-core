@@ -3,7 +3,7 @@
 //! answers the page an unserved kernel answers.
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
-use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::row_set::RowSetRef;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -15,11 +15,6 @@ use orbital_core_runtime::row_query::RowPage;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-
-fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
-    let tables = value_to_json(&kernel.tables_fact());
-    tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64
-}
 
 fn program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "resolve-rows", "typeContractVersion": 1, "orbitals": [{
@@ -75,12 +70,6 @@ fn resolved_from_a_host(kernel: &Arc<RuntimeKernel>, session: Option<&str>) -> R
     rx.recv_timeout(Duration::from_secs(30)).expect("the resolve ended").expect("the resolve answered")
 }
 
-const LOCK_PATH: [&str; 4] = ["lockPathHostEntries", "lockPathLaneWaits", "lockPathForeignSteps", "lockPathHeldLaneFallbacks"];
-
-fn lock_path(kernel: &RuntimeKernel) -> Vec<u64> {
-    LOCK_PATH.iter().map(|name| table(kernel, name)).collect()
-}
-
 // P-058 L8: a host's thread resolves a reference on a served program, signed out and in a session. Neither enters an
 // owner's state, and both answer the page the same resolve answers on a kernel no host serves owners for.
 #[test]
@@ -88,11 +77,8 @@ fn a_host_threads_resolve_on_a_served_program_steps_no_owners_state_and_answers_
     let (kernel, _sink, _handles) = served();
     let _ = kernel.start_owners();
     with_rows(&kernel);
-    let before = lock_path(&kernel);
     let signed_out = resolved_from_a_host(&kernel, None);
     let in_session = resolved_from_a_host(&kernel, Some("viewer-r"));
-    let deltas: Vec<(&str, u64)> = LOCK_PATH.iter().zip(lock_path(&kernel).iter().zip(&before)).map(|(name, (now, was))| (*name, now - was)).collect();
-    assert_eq!(deltas, LOCK_PATH.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "a host's resolve stepped an owner's state");
     let alone = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     alone.register_schema(program()).unwrap();
     with_rows(&alone);
@@ -113,5 +99,4 @@ fn control_an_unserved_resolve_answers_the_same_page_and_makes_no_owners() {
     let in_session = resolved_from_a_host(&alone, Some("viewer-r"));
     assert_eq!(signed_out, in_session);
     assert_eq!(signed_out.rows.len(), 2, "{signed_out:?}");
-    assert_eq!(lock_path(&alone), vec![0; LOCK_PATH.len()], "an unserved kernel counts no lock path");
 }

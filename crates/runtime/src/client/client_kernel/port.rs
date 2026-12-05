@@ -162,6 +162,9 @@ pub enum ClientIn {
     },
     /// Open the program's first page (EXEC-ENDPOINT-3): the `[initial]` page, else the first route page.
     Start,
+    /// Open the first page of `orbital` (EXEC-ENDPOINT-3): its `[initial]` route page, else its first route page, as
+    /// `Start` picks the program's. Opens as by `Navigate`; an unknown orbital or one with no route page fails the input.
+    OpenOrbital { orbital: String },
     /// The viewer changed (signed in, out or as someone else): the open page enters again as a new mount, so every
     /// trait on it runs from the top for that viewer (EXEC-SEED-8).
     ViewerChanged,
@@ -1090,6 +1093,13 @@ impl ClientPort {
                 },
                 Err(e) => self.out(ClientOut::failed(input, None, e)),
             },
+            ClientIn::OpenOrbital { orbital } => {
+                let first = self.kernel.embedded.kernel().program_turn().first_page_of_orbital(&orbital);
+                match first {
+                    Some(path) => self.open_page(input, &path, None, None, HistoryStep::Push, false),
+                    None => self.out(ClientOut::failed(input, Some(orbital.clone()), format!("orbital {orbital} has no route page to open"))),
+                }
+            }
             ClientIn::ViewerChanged => {
                 let reopen = {
                     let mut state = self.state.lock();

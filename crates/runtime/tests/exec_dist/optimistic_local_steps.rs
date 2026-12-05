@@ -186,7 +186,6 @@ fn control_a_hosts_row_for_an_optimistic_trait_it_ran_from_the_clients_state_is_
 
 fn machine_steps_after_host_moved(machine_hop: Option<serde_json::Value>) -> Vec<String> {
     let client = EmbeddedKernel::new(schema("optimistic"), "tab").unwrap();
-    client.set_host_fans_out(true);
     client.dispatch_mount(&[seed("List"), seed("Machine")], None, Value::Null).unwrap();
     let machine_state = machine_hop.as_ref().map_or("describing", |_| "idle");
     let mut hops = vec![list_hop()];
@@ -334,7 +333,6 @@ fn runner_schema() -> OrbitalSchema {
 
 fn runner_steps_after_a_push(runner_hop: bool, mounted: bool) -> Vec<String> {
     let client = EmbeddedKernel::new(runner_schema(), "tab").unwrap();
-    client.set_host_fans_out(true);
     if mounted {
         client.dispatch_mount(&[seed("Planner"), seed("Runner")], None, Value::Null).unwrap();
     }
@@ -371,7 +369,6 @@ fn control_a_pushed_listener_the_host_did_not_run_runs_on_the_tab() {
 // A host that lists no steps at all (an emit folded on its own) gives no evidence against its `dispatched` stamp.
 fn runner_steps_after_a_stamped_emit(dispatched: bool) -> Vec<String> {
     let client = EmbeddedKernel::new(runner_schema(), "tab").unwrap();
-    client.set_host_fans_out(true);
     let mut source = json!({ "orbital": "Work", "trait": "Planner" });
     if dispatched {
         source["dispatched"] = json!(true);
@@ -466,7 +463,6 @@ fn tool_steps_after_a_gap(resync: bool) -> Vec<String> {
 
 fn tool_steps_after_a_gap_in(resync: bool, loop_in_client: bool) -> Vec<String> {
     let client = EmbeddedKernel::new(tool_schema(loop_in_client), "tab").unwrap();
-    client.set_host_fans_out(true);
     client.dispatch_mount(&[seed("Tool")], None, Value::Null).unwrap();
     let ahead: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "emittedEvents": [], "states": { "Tool": "waiting" },
@@ -539,7 +535,6 @@ fn a_live_messages_optimistic_listener_posts_its_own_step_so_the_hosts_copy_foll
 // and posts it.
 fn tool_steps_after_an_answer_carrying_the_emit(listed_event: &str) -> Vec<String> {
     let client = EmbeddedKernel::new(tool_schema(true), "tab").unwrap();
-    client.set_host_fans_out(true);
     client.dispatch_mount(&[seed("Tool")], None, Value::Null).unwrap();
     let pending: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "emittedEvents": [], "states": { "Tool": "waiting" },

@@ -64,7 +64,6 @@ fn state(k: &EmbeddedKernel, t: &str) -> String {
 #[test]
 fn an_emit_the_host_ran_runs_only_on_the_client_only_listeners() {
     let k = kernel();
-    k.kernel().set_host_fans_out(true);
     k.apply_server_response(&loaded(Some(true)), &HashSet::new())
         .unwrap();
     assert_eq!(state(&k, "ClientOnly"), "shown");
@@ -93,27 +92,14 @@ fn control_an_explicit_not_dispatched_flag_is_not_a_host_run() {
 }
 
 #[test]
-fn control_a_host_that_does_not_fan_out_has_every_listener_run_by_the_fold() {
-    let k = kernel();
-    k.apply_server_response(&loaded(Some(true)), &HashSet::new())
-        .unwrap();
-    assert_eq!(
-        state(&k, "HostBacked"),
-        "shown",
-        "a generated server delivers no listener"
-    );
-}
-
-#[test]
 fn an_emit_delivered_to_its_listeners_reaches_every_listener_whatever_the_host_ran() {
     let k = kernel();
-    k.kernel().set_host_fans_out(true);
     let source = loaded(Some(true)).emitted_events.remove(0);
     let flight = k.open_flight();
     let progress = k.deliver_emit_to_listeners(flight, source).unwrap();
     assert!(matches!(progress, orbital_core_runtime::embed::FoldProgress::Applied(_)));
     assert_eq!(state(&k, "ClientOnly"), "shown");
-    assert_eq!(state(&k, "HostBacked"), "shown", "the delivery is independent of the dispatched stamp and host_fans_out");
+    assert_eq!(state(&k, "HostBacked"), "shown", "the delivery is independent of the dispatched stamp");
 }
 
 /// Native twin of the test above (G-ORBITAL-CORE-233): the native client folds a peer's persist through
@@ -121,7 +107,6 @@ fn an_emit_delivered_to_its_listeners_reaches_every_listener_whatever_the_host_r
 #[test]
 fn a_peer_emit_the_native_client_folds_reaches_every_listener_as_the_flight_path_does() {
     let k = kernel();
-    k.kernel().set_host_fans_out(true);
     let source = loaded(Some(true)).emitted_events.remove(0);
     let applied = k.apply_peer_emit(source).unwrap();
     assert!(applied.applied.iter().any(|(t, s)| t == "HostBacked" && s == "shown"));

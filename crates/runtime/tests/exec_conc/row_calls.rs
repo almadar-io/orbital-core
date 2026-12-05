@@ -171,12 +171,6 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
     tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64
 }
 
-const FOREIGN: [&str; 4] = ["lockPathForeignSteps", "lockPathForeignRowKernel", "lockPathForeignProgramTick", "lockPathForeignCompletionRow"];
-
-fn foreign(kernel: &RuntimeKernel) -> Vec<u64> {
-    FOREIGN.iter().map(|name| table(kernel, name)).collect()
-}
-
 fn field(kernel: &RuntimeKernel, trait_name: &str, row: Option<&str>, name: &str) -> serde_json::Value {
     serde_json::to_value(&kernel.program_turn().snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
 }
@@ -226,14 +220,12 @@ fn two_rows_answers_that_call_each_others_rows_both_end() {
     let asked_b = ask(&served, "GO_B", json!({ "key": b, "peer": "a1" }));
     until("the asks' dispatches are over", || !served.kernel.owner_work_in_flight());
     let schedule = picks_held(&served.kernel);
-    let before = foreign(&served.kernel);
     answer(&served, asked_a);
     answer(&served, asked_b);
     schedule.run_free();
     until("both answers ran and nothing is held", || served.ran.lock().unwrap().len() == 2 && at_rest(&served.kernel));
     let ran = served.ran.lock().unwrap().clone();
     assert!(ran.iter().all(|(_, result)| result.is_ok()), "{ran:?}");
-    assert_eq!(foreign(&served.kernel), before, "a row's answer stepped the other row kernel's row in place: {FOREIGN:?}");
     let (to_b, to_a) = (called_on(&schedule, "B:POKED"), called_on(&schedule, "A:POKED"));
     assert!(to_b.starts_with("scheduler-") && to_a.starts_with("scheduler-") && to_a != to_b, "each row was called on its own kernel: {to_a} {to_b}");
     assert!(table(&served.kernel, "parksOnOwnerCalls") >= 2, "the answers waited on their calls in place");
@@ -263,14 +255,12 @@ fn a_rows_answer_calling_the_program_while_the_programs_tick_calls_that_row_both
     let asked = ask(&served, "GO_A2", json!({ "key": "a1" }));
     until("the ask's dispatch is over", || !served.kernel.owner_work_in_flight());
     let schedule = picks_held(&served.kernel);
-    let before = foreign(&served.kernel);
     assert_eq!(served.kernel.send_due_tick("Counter", "push"), DueTickSent::Sent);
     answer(&served, asked);
     schedule.run_free();
     until("the tick and the answer ran and nothing is held", || served.ran.lock().unwrap().len() == 2 && at_rest(&served.kernel));
     let ran = served.ran.lock().unwrap().clone();
     assert!(ran.iter().all(|(_, result)| result.is_ok()), "{ran:?}");
-    assert_eq!(foreign(&served.kernel), before, "the tick or the answer stepped another owner's state in place: {FOREIGN:?}");
     assert!(called_on(&schedule, "A:POKED").starts_with("scheduler-"), "the tick's step of the row was not a call on its kernel");
     assert_eq!(called_on(&schedule, "Counter:BUMP"), "program", "the answer's step of the singleton was not a call on the program's kernel");
     assert_eq!(field(&served.kernel, "A", Some("a1"), "pokes"), json!(1.0));

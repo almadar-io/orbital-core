@@ -1090,7 +1090,7 @@ impl EmbeddedKernel {
     }
 
     /// [`Self::fold_in_order`] for an emit that entered from outside the kernel (another client's push): it is delivered
-    /// to its declared listeners only, guards and payload mapping included, whatever `host_fans_out` and the emit's
+    /// to its declared listeners only, guards and payload mapping included, whatever the emit's
     /// `dispatched` stamp say. Folded now or queued behind older flights, exactly as an answer is.
     pub fn deliver_emit_to_listeners(&self, flight: u64, emitted: EmittedEvent) -> Result<FoldProgress, String> {
         self.deliver_emit(flight, emitted, fold_order::EmitOrigin::Peer)
@@ -1490,12 +1490,6 @@ impl EmbeddedKernel {
     /// The page's locale `i18n/t` paints in when a dispatch names none; the program carries its own messages.
     pub fn set_viewer_locale(&self, locale: Option<String>) -> Result<(), crate::kernel::KernelError> {
         self.kernel.set_viewer_locale(locale)
-    }
-
-    /// Declare that the host runs the listeners of every emit it marks `dispatched` (see
-    /// [`RuntimeKernel::set_host_fans_out`]).
-    pub fn set_host_fans_out(&self, fans_out: bool) {
-        self.kernel.set_host_fans_out(fans_out);
     }
 
     /// Record every step's `@entity` after its effects and carry it on its `TransitionHop` (`observed`), for a

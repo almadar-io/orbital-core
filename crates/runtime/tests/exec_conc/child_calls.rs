@@ -222,12 +222,6 @@ fn got(outcomes: &DispatchOutcomes) -> usize {
     outcomes.iter().filter(|(t, r)| t == "Worker" && r.executed && r.event.as_deref() == Some("GOT")).count()
 }
 
-const FOREIGN: [&str; 3] = ["lockPathForeignSteps", "lockPathForeignChild", "lockPathHeldLaneFallbacks"];
-
-fn counts(kernel: &RuntimeKernel) -> Vec<u64> {
-    FOREIGN.iter().map(|name| table(kernel, name)).collect()
-}
-
 /// `GO` run as `message` or on a host's thread: both rows' reads are in flight together before either is answered, no
 /// child stepped another owner's state in place, and it ends with each row's fetch answered on its own route.
 fn both_rows_read_together(message: bool) -> (Served, DispatchOutcomes, u64) {
@@ -235,7 +229,6 @@ fn both_rows_read_together(message: bool) -> (Served, DispatchOutcomes, u64) {
     let warm = go(&served, "warm", true);
     complete_asks_until(&served, "the warm-up ended", || warm.try_recv().is_ok());
     served.asked.lock().unwrap().clear();
-    let before = counts(&served.kernel);
     let parks = table(&served.kernel, "parksOnOwnerCalls");
     let viewer = if message { "child-message" } else { "child-host" };
     let done = go(&served, viewer, message);
@@ -250,8 +243,6 @@ fn both_rows_read_together(message: bool) -> (Served, DispatchOutcomes, u64) {
         ended.is_some()
     });
     let outcomes = ended.into_inner().unwrap().unwrap().expect("GO succeeded");
-    let deltas: Vec<(&str, u64)> = FOREIGN.iter().zip(counts(&served.kernel).iter().zip(&before)).map(|(name, (now, was))| (*name, now - was)).collect();
-    assert_eq!(deltas, FOREIGN.iter().map(|name| (*name, 0)).collect::<Vec<_>>(), "a child stepped another owner's state in place");
     assert_eq!(got(&outcomes), 2, "each row's fetch answered on its own route: {:?}", steps(&outcomes));
     until("nothing is left", || table(&served.kernel, "parkedCalls") == 0 && table(&served.kernel, "ownerCallsOpen") == 0 && !served.kernel.owner_work_in_flight());
     let parked = table(&served.kernel, "parksOnOwnerCalls") - parks;

@@ -189,6 +189,11 @@ impl RuntimeKernel {
         self.schedule.read().as_ref().map(|(schedule, _)| schedule.clone())
     }
 
+    /// What the schedule this kernel follows recorded; empty when it follows none. Every host reads it the same way.
+    pub fn recorded_schedule(&self) -> Vec<RecordedEntry> {
+        self.followed_schedule().map_or_else(Vec::new, |schedule| schedule.recorded())
+    }
+
     /// The label this thread's steps go by in the schedule: the kernel's own for the program, `scheduler-<n>` for the
     /// place of the process it acts as (P-058 W16: one kernel, the place names the scheduler).
     fn schedule_label(&self, own: &str, place: Option<usize>) -> String {

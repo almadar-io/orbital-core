@@ -1612,11 +1612,7 @@ impl crate::kernel::Turn<'_> {
             // this response); a client-only listener is the exception, its host run being dropped, and so is a listener
             // the client keeps its own copy of that the host's step list shows it did not run (its copy had no arm
             // for it); a response with no step list is no evidence against the stamp.
-            if host_ran
-                && self
-                    .settings.host_fans_out
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if host_ran {
                 let mut reached = fanned.split_off(before);
                 reached.retain(|item| {
                     if client_only.contains(&item.trait_name) {
@@ -1655,7 +1651,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Deliver an emit to its declared listeners only: guards and payload mapping run, the emitter's own arm does not,
-    /// and neither `host_fans_out` nor the emit's `dispatched` stamp narrows who hears it (the push of another
+    /// and the emit's `dispatched` stamp narrows who hears it (the push of another
     /// client's emit, which must run the listeners here and nothing else).
     pub fn deliver_emit_to_listeners(
         &self,

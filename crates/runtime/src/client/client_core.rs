@@ -107,9 +107,6 @@ pub struct ClientCore {
     pub schema: OrbitalSchema,
     /// The kernel's client port and the host I/O it asks for; `None` when the kernel refused the program.
     driver: Option<PortDriver>,
-    /// The render probe's server, painted directly: it walks every trait of every orbital, which no navigation does, and
-    /// reads what the server kernel answers ([`Self::painting_server`]).
-    server: Option<Arc<dyn crate::client::bridge::ServerBridge>>,
     /// Active orbital index.
     pub current_orbital_idx: usize,
     /// Active trait name.
@@ -238,7 +235,6 @@ impl ClientCore {
         let mut core = Self {
             schema,
             driver: None,
-            server: None,
             current_orbital_idx: 0,
             current_trait_name,
             current_state: "browsing".to_string(),
@@ -299,15 +295,35 @@ impl ClientCore {
 
     /// The bridge legs are posted through.
     pub fn bridge(&self) -> Option<Arc<dyn crate::client::bridge::ServerBridge>> {
-        self.server.clone().or_else(|| self.driver.as_ref().and_then(PortDriver::bridge))
+        self.driver.as_ref().and_then(PortDriver::bridge)
     }
 
-    /// A core that paints what `server` answers for each event, with no client kernel between: the Layer-2 render probe,
-    /// which seeds the server's rows and states and walks every trait. Never a host: a host runs on the port.
-    pub fn painting_server(schema: OrbitalSchema, server: Arc<dyn crate::client::bridge::ServerBridge>) -> Self {
-        let mut core = Self::new(schema, None);
-        core.server = Some(server);
-        core
+    /// Store `rows` of `entity_type` on the kernel that steps `reader`, the trait that reads them: this client's when its
+    /// dispatch mode steps in the browser, else the server's (as [`Self::seed_trait`]).
+    pub fn seed_rows(&self, reader: &str, entity_type: &str, rows: Vec<Value>) -> Result<(), String> {
+        let kernel = self.kernel().ok_or_else(|| "this core has no client kernel to seed".to_string())?;
+        if kernel.embedded().dispatch_mode(reader)?.steps_in_browser(true) {
+            return kernel.seed(entity_type, rows);
+        }
+        let bridge = self.bridge().ok_or_else(|| format!("{reader} is stepped by a server, and this core has none"))?;
+        bridge.seed_rows(entity_type, rows).map_err(|e| e.to_string())
+    }
+
+    /// Hold `trait_name` in `from` with `entity` written over its row on every kernel that holds its state: this client's,
+    /// which checks each event against it before any leg, and the server's too when the server steps the trait.
+    pub fn seed_trait(
+        &self,
+        trait_name: &str,
+        from: &str,
+        entity: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<(), String> {
+        let kernel = self.kernel().ok_or_else(|| "this core has no client kernel to seed".to_string())?;
+        kernel.seed_trait(trait_name, from, entity)?;
+        if kernel.embedded().dispatch_mode(trait_name)?.steps_in_browser(true) {
+            return Ok(());
+        }
+        let bridge = self.bridge().ok_or_else(|| format!("{trait_name} is stepped by a server, and this core has none"))?;
+        bridge.seed_trait(trait_name, from, entity).map_err(|e| e.to_string())
     }
 
     fn now_ms(&self) -> u64 {
@@ -321,6 +337,7 @@ impl ClientCore {
             ClientIn::Mount { seeds, .. } => Asked::Mount { traits: seeds.iter().map(|seed| seed.r#trait.clone()).collect() },
             ClientIn::Start
             | ClientIn::Navigate { .. }
+            | ClientIn::OpenOrbital { .. }
             | ClientIn::Location { .. }
             | ClientIn::Back
             | ClientIn::NavigateBack
@@ -618,14 +635,6 @@ impl ClientCore {
 
     /// Mount every trait of the active orbital and paint it, synchronously (the Layer-2 verifier walks orbitals so).
     pub fn init_all_traits_blocking(&mut self) {
-        if self.server.is_some() {
-            let traits = self.current_orbital_traits();
-            self.begin_mount(traits.clone());
-            for trait_name in traits {
-                self.drive_blocking("INIT", Some(&trait_name), Value::Null);
-            }
-            return;
-        }
         let seeds = init_seeds(&self.current_orbital_traits());
         self.begin_mount(seeds.iter().map(|seed| seed.r#trait.clone()).collect());
         self.post(ClientIn::Mount { route: None, crumb: None, seeds, payload: None });
@@ -753,15 +762,6 @@ impl ClientCore {
 
     /// Dispatch one event through the port and paint its answer, doing its legs on this thread.
     pub fn drive_blocking(&mut self, event: &str, trait_name: Option<&str>, payload: Value) {
-        if let Some(server) = self.server.clone() {
-            let orbital = self.orbital_name();
-            let entity_id = extract_entity_id(&payload);
-            match server.send_event_with_options(&orbital, event, entity_id.as_deref(), trait_name, payload) {
-                Ok(response) => self.process_response(event, trait_name.map(str::to_string), response),
-                Err(error) => self.status_message = Some((format!("Error: {error}"), true)),
-            }
-            return;
-        }
         if self.post_control(event, trait_name, payload).is_some() {
             self.run_blocking();
         }
@@ -1059,14 +1059,12 @@ impl ClientCore {
         }
     }
 
-    /// Process a server response into state/entities/slots. `req_trait` = the trait the
-    /// event was fired for (`None` = the active trait). A background per-trait INIT for
-    /// `@trait` indexing must not disturb the active trait's view, but still completes
-    /// its closed circuit (re-queued emits).
+    /// Process a server response into state/entities/slots. `_req_trait` is the trait the event was fired for; the
+    /// kernel already attributed every effect and delivered every emit.
     pub fn process_response(
         &mut self,
         event: &str,
-        req_trait: Option<String>,
+        _req_trait: Option<String>,
         response: EventResponse,
     ) {
         if !response.success {
@@ -1079,12 +1077,25 @@ impl ClientCore {
             return;
         }
 
-        let effective_trait = req_trait.unwrap_or_else(|| self.current_trait_name.clone());
         let active = self.current_trait_name.clone();
 
         for (entity_type, entities) in response.data.iter().flatten() {
             debug!(entity_type = %entity_type, count = entities.len(), "Caching entities");
             self.entities.insert(entity_type.clone(), entities.clone());
+        }
+        // Rows the client kernel holds are its own: a fold lands a server's rows there, not in the response it presents.
+        if let Some(kernel) = self.driver.as_ref().map(|driver| driver.port().kernel()) {
+            let held: Vec<(String, Vec<Value>)> = self
+                .schema
+                .orbitals
+                .iter()
+                .flat_map(|o| std::iter::once(&o.entity).chain(o.auxiliary_entities.iter().flatten()))
+                .filter_map(|entity| match entity {
+                    orbital_core_base::schema::types::EntityRef::Inline(def) => kernel.held_rows(&def.name).map(|rows| (def.name.clone(), rows)),
+                    _ => None,
+                })
+                .collect();
+            self.entities.extend(held);
         }
 
         // The trait that produced each client effect: `clientEffectsByTrait` is the one spelling of source attribution.
@@ -1186,24 +1197,8 @@ impl ClientCore {
             }
         }
 
-        // `emit` no longer appears in `clientEffects` (§156) — it surfaces as
-        // `emittedEvents`, each carrying its own producing trait via `source.trait`, so
-        // a cascade's follow-up re-dispatches to the trait that actually emitted it
-        // (falling back to this response's trait only when unattributed).
-        // A core on the client kernel queues none: the kernel delivered every emit its response carries (the emitter's
-        // own arm and its listeners, a server answer's emits included), so a second dispatch would run them twice.
-        let delivered = self.server.is_none();
-        for emitted in response.emitted_events.into_iter().filter(|_| !delivered) {
-            let origin = emitted
-                .source
-                .and_then(|s| s.r#trait)
-                .unwrap_or_else(|| effective_trait.clone());
-            self.pending_events.push((
-                emitted.event,
-                Some(origin),
-                emitted.payload.unwrap_or(Value::Null),
-            ));
-        }
+        // `emit` no longer appears in `clientEffects` (§156): the kernel delivered every emit its response carries (the
+        // emitter's own arm and its listeners, a server answer's emits included), so the core queues none.
 
         if event == "INIT" {
             let failure = response.rejections.iter().flatten().find(|r| {

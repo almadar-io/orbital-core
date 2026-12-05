@@ -317,7 +317,6 @@ fn a_due_tick_that_reads_a_store_parks_and_a_viewers_call_to_the_program_is_answ
 fn due_ticks_run_one_message_each_in_the_order_sent_and_a_queued_tick_is_not_queued_twice() {
     let served = served(None);
     let schedule = picks_held(&served.kernel);
-    let (program_ticks, foreign) = (table(&served.kernel, "lockPathForeignProgramTick"), table(&served.kernel, "lockPathForeignSteps"));
     for tick in ["a", "b", "c"] {
         assert_eq!(served.kernel.send_due_tick("Clock", tick), DueTickSent::Sent, "{tick}");
     }
@@ -329,8 +328,6 @@ fn due_ticks_run_one_message_each_in_the_order_sent_and_a_queued_tick_is_not_que
     let ran: Vec<String> = schedule.passed().iter().filter_map(|point| point.strip_prefix("program:message:due-tick:Clock:").map(str::to_string)).collect();
     assert_eq!(ran, ["a", "b", "c"]);
     assert_eq!(field(&served.kernel, "Clock", "count"), json!(3.0));
-    assert_eq!(table(&served.kernel, "lockPathForeignProgramTick"), program_ticks, "a tick on the program's own state stepped another owner in place");
-    assert_eq!(table(&served.kernel, "lockPathForeignSteps"), foreign);
 }
 
 // P-058 L4 under one process (EXEC-CONC-15): the program is one process with one mailbox. Each due tick is one message
@@ -431,29 +428,13 @@ fn a_due_tick_a_full_program_mailbox_refuses_is_dropped_and_counted() {
     until("the tick ran", || settled(&served.kernel) && field(&served.kernel, "Clock", "count") == json!(1.0));
 }
 
-const FOREIGN_REASONS: [&str; 9] = [
-    "lockPathForeignChild",
-    "lockPathForeignCompletionRow",
-    "lockPathForeignFrameProgram",
-    "lockPathForeignFrameRow",
-    "lockPathForeignProgramTick",
-    "lockPathForeignProgramHost",
-    "lockPathForeignRowKernel",
-    "lockPathForeignNested",
-    "lockPathForeignHeldLane",
-];
-
 // P-058 L4: a due tick whose cascade reaches a keyed row a row kernel owns reaches it, and whatever of that crossing is
 // stepped in place is never counted as a host's turn on the program: a due tick is the program's tick.
 #[test]
 fn a_due_tick_whose_cascade_reaches_a_row_touches_it_and_never_counts_as_a_hosts_turn() {
     let served = served(None);
-    let before: Vec<u64> = FOREIGN_REASONS.iter().map(|name| table(&served.kernel, name)).collect();
     assert_eq!(served.kernel.send_due_tick("Sender", "touch"), DueTickSent::Sent);
     until("the tick touched its row", || settled(&served.kernel) && line_state(&served.kernel, "ticked") == "touched");
-    let deltas: Vec<(&str, u64)> = FOREIGN_REASONS.iter().zip(&before).map(|(name, was)| (*name, table(&served.kernel, name) - was)).collect();
-    eprintln!("foreign steps of a due tick's crossing: {deltas:?}");
-    assert_eq!(table(&served.kernel, "lockPathForeignProgramHost"), before[5], "a due tick's step counted as a host's turn: {deltas:?}");
 }
 
 // One scheduler: an unwatched hosted guest's tick pass is a message in its own kernel's program mailbox, recorded by a

@@ -784,13 +784,14 @@ impl DispatchScope {
     /// dispatch before it is answered (the watcher may deliver before the answer returns) and released again if the
     /// host neither deferred it nor opened the stream.
     pub fn answer(&self, inner: &dyn Fn(&IoRequest) -> IoAnswer, request: &IoRequest) -> IoAnswer {
-        let (key, stream) = match request {
-            IoRequest::Os { op, key: Some(key), .. } if op.defers_completion() || op.is_stream() => (key, op.is_stream()),
-            // A keyed substrate ask routed `onMessage` is a stream (EXEC-QUEUE-13): every item runs in the asking session.
-            IoRequest::Substrate { key: Some(key), site: Some(site), .. } => (key, site.emit.on_message.is_some()),
-            IoRequest::Guest { key: Some(key), site: Some(_), .. } => (key, false),
-            IoRequest::GuestWork { key: Some(key), site: Some(_), .. } => (key, false),
-            _ => return answered_in_place(inner, serving(request, &self.requester).as_ref().unwrap_or(request)),
+        // An Os ask is booked by its key alone: the booking ages and reports it even before a site routes its answer.
+        let booked = match request {
+            IoRequest::Os { op, key: Some(key), .. } if op.defers_completion() || op.is_stream() => Some((key, op.is_stream())),
+            IoRequest::Os { .. } => None,
+            _ => request.completes_later().map(|(key, _, stream)| (key, stream)),
+        };
+        let Some((key, stream)) = booked else {
+            return answered_in_place(inner, serving(request, &self.requester).as_ref().unwrap_or(request));
         };
         // A store driver's work is awaited by the call of the dispatch that asked it, never by this dispatch's end: its
         // completions run in the frame's mailbox, behind the pass that asked (EXEC-STORE-4).

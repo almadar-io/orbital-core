@@ -200,10 +200,6 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
         .unwrap() as u64
 }
 
-fn foreign_steps(kernel: &RuntimeKernel) -> (u64, u64) {
-    (table(kernel, "lockPathForeignSteps"), table(kernel, "lockPathHeldLaneFallbacks"))
-}
-
 /// Every call answered, no caller waiting, no host scope or session turn kept.
 fn at_baseline(kernel: &RuntimeKernel) -> bool {
     ["ownerCallsOpen", "ownerCallersWaiting", "sessionsWaitingOnCalls", "parkedCalls"].iter().all(|name| table(kernel, name) == 0)
@@ -228,9 +224,7 @@ fn a_viewers_answer_on_its_session_kernel_calls_the_row_and_the_singleton_it_rea
     let served = host(true);
     let schedule = following(&served.kernel);
     let asked = ask(&served, Some("s1"), "View", "ASK", json!({}));
-    let before = foreign_steps(&served.kernel);
     let ran = answer_and_wait(&served, asked);
-    assert_eq!(foreign_steps(&served.kernel), before, "the answer stepped another owner's state in place");
     let row_calls = passed_with(&schedule, ":message:call:Line:");
     let program_calls = passed_with(&schedule, "program:message:call:Counter:");
     // A missing row is created by its first call, which replies with the row's init and the delivery to call again.
@@ -262,9 +256,7 @@ fn a_rows_answer_on_its_row_kernel_calls_the_programs_singleton() {
     let schedule = following(&served.kernel);
     let asked = ask(&served, Some("s1"), "View", "ASKROW", json!({ "key": "k5" }));
     assert!(served.kernel.place_of_site("Line", "k5").is_some(), "the row runs on an owner place");
-    let before = foreign_steps(&served.kernel);
     let ran = answer_and_wait(&served, asked);
-    assert_eq!(foreign_steps(&served.kernel), before, "the row's answer stepped the program's state in place");
     assert_eq!(passed_with(&schedule, "program:message:call:Counter:").len(), 1, "the singleton's unit was not called on the program's kernel: {:?}", schedule.passed());
     until("every call is answered and nothing is kept", || at_baseline(&served.kernel));
 
@@ -284,13 +276,11 @@ fn control_the_programs_detached_answer_still_sends_to_the_rows_owner() {
     let served = host(true);
     let schedule = following(&served.kernel);
     let asked = ask(&served, None, "Counter", "PROGASK", json!({}));
-    let before = foreign_steps(&served.kernel);
     let ran = answer_and_wait(&served, asked);
     assert!(ran.1.is_ok(), "the answer failed: {ran:?}");
     until("the row's owner stepped the message", || field(&served.kernel, None, "Line", Some("k7"), "sum") == json!(2.0) && !served.kernel.owner_work_in_flight());
     assert!(passed_with(&schedule, ":message:call:").is_empty(), "a detached answer made a call: {:?}", schedule.passed());
     assert_eq!(passed_with(&schedule, ":message:deliver:Line:").len(), 1, "the row's delivery was not sent: {:?}", schedule.passed());
-    assert_eq!(foreign_steps(&served.kernel), before);
     until("nothing is kept", || at_baseline(&served.kernel));
 }
 
@@ -298,7 +288,6 @@ fn control_the_programs_detached_answer_still_sends_to_the_rows_owner() {
 #[test]
 fn an_answer_whose_callee_crashes_ends_with_the_crash_and_the_owners_go_on() {
     let served = host(true);
-    let before = foreign_steps(&served.kernel);
     let (event, crashed) = answer_and_wait(&served, ask(&served, Some("s1"), "View", "ASKB", json!({})));
     assert!(served.boomed.load(Ordering::SeqCst), "the callee never asked for BOOM");
     assert_eq!(event, "WAITB");
@@ -307,7 +296,6 @@ fn an_answer_whose_callee_crashes_ends_with_the_crash_and_the_owners_go_on() {
     let (_, next) = answer_and_wait(&served, ask(&served, Some("s1"), "View", "ASK", json!({})));
     assert!(next.is_ok(), "the next answer did not run: {next:?}");
     assert_eq!(field(&served.kernel, None, "Counter", None, "count"), json!(1.0), "the program's kernel did not serve its next call");
-    assert_eq!(foreign_steps(&served.kernel), before);
     until("nothing is kept", || at_baseline(&served.kernel));
 }
 
@@ -353,7 +341,6 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
         schedule.let_pass(&format!("scheduler-{index}"));
     }
     served.kernel.follow_schedule(schedule.clone(), "program");
-    let before = foreign_steps(&served.kernel);
     let answering = {
         let sink = Arc::clone(&served.sink);
         let (key, site) = asked;
@@ -395,7 +382,6 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
     assert!(ran.1.is_ok(), "the answer did not run whole: {ran:?}");
     assert!(served.kernel.session_ended("s1"));
     assert_eq!(field(&served.kernel, None, "Counter", None, "count"), json!(1.0), "the call reached the singleton once");
-    assert_eq!(foreign_steps(&served.kernel), before);
     until("nothing is kept", || at_baseline(&served.kernel));
 }
 

@@ -388,6 +388,14 @@ pub trait ServerBridge: Send + Sync {
         ))
     }
 
+    /// Hold `rows` of the server-held entity `entity_type` in the server's store, so a later fetch reads them. A bridge
+    /// whose rows live elsewhere refuses.
+    fn seed_rows(&self, _entity_type: &str, _rows: Vec<Value>) -> Result<(), BridgeError> {
+        Err(BridgeError::InvalidRequest(
+            "this bridge cannot seed rows".to_string(),
+        ))
+    }
+
     /// `client_id`'s live stream of the dispatches the host runs on its own (an `os/*` completion, a process stream, an
     /// `http` call a client action started). A bridge with no such stream has none.
     fn open_feed(&self, _client_id: &str, _since: Option<&str>) -> Option<Box<dyn crate::client::http::HostFeed>> {
@@ -474,6 +482,21 @@ pub(crate) fn seed_into(
     for row in &rows {
         entities.create(entity_type, row)?;
     }
+    Ok(())
+}
+
+/// Hold `trait_name` in `from` with `entity` written over its row on `kernel`, as a `program/step` request seeds its
+/// trait before the event runs. Shared by `KernelBridge::seed_trait` and `ClientKernel::seed_trait`.
+pub(crate) fn seed_trait_into(
+    kernel: &crate::kernel::RuntimeKernel,
+    trait_name: &str,
+    from: &str,
+    entity: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<(), String> {
+    let turn = kernel.program_turn();
+    let snapshot = crate::step_replay::seeded_snapshot(turn.snapshot_trait(trait_name, None), Some(from), entity)?;
+    turn.restore_trait(trait_name, None, snapshot);
+    turn.seeded_past_lifecycle(trait_name);
     Ok(())
 }
 
@@ -681,16 +704,11 @@ impl ServerBridge for KernelBridge {
         from: &str,
         entity: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> Result<(), BridgeError> {
-        let turn = self.kernel.program_turn();
-        let snapshot = crate::step_replay::seeded_snapshot(
-            turn.snapshot_trait(trait_name, None),
-            Some(from),
-            entity,
-        )
-        .map_err(BridgeError::Server)?;
-        turn.restore_trait(trait_name, None, snapshot);
-        turn.seeded_past_lifecycle(trait_name);
-        Ok(())
+        seed_trait_into(&self.kernel, trait_name, from, entity).map_err(BridgeError::Server)
+    }
+
+    fn seed_rows(&self, entity_type: &str, rows: Vec<Value>) -> Result<(), BridgeError> {
+        self.seed(entity_type, rows).map_err(BridgeError::Server)
     }
 
     fn tick(
