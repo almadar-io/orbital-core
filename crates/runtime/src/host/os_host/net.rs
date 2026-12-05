@@ -57,6 +57,9 @@ pub struct NetTable {
     pub(super) socks: Arc<HandleSlab<SockEntry>>,
     /// Each stream socket's writes, in the order their asks were made.
     writes: Arc<Mutex<HashMap<i64, Arc<WriteQueue>>>>,
+    /// Each listener's watch on the socket poller, waiting for its next connection: closing the listener forgets it.
+    #[cfg(unix)]
+    watches: Arc<Mutex<HashMap<i64, mio::Token>>>,
 }
 
 impl NetTable {
@@ -64,12 +67,31 @@ impl NetTable {
         Self {
             socks: Arc::new(HandleSlab::new(ids)),
             writes: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(unix)]
+            watches: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub(super) fn clear(&self) {
         self.socks.clear();
         self.writes.lock().clear();
+        #[cfg(unix)]
+        self.forget_watches(None);
+    }
+
+    /// Forget the poller watch of listener `id`, or of every listener, once the listener has left the table: its job
+    /// runs here, finds the listener gone and ends its stream, freeing its key.
+    #[cfg(unix)]
+    fn forget_watches(&self, id: Option<i64>) {
+        let forgotten: Vec<mio::Token> = match id {
+            Some(id) => self.watches.lock().remove(&id).into_iter().collect(),
+            None => self.watches.lock().drain().map(|(_, token)| token).collect(),
+        };
+        if let Some(poll) = super::net_poll::NetPoll::shared() {
+            for job in forgotten.into_iter().filter_map(|token| poll.forget(token)) {
+                job();
+            }
+        }
     }
 
     fn queue(&self, id: i64) -> Arc<WriteQueue> {
@@ -403,7 +425,7 @@ pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHo
             &host.handles.completions,
             key,
             site,
-            |job| poll.when_readable(watched, job),
+            |job| poll.when_readable(watched, job).map(|_| ()),
             move |_| recv_on(stream, want),
             |completions, key, site, outcome| completions.deliver(key, site, outcome),
         )
@@ -544,6 +566,20 @@ pub(super) fn listen(
     };
     let socks = host.handles.net.socks.clone();
     let id = socks.insert(SockEntry::Listener(listener));
+    #[cfg(unix)]
+    if let Some(poll) = super::net_poll::NetPoll::shared() {
+        let listening = Arc::new(Listening { op, id, net: host.handles.net.clone(), completions: completions.clone(), key: key.to_string(), site: site.clone(), on_accept, lease, poll: Arc::clone(poll) });
+        if let Err(e) = listening.arm() {
+            completions.cancel_current(key, lease);
+            socks.remove(id);
+            return Err(io_error(op, &e));
+        }
+        return Ok(object([
+            ("sock", Value::Number(id as f64)),
+            ("address", Value::string(local.ip().to_string())),
+            ("port", count(usize::from(local.port()))),
+        ]));
+    }
     let (owned_key, owned_site) = (key.to_string(), site.clone());
     let thread_name = format!("os-listen-{key}");
     let gave_up = {
@@ -570,8 +606,96 @@ pub(super) fn listen(
     ]))
 }
 
-/// Accepts on the listener the table holds, so closing the handle stops listening at once. It runs supervised: a panic
-/// in `on_accept` restarts the loop on the same listener and lease.
+/// A listener waiting on the socket poller for its next connection (unix): no thread is held while none is waiting. Each
+/// time the listener is readable a worker accepts every waiting connection, then watches it again (P-058 W19b-2).
+#[cfg(unix)]
+struct Listening {
+    op: OsOp,
+    id: i64,
+    net: NetTable,
+    completions: Arc<Completions>,
+    key: String,
+    site: CallSite,
+    on_accept: OnAccept,
+    lease: u64,
+    poll: Arc<super::net_poll::NetPoll>,
+}
+
+#[cfg(unix)]
+impl Listening {
+    /// Watch the listener the table holds for its next connection; under the table's lock, so a close either runs
+    /// before (nothing is watched) or after (the watch is recorded, and the close forgets it).
+    fn arm(self: &Arc<Self>) -> io::Result<()> {
+        let armed = self.net.socks.with(self.id, |entry| {
+            let SockEntry::Listener(listener) = entry else { return Ok(()) };
+            let watched = listener.try_clone()?;
+            let next = Arc::clone(self);
+            let token = self.poll.when_readable(watched, Box::new(move || next.accept_ready()))?;
+            self.net.watches.lock().insert(self.id, token);
+            Ok(())
+        });
+        armed.unwrap_or(Ok(()))
+    }
+
+    /// Accept every waiting connection, then watch again; a panic in `on_accept` is logged and the listener keeps
+    /// listening.
+    fn accept_ready(self: Arc<Self>) {
+        let (op, key, site, lease) = (self.op, self.key.as_str(), &self.site, self.lease);
+        let completions = &self.completions;
+        loop {
+            if !completions.is_current(key, lease) {
+                return;
+            }
+            let accepted = self.net.socks.with(self.id, |entry| match entry {
+                SockEntry::Listener(listener) => Some(listener.accept()),
+                _ => None,
+            });
+            let Some(Some(accepted)) = accepted else {
+                completions.cancel_current(key, lease);
+                return;
+            };
+            match accepted {
+                Ok((stream, peer)) => {
+                    let ready = stream.set_nonblocking(false).map_err(|e| io_error(op, &e)).and_then(|()| set_stream_timeouts(op, &stream));
+                    if let Err(error) = ready {
+                        tracing::warn!(key, %peer, error = %error.message, "an accepted connection could not be set up; it is dropped and the listener keeps listening");
+                        continue;
+                    }
+                    let on_accept = self.on_accept;
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_accept(stream, peer, &self.net.socks, completions, key, site, lease))) {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(panic) => {
+                            let why = panic.downcast_ref::<&str>().map(|text| text.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                            tracing::error!(key, %peer, %why, "a listener's accept crashed; the connection is dropped and the listener keeps listening");
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if accept_error_is_transient(&e) => {
+                    tracing::warn!(key, error = %e, "accept failed for want of a resource; the listener keeps listening");
+                    std::thread::sleep(ACCEPT_BACKOFF);
+                    break;
+                }
+                Err(e) => {
+                    if completions.claim_current(key, lease) {
+                        completions.deliver(key, site, Err(io_error(op, &e)));
+                    }
+                    return;
+                }
+            }
+        }
+        if let Err(e) = self.arm() {
+            if completions.claim_current(key, lease) {
+                completions.deliver(key, site, Err(io_error(op, &e)));
+            }
+        }
+    }
+}
+
+/// Accepts on the listener the table holds, so closing the handle stops listening at once (a host with no socket
+/// poller). It runs supervised: a panic in `on_accept` restarts the loop on the same listener and lease.
 fn accept_loop(
     op: OsOp,
     id: i64,
@@ -683,7 +807,10 @@ pub(super) fn close(args: &[Value], table: &NetTable) -> Option<Result<Value, Os
         Err(e) => return Some(Err(e)),
     };
     table.writes.lock().remove(&id);
-    table.socks.remove(id).map(|entry| {
+    let removed = table.socks.remove(id);
+    #[cfg(unix)]
+    table.forget_watches(Some(id));
+    removed.map(|entry| {
         // A keyed read pending on this socket holds a duplicate of it; shutting down ends the connection for both.
         if let SockEntry::Stream(stream) = entry {
             let _ = stream.shutdown(Shutdown::Both);
@@ -790,8 +917,10 @@ mod accept_tests {
         deliver_connection(stream, peer, socks, completions, key, site, lease)
     }
 
+    // P-058 W19b-2: a listener waits on the socket poller and holds no thread; a panic in `on_accept` drops that one
+    // connection and the listener accepts the next. Closing it ends the stream and frees its key.
     #[test]
-    fn an_accept_loop_whose_on_accept_panics_is_restarted_and_accepts_the_next_connection() {
+    fn a_listener_whose_on_accept_panics_accepts_the_next_connection_and_holds_no_thread() {
         use super::super::completion::OsCompletionSink;
         use super::super::supervise::thread_named;
         use orbital_core_base::os_grants::{NetGrant, OsGrants};
@@ -826,18 +955,17 @@ mod accept_tests {
         let (listener, port) = (field("sock"), field("port") as u16);
         let _crashed = TcpStream::connect(("127.0.0.1", port)).expect("first connect");
         let _accepted = TcpStream::connect(("127.0.0.1", port)).expect("second connect");
-        let delivered = rx.recv_timeout(Duration::from_secs(5)).expect("the restarted loop accepts the next connection");
+        let delivered = rx.recv_timeout(Duration::from_secs(5)).expect("the listener accepts the next connection");
         assert!(delivered.as_ref().is_ok_and(|v| v.as_object().is_some_and(|m| m.get("sock").is_some())), "{delivered:?}");
-        let row = thread_named(&name).expect("the listener's thread is supervised");
-        assert!(row.restarts == 1 && !row.given_up && row.last_crash.as_deref() == Some("an injected accept crash"), "{row:?}");
+        assert!(thread_named(&name).is_none(), "the listener holds a thread: {:?}", thread_named(&name));
 
         close(&[Value::Number(listener as f64)], &handles.net).expect("a socket").expect("closed");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while thread_named(&name).is_some() {
-            assert!(Instant::now() < deadline, "control: closing the listener ends its loop on purpose: {:?}", thread_named(&name));
+        while handles.completions.is_live(key) {
+            assert!(Instant::now() < deadline, "the closed listener's key is freed");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!handles.completions.is_live(key), "the closed listener's key is freed, not restarted");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "control: the closed listener no longer listens");
         handles.close_all();
     }
 

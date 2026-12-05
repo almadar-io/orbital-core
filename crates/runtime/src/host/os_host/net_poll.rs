@@ -1,12 +1,12 @@
-//! The host's one socket poller (unix): a keyed read on a socket waits here for the socket to be readable, holding no
-//! thread, and only then runs on a worker ([`super::workers::Workers`]), so an idle connection costs no thread.
+//! The host's one socket poller (unix): a keyed read on a socket, and a listener waiting for its next connection, waits
+//! here for the socket to be readable, holding no thread, and only then runs on a worker ([`super::workers::Workers`]),
+//! so an idle connection or listener costs no thread.
 
 use super::supervise::{self, Exit};
 use super::workers::Workers;
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 use std::collections::HashMap;
-use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct Waiter {
-    socket: TcpStream,
+    socket: Box<dyn AsRawFd + Send>,
     job: Job,
 }
 
@@ -70,20 +70,31 @@ impl NetPoll {
         }
     }
 
-    /// Run `job` on a worker once `socket` is readable (data, end of stream or an error is waiting).
-    pub(crate) fn when_readable(&self, socket: TcpStream, job: Job) -> std::io::Result<()> {
+    /// Run `job` on a worker once `socket` is readable (data, end of stream, an error or a connection is waiting). The
+    /// poller holds `socket` until then; the token names the watch for [`Self::forget`].
+    pub(crate) fn when_readable(&self, socket: impl AsRawFd + Send + 'static, job: Job) -> std::io::Result<Token> {
         let token = Token(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let fd = socket.as_raw_fd();
         let mut waiting = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.given_up.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("the socket poller crashed too often and was given up on"));
         }
-        waiting.insert(token, Waiter { socket, job });
+        waiting.insert(token, Waiter { socket: Box::new(socket), job });
         if let Err(error) = self.registry.register(&mut SourceFd(&fd), token, Interest::READABLE) {
             waiting.remove(&token);
             return Err(error);
         }
-        Ok(())
+        Ok(token)
+    }
+
+    /// Drop the watch `token` names and the socket it holds, so a closed listener stops at once; its job is handed back
+    /// for the caller to run now.
+    pub(crate) fn forget(&self, token: Token) -> Option<Job> {
+        let waiter = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&token);
+        waiter.map(|Waiter { socket, job }| {
+            let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
+            job
+        })
     }
 
     fn poll_once(&self, poll: &mut Poll, events: &mut Events) -> std::io::Result<()> {
@@ -120,6 +131,7 @@ impl NetPoll {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::net::TcpStream;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
