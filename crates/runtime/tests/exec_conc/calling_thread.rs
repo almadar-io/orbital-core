@@ -86,8 +86,7 @@ fn settle(kernel: &RuntimeKernel) {
 fn a_detached_delivery_is_a_message_on_both() {
     for kernel in [served_with(program()), served_here_with(program())] {
         {
-            let _detached = kernel.enter_detached();
-            kernel.program_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k2" })).unwrap()).unwrap();
+            kernel.detached_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k2" })).unwrap()).unwrap();
         }
         settle(&kernel);
         until("the row stepped", || state(&kernel, None, "Line", Some("k2")) == "done" && !kernel.owner_work_in_flight());

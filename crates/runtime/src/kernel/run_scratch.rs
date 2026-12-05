@@ -134,12 +134,6 @@ impl ScratchKey {
         acting_scratch(self.id)
     }
 
-    /// Every scratch of this kernel a unit has installed now.
-    #[cfg(test)]
-    pub(super) fn all(&self) -> Vec<Arc<RunScratch>> {
-        self.units.scratches(self.kernel())
-    }
-
     /// The scratch of the run this thread steps on this kernel.
     pub(crate) fn current(&self) -> Arc<RunScratch> {
         self.units.scratch(self.kernel())

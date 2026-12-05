@@ -213,13 +213,16 @@ fn a_panic_inside_an_effect_answers_crashed_and_the_steps_writes_stay_unwritten(
     serves_next(&bare.kernel);
 }
 
+// EXEC-CONC-14 (W19b): a service answered inside Nest's step dispatches back into the program that step holds. Nothing
+// could answer it while the step waits, so it is refused, never run in place: Boom never runs, nothing crashes, and the
+// outer dispatch ends.
 #[test]
-fn a_panic_inside_a_nested_dispatch_fails_the_outermost_dispatch() {
+fn a_dispatch_a_service_posts_into_the_program_its_step_holds_is_refused_and_never_runs_in_place() {
     let bare = bare();
     let before = held(&bare.kernel);
-    let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch("Nest", None, "GO", Value::Null)));
-    crashed("Boom, dispatched in place inside Nest's effect, panicked", ran);
-    assert_eq!(table(&bare.kernel, "dispatchesCrashed"), 1, "one crash: the nested dispatch did not answer it on its own");
+    bare.kernel.program_turn().dispatch("Nest", None, "GO", Value::Null).expect("Nest's dispatch ends");
+    assert!(field(&bare.kernel, "Boom", "boom").is_null(), "the refused dispatch ran Boom in place");
+    assert_eq!(table(&bare.kernel, "dispatchesCrashed"), 0);
     assert_eq!(held(&bare.kernel), before);
     serves_next(&bare.kernel);
 }

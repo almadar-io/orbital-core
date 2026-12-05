@@ -212,16 +212,14 @@ fn a_message_to_a_busy_row_owner_waits_for_the_one_before_it() {
     kernel.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");
     {
-        let _detached = kernel.enter_detached();
-        kernel.program_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
+        kernel.detached_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "x", "n": 10 }))).unwrap();
     }
     let held = schedule.await_parked(1);
     let work = held[0].clone();
     assert!(work.starts_with("scheduler-") && work.ends_with(":unit-begin"), "WORK is held on the row's scheduler: {held:?}");
     {
         // NEXT is sent while WORK is held inside its unit on the row's owner.
-        let _detached = kernel.enter_detached();
-        kernel.program_turn().dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
+        kernel.detached_turn().dispatch("Desk", None, "THEN", payload(json!({ "key": "x" }))).unwrap();
     }
     schedule.allow(&work);
     schedule.await_at(&format!("{}:unit-end", work.strip_suffix(":unit-begin").unwrap()));
@@ -247,8 +245,7 @@ fn a_rows_own_follow_on_steps_the_same_row_on_every_schedule() {
     assert!(matches!(line_state(&hosted, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&hosted, None));
     let kernel = served_with(ordered_rows());
     {
-        let _detached = kernel.enter_detached();
-        kernel.program_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
+        kernel.detached_turn().dispatch("Desk", None, "GO", payload(json!({ "key": "f", "n": 10 }))).unwrap();
     }
     wait_for(&kernel, "f", "done");
     assert!(matches!(line_state(&kernel, None).as_str(), "" | "idle"), "the singleton never stepped: {}", line_state(&kernel, None));

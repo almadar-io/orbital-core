@@ -382,7 +382,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 Landing::Sent(reply)
             }
-            drive::Entry::Ran(ran) => Landing::Ran(ran),
+            drive::Entry::Refused(error) => Landing::Ran(Err(error)),
         };
         EnvelopeReply { id, judged, landing }
     }

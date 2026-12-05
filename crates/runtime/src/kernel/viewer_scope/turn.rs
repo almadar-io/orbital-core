@@ -36,6 +36,8 @@ pub struct Turn<'k> {
     process: Option<ProcessId>,
     /// How many units this turn has entered and not yet left.
     units_entered: Cell<usize>,
+    /// The turn runs its own process's work in place ([`Turn::run_own`]): an entry it starts is admitted.
+    own_run: Cell<bool>,
     /// Migration only (P-058 step 11): this turn's first context on the thread's frames, for code not yet stepping by its
     /// turn.
     _root: Option<ThreadEntry>,
@@ -157,6 +159,12 @@ impl RuntimeKernel {
         self.turn_of(&requester.context)
     }
 
+    /// A host's turn in the program session whose work is detached: nobody awaits its cascade, so its deliveries to other
+    /// owners are sent, not called (EXEC-CONC-11).
+    pub fn detached_turn(&self) -> Turn<'_> {
+        self.program_turn().detached()
+    }
+
     /// A host's turn in the program session, whatever session its thread entered (P-058 step 11 port step 2b): a host
     /// names the program session by value, as it names a tab's with [`Self::host_turn`].
     pub fn program_turn(&self) -> Turn<'_> {
@@ -167,8 +175,16 @@ impl RuntimeKernel {
 }
 
 impl<'k> Turn<'k> {
+    /// This turn with its work detached: nobody awaits its cascade, so its deliveries to other owners are sent (EXEC-CONC-11).
+    pub fn detached(mut self) -> Self {
+        let context = &self.first.context;
+        self.first.context = Arc::clone(context).stepping_as(context.session.clone(), context.asker.clone(), true);
+        self.first.detached = true;
+        self
+    }
+
     fn born(kernel: &'k RuntimeKernel, first: Frame, root: Option<ThreadEntry>) -> Self {
-        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), _root: root, _acting: None }
+        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), own_run: Cell::new(false), _root: root, _acting: None }
     }
 
     /// The kernel this turn runs on.
@@ -204,8 +220,23 @@ impl<'k> Turn<'k> {
     }
 
     /// Whether this turn is inside a unit it entered.
+    #[cfg(test)]
     pub(crate) fn unit_entered(&self) -> bool {
         self.units_entered.get() > 0
+    }
+
+    /// Admit a dispatch entry on this turn: the kernel's rule ([`RuntimeKernel::admit_entry`]), and always for the turn's
+    /// own work run in place.
+    pub(crate) fn admit_entry(&self) -> Result<(), crate::kernel::KernelError> {
+        if self.own_run.get() {
+            return Ok(());
+        }
+        self.kernel.admit_entry()
+    }
+
+    /// Mark this turn as running its own process's work in place until the guard drops.
+    pub(crate) fn own_run(&self) -> OwnRun<'_> {
+        OwnRun(&self.own_run, self.own_run.replace(true))
     }
 
     fn innermost<R>(&self, read: impl FnOnce(&Frame) -> R) -> R {
@@ -434,5 +465,14 @@ mod tests {
         }
         assert_eq!(turn.thread_session().as_deref(), Some("outer"));
         assert!(!turn.program_step() && !turn.on_seam());
+    }
+}
+
+/// A turn running its own process's work in place; dropping it puts back what the turn had.
+pub(crate) struct OwnRun<'t>(&'t Cell<bool>, bool);
+
+impl Drop for OwnRun<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
     }
 }

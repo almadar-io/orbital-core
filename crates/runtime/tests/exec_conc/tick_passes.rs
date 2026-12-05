@@ -347,8 +347,7 @@ fn a_pass_of_many_due_ticks_is_one_turn_per_tick_and_the_programs_next_message_w
         assert_eq!(served.kernel.send_due_tick("Clock", tick), DueTickSent::Sent, "{tick}");
     }
     {
-        let _detached = served.kernel.enter_detached();
-        served.kernel.program_turn().dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
+        served.kernel.detached_turn().dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
     }
     schedule.run_free();
     until("the ticks and the row's message ran", || settled(&served.kernel) && line_state(&served.kernel, "between") == "touched");

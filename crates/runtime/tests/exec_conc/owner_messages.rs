@@ -31,8 +31,7 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 }
 
 fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
-    let _detached = kernel.enter_detached();
-    kernel.program_turn().dispatch(trait_name, None, event, payload(body)).unwrap();
+    kernel.detached_turn().dispatch(trait_name, None, event, payload(body)).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
@@ -670,8 +669,7 @@ fn asked_row(sent: bool) -> String {
         identity::sign_in_as(kernel, "s1", "alice", json!({}));
     });
     {
-        let turn = served.kernel.host_turn(Some("s1"));
-        let _detached = sent.then(|| served.kernel.enter_detached());
+        let turn = if sent { served.kernel.host_turn(Some("s1")).detached() } else { served.kernel.host_turn(Some("s1")) };
         turn.dispatch("View", None, "PUSH", payload(json!({ "key": "a" }))).unwrap();
     }
     let state = || served.kernel.program_turn().get_state("Line", Some("a")).map(|s| s.current_state).unwrap_or_default();

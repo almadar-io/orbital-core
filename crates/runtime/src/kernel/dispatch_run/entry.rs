@@ -456,12 +456,10 @@ impl crate::kernel::Turn<'_> {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        if let Some(owner) = self.session_entry_owner() {
-            return self.acting_as(owner.clone()).dispatch_entered(trait_name, entity_id, event_name, payload, delivery, log);
-        }
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let (delivery, log) = (delivery.cloned(), log.cloned());
-        self.run_here(move |kernel| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
+        let target = entity_id.clone().map(|row| (trait_name.clone(), row));
+        self.run_here_to(target.as_ref().map(|(t, r)| (t.as_str(), r.as_str())), move |kernel| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
     }
 
     /// A dispatch the program answers for and no viewer asked: an inbound hook's delivery. Its steps are program-session
@@ -550,9 +548,6 @@ impl crate::kernel::Turn<'_> {
         event_name: &str,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        if let Some(owner) = self.session_entry_owner() {
-            return self.acting_as(owner.clone()).dispatch_each(traits, entity_id, event_name, payload);
-        }
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.map(str::to_string), event_name.to_string());
         self.run_here(move |kernel| kernel.start_dispatch_each(&traits, entity_id.as_deref(), &event_name, payload, None, None))
     }
@@ -588,10 +583,6 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).dispatch_mount(seeds, entity_id, payload);
-        }
         self.dispatch_route_mount(None, seeds, entity_id, payload)
     }
 
@@ -604,10 +595,6 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).dispatch_route_mount(route, seeds, entity_id, payload);
-        }
         self.dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
 
@@ -631,10 +618,6 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload);
-        }
         let payload = self.with_route_params(route, payload);
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
@@ -715,7 +698,7 @@ impl crate::kernel::Turn<'_> {
         log: Option<&DispatchLog>,
         program_step: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner().or_else(|| self.row_dispatch_owner(trait_name, entity_id)) {
+        if let Some(owner) = self.session_owner() {
             let _locale = self.carry_locale(&owner);
             return self.acting_as(owner.clone()).start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step).map(|progress| RuntimeKernel::owned_by(progress, &owner));
         }
@@ -1180,7 +1163,7 @@ impl crate::kernel::Turn<'_> {
         }
         let (trait_name, row, event_name, tick) = (trait_name.to_string(), row.map(str::to_string), event_name.to_string(), tick.map(str::to_string));
         let outcomes = self
-            .run_here(move |kernel| kernel.start_isolated_step(&trait_name, row.as_deref(), &event_name, payload, tick.as_deref()))
+            .run_own(move |kernel| kernel.start_isolated_step(&trait_name, row.as_deref(), &event_name, payload, tick.as_deref()))
             .map_err(|e| e.to_string())?;
         if let Some(ran) = self.introspect.client_run.lock().as_mut() {
             ran.extend(outcomes.iter().cloned());

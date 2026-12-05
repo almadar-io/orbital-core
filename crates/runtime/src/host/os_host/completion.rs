@@ -1029,7 +1029,7 @@ impl KernelCompletionSink {
     }
 
     /// [`Self::begin_dispatch_in`] for a dispatch that steps in `session`, named by its message, never read off a thread.
-    fn begin_dispatch_as(&self, client_id: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>, session: Option<Arc<str>>) -> DispatchScope {
+    pub fn begin_dispatch_as(&self, client_id: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>, session: Option<Arc<str>>) -> DispatchScope {
         self.scope(Arc::new(Requester {
             client_id: client_id.map(str::to_string),
             lineage,
@@ -1192,12 +1192,10 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
 }
 
 impl KernelCompletionSink {
-    /// The program's kernel, acting as the process that owns `site`'s row unless this thread already does (P-058 W16).
-    fn owner_turn(&self, site: &CallSite, key: &str) -> Option<(Arc<RuntimeKernel>, Option<crate::kernel::run_scratch::Acting>)> {
-        let owner = self.owner_kernel(site, key)?;
-        let kernel = self.kernel.upgrade()?;
-        let acting = (kernel.acting().as_ref() != Some(&owner)).then(|| kernel.act_as(owner));
-        Some((kernel, acting))
+    /// The program's kernel for a completion run: it runs as its owner's mailbox message (`run_taken` made that process its
+    /// turn's), so it acts as no one else.
+    fn owner_turn(&self) -> Option<Arc<RuntimeKernel>> {
+        self.kernel.upgrade()
     }
 
     /// The kernel that owns `site`'s row (EXEC-CONC-10): a scheduler for a program-wide row, else the program's.
@@ -1343,7 +1341,7 @@ impl KernelCompletionSink {
 
     fn complete_now(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
         let outcome = self.finish_tls(key, outcome);
-        let Some((kernel, _acting)) = self.owner_turn(site, key) else { return };
+        let Some(kernel) = self.owner_turn() else { return };
         match kernel.completion_route(site, key, outcome) {
             Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed),
             None => self.answer_unrouted(key),
@@ -1372,7 +1370,7 @@ impl KernelCompletionSink {
     }
 
     fn ended_now(&self, site: &CallSite, key: &str) {
-        let Some((kernel, _acting)) = self.owner_turn(site, key) else { return };
+        let Some(kernel) = self.owner_turn() else { return };
         let requester = self.requesters.lock().remove(key).map(|(requester, _, _)| requester).unwrap_or_default();
         let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
@@ -1441,7 +1439,7 @@ impl KernelCompletionSink {
     /// it defers again keeps that requester. The route itself runs through [`RuntimeKernel::dispatch_route`].
     fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool) {
         // A completion that outlives its kernel has nothing to dispatch into.
-        let Some((kernel, _acting)) = self.owner_turn(site, key) else { return };
+        let Some(kernel) = self.owner_turn() else { return };
         let (requester, ticket) = self.requester_of(key);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
         let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));

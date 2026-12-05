@@ -337,7 +337,11 @@ impl StepKernel {
         let in_leg_host = host.clone();
         let held = held_run.clone();
         let run = move || {
-            let sent = kernel.program_turn().run_entry(move |process| {
+            // A step of "self" is the asking process's own work inside its own turn (EXEC-METAL-7): it runs on that turn,
+            // never as a message to the mailbox the turn holds. A hosted guest's step is posted by its host as the
+            // guest's message; any other kernel's step is that kernel's message.
+            let posted_by_host = stepping_self || host.is_some();
+            let step = move |process: &crate::kernel::Turn<'_>| -> Result<_, KernelError> {
                 let _session = session.as_deref().map(|name| process.enter_session(name));
                 let from = match from {
                     Some(from) => from,
@@ -366,7 +370,8 @@ impl StepKernel {
                     now,
                 };
                 Ok(process.step_isolated(input))
-            });
+            };
+            let sent = if posted_by_host { step(&kernel.program_turn()) } else { kernel.program_turn().run_entry(step) };
             sent.map_err(|error| error.to_string()).and_then(|answer| answer)
         };
         let in_leg = request.leg.clone();
@@ -1299,16 +1304,17 @@ impl crate::kernel::Turn<'_> {
                 // The answer goes under `step`: its own `key` (a keyed delivery's row) is not the call's key.
                 let run = prepared.run;
                 let answered = move || run().map(|step| record([("step", step)]));
-                // A keyed, routed commit into a guest is a message the asker never waits on in place: the host runs it
-                // off this dispatch and the answer arrives as the call site's keyed route (G-ORBITAL-CORE-290).
-                let routed = if prepared.guest { key.zip(self.step_io().routed_os_site()) } else { None };
-                let Some((key, site)) = routed else {
+                // A commit into a guest is a host ask the asker parks on, never a run in its turn (EXEC-CONC-14): the guest
+                // may call back into the asker's process. Keyed and routed, its answer arrives as the call site's keyed
+                // route (G-ORBITAL-CORE-290).
+                if !prepared.guest {
                     return Some(answered().map_err(|failure| OsError::new(OsErrorKind::Invalid, failure)));
-                };
+                }
+                let (key, site) = key.zip(self.step_io().routed_os_site()).map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
                 let work = crate::resumable::GuestWorkOnce::of(Box::new(move || {
                     answered().map_err(|failure| crate::agent_ports::guest_failure(OsErrorKind::Invalid, failure))
                 }));
-                return Some(match self.step_io().guest_work_at("kernel/commit", work, args.to_vec(), Some(key.to_string()), Some(site)) {
+                return Some(match self.step_io().guest_work_at("kernel/commit", work, args.to_vec(), key, site) {
                     Ok(answer) => Ok(answer.unwrap_or(Value::Null)),
                     Err(failure) => Err(OsError::new(OsErrorKind::Invalid, failure.message)),
                 });

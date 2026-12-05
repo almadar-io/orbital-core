@@ -97,8 +97,9 @@ fn line_state(kernel: &RuntimeKernel) -> Option<String> {
 // (S9f, owner 2026-12-02): a process runs one message at a time, so a raw host start into a held process is refused as
 // `ProcessBusy` (DISPATCH_REFUSED), never run beside the parked one. The outer dispatch ends whole, the refused dispatch
 // reached no row (the row stays idle), and no foreign step, nested step or held-lane fallback is counted (those keys
-// read 0). Nested crossings stay refused for a run under a `NestedRun` token (`owners.rs`,
-// `an_untokened_entry_on_a_stepping_thread_is_refused_and_a_tokened_nested_run_is_admitted`).
+// read 0). Nested crossings stay refused for a raw start answering its holder's host ask (`owners.rs`,
+// `an_entry_on_a_stepping_thread_is_refused_unless_it_answers_its_holders_ask`); a dispatch posted from a turn is a
+// message to its process (EXEC-CONC-14), never a run in place.
 #[test]
 fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answered_is_refused_as_busy() {
     let (kernel, answer, sink, _handles) = served();

@@ -470,7 +470,7 @@ pub(crate) fn run_session(
         let (start_trait, start_row, start_event, start_payload) = (trait_name.clone(), row.map(str::to_string), event.to_string(), payload.clone());
         let start: super::viewer_dispatch::DispatchStart =
             Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, start_payload, None, None));
-        let ran = post_guest_start(&session.kernel, None, Some((trait_name.as_str(), event)), start, Some(answer))
+        let ran = post_guest_start(&session.kernel, None, Some((trait_name.as_str(), event)), None, start, Some(answer))
             .map_err(|e| io(format!("program/dispatch: {e}")))?
             .ok_or_else(|| io("program/dispatch: the step asked no host, yet was left parked on one".to_string()))?;
         outcomes.extend(ran);
@@ -568,6 +568,7 @@ fn post_guest_start(
     kernel: &Arc<RuntimeKernel>,
     client: Option<&str>,
     named: Option<(&str, &str)>,
+    row: Option<&str>,
     start: super::viewer_dispatch::DispatchStart,
     answer: Option<&(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync)>,
 ) -> Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> {
@@ -579,6 +580,9 @@ fn post_guest_start(
     let mut dispatch = ViewerDispatch::new(client.map(str::to_string), None, None, start).asked_by_host(token);
     if let Some((trait_name, event)) = named {
         dispatch = dispatch.naming(trait_name, event);
+        if let Some(row) = row {
+            dispatch = dispatch.addressed_to(trait_name, row);
+        }
     }
     let reply = kernel.host_turn(client).post_dispatch(dispatch, PostTo::Guest { calls_back: false, program_only: false });
     loop {
@@ -606,6 +610,7 @@ fn post_guest_start(
     kernel: &Arc<RuntimeKernel>,
     client: Option<&str>,
     _named: Option<(&str, &str)>,
+    _row: Option<&str>,
     start: super::viewer_dispatch::DispatchStart,
     answer: Option<&(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync)>,
 ) -> Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> {
@@ -614,6 +619,23 @@ fn post_guest_start(
         (progress, Some(answer)) => crate::resumable::drive_concurrent(kernel, progress, answer).map(Some),
         (crate::resumable::Progress::Await { .. }, None) => Ok(None),
     }
+}
+
+/// One dispatch into the guest `kernel` with no host of its own, for the tab `viewer` (the program when none), posted to
+/// the guest's process and waited on; a step that asks a host is refused, there is none.
+fn post_guest_dispatch(
+    kernel: &Arc<RuntimeKernel>,
+    viewer: Option<&str>,
+    trait_name: &str,
+    row: Option<&str>,
+    event: &str,
+    payload: Value,
+) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+    let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
+    let start: super::viewer_dispatch::DispatchStart =
+        Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+    post_guest_start(kernel, viewer, Some((trait_name, event)), row, start, None)?
+        .ok_or_else(|| super::KernelError::Internal(format!("the guest's dispatch of {trait_name} {event} asked a host, and a guest with no host has none to answer it")).into())
 }
 
 /// The outcomes of one tick firing on a guest with no host: a firing that parked on a host ask is refused, there is none.
@@ -791,7 +813,9 @@ fn run_guest_request(
             post_guest_mount(kernel, request.client_id.as_deref(), request.route.as_deref(), seeds, payload).map_err(|e| e.to_string())
         }
         (Some(_), _) | (None, None) => Ok(Vec::new()),
-        (None, Some(target)) => guest.dispatch(target, request.entity_id.as_deref(), &request.event, payload).map_err(|e| e.to_string()),
+        (None, Some(target)) => {
+            post_guest_dispatch(kernel, request.client_id.as_deref(), target, request.entity_id.as_deref(), &request.event, payload).map_err(|e| e.to_string())
+        }
     };
     ran.map_err(|e| AgentPortFailure {
         error: format!("program/dispatch: {e}"),
@@ -3005,7 +3029,7 @@ impl crate::kernel::Turn<'_> {
                 // A refused keyed delivery also answers its reason as data (`errors`), apart from the envelope id its text names.
                 None => {
                     turn.take_key_refusal();
-                    turn.dispatch(trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
+                    post_guest_dispatch(guest, viewer.as_deref(), trait_name, row.as_deref(), event, payload.clone()).map_err(|e| AgentPortFailure {
                         error: format!("program/dispatch: {e}"),
                         errors: turn.take_key_refusal().into_iter().collect(),
                     })?
@@ -3078,7 +3102,7 @@ impl crate::kernel::Turn<'_> {
             let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
             let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
             let event = orbital_core_base::bus_event::tick_event_key(&tick);
-            let done = ticked(post_guest_start(guest, viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), start, None), &trait_name, &tick)?;
+            let done = ticked(post_guest_start(guest, viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, None), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -3101,7 +3125,7 @@ impl crate::kernel::Turn<'_> {
                     let (start_trait, start_tick, start_rows) = (trait_name.clone(), tick.clone(), rows.clone());
                     let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &start_rows));
                     let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                    ticked(post_guest_start(guest, armed.as_deref(), Some((trait_name.as_str(), event.as_str())), start, None), &trait_name, &tick)?
+                    ticked(post_guest_start(guest, armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, None), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));

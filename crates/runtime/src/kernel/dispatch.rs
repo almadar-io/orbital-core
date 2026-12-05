@@ -220,9 +220,6 @@ impl crate::kernel::Turn<'_> {
         event_name: &str,
         payload: Value,
     ) -> Result<ProcessEventResult, KernelError> {
-        if let Some(owner) = self.session_entry_owner() {
-            return self.acting_as(owner).process_event(trait_name, entity_id, event_name, payload);
-        }
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         self.run_entry(move |kernel| kernel.process_event_in_turn(&trait_name, entity_id.as_deref(), &event_name, payload))
     }

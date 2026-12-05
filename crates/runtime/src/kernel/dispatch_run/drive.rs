@@ -3,10 +3,11 @@
 use super::*;
 use crate::kernel::owners::ChildWait;
 
-/// A host's entry as [`crate::kernel::Turn::post_entry`] left it: sent to the program's mailbox, or run where it is.
+/// A host's entry as [`crate::kernel::Turn::post_entry`] left it: sent to the program's mailbox, or refused because
+/// nothing could answer it while its poster waits (EXEC-CONC-14).
 pub(in crate::kernel) enum Entry {
     Sent { reply: crate::kernel::viewer_dispatch::ViewerReply, program: Arc<RuntimeKernel>, here: bool },
-    Ran(Result<DispatchOutcomes, KernelError>),
+    Refused(KernelError),
 }
 
 impl RuntimeKernel {
@@ -14,22 +15,6 @@ impl RuntimeKernel {
     /// drives it.
     pub(crate) fn entry_program(&self) -> Option<Arc<RuntimeKernel>> {
         self.here_program()
-    }
-
-    /// Run the dispatch `start` begins to its end on this thread, in place: only a dispatch nested in a run of its own
-    /// owner comes here. The kernel answers its asks itself, at the ask point where it can (a row, `os`, a plain service
-    /// call: answered and journaled, so the step is evaluated once) and between steps for the rest. It never parks on a
-    /// call or yields its turn.
-    pub(in crate::kernel) fn run_nested(
-        &self,
-        run: crate::kernel::owners::NestedRun,
-        start: impl FnOnce() -> Result<Progress<DispatchOutcomes>, DispatchError>,
-    ) -> Result<DispatchOutcomes, KernelError> {
-        let _nested = self.nest(&run);
-        let _now = self.answer_kernel_now_in(self.scratch());
-        let _in_place = crate::kernel::scheduler::TurnBudget::off();
-        let started = start().map_err(Self::kernel_error)?;
-        crate::resumable::drive_blocking(self, started, &|request| self.io.answer_here(request)).map_err(Self::kernel_error)
     }
 
     pub(in crate::kernel) fn kernel_error(error: DispatchError) -> KernelError {
@@ -258,31 +243,66 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     /// Run the dispatch `start` begins to its end for a host's thread: a message to the program's mailbox, run in turns
     /// bounded at [`crate::kernel::owners::UNITS_PER_TURN`] units by the calling-thread scheduler while this thread drains
-    /// until the reply lands; the kernel answers its asks itself. Only an entry that runs where it is (nested in a run, on
-    /// the seam, running a step on this kernel) is [`Self::run_nested`]. A kernel a host's own threads serve takes the same send and
-    /// waits on the reply.
+    /// until the reply lands; the kernel answers its asks itself. An entry nothing could answer while its caller waits (its own
+    /// turn holds the program's process, a step of this kernel runs on this thread) is refused, never run in place. A
+    /// kernel a host's own threads serve takes the same send and waits on the reply.
     pub(in crate::kernel) fn run_here(
         &self,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
-        match self.post_entry(start) {
+        self.run_here_to(None, start)
+    }
+
+    /// [`Self::run_here`] for an entry addressed to `trait_name`'s keyed `row`: the message goes to that row's process
+    /// (P-058 L8b).
+    pub(in crate::kernel) fn run_here_to(
+        &self,
+        target: Option<(&str, &str)>,
+        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        match self.post_entry_to(target, start) {
             Entry::Sent { reply, program, here: true } => program.await_entry(reply).map_err(RuntimeKernel::kernel_error),
             Entry::Sent { reply, program, here: false } => program.await_served_entry(reply).map_err(RuntimeKernel::kernel_error),
-            Entry::Ran(ran) => ran,
+            Entry::Refused(error) => Err(error),
         }
     }
 
+    /// Run the dispatch `start` begins to its end on this turn: the asking process's own work inside its own turn (a
+    /// `.lolo` kernel's step of "self", EXEC-METAL-7), never a message to the mailbox the turn holds. The kernel answers
+    /// its asks itself, and the run never parks or yields the turn it runs in.
+    pub(in crate::kernel) fn run_own(
+        &self,
+        start: impl FnOnce(&crate::kernel::Turn<'_>) -> Result<Progress<DispatchOutcomes>, DispatchError>,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let kernel = self.kernel();
+        let _now = kernel.answer_kernel_now_in(self.scratch());
+        let _in_place = crate::kernel::scheduler::TurnBudget::off();
+        let started = {
+            let _own = self.own_run();
+            start(self).map_err(RuntimeKernel::kernel_error)?
+        };
+        crate::resumable::drive_blocking(kernel, started, &|request| kernel.io.answer_here(request)).map_err(RuntimeKernel::kernel_error)
+    }
+
     /// Send the dispatch `start` begins to the program's mailbox as [`Self::run_here`] does, without waiting for it: the
-    /// sent reply, or the result of an entry that runs where it is.
+    /// sent reply, or the refusal of an entry nothing could answer.
     pub(in crate::kernel) fn post_entry(
         &self,
+        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Entry {
+        self.post_entry_to(None, start)
+    }
+
+    fn post_entry_to(
+        &self,
+        target: Option<(&str, &str)>,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Entry {
         let (program, here) = match self.entry_program() {
             Some(program) => (program, true),
             None => match self.host_served_program() {
                 Some(program) => (program, false),
-                None => return Entry::Ran(self.nested_run().and_then(|run| self.run_nested(run, || start(self)))),
+                None => return Entry::Refused(crate::kernel::Turn::refused_post()),
             },
         };
         let sent: crate::kernel::viewer_dispatch::DispatchStart = {
@@ -294,12 +314,14 @@ impl crate::kernel::Turn<'_> {
                 start(&entered)
             })
         };
-        match self.on(&program).send_guest_dispatch(crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, None, sent), false) {
+        let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, None, sent);
+        let dispatch = match target {
+            Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
+            None => dispatch,
+        };
+        match self.on(&program).send_guest_dispatch(dispatch, false) {
             Ok(reply) => Entry::Sent { reply, program, here },
-            Err(dispatch) => {
-                let start = dispatch.into_start();
-                Entry::Ran(self.nested_run().and_then(|run| self.run_nested(run, || start(self))))
-            }
+            Err(_) => Entry::Refused(crate::kernel::Turn::refused_post()),
         }
     }
 

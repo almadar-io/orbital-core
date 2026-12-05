@@ -708,12 +708,13 @@ impl IoPort {
         }
     }
 
-    /// Install `answer` for the steps this port's views run, until the guard drops.
+    /// Install `answer` for the steps this port's views run, until the guard drops: a port with no run answers here.
+    #[cfg(test)]
     pub(crate) fn answer_now(&self, answer: Arc<NowFn>) -> AnswerNow<'_> {
         self.install_now(self.now_slot(), NowCall::Host(answer))
     }
 
-    /// [`Self::answer_now`] on the scratch of `run`: the asks of the views [`Self::view_in`] gave that run's turns.
+    /// Install `answer` on the scratch of `run`: the asks of the views [`Self::view_in`] gave that run's turns.
     pub(crate) fn answer_now_in(&self, run: Arc<crate::kernel::run_scratch::RunScratch>, answer: Arc<NowFn>) -> AnswerNow<'_> {
         self.install_now(NowSlot::Run(run), NowCall::Host(answer))
     }

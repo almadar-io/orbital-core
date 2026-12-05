@@ -27,8 +27,7 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 }
 
 fn detached(kernel: &RuntimeKernel, event: &str, key: &str) {
-    let _detached = kernel.enter_detached();
-    kernel.program_turn().dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
+    kernel.detached_turn().dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {

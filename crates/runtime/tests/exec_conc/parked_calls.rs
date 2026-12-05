@@ -415,9 +415,10 @@ fn a_session_ended_while_its_dispatch_is_parked_drops_it_and_its_waiter_hears_th
     assert!(table(&served.kernel, "endedSessions") >= 1);
 }
 
-// A dispatch nested in place inside a viewer's dispatch that parks (its host ask answered on the scheduler thread by a
-// second dispatch of the same session) is a nested crossing: it is refused, never waited out on the scheduler thread
-// (owner 2026-12-02), and the outer dispatch ends. The control that follows is the same look driven by a host's thread.
+// A raw start a host's answer makes inside a viewer's dispatch that parks (its host ask answered on the scheduler thread by
+// a second dispatch of the same session) is a synchronous frame that cannot park: it is refused, never waited out on the
+// scheduler thread (owner 2026-12-02), and the outer dispatch ends. The posted form of the same dispatch is a message
+// to its process (EXEC-CONC-14). The control that follows is the same look driven by a host's thread.
 #[test]
 fn a_dispatch_nested_in_place_inside_a_viewers_message_is_refused_and_the_outer_one_ends() {
     let served = served();
@@ -901,8 +902,7 @@ fn owner_store_program() -> OrbitalSchema {
 }
 
 fn detached(kernel: &RuntimeKernel, trait_name: &str, event: &str, body: serde_json::Value) {
-    let _detached = kernel.enter_detached();
-    kernel.program_turn().dispatch(trait_name, None, event, payload(body)).unwrap();
+    kernel.detached_turn().dispatch(trait_name, None, event, payload(body)).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {

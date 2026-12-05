@@ -77,21 +77,12 @@ pub(crate) struct Held {
     runner: Weak<dyn OwnerRunner>,
     program: Weak<RuntimeKernel>,
     pub(crate) token: Option<u64>,
+    locale: Option<String>,
 }
 
 impl Held {
     pub(crate) fn what(&self) -> String {
         self.reply.as_ref().map(ReplyTo::what).unwrap_or_default()
-    }
-
-    /// The runner that drives this cascade, while it lives.
-    pub(crate) fn runner(&self) -> Option<Arc<dyn OwnerRunner>> {
-        self.runner.upgrade()
-    }
-
-    /// Whether this cascade is a viewer's dispatch.
-    pub(crate) fn is_viewer(&self) -> bool {
-        matches!(self.reply, Some(ReplyTo::Viewer { .. }))
     }
 
     /// Whether the turn is its process's own message (a viewer's dispatch or a due tick), which a park on host asks holds.
@@ -189,7 +180,7 @@ impl Drop for Held {
 impl RuntimeKernel {
     fn held(&self, runner: &Arc<dyn OwnerRunner>, reply: ReplyTo, scope: Box<dyn AskScope>, token: Option<u64>) -> Held {
         let program = self.owners.program();
-        Held { reply: Some(reply), scope, runner: Arc::downgrade(runner), program, token }
+        Held { reply: Some(reply), scope, runner: Arc::downgrade(runner), program, token, locale: None }
     }
 
     /// A message's cascade (a delivery, a tick, a due tick), first at `(trait, row, event)`, driven as the program's own
@@ -250,7 +241,8 @@ impl RuntimeKernel {
         let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, locale, .. } = dispatch;
         let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
         let _serving = entered.serving(scope.handle());
-        let held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);
+        let mut held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);
+        held.locale = locale.clone();
         let _locale = match locale.as_deref().map(|locale| entered.enter_locale(Some(locale))).transpose() {
             Ok(guard) => guard,
             Err(error) => return self.end_held(runner, held, Err(DispatchError::Kernel(error))),
@@ -274,7 +266,11 @@ impl RuntimeKernel {
         };
         let program = held.program.upgrade();
         let on = program.as_deref().unwrap_or(self);
-        let _viewer = held.viewer_thread().map(|thread| on.enter_viewer_thread(&thread));
+        let viewer = held.viewer_thread().map(|thread| on.viewer_turn(&thread));
+        let _locale = match viewer.as_ref().zip(held.locale.as_deref()).map(|(viewer, locale)| viewer.enter_locale(Some(locale))).transpose() {
+            Ok(guard) => guard,
+            Err(error) => return self.end_held(runner, held, Err(DispatchError::Kernel(error))),
+        };
         let _requester = match &held.reply {
             Some(ReplyTo::Completion(end)) => Some(self.enter_context(&end.context)),
             _ => None,

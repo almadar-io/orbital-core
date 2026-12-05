@@ -19,7 +19,6 @@ use std::sync::Arc;
 struct AskedTurn {
     token: u64,
     requests: Vec<PendingRequest>,
-    holds: bool,
     parked: HostParked,
     kernel: Arc<RuntimeKernel>,
 }
@@ -99,7 +98,7 @@ impl HereRunner {
             return;
         };
         match kernel.park_for_host(turn, frame, holds, requests.clone()) {
-            Ok(parked) => self.asked.lock().push(AskedTurn { token, requests, holds, parked, kernel: own }),
+            Ok(parked) => self.asked.lock().push(AskedTurn { token, requests, parked, kernel: own }),
             Err((turn, _)) => {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "a turn asked the host with no running process to park in; its dispatch ends");
             }

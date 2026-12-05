@@ -288,10 +288,7 @@ fn a_sessions_second_dispatch_waits_while_its_first_waits_on_a_call_to_a_held_ro
 #[test]
 fn control_detached_work_on_a_keyed_row_is_still_sent() {
     let served = served();
-    let outcomes = {
-        let _detached = served.kernel.enter_detached();
-        hit(&served.kernel, "s1", "k9", 2)
-    };
+    let outcomes = served.kernel.host_turn(Some("s1")).detached().dispatch("View", None, "HIT", payload(json!({ "key": "k9", "n": 2 }))).expect("HIT ran");
     assert!(!outcomes.iter().any(|(t, _)| t == "Line"), "a detached dispatch stepped the row itself");
     until("the row's owner stepped the message", || served.kernel.program_turn().get_state("Line", Some("k9")).is_some_and(|s| s.current_state == "idle") && !served.kernel.owner_work_in_flight());
     assert!(calls_closed(&served.kernel), "a detached dispatch made a call");

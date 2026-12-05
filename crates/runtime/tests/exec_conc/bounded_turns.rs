@@ -117,8 +117,7 @@ fn served() -> Served {
 }
 
 fn detached(kernel: &RuntimeKernel, event: &str, key: &str, n: usize) {
-    let _detached = kernel.enter_detached();
-    kernel.program_turn().dispatch("Desk", None, event, payload(json!({ "key": key, "n": n }))).unwrap();
+    kernel.detached_turn().dispatch("Desk", None, event, payload(json!({ "key": key, "n": n }))).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {

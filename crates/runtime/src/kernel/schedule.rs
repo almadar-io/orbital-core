@@ -378,64 +378,6 @@ mod tests {
         })
     }
 
-    /// [`work`] on a thread that acts as `owner`.
-    fn work_as(kernel: Arc<RuntimeKernel>, row: &'static str, owner: Arc<crate::kernel::owners::Apart>) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            let _owner = owner.act(&kernel);
-            kernel.program_turn().dispatch("Line", Some(row), "WORK", from_json_value(&json!({})).unwrap()).unwrap();
-        })
-    }
-
-    fn one_held(kernel: &RuntimeKernel) -> Option<u64> {
-        match kernel.held_dispatches().as_slice() {
-            [one] => Some(*one),
-            [] => None,
-            many => panic!("one unit runs for the owner, yet it holds {} origins", many.len()),
-        }
-    }
-
-    /// Two owners, each stopped inside a unit of its own dispatch; answers what `a` reads as the dispatch whose unit it
-    /// is running before and after `b` began its unit. With `b` absent, both are owners of the one program `a`.
-    fn origin_seen_by_a_around_bs_unit(a: Arc<RuntimeKernel>, b: Option<Arc<RuntimeKernel>>) -> (Option<u64>, Option<u64>) {
-        let schedule = Schedule::new();
-        let (owner_a, owner_b) = (Arc::new(crate::kernel::owners::Apart::new("a")), Arc::new(crate::kernel::owners::Apart::new("b")));
-        a.follow_schedule(schedule.clone(), "a");
-        let ran_a = work_as(a.clone(), "row-a", owner_a.clone());
-        schedule.await_at("a:unit-begin");
-        let read_a = || {
-            let _a = owner_a.act(&a);
-            one_held(&a)
-        };
-        let before = read_a();
-        let ran_b = match b {
-            Some(b) => {
-                b.follow_schedule(schedule.clone(), "b");
-                work(b, "row-b")
-            }
-            None => work_as(a.clone(), "row-b", owner_b),
-        };
-        schedule.await_at("b:unit-begin");
-        let after = read_a();
-        schedule.run_free();
-        ran_a.join().unwrap();
-        ran_b.join().unwrap();
-        (before, after)
-    }
-
-    #[test]
-    fn an_owners_unit_keeps_its_dispatch_origin_while_another_owner_steps() {
-        let (before, after) = origin_seen_by_a_around_bs_unit(program(), None);
-        assert!(before.is_some(), "a unit in flight holds its dispatch's origin");
-        assert_eq!(after, before, "another owner's unit replaced the origin of the unit this owner is running");
-    }
-
-    #[test]
-    fn control_two_programs_never_share_a_dispatch_origin() {
-        let (before, after) = origin_seen_by_a_around_bs_unit(program(), Some(program()));
-        assert!(before.is_some());
-        assert_eq!(after, before);
-    }
-
     #[test]
     fn a_kernel_stops_at_its_points_until_they_are_allowed_and_the_order_is_recorded() {
         let kernel = program();

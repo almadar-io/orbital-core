@@ -111,12 +111,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// The origins every unit running on this kernel holds now, whichever thread runs it.
-    #[cfg(test)]
-    pub(super) fn held_dispatches(&self) -> Vec<u64> {
-        self.step.scratches.all().iter().filter_map(|scratch| scratch.held_origin.read().as_ref().map(|origin| origin.seq)).collect()
-    }
-
     fn orbital_traits(&self, orbital: &str) -> Option<Vec<String>> {
         self.program().schemas.values().find_map(|schema| {
             schema.orbitals.iter().find(|o| o.name == orbital).map(|o| {

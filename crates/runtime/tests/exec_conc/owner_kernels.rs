@@ -60,40 +60,23 @@ fn until(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
+/// S9 (owner 2026-12-02) under one process (owner 2026-12-05): a second thread's entry into a process another thread's
+/// entry stands inside is never refused. Both address row `a` of `Line`, one process (P-058 L8b), so the second runs once
+/// the held unit ends, and both end.
 #[test]
-fn two_owners_step_two_rows_in_parallel_and_the_program_reads_both() {
-    let program = Arc::new(crate::support::TestKernel::server().register(program()));
-    let schedule = Schedule::new();
-    program.follow_schedule(schedule.clone(), "program");
-    let a = { let p = Arc::clone(&program); std::thread::spawn(move || { let _one = p.act_apart("one"); work(&p, "a", 1) }) };
-    let b = { let p = Arc::clone(&program); std::thread::spawn(move || { let _two = p.act_apart("two"); work(&p, "b", 1) }) };
-    // Each owner is inside a unit of its own while the other is: neither waited for the other.
-    schedule.await_at("one:unit-begin");
-    schedule.await_at("two:unit-begin");
-    schedule.run_free();
-    (a.join().unwrap(), b.join().unwrap());
-    assert_eq!(state(&program, "a"), "done", "the program reads row a as owner one committed it");
-    assert_eq!(state(&program, "b"), "done");
-    let _other = program.act_apart("other");
-    assert_eq!(state(&program, "a"), "done", "and so does every other owner");
-}
-
-/// S9 (owner 2026-12-02) under one process (owner 2026-12-05): a second thread's entry into a kernel one thread stands
-/// inside is never refused. `Line`'s rows are the program process's (no endpoint schedules them), so it runs once the
-/// held unit ends, and both commit; two processes' entries run side by side (`scheduler::here` tests).
-#[test]
-fn a_second_entry_into_a_kernel_another_thread_steps_in_is_never_refused_and_runs_after_the_held_unit() {
+fn a_second_entry_into_a_process_another_thread_steps_in_is_never_refused_and_runs_after_the_held_unit() {
     let program = Arc::new(crate::support::TestKernel::server().register(program()));
     let schedule = Schedule::new();
     program.follow_schedule(schedule.clone(), "k");
     let a = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "a", 1)) };
-    schedule.await_at("k:unit-begin");
-    let b = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "b", 1)) };
+    let held = schedule.await_parked(1);
+    assert!(held.iter().all(|point| point.ends_with(":unit-begin")), "{held:?}");
+    let b = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "a", 1)) };
     std::thread::sleep(Duration::from_millis(100));
-    assert!(!b.is_finished(), "the second entry stepped the program process while its held unit ran");
+    assert!(!b.is_finished(), "the second entry stepped row a's process while its held unit ran");
     schedule.run_free();
     (a.join().unwrap(), b.join().unwrap());
-    assert_eq!((state(&program, "a"), state(&program, "b")), ("done".to_string(), "done".to_string()));
+    assert_eq!(state(&program, "a"), "done");
 }
 
 /// A program kernel whose host runs its owners (a completion sink is installed), as the native server's is.
@@ -155,9 +138,8 @@ fn a_served_program_steps_its_rows_on_their_owners_in_parallel() {
     let rows: Vec<String> = (0..16).map(|i| format!("r{i}")).collect();
     {
         // As a completion no one awaits (a socket read on the central orb) fans out: its deliveries are sent.
-        let _detached = kernel.enter_detached();
         for row in &rows {
-            kernel.program_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap();
+            kernel.detached_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap();
         }
     }
     // With two schedulers or more, two of them are inside a unit of a row of theirs at once.
@@ -193,7 +175,6 @@ fn a_served_http_endpoints_keyed_rows_are_owned_by_schedulers_and_run_in_paralle
     let runs: Vec<_> = rows.iter().map(|row| {
         let (kernel, row) = (Arc::clone(&kernel), row.clone());
         std::thread::spawn(move || {
-            let _on = kernel.act_as_site("Line", &row);
             kernel.program_turn().dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap()
         })
     }).collect();
@@ -219,8 +200,7 @@ fn an_owners_running_message_is_work_in_flight_until_it_ends() {
     let kernel = served();
     let n = sized(&kernel, Duration::from_millis(200));
     {
-        let _detached = kernel.enter_detached();
-        kernel.program_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "w1", "n": n })).unwrap()).unwrap();
+        kernel.detached_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "w1", "n": n })).unwrap()).unwrap();
     }
     assert!(kernel.owner_work_in_flight(), "the row's message is waiting or running");
     wait_done(&kernel, &["w1"], Duration::from_secs(30));
@@ -398,8 +378,7 @@ fn a_served_programs_singletons_stay_on_the_program_kernel_one_after_the_other()
     schedule.run_free();
     let singleton = |name: &str| kernel.program_turn().get_state(name, None).map(|s| s.current_state).unwrap_or_default();
     {
-        let _detached = kernel.enter_detached();
-        kernel.program_turn().dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
+        kernel.detached_turn().dispatch("Hub", None, "GO", from_json_value(&json!({ "n": 1 })).unwrap()).unwrap();
     }
     assert!((1..8).all(|i| singleton(&format!("S{i}")) == "done"), "the detached dispatch stepped every singleton in place, none was sent");
     let passed = schedule.passed();
