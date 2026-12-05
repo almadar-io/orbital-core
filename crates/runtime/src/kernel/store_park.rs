@@ -168,7 +168,7 @@ impl std::fmt::Debug for StoreCalls {
 fn entity_of(request: &IoRequest) -> Option<&str> {
     match request {
         IoRequest::ReadRow { entity_type, .. }
-        | IoRequest::ListRows { entity_type }
+        | IoRequest::ListRows { entity_type, .. }
         | IoRequest::QueryRows { entity_type, .. } => Some(entity_type),
         _ => None,
     }
@@ -270,7 +270,7 @@ impl StoreCalls {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
         let mut open = self.0.lock();
-        if let IoRequest::WriteRows { batch } = &ask.request {
+        if let IoRequest::WriteRows { batch, .. } = &ask.request {
             for call in open.iter_mut() {
                 if entity_of(&call.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)) {
                     call.shares = false;
@@ -458,19 +458,18 @@ mod tests {
         IoRequest::ReadRow {
             entity_type: entity.into(),
             id: id.into(),
+            collection: entity.into(),
         }
     }
 
     fn write(entity: &str) -> IoRequest {
-        IoRequest::WriteRows {
-            batch: RowWriteBatch {
+        IoRequest::write_rows_in(RowWriteBatch {
                 ops: vec![RowWriteOp::Upsert {
                     entity_type: entity.into(),
                     data: Value::Null,
                 }],
                 on_failure: RowWriteFailureMode::Atomic,
-            },
-        }
+            }, str::to_string)
     }
 
     /// A read whose driver deferred work `w-<key>` and has parked on it.

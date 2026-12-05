@@ -19,6 +19,7 @@ impl EntitySource for IoPort {
         }
         match self.ask(|| IoRequest::ReadRow {
             entity_type: entity_type.to_string(),
+            collection: self.store_of(entity_type),
             id: id.to_string(),
         }) {
             Asked::Answer(IoAnswer::Row(Ok(Value::Null))) => {
@@ -53,6 +54,7 @@ impl EntitySource for IoPort {
         }
         match self.ask(|| IoRequest::WriteRow {
             entity_type: entity_type.to_string(),
+            collection: self.store_of(entity_type),
             id: id.to_string(),
             data: data.clone(),
         }) {
@@ -79,6 +81,7 @@ impl EntitySource for IoPort {
         }
         match self.ask(|| IoRequest::CreateRow {
             entity_type: entity_type.to_string(),
+            collection: self.store_of(entity_type),
             data: data.clone(),
         }) {
             Asked::Answer(IoAnswer::Row(row)) => {
@@ -103,6 +106,7 @@ impl EntitySource for IoPort {
         }
         match self.ask(|| IoRequest::DeleteRow {
             entity_type: entity_type.to_string(),
+            collection: self.store_of(entity_type),
             id: id.to_string(),
         }) {
             Asked::Answer(IoAnswer::Deleted(done)) => {
@@ -133,6 +137,7 @@ impl EntitySource for IoPort {
         }
         match self.ask(|| IoRequest::ListRows {
             entity_type: entity_type.to_string(),
+            collection: self.store_of(entity_type),
         }) {
             Asked::Answer(IoAnswer::Rows(rows)) => rows,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
@@ -179,6 +184,7 @@ impl EntitySource for IoPort {
         if sends {
             match self.ask(|| IoRequest::QueryRows {
                 entity_type: entity_type.to_string(),
+                collection: self.store_of(entity_type),
                 query: query.clone(),
                 project: RowProjection::Rows,
             }) {
@@ -227,6 +233,7 @@ impl EntitySource for IoPort {
             Some(reason) => self.notice("kernel.fetch.pushdown-fallback", entity_type, reason, &refused_query(query)),
             None => match self.ask(|| IoRequest::QueryRows {
                 entity_type: entity_type.to_string(),
+                collection: self.store_of(entity_type),
                 query: query.clone(),
                 project: RowProjection::Ids,
             }) {
@@ -310,6 +317,7 @@ impl EntitySource for IoPort {
 
     fn bind_collection(&self, entity_type: &str, collection: &str) {
         self.collections.write().insert(entity_type.to_string(), collection.to_string());
+        self.memory.bind_collection(entity_type, collection);
         self.source.bind_collection(entity_type, collection)
     }
 
@@ -368,6 +376,7 @@ impl IoPort {
     fn ask_narrowed(&self, entity_type: &str, narrowed: &RowQuery) -> Result<Option<RowPage>, String> {
         match self.ask(|| IoRequest::QueryRows {
             entity_type: entity_type.to_string(),
+            collection: self.store_of(entity_type),
             query: narrowed.clone(),
             project: RowProjection::Rows,
         }) {

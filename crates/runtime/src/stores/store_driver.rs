@@ -194,7 +194,7 @@ pub fn verb_for(
     indexes_of: &dyn Fn(&str) -> Vec<EntityIndex>,
 ) -> Option<DriverVerb> {
     let (event, payload) = match request {
-        IoRequest::ReadRow { entity_type, id } => (
+        IoRequest::ReadRow { entity_type, id, .. } => (
             ROW_READ,
             to_value(&ReadVerb {
                 key,
@@ -203,7 +203,7 @@ pub fn verb_for(
                 id,
             }),
         ),
-        IoRequest::ListRows { entity_type } => (
+        IoRequest::ListRows { entity_type, .. } => (
             ROW_LIST,
             to_value(&ListVerb {
                 key,
@@ -215,6 +215,7 @@ pub fn verb_for(
             entity_type,
             query,
             project,
+            ..
         } => (
             ROWS_QUERY,
             to_value(&QueryVerb {
@@ -226,7 +227,7 @@ pub fn verb_for(
                 indexes: indexes_of(entity_type),
             }),
         ),
-        IoRequest::WriteRows { batch } => {
+        IoRequest::WriteRows { batch, .. } => {
             let collections = batch
                 .ops
                 .iter()
@@ -365,6 +366,7 @@ mod tests {
         IoRequest::ReadRow {
             entity_type: "Ticket".into(),
             id: "t1".into(),
+            collection: "Ticket".into(),
         }
     }
 
@@ -373,16 +375,14 @@ mod tests {
             from_json_value(&(serde_json::json!({"kind": "compare", "field": "used", "op": "==", "value": false})))
             .unwrap()
         });
-        IoRequest::WriteRows {
-            batch: RowWriteBatch {
+        IoRequest::write_rows_in(RowWriteBatch {
                 ops: vec![RowWriteOp::Delete {
                     entity_type: "Ticket".into(),
                     id: "t1".into(),
                     guard,
                 }],
                 on_failure: RowWriteFailureMode::Stop,
-            },
-        }
+            }, str::to_string)
     }
 
     #[test]
@@ -410,7 +410,7 @@ mod tests {
             value_to_json(&read.payload),
             serde_json::json!({"key": "k", "entityType": "Ticket", "collection": "tickets_tbl", "id": "t1"})
         );
-        let list = verb_for(&IoRequest::ListRows { entity_type: "Ticket".into() }, "k", &declared, &no_paths).unwrap();
+        let list = verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into() }, "k", &declared, &no_paths).unwrap();
         assert_eq!(
             value_to_json(&list.payload),
             serde_json::json!({"key": "k", "entityType": "Ticket", "collection": "tickets_tbl"})
@@ -419,6 +419,7 @@ mod tests {
             entity_type: "Ticket".into(),
             query: RowQuery::default(),
             project: RowProjection::Ids,
+            collection: "Ticket".into(),
         };
         let query = verb_for(&query, "k", &declared, &no_paths).unwrap();
         assert_eq!(value_to_json(&query.payload)["collection"], "tickets_tbl");
@@ -444,7 +445,7 @@ mod tests {
 
     #[test]
     fn the_query_and_write_verbs_carry_the_declared_index_paths_of_their_entities() {
-        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows };
+        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows, collection: "Ticket".into() };
         let expected = serde_json::json!([{ "fields": ["kind"], "nearest": { "field": "embedding", "dimension": 3 } }]);
         let query = verb_for(&query, "k", &declared, &paths).unwrap();
         assert_eq!(value_to_json(&query.payload)["indexes"], expected);
@@ -454,7 +455,7 @@ mod tests {
 
     #[test]
     fn control_an_entity_declaring_no_index_paths_carries_no_indexes_field() {
-        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows };
+        let query = IoRequest::QueryRows { entity_type: "Ticket".into(), query: RowQuery::default(), project: RowProjection::Rows, collection: "Ticket".into() };
         for verb in [verb_for(&query, "k", &declared, &no_paths).unwrap(), verb_for(&take(false), "k", &declared, &no_paths).unwrap()] {
             let payload = value_to_json(&verb.payload);
             assert!(!payload.as_object().unwrap().contains_key("indexes"), "{payload}");
@@ -466,7 +467,7 @@ mod tests {
         let other = |_: &str| None;
         for verb in [
             verb_for(&read(), "k", &other, &no_paths).unwrap(),
-            verb_for(&IoRequest::ListRows { entity_type: "Ticket".into() }, "k", &other, &no_paths).unwrap(),
+            verb_for(&IoRequest::ListRows { entity_type: "Ticket".into(), collection: "Ticket".into() }, "k", &other, &no_paths).unwrap(),
             verb_for(&take(false), "k", &other, &no_paths).unwrap(),
         ] {
             let payload = value_to_json(&verb.payload);
@@ -529,7 +530,8 @@ mod tests {
         assert!(verb_for(
             &IoRequest::DeleteRow {
                 entity_type: "T".into(),
-                id: "1".into()
+                id: "1".into(),
+                collection: "T".into(),
             },
             "k",
             &|_| None,
@@ -565,6 +567,7 @@ mod tests {
             entity_type: "T".into(),
             query: RowQuery::default(),
             project: RowProjection::Ids,
+            collection: "T".into(),
         };
         let ids = answer_for(
             &ids_query,
@@ -587,6 +590,7 @@ mod tests {
             entity_type: "T".into(),
             query: RowQuery::default(),
             project: RowProjection::Rows,
+            collection: "T".into(),
         };
         let r = json(serde_json::json!({"key": "k", "reason": "no push-down"}));
         assert_eq!(

@@ -151,6 +151,22 @@ pub struct BlockingHost<'a> {
     pub substrate: Option<&'a dyn SubstrateHandler>,
 }
 
+/// The store an ask's `collections` names for `entity_type`: the kernel names one for every entity it writes.
+fn store_named(collections: &std::collections::BTreeMap<String, String>, entity_type: &str) -> Result<String, String> {
+    collections.get(entity_type).cloned().ok_or_else(|| format!("the row ask names no store for {entity_type}"))
+}
+
+/// `batch` keyed by the stores the ask names, as a source that keys its storage by store answers it.
+fn stored_batch(batch: &RowWriteBatch, collections: &std::collections::BTreeMap<String, String>) -> Result<RowWriteBatch, String> {
+    let ops = batch.ops.iter().map(|op| Ok(op.clone().in_store(store_named(collections, op.entity_type())?))).collect::<Result<_, String>>()?;
+    Ok(RowWriteBatch { ops, on_failure: batch.on_failure })
+}
+
+/// [`stored_batch`] for a commit's rows.
+fn stored_rows(rows: &[RowCommit], collections: &std::collections::BTreeMap<String, String>) -> Result<Vec<RowCommit>, String> {
+    rows.iter().map(|row| Ok(RowCommit { entity_type: store_named(collections, &row.entity_type)?, ..row.clone() })).collect()
+}
+
 impl BlockingHost<'_> {
     pub fn answer(&self, request: &IoRequest) -> IoAnswer {
         self.answer_at(None, request)
@@ -159,47 +175,55 @@ impl BlockingHost<'_> {
     /// [`Self::answer`] with `Clock` read from the kernel's configured `clock` when it has one.
     pub fn answer_at(&self, clock: Option<&crate::config::DispatchClock>, request: &IoRequest) -> IoAnswer {
         match request {
-            IoRequest::ReadRow { entity_type, id } => IoAnswer::Row(
+            IoRequest::ReadRow { collection, id, .. } => IoAnswer::Row(
                 self.source
-                    .find(entity_type, id)
+                    .find(collection, id)
                     .map(|row| row.map_or(Value::Null, |r| (*r).clone())),
             ),
-            IoRequest::ListRows { entity_type } => IoAnswer::Rows(self.source.list(entity_type)),
+            IoRequest::ListRows { collection, .. } => IoAnswer::Rows(self.source.list(collection)),
             IoRequest::QueryRows {
-                entity_type,
+                collection,
                 query,
                 project: RowProjection::Rows,
-            } => match self.source.query_page(entity_type, query) {
+                ..
+            } => match self.source.query_page(collection, query) {
                 QueryAnswer::Rows(page) => IoAnswer::Page(Ok(page)),
                 QueryAnswer::Declined(reason) => IoAnswer::QueryUnsupported(reason),
                 QueryAnswer::Failed(message) => IoAnswer::Page(Err(message)),
             },
             IoRequest::QueryRows {
-                entity_type,
+                collection,
                 query,
                 project: RowProjection::Ids,
-            } => match self.source.query_ids(entity_type, query) {
+                ..
+            } => match self.source.query_ids(collection, query) {
                 QueryAnswer::Rows(page) => IoAnswer::IdPage(Ok(page)),
                 QueryAnswer::Declined(reason) => IoAnswer::QueryUnsupported(reason),
                 QueryAnswer::Failed(message) => IoAnswer::IdPage(Err(message)),
             },
-            IoRequest::CommitRows { rows } => IoAnswer::Committed(commit_on(self.source, rows)),
-            IoRequest::WriteRows { batch } => match self.source.write_batch(batch) {
-                Some(outcomes) => IoAnswer::Wrote(outcomes),
-                None => {
-                    IoAnswer::WriteUnsupported("the source has no conditional writes".to_string())
-                }
+            IoRequest::CommitRows { rows, collections } => IoAnswer::Committed(
+                stored_rows(rows, collections).and_then(|rows| commit_on(self.source, &rows)),
+            ),
+            IoRequest::WriteRows { batch, collections } => match stored_batch(batch, collections) {
+                Err(error) => IoAnswer::Wrote(Err(error)),
+                Ok(batch) => match self.source.write_batch(&batch) {
+                    Some(outcomes) => IoAnswer::Wrote(outcomes),
+                    None => {
+                        IoAnswer::WriteUnsupported("the source has no conditional writes".to_string())
+                    }
+                },
             },
-            IoRequest::CreateRow { entity_type, data } => {
-                IoAnswer::Row(self.source.create(entity_type, data))
+            IoRequest::CreateRow { collection, data, .. } => {
+                IoAnswer::Row(self.source.create(collection, data))
             }
             IoRequest::WriteRow {
-                entity_type,
+                collection,
                 id,
                 data,
-            } => IoAnswer::Row(self.source.write(entity_type, id, data)),
-            IoRequest::DeleteRow { entity_type, id } => {
-                IoAnswer::Deleted(self.source.delete(entity_type, id))
+                ..
+            } => IoAnswer::Row(self.source.write(collection, id, data)),
+            IoRequest::DeleteRow { collection, id, .. } => {
+                IoAnswer::Deleted(self.source.delete(collection, id))
             }
             IoRequest::CallService {
                 service,

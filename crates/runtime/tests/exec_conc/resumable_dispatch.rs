@@ -845,9 +845,9 @@ fn a_cascade_awaits_once_per_row_and_list_and_every_await_is_a_typed_request() {
     let log = flight.log.lock().unwrap();
     assert!(log
         .iter()
-        .any(|r| matches!(r, IoRequest::ListRows { entity_type } if entity_type == "Item")));
+        .any(|r| matches!(r, IoRequest::ListRows { entity_type, .. } if entity_type == "Item")));
     assert!(log.iter().any(
-        |r| matches!(r, IoRequest::ReadRow { entity_type, id } if entity_type == "Item" && id == "singleton")
+        |r| matches!(r, IoRequest::ReadRow { entity_type, id, .. } if entity_type == "Item" && id == "singleton")
     ));
 }
 
@@ -859,7 +859,7 @@ fn a_write_is_asked_for_exactly_once_however_often_the_step_is_replayed() {
     let log = flight.log.lock().unwrap();
     let creates = log
         .iter()
-        .filter(|r| matches!(r, IoRequest::CreateRow { entity_type, data } if entity_type == "Note" && j(data)["id"] == json!("n1")))
+        .filter(|r| matches!(r, IoRequest::CreateRow { entity_type, data, .. } if entity_type == "Note" && j(data)["id"] == json!("n1")))
         .count();
     assert_eq!(creates, 1);
     let deletes = log
@@ -1460,22 +1460,27 @@ fn the_wire_round_trips_every_request_and_answer() {
         IoRequest::ReadRow {
             entity_type: "N".into(),
             id: "1".into(),
+            collection: "N".into(),
         },
         IoRequest::ListRows {
             entity_type: "N".into(),
+            collection: "N".into(),
         },
         IoRequest::CreateRow {
             entity_type: "N".into(),
             data: Value::Null,
+            collection: "N".into(),
         },
         IoRequest::WriteRow {
             entity_type: "N".into(),
             id: "1".into(),
             data: Value::Bool(true),
+            collection: "N".into(),
         },
         IoRequest::DeleteRow {
             entity_type: "N".into(),
             id: "1".into(),
+            collection: "N".into(),
         },
         IoRequest::CallService {
             service: "s".into(),
@@ -2055,7 +2060,7 @@ fn control_a_read_after_a_keyed_call_is_withheld_until_the_call_is_answered() {
         flown.batches[call_at + 1..]
             .iter()
             .flatten()
-            .any(|r| matches!(r, IoRequest::ListRows { entity_type } if entity_type == "Run")),
+            .any(|r| matches!(r, IoRequest::ListRows { entity_type, .. } if entity_type == "Run")),
         "the read is asked after the call: {:?}",
         flown.batches
     );

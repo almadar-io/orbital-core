@@ -429,7 +429,10 @@ impl IoPort {
         Some(StoreAsk {
             driver,
             key: self.next_store_key(),
-            request: IoRequest::WriteRows { batch: RowWriteBatch { ops, on_failure: RowWriteFailureMode::Stop } },
+            request: {
+                let batch = RowWriteBatch { ops, on_failure: RowWriteFailureMode::Stop };
+                IoRequest::WriteRows { collections: self.stores_of_batch(&batch), batch }
+            },
             ensure: None,
         })
     }
@@ -445,7 +448,7 @@ impl IoPort {
         Some(StoreAsk {
             driver,
             key: self.next_store_key(),
-            request: IoRequest::ListRows { entity_type: entity_type.to_string() },
+            request: IoRequest::ListRows { entity_type: entity_type.to_string(), collection: self.store_of(entity_type) },
             ensure: Some(EnsureIndexes { entity_type: entity_type.to_string(), indexes, fields }),
         })
     }
@@ -484,6 +487,22 @@ impl IoPort {
         self.collections.read().get(entity_type).cloned()
     }
 
+    /// The store `entity_type`'s rows live in, which every row ask names: its declared collection, else its name. The
+    /// kernel decides it once here; a host keys its storage by it (P-058 W19b-4).
+    pub(crate) fn store_of(&self, entity_type: &str) -> String {
+        self.collection_of(entity_type).unwrap_or_else(|| entity_type.to_string())
+    }
+
+    /// [`Self::store_of`] for each of `entity_types`.
+    pub(crate) fn stores_of<'a>(&self, entity_types: impl IntoIterator<Item = &'a str>) -> std::collections::BTreeMap<String, String> {
+        entity_types.into_iter().map(|entity| (entity.to_string(), self.store_of(entity))).collect()
+    }
+
+    /// [`Self::store_of`] for each entity `batch` writes.
+    pub(crate) fn stores_of_batch(&self, batch: &RowWriteBatch) -> std::collections::BTreeMap<String, String> {
+        self.stores_of(batch.ops.iter().map(RowWriteOp::entity_type))
+    }
+
     /// `data` for a create on a store-bound entity: a row naming no id is minted a UUID v4 drawn from the host's
     /// journaled randomness, so ids stay unique across restarts of a persistent store (EXEC-STEP-8, create versus
     /// upsert). A replay keeps the id its journaled create already carries, or re-reads the journaled draw.
@@ -511,7 +530,7 @@ impl IoPort {
         let slot = self.ledger()?;
         let ledger = &*slot;
         let next = (0..ledger.journal.len()).find(|i| !ledger.claimed.has(*i))?;
-        let IoRequest::WriteRows { batch } = &ledger.journal[next].request else {
+        let IoRequest::WriteRows { batch, .. } = &ledger.journal[next].request else {
             return None;
         };
         let [RowWriteOp::Create { entity_type: recorded, data: Value::Object(row) }] = batch.ops.as_slice() else {
@@ -538,9 +557,9 @@ impl IoPort {
         let drivers = self.store_drivers.read();
         match request {
             IoRequest::ReadRow { entity_type, .. }
-            | IoRequest::ListRows { entity_type }
+            | IoRequest::ListRows { entity_type, .. }
             | IoRequest::QueryRows { entity_type, .. } => drivers.get(entity_type).cloned(),
-            IoRequest::WriteRows { batch } => {
+            IoRequest::WriteRows { batch, .. } => {
                 let mut ops = batch.ops.iter().map(|op| drivers.get(op.entity_type()));
                 let first = ops.next()??;
                 ops.all(|d| d == Some(first)).then(|| first.clone())
@@ -563,7 +582,8 @@ impl IoPort {
             return Some(Err(self.store_off_path(entity_type)));
         }
         let batch = RowWriteBatch { ops: vec![op()], on_failure: RowWriteFailureMode::Stop };
-        Some(match self.ask(|| IoRequest::WriteRows { batch }) {
+        let collections = self.stores_of_batch(&batch);
+        Some(match self.ask(|| IoRequest::WriteRows { batch, collections }) {
             Asked::Answer(IoAnswer::Wrote(outcomes)) => {
                 self.forget_reads(entity_type);
                 outcomes.and_then(|mut o| o.pop().ok_or_else(|| "the store driver answered a write with no outcome".to_string()))
@@ -604,13 +624,13 @@ impl IoPort {
 
     /// The entity a row request addresses, when it is one a kernel-owned `[runtime]` entity answers itself.
     pub(super) fn local_entity<'r>(&self, request: &'r IoRequest) -> Option<&'r str> {
-        if let IoRequest::WriteRows { batch } = request {
+        if let IoRequest::WriteRows { batch, .. } = request {
             let first = batch.ops.first()?.entity_type();
             return batch.ops.iter().all(|op| self.local(op.entity_type())).then_some(first);
         }
         let entity = match request {
             IoRequest::ReadRow { entity_type, .. }
-            | IoRequest::ListRows { entity_type }
+            | IoRequest::ListRows { entity_type, .. }
             | IoRequest::QueryRows { entity_type, .. }
             | IoRequest::CreateRow { entity_type, .. }
             | IoRequest::WriteRow { entity_type, .. }

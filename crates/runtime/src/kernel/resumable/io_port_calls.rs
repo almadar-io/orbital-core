@@ -24,7 +24,7 @@ impl IoPort {
                     .unwrap_or_else(|| Err("the kernel's row memory has no conditional writes".to_string())),
             );
         }
-        Some(match self.ask(|| IoRequest::WriteRows { batch: batch.clone() }) {
+        Some(match self.ask(|| IoRequest::WriteRows { batch: batch.clone(), collections: self.stores_of_batch(batch) }) {
             Asked::Answer(IoAnswer::Wrote(outcomes)) => outcomes,
             Asked::Answer(_) | Asked::Withheld => Err(self.withheld_error()),
         })
@@ -66,7 +66,7 @@ impl IoPort {
             for (entity, _, _) in &read {
                 self.forget_reads(entity);
             }
-            match self.ask(|| IoRequest::CommitRows { rows: rows.clone() }) {
+            match self.ask(|| IoRequest::CommitRows { rows: rows.clone(), collections: self.stores_of(rows.iter().map(|row| row.entity_type.as_str())) }) {
                 Asked::Answer(IoAnswer::Committed(Ok(true))) => return Ok(outcomes),
                 Asked::Answer(IoAnswer::Committed(Ok(false))) => continue,
                 Asked::Answer(IoAnswer::Committed(Err(error))) => return Err(error),
@@ -152,6 +152,7 @@ impl IoPort {
         }
         match self.ask(|| IoRequest::WriteRows {
             batch: batch.clone(),
+            collections: self.stores_of_batch(batch),
         }) {
             Asked::Answer(IoAnswer::Wrote(outcomes)) => {
                 for op in &batch.ops {

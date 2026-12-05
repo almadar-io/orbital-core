@@ -207,7 +207,7 @@ impl RowCheck<'_> {
             }
             IoAnswer::Wrote(Ok(outcomes)) => {
                 let misfit = match request {
-                    IoRequest::WriteRows { batch } => {
+                    IoRequest::WriteRows { batch, .. } => {
                         batch.ops.iter().zip(&outcomes).find_map(|(op, outcome)| {
                             let entity_type = op.entity_type();
                             let row = match outcome {

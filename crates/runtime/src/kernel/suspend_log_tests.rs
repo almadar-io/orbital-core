@@ -13,16 +13,14 @@ fn bound_port() -> IoPort {
 }
 
 fn take() -> IoRequest {
-    IoRequest::WriteRows {
-        batch: RowWriteBatch {
+    IoRequest::write_rows_in(RowWriteBatch {
             ops: vec![RowWriteOp::Delete {
                 entity_type: "Ticket".into(),
                 id: "t1".into(),
                 guard: None,
             }],
             on_failure: RowWriteFailureMode::Stop,
-        },
-    }
+        }, str::to_string)
 }
 
 fn stepping(io: &IoPort) -> orbital_core_eval::evaluator::context::BindingContext {
@@ -124,6 +122,7 @@ fn control_a_real_store_failure_on_a_fetch_still_logs_error() {
     let read = IoRequest::ReadRow {
         entity_type: "Ticket".into(),
         id: "t1".into(),
+        collection: "Ticket".into(),
     };
     let down = Exchange::new(read, IoAnswer::Row(Err("store down".into())));
     let lines = run_logged(&port, vec![down], &fetch_of(Some("t1")));
@@ -151,16 +150,14 @@ fn control_a_real_store_failure_on_a_persist_still_logs_error() {
 #[test]
 fn a_diverged_replay_still_logs_error_never_a_suspend() {
     let port = Arc::new(bound_port());
-    let other = IoRequest::WriteRows {
-        batch: RowWriteBatch {
+    let other = IoRequest::write_rows_in(RowWriteBatch {
             ops: vec![RowWriteOp::Delete {
                 entity_type: "Ticket".into(),
                 id: "t9".into(),
                 guard: None,
             }],
             on_failure: RowWriteFailureMode::Stop,
-        },
-    };
+        }, str::to_string);
     let recorded = Exchange::new(other, IoAnswer::Wrote(Ok(Vec::new())));
     let lines = run_logged(&port, vec![recorded], &delete_of("t1"));
     assert_eq!(errors(&lines).len(), 1, "{lines:?}");
@@ -170,12 +167,10 @@ fn a_diverged_replay_still_logs_error_never_a_suspend() {
 #[test]
 fn g_orb_565_a_diverged_replay_names_the_divergence_not_the_suspend_string() {
     let port = Arc::new(bound_port());
-    let other = IoRequest::WriteRows {
-        batch: RowWriteBatch {
+    let other = IoRequest::write_rows_in(RowWriteBatch {
             ops: vec![RowWriteOp::Delete { entity_type: "Ticket".into(), id: "t9".into(), guard: None }],
             on_failure: RowWriteFailureMode::Stop,
-        },
-    };
+        }, str::to_string);
     let recorded = Exchange::new(other, IoAnswer::Wrote(Ok(Vec::new())));
     let lines = run_logged(&port, vec![recorded], &delete_of("t1"));
     assert_eq!(errors(&lines).len(), 1, "{lines:?}");
@@ -212,7 +207,7 @@ fn replayed_to_the_end(
             let answer = match &request {
                 IoRequest::CreateRow { data, .. } => IoAnswer::Row(Ok(data.clone())),
                 IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
-                IoRequest::WriteRows { batch } => IoAnswer::Wrote(Ok(batch
+                IoRequest::WriteRows { batch, .. } => IoAnswer::Wrote(Ok(batch
                     .ops
                     .iter()
                     .map(|op| match op {
@@ -277,7 +272,7 @@ fn replayed_store_to_the_end(
         for request in asks {
             let answer = match &request {
                 IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
-                IoRequest::WriteRows { batch } => IoAnswer::Wrote(Ok(batch
+                IoRequest::WriteRows { batch, .. } => IoAnswer::Wrote(Ok(batch
                     .ops
                     .iter()
                     .map(|op| match op {
@@ -334,10 +329,10 @@ fn control_a_batch_op_the_host_really_refuses_is_compensated_and_answers_its_fai
     let port = Arc::new(IoPort::new(Arc::new(crate::resumable::HostAnswered), None, None));
     let executor = bound_executor(&port);
     let effect = batch_of(&["a", "b"]);
-    let read = |id: &str| Exchange::new(IoRequest::ReadRow { entity_type: "Note".into(), id: id.into() }, IoAnswer::Row(Ok(Value::Null)));
+    let read = |id: &str| Exchange::new(IoRequest::ReadRow { entity_type: "Note".into(), id: id.into(), collection: "Note".into() }, IoAnswer::Row(Ok(Value::Null)));
     let create = |id: &str, answer: Result<Value, String>| {
         let data: Value = from_json_value(&(serde_json::json!({ "id": id }))).unwrap();
-        Exchange::new(IoRequest::CreateRow { entity_type: "Note".into(), data: data.clone() }, IoAnswer::Row(answer.map(|_| data)))
+        Exchange::new(IoRequest::CreateRow { entity_type: "Note".into(), data: data.clone(), collection: "Note".into() }, IoAnswer::Row(answer.map(|_| data)))
     };
     let journal = vec![read("a"), create("a", Ok(Value::Null)), read("b"), create("b", Err("disk full".into()))];
     let (result, _) = port.run_step(journal, |io| {

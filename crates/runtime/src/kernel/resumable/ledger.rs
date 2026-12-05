@@ -213,13 +213,13 @@ pub(crate) type Asks = Vec<IoRequest>;
 pub(super) fn request_entity(request: &IoRequest) -> Option<&str> {
     match request {
         IoRequest::ReadRow { entity_type, .. }
-        | IoRequest::ListRows { entity_type }
+        | IoRequest::ListRows { entity_type, .. }
         | IoRequest::QueryRows { entity_type, .. }
         | IoRequest::CreateRow { entity_type, .. }
         | IoRequest::WriteRow { entity_type, .. }
         | IoRequest::DeleteRow { entity_type, .. } => Some(entity_type),
-        IoRequest::WriteRows { batch } => batch.ops.first().map(RowWriteOp::entity_type),
-        IoRequest::CommitRows { rows } => rows.first().map(|row| row.entity_type.as_str()),
+        IoRequest::WriteRows { batch, .. } => batch.ops.first().map(RowWriteOp::entity_type),
+        IoRequest::CommitRows { rows, .. } => rows.first().map(|row| row.entity_type.as_str()),
         _ => None,
     }
 }

@@ -36,6 +36,12 @@ impl RuntimeKernel {
             .unwrap_or_else(|| trait_name.to_string())
     }
 
+    /// The ask listing the rows a tick of `trait_name` covers, naming the store they live in.
+    pub fn tick_rows_ask(&self, trait_name: &str) -> crate::resumable::IoRequest {
+        let entity_type = self.tick_entity_type(trait_name);
+        crate::resumable::IoRequest::ListRows { collection: self.io.store_of(&entity_type), entity_type }
+    }
+
     /// The rows one firing of a tick of `trait_name` covers, given its entity's `rows` (EXEC-TICK-5): one per row,
     /// its state held under the row for a keyed trait and under `held` otherwise; none for a keyed trait with no
     /// rows; once on no row for a non-keyed `[runtime]` entity with none. What a tick's run fans out to, and what a

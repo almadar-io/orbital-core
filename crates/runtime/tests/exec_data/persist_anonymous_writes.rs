@@ -243,14 +243,14 @@ fn write_asks(asked: &[IoRequest]) -> usize {
 fn twin_the_embedded_server_asks_no_write_for_a_request_with_no_bearer() {
     let (store, asked) = served("ADD_Message", row("m1", "anonymous"));
     assert_eq!(write_asks(&asked), 0, "{asked:?}");
-    assert!(store.find("Message", "m1").unwrap().is_none());
+    assert!(store.list("messages").unwrap().is_empty());
 }
 
 #[test]
 fn control_the_embedded_server_writes_what_anyone_opens() {
     let (store, asked) = served("ADD_Inquiry", row("q1", "anonymous"));
     assert!(write_asks(&asked) > 0, "{asked:?}");
-    assert!(store.find("Inquiry", "q1").unwrap().is_some());
+    assert!(store.find("inquiries", "q1").unwrap().is_some(), "the host keys the row by the store the ask names");
 }
 
 /// Who is the anonymous viewer is the kernel's binding, never a reading of `@user.id`.

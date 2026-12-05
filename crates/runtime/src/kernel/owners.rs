@@ -3966,7 +3966,7 @@ mod store_ask_frame_tests {
     fn a_parked_program_turn_holds_its_mailbox_and_its_rest_bypasses_a_full_mailbox() {
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
-        let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-held".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into() }, ensure: None };
+        let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-held".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into() }, ensure: None };
         let call = kernel.store_calls.own(&ask);
         fill_mailbox(&pool, &ProcessId::Program);
         let hold = kernel.hold_parked_owner(None);
@@ -4208,7 +4208,7 @@ mod store_ask_frame_tests {
     fn a_full_frame_mailbox_fails_a_refused_pass() {
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
-        let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into() }, ensure: None };
+        let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into() }, ensure: None };
         let call = kernel.store_calls.own(&ask);
         {
             let _hold = running_frame(&pool, "store-full");
@@ -4325,7 +4325,7 @@ mod store_ask_frame_tests {
     fn call_after_a_send_to_a_frame_holding(fill: usize, send: impl FnOnce(&Arc<OwnerPool>)) -> (Arc<RuntimeKernel>, super::super::store_park::StoreCall) {
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
-        let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into() }, ensure: None };
+        let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into() }, ensure: None };
         let call = kernel.store_calls.own(&ask);
         {
             let _hold = running_frame(&pool, "store-full");

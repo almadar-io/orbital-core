@@ -49,30 +49,14 @@ impl From<CallSiteWire> for CallSite {
 impl From<IoRequestWire> for IoRequest {
     fn from(request: IoRequestWire) -> Self {
         match request {
-            IoRequestWire::ReadRow { entity_type, id } => Self::ReadRow { entity_type, id },
-            IoRequestWire::ListRows { entity_type } => Self::ListRows { entity_type },
-            IoRequestWire::QueryRows {
-                entity_type,
-                query,
-                project,
-            } => Self::QueryRows {
-                entity_type,
-                query,
-                project,
-            },
-            IoRequestWire::WriteRows { batch } => Self::WriteRows { batch },
-            IoRequestWire::CommitRows { rows } => Self::CommitRows { rows },
-            IoRequestWire::CreateRow { entity_type, data } => Self::CreateRow { entity_type, data },
-            IoRequestWire::WriteRow {
-                entity_type,
-                id,
-                data,
-            } => Self::WriteRow {
-                entity_type,
-                id,
-                data,
-            },
-            IoRequestWire::DeleteRow { entity_type, id } => Self::DeleteRow { entity_type, id },
+            IoRequestWire::ReadRow { entity_type, collection, id } => Self::ReadRow { entity_type, collection, id },
+            IoRequestWire::ListRows { entity_type, collection } => Self::ListRows { entity_type, collection },
+            IoRequestWire::QueryRows { entity_type, collection, query, project } => Self::QueryRows { entity_type, collection, query, project },
+            IoRequestWire::WriteRows { batch, collections } => Self::WriteRows { batch, collections },
+            IoRequestWire::CommitRows { rows, collections } => Self::CommitRows { rows, collections },
+            IoRequestWire::CreateRow { entity_type, collection, data } => Self::CreateRow { entity_type, collection, data },
+            IoRequestWire::WriteRow { entity_type, collection, id, data } => Self::WriteRow { entity_type, collection, id, data },
+            IoRequestWire::DeleteRow { entity_type, collection, id } => Self::DeleteRow { entity_type, collection, id },
             IoRequestWire::CallService {
                 service,
                 method,
@@ -177,46 +161,33 @@ impl From<IoRequestWire> for IoRequest {
     }
 }
 
+impl IoRequestWire {
+    fn row(request: IoRequest) -> Self {
+        match request {
+            IoRequest::ReadRow { entity_type, collection, id } => Self::ReadRow { entity_type, collection, id },
+            IoRequest::ListRows { entity_type, collection } => Self::ListRows { entity_type, collection },
+            IoRequest::QueryRows { entity_type, collection, query, project } => Self::QueryRows { entity_type, collection, query, project },
+            IoRequest::WriteRows { batch, collections } => Self::WriteRows { batch, collections },
+            IoRequest::CommitRows { rows, collections } => Self::CommitRows { rows, collections },
+            IoRequest::CreateRow { entity_type, collection, data } => Self::CreateRow { entity_type, collection, data },
+            IoRequest::WriteRow { entity_type, collection, id, data } => Self::WriteRow { entity_type, collection, id, data },
+            IoRequest::DeleteRow { entity_type, collection, id } => Self::DeleteRow { entity_type, collection, id },
+            other => unreachable!("not a row ask: {other:?}"),
+        }
+    }
+}
+
 impl From<&IoRequest> for IoRequestWire {
     fn from(request: &IoRequest) -> Self {
         match request {
-            IoRequest::ReadRow { entity_type, id } => Self::ReadRow {
-                entity_type: entity_type.clone(),
-                id: id.clone(),
-            },
-            IoRequest::ListRows { entity_type } => Self::ListRows {
-                entity_type: entity_type.clone(),
-            },
-            IoRequest::QueryRows {
-                entity_type,
-                query,
-                project,
-            } => Self::QueryRows {
-                entity_type: entity_type.clone(),
-                query: query.clone(),
-                project: *project,
-            },
-            IoRequest::WriteRows { batch } => Self::WriteRows {
-                batch: batch.clone(),
-            },
-            IoRequest::CommitRows { rows } => Self::CommitRows { rows: rows.clone() },
-            IoRequest::CreateRow { entity_type, data } => Self::CreateRow {
-                entity_type: entity_type.clone(),
-                data: data.clone(),
-            },
-            IoRequest::WriteRow {
-                entity_type,
-                id,
-                data,
-            } => Self::WriteRow {
-                entity_type: entity_type.clone(),
-                id: id.clone(),
-                data: data.clone(),
-            },
-            IoRequest::DeleteRow { entity_type, id } => Self::DeleteRow {
-                entity_type: entity_type.clone(),
-                id: id.clone(),
-            },
+            IoRequest::ReadRow { .. }
+            | IoRequest::ListRows { .. }
+            | IoRequest::QueryRows { .. }
+            | IoRequest::WriteRows { .. }
+            | IoRequest::CommitRows { .. }
+            | IoRequest::CreateRow { .. }
+            | IoRequest::WriteRow { .. }
+            | IoRequest::DeleteRow { .. } => Self::row(request.clone()),
             IoRequest::CallService {
                 service,
                 method,

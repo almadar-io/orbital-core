@@ -205,14 +205,14 @@ fn writes(asked: &[IoRequest]) -> usize {
 fn twin_the_embedded_server_asks_its_store_for_no_write_of_a_misfit_row_from_a_request_with_no_bearer() {
     let (store, asked) = served(misfit_row());
     assert_eq!(writes(&asked), 0, "{asked:?}");
-    assert!(store.find("Message", "m1").unwrap().is_none());
+    assert!(store.find("messages", "m1").unwrap().is_none());
 }
 
 #[test]
 fn control_the_embedded_server_writes_a_row_that_fits() {
     let (store, asked) = served(json!({ "id": "m1", "body": "hi", "senderName": "Ada" }));
     assert!(writes(&asked) > 0, "{asked:?}");
-    assert!(store.find("Message", "m1").unwrap().is_some());
+    assert!(store.find("messages", "m1").unwrap().is_some());
 }
 
 /// `Snapshot.before` is a bare `object` (no properties, items or additionalProperties): `orb validate` refuses it as a

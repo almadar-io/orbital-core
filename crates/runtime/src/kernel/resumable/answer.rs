@@ -405,7 +405,7 @@ mod answer_now_tests {
     }
 
     fn read(id: &str) -> IoRequest {
-        IoRequest::ReadRow { entity_type: "T".to_string(), id: id.to_string() }
+        IoRequest::ReadRow { entity_type: "T".to_string(), id: id.to_string(), collection: "T".to_string() }
     }
 
     fn answered_row(request: &IoRequest) -> IoAnswer {

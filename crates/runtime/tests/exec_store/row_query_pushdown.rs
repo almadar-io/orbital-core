@@ -722,7 +722,7 @@ fn seeded() -> Arc<InMemoryEntityCache> {
         json!({ "id": "t5", "title": "E", "status": "open", "score": 8, "owner": "u2" }),
     ] {
         cache
-            .write("Ticket", r["id"].as_str().unwrap(), &v(&r))
+            .write("tickets", r["id"].as_str().unwrap(), &v(&r))
             .unwrap();
     }
     cache
@@ -738,7 +738,7 @@ fn seeded_vectors() -> Arc<InMemoryEntityCache> {
         json!({ "id": "v5", "status": "open", "score": 1, "owner": "u2", "embedding": [1, 0] }),
     ] {
         cache
-            .write("Ticket", r["id"].as_str().unwrap(), &v(&r))
+            .write("tickets", r["id"].as_str().unwrap(), &v(&r))
             .unwrap();
     }
     cache
@@ -837,6 +837,7 @@ fn a_host_with_capabilities_gets_one_query_and_only_the_page_crosses() {
             entity_type,
             query,
             project: RowProjection::Rows,
+            ..
         } => Some(IoAnswer::Page(host_page(entity_type, query))),
         _ => None,
     });
@@ -859,6 +860,7 @@ fn an_unordered_fetch_is_pushed_down_in_its_default_order() {
             entity_type,
             query,
             project: RowProjection::Rows,
+            ..
         } => Some(IoAnswer::Page(host_page(entity_type, query))),
         _ => None,
     };
@@ -891,7 +893,7 @@ fn an_unordered_fetch_is_pushed_down_in_its_default_order() {
 
 fn host_page(_entity: &str, query: &RowQuery) -> Result<RowPage, String> {
     let host = seeded();
-    Ok(host.query_page("Ticket", query).unwrap_rows())
+    Ok(host.query_page("tickets", query).unwrap_rows())
 }
 
 /// The query a kernel narrows a declined one to: the same predicates, ordered by `id`, no window, no count.
@@ -1130,7 +1132,7 @@ fn a_host_that_ignores_the_read_policy_is_caught() {
             };
             let page = seeded()
                 .query_page(
-                    "Ticket",
+                    "tickets",
                     &RowQuery {
                         order: Some(orbital_core_base::row_set::RowOrder {
                             field: "score".into(),
@@ -1166,7 +1168,7 @@ fn a_run_of_persists_is_one_write_request_and_the_effects_run_as_one_at_a_time()
         .collect();
     // t1, t2, nope in one stop-mode request (it stops at `nope`); t3 follows as the remainder
     assert_eq!(writes.len(), 2, "{log:?}");
-    let IoRequest::WriteRows { batch } = writes[0] else {
+    let IoRequest::WriteRows { batch, .. } = writes[0] else {
         unreachable!()
     };
     assert_eq!(batch.on_failure, RowWriteFailureMode::Stop);
@@ -1189,11 +1191,11 @@ fn a_run_of_persists_is_one_write_request_and_the_effects_run_as_one_at_a_time()
         "a missing row is a handled failure; later persists still run"
     );
     assert_eq!(
-        host.read("Ticket", "t3").unwrap().as_object().unwrap()["score"],
+        host.read("tickets", "t3").unwrap().as_object().unwrap()["score"],
         Value::Number(6.0)
     );
     assert_eq!(
-        host.read("Ticket", "t1").unwrap().as_object().unwrap()["score"],
+        host.read("tickets", "t1").unwrap().as_object().unwrap()["score"],
         Value::Number(7.0)
     );
 }
@@ -1207,7 +1209,7 @@ fn a_run_or_batch_holding_a_create_sends_it_in_write_rows() {
         let sent: Vec<&RowWriteBatch> = log
             .iter()
             .filter_map(|r| match r {
-                IoRequest::WriteRows { batch } => Some(batch),
+                IoRequest::WriteRows { batch, .. } => Some(batch),
                 _ => None,
             })
             .collect();
@@ -1255,14 +1257,14 @@ fn an_upsert_in_a_run_is_pushed_and_replaces_a_taken_id() {
     let (log, out) = fly(&k, "SAVE_TWICE", &host, &|_| None);
     assert!(log.iter().any(|r| matches!(
         r,
-        IoRequest::WriteRows { batch } if batch.ops.iter().all(|op| matches!(op, RowWriteOp::Upsert { .. }))
+        IoRequest::WriteRows { batch, .. } if batch.ops.iter().all(|op| matches!(op, RowWriteOp::Upsert { .. }))
     )), "{log:?}");
     assert!(!out
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
         .any(|er| er.is_failed()));
-    let t2 = host.read("Ticket", "t2").unwrap();
+    let t2 = host.read("tickets", "t2").unwrap();
     assert_eq!(t2.as_object().unwrap()["title"], Value::String("second".into()));
     assert!(t2.as_object().unwrap().get("status").is_none(), "replaced whole");
 }
@@ -1273,7 +1275,7 @@ fn an_upsert_over_a_row_the_update_policy_refuses_is_denied_and_changes_nothing(
     k.set_write_capabilities("Ticket", WriteCapabilities::full());
     let denied_host = seeded();
     denied_host
-        .write("Ticket", "t1", &v(&json!({ "score": 0 })))
+        .write("tickets", "t1", &v(&json!({ "score": 0 })))
         .unwrap();
     let (_, out) = fly(&k, "UPSERT_T1", &denied_host, &|_| None);
     let results: Vec<_> = out
@@ -1283,7 +1285,7 @@ fn an_upsert_over_a_row_the_update_policy_refuses_is_denied_and_changes_nothing(
         .collect();
     assert!(results.iter().any(|er| er.is_failed()), "{results:?}");
     assert_eq!(
-        denied_host.read("Ticket", "t1").unwrap().as_object().unwrap()["title"],
+        denied_host.read("tickets", "t1").unwrap().as_object().unwrap()["title"],
         Value::String("A".into()),
         "the refused upsert left the row alone"
     );
@@ -1296,7 +1298,7 @@ fn an_upsert_over_a_row_the_update_policy_refuses_is_denied_and_changes_nothing(
         .flat_map(|(_, r)| r.effect_results.iter())
         .any(|er| er.is_failed()));
     assert_eq!(
-        allowed_host.read("Ticket", "t1").unwrap().as_object().unwrap()["title"],
+        allowed_host.read("tickets", "t1").unwrap().as_object().unwrap()["title"],
         Value::String("replaced".into())
     );
 }
@@ -1323,11 +1325,11 @@ fn a_guarded_write_whose_guard_fails_on_the_pre_image_is_refused() {
     let k = host_kernel();
     k.set_write_capabilities("Ticket", WriteCapabilities::full());
     let host = seeded();
-    host.write("Ticket", "t1", &v(&json!({ "score": 0 })))
+    host.write("tickets", "t1", &v(&json!({ "score": 0 })))
         .unwrap();
     let (log, out) = fly(&k, "BUMP_ONE", &host, &|_| None);
     let log = data_requests(&log);
-    let IoRequest::WriteRows { batch } = log[0] else {
+    let IoRequest::WriteRows { batch, .. } = log[0] else {
         panic!("{log:?}")
     };
     assert!(
@@ -1342,7 +1344,7 @@ fn a_guarded_write_whose_guard_fails_on_the_pre_image_is_refused() {
     assert!(results[0].is_failed());
     assert!(results[0].error.as_ref().unwrap().contains("denied"));
     assert_eq!(
-        host.read("Ticket", "t1").unwrap().as_object().unwrap()["score"],
+        host.read("tickets", "t1").unwrap().as_object().unwrap()["score"],
         Value::Number(0.0)
     );
 }
@@ -1390,14 +1392,14 @@ fn a_host_that_commits_gets_the_kernels_rows_as_one_compare_and_commit() {
     let log = data_requests(&log);
     assert!(log.iter().all(|r| !matches!(r, IoRequest::WriteRows { .. })), "{log:?}");
     assert_eq!(commits(&log), 1, "{log:?}");
-    let Some(IoRequest::CommitRows { rows }) = log.iter().find(|r| matches!(r, IoRequest::CommitRows { .. })) else { panic!("{log:?}") };
+    let Some(IoRequest::CommitRows { rows, .. }) = log.iter().find(|r| matches!(r, IoRequest::CommitRows { .. })) else { panic!("{log:?}") };
     let t1 = rows.iter().find(|r| r.id == "t1").unwrap();
     assert!(t1.expected.is_some() && matches!(t1.write, RowCommitWrite::Put { .. }));
     let t6 = rows.iter().find(|r| r.id == "t6").unwrap();
     assert!(t6.expected.is_none() && matches!(t6.write, RowCommitWrite::Put { .. }));
     assert_eq!(failed_effects(&out.unwrap()), 0);
-    assert_eq!(host.read("Ticket", "t1").unwrap().as_object().unwrap()["score"], Value::Number(7.0));
-    assert!(host.find("Ticket", "t6").unwrap().is_some());
+    assert_eq!(host.read("tickets", "t1").unwrap().as_object().unwrap()["score"], Value::Number(7.0));
+    assert!(host.find("tickets", "t6").unwrap().is_some());
 }
 
 #[test]
@@ -1406,11 +1408,11 @@ fn control_a_failing_atomic_batch_commits_nothing() {
     let host = seeded();
     let (log, out) = fly(&k, "BATCH_TAKEN_AFTER_OK", &host, &|_| None);
     let log = data_requests(&log);
-    if let Some(IoRequest::CommitRows { rows }) = log.iter().find(|r| matches!(r, IoRequest::CommitRows { .. })) {
+    if let Some(IoRequest::CommitRows { rows, .. }) = log.iter().find(|r| matches!(r, IoRequest::CommitRows { .. })) {
         assert!(rows.iter().all(|r| matches!(r.write, RowCommitWrite::Keep)), "{rows:?}");
     }
     assert_eq!(failed_effects(&out.unwrap()), 1);
-    assert_eq!(host.read("Ticket", "t1").unwrap().as_object().unwrap()["score"], Value::Number(3.0));
+    assert_eq!(host.read("tickets", "t1").unwrap().as_object().unwrap()["score"], Value::Number(3.0));
 }
 
 #[test]
@@ -1429,7 +1431,7 @@ fn a_conflict_re_reads_and_re_runs_the_batch() {
     assert_eq!(commits(&log), 2, "{log:?}");
     assert!(log.iter().filter(|r| matches!(r, IoRequest::ReadRow { .. })).count() >= 2, "{log:?}");
     assert_eq!(failed_effects(&out.unwrap()), 0);
-    assert_eq!(host.read("Ticket", "t1").unwrap().as_object().unwrap()["score"], Value::Number(7.0));
+    assert_eq!(host.read("tickets", "t1").unwrap().as_object().unwrap()["score"], Value::Number(7.0));
 }
 
 #[test]
@@ -1445,7 +1447,7 @@ fn exec_store_5_a_conflict_on_every_attempt_fails_after_three_with_the_rows_kept
     let out = out.unwrap();
     let errors: Vec<_> = out.iter().flat_map(|(_, r)| r.effect_results.iter()).filter(|e| e.is_failed()).filter_map(|e| e.error.clone()).collect();
     assert!(errors.iter().any(|e| e.contains("the rows kept changing")), "{errors:?}");
-    assert_eq!(host.read("Ticket", "t1").unwrap().as_object().unwrap()["score"], Value::Number(3.0), "nothing applied");
+    assert_eq!(host.read("tickets", "t1").unwrap().as_object().unwrap()["score"], Value::Number(3.0), "nothing applied");
 }
 
 #[test]
@@ -1460,7 +1462,7 @@ fn the_wire_form_of_the_new_requests_and_answers_round_trips() {
         }],
         on_failure: RowWriteFailureMode::Atomic,
     };
-    let request = IoRequest::WriteRows { batch };
+    let request = IoRequest::WriteRows { batch, collections: Default::default() };
     let wire = IoRequestWire::from(&request);
     let text = serde_json::to_string(&wire).unwrap();
     assert!(
@@ -1532,10 +1534,10 @@ fn a_batch_on_a_store_without_atomic_writes_restores_what_it_applied() {
     .unwrap();
     let store = Arc::new(Plain(InMemoryEntityCache::new()));
     store
-        .write("Ticket", "t1", &v(&json!({ "id": "t1", "score": 3 })))
+        .write("tickets", "t1", &v(&json!({ "id": "t1", "score": 3 })))
         .unwrap();
     store
-        .write("Ticket", "t2", &v(&json!({ "id": "t2", "score": 4 })))
+        .write("tickets", "t2", &v(&json!({ "id": "t2", "score": 4 })))
         .unwrap();
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
@@ -1549,7 +1551,7 @@ fn a_batch_on_a_store_without_atomic_writes_restores_what_it_applied() {
         .flat_map(|(_, r)| r.effect_results.iter())
         .any(|er| er.is_failed()));
     let rows: Vec<Json> = store
-        .list("Ticket")
+        .list("tickets")
         .unwrap()
         .iter()
         .map(|r| norm(&serde_json::to_value(&**r).unwrap()))
@@ -1659,9 +1661,9 @@ fn nearest_error_cases_fail_with_their_reason_and_the_paired_valid_cases_do_not(
         assert!(run_ids(&rows, &query).unwrap_err().contains(want), "{name}: ids");
         let cache = InMemoryEntityCache::new();
         for r in &rows {
-            cache.write("Ticket", r.as_object().unwrap()["id"].as_str().unwrap(), r).unwrap();
+            cache.write("tickets", r.as_object().unwrap()["id"].as_str().unwrap(), r).unwrap();
         }
-        assert!(cache.query_page("Ticket", &query).unwrap_failure().contains(want), "{name}: source");
+        assert!(cache.query_page("tickets", &query).unwrap_failure().contains(want), "{name}: source");
         // control: the same filter with a well-formed vector answers
         let mut valid = query.clone();
         if let Some(n) = valid.nearest.as_mut() {
@@ -1702,7 +1704,7 @@ fn the_kernel_computes_nearest_over_a_listing_when_the_store_lacks_the_capabilit
     k.set_query_capabilities("Ticket", caps);
     let (log, out) = fly(&k, "NEAREST", &seeded_vectors(), &|r| match r {
         IoRequest::QueryRows { query, project: RowProjection::Rows, .. } => {
-            Some(IoAnswer::Page(Ok(seeded_vectors().query_page("Ticket", query).unwrap_rows())))
+            Some(IoAnswer::Page(Ok(seeded_vectors().query_page("tickets", query).unwrap_rows())))
         }
         _ => None,
     });
@@ -1724,7 +1726,7 @@ fn a_store_with_the_nearest_capability_gets_the_query_and_only_the_page_crosses(
             project: RowProjection::Rows,
             ..
         } => Some(IoAnswer::Page(Ok(seeded_vectors()
-            .query_page("Ticket", query)
+            .query_page("tickets", query)
             .unwrap_rows()))),
         _ => None,
     });
@@ -1828,7 +1830,7 @@ fn a_batch_op_that_cannot_apply_fails_the_batch_with_its_code_index_and_count() 
             assert_eq!(failed[0].code, Some(code), "{event} pushed={pushed}");
             let at = failed[0].batch_failure.as_ref().expect("a batch failure names its operation");
             assert_eq!((at.index, at.completed_count), (index, completed), "{event} pushed={pushed}");
-            assert!(host.read("Ticket", "nope").is_err(), "{event}: nothing was created");
+            assert!(host.read("tickets", "nope").is_err(), "{event}: nothing was created");
         }
         // control: a batch of ops that all apply succeeds
         let k = host_kernel();

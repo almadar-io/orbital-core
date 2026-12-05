@@ -2493,7 +2493,7 @@ fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answere
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(checking_schema()).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
-    host_rows.write("Team", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();
+    host_rows.write("teams", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();
     let answer: Arc<CompletionAnswerer> = {
         let host_rows = Arc::clone(&host_rows);
         Arc::new(move |request: &crate::resumable::IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
@@ -2504,7 +2504,7 @@ fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answere
     turn.bind_test_identity(signed_in_member());
     let progress = turn.start_dispatch("Viewer", None, "MADE", payload_id("t-own"), None, None).unwrap();
     let outcomes = sink.drive(progress).unwrap();
-    assert!(host_rows.find("Invite", "m-t-own-u1").unwrap().is_some(), "{outcomes:?}");
+    assert!(host_rows.find("invites", "m-t-own-u1").unwrap().is_some(), "the host keys the row by the store the ask names: {outcomes:?}");
 }
 
 // EXEC-IDENTITY-4: a client kernel renders before the server's first identity frame; when the mirrored identity

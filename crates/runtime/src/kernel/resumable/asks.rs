@@ -92,15 +92,24 @@ pub struct GuestReply {
 pub enum IoRequest {
     ReadRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         id: String,
     },
     ListRows {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
     },
     /// A query the host runs where the data lives: only the page (or its ids) crosses. Sent only to a host
     /// that declared capabilities covering `query`.
     QueryRows {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         query: RowQuery,
         project: RowProjection,
     },
@@ -108,23 +117,36 @@ pub enum IoRequest {
     /// `stop` (a run of plain persists). Sent only to a host that declared write capabilities covering it.
     WriteRows {
         batch: RowWriteBatch,
+        /// Each entity the batch writes, to the store its rows live in, decided by the kernel (P-058 W19b-4).
+        collections: std::collections::BTreeMap<String, String>,
     },
     /// Rows the kernel decided, committed together only if every one still equals the version read
     /// (EXEC-STORE-5). Sent only to a host that declared `commitRows`.
     CommitRows {
         rows: Vec<RowCommit>,
+        /// Each entity the commit writes, to the store its rows live in, decided by the kernel (P-058 W19b-4).
+        collections: std::collections::BTreeMap<String, String>,
     },
     CreateRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         data: Value,
     },
     WriteRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         id: String,
         data: Value,
     },
     DeleteRow {
         entity_type: String,
+        /// The store the row lives in: its entity's declared collection, else its name. The kernel decides it, a host keys
+        /// its storage by it and never by the entity (P-058 W19b-4).
+        collection: String,
         id: String,
     },
     CallService {
@@ -296,6 +318,20 @@ pub enum IoRequest {
         key: Option<String>,
         site: CallSite,
     },
+}
+
+impl IoRequest {
+    /// The `WriteRows` ask for `batch`, each entity it writes named to the store `store` gives.
+    pub fn write_rows_in(batch: RowWriteBatch, store: impl Fn(&str) -> String) -> Self {
+        let collections = batch.ops.iter().map(|op| (op.entity_type().to_string(), store(op.entity_type()))).collect();
+        Self::WriteRows { batch, collections }
+    }
+
+    /// The `CommitRows` ask for `rows`, each entity it writes named to the store `store` gives.
+    pub fn commit_rows_in(rows: Vec<RowCommit>, store: impl Fn(&str) -> String) -> Self {
+        let collections = rows.iter().map(|row| (row.entity_type.clone(), store(&row.entity_type))).collect();
+        Self::CommitRows { rows, collections }
+    }
 }
 
 impl IoRequest {

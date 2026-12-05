@@ -10,7 +10,7 @@ fn row(id: &str) -> Value {
 }
 
 fn read(id: &str) -> IoRequest {
-    IoRequest::ReadRow { entity_type: "T".to_string(), id: id.to_string() }
+    IoRequest::ReadRow { entity_type: "T".to_string(), id: id.to_string(), collection: "T".to_string() }
 }
 
 fn read_answer(id: &str) -> Exchange {
@@ -37,7 +37,7 @@ fn a_later_step_reads_what_an_earlier_one_was_answered_and_asks_only_for_a_new_r
 fn control_a_write_to_the_entity_makes_the_next_read_ask_again() {
     let port = port();
     let write = Exchange::new(
-        IoRequest::WriteRow { entity_type: "T".to_string(), id: "1".to_string(), data: row("1") },
+        IoRequest::WriteRow { entity_type: "T".to_string(), id: "1".to_string(), data: row("1"), collection: "T".to_string() },
         IoAnswer::Row(Ok(row("1"))),
     );
     let (_, end) = port.run_step(vec![read_answer("1"), write], |port| {

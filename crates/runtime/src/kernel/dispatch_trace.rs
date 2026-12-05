@@ -360,6 +360,7 @@ mod tests {
                 id: crate::resumable::RequestId::from_raw(2),
                 request: IoRequest::ListRows {
                     entity_type: "Fixture".into(),
+                    collection: "Fixture".into(),
                 },
             },
         ];

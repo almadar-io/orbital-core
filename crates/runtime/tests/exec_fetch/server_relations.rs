@@ -64,7 +64,7 @@ fn drive(
                     .map(|pending| IoReply {
                         id: pending.id,
                         answer: match pending.request {
-                            IoRequest::ListRows { entity_type } => IoAnswer::Rows(Ok(store
+                            IoRequest::ListRows { entity_type, .. } => IoAnswer::Rows(Ok(store
                                 .get(&entity_type)
                                 .into_iter()
                                 .flatten()

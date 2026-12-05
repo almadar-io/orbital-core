@@ -8,29 +8,31 @@ use super::*;
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum IoRequestWire {
     #[serde(rename_all = "camelCase")]
-    ReadRow { entity_type: String, id: String },
+    ReadRow { entity_type: String, collection: String, id: String },
     #[serde(rename_all = "camelCase")]
-    ListRows { entity_type: String },
+    ListRows { entity_type: String, collection: String },
     #[serde(rename_all = "camelCase")]
     QueryRows {
         entity_type: String,
+        collection: String,
         query: RowQuery,
         project: RowProjection,
     },
     #[serde(rename_all = "camelCase")]
-    WriteRows { batch: RowWriteBatch },
+    WriteRows { batch: RowWriteBatch, collections: std::collections::BTreeMap<String, String> },
     #[serde(rename_all = "camelCase")]
-    CommitRows { rows: Vec<RowCommit> },
+    CommitRows { rows: Vec<RowCommit>, collections: std::collections::BTreeMap<String, String> },
     #[serde(rename_all = "camelCase")]
-    CreateRow { entity_type: String, data: Value },
+    CreateRow { entity_type: String, collection: String, data: Value },
     #[serde(rename_all = "camelCase")]
     WriteRow {
         entity_type: String,
+        collection: String,
         id: String,
         data: Value,
     },
     #[serde(rename_all = "camelCase")]
-    DeleteRow { entity_type: String, id: String },
+    DeleteRow { entity_type: String, collection: String, id: String },
     #[serde(rename_all = "camelCase")]
     CallService {
         service: String,

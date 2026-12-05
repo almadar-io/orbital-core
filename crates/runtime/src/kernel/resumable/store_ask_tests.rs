@@ -52,12 +52,10 @@ fn rekey_requires_explicit_capability_and_never_falls_back_after_host_refusal() 
 }
 
 fn take(guard: Option<crate::row_query::RowPredicate>) -> IoRequest {
-    IoRequest::WriteRows {
-        batch: RowWriteBatch {
+    IoRequest::write_rows_in(RowWriteBatch {
             ops: vec![RowWriteOp::Delete { entity_type: "Ticket".into(), id: "t1".into(), guard }],
             on_failure: RowWriteFailureMode::Stop,
-        },
-    }
+        }, str::to_string)
 }
 
 #[test]
@@ -68,7 +66,7 @@ fn a_row_ask_on_a_store_bound_entity_is_a_store_ask_never_a_host_request() {
     assert!(end.pending.is_empty(), "{:?}", end.pending);
     assert_eq!(end.store_asks.len(), 1);
     assert_eq!(end.store_asks[0].driver, "Rows");
-    assert_eq!(end.store_asks[0].request, IoRequest::ReadRow { entity_type: "Ticket".into(), id: "t1".into() });
+    assert_eq!(end.store_asks[0].request, IoRequest::ReadRow { entity_type: "Ticket".into(), id: "t1".into(), collection: "Ticket".into() });
     assert!(crate::store_driver::verb_for(&end.store_asks[0].request, &end.store_asks[0].key, &|_| None, &|_| Vec::new()).is_some());
 }
 
@@ -77,9 +75,9 @@ fn control_an_unbound_entity_still_asks_the_host() {
     let port = bound_port();
     let (_, end) = port.run_step(Vec::new(), |port| port.find("Note", "n1"));
     assert!(end.store_asks.is_empty());
-    assert_eq!(end.pending.as_slice(), &[IoRequest::ReadRow { entity_type: "Note".into(), id: "n1".into() }]);
+    assert_eq!(end.pending.as_slice(), &[IoRequest::ReadRow { entity_type: "Note".into(), id: "n1".into(), collection: "Note".into() }]);
     let (_, end) = port.run_step(Vec::new(), |port| port.delete("Note", "n1"));
-    assert_eq!(end.pending.as_slice(), &[IoRequest::DeleteRow { entity_type: "Note".into(), id: "n1".into() }]);
+    assert_eq!(end.pending.as_slice(), &[IoRequest::DeleteRow { entity_type: "Note".into(), id: "n1".into(), collection: "Note".into() }]);
 }
 
 #[test]
@@ -107,12 +105,10 @@ fn a_single_update_on_a_bound_entity_is_one_update_op_and_a_missing_row_fails() 
     let port = bound_port();
     let data: Value = from_json_value(&(serde_json::json!({"used": true}))).unwrap();
     let (_, end) = port.run_step(Vec::new(), |port| port.write("Ticket", "t1", &data));
-    let update = IoRequest::WriteRows {
-        batch: RowWriteBatch {
+    let update = IoRequest::write_rows_in(RowWriteBatch {
             ops: vec![RowWriteOp::Update { entity_type: "Ticket".into(), id: "t1".into(), data: data.clone(), guard: None }],
             on_failure: RowWriteFailureMode::Stop,
-        },
-    };
+        }, str::to_string);
     assert_eq!(end.store_asks[0].request, update);
     let gone = Exchange::new(update, IoAnswer::Wrote(Ok(vec![RowWriteOutcome::NotFound])));
     let (done, _) = port.run_step(vec![gone], |port| port.write("Ticket", "t1", &data));
@@ -124,7 +120,7 @@ fn row(fields: serde_json::Value) -> Value {
 }
 
 fn create_of(request: &IoRequest) -> &Value {
-    let IoRequest::WriteRows { batch } = request else { panic!("expected a write, got {request:?}") };
+    let IoRequest::WriteRows { batch, .. } = request else { panic!("expected a write, got {request:?}") };
     let [RowWriteOp::Create { data, .. }] = batch.ops.as_slice() else { panic!("expected one create") };
     data
 }

@@ -210,7 +210,7 @@ fn mirrored_batches(asked: &[IoRequest]) -> Vec<serde_json::Value> {
     asked
         .iter()
         .filter_map(|r| match r {
-            IoRequest::CreateRow { entity_type, data } if entity_type == "Mirror" => {
+            IoRequest::CreateRow { entity_type, data, .. } if entity_type == "Mirror" => {
                 Some(orbital_core_base::json_value::value_to_json(data)["batch"].clone())
             }
             _ => None,
