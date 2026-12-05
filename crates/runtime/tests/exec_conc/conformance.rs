@@ -1,7 +1,7 @@
 //! EXEC-CONC conformance: what the straight-through dispatch may answer in place.
 
 
-use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_base::value::Value;
 use serde_json::json;
 use crate::support::TestKernel;
@@ -131,6 +131,40 @@ fn exec_conc_5_control_a_dispatch_on_a_fork_leaves_the_parent_session_alone() {
     fork.program_turn().dispatch("T", None, "GO", Value::Null).unwrap();
     assert_eq!(fork.program_turn().snapshot_trait("T", None).state, "busy", "control: the fork's own dispatch moved it");
     assert_ne!(parent.program_turn().snapshot_trait("T", None).state, "busy", "the parent shares no mutable state with the fork");
+}
+
+/// Work that waited for its process runs inside the host call that freed it (P-058 W19b-3), so each answer carries the
+/// dispatch stream it left: the freeing call's own stream is not overwritten, and each waiting answer reads its own.
+#[test]
+fn exec_conc_2_each_answer_that_waited_for_its_process_reads_its_own_dispatch_stream() {
+    use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+    let mut program = serde_json::to_value(held_schema()).unwrap();
+    let traits = &mut program["orbitals"][0]["traits"];
+    traits[0]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["call-service", "svc", "work", {}], ["emit", "ASKED", {}]]);
+    traits[1]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "ONE", {}]]);
+    traits[1]["stateMachine"]["transitions"][1]["effects"] = serde_json::json!([["emit", "TWO", {}]]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let emitted = |server: &EmbeddedServer| -> Vec<String> {
+        let items: serde_json::Value = from_json_str(&server.dispatch_stream_json().unwrap()).unwrap();
+        items.as_array().unwrap().iter().filter_map(|item| item["data"]["event"].as_str().map(str::to_string)).collect()
+    };
+    let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
+        panic!("the unkeyed call parks its dispatch");
+    };
+    let ServerProgress::Queued { ticket: first } = server.start("Main", targeted("TOUCH", "Counter")).unwrap() else {
+        panic!("a request for the held process waits");
+    };
+    let ServerProgress::Queued { ticket: second } = server.start("Main", targeted("TOUCH", "Counter")).unwrap() else {
+        panic!("a second request waits behind it");
+    };
+    let ServerProgress::Done(_) = server.resume(flight, answered(requests)).unwrap() else {
+        panic!("the answered dispatch commits");
+    };
+    assert_eq!(emitted(&server), ["ASKED"], "the freeing call's stream is its own, not a waiting request's");
+    assert_eq!(server.next().map(|(ticket, _)| ticket), Some(first));
+    assert_eq!(emitted(&server), ["ONE"]);
+    assert_eq!(server.next().map(|(ticket, _)| ticket), Some(second));
+    assert_eq!(emitted(&server), ["TWO"]);
 }
 
 fn held_schema() -> orbital_core_base::schema::types::OrbitalSchema {

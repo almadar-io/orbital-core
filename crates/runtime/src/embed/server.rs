@@ -122,7 +122,8 @@ pub struct Core {
     held: Arc<Mutex<HeldGpu>>,
     /// The answers of host work that waited for its process (a start or a resume answered `Queued`), by its ticket, in the
     /// order its process's mailbox ran it; the host takes them with [`EmbeddedServer::next`] when told by its wake.
-    ready: Arc<Mutex<std::collections::VecDeque<(u64, Result<ServerProgress, ServerRefusal>)>>>,
+    /// Each with the dispatch stream it left, which the host reads after taking it.
+    ready: Arc<Mutex<std::collections::VecDeque<(u64, Result<ServerProgress, ServerRefusal>, Vec<crate::effects::live_push::StreamItem>)>>>,
     /// Told each time an answer is ready (a host installs it): the host never polls for one.
     on_ready: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
@@ -151,11 +152,21 @@ impl Core {
 
     /// Hold `answer`, the answer of the host work `ticket` names, for the host, and tell it.
     fn answer_ready(&self, ticket: u64, answer: Result<ServerProgress, ServerRefusal>) {
-        self.ready.lock().push_back((ticket, answer));
+        let stream = std::mem::take(&mut *self.dispatch_stream.lock());
+        self.ready.lock().push_back((ticket, answer, stream));
         let told = self.on_ready.lock().clone();
         if let Some(told) = told {
             told();
         }
+    }
+
+    /// Run the host work that waited for a process this call freed, keeping the dispatch stream this call's own answer
+    /// left for the host to read (each waiting answer carries its own).
+    fn settle_after<T>(&self, answer: T) -> T {
+        let stream = std::mem::take(&mut *self.dispatch_stream.lock());
+        self.kernel.settle_host_work();
+        *self.dispatch_stream.lock() = stream;
+        answer
     }
 
     /// Open `request` through the kernel's one request lifecycle and run its plan; the answer is the kernel's, from
@@ -646,8 +657,7 @@ impl EmbeddedServer {
     pub fn abandon(&self, flight: u64) -> bool {
         let ended = self.ended_flights.lock().remove(&flight).is_some();
         let dropped = self.flights.lock().remove(&flight).is_some() || self.resolves.lock().remove(&flight).is_some() || ended;
-        self.kernel.settle_host_work();
-        dropped
+        self.settle_after(dropped)
     }
 
     /// Drop every parked dispatch whose session ended while it waited, with the process hold it kept (EXEC-DIST-9,
@@ -802,8 +812,7 @@ impl EmbeddedServer {
             return Ok(ServerProgress::Queued { ticket });
         }
         let started = self.start_now(orbital, request, caller);
-        self.kernel.settle_host_work();
-        started
+        self.settle_after(started)
     }
 
     /// The requests a host start on `side` runs (EXEC-ENDPOINT-3): the kernel's boot mounts, one mount batch per owning
@@ -866,7 +875,9 @@ impl EmbeddedServer {
     pub fn next(&self) -> Option<(u64, Result<ServerProgress, ServerRefusal>)> {
         self.drop_ended_flights();
         self.kernel.settle_host_work();
-        self.ready.lock().pop_front()
+        let (ticket, answer, stream) = self.ready.lock().pop_front()?;
+        *self.dispatch_stream.lock() = stream;
+        Some((ticket, answer))
     }
 
     /// Tell `told` each time the answer of work that waited for its process is ready to take with [`Self::next`]: the
@@ -950,8 +961,7 @@ impl EmbeddedServer {
             }
         }
         let resumed = self.resume_now(flight, replies);
-        self.kernel.settle_host_work();
-        resumed
+        self.settle_after(resumed)
     }
 
     /// [`Self::resume`] with the wire's answers.
