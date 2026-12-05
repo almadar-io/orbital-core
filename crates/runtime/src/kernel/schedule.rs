@@ -1,19 +1,26 @@
 //! A controlled schedule (P-058 Phase 0): a kernel that follows one stops at each named point of its run until the
 //! schedule lets it pass, so a test decides the order in which several kernels' units interleave and asserts on that
 //! order, never on elapsed time. The kernels, their lanes and their tables are the real ones.
+//!
+//! The recorder (`record`, `recorded`, `note`, `passed`, the kernel's `follow_schedule`) compiles on every target; the
+//! gate that parks a kernel at its points on a `Condvar` and the one-slot picking scheduler are native only, since a
+//! single-threaded wasm32 host has no thread to park and no run queue to pick from.
 
-use super::scheduler::{BlockKind, Blocking};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-use super::scheduler::{Ready, Runnable, Schedulers, TurnEnd};
+use super::scheduler::{BlockKind, Blocking, Ready, Runnable, Schedulers, TurnEnd};
 use super::RuntimeKernel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 use std::time::Duration;
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 const STUCK: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Points {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     parked: Vec<String>,
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     allowed: Vec<String>,
     /// Labels whose kernels never stop: every point `<label>:…` passes; `program` also lets the host entries' messages to the program mailbox (`pick:program`) pass.
     passing: Vec<String>,
@@ -21,6 +28,7 @@ struct Points {
     passed: Vec<String>,
     recorded: Vec<RecordedEntry>,
     /// The mailboxes of the kernels following this schedule run on its one-slot scheduler, each turn picked at `pick:<label>`.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     picking: bool,
 }
 
@@ -75,6 +83,17 @@ impl Schedule {
             points.passed.push(point);
             return;
         }
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        {
+            points.passed.push(point);
+        }
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.park(points, point);
+    }
+
+    /// Park `point` until it is allowed or the schedule runs free.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn park(&self, mut points: std::sync::MutexGuard<'_, Points>, point: String) {
         let _blocked = Blocking::enter(BlockKind::Schedule);
         points.parked.push(point.clone());
         self.moved.notify_all();
@@ -104,6 +123,7 @@ impl Schedule {
     }
 
     /// Block until a kernel is stopped at `point`.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn await_at(&self, point: &str) {
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
         while !points.parked.iter().any(|p| p == point) {
@@ -114,6 +134,7 @@ impl Schedule {
     }
 
     /// Block until at least `count` kernels are stopped at once, and answer the points they are stopped at.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn await_parked(&self, count: usize) -> Vec<String> {
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
         while points.parked.len() < count {
@@ -125,6 +146,7 @@ impl Schedule {
     }
 
     /// Let the kernel stopped at `point`, or the next one to reach it, pass once.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn allow(&self, point: &str) {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).allowed.push(point.to_string());
         self.moved.notify_all();
@@ -155,10 +177,12 @@ impl Schedule {
     /// real scheduler with this schedule as its picker (EXEC-CONC-2, EXEC-CONC-9): every turn waits at `pick:<label>`
     /// (`program`, `scheduler-<n>`, `frame:<key>`) until it is allowed; a free schedule, or `let_pass("pick")`, lets the
     /// scheduler's own pick rule choose (a call before other mail, then the one ready longest).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn pick_runnables(&self) {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).picking = true;
     }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(crate) fn picks(&self) -> bool {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).picking
     }
@@ -250,7 +274,7 @@ impl ScheduleTap {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::entity_source::{EntitySource, InMemoryEntityCache};

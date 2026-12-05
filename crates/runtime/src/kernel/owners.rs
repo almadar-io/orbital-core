@@ -2108,7 +2108,7 @@ impl OwnerPool {
                 self.end_unrun(Some(&kernel),id, next, Unrun::SessionEnded);
                 return None;
             }
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            #[cfg(feature = "std")]
             kernel.schedule_note(&point);
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
             // parks on a call it must wait for (P-058 L1-L5, P5-3, P5-4).
@@ -2134,11 +2134,11 @@ impl OwnerPool {
             self.parks.frame_pass_run.since(began);
         }
         let (rest, parked) = DUE_REST.with(|held| held.replace(outer_rest));
-        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        #[cfg(feature = "std")]
         if let (Ok(Some(units)), Some(tap)) = (&ran, kernel.schedule_tap()) {
             tap.record(super::process::RecordedEntry { units: Some(*units), parked: Some(parked), ..entry });
         }
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        #[cfg(not(feature = "std"))]
         let _ = (entry, parked);
         self.due_ticks.ended(due, rest);
         // An owner's turn kept for a park its runner never made (a crash between them) is given back with the message.

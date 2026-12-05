@@ -549,7 +549,7 @@ pub struct RuntimeKernel {
     /// the program's kernel and its schedulers.
     owners: Arc<owners::OwnerPool>,
     /// The controlled schedule this kernel stops for, and its label there (tests of interleaving, `kernel/schedule.rs`).
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[cfg(feature = "std")]
     schedule: RwLock<Option<(Arc<schedule::Schedule>, String)>>,
     /// Steps this kernel ran, by trait and event: how many and their wall nanoseconds, for `program/inputs { turns }`.
     step_costs: orbital_core_base::sync::Mutex<std::collections::HashMap<(Option<usize>, String, String), (u64, u64)>>,
@@ -868,7 +868,7 @@ impl RuntimeKernel {
             keyed_parks: Arc::default(),
             deadlines,
             owners: owners::OwnerPool::new(std::sync::Weak::new()),
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            #[cfg(feature = "std")]
             schedule: RwLock::new(None),
             step_costs: Default::default(),
             unit_steps_peak: Arc::default(),
@@ -1363,7 +1363,7 @@ pub mod process_drive;
 pub(crate) mod process;
 pub mod viewer_dispatch;
 pub(crate) mod scheduler;
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[cfg(feature = "std")]
 pub mod schedule;
 pub use view_record::{client_fold, FoldFlight, FrameWrite, FramesApplied, FramesResync, RolledBack, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
 pub use client_leg::MountPlan;

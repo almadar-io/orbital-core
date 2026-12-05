@@ -445,9 +445,28 @@ fn dropping_an_unsettled_flight_releases_the_next_one() {
     let later = kernel
         .begin("InvoiceList", None, "ADD", Value::Null)
         .unwrap();
+    let abandoned_layer = abandoned.flight.as_ref().unwrap().number;
+    let later_layer = later.flight.as_ref().unwrap().number;
     drop(abandoned);
     kernel.settle(&later).unwrap();
     assert_eq!(bridge.calls.lock().len(), 1);
+    assert!(!kernel.embedded.end_flight(abandoned_layer), "the dropped flight's layer is ended once");
+    assert!(!kernel.embedded.end_flight(later_layer), "the settled flight's layer is ended once");
+}
+
+#[test]
+fn a_dispatchs_layer_and_its_flight_are_one_number() {
+    let bridge = Arc::new(ScriptedBridge::new(vec![]));
+    let kernel = ClientKernel::new(books_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
+    let first = kernel.begin("InvoiceList", None, "ADD", Value::Null).unwrap();
+    let second = kernel.begin("InvoiceList", None, "ADD", Value::Null).unwrap();
+    let first_number = first.flight.as_ref().unwrap().number;
+    let second_number = second.flight.as_ref().unwrap().number;
+    assert!(first_number < second_number);
+    assert_eq!(first.planned.by.carries.layer, Some(first_number));
+    assert_eq!(second.planned.by.carries.layer, Some(second_number));
+    assert!(kernel.embedded.end_flight(first_number), "the flight's number is an open layer");
+    assert!(kernel.embedded.end_flight(second_number), "the flight's number is an open layer");
 }
 
 fn settled_effect_results(

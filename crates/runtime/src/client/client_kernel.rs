@@ -57,8 +57,9 @@ struct Order {
 
 #[derive(Default)]
 struct OrderState {
-    next: u64,
     slots: std::collections::BTreeMap<u64, Slot>,
+    /// Layers of flights dropped unsettled: the client ends them in the embedded kernel ([`ClientKernel::reap`]).
+    dropped: Vec<u64>,
 }
 
 enum Slot {
@@ -74,6 +75,8 @@ struct Flight {
     order: Arc<Order>,
     number: u64,
     claimed: AtomicBool,
+    /// The number is an open layer of the embedded kernel, ended when the flight is dropped unsettled.
+    layered: bool,
 }
 
 impl std::fmt::Debug for Flight {
@@ -83,12 +86,9 @@ impl std::fmt::Debug for Flight {
 }
 
 impl Order {
-    fn open(self: &Arc<Self>) -> Arc<Flight> {
-        let mut state = self.state.lock();
-        let number = state.next;
-        state.next += 1;
-        state.slots.insert(number, Slot::Open);
-        Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false) })
+    fn open(self: &Arc<Self>, number: u64, layered: bool) -> Arc<Flight> {
+        self.state.lock().slots.insert(number, Slot::Open);
+        Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false), layered })
     }
 
     /// Put `job` in `flight`'s place, ready to run once every earlier job is done.
@@ -131,6 +131,9 @@ impl Drop for Flight {
         let mut state = self.order.state.lock();
         if matches!(state.slots.get(&self.number), Some(Slot::Open)) {
             state.slots.remove(&self.number);
+            if self.layered {
+                state.dropped.push(self.number);
+            }
         }
         self.order.ready.notify_all();
     }
@@ -693,7 +696,7 @@ impl ClientKernel {
             .iter()
             .map(|emit| self.plan(&emit.dispatch))
             .collect::<Result<Vec<_>, BridgeError>>()?;
-        let flight = planned.iter().any(DispatchPlan::posts).then(|| self.flights.open());
+        let flight = planned.iter().any(DispatchPlan::posts).then(|| self.open_unlayered());
         drop(_ordered);
         let mut settled = turn.response_for(&outcomes, "", "");
         settled.fold_rerenders(&ticked.rerenders);
@@ -738,7 +741,7 @@ impl ClientKernel {
             .iter()
             .map(|(_, (_, dispatch))| self.plan(dispatch))
             .collect::<Result<Vec<_>, BridgeError>>()?;
-        let flight = (!parts.browser_legs.is_empty() || planned.iter().any(DispatchPlan::posts)).then(|| self.flights.open());
+        let flight = (!parts.browser_legs.is_empty() || planned.iter().any(DispatchPlan::posts)).then(|| self.open_unlayered());
         for error in &parts.errors {
             tracing::error!(target: orbital_core_base::logging::ns::BRIDGE, %error, "frame tick failed");
         }
@@ -917,6 +920,7 @@ impl ClientKernel {
     ) -> Result<BegunDispatch, BridgeError> {
         let turn = self.embedded.kernel().program_turn();
         let _ordered = self.begin_order.lock();
+        self.reap();
         self.embedded.kernel().begin_prediction();
         let begun = self.begin_untracked(trait_name, entity_id, event, payload);
         if let Ok(begun) = &begun {
@@ -927,10 +931,23 @@ impl ClientKernel {
         turn.end_prediction(layer, optimistic);
         let mut begun = begun?;
         begun.planned.set_layer(layer);
-        if begun.has_legs() {
-            begun.flight = Some(self.flights.open());
-        }
+        begun.flight = layer.map(|layer| self.flights.open(layer, true));
         Ok(begun)
+    }
+
+    /// A flight whose number comes from the embedded kernel's counter and holds no open layer: a frame or a mount.
+    fn open_unlayered(&self) -> Arc<Flight> {
+        let number = self.embedded.open_flight();
+        self.embedded.end_flight(number);
+        self.flights.open(number, false)
+    }
+
+    /// End, in the embedded kernel, the layers of flights dropped unsettled.
+    fn reap(&self) {
+        let dropped = std::mem::take(&mut self.flights.state.lock().dropped);
+        for layer in dropped {
+            self.embedded.end_flight(layer);
+        }
     }
 
     fn begin_untracked(
@@ -1087,7 +1104,7 @@ impl ClientKernel {
             payload,
         };
         if begun.has_legs() {
-            begun.flight = Some(self.flights.open());
+            begun.flight = Some(self.open_unlayered());
         }
         Ok(begun)
     }
@@ -1243,6 +1260,7 @@ impl ClientKernel {
     /// Run `job` in `flight`'s place in the order (none: a push, which waits for no flight). The front job is run by
     /// whichever caller finds it ready; the others wait for theirs to be done.
     fn run_in_order(&self, flight: Option<&Arc<Flight>>, job: jobs::Job) -> Result<Vec<EventResponse>, BridgeError> {
+        self.reap();
         let Some(flight) = flight else {
             return self.run_alone(job);
         };

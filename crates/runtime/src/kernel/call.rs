@@ -83,15 +83,15 @@ impl Down {
     }
 }
 
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[cfg(feature = "std")]
 pub(crate) use super::schedule::ScheduleTap as Tap;
 
-/// A host without a controlled schedule has no tap to record on.
-#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+/// A kernel built without `std` has no schedule to record on.
+#[cfg(not(feature = "std"))]
 #[derive(Clone)]
 pub(crate) enum Tap {}
 
-#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+#[cfg(not(feature = "std"))]
 impl Tap {
     fn note(&self, _point: &str) {
         match *self {}
@@ -107,11 +107,11 @@ pub(crate) struct Landing {
 impl RuntimeKernel {
     /// The landing for a slot of a call made here, when this kernel follows a schedule; `label` is built only then.
     pub(crate) fn call_landing(&self, label: impl FnOnce() -> String) -> Option<Landing> {
-        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        #[cfg(feature = "std")]
         {
             self.schedule_tap().map(|tap| Landing { tap, label: label() })
         }
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        #[cfg(not(feature = "std"))]
         {
             let _ = label;
             None

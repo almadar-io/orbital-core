@@ -101,6 +101,8 @@ pub struct EmbeddedServer {
     tick_relay: Mutex<super::tick_relay::TickRelay>,
     /// The live streams the host reported open, by the id it closes them with: while one is open its session lives.
     streams: Mutex<HashMap<u64, SessionStream>>,
+    /// The row source the kernel was built over, carried to its forks.
+    source: Arc<dyn EntitySource>,
     /// The client live streams the host opened, by the id it reads and closes them with.
     live_streams: Mutex<HashMap<u64, LiveStream>>,
 }
@@ -372,8 +374,9 @@ struct OsAnchorsWire {
     env: std::collections::BTreeMap<String, String>,
 }
 
-/// The row source and config of a server-role kernel whose host answers every ask.
-fn host_answered() -> (Arc<dyn EntitySource>, KernelConfig) {
+/// The row source and config of a server-role kernel whose host answers every ask except the rows `rows` holds: with a
+/// source the kernel answers row asks itself.
+fn host_answered(rows: Option<Arc<dyn EntitySource>>) -> (Arc<dyn EntitySource>, KernelConfig) {
     let host = Arc::new(HostAnswered);
     let config = KernelConfig {
         environment: RuntimeEnvironment::Server,
@@ -383,7 +386,7 @@ fn host_answered() -> (Arc<dyn EntitySource>, KernelConfig) {
         step_budget: crate::config::SERVED_STEP_BUDGET,
         ..KernelConfig::default()
     };
-    (host as Arc<dyn EntitySource>, config)
+    (rows.unwrap_or(host as Arc<dyn EntitySource>), config)
 }
 
 impl EmbeddedServer {
@@ -398,24 +401,29 @@ impl EmbeddedServer {
         schema: OrbitalSchema,
         lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
     ) -> Result<Self, EntryError> {
-        Self::built(schema, lazy, KernelConfig::default().load_check, None)
+        Self::built(schema, lazy, KernelConfig::default().load_check, None, None)
+    }
+
+    /// [`Self::new`] whose kernel answers row asks from `source` itself; service and substrate asks stay the host's.
+    pub fn with_source(schema: OrbitalSchema, source: Arc<dyn EntitySource>) -> Result<Self, EntryError> {
+        Self::built(schema, None, KernelConfig::default().load_check, None, Some(source))
     }
 
     /// [`Self::new`] whose dispatches stamp `@now` from `clock` instead of the wall clock.
     pub fn with_clock(schema: OrbitalSchema, clock: crate::config::DispatchClock) -> Result<Self, EntryError> {
-        Self::built(schema, None, KernelConfig::default().load_check, Some(clock))
+        Self::built(schema, None, KernelConfig::default().load_check, Some(clock), None)
     }
 
     /// The entries the schedule this server's kernel follows recorded, as the kernel recorded them
     /// ([`RuntimeKernel::recorded_schedule`]); empty while it follows none.
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[cfg(feature = "std")]
     pub fn recorded_schedule(&self) -> Vec<crate::kernel::schedule::RecordedEntry> {
         self.kernel.recorded_schedule()
     }
 
     /// [`Self::new`] whose registration runs the check at load in `load_check` mode (EXEC-LOAD-3).
     pub fn with_load_check(schema: OrbitalSchema, load_check: crate::config::LoadCheck) -> Result<Self, EntryError> {
-        Self::built(schema, None, load_check, None)
+        Self::built(schema, None, load_check, None, None)
     }
 
     fn built(
@@ -423,12 +431,14 @@ impl EmbeddedServer {
         lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
         load_check: crate::config::LoadCheck,
         clock: Option<crate::config::DispatchClock>,
+        rows: Option<Arc<dyn EntitySource>>,
     ) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
-        let (host, config) = host_answered();
+        let (host, config) = host_answered(rows);
+        let source = host.clone();
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, clock, ..config });
         kernel.answer_calls_by_host();
         if let Some(lazy) = lazy {
@@ -439,6 +449,7 @@ impl EmbeddedServer {
             .map_err(EntryError::Register)?;
         Ok(Self {
             core: Core::of(kernel),
+            source,
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
@@ -448,11 +459,13 @@ impl EmbeddedServer {
     /// A server holding this one's registered program and none of its session ([`RuntimeKernel::fork_session`]):
     /// its mounted ticks and locales carry over, nothing a dispatch left does.
     pub fn fork_session(&self) -> Result<Self, EntryError> {
-        let (host, config) = host_answered();
+        let (host, config) = host_answered(Some(self.source.clone()));
+        let source = host.clone();
         let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?;
         kernel.answer_calls_by_host();
         Ok(Self {
             core: Core::of(kernel),
+            source,
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
@@ -464,7 +477,8 @@ impl EmbeddedServer {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
-        let (host, config) = host_answered();
+        let (host, config) = host_answered(Some(self.source.clone()));
+        let source = host.clone();
         let kernel = self
             .kernel
             .program_context(host, config, schema)
@@ -472,6 +486,7 @@ impl EmbeddedServer {
         kernel.answer_calls_by_host();
         Ok(Self {
             core: Core::of(kernel),
+            source,
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
