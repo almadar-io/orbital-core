@@ -300,11 +300,14 @@ pub enum IoRequest {
 
 impl IoRequest {
     /// Whether answering this ask never waits on I/O: a keyed ask at a call site completes later (the host books it and
-    /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. Every other ask is synchronous
-    /// host I/O, which a scheduler thread hands to the I/O pool (S9).
+    /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. An `os` op completes later only
+    /// when its port declares it does ([`OsOp::defers_completion`]) or it is a stream; a keyed call of any other op (a
+    /// connect, a spawn, a `kv` write) is answered when it is made. Every other ask is synchronous host I/O, which a
+    /// scheduler thread hands to the I/O pool (S9, P-058 W19b-2).
     pub fn answers_without_io(&self) -> bool {
         match self {
-            IoRequest::CallService { key, site, .. } | IoRequest::Substrate { key, site, .. } | IoRequest::Guest { key, site, .. } | IoRequest::GuestWork { key, site, .. } | IoRequest::Os { key, site, .. } => key.is_some() && site.is_some(),
+            IoRequest::Os { op, key, site, .. } => key.is_some() && site.is_some() && (op.defers_completion() || op.is_stream()),
+            IoRequest::CallService { key, site, .. } | IoRequest::Substrate { key, site, .. } | IoRequest::Guest { key, site, .. } | IoRequest::GuestWork { key, site, .. } => key.is_some() && site.is_some(),
             IoRequest::CancelCall { .. } | IoRequest::Random { .. } | IoRequest::Clock => true,
             _ => false,
         }
@@ -876,5 +879,30 @@ mod call_completion_tests {
         let at = site(Some("DONE"), None, None);
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Failed("x".into())).is_none());
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Cancelled).is_none());
+    }
+
+    fn keyed_os(op: OsOp) -> IoRequest {
+        IoRequest::Os { op, args: Vec::new(), key: Some("k".into()), site: Some(site(Some("DONE"), None, None)), principal: None, orbital: None }
+    }
+
+    #[test]
+    fn a_keyed_routed_os_call_the_port_answers_when_made_is_io_a_scheduler_thread_hands_off() {
+        assert!(!keyed_os(OsOp::TcpConnect).answers_without_io(), "a connect is answered when made, however it is keyed");
+        assert!(!keyed_os(OsOp::Spawn).answers_without_io(), "a spawn is answered when made");
+    }
+
+    #[test]
+    fn control_a_keyed_routed_os_call_the_port_defers_or_streams_waits_on_no_io() {
+        assert!(keyed_os(OsOp::Wait).answers_without_io(), "a keyed wait completes later");
+        assert!(keyed_os(OsOp::ReadFile).answers_without_io(), "a keyed file read completes later");
+        assert!(keyed_os(OsOp::TcpListen).answers_without_io(), "a listener streams");
+    }
+
+    #[test]
+    fn edge_an_unkeyed_or_unrouted_deferring_os_call_is_io() {
+        let unkeyed = IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: None, site: Some(site(Some("DONE"), None, None)), principal: None, orbital: None };
+        assert!(!unkeyed.answers_without_io());
+        let unrouted = IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: Some("k".into()), site: None, principal: None, orbital: None };
+        assert!(!unrouted.answers_without_io());
     }
 }
