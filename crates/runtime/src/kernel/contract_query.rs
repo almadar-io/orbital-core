@@ -119,6 +119,9 @@ pub enum ContractQuery {
     /// Every registered trait's surface (transitions without their guards: `TraitSurface` answers those) and the entities
     /// whose rows live in the browser.
     ProgramSurface,
+    /// The store `entity`'s rows live in, which every row ask names (P-058 W19b-4): a host reading rows outside an ask
+    /// lists this store, never one it derives.
+    StoreOf { entity: String },
     /// `rows` of `entity` as `viewer` reads them: narrowed by the entity's declared `@read`, `@user` bound to the viewer
     /// (`null`: no viewer).
     ReadRows {
@@ -342,6 +345,7 @@ impl RuntimeKernel {
             ContractQuery::EntityOwner { entity } => json(&self.entity_owner_orbital(&entity)),
             ContractQuery::TraitSurface { trait_name } => json(&self.trait_surface(&trait_name)?),
             ContractQuery::ProgramSurface => json(&self.program_surface()?),
+            ContractQuery::StoreOf { entity } => json(&self.io.store_of(&entity)),
             ContractQuery::ReadRows {
                 entity,
                 rows,
@@ -796,6 +800,14 @@ mod tests {
         assert_eq!(surface["shared"], false);
         assert_eq!(surface["ticks"], json!([]));
         assert!(surface.get("orbitalId").is_none(), "{surface}");
+    }
+
+    #[test]
+    fn the_store_of_an_entity_is_its_declared_collection_and_otherwise_its_name() {
+        let kernel = surface_kernel();
+        let store = |entity: &str| kernel.contract_query(from_json_value(&json!({ "kind": "storeOf", "entity": entity })).expect("query")).unwrap();
+        assert_eq!(store("Lock"), json!("locks"));
+        assert_eq!(store("Undeclared"), json!("Undeclared"), "control: an entity declaring no collection is stored under its name");
     }
 
     #[test]
