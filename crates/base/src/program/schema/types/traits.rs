@@ -606,6 +606,12 @@ impl TraitDefinition {
 }
 
 impl TraitDefinition {
+    /// Whether a browser's clock fires `tick` (EXEC-TICK-3): every tick but a `[background]` one of a trait the server
+    /// runs. A `[client]` trait's rows live only in the browser, so its `[background]` ticks have no other host.
+    pub fn browser_fires(&self, tick: &TickDefinition) -> bool {
+        !tick.background || self.dispatch == Some(DispatchMode::Client)
+    }
+
     /// Whether a `[background]` tick of this trait can run before any event reaches it: one that names no state (it
     /// runs in every state) or names the initial state. A background tick that names only later states cannot fire
     /// until a step moves the trait there, so an orbital no event has reached owes it nothing (EXEC-LOAD-2).

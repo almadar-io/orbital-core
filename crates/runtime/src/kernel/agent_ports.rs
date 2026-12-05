@@ -488,8 +488,16 @@ impl RuntimeKernel {
                     Value::object(options),
                 ]
             }
-            DispatchPlan::Inbound { name, body, headers } => {
-                vec![Value::object(orbital_core_base::agent_ports::inbound_ask_of(name, body, headers))]
+            DispatchPlan::Inbound { client_id: Some(_), .. } if self.thread_session().is_some() => {
+                return failure_result(
+                    effect,
+                    AgentPortFailure::plain(
+                        "program/dispatch: only a program-session step names the session an inbound delivery runs as (not-program-session)",
+                    ),
+                )
+            }
+            DispatchPlan::Inbound { name, body, headers, client_id } => {
+                vec![Value::object(orbital_core_base::agent_ports::inbound_ask_of(name, body, headers, client_id))]
             }
         };
         match self

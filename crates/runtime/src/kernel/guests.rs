@@ -1947,6 +1947,11 @@ impl RuntimeKernel {
             }
             if form.contains_key("inbound") {
                 let ask = orbital_core_base::agent_ports::inbound_ask(form).map_err(failure)?;
+                if ask.contains_key("clientId") && self.thread_session().is_some() {
+                    return Err(failure(
+                        "program/dispatch: only a program-session step names the session an inbound delivery runs as (not-program-session)",
+                    ));
+                }
                 return self.run_in_guest(
                     &session,
                     handle,

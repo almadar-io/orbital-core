@@ -56,6 +56,18 @@ impl RuntimeKernel {
         self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
     }
 
+    /// [`Self::start_inbound`] for a delivery that names the session it runs as (the host has entered it): dispatched as
+    /// that session's viewer dispatches to the handler, so `@user` is the identity bound to the session (EXEC-FIELD-3).
+    pub fn start_inbound_as_session<'a>(
+        &self,
+        route: &InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch(&route.trait_name, None, &route.event, inbound_payload(route, headers, raw_body, credential), None, None)
+    }
+
     /// [`Self::start_inbound`] run straight through, for a blocking host: the delivery's whole answer.
     pub fn deliver_inbound<'a>(
         &self,
