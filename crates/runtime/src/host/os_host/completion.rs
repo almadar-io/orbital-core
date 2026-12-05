@@ -1075,8 +1075,12 @@ impl KernelCompletionSink {
     /// [`Self::begin_dispatch_for`] for a dispatch that is a route mount's work (EXEC-SEED-7): the keyed asks it defers
     /// hold `lineage`'s tickets until their completions have run.
     pub fn begin_dispatch_in(&self, client_id: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> DispatchScope {
-        let kernel = self.kernel.upgrade();
-        let session = kernel.as_ref().and_then(|kernel| kernel.thread_session());
+        let session = self.kernel.upgrade().and_then(|kernel| kernel.thread_session());
+        self.begin_dispatch_as(client_id, lineage, session)
+    }
+
+    /// [`Self::begin_dispatch_in`] for a dispatch that steps in `session`, named by its message, never read off a thread.
+    fn begin_dispatch_as(&self, client_id: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>, session: Option<Arc<str>>) -> DispatchScope {
         self.scope(Arc::new(Requester {
             client_id: client_id.map(str::to_string),
             lineage,
@@ -1222,7 +1226,7 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
                 Some(caller) => self.borrowed(caller),
                 None => self.scope(Arc::new(Requester::default())),
             },
-            AskScopeOf::Viewer { client_id, lineage } => self.begin_dispatch_in(client_id, lineage),
+            AskScopeOf::Viewer { client_id, lineage, session } => self.begin_dispatch_as(client_id, lineage, session),
         };
         Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) })
     }

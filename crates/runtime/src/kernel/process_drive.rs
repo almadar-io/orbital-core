@@ -24,8 +24,8 @@ pub enum AskScopeOf<'a> {
     Program,
     /// One unit another owner called this kernel for, in the scope the caller's host opened for the caller's dispatch.
     Caller(Option<&'a HostHandle>),
-    /// A viewer's dispatch, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
-    Viewer { client_id: Option<&'a str>, lineage: Option<Arc<super::mount_barrier::MountLineage>> },
+    /// A viewer's dispatch, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7), stepping in `session`.
+    Viewer { client_id: Option<&'a str>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, session: Option<Arc<str>> },
 }
 
 /// A host's answer's route run as its owner's message (P-058 L3): its site and key, the route, who asked, and what is
@@ -234,7 +234,7 @@ impl RuntimeKernel {
         let on = program.as_deref().unwrap_or(self);
         let entered = on.viewer_turn(&thread);
         let ViewerDispatch { client_id, lineage, start, _ticket, .. } = dispatch;
-        let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage });
+        let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
         let held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, None);
         let started = {
             let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());

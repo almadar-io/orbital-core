@@ -246,7 +246,7 @@ mod session_render_tests {
 
     fn painted(kernel: &RuntimeKernel, session: &str) -> usize {
         let turn = kernel.host_turn(Some(session));
-        let session = kernel.thread_session();
+        let session = turn.thread_session();
         kernel.renders.read().shown(session.as_deref(), "Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
     }
 

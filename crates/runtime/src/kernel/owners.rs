@@ -3220,7 +3220,7 @@ impl crate::kernel::Turn<'_> {
         if pool.inside_unit_of(pool.place_of(&to)) {
             return Err(dispatch);
         }
-        let thread = super::viewer_dispatch::ViewerThread::of_thread(self.kernel(), dispatch.host.take());
+        let thread = super::viewer_dispatch::ViewerThread::of_turn(self, dispatch.host.take());
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %to.spelled(), "owner:viewer-dispatch");
         Ok(pool.resend(&super::viewer_dispatch::Resend { to, viewer: viewer.to_string(), thread }, dispatch))
     }
@@ -3244,7 +3244,7 @@ impl crate::kernel::Turn<'_> {
             return Err(dispatch);
         }
         dispatch.for_ask = self.answers_a_parked_ask();
-        let thread = super::viewer_dispatch::ViewerThread::of_thread(self.kernel(), dispatch.host.take());
+        let thread = super::viewer_dispatch::ViewerThread::of_turn(self, dispatch.host.take());
         // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
         // the program's.
         let row = dispatch.target.take().filter(|(trait_name, row)| row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name));
@@ -3307,7 +3307,7 @@ impl crate::kernel::Turn<'_> {
         };
         let _host = host.as_ref().map(|enter| enter());
         let _driving = super::scheduler::DrivingHere::enter(Arc::as_ptr(pool) as usize);
-        let scope = runner.scope(super::process_drive::AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage });
+        let scope = runner.scope(super::process_drive::AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: self.thread_session() });
         let kernel = self.kernel();
         let answer = |request: &crate::resumable::IoRequest| scope.answer(kernel, request);
         let ran = start(&kernel.turn_here()).and_then(|progress| crate::resumable::drive_concurrent(kernel, progress, &answer));

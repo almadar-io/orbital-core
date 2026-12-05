@@ -339,7 +339,7 @@ impl crate::kernel::Turn<'_> {
                 None
             }
         };
-        let mut replay = handed.map(|commit| Replay { kernel: self.kernel(), commit: Some(commit) });
+        let mut replay = handed.map(|commit| Replay { turn: self, commit: Some(commit) });
         let current_state = match replay.as_ref().and_then(|r| r.commit.as_ref()) {
             Some(commit) => commit.from.clone(),
             None => {
@@ -665,18 +665,19 @@ impl crate::kernel::Turn<'_> {
 /// A step replayed after its transition was committed provisionally (G-CROSS-259): it starts from the state it left
 /// while the table keeps the state it entered (EXEC-QUEUE-11, G-ORBITAL-CORE-256). Ending without its transition, it
 /// hands the commit to the next pass when it suspended again, or puts an unmoved trait back to the state it left.
-struct Replay<'a> {
-    kernel: &'a RuntimeKernel,
+/// Read through its turn, never the thread, when it drops.
+struct Replay<'a, 't> {
+    turn: &'a crate::kernel::Turn<'t>,
     commit: Option<ProvisionalCommit>,
 }
 
-impl Drop for Replay<'_> {
+impl Drop for Replay<'_, '_> {
     fn drop(&mut self) {
         let Some(commit) = self.commit.take() else { return };
-        if self.kernel.step_io().suspended() {
-            *self.kernel.scratch().suspended_commit.write() = Some(commit);
+        if self.turn.step_io().suspended() {
+            *self.turn.scratch().suspended_commit.write() = Some(commit);
         } else {
-            self.kernel.return_unmoved(&commit);
+            self.turn.return_unmoved(&commit);
         }
     }
 }

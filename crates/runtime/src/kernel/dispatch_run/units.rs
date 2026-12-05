@@ -628,7 +628,7 @@ impl crate::kernel::Turn<'_> {
         outcomes: &mut Vec<(String, ProcessEventResult)>,
     ) -> Result<(), KernelError> {
         let mut cascade = Cascade::new(queue);
-        let scope = UnitScope::of_thread(self.kernel());
+        let scope = UnitScope::of_turn(self);
         loop {
             match self.cascade_unit(
                 eid,
@@ -1453,9 +1453,9 @@ pub(in crate::kernel) struct UnitScope {
 }
 
 impl UnitScope {
-    /// A cascade begun with no run (a tick's or a client leg's own BFS): what its caller entered.
-    fn of_thread(kernel: &RuntimeKernel) -> Self {
-        UnitScope { context: kernel.thread_context() }
+    /// A cascade begun with no run (a tick's or a client leg's own BFS): what its caller's turn steps in.
+    fn of_turn(turn: &crate::kernel::Turn<'_>) -> Self {
+        UnitScope { context: turn.thread_context() }
     }
 
     fn session(&self) -> Option<&Arc<str>> {
