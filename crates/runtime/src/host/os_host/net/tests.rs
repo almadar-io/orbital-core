@@ -976,3 +976,51 @@ fn closing_a_stream_ends_its_pending_keyed_read_at_once() {
     );
     handles.close_all();
 }
+
+// P-058 W19b-2: a write queued while the pool job due to run its socket's queue has not started is run, after the earlier
+// writes and in their order, by the thread that waits on it: no write waits on a job that has not started.
+#[test]
+fn a_write_waited_on_while_its_sockets_pool_job_has_not_started_runs_the_queue_itself_in_order() {
+    let queue = super::WriteQueue::default();
+    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let mut state = queue.state.lock();
+        state.scheduled = true;
+        for n in 0..2 {
+            let ran = Arc::clone(&ran);
+            state.jobs.push_back(Box::new(move || ran.lock().unwrap().push(n)));
+        }
+    }
+    let mine = Arc::clone(&ran);
+    queue.queue_now(Box::new(move || mine.lock().unwrap().push(2)));
+    assert_eq!(*ran.lock().unwrap(), vec![0, 1, 2], "the earlier writes ran first, in order, then the waiter's");
+    assert!(!queue.state.lock().running, "the waiter gave the queue up once it was empty");
+}
+
+// Control: while another thread runs the queue, a waiter's write is run by that thread, after the one it is running.
+#[test]
+fn control_a_write_waited_on_while_another_thread_runs_the_queue_runs_after_its_current_write() {
+    let queue = Arc::new(super::WriteQueue::default());
+    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (started, release) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::Barrier::new(2)));
+    let runner = std::thread::spawn({
+        let (queue, ran, started, release) = (Arc::clone(&queue), Arc::clone(&ran), Arc::clone(&started), Arc::clone(&release));
+        move || queue.queue_now(Box::new(move || {
+            started.wait();
+            release.wait();
+            ran.lock().unwrap().push("first");
+        }))
+    });
+    started.wait();
+    let waiter = std::thread::spawn({
+        let (queue, ran) = (Arc::clone(&queue), Arc::clone(&ran));
+        move || queue.queue_now(Box::new(move || ran.lock().unwrap().push("second")))
+    });
+    while queue.state.lock().jobs.is_empty() {
+        std::thread::yield_now();
+    }
+    release.wait();
+    runner.join().unwrap();
+    waiter.join().unwrap();
+    assert_eq!(*ran.lock().unwrap(), vec!["first", "second"]);
+}

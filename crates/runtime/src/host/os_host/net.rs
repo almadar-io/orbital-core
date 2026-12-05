@@ -55,8 +55,8 @@ pub(super) enum SockEntry {
 #[derive(Clone)]
 pub struct NetTable {
     pub(super) socks: Arc<HandleSlab<SockEntry>>,
-    /// The last write turn taken on each stream socket.
-    writes: Arc<Mutex<HashMap<i64, Arc<Turn>>>>,
+    /// Each stream socket's writes, in the order their asks were made.
+    writes: Arc<Mutex<HashMap<i64, Arc<WriteQueue>>>>,
 }
 
 impl NetTable {
@@ -72,76 +72,94 @@ impl NetTable {
         self.writes.lock().clear();
     }
 
-    /// The next write turn on socket `id`, after every turn taken on it before.
-    fn take_turn(&self, id: i64) -> WriteTurn {
-        let mine = Arc::new(Turn::default());
-        let prior = self.writes.lock().insert(id, mine.clone());
-        WriteTurn { prior, mine, ran: false }
+    fn queue(&self, id: i64) -> Arc<WriteQueue> {
+        Arc::clone(self.writes.lock().entry(id).or_default())
     }
 }
 
-#[derive(Default)]
-enum TurnState {
-    #[default]
-    Pending,
-    Done,
-    /// The write never ran; whoever waits on it waits on the turn before it instead.
-    Skipped(Option<Arc<Turn>>),
-}
+type WriteJob = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Default)]
-struct Turn {
-    state: Mutex<TurnState>,
-    ended: Condvar,
+struct WriteState {
+    jobs: std::collections::VecDeque<WriteJob>,
+    /// A thread is running the queue's jobs now.
+    running: bool,
+    /// A pool job that will run the queue is submitted and has not started.
+    scheduled: bool,
 }
 
-impl Turn {
-    fn wait(&self) {
-        let mut state = self.state.lock();
+/// One socket's writes, run one at a time in the order they were queued, each with its completion's delivery, by
+/// whichever thread drains the queue: a sender queues its write when it asks, so no write ever waits on a job that has
+/// not started (EXEC-CONC-3, P-058 W19b-2: no pool job waits on another).
+#[derive(Default)]
+struct WriteQueue {
+    state: Mutex<WriteState>,
+    drained: Condvar,
+}
+
+impl WriteQueue {
+    /// Run queued jobs until none is left, then give the queue up.
+    fn drain(&self) {
         loop {
-            match &*state {
-                TurnState::Done => return,
-                TurnState::Skipped(prior) => {
-                    let prior = prior.clone();
-                    drop(state);
-                    if let Some(prior) = prior {
-                        prior.wait();
+            let job = {
+                let mut state = self.state.lock();
+                match state.jobs.pop_front() {
+                    Some(job) => job,
+                    None => {
+                        state.running = false;
+                        self.drained.notify_all();
+                        return;
                     }
-                    return;
                 }
-                TurnState::Pending => self.ended.wait(&mut state),
+            };
+            job();
+            self.drained.notify_all();
+        }
+    }
+
+    /// Queue `job` and see that the queue runs: a pool job is submitted unless a thread already runs it or one is due.
+    fn queue_later(self: &Arc<Self>, job: WriteJob) -> io::Result<()> {
+        let mut state = self.state.lock();
+        state.jobs.push_back(job);
+        if state.running || state.scheduled {
+            return Ok(());
+        }
+        state.scheduled = true;
+        drop(state);
+        let queue = Arc::clone(self);
+        super::workers::Workers::shared().submit(move || {
+            let mut state = queue.state.lock();
+            state.scheduled = false;
+            if state.running {
+                return;
             }
+            state.running = true;
+            drop(state);
+            queue.drain();
+        })
+    }
+
+    /// Queue `job` and wait until it has run: this thread runs the queue itself unless another thread is running it now.
+    fn queue_now(&self, job: WriteJob) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = Arc::clone(&done);
+        let mut state = self.state.lock();
+        state.jobs.push_back(Box::new(move || {
+            job();
+            mark.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        loop {
+            if done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if !state.running {
+                state.running = true;
+                drop(state);
+                self.drain();
+                return;
+            }
+            self.drained.wait(&mut state);
         }
-    }
-
-    fn end(&self, state: TurnState) {
-        *self.state.lock() = state;
-        self.ended.notify_all();
-    }
-}
-
-/// One `send`'s place in its socket's write order; dropped without running, it hands its place to the turn before.
-struct WriteTurn {
-    prior: Option<Arc<Turn>>,
-    mine: Arc<Turn>,
-    ran: bool,
-}
-
-impl WriteTurn {
-    /// Write in this turn and keep it: the next write waits until the turn is dropped.
-    fn write<R>(&mut self, write: impl FnOnce() -> R) -> R {
-        if let Some(prior) = &self.prior {
-            prior.wait();
-        }
-        let outcome = write();
-        self.ran = true;
-        outcome
-    }
-}
-
-impl Drop for WriteTurn {
-    fn drop(&mut self) {
-        self.mine.end(if self.ran { TurnState::Done } else { TurnState::Skipped(self.prior.take()) });
     }
 }
 
@@ -312,12 +330,8 @@ fn tcp_connect(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     ))
 }
 
-fn send_on(stream: TcpStream, data: &[u8], mut turn: WriteTurn) -> Result<Value, OsError> {
-    send_in_turn(stream, data, &mut turn)
-}
-
-fn send_in_turn(mut stream: TcpStream, data: &[u8], turn: &mut WriteTurn) -> Result<Value, OsError> {
-    turn.write(|| stream.write_all(data)).map_err(|e| io_error(OsOp::Send, &e))?;
+fn write_all(mut stream: TcpStream, data: &[u8]) -> Result<Value, OsError> {
+    stream.write_all(data).map_err(|e| io_error(OsOp::Send, &e))?;
     Ok(object([("bytes", count(data.len()))]))
 }
 
@@ -326,27 +340,29 @@ fn send(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let id = arg_i64(args, 0, op)?;
     let data = arg_bytes(args, 1, op)?;
     let stream = stream_of(&host.handles.net.socks, id, op)?;
-    send_on(stream, &data, host.handles.net.take_turn(id))
+    let (tx, rx) = std::sync::mpsc::channel();
+    host.handles.net.queue(id).queue_now(Box::new(move || {
+        let _ = tx.send(write_all(stream, &data));
+    }));
+    rx.recv().unwrap_or_else(|_| Err(err(op, OsErrorKind::Crashed, "the write ended without an answer")))
 }
 
-/// `os/send` under a completion route: the write runs on a thread of its own, after every earlier send on the socket,
-/// and the call returns at once, so a peer that stops reading holds the write, not the dispatch.
+/// `os/send` under a completion route: the write is queued on its socket after every earlier send and runs on a pool
+/// thread, with its completion delivered before the next write runs, so completions follow the write order; the call
+/// returns at once, so a peer that stops reading holds the write, not the dispatch.
 pub(super) fn send_later(args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
     let op = OsOp::Send;
     let id = arg_i64(args, 0, op)?;
     let data = arg_bytes(args, 1, op)?;
     let stream = stream_of(&host.handles.net.socks, id, op)?;
-    let mut turn = host.handles.net.take_turn(id);
-    // The turn ends after the completion is posted, so completions follow the write order too.
-    Completions::spawn_later(
+    let queue = host.handles.net.queue(id);
+    Completions::spawn_later_on(
         &host.handles.completions,
         key,
         site,
-        move |_| (send_in_turn(stream, &data, &mut turn), turn),
-        |completions, key, site, (outcome, turn)| {
-            completions.deliver(key, site, outcome);
-            drop(turn);
-        },
+        |job| queue.queue_later(job),
+        move |_| write_all(stream, &data),
+        |completions, key, site, outcome| completions.deliver(key, site, outcome),
     )
     .map_err(|e| later_error(op, e, key))
 }
