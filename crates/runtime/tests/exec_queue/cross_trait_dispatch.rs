@@ -523,7 +523,7 @@ const NOT_YET: std::time::Duration = std::time::Duration::from_millis(250);
 // EXEC-CONC-0/1 (owner 2026-12-02): a dispatch parked on an unkeyed host ask holds only its own process, never the
 // kernel: another dispatch runs to its end meanwhile, and the parked one goes on after it.
 #[test]
-#[ignore = "P-058 W19b-2 (P3) acceptance: a raw continuation a test thread holds is a parked ask"]
+#[ignore = "G-ORBITAL-CORE-328: P-058 W19b-2 acceptance, a raw continuation a test thread holds is a parked ask"]
 fn a_dispatch_parked_on_an_unkeyed_ask_holds_only_itself_so_another_dispatch_runs_meanwhile() {
     use orbital_core_runtime::resumable::IoAnswer;
     let (kernel, store) = held_kernel();
@@ -544,7 +544,7 @@ fn a_dispatch_parked_on_an_unkeyed_ask_holds_only_itself_so_another_dispatch_run
 // A dispatch started while a blocking host answers a parked dispatch's ask on the thread that drives it (an unkeyed
 // `program/dispatch`) is a dispatch of its own: the parked one holds nothing it needs.
 #[test]
-#[ignore = "P-058 W19b-2 (P3) acceptance: a raw continuation a test thread holds is a parked ask"]
+#[ignore = "G-ORBITAL-CORE-328: P-058 W19b-2 acceptance, a raw continuation a test thread holds is a parked ask"]
 fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_dispatch_of_its_own() {
     use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoAnswer, IoRequest};
     let (kernel, store) = held_kernel();
@@ -572,7 +572,7 @@ fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_
 }
 
 #[test]
-#[ignore = "P-058 W19b-2 (P3) acceptance: a raw continuation a test thread holds is a parked ask"]
+#[ignore = "G-ORBITAL-CORE-328: P-058 W19b-2 acceptance, a raw continuation a test thread holds is a parked ask"]
 fn control_a_call_on_the_thread_that_parked_a_dispatch_runs_as_its_own_dispatch() {
     use orbital_core_runtime::resumable::IoAnswer;
     let (kernel, store) = held_kernel();
