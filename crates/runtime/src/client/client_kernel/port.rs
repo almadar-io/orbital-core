@@ -146,6 +146,11 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         crumb: Option<String>,
     },
+    /// Open the program's first page (EXEC-ENDPOINT-3): the `[initial]` page, else the first route page.
+    Start,
+    /// The viewer changed (signed in, out or as someone else): the open page enters again as a new mount, so every
+    /// trait on it runs from the top for that viewer (EXEC-SEED-8).
+    ViewerChanged,
     /// Return to the page before the current one, with its params (`navigate-back`).
     Back,
     /// The host's address moved to `path` outside the kernel (an address-bar back or forward): its page opens as by
@@ -197,6 +202,9 @@ pub enum ClientOut {
         params: Value,
         #[serde(rename = "notFound")]
         not_found: bool,
+        /// The host's own sign-in screen (`HOST_SIGN_IN_ROUTE`): no program page, nothing mounts.
+        #[serde(rename = "hostSignIn")]
+        host_sign_in: bool,
         access: crate::kernel::page_circuit::PageAccessVerdict,
         ancestors: Vec<crate::kernel::page_circuit::PageAncestor>,
         history: HistoryStep,
@@ -313,6 +321,8 @@ struct Visit {
 struct Pages {
     current: Option<Visit>,
     history: Vec<Visit>,
+    /// Bumped when the viewer changes, so the page it re-enters is a new mount.
+    viewer_generation: u64,
 }
 
 /// Why a post failed.
@@ -569,6 +579,22 @@ impl ClientPort {
         }
     }
 
+    /// Make `visit` the open page, keeping the page it leaves unless going back, and answer the history step the host
+    /// applies: the first page opened replaces the host's entry.
+    fn record_visit(&self, visit: Visit, step: HistoryStep) -> HistoryStep {
+        let mut state = self.state.lock();
+        let pages = &mut state.pages;
+        match pages.current.replace(visit) {
+            Some(left) if step != HistoryStep::Back => {
+                pages.history.push(left);
+                step
+            }
+            Some(_) => step,
+            None if step == HistoryStep::Push => HistoryStep::Replace,
+            None => step,
+        }
+    }
+
     /// Mount `seeds` for `route`: each seed's lifecycle event, then one mount leg per owning orbital ([`ClientIn::Mount`]).
     fn mount(&self, input: u64, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) {
         match self.kernel.begin_route_mount_seeded(route, crumb, seeds, payload) {
@@ -601,6 +627,23 @@ impl ClientPort {
     /// says, follow the route's locale, enter the page and mount it. A denied page mounts nothing and opens its
     /// declared sign-in page instead, once.
     fn open_page(&self, input: u64, path: &str, explicit: Option<&Value>, crumb: Option<&str>, step: HistoryStep, redirected: bool) {
+        if orbital_core_base::schema::types::is_host_sign_in_route(path) {
+            let visit = Visit { path: path.to_string(), page: String::new(), params: Default::default() };
+            let history = self.record_visit(visit, step);
+            self.out(ClientOut::Page {
+                input,
+                path: path.to_string(),
+                page: None,
+                label: None,
+                params: Value::object(orbital_core_base::value::ValueMap::default()),
+                not_found: false,
+                host_sign_in: true,
+                access: crate::kernel::page_circuit::PageAccessVerdict::Admitted { viewer: None },
+                ancestors: Vec::new(),
+                history,
+            });
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
         let circuit = match self.kernel.page_circuit(path) {
             Ok(circuit) => circuit,
             Err(e) => return self.out(ClientOut::failed_by(input, None, &e)),
@@ -612,6 +655,7 @@ impl ClientPort {
             label: circuit.label.clone(),
             params: Value::object(params.clone()),
             not_found: circuit.not_found,
+            host_sign_in: false,
             access: circuit.access.clone(),
             ancestors: circuit.ancestors.clone(),
             history,
@@ -633,26 +677,14 @@ impl ClientPort {
             params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         let visit = Visit { path: path.to_string(), page, params };
-        let history = {
-            let mut state = self.state.lock();
-            let pages = &mut state.pages;
-            if pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
-                drop(state);
-                return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-            }
-            match pages.current.replace(visit.clone()) {
-                Some(left) if step != HistoryStep::Back => {
-                    pages.history.push(left);
-                    step
-                }
-                Some(_) => step,
-                None if step == HistoryStep::Push => HistoryStep::Replace,
-                None => step,
-            }
-        };
+        if self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
+        let history = self.record_visit(visit.clone(), step);
         self.kernel.follow_route_locale(path);
         self.out(page_out(&visit.params, history));
-        match self.kernel.embedded.enter(Some(path), path, circuit.traits.clone()) {
+        let mount_key = format!("{path}#{}", self.state.lock().pages.viewer_generation);
+        match self.kernel.embedded.enter(Some(path), &mount_key, circuit.traits.clone()) {
             Ok(entered) => {
                 self.release(entered.left);
                 self.mount(input, Some(path), crumb, &entered.seeds, Value::object(visit.params));
@@ -703,6 +735,24 @@ impl ClientPort {
             ClientIn::Mount { route, crumb, seeds, payload } => self.mount(input, route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)),
             ClientIn::Navigate { path, params, crumb } => self.open_page(input, &path, params.as_ref(), crumb.as_deref(), HistoryStep::Push, false),
             ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
+            ClientIn::Start => match self.kernel.embedded.page_circuit(None, None) {
+                Ok(circuit) => match circuit.route {
+                    Some(route) => self.open_page(input, &route, None, None, HistoryStep::Replace, false),
+                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                },
+                Err(e) => self.out(ClientOut::failed(input, None, e)),
+            },
+            ClientIn::ViewerChanged => {
+                let reopen = {
+                    let mut state = self.state.lock();
+                    state.pages.viewer_generation += 1;
+                    state.pages.current.take()
+                };
+                match reopen {
+                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
+                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                }
+            }
             ClientIn::Back => {
                 let visit = self.state.lock().pages.history.pop();
                 match visit {

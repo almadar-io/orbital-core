@@ -3398,3 +3398,50 @@ fn a_ported_navigate_follows_the_routes_locale() {
     taken(&port);
     assert_eq!(port.kernel().effective_locale().as_deref(), Some("ar"));
 }
+
+/// The start page is the kernel's: with no `[initial]` page, the first route page.
+#[test]
+fn a_ported_start_opens_the_programs_first_page() {
+    let port = routed_port();
+    port.post(ClientIn::Start);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+}
+
+/// A changed viewer enters the open page again as a new mount, keeping the address; control: with no page open it
+/// opens nothing.
+#[test]
+fn a_ported_viewer_change_mounts_the_open_page_again() {
+    let port = routed_port();
+    let input = port.post(ClientIn::ViewerChanged);
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::ViewerChanged);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Keep, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "the page runs from the top: {outs:?}");
+}
+
+/// The host's own sign-in route is no program page: the port names it so, mounts nothing, and back leaves it.
+#[test]
+fn a_ported_navigate_to_the_host_sign_in_route_names_the_hosts_screen() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(navigate("/login"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Page { host_sign_in: true, page: None, history: HistoryStep::Push, .. })), "{outs:?}");
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+    port.post(ClientIn::Back);
+    port.run(0);
+    assert_eq!(pages_opened(&taken(&port)), [(Some("ListPage".to_string()), HistoryStep::Back, Value::object(ValueMap::default()))]);
+}
