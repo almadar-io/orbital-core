@@ -298,7 +298,7 @@ impl crate::kernel::Turn<'_> {
         let viewerless_tick = in_flight.tick.is_some() && session.is_none();
         let asker = if in_flight.program { context.viewer() } else { None };
         let unit_asker = if program_scope || viewerless_tick { asker } else { context.asker().cloned() };
-        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned())) };
+        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned())) };
         let _unit = self.enter_unit(Arc::clone(&scope.context));
         let worked_for = scope.asker().cloned();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

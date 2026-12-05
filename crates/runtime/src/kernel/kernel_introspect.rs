@@ -1172,7 +1172,7 @@ impl RuntimeKernel {
         let (sessions_waiting, dispatches_waiting) = self.session_call_counts();
         counted.extend([("sessionsWaitingOnCalls", sessions_waiting), ("dispatchesWaitingOnSessions", dispatches_waiting)]);
         let (calls_open, callers_waiting) = self.owner_call_counts();
-        counted.extend([("ownerCallsOpen", calls_open), ("ownerCallersWaiting", callers_waiting), ("hostScopes", self.host_scope_count())]);
+        counted.extend([("ownerCallsOpen", calls_open), ("ownerCallersWaiting", callers_waiting)]);
         counted.extend(self.session_lives.pending_tables());
         counted.push(("storeCallsOldestMs", self.store_calls.oldest_age_ms()));
         counted.push(("ownerDecidedLegs", self.owner_decided_legs()));

@@ -206,7 +206,7 @@ fn foreign_steps(kernel: &RuntimeKernel) -> (u64, u64) {
 
 /// Every call answered, no caller waiting, no host scope or session turn kept.
 fn at_baseline(kernel: &RuntimeKernel) -> bool {
-    ["ownerCallsOpen", "ownerCallersWaiting", "hostScopes", "sessionsWaitingOnCalls", "parkedCalls"].iter().all(|name| table(kernel, name) == 0)
+    ["ownerCallsOpen", "ownerCallersWaiting", "sessionsWaitingOnCalls", "parkedCalls"].iter().all(|name| table(kernel, name) == 0)
 }
 
 fn following(kernel: &RuntimeKernel) -> Arc<Schedule> {

@@ -565,7 +565,6 @@ pub struct RuntimeKernel {
     owner_runner: Arc<RwLock<Option<std::sync::Weak<dyn owners::OwnerRunner>>>>,
     here_runner: Arc<RwLock<Option<Arc<here_runner::HereRunner>>>>,
     /// The host scopes open on each thread, innermost last ([`Self::open_host_scope`]); shared by every kernel of a program.
-    host_scopes: Arc<owners::HostScopes>,
     /// This kernel as its schedulers' program, set when a host offers to run them.
     self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     #[cfg(feature = "wire-drivers")]
@@ -879,7 +878,6 @@ impl RuntimeKernel {
             id,
             owner_runner: Arc::default(),
             here_runner: Arc::default(),
-            host_scopes: Arc::default(),
             self_ref,
             #[cfg(feature = "wire-drivers")]
             tls,

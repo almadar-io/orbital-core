@@ -127,9 +127,9 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 /// The tables a dispatch holds entries in only while it runs or parks: back where they were once it crashed.
-const HELD: [&str; 17] = [
+const HELD: [&str; 16] = [
     "askIdentities", "deferredAsks", "mailboxes",
-    "hostScopes", "programInbox", "askerInbox", "renderScopes", "clientRun", "keyedParks", "mountHeld", "mountAwaiting",
+    "programInbox", "askerInbox", "renderScopes", "clientRun", "keyedParks", "mountHeld", "mountAwaiting",
     "ownerCallsOpen", "ownerCallersWaiting", "parkedCalls", "memEntries", "dispatchPeaks", "yieldedTurns",
 ];
 

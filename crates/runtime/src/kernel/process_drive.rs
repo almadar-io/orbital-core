@@ -12,10 +12,10 @@ use std::sync::{Arc, Weak};
 /// How a host answers the asks of one dispatch it was handed, for as long as that dispatch lives.
 pub trait AskScope: Send + Sync {
     fn answer(&self, kernel: &RuntimeKernel, request: &IoRequest) -> IoAnswer;
-    /// The dispatch's next turn runs on this thread.
-    fn enter_thread(&mut self) {}
-    /// The dispatch's turn ended with units left: this thread no longer serves it.
-    fn leave_thread(&mut self) {}
+    /// What a run the scope's dispatch starts carries, so a unit it calls another owner for is answered in this scope.
+    fn handle(&self) -> Option<HostHandle> {
+        None
+    }
 }
 
 /// Whose dispatch a scope answers the asks of.
@@ -107,7 +107,6 @@ impl Held {
             Some(ReplyTo::Completion(end)) => Some(kernel.enter_context(&end.context)),
             _ => None,
         };
-        self.scope.enter_thread();
         let replies = {
             let scope = &self.scope;
             let _off = super::scheduler::TurnBudget::off();
@@ -119,7 +118,6 @@ impl Held {
             let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
             replies
         };
-        self.scope.leave_thread();
         replies
     }
 
@@ -235,6 +233,7 @@ impl RuntimeKernel {
         let entered = on.viewer_turn(&thread);
         let ViewerDispatch { client_id, lineage, start, _ticket, .. } = dispatch;
         let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
+        let _serving = entered.serving(scope.handle());
         let held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, None);
         let started = {
             let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
@@ -260,7 +259,6 @@ impl RuntimeKernel {
             Some(ReplyTo::Completion(end)) => Some(self.enter_context(&end.context)),
             _ => None,
         };
-        held.scope.enter_thread();
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
             self.turn(Arc::clone(&end.context)).route_resumed(&end.site, &mut end.route);
         }
@@ -313,7 +311,6 @@ impl RuntimeKernel {
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
             self.turn(Arc::clone(&end.context)).route_parked(&end.site, &mut end.route);
         }
-        held.scope.leave_thread();
         let what = held.what();
         let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
@@ -327,7 +324,6 @@ impl RuntimeKernel {
             if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
                 self.turn(Arc::clone(&end.context)).route_resumed(&end.site, &mut end.route);
             }
-            held.scope.enter_thread();
             self.answer_held_here(runner, held, turn.continuation, &requests);
         }
     }
@@ -356,7 +352,6 @@ impl RuntimeKernel {
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
             self.turn(Arc::clone(&end.context)).route_parked(&end.site, &mut end.route);
         }
-        held.scope.leave_thread();
         let (what, frame) = (held.what(), held.frame());
         let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));

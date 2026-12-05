@@ -119,6 +119,13 @@ impl RuntimeKernel {
         Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, Some(root))
     }
 
+    /// A host's turn in `session` for the dispatch its scope `host` serves: a run it starts carries that scope.
+    pub fn scoped_turn(&self, session: Option<&str>, host: crate::kernel::owners::HostHandle) -> Turn<'_> {
+        let mut turn = self.host_turn(session);
+        turn.first.context = Arc::new(RunContext { host: Some(host), ..turn.first.context.copied() });
+        turn
+    }
+
     /// A host's turn for work an ask asked for: in the asking run's context, carried by the ask; an ask that carries none
     /// is in its asking session (`None` the program session).
     pub fn asked_turn(&self, asker: &crate::resumable::Asker) -> Turn<'_> {
@@ -255,6 +262,11 @@ impl<'k> Turn<'k> {
         self.innermost(|frame| frame.context.step.clone())
     }
 
+    /// The host scope the work this turn steps serves, when its host named one.
+    pub(crate) fn host_handle(&self) -> Option<crate::kernel::owners::HostHandle> {
+        self.innermost(|frame| frame.context.host.clone())
+    }
+
     /// The port as the step this turn's unit runs in sees it.
     pub(crate) fn step_io(&self) -> IoPort {
         self.kernel.io.view(self.step_handle())
@@ -302,6 +314,11 @@ impl<'k> Turn<'k> {
     pub fn enter_session(&self, session: &str) -> TurnFrame<'_> {
         let session: Arc<str> = Arc::from(session);
         self.enter_changed(false, |context| context.session = Some(session))
+    }
+
+    /// Serve the dispatch of the host scope `host` until the guard drops: a run started meanwhile carries it.
+    pub(crate) fn serving(&self, host: Option<crate::kernel::owners::HostHandle>) -> Option<TurnFrame<'_>> {
+        host.map(|host| self.enter_changed(false, |context| context.host = Some(host)))
     }
 
     /// Step in the program session until the guard drops (EXEC-DIST-9).

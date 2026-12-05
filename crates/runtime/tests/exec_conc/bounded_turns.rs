@@ -168,7 +168,7 @@ fn a_cascade_longer_than_its_turn_lets_another_owner_run_and_stays_one_dispatch(
         eprintln!("skipped: one row kernel cannot hold two rows apart");
         return;
     };
-    let (scopes, owners) = (table(&served.kernel, "hostScopes"), table(&served.kernel, "completionOwners"));
+    let owners = table(&served.kernel, "completionOwners");
     let schedule = Schedule::new();
     schedule.pick_runnables();
     served.kernel.follow_schedule(schedule.clone(), "program");
@@ -202,7 +202,6 @@ fn a_cascade_longer_than_its_turn_lets_another_owner_run_and_stays_one_dispatch(
     let chain = served.reported.lock().unwrap().iter().find(|(event, _)| event == "GO").cloned().expect("the chain's dispatch was reported");
     assert_eq!(chain.1, Some(unbounded_twin("a", LONG)), "the bounded chain's steps differ from the unbounded twin's");
     assert_eq!(served.reported.lock().unwrap().iter().filter(|(event, _)| event == "GO").count(), 1, "the chain was reported as more than one dispatch");
-    assert_eq!(table(&served.kernel, "hostScopes"), scopes, "a yielded turn left its host scope open");
     assert_eq!(table(&served.kernel, "completionOwners"), owners, "a yielded turn left its dispatch open");
 }
 

@@ -321,6 +321,7 @@ impl RuntimeKernel {
     }
 
     /// The identity of the run this thread drives, while it drives one.
+    #[cfg(test)]
     pub(crate) fn run_identity(&self) -> Option<Arc<RunIdentity>> {
         self.step.unit.innermost().and_then(|context| context.identity().cloned())
     }

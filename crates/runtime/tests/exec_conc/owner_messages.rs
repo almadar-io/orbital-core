@@ -453,7 +453,7 @@ fn row_asked_held_open(served: &Served) -> ((String, CallSite), DispatchScope) {
     {
         let inner = Arc::clone(&served.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = served.kernel.program_turn().start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
+        let started = scope.turn(&served.kernel, None).start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
         drive_blocking(&served.kernel, started, &answer).expect("SEND_ASK ran to its end");
     }
     assert_eq!(line_state(&served.kernel, "y"), "asked");

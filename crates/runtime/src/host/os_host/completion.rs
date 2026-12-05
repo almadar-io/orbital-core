@@ -746,8 +746,8 @@ pub struct DispatchScope {
     opened: Opened,
     /// Whether dropping this scope ends its dispatch: false for a scope a called unit borrows from its caller's.
     ends: bool,
-    /// This scope as the innermost host scope of the thread that opened it, while it lives.
-    _open: Option<crate::kernel::owners::HostScopeTicket>,
+    /// What a run this scope's turns start carries, so a unit it calls another owner for is answered in this scope.
+    handle: crate::kernel::owners::HostHandle,
 }
 
 /// `inner`'s answer to `request`, a synchronous host ask a scheduler thread waits on in place (P5-1 compensation).
@@ -774,6 +774,12 @@ fn serving(request: &IoRequest, requester: &Requester) -> Option<IoRequest> {
 }
 
 impl DispatchScope {
+    /// The turn `kernel` steps this scope's dispatch on, in `session`: a run it starts carries this scope, so a unit that
+    /// run calls another owner for is answered in it and its keyed asks are booked here.
+    pub fn turn<'k>(&self, kernel: &'k RuntimeKernel, session: Option<&str>) -> crate::kernel::Turn<'k> {
+        kernel.scoped_turn(session, Arc::clone(&self.handle))
+    }
+
     /// Answer `request` with `inner`. A keyed ask that may defer, or that opens a stream, is registered to this
     /// dispatch before it is answered (the watcher may deliver before the answer returns) and released again if the
     /// host neither deferred it nor opened the stream.
@@ -874,21 +880,6 @@ impl DispatchScope {
             owners.remove(key);
         }
     }
-
-    /// The dispatch's turn ended with units left (P5-1b): this thread no longer serves it, so a run started here
-    /// carries none of it.
-    fn leave_thread(&mut self) {
-        self._open = None;
-    }
-
-    /// The dispatch's next turn runs on this thread: a run started here carries it again.
-    fn enter_thread(&mut self) {
-        if !self.ends || self._open.is_some() {
-            return;
-        }
-        let handle: crate::kernel::owners::HostHandle = Arc::new(CallerHandle { requester: Arc::clone(&self.requester), ended: Arc::clone(&self.ended) });
-        self._open = self.kernel.upgrade().map(|kernel| kernel.open_host_scope(handle));
-    }
 }
 
 /// A dispatch's scope as the kernel holds it across its turns (P5-1b): the keyed asks it books stay postponed until the
@@ -899,17 +890,15 @@ struct SinkScope {
 }
 
 impl crate::kernel::process_drive::AskScope for SinkScope {
+    fn handle(&self) -> Option<crate::kernel::owners::HostHandle> {
+        Some(Arc::clone(&self.scope.handle))
+    }
+
     fn answer(&self, _kernel: &RuntimeKernel, request: &IoRequest) -> IoAnswer {
         self.scope.answer(&*self.answer, request)
     }
 
-    fn enter_thread(&mut self) {
-        self.scope.enter_thread();
-    }
 
-    fn leave_thread(&mut self) {
-        self.scope.leave_thread();
-    }
 }
 
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
@@ -1100,7 +1089,7 @@ impl KernelCompletionSink {
             requesters: self.requesters.clone(),
             opened: self.opened.clone(),
             ends: true,
-            _open: self.kernel.upgrade().map(|kernel| kernel.open_host_scope(handle)),
+            handle,
         }
     }
 
@@ -1115,7 +1104,7 @@ impl KernelCompletionSink {
             requesters: self.requesters.clone(),
             opened: self.opened.clone(),
             ends: false,
-            _open: None,
+            handle: Arc::new(CallerHandle { requester: Arc::clone(&caller.requester), ended: Arc::clone(&caller.ended) }),
         }
     }
 
@@ -1810,7 +1799,7 @@ mod tests {
             requesters: Default::default(),
             opened: Default::default(),
             ends: true,
-            _open: None,
+            handle: Arc::new(()),
         }
     }
 

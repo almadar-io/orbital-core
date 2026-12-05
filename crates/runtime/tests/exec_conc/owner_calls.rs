@@ -217,8 +217,8 @@ fn the_viewers_response_carries_the_rows_outcomes_renders_and_emits() {
 fn a_called_unit_that_asks_the_host_runs_in_a_resumable_dispatch() {
     let served = served();
     {
-        let turn = served.kernel.host_turn(Some("s1"));
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
+        let turn = scope.turn(&served.kernel, Some("s1"));
         let inner = Arc::clone(&served.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
         let started = turn.start_dispatch("View", None, "HIT", payload(json!({ "key": "k4", "n": 5 })), None, None).expect("HIT started");
@@ -313,8 +313,8 @@ fn a_called_step_that_fails_ends_the_callers_dispatch_and_leaves_no_call_open() 
 fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
     let served = served();
     let scope = {
-        let turn = served.kernel.host_turn(Some("s1"));
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
+        let turn = scope.turn(&served.kernel, Some("s1"));
         let inner = Arc::clone(&served.answer);
         let answer = |request: &IoRequest| scope.answer(&*inner, request);
         let started = turn.start_dispatch("View", None, "ASKROW", payload(json!({ "key": "k3" })), None, None).expect("ASKROW started");
@@ -334,6 +334,6 @@ fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
     assert_eq!(served.ran.lock().unwrap()[0], ("WAITED".to_string(), Some("tab-1".to_string())), "the completion reached the caller's client");
     // Back in `idle` with every field at its default and no ask open, the row is quiet and is dropped.
     assert_eq!(served.kernel.program_turn().get_state("Line", Some("k3")).map(|s| s.current_state), None);
-    until("no call or host scope is left open", || calls_closed(&served.kernel) && table(&served.kernel, "hostScopes") == 0);
+    until("no call is left open", || calls_closed(&served.kernel));
 }
 

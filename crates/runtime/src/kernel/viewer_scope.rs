@@ -144,6 +144,11 @@ impl RunContext {
         RunContext { session, asker, identity, program_step, seam, ..RunContext::default() }
     }
 
+    /// This context serving the host scope `host` its run serves: a unit it calls another owner for is answered there.
+    pub(crate) fn serving(self, host: Option<super::owners::HostHandle>) -> Self {
+        RunContext { host, ..self }
+    }
+
     /// This context as the unit of the step `step` names runs in it.
     pub(crate) fn in_step(self, step: Option<super::resumable::StepHandle>) -> Self {
         RunContext { step, ..self }
@@ -458,7 +463,6 @@ impl Drop for SessionEntry {
 /// had when it drops.
 pub struct RunEntry {
     _frame: FrameGuard,
-    _host: Option<super::owners::HostScopeTicket>,
 }
 
 impl RuntimeKernel {
@@ -478,21 +482,6 @@ impl RuntimeKernel {
         self.step.unit.innermost().unwrap_or_else(|| Arc::new(RunContext { session: self.step.unit.session(), ..RunContext::with_scratch(self.scratch()) }))
     }
 
-    /// The context a unit this thread steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp
-    /// and locale this thread steps in now. A callee or receiver steps as it, its detachment its own thread's.
-    pub(super) fn carrier(&self, unit: &RunContext) -> Arc<RunContext> {
-        Arc::new(RunContext {
-            session: unit.session.clone(),
-            asker: unit.asker.clone(),
-            host: self.current_host_scope(),
-            identity: self.run_identity(),
-            program_step: self.program_step(),
-            seam: self.on_seam(),
-            now: self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now()),
-            locale: self.scratch().dispatch_locale.read().clone(),
-            ..RunContext::default()
-        })
-    }
 
     /// Install `context` on this thread, on the seam too when the thread already steps there, until the slot drops.
     fn push_context(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> FrameGuard {
@@ -529,9 +518,8 @@ impl RuntimeKernel {
     /// Step in `context` from this thread until the guard drops.
     pub(crate) fn enter_context(&self, context: &RunContext) -> RunEntry {
         let detached = context.carried.get_or_init(|| Carried { detached: self.thread_detached() }).detached;
-        let host = context.host.clone().map(|handle| self.open_host_scope(handle));
         let frame = self.push_context(Arc::new(context.copied()), false, detached);
-        RunEntry { _frame: frame, _host: host }
+        RunEntry { _frame: frame }
     }
 
     /// Install a viewer's dispatch's context on this thread until the guard drops.
@@ -575,6 +563,7 @@ impl RuntimeKernel {
 
     /// Whether the step this kernel runs on this thread is the program's own, on no viewer's behalf (EXEC-FIELD-1,
     /// EXEC-FIELD-4). A step is that or not by its own frame; none is inherited from the step it runs inside.
+    #[cfg(test)]
     pub(crate) fn program_step(&self) -> bool {
         self.step.unit.innermost().is_some_and(|context| context.program_step)
     }
@@ -669,6 +658,7 @@ impl RuntimeKernel {
     }
 
     /// Whether the work this thread steps is on the store seam (EXEC-STORE-4, EXEC-IDENTITY-1).
+    #[cfg(test)]
     pub(crate) fn on_seam(&self) -> bool {
         self.step.unit.seam()
     }
@@ -929,7 +919,7 @@ impl crate::kernel::Turn<'_> {
         let (session, asker) = (self.thread_session(), self.thread_asker());
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
         let scratch = if self.step.unit.innermost().is_some() { self.scratch() } else { Arc::default() };
-        let context = RunContext { session, asker, host: self.current_host_scope(), identity: Some(identity), seam: self.on_seam(), ..RunContext::with_scratch(scratch) };
+        let context = RunContext { session, asker, host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), ..RunContext::with_scratch(scratch) };
         self.fix_starting_view(&context);
         context
     }
@@ -1072,7 +1062,7 @@ mod program_step_tests {
         let kernel = kernel();
         let unit = Arc::new(RunContext::unit(Some(Arc::from("s1")), Some(Arc::from("s2")), None, true, true));
         let _unit = kernel.enter_unit(Arc::clone(&unit));
-        let carried = kernel.carrier(&unit);
+        let carried = kernel.program_turn().carrier(&unit);
         assert_eq!((carried.session(), carried.asker().map(|a| &**a)), (Some("s1"), Some("s2")));
         assert!(carried.program_step() && carried.seam(), "the role the sender steps in travels with the message");
     }
@@ -1130,5 +1120,21 @@ impl crate::kernel::Turn<'_> {
         let scratch = self.scratch();
         *scratch.dispatch_locale.write() = locale.map(str::to_string);
         Ok(LocaleGuard { scratch })
+    }
+
+    /// The context a unit this turn steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp
+    /// and locale this turn steps in now. A callee or receiver steps as it, its detachment its own.
+    pub(in crate::kernel) fn carrier(&self, unit: &RunContext) -> Arc<RunContext> {
+        Arc::new(RunContext {
+            session: unit.session.clone(),
+            asker: unit.asker.clone(),
+            host: self.host_handle(),
+            identity: self.run_identity(),
+            program_step: self.program_step(),
+            seam: self.on_seam(),
+            now: self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now()),
+            locale: self.scratch().dispatch_locale.read().clone(),
+            ..RunContext::default()
+        })
     }
 }

@@ -692,35 +692,9 @@ fn owner_label(owner: Option<usize>) -> String {
     owner.map_or_else(|| "program".to_string(), |index| format!("scheduler-{index}"))
 }
 
-/// What the host holds for the dispatch a scope of its serves, opaque to the kernel: a run started on a thread where
-/// one is open carries it, and a unit that run calls another owner for is answered in it.
+/// What the host holds for the dispatch a scope of its serves, opaque to the kernel: a run started on a turn that carries
+/// it carries it, and a unit that run calls another owner for is answered in it.
 pub type HostHandle = Arc<dyn std::any::Any + Send + Sync>;
-
-/// The host scopes open on each thread, innermost last.
-#[derive(Default)]
-pub(crate) struct HostScopes {
-    open: orbital_core_base::sync::Mutex<std::collections::HashMap<orbital_core_base::sync::ThreadKey, Vec<(u64, HostHandle)>>>,
-    next: std::sync::atomic::AtomicU64,
-}
-
-/// One host scope open on a thread; dropping it, on any thread, closes it.
-pub struct HostScopeTicket {
-    scopes: Arc<HostScopes>,
-    thread: orbital_core_base::sync::ThreadKey,
-    id: u64,
-}
-
-impl Drop for HostScopeTicket {
-    fn drop(&mut self) {
-        let mut open = self.scopes.open.lock();
-        if let Some(stack) = open.get_mut(&self.thread) {
-            stack.retain(|(id, _)| *id != self.id);
-            if stack.is_empty() {
-                open.remove(&self.thread);
-            }
-        }
-    }
-}
 
 /// What a called unit's run ended with: what the unit did, or why its run failed.
 pub(crate) type Called = Result<super::dispatch_run::CalledReply, KernelError>;
@@ -3010,24 +2984,6 @@ impl RuntimeKernel {
         (calls.open, calls.waiting)
     }
 
-    /// Open `handle` as the innermost host scope of this thread until the ticket drops: a run started here carries it.
-    pub fn open_host_scope(&self, handle: HostHandle) -> HostScopeTicket {
-        let thread = orbital_core_base::sync::current_thread();
-        let id = self.host_scopes.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.host_scopes.open.lock().entry(thread).or_default().push((id, handle));
-        HostScopeTicket { scopes: Arc::clone(&self.host_scopes), thread, id }
-    }
-
-    /// The innermost host scope open on this thread.
-    pub(crate) fn current_host_scope(&self) -> Option<HostHandle> {
-        self.host_scopes.open.lock().get(&orbital_core_base::sync::current_thread()).and_then(|stack| stack.last()).map(|(_, handle)| Arc::clone(handle))
-    }
-
-    /// The host scopes open across every thread.
-    pub(crate) fn host_scope_count(&self) -> usize {
-        self.host_scopes.open.lock().values().map(Vec::len).sum()
-    }
-
     /// The scheduler `viewer`'s dispatches run on.
     pub(crate) fn viewer_owner(&self, viewer: &str) -> Option<ProcessId> {
         Some(ProcessId::Session(viewer.to_string()))
@@ -3310,6 +3266,7 @@ impl crate::kernel::Turn<'_> {
         let scope = runner.scope(super::process_drive::AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: self.thread_session() });
         let kernel = self.kernel();
         let answer = |request: &crate::resumable::IoRequest| scope.answer(kernel, request);
+        let _serving = self.serving(scope.handle());
         let ran = start(self).and_then(|progress| crate::resumable::drive_concurrent(kernel, progress, &answer));
         self.ring_host();
         ran
