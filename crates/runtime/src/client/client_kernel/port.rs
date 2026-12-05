@@ -181,6 +181,10 @@ pub enum ClientIn {
     Location { path: String },
     /// The host read the lazy file [`ClientOut::ReadLazy`] `ask` named; the navigation waiting on it continues.
     LazyRead { ask: u64, answer: LazyAnswer },
+    /// The viewer is about to open `path` (the pointer reached a link to it): when its page's program is lazy and not
+    /// loaded, the kernel asks for the file now, once, so the navigation finds it loaded. A path the kernel already
+    /// holds asks for nothing.
+    Prefetch { path: String },
     /// An emit raised on this page outside any trait: its source trait, when declared here, runs it as its own event,
     /// then every other listener hears it.
     Emit {
@@ -537,8 +541,9 @@ enum Parked {
     Job { input: u64, number: Option<u64>, job: Job },
     /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
     Release { orbital: String, traits: Vec<String> },
-    /// A navigation waiting for the host to read lazy orbital `orbital`'s file; `rest` are the route's other pending ones.
-    Lazy { input: u64, orbital: String, rest: Vec<(String, String)>, open: PendingOpen },
+    /// A navigation (none: a prefetch) waiting for the host to read lazy orbital `orbital`'s file; `rest` are the
+    /// route's other pending ones.
+    Lazy { input: u64, orbital: String, rest: Vec<(String, String)>, open: Option<PendingOpen> },
 }
 
 /// A navigation [`ClientPort::open_page`] continues once the lazy programs its route needs are loaded.
@@ -559,6 +564,8 @@ struct PortState {
     registered: bool,
     asked: bool,
     parked: HashMap<u64, Parked>,
+    /// Lazy orbitals whose file a prefetch asked for and the host has not answered.
+    prefetching: std::collections::HashSet<String>,
     /// The input each ordered job settles, by its place in the order.
     ordered: HashMap<u64, u64>,
     /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock.
@@ -718,7 +725,7 @@ impl ClientPort {
     }
 
     /// Ask the host to read lazy orbital `orbital`'s `file`; the navigation `open` waits for it.
-    fn read_lazy(&self, input: u64, orbital: String, file: String, rest: Vec<(String, String)>, open: PendingOpen) {
+    fn read_lazy(&self, input: u64, orbital: String, file: String, rest: Vec<(String, String)>, open: Option<PendingOpen>) {
         let mut state = self.state.lock();
         let ask = state.next_ask;
         state.next_ask += 1;
@@ -726,23 +733,54 @@ impl ClientPort {
         state.outbox.push_back(ClientOut::ReadLazy { ask, file });
     }
 
+    /// Ask for the lazy files `path`'s page needs that no prefetch has asked for yet.
+    fn prefetch(&self, input: u64, path: &str) {
+        let runtime = self.kernel.embedded.kernel();
+        if runtime.reads_lazy_files() {
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
+        let mut files: Vec<(String, String)> = {
+            let mut state = self.state.lock();
+            runtime.route_lazy_files(path).into_iter().filter(|(orbital, _)| state.prefetching.insert(orbital.clone())).collect()
+        };
+        if files.is_empty() {
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
+        let (orbital, file) = files.remove(0);
+        self.read_lazy(input, orbital, file, files, None);
+    }
+
     /// The host read a lazy file: load its program and continue the navigation that waited on it.
     fn lazy_read(&self, input: u64, ask: u64, answer: LazyAnswer) {
         let Some(Parked::Lazy { input: owner, orbital, mut rest, open }) = self.state.lock().parked.remove(&ask) else {
             return self.out(ClientOut::failed(input, None, format!("a lazy read came for ask {ask}, which no navigation is waiting on")));
         };
+        self.state.lock().prefetching.remove(&orbital);
+        // A prefetch and a navigation can both ask for one file: the answer that comes second finds it loaded.
+        let pending = self.kernel.embedded.kernel().lazy_orbital_pending(&orbital);
         let loaded = match answer {
+            _ if !pending => Ok(()),
             LazyAnswer::Read { text } => orbital_core_base::schema::parse_schema(&text)
                 .map_err(|e| e.to_string())
                 .and_then(|schema| self.kernel.embedded.load_lazy_orbital(&orbital, schema)),
             LazyAnswer::Unreadable { message } => Err(message),
+        };
+        let Some(open) = open else {
+            if let Err(reason) = loaded {
+                tracing::warn!(target: "almadar::client", orbital = %orbital, reason = %reason, "prefetch: the lazy program could not be read; the navigation to it reads it again");
+            }
+            if !rest.is_empty() {
+                let (next, file) = rest.remove(0);
+                return self.read_lazy(owner, next, file, rest, None);
+            }
+            return self.out(ClientOut::done(owner, Vec::new(), Vec::new()));
         };
         if let Err(reason) = loaded {
             return self.out(ClientOut::failed(owner, None, format!("Could not open {}: {reason}", open.path)));
         }
         if !rest.is_empty() {
             let (next, file) = rest.remove(0);
-            return self.read_lazy(owner, next, file, rest, open);
+            return self.read_lazy(owner, next, file, rest, Some(open));
         }
         self.open_page(owner, &open.path, open.explicit.as_ref(), open.crumb.as_deref(), open.step, open.redirected);
     }
@@ -854,20 +892,24 @@ impl ClientPort {
                     step,
                     redirected,
                 };
-                return self.read_lazy(input, orbital, file, files, open);
+                return self.read_lazy(input, orbital, file, files, Some(open));
             }
         } else if let Err(e) = runtime.ensure_route_loaded(path) {
             return self.out(ClientOut::failed(input, None, format!("Could not open {path}: {e}")));
         }
         if orbital_core_base::schema::types::is_host_sign_in_route(path) {
-            let visit = Visit { path: path.to_string(), page: String::new(), params: Default::default() };
+            let mut params = orbital_core_base::value::ValueMap::default();
+            if let Some(Value::Object(explicit)) = explicit {
+                params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            let visit = Visit { path: path.to_string(), page: String::new(), params: params.clone() };
             let history = self.record_visit(visit, step);
             self.out(ClientOut::Page {
                 input,
                 path: path.to_string(),
                 page: None,
                 label: None,
-                params: Value::object(orbital_core_base::value::ValueMap::default()),
+                params: Value::object(params),
                 not_found: false,
                 host_sign_in: true,
                 access: crate::kernel::page_circuit::PageAccessVerdict::Admitted { viewer: None },
@@ -901,10 +943,13 @@ impl ClientPort {
             self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         };
-        if let crate::kernel::page_circuit::PageAccessVerdict::Denied { sign_in, .. } = &circuit.access {
+        if let crate::kernel::page_circuit::PageAccessVerdict::Denied { sign_in, return_to } = &circuit.access {
             self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
+            // The sign-in page reads where to send the viewer back from its `returnTo` param.
+            let back = Value::object([("returnTo".to_string().into(), Value::string(return_to.as_str()))].into_iter().collect::<orbital_core_base::value::ValueMap>());
             return match sign_in.as_deref().filter(|sign_in| !redirected && *sign_in != path) {
-                Some(sign_in) => self.open_page(input, sign_in, None, None, step, true),
+                // An address the host already shows is replaced by the sign-in page's; a navigation pushes it.
+                Some(sign_in) => self.open_page(input, sign_in, Some(&back), None, if step == HistoryStep::Keep { HistoryStep::Replace } else { step }, true),
                 None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
             };
         }
@@ -922,7 +967,11 @@ impl ClientPort {
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
         self.kernel.follow_route_locale(path);
-        let mount_key = format!("{path}#{}", self.state.lock().pages.viewer_generation);
+        // New params on the open path are a new mount: the seeds run again with them.
+        let mut keyed: Vec<(&str, &Value)> = visit.params.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(b.0));
+        let params_key = serde_json::to_string(&keyed).unwrap_or_default();
+        let mount_key = format!("{path}#{}#{params_key}", self.state.lock().pages.viewer_generation);
         match self.kernel.embedded.enter(Some(path), &mount_key, circuit.traits.clone()) {
             Ok(entered) => {
                 let locale = self.session_locale();
@@ -988,6 +1037,7 @@ impl ClientPort {
             ClientIn::Navigate { path, params, crumb } => self.open_page(input, &path, params.as_ref(), crumb.as_deref(), HistoryStep::Push, false),
             ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
             ClientIn::LazyRead { ask, answer } => self.lazy_read(input, ask, answer),
+            ClientIn::Prefetch { path } => self.prefetch(input, &path),
             ClientIn::Start => match self.kernel.embedded.page_circuit(None, None) {
                 Ok(circuit) => match circuit.route {
                     Some(route) => self.open_page(input, &route, None, None, HistoryStep::Replace, false),
@@ -1262,8 +1312,8 @@ impl ClientPort {
                 let advance = job.answered(&self.kernel, answer);
                 self.stepped(owner, number, job, advance);
             }
-            Parked::Lazy { input: owner, open, .. } => {
-                self.out(ClientOut::failed(owner, None, format!("a leg answer came for the lazy read of {}", open.path)));
+            Parked::Lazy { input: owner, orbital, .. } => {
+                self.out(ClientOut::failed(owner, None, format!("a leg answer came for the lazy read of {orbital}")));
             }
             Parked::Release { orbital, traits } => {
                 let refused = match answer {

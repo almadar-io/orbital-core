@@ -354,6 +354,11 @@ impl RuntimeKernel {
         self.route_lazy_files(route_path).iter().try_for_each(|(orbital, _)| self.ensure_orbital_loaded(orbital))
     }
 
+    /// Whether lazy orbital `orbital` is declared and its program not loaded yet.
+    pub fn lazy_orbital_pending(&self, orbital: &str) -> bool {
+        self.program().lazy_pending.iter().any(|stub| stub.orbital == orbital)
+    }
+
     /// The pending lazy orbitals the route page `route_path` resolves to, with the file each is read from: the most
     /// specific pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3). Empty when it resolves to a
     /// loaded page or to none.

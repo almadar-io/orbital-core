@@ -3645,6 +3645,44 @@ fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {
     let outs = taken(&port);
     assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")]);
     assert_eq!(seeds_mounted(&outs), ["ListTrait"]);
+    let return_to = Value::object([("returnTo".to_string().into(), Value::string("/vault"))].into_iter().collect::<ValueMap>());
+    assert_eq!(pages_opened(&outs)[1].2, return_to, "the sign-in page reads the path to return to");
+}
+
+/// A gated address the host shows is replaced by the sign-in page's; control: a navigation to it pushes the sign-in page.
+#[test]
+fn a_ported_gated_address_is_replaced_by_the_sign_in_page_and_control_a_navigation_pushes_it() {
+    use crate::kernel::page_circuit::HostCredential;
+    let steps = |posted: ClientIn| {
+        let port = gated_port();
+        port.post(ClientIn::Credential { credential: HostCredential::Absent });
+        port.post(posted);
+        port.run(0);
+        pages_opened(&taken(&port)).into_iter().map(|(page, step, _)| (page, step)).collect::<Vec<_>>()
+    };
+    assert_eq!(steps(ClientIn::Location { path: "/vault".into() }), [(Some("Vault".to_string()), HistoryStep::Keep), (Some("ListPage".to_string()), HistoryStep::Replace)]);
+    assert_eq!(steps(navigate("/vault")), [(Some("Vault".to_string()), HistoryStep::Keep), (Some("ListPage".to_string()), HistoryStep::Replace)], "the first page opened replaces the host's entry");
+}
+
+/// When the declared sign-in is the host's own route, the host's screen is named with the path to return to.
+#[test]
+fn edge_a_ported_gated_page_whose_sign_in_is_the_hosts_route_names_it_with_the_return_path() {
+    use crate::kernel::page_circuit::HostCredential;
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(navigate("/vault"));
+    port.run(0);
+    let outs = taken(&port);
+    let named = outs.iter().find_map(|out| match out {
+        ClientOut::Page { host_sign_in: true, params, .. } => Some(params.clone()),
+        _ => None,
+    });
+    assert_eq!(named, Some(Value::object([("returnTo".to_string().into(), Value::string("/vault"))].into_iter().collect::<ValueMap>())), "{outs:?}");
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
 }
 
 /// While the host restores a stored sign-in, a page that declares no access waits too, so it never mounts as anonymous
@@ -3678,4 +3716,50 @@ fn a_ported_page_with_no_access_waits_while_the_host_restores_and_control_a_publ
     port.run(0);
     let outs = taken(&port);
     assert_eq!(verdicts(&outs), [(Some("Open".to_string()), "admitted")]);
+}
+
+/// A navigation to the open path with new params mounts the page again with them (its seeds read the new payload);
+/// control: the same params in another order open nothing.
+#[test]
+fn a_ported_navigation_with_new_params_on_the_open_path_mounts_again_and_control_equal_params_do_not() {
+    let port = routed_port();
+    let with = |pairs: &[(&str, &str)]| ClientIn::Navigate {
+        path: "/notes".into(),
+        params: Some(Value::object(pairs.iter().map(|(k, v)| (k.to_string().into(), Value::string(*v))).collect::<ValueMap>())),
+        crumb: None,
+    };
+    port.post(with(&[("tab", "x"), ("id", "a")]));
+    port.run(0);
+    assert_eq!(seeds_mounted(&taken(&port)), ["ListTrait"]);
+    port.post(with(&[("id", "a"), ("tab", "x")]));
+    port.run(0);
+    assert!(seeds_mounted(&taken(&port)).is_empty(), "equal params are the open page");
+    port.post(with(&[("id", "b"), ("tab", "x")]));
+    port.run(0);
+    assert_eq!(seeds_mounted(&taken(&port)), ["ListTrait"], "new params mount the page again");
+}
+
+/// A prefetch asks for a lazy page's file once however often it comes, and the navigation that follows finds the page
+/// loaded and reads nothing; control: a prefetch of a loaded page asks for nothing.
+#[test]
+fn a_ported_prefetch_reads_a_lazy_page_once_and_the_navigation_reads_nothing_and_control_a_loaded_page_asks_nothing() {
+    let port = lazy_routed_port();
+    port.post(ClientIn::Prefetch { path: "/notes".into() });
+    port.run(0);
+    assert!(!taken(&port).iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "control: a loaded page asks for nothing");
+    port.post(ClientIn::Prefetch { path: "/late".into() });
+    port.post(ClientIn::Prefetch { path: "/late".into() });
+    port.run(0);
+    let outs = taken(&port);
+    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).collect();
+    assert_eq!(asks.len(), 1, "{outs:?}");
+    assert!(pages_opened(&outs).is_empty(), "a prefetch opens nothing: {outs:?}");
+    port.post(ClientIn::LazyRead { ask: asks[0], answer: LazyAnswer::Read { text: late_program_text() } });
+    port.run(0);
+    taken(&port);
+    port.post(navigate("/late"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "{outs:?}");
+    assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
 }
