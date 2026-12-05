@@ -697,7 +697,7 @@ fn rendered_config(kernel: &RuntimeKernel) -> Value {
 #[test]
 fn i18n_t_renders_the_dispatch_viewers_locale() {
     let kernel = server_kernel_with(i18n_schema(true));
-    let _locale = kernel.enter_locale(Some("ar")).unwrap();
+    let _locale = kernel.program_turn().enter_locale(Some("ar")).unwrap();
     let config = rendered_config(&kernel);
     assert_eq!(field(&config, "title"), Value::string("مرحبا"));
     assert_eq!(field(&config, "count"), Value::string("3 منشورات"));
@@ -708,7 +708,7 @@ fn i18n_t_renders_the_dispatch_viewers_locale() {
 #[test]
 fn i18n_t_with_a_locale_reads_that_catalog_under_another_viewer_locale() {
     let kernel = server_kernel_with(i18n_schema(true));
-    let _locale = kernel.enter_locale(Some("en")).unwrap();
+    let _locale = kernel.program_turn().enter_locale(Some("en")).unwrap();
     let config = rendered_config(&kernel);
     assert_eq!(field(&config, "title"), Value::string("Hello"), "control: no locale reads the active catalog");
     assert_eq!(field(&config, "titleAr"), Value::string("مرحبا"));
@@ -727,6 +727,7 @@ fn control_i18n_t_without_a_viewer_locale_renders_the_first_declared() {
 fn edge_a_locale_the_program_does_not_declare_is_refused() {
     let kernel = server_kernel_with(i18n_schema(true));
     let err = kernel
+        .program_turn()
         .enter_locale(Some("fr"))
         .err()
         .expect("undeclared locale");
@@ -740,7 +741,7 @@ fn the_viewer_locale_paints_a_dispatch_that_names_none() {
     let config = rendered_config(&kernel);
     assert_eq!(field(&config, "title"), Value::string("مرحبا"));
     assert_eq!(field(&config, "lang"), Value::string("ar"));
-    let _locale = kernel.enter_locale(Some("en")).unwrap();
+    let _locale = kernel.program_turn().enter_locale(Some("en")).unwrap();
     assert_eq!(field(&rendered_config(&kernel), "title"), Value::string("Hello"), "a dispatch's own locale wins");
 }
 
@@ -750,7 +751,7 @@ fn the_effective_locale_reads_what_the_viewer_set_else_the_first_declared() {
     assert_eq!(kernel.program_turn().effective_locale().as_deref(), Some("en"), "control: unset answers the first declared");
     kernel.set_viewer_locale(Some("ar".into())).unwrap();
     assert_eq!(kernel.program_turn().effective_locale().as_deref(), Some("ar"));
-    let _locale = kernel.enter_locale(Some("en")).unwrap();
+    let _locale = kernel.program_turn().enter_locale(Some("en")).unwrap();
     assert_eq!(kernel.program_turn().effective_locale().as_deref(), Some("en"), "a dispatch's own locale wins, as for i18n/t");
 }
 
@@ -764,7 +765,7 @@ fn edge_an_undeclared_viewer_locale_is_refused() {
 #[test]
 fn edge_a_program_without_locales_accepts_any_viewer_locale() {
     let kernel = server_kernel_with(i18n_schema(false));
-    assert!(kernel.enter_locale(Some("en")).is_ok());
+    assert!(kernel.program_turn().enter_locale(Some("en")).is_ok());
 }
 
 /// `Note` is persistent and bound to the store driver `Rows`, an orbital the browser never runs (EXEC-STORE-4).

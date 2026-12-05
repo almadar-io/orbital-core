@@ -2986,7 +2986,6 @@ impl crate::kernel::Turn<'_> {
         let interval: Vec<_> = interval.into_iter().filter(|_| !ended).collect();
         let guest = &session.kernel;
         let deadlines = guest.due_deadline_ticks();
-        let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
         let mut ran = Vec::new();
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         let mut stepped_in: Vec<Option<Arc<str>>> = Vec::new();
@@ -3030,10 +3029,6 @@ impl crate::kernel::Turn<'_> {
             }
             for (armed, rows) in by_session {
                 let done = {
-                    let _owner = match &armed {
-                        Some(armed) => guest.enter_session(armed),
-                        None => guest.enter_program_session(),
-                    };
                     ticked(
                         match &armed {
                             Some(armed) => guest.host_turn(Some(armed)),
@@ -3153,7 +3148,6 @@ impl crate::kernel::Turn<'_> {
             "",
         )?;
         let mut answer = {
-            let _viewer = viewer.as_deref().map(|name| guest.enter_session(name));
             match viewer.as_deref() {
                 Some(name) => guest.host_turn(Some(name)),
                 None => guest.program_turn(),

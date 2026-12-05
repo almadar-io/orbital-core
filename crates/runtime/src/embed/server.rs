@@ -865,7 +865,7 @@ impl EmbeddedServer {
             Opened::Run(run) => run,
         };
         let turn_a = self.kernel.host_turn(run.runs_in());
-        let _locale = self.kernel.enter_locale(request.locale.as_deref()).map_err(|e| e.to_string())?;
+        let _locale = turn_a.enter_locale(request.locale.as_deref()).map_err(|e| e.to_string())?;
         if let Some(tick) = request.run_tick.as_ref() {
             return self.start_tick(tick, run);
         }
@@ -935,7 +935,6 @@ impl EmbeddedServer {
             .lock()
             .remove(&flight)
             .ok_or_else(|| self.missing_flight(flight))?;
-        let _in_session = run.session().map(|session| self.kernel.enter_session(session));
         let replies = self.kernel.answer_callee(&mut continuation, replies).unwrap_or_default();
         let progress = self
             .kernel

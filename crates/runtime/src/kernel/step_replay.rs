@@ -799,15 +799,14 @@ fn play_step(
     if !step["viewer"].is_null() {
         return Err(format!("step {i}: `viewer` is retired; a step names `identity`, the session's bound identity"));
     }
-    let session = match &step["session"] {
-        serde_json::Value::Null => None,
+    let in_session = match &step["session"] {
+        serde_json::Value::Null => false,
         serde_json::Value::String(session) => match orbital_core_base::session_key::SessionKey::viewer(session) {
-            Ok(key) => Some(kernel.enter_session(key.wire())),
+            Ok(_) => true,
             Err(_) => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in, and not `{}`", orbital_core_base::session_key::PROGRAM_WIRE)),
         },
         _ => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in")),
     };
-    let in_session = session.is_some();
     let turn = match step["session"].as_str() {
         Some(session) => kernel.host_turn(Some(session)),
         None => kernel.program_turn(),

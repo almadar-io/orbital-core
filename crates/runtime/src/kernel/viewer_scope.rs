@@ -722,21 +722,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// Stamp `now` once for the dispatch this call starts; a nested call reuses the outer stamp.
-    pub(super) fn begin_dispatch(&self) -> DispatchStamp {
-        let scratch = self.scratch();
-        let mut slot = scratch.dispatch_now.write();
-        match *slot {
-            Some(now) => DispatchStamp { scratch: None, now },
-            None => {
-                let now = self.clock_now();
-                *slot = Some(now);
-                drop(slot);
-                DispatchStamp { scratch: Some(scratch), now }
-            }
-        }
-    }
-
     /// Add a registered program's declared locales (the first registered stays the default) and its messages.
     pub(super) fn install_messages(next: &mut super::program_snapshot::ProgramSnapshot, schema: &OrbitalSchema) {
         for locale in schema.locales.iter().flatten() {
@@ -763,17 +748,6 @@ impl RuntimeKernel {
     /// The page's locale ([`Self::set_viewer_locale`]), as the legs a client posts carry it.
     pub fn viewer_locale(&self) -> Option<String> {
         self.i18n.read().viewer.clone()
-    }
-
-    /// Run the next dispatches as the viewer's `locale` until the guard drops. A program
-    /// that declares locales refuses one it does not declare; one without accepts any.
-    pub fn enter_locale(&self, locale: Option<&str>) -> Result<LocaleGuard, KernelError> {
-        if let Some(message) = self.locale_refusal(locale) {
-            return Err(KernelError::Internal(message));
-        }
-        let scratch = self.scratch();
-        *scratch.dispatch_locale.write() = locale.map(str::to_string);
-        Ok(LocaleGuard { scratch })
     }
 
     /// Why `locale` cannot be a viewer's: the program declares locales and this is not one of them.
@@ -1127,5 +1101,34 @@ mod program_step_tests {
         let nested = kernel.program_turn().with_viewer_i18n(BindingContextBuilder::new()).build();
         assert!(!nested.step_role().program_step, "the nested step's context is its own, not its parent's");
         assert!(program.step_role().program_step, "control: the parent's context keeps its role");
+    }
+}
+
+/// A dispatch's stamp and locale are written on the scratch of the turn that starts it, never read off its thread.
+impl crate::kernel::Turn<'_> {
+    /// Stamp `now` once for the dispatch this call starts; a nested call reuses the outer stamp.
+    pub(in crate::kernel) fn begin_dispatch(&self) -> DispatchStamp {
+        let scratch = self.scratch();
+        let mut slot = scratch.dispatch_now.write();
+        match *slot {
+            Some(now) => DispatchStamp { scratch: None, now },
+            None => {
+                let now = self.clock_now();
+                *slot = Some(now);
+                drop(slot);
+                DispatchStamp { scratch: Some(scratch), now }
+            }
+        }
+    }
+
+    /// Run the next dispatches as the viewer's `locale` until the guard drops. A program
+    /// that declares locales refuses one it does not declare; one without accepts any.
+    pub fn enter_locale(&self, locale: Option<&str>) -> Result<LocaleGuard, KernelError> {
+        if let Some(message) = self.locale_refusal(locale) {
+            return Err(KernelError::Internal(message));
+        }
+        let scratch = self.scratch();
+        *scratch.dispatch_locale.write() = locale.map(str::to_string);
+        Ok(LocaleGuard { scratch })
     }
 }
