@@ -3445,3 +3445,73 @@ fn a_ported_navigate_to_the_host_sign_in_route_names_the_hosts_screen() {
     port.run(0);
     assert_eq!(pages_opened(&taken(&port)), [(Some("ListPage".to_string()), HistoryStep::Back, Value::object(ValueMap::default()))]);
 }
+
+fn lazy_routed_port() -> ClientPort {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly" }] }]);
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "nav-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn late_program_text() -> String {
+    serde_json::json!({
+        "name": "Late", "typeContractVersion": 1, "orbitals": [{
+            "name": "Late",
+            "entity": { "name": "Memo", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "LateTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": "late" }]] }
+            ] } }],
+            "pages": [{ "name": "LatePage", "path": "/late", "traits": [{ "ref": "LateTrait" }] }]
+        }]
+    })
+    .to_string()
+}
+
+/// A page whose program is lazy and whose host reads files asynchronously: the port asks the host to read the file,
+/// opens nothing until it answers, then loads the program and opens and mounts the page.
+#[test]
+fn a_ported_navigate_to_a_lazy_page_asks_the_host_to_read_it_then_opens_it() {
+    let port = lazy_routed_port();
+    port.post(navigate("/late"));
+    port.run(0);
+    let outs = taken(&port);
+    let ask = outs.iter().find_map(|out| if let ClientOut::ReadLazy { ask, file } = out { Some((*ask, file.clone())) } else { None });
+    let (ask, file) = ask.unwrap_or_else(|| panic!("the port asks for the lazy file: {outs:?} pending {:?}", port.kernel().embedded.kernel().lazy_pending()));
+    assert_eq!(file, "lazy/Late.orb");
+    assert!(pages_opened(&outs).is_empty(), "nothing opens before the program is read: {outs:?}");
+    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Read { text: late_program_text() } });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("LatePage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["LateTrait"], "{outs:?}");
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(navigate("/late"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })), "a loaded program is read once: {outs:?}");
+    assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
+}
+
+/// Edge: a lazy file the host could not read fails the navigation by name and opens nothing; control: an eager page
+/// asks for no file.
+#[test]
+fn edge_an_unreadable_lazy_file_fails_the_navigation_and_an_eager_page_asks_for_none() {
+    let port = lazy_routed_port();
+    let input = port.post(navigate("/late"));
+    port.run(0);
+    let ask = taken(&port).iter().find_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).unwrap();
+    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Unreadable { message: "404".into() } });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, message, .. } if *i == input && message.contains("/late") && message.contains("404"))), "{outs:?}");
+    assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+    port.post(navigate("/notes"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::ReadLazy { .. })) && pages_opened(&outs).len() == 1, "{outs:?}");
+}

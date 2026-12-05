@@ -358,10 +358,10 @@ impl ClientKernel {
         schema: OrbitalSchema,
         bridge: Option<Arc<dyn ServerBridge>>,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Self::named(schema, bridge, next_client_id())
+        Self::named(schema, bridge, next_client_id(), None)
     }
 
-    fn named(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>, client_id: String) -> Result<Self, crate::kernel::EntryError> {
+    fn named(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
         let mut server_hosted = std::collections::HashSet::new();
         for orbital in &schema.orbitals {
             let entities =
@@ -375,7 +375,7 @@ impl ClientKernel {
             }
         }
         let program = bridge.is_some().then(|| schema.clone());
-        let embedded = EmbeddedKernel::new(schema, client_id)?;
+        let embedded = EmbeddedKernel::with_lazy_source(schema, client_id, lazy)?;
         Ok(Self {
             embedded,
             bridge,
@@ -393,7 +393,7 @@ impl ClientKernel {
     /// A client kernel whose host answers its posts through a [`ClientPort`]: it is told the program, and every leg
     /// waits for the host's register answer.
     fn ported(schema: OrbitalSchema, client_id: String) -> Result<Self, crate::kernel::EntryError> {
-        let mut kernel = Self::named(schema.clone(), None, client_id)?;
+        let mut kernel = Self::named(schema.clone(), None, client_id, Some(Arc::new(crate::HostReadLazy)))?;
         kernel.program = Some(schema);
         kernel.ported = true;
         Ok(kernel)
@@ -1387,7 +1387,7 @@ mod jobs;
 mod legs;
 mod port;
 
-pub use port::{ClientIn, ClientOut, ClientPort, FailedCause, FeedFolded, HistoryStep, LegAnswer, MountedSeed};
+pub use port::{ClientIn, ClientOut, ClientPort, FailedCause, FeedFolded, HistoryStep, LazyAnswer, LegAnswer, MountedSeed};
 
 #[cfg(test)]
 mod tests;

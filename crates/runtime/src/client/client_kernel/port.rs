@@ -38,6 +38,17 @@ pub enum LegAnswer {
     NoHost,
 }
 
+/// A host's reading of one lazy file the port asked for ([`ClientOut::ReadLazy`]).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LazyAnswer {
+    /// The file's text: a resolved program.
+    Read { text: String },
+    /// The file could not be read.
+    Unreadable { message: String },
+}
+
 /// What a host posts into the port.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +167,8 @@ pub enum ClientIn {
     /// The host's address moved to `path` outside the kernel (an address-bar back or forward): its page opens as by
     /// [`ClientIn::Navigate`], and the host is asked to change nothing in its address.
     Location { path: String },
+    /// The host read the lazy file [`ClientOut::ReadLazy`] `ask` named; the navigation waiting on it continues.
+    LazyRead { ask: u64, answer: LazyAnswer },
     /// An emit raised on this page outside any trait: its source trait, when declared here, runs it as its own event,
     /// then every other listener hears it.
     Emit {
@@ -175,6 +188,9 @@ pub enum ClientOut {
     /// Register the program this client runs with the host (the same resolved program the host started the kernel
     /// with), and post the answer as [`ClientIn::Registered`].
     Register,
+    /// Read the lazy program `file` (a path beside the program's own), and post it as [`ClientIn::LazyRead`] `ask`: the
+    /// page a navigation resolved to lives in it. A host whose kernel reads lazy files itself is never asked.
+    ReadLazy { ask: u64, file: String },
     /// Post `leg` to `orbital` raw, and post its answer as [`ClientIn::Answer`] `ask`.
     Post { ask: u64, orbital: String, leg: EventRequest },
     /// What a dispatch or a wake (input `input`) painted before anything was posted, and the traits now awaiting its legs.
@@ -429,6 +445,17 @@ enum Parked {
     Job { input: u64, number: Option<u64>, job: Job },
     /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
     Release { orbital: String, traits: Vec<String> },
+    /// A navigation waiting for the host to read lazy orbital `orbital`'s file; `rest` are the route's other pending ones.
+    Lazy { input: u64, orbital: String, rest: Vec<(String, String)>, open: PendingOpen },
+}
+
+/// A navigation [`ClientPort::open_page`] continues once the lazy programs its route needs are loaded.
+struct PendingOpen {
+    path: String,
+    explicit: Option<Value>,
+    crumb: Option<String>,
+    step: HistoryStep,
+    redirected: bool,
 }
 
 #[derive(Default)]
@@ -579,6 +606,36 @@ impl ClientPort {
         }
     }
 
+    /// Ask the host to read lazy orbital `orbital`'s `file`; the navigation `open` waits for it.
+    fn read_lazy(&self, input: u64, orbital: String, file: String, rest: Vec<(String, String)>, open: PendingOpen) {
+        let mut state = self.state.lock();
+        let ask = state.next_ask;
+        state.next_ask += 1;
+        state.parked.insert(ask, Parked::Lazy { input, orbital, rest, open });
+        state.outbox.push_back(ClientOut::ReadLazy { ask, file });
+    }
+
+    /// The host read a lazy file: load its program and continue the navigation that waited on it.
+    fn lazy_read(&self, input: u64, ask: u64, answer: LazyAnswer) {
+        let Some(Parked::Lazy { input: owner, orbital, mut rest, open }) = self.state.lock().parked.remove(&ask) else {
+            return self.out(ClientOut::failed(input, None, format!("a lazy read came for ask {ask}, which no navigation is waiting on")));
+        };
+        let loaded = match answer {
+            LazyAnswer::Read { text } => orbital_core_base::schema::parse_schema(&text)
+                .map_err(|e| e.to_string())
+                .and_then(|schema| self.kernel.embedded.load_lazy_orbital(&orbital, schema)),
+            LazyAnswer::Unreadable { message } => Err(message),
+        };
+        if let Err(reason) = loaded {
+            return self.out(ClientOut::failed(owner, None, format!("Could not open {}: {reason}", open.path)));
+        }
+        if !rest.is_empty() {
+            let (next, file) = rest.remove(0);
+            return self.read_lazy(owner, next, file, rest, open);
+        }
+        self.open_page(owner, &open.path, open.explicit.as_ref(), open.crumb.as_deref(), open.step, open.redirected);
+    }
+
     /// Make `visit` the open page, keeping the page it leaves unless going back, and answer the history step the host
     /// applies: the first page opened replaces the host's entry.
     fn record_visit(&self, visit: Visit, step: HistoryStep) -> HistoryStep {
@@ -627,6 +684,23 @@ impl ClientPort {
     /// says, follow the route's locale, enter the page and mount it. A denied page mounts nothing and opens its
     /// declared sign-in page instead, once.
     fn open_page(&self, input: u64, path: &str, explicit: Option<&Value>, crumb: Option<&str>, step: HistoryStep, redirected: bool) {
+        let runtime = self.kernel.embedded.kernel();
+        if !runtime.reads_lazy_files() {
+            let mut files = runtime.route_lazy_files(path);
+            if !files.is_empty() {
+                let (orbital, file) = files.remove(0);
+                let open = PendingOpen {
+                    path: path.to_string(),
+                    explicit: explicit.cloned(),
+                    crumb: crumb.map(str::to_string),
+                    step,
+                    redirected,
+                };
+                return self.read_lazy(input, orbital, file, files, open);
+            }
+        } else if let Err(e) = runtime.ensure_route_loaded(path) {
+            return self.out(ClientOut::failed(input, None, format!("Could not open {path}: {e}")));
+        }
         if orbital_core_base::schema::types::is_host_sign_in_route(path) {
             let visit = Visit { path: path.to_string(), page: String::new(), params: Default::default() };
             let history = self.record_visit(visit, step);
@@ -735,6 +809,7 @@ impl ClientPort {
             ClientIn::Mount { route, crumb, seeds, payload } => self.mount(input, route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)),
             ClientIn::Navigate { path, params, crumb } => self.open_page(input, &path, params.as_ref(), crumb.as_deref(), HistoryStep::Push, false),
             ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
+            ClientIn::LazyRead { ask, answer } => self.lazy_read(input, ask, answer),
             ClientIn::Start => match self.kernel.embedded.page_circuit(None, None) {
                 Ok(circuit) => match circuit.route {
                     Some(route) => self.open_page(input, &route, None, None, HistoryStep::Replace, false),
@@ -926,6 +1001,9 @@ impl ClientPort {
             Parked::Job { input: owner, number, mut job } => {
                 let advance = job.answered(&self.kernel, answer);
                 self.stepped(owner, number, job, advance);
+            }
+            Parked::Lazy { input: owner, open, .. } => {
+                self.out(ClientOut::failed(owner, None, format!("a leg answer came for the lazy read of {}", open.path)));
             }
             Parked::Release { orbital, traits } => {
                 let refused = match answer {

@@ -14,6 +14,26 @@ pub struct LazyProgram {
 pub trait LazySource: Send + Sync {
     /// The program at `file`, a path relative to the folder of the resolved `.orb` the program was booted from.
     fn read(&self, file: &str) -> Result<LazyProgram, String>;
+
+    /// Whether the kernel reads through this source where it stands; `false` for a host that reads files only
+    /// asynchronously and is asked for each one ([`HostReadLazy`]).
+    fn reads_in_place(&self) -> bool {
+        true
+    }
+}
+
+/// The lazy source of a client port's kernel: the program's lazy orbitals stay stubs, and the port asks its host to
+/// read each file a navigation needs (`ClientOut::ReadLazy`), then loads it with [`RuntimeKernel::load_orbital_from`].
+pub struct HostReadLazy;
+
+impl LazySource for HostReadLazy {
+    fn read(&self, file: &str) -> Result<LazyProgram, String> {
+        Err(format!("{file} is read by the host when a page needs it; nothing opened that page yet"))
+    }
+
+    fn reads_in_place(&self) -> bool {
+        false
+    }
 }
 
 /// A resolved program's lazy orbitals read from the files `orb resolve` (or a shell) wrote beside it (EXEC-LOAD-1).
@@ -234,9 +254,28 @@ impl RuntimeKernel {
         self.build_program(|next, landed| self.load_lazy_into(next, orbital, landed))
     }
 
+    /// Load the still pending lazy orbital `orbital` from `program`, which the host read from the stub's file: the path for a
+    /// host that reads files only asynchronously, so it installs no [`LazySource`] (the client port's `readLazy` ask).
+    pub fn load_orbital_from(&self, orbital: &str, program: LazyProgram) -> Result<(), KernelError> {
+        if !self.program().lazy_pending.iter().any(|s| s.orbital == orbital) {
+            return Ok(());
+        }
+        self.build_program(|next, landed| self.load_lazy_given(next, orbital, landed, Some(program)))
+    }
+
+    /// Whether a host installed a [`LazySource`], so the kernel reads lazy files itself.
+    pub fn reads_lazy_files(&self) -> bool {
+        self.lazy.source.read().as_ref().is_some_and(|source| source.reads_in_place())
+    }
+
     /// Read the still pending lazy orbital `orbital`'s file and register its program into `next`; `false` when it is
     /// no longer pending.
     pub(super) fn load_lazy_into(&self, next: &mut ProgramSnapshot, orbital: &str, landed: &mut super::registration::Landed) -> Result<bool, KernelError> {
+        self.load_lazy_given(next, orbital, landed, None)
+    }
+
+    /// [`Self::load_lazy_into`] from `given` when the host read the file, else from the kernel's lazy source.
+    fn load_lazy_given(&self, next: &mut ProgramSnapshot, orbital: &str, landed: &mut super::registration::Landed, given: Option<LazyProgram>) -> Result<bool, KernelError> {
         let Some(stub) = next.lazy_pending.iter().find(|s| s.orbital == orbital).cloned() else {
             return Ok(false);
         };
@@ -244,13 +283,18 @@ impl RuntimeKernel {
             orbital: stub.orbital.clone(),
             reason,
         };
-        let source = self
-            .lazy
-            .source
-            .read()
-            .clone()
-            .ok_or_else(|| failed("the kernel has no lazy source".into()))?;
-        let program = source.read(&stub.file).map_err(&failed)?;
+        let program = match given {
+            Some(program) => program,
+            None => {
+                let source = self
+                    .lazy
+                    .source
+                    .read()
+                    .clone()
+                    .ok_or_else(|| failed("the kernel has no lazy source".into()))?;
+                source.read(&stub.file).map_err(&failed)?
+            }
+        };
         if !program
             .schema
             .orbitals
@@ -307,15 +351,23 @@ impl RuntimeKernel {
     /// Open `route_path`: load the pending lazy orbitals that declare the route page it resolves to, the most specific
     /// pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3), so [`Self::route_mounts`] lists their traits.
     pub fn ensure_route_loaded(&self, route_path: &str) -> Result<(), KernelError> {
+        self.route_lazy_files(route_path).iter().try_for_each(|(orbital, _)| self.ensure_orbital_loaded(orbital))
+    }
+
+    /// The pending lazy orbitals the route page `route_path` resolves to, with the file each is read from: the most
+    /// specific pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3). Empty when it resolves to a
+    /// loaded page or to none.
+    pub fn route_lazy_files(&self, route_path: &str) -> Vec<(String, String)> {
         let loaded = self.route_patterns();
-        let owners: Vec<String> = {
-            let registered = self.program();
-            let pending = &registered.lazy_pending;
-            let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
-            let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns) else { return Ok(()) };
-            pending.iter().filter(|s| s.route_patterns().any(|path| path == best)).map(|s| s.orbital.clone()).collect()
-        };
-        owners.iter().try_for_each(|orbital| self.ensure_orbital_loaded(orbital))
+        let registered = self.program();
+        let pending = &registered.lazy_pending;
+        let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
+        let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns) else { return Vec::new() };
+        pending
+            .iter()
+            .filter(|s| s.route_patterns().any(|path| path == best))
+            .map(|s| (s.orbital.clone(), s.file.clone()))
+            .collect()
     }
 }
 

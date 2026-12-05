@@ -241,6 +241,12 @@ impl EmbeddedKernel {
     /// Register an already-resolved schema (what `orb compile` embeds) in a fresh client kernel
     /// whose delegate is the one `ServerLegCollector`.
     pub fn new(schema: OrbitalSchema, client_id: impl Into<String>) -> Result<Self, EntryError> {
+        Self::with_lazy_source(schema, client_id, None)
+    }
+
+    /// [`Self::new`] with `lazy` installed before the program registers, so its lazy orbitals stay stubs that load on
+    /// first use (EXEC-LOAD-2).
+    pub fn with_lazy_source(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
@@ -260,6 +266,9 @@ impl EmbeddedKernel {
             config,
         );
         kernel.attach_self();
+        if let Some(lazy) = lazy {
+            kernel.set_lazy_source(lazy);
+        }
         kernel
             .register_schema(schema)
             .map_err(EntryError::Register)?;
@@ -351,6 +360,16 @@ impl EmbeddedKernel {
         }
         let ticks = TickClock::browser_from_schema(&schema);
         self.kernel.register_schema(schema).map_err(EntryError::Register)?;
+        *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
+        self.ticks.lock().extend(ticks);
+        Ok(())
+    }
+
+    /// Load the pending lazy orbital `orbital` from `schema`, the file its host read (EXEC-LOAD-2), as [`Self::register_lazy`]
+    /// loads a program: its traits then dispatch and its ticks run.
+    pub fn load_lazy_orbital(&self, orbital: &str, schema: OrbitalSchema) -> Result<(), String> {
+        let ticks = TickClock::browser_from_schema(&schema);
+        self.kernel.load_orbital_from(orbital, crate::LazyProgram { schema }).map_err(|e| e.to_string())?;
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
         self.ticks.lock().extend(ticks);
         Ok(())
