@@ -1621,7 +1621,7 @@ impl crate::kernel::Turn<'_> {
                     let unrun = self.committed_here(&item.trait_name)
                         && response.transitions.as_ref().is_some_and(|hops| {
                             !hops.iter().any(|hop| {
-                                hop.trait_name == item.trait_name && hop.event == item.event
+                                hop.trait_name == item.trait_name && hop.event.as_deref() == Some(&*item.event)
                             })
                         });
                     if unrun {
@@ -1952,7 +1952,7 @@ impl crate::kernel::Turn<'_> {
                     .filter(|hop| hop.trait_name == trait_name)
                     .enumerate()
                     .skip(*cursor)
-                    .find(|(_, hop)| hop.event == event && hop.from == from)
+                    .find(|(_, hop)| hop.event.as_deref() == Some(event) && hop.from == from)
                     .map(|(at, _)| at);
                 if let Some(at) = step {
                     *cursor = at;

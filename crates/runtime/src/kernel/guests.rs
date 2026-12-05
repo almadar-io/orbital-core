@@ -1664,7 +1664,7 @@ impl RuntimeKernel {
                     .map(|hop| {
                         Value::object(ValueMap::from_iter([
                             ("trait".into(), Value::string(hop.trait_name.as_str())),
-                            ("event".into(), Value::string(hop.event.as_str())),
+                            ("event".into(), hop.event.as_deref().map_or(Value::Null, Value::string)),
                             ("from".into(), Value::string(hop.from.as_str())),
                             ("to".into(), Value::string(hop.to.as_str())),
                             ("fired".into(), Value::Bool(true)),

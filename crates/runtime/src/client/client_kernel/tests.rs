@@ -3183,7 +3183,7 @@ fn a_ported_dispatchs_local_paint_carries_the_hops_it_ran() {
         panic!("{outs:?}");
     };
     let hops = responses[0].transitions.as_ref().expect("the local paint names its hops");
-    assert!(hops.iter().any(|hop| hop.trait_name == "Tally" && hop.event == "INIT"), "{hops:?}");
+    assert!(hops.iter().any(|hop| hop.trait_name == "Tally" && hop.event.as_deref() == Some("INIT")), "{hops:?}");
 }
 
 fn wakes(outs: &[ClientOut]) -> Vec<Option<u64>> {

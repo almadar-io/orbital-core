@@ -607,7 +607,9 @@ pub struct TransitionHop {
     pub trait_name: String,
     pub from: String,
     pub to: String,
-    pub event: String,
+    /// The event the step ran on; absent for a tick's step, which has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
     /// The owner class the step ran on (`session`, `shared`, `row`), as `RuntimeKernel::outcome_owners` decides it.
     pub owner: String,
     /// Whether the step ran on another owner than its dispatch's first step (EXEC-CONC-10).
@@ -647,17 +649,16 @@ impl TransitionHop {
             .iter()
             .zip(owners)
             .filter(|((_, result), _)| result.executed)
-            .filter_map(|((trait_name, result), (owner, crossing))| {
-                let event = result.event.clone()?;
+            .map(|((trait_name, result), (owner, crossing))| {
                 let guard_result = result
                     .fired_arm
                     .and_then(|arm| result.guards.iter().find(|g| g.arm == arm))
                     .map(|_| true);
-                Some(Self {
+                Self {
                     trait_name: trait_name.clone(),
                     from: result.previous_state.clone(),
                     to: result.new_state.clone(),
-                    event,
+                    event: result.event.clone(),
                     owner: owner.to_string(),
                     crossing: *crossing,
                     fired_arm: result.fired_arm,
@@ -670,7 +671,7 @@ impl TransitionHop {
                             entity_after: entry.entity_after.as_ref()?.to_value(),
                         })
                     }),
-                })
+                }
             })
             .collect()
     }

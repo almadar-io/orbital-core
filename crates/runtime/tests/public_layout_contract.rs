@@ -581,7 +581,8 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 984, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
-    assert_eq!(size_of::<ResolveProgress>(), 384, "ResolveProgress");
+    // 392 (2026-12-05): the service read the kernel runs for a host (`ServiceRead`, boxed) rides the continuation.
+    assert_eq!(size_of::<ResolveProgress>(), 392, "ResolveProgress");
     // 568: plus the entity's `@invariant` propositions (`Option<Vec<SExpression>>`, 24 bytes, G-ORB-384).
     // 592: plus the entity's `store` driver binding (`Option<String>`, 24 bytes, EXEC-STORE-4). 768: `SExpression` is
     // 72 bytes because its object variant holds an `IndexMap` inline (entries 24 + index table 32 + hasher 16); every

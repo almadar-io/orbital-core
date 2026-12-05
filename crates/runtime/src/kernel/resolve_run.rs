@@ -7,7 +7,7 @@ use std::prelude::v1::*;
 use super::*;
 use crate::resumable::{
     accept_into, accept_replies, number_requests, DispatchError, DispatchOutcomes, Exchange, IoAnswer, IoReply, IoRequest, Progress,
-    ResolveContinuation, ResolveProgress, StoreLeg,
+    ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
 };
 
 impl RuntimeKernel {
@@ -26,6 +26,17 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
+    /// A service read's rows: listed through the step `io` (the ask names the entity's store) and narrowed by the one `@read` fold.
+    fn read_service_rows_in(&self, read: &ServiceRead, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
+        let listed = match io.step_handle().and_then(|step| self.rows.stepped(step)) {
+            Some(rows) => crate::effects::executor::PersistenceHandler::list(&*rows, &read.entity),
+            None => crate::effects::executor::PersistenceHandler::list(&*self.rows, &read.entity),
+        }?;
+        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer)?;
+        let rows: Vec<Value> = orbital_core_base::json_value::from_json_value(&scoped).map_err(|e| format!("parse scoped rows: {e}"))?;
+        Ok(RowPage { total: rows.len(), rows })
+    }
+
     /// [`Self::resolve_rows`] as a resumable step, read in `session` (the program session when `None`): it returns [`ResolveProgress::Await`] at the first read the
     /// host has not answered, and [`ResolveProgress::Done`] with the page once every read is answered.
     pub fn start_resolve_rows(
@@ -41,6 +52,26 @@ impl crate::kernel::Turn<'_> {
             next_id: 0,
             store: None,
             seeds: None,
+            service_read: None,
+        })
+    }
+
+    /// Every row of `entity` as `viewer` (`None`: no viewer) reads it, asked of the store `entity` is bound to and narrowed by its
+    /// declared `@read` as a contract `ReadRows` is: a resumable step, resumed with [`Self::resume_resolve_rows`].
+    pub fn start_read_service_rows(
+        &self,
+        entity: &str,
+        viewer: Option<&serde_json::Value>,
+    ) -> Result<ResolveProgress, DispatchError> {
+        self.drive_resolve(ResolveContinuation {
+            reference: RowSetRef { entity_type: entity.to_string(), ids: Vec::new(), total: 0, query: RowQuery::default() },
+            session: None,
+            journal: Vec::new(),
+            pending: Vec::new(),
+            next_id: 0,
+            store: None,
+            seeds: None,
+            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned().unwrap_or(serde_json::Value::Null) })),
         })
     }
 
@@ -130,7 +161,10 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let journal = std::mem::take(&mut c.journal);
-        let (result, end) = self.io.run_step(journal, |io| self.resolve_rows_in(&c.reference, io));
+        let (result, end) = self.io.run_step(journal, |io| match &c.service_read {
+            Some(read) => self.read_service_rows_in(read, io),
+            None => self.resolve_rows_in(&c.reference, io),
+        });
         if let Some(diverged) = end.diverged {
             return Err(DispatchError::Resume(diverged));
         }

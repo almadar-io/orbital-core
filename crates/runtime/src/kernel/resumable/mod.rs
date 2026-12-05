@@ -56,7 +56,7 @@ pub(crate) use asks::host_call_parts;
 pub(crate) use asks::OwnerLabel;
 #[cfg(feature = "wire-drivers")]
 pub(crate) use ledger::SocketCall;
-pub(crate) use continuation::{accept_into, StoreLeg};
+pub(crate) use continuation::{accept_into, ServiceRead, StoreLeg};
 pub use continuation::{
     DispatchContinuation, DispatchError, IoReply, PendingRequest, Progress, ResolveContinuation,
     ResolveProgress, ResumeError,

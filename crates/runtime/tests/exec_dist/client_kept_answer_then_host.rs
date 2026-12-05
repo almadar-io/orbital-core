@@ -58,7 +58,7 @@ fn client() -> std::sync::Arc<RuntimeKernel> {
 
 fn hop(t: &str, from: &str, to: &str, event: &str) -> TransitionHop {
     TransitionHop {
-        trait_name: t.to_string(), from: from.to_string(), to: to.to_string(), event: event.to_string(),
+        trait_name: t.to_string(), from: from.to_string(), to: to.to_string(), event: Some(event.to_string()),
         owner: "session".into(), crossing: false,
         fired_arm: None, guard_result: None, effects: Vec::new(), observed: None,
     }

@@ -408,6 +408,7 @@ impl EmbeddedServer {
 
     /// The entries the schedule this server's kernel follows recorded, as the kernel recorded them
     /// ([`RuntimeKernel::recorded_schedule`]); empty while it follows none.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn recorded_schedule(&self) -> Vec<crate::kernel::schedule::RecordedEntry> {
         self.kernel.recorded_schedule()
     }
@@ -716,6 +717,19 @@ impl EmbeddedServer {
         Ok(self.settle_resolve(progress))
     }
 
+    /// Every row of `entity` as `viewer` (`None`: no viewer) reads it: the store's rows, asked of the host, narrowed by
+    /// the entity's declared `@read`. Resume the flight with [`Self::resume_resolve`].
+    pub fn read_entity_rows(
+        &self,
+        entity: &str,
+        viewer: Option<&serde_json::Value>,
+    ) -> Result<ServerResolve, ServerRefusal> {
+        let turn = self.kernel.host_turn(None);
+        let _admitted = turn.admit_or_refuse(None, false, false).map_err(Core::refused)?;
+        let progress = turn.start_read_service_rows(entity, viewer).map_err(dispatch_error)?;
+        Ok(self.settle_resolve(progress))
+    }
+
     /// Go on with a resolve `flight`, given an answer to each request it is waiting on.
     pub fn resume_resolve(
         &self,
@@ -753,6 +767,16 @@ impl EmbeddedServer {
         let reference: RowSetRef =
             orbital_core_base::json_value::parse_deep_json(ref_json, "ref_json").map_err(ServerRefusal::invalid)?;
         let progress = self.resolve_rows(&reference, client_id)?;
+        to_js_readable_json(&ResolveProgressWire::from(&progress)).map_err(ServerRefusal::from)
+    }
+
+    /// [`Self::read_entity_rows`] over JSON: the viewer's `UserContext` (empty: none) in, a `ResolveProgressWire` out.
+    pub fn read_entity_rows_json(&self, entity: &str, viewer_json: Option<&str>) -> Result<String, ServerRefusal> {
+        let viewer: Option<serde_json::Value> = match viewer_json {
+            Some(json) => Some(orbital_core_base::json_value::parse_deep_json(json, "viewer_json").map_err(ServerRefusal::invalid)?),
+            None => None,
+        };
+        let progress = self.read_entity_rows(entity, viewer.as_ref())?;
         to_js_readable_json(&ResolveProgressWire::from(&progress)).map_err(ServerRefusal::from)
     }
 

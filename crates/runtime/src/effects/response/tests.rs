@@ -289,7 +289,7 @@ fn fired_with_one_effect() -> ProcessEventResult {
 fn a_hop_without_effect_recording_carries_its_identity_and_no_effects() {
     let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[("session", false)], false);
     assert_eq!(hops.len(), 1);
-    assert_eq!((hops[0].trait_name.as_str(), hops[0].from.as_str(), hops[0].to.as_str(), hops[0].event.as_str()), ("Grid", "idle", "ready", "RASM_PLACE"));
+    assert_eq!((hops[0].trait_name.as_str(), hops[0].from.as_str(), hops[0].to.as_str(), hops[0].event.as_deref().unwrap_or_default()), ("Grid", "idle", "ready", "RASM_PLACE"));
     assert!(hops[0].effects.is_empty());
 }
 

@@ -95,7 +95,7 @@ fn hops(response: &EventResponse) -> Vec<String> {
         .transitions
         .iter()
         .flatten()
-        .map(|t| format!("{}.{}", t.trait_name, t.event))
+        .map(|t| format!("{}.{}", t.trait_name, t.event.as_deref().unwrap_or_default()))
         .collect()
 }
 

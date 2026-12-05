@@ -118,7 +118,7 @@ fn each_hop_on_the_wire_carries_the_owner_and_crossing_of_its_outcome() {
     kernel.stamp_hops(&mut response, &outcomes);
     let hops = response.transitions.expect("the dispatch ran steps");
     let of = |t: &str, e: &str| {
-        hops.iter().find(|hop| hop.trait_name == t && hop.event == e).map(|hop| (hop.owner.as_str(), hop.crossing)).unwrap_or_else(|| panic!("no {t}.{e} in {hops:?}"))
+        hops.iter().find(|hop| hop.trait_name == t && hop.event.as_deref() == Some(e)).map(|hop| (hop.owner.as_str(), hop.crossing)).unwrap_or_else(|| panic!("no {t}.{e} in {hops:?}"))
     };
     assert_eq!(of("View", "GO"), ("session", false));
     assert_eq!(of("Desk", "ASK"), ("shared", true));

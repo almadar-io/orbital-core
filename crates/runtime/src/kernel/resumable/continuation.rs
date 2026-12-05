@@ -259,6 +259,14 @@ pub struct ResolveContinuation {
     pub(crate) store: Option<Box<StoreLeg>>,
     /// The boot seeds still to write before the resolve reads; `None` until taken (the seed barrier).
     pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
+    /// Set for a service read (every row of one entity, read as `viewer`) rather than a row-set reference.
+    pub(crate) service_read: Option<Box<ServiceRead>>,
+}
+
+/// The entity a service read lists and the viewer (`null`: none) whose `@read` narrows it.
+pub(crate) struct ServiceRead {
+    pub(crate) entity: String,
+    pub(crate) viewer: serde_json::Value,
 }
 
 impl ResolveContinuation {

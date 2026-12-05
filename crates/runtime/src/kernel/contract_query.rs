@@ -122,6 +122,8 @@ pub enum ContractQuery {
     /// The store `entity`'s rows live in, which every row ask names (P-058 W19b-4): a host reading rows outside an ask
     /// lists this store, never one it derives.
     StoreOf { entity: String },
+    /// Every browser-stored entity and the store its rows live in: the object stores a browser host opens.
+    BrowserStores,
     /// `rows` of `entity` as `viewer` reads them: narrowed by the entity's declared `@read`, `@user` bound to the viewer
     /// (`null`: no viewer).
     ReadRows {
@@ -346,36 +348,45 @@ impl RuntimeKernel {
             ContractQuery::TraitSurface { trait_name } => json(&self.trait_surface(&trait_name)?),
             ContractQuery::ProgramSurface => json(&self.program_surface()?),
             ContractQuery::StoreOf { entity } => json(&self.io.store_of(&entity)),
+            ContractQuery::BrowserStores => json(
+                &self
+                    .io
+                    .stores_of(self.program().entity_definitions.iter().filter(|(_, d)| d.browser).map(|(name, _)| name.as_str())),
+            ),
             ContractQuery::ReadRows {
                 entity,
                 rows,
                 viewer,
-            } => {
-                let bindings = if viewer.is_null() {
-                    serde_json::json!({ "state": "idle" })
-                } else {
-                    serde_json::json!({ "user": viewer, "state": "idle" })
-                };
-                let policy = crate::entity_access::read_gate(self.program().entity_policies.get(&entity), &entity, crate::entity_access::ReadSite::VIEWER)
-                    .policy()
-                    .cloned();
-                let policy_json = match &policy {
-                    Some(policy) => Some(
-                        serde_json::to_string(policy)
-                            .map_err(|e| format!("serialize policy: {e}"))?,
-                    ),
-                    None => None,
-                };
-                let scoped = crate::embed::eval_wire::scope_rows_json(
-                    &bindings.to_string(),
-                    &serde_json::to_string(&rows).map_err(|e| format!("serialize rows: {e}"))?,
-                    policy_json.as_deref(),
-                    None,
-                    &entity,
-                )?;
-                from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))
-            }
+            } => self.read_rows_as(&entity, &rows, &viewer),
         }
+    }
+
+    /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`null`: no
+    /// viewer): the rows a viewer reads, as JSON.
+    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let bindings = if viewer.is_null() {
+            serde_json::json!({ "state": "idle" })
+        } else {
+            serde_json::json!({ "user": viewer, "state": "idle" })
+        };
+        let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity), entity, crate::entity_access::ReadSite::VIEWER)
+            .policy()
+            .cloned();
+        let policy_json = match &policy {
+            Some(policy) => Some(
+                serde_json::to_string(policy)
+                    .map_err(|e| format!("serialize policy: {e}"))?,
+            ),
+            None => None,
+        };
+        let scoped = crate::embed::eval_wire::scope_rows_json(
+            &bindings.to_string(),
+            &serde_json::to_string(rows).map_err(|e| format!("serialize rows: {e}"))?,
+            policy_json.as_deref(),
+            None,
+            entity,
+        )?;
+        from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))
     }
 
     /// The surface of the registered trait `trait_name`; an unknown or ambiguous trait is an error.
@@ -808,6 +819,32 @@ mod tests {
         let store = |entity: &str| kernel.contract_query(from_json_value(&json!({ "kind": "storeOf", "entity": entity })).expect("query")).unwrap();
         assert_eq!(store("Lock"), json!("locks"));
         assert_eq!(store("Undeclared"), json!("Undeclared"), "control: an entity declaring no collection is stored under its name");
+    }
+
+    #[test]
+    fn the_browser_stores_are_each_browser_entity_s_store() {
+        let kernel = surface_kernel();
+        let stores = |kernel: &RuntimeKernel| kernel.contract_query(from_json_value(&json!({ "kind": "browserStores" })).expect("query")).unwrap();
+        assert_eq!(stores(&kernel), json!({}), "control: a program with no browser-stored entity names no store");
+        let shelf: OrbitalSchema = from_json_value(&json!({
+            "name": "Shelves",
+            "typeContractVersion": 1,
+            "orbitals": [
+                {
+                    "name": "Shelf",
+                    "entity": { "name": "Book", "collection": "books", "browser": true, "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": []
+                },
+                {
+                    "name": "Loose",
+                    "entity": { "name": "Note", "browser": true, "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": []
+                }
+            ]
+        }))
+        .unwrap();
+        kernel.register_schema(shelf).unwrap();
+        assert_eq!(stores(&kernel), json!({ "Book": "books", "Note": "Note" }), "the declared collection, else the entity's name; Lock is not browser-stored");
     }
 
     #[test]

@@ -235,7 +235,7 @@ fn a_dispatch_traces_its_executed_hops() {
             hops[0].trait_name.as_str(),
             hops[0].from.as_str(),
             hops[0].to.as_str(),
-            hops[0].event.as_str()
+            hops[0].event.as_deref().unwrap_or_default()
         ),
         ("Lister", "idle", "open", "INIT")
     );
