@@ -289,7 +289,7 @@ impl Core {
         let mut response = EventResponse::from_process_results(outcomes, "", &run.request.event);
         turn.seal_outcomes(&mut response, outcomes, entity_id, false);
         turn.echo_held_states(&mut response, trait_name, entity_id);
-        response.stamp_hops(outcomes);
+        self.kernel.stamp_hops(&mut response, outcomes);
         self.kernel.stamp_emitted_sources(&mut response);
         response
     }

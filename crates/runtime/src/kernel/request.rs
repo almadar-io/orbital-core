@@ -249,7 +249,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(seed_trait) = seed_trait {
             self.echo_held_states(&mut response, seed_trait, entity);
         }
-        response.stamp_hops(outcomes);
+        self.kernel().stamp_hops(&mut response, outcomes);
         self.stamp_emitted_sources(&mut response);
         response
     }

@@ -202,6 +202,8 @@ mod tests {
         counted.insert("from".into(), text("idle"));
         counted.insert("to".into(), text("idle"));
         counted.insert("event".into(), text("GO"));
+        counted.insert("owner".into(), text("session"));
+        counted.insert("crossing".into(), Value::Bool(false));
         counted.insert("firedArm".into(), Value::Number(1.0));
         counted.insert("effects".into(), Value::array(Vec::new()));
         let Value::Object(mut with_arm) = response() else { panic!("a response is a record") };

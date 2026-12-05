@@ -1125,7 +1125,7 @@ impl ClientKernel {
     fn local_of(&self, dispatch: &ClientDispatch) -> EventResponse {
         let mut local = dispatch.response.clone();
         local.emitted_events.clear();
-        let hops = crate::effects::response::TransitionHop::of_outcomes_with(&dispatch.outcomes, self.embedded.kernel().hop_effects());
+        let hops = self.embedded.kernel().hops_of(&dispatch.outcomes, self.embedded.kernel().hop_effects());
         local.transitions = (!hops.is_empty()).then_some(hops);
         local
     }

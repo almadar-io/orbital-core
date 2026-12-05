@@ -257,7 +257,7 @@ fn a_hop_names_its_fired_arm_without_entity_recording() {
     let mut fired = empty_result("editing", true);
     fired.event = Some("KEY".to_string());
     fired.fired_arm = Some(2);
-    let hops = TransitionHop::of_outcomes(&[("Modes".to_string(), fired)]);
+    let hops = TransitionHop::of_outcomes_owned(&[("Modes".to_string(), fired)], &[("session", false)], true);
     assert_eq!(hops.len(), 1);
     assert_eq!(hops[0].fired_arm, Some(2));
     assert_eq!(hops[0].observed, None);
@@ -287,7 +287,7 @@ fn fired_with_one_effect() -> ProcessEventResult {
 /// A hop names what ran (trait, from, to, event, arm) for the client fold; its effects are a verifier's (P-049).
 #[test]
 fn a_hop_without_effect_recording_carries_its_identity_and_no_effects() {
-    let hops = TransitionHop::of_outcomes_with(&[("Grid".to_string(), fired_with_one_effect())], false);
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[("session", false)], false);
     assert_eq!(hops.len(), 1);
     assert_eq!((hops[0].trait_name.as_str(), hops[0].from.as_str(), hops[0].to.as_str(), hops[0].event.as_str()), ("Grid", "idle", "ready", "RASM_PLACE"));
     assert!(hops[0].effects.is_empty());
@@ -295,7 +295,7 @@ fn a_hop_without_effect_recording_carries_its_identity_and_no_effects() {
 
 #[test]
 fn control_a_hop_with_effect_recording_carries_its_effects() {
-    let hops = TransitionHop::of_outcomes_with(&[("Grid".to_string(), fired_with_one_effect())], true);
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[("session", false)], true);
     assert_eq!(hops[0].effects.len(), 1);
 }
 
@@ -303,7 +303,7 @@ fn control_a_hop_with_effect_recording_carries_its_effects() {
 fn control_an_unfired_step_is_no_hop() {
     let mut blocked = empty_result("idle", false);
     blocked.event = Some("KEY".to_string());
-    assert!(TransitionHop::of_outcomes(&[("Modes".to_string(), blocked)]).is_empty());
+    assert!(TransitionHop::of_outcomes_owned(&[("Modes".to_string(), blocked)], &[("session", false)], true).is_empty());
 }
 
 fn bulk_value(rows: usize) -> Value {
@@ -762,8 +762,13 @@ fn a_dispatch_option_record_carries_the_frames_protocol_the_unmount_and_the_tick
 
 #[test]
 fn a_response_stamps_the_hops_its_outcomes_ran_and_none_for_no_outcomes() {
+    let kernel = crate::kernel::RuntimeKernel::new(
+        orbital_core_base::effect_types::RuntimeEnvironment::Server,
+        std::sync::Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+        crate::config::KernelConfig::default(),
+    );
     let mut response = super::EventResponse::success("");
     response.transitions = Some(Vec::new());
-    response.stamp_hops(&[]);
+    kernel.stamp_hops(&mut response, &[]);
     assert!(response.transitions.is_none(), "no step ran, no hop is listed");
 }

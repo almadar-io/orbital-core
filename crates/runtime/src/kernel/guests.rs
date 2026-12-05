@@ -550,54 +550,21 @@ fn ran_row(trait_name: String, tick: String, rows: Vec<Value>, session: Option<&
     Value::object(row)
 }
 
-/// Each outcome of a guest answer with the session it stepped in and its owner id (EXEC-CONC-10): `session:<id>` for a
-/// session trait's instance, a keyed row's `<trait>#<row>`, else the trait.
-fn stamp_owner_ids(answer: &mut Value, outcomes: &[(String, ProcessEventResult)], sessions: &[Option<Arc<str>>]) {
+/// Each outcome of a guest answer with its owner as the kernel decides it ([`RuntimeKernel::outcome_owners_in`]): its
+/// crossing, and with `named` the session it stepped in and its owner id.
+fn stamp_owners(answer: &mut Value, owners: &[super::owners::OutcomeOwner], sessions: &[Option<Arc<str>>], named: bool) {
     let Value::Object(fields) = answer else { return };
     let Some(Value::Array(moved)) = fields.get_mut("outcomes") else { return };
-    for ((record, (trait_name, result)), session) in moved.iter_mut().zip(outcomes).zip(sessions) {
+    for ((record, owner), session) in moved.iter_mut().zip(owners).zip(sessions) {
         let Value::Object(record) = record else { continue };
-        let id = owner_id(record.get("owner").and_then(Value::as_str), trait_name, result, session.as_ref());
+        record.insert("crossing".into(), Value::Bool(owner.crossing));
+        if !named {
+            continue;
+        }
         if let Some(session) = session {
             record.insert("session".into(), Value::string(session.to_string()));
         }
-        record.insert("ownerId".into(), Value::string(id));
-    }
-}
-
-/// The owner id of one outcome stepped in `session` (EXEC-CONC-10), its `class` the owner class the answer reports.
-fn owner_id(class: Option<&str>, trait_name: &str, result: &ProcessEventResult, session: Option<&Arc<str>>) -> String {
-    let row = crate::process_result::public_entity_id(&result.entity_id);
-    match (class, session) {
-        (Some("session"), Some(session)) => format!("session:{session}"),
-        (Some("session"), None) => "session".to_string(),
-        (Some("row"), _) if !row.is_empty() && row != super::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
-        _ => trait_name.to_string(),
-    }
-}
-
-/// Each tick a pass fires is a run of its own (EXEC-CONC-10, G-ORBITAL-CORE-265): an outcome is crossing when its owner
-/// id differs from that of its run's first outcome, the runs beginning at `starts`.
-fn stamp_run_crossings(answer: &mut Value, outcomes: &[(String, ProcessEventResult)], sessions: &[Option<Arc<str>>], starts: &[usize]) {
-    let Value::Object(fields) = answer else { return };
-    let Some(Value::Array(moved)) = fields.get_mut("outcomes") else { return };
-    let ids: Vec<String> = moved
-        .iter()
-        .zip(outcomes)
-        .zip(sessions)
-        .map(|((record, (trait_name, result)), session)| {
-            let class = match record {
-                Value::Object(record) => record.get("owner").and_then(Value::as_str),
-                _ => None,
-            };
-            owner_id(class, trait_name, result, session.as_ref())
-        })
-        .collect();
-    for (at, record) in moved.iter_mut().enumerate() {
-        let Value::Object(record) = record else { continue };
-        let start = starts.iter().rev().find(|start| **start <= at).copied().unwrap_or(0);
-        let crossing = ids.get(start).zip(ids.get(at)).is_some_and(|(first, id)| first != id);
-        record.insert("crossing".into(), Value::Bool(crossing));
+        record.insert("ownerId".into(), Value::string(owner.id.clone()));
     }
 }
 
@@ -1701,6 +1668,8 @@ impl RuntimeKernel {
                             ("from".into(), Value::string(hop.from.as_str())),
                             ("to".into(), Value::string(hop.to.as_str())),
                             ("fired".into(), Value::Bool(true)),
+                            ("owner".into(), Value::string(hop.owner.as_str())),
+                            ("crossing".into(), Value::Bool(hop.crossing)),
                         ]))
                     })
                     .collect::<Vec<Value>>();
@@ -2960,7 +2929,8 @@ impl crate::kernel::Turn<'_> {
         );
         if let Some(name) = viewer.as_deref() {
             let stepped_in: Arc<str> = Arc::from(name);
-            stamp_owner_ids(&mut answer, &outcomes, &vec![Some(stepped_in); outcomes.len()]);
+            let sessions = vec![Some(stepped_in); outcomes.len()];
+            stamp_owners(&mut answer, &session.kernel.outcome_owners_in(&outcomes, Some(&sessions), &[0]), &sessions, true);
         }
         Ok(answer)
     }
@@ -3050,10 +3020,7 @@ impl crate::kernel::Turn<'_> {
         let orbitals = painter_orbitals(guest, &outcomes);
         let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
         let mut answer = guest_answer(guest, &orbitals, None, None, &embedded, &outcomes, &seed_trait, "", None, &[]);
-        stamp_run_crossings(&mut answer, &outcomes, &stepped_in, &starts);
-        if viewer.is_some() {
-            stamp_owner_ids(&mut answer, &outcomes, &stepped_in);
-        }
+        stamp_owners(&mut answer, &guest.outcome_owners_in(&outcomes, Some(&stepped_in), &starts), &stepped_in, viewer.is_some());
         if let Value::Object(fields) = &mut answer {
             fields.insert("ran".into(), Value::array(ran));
         }

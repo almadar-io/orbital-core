@@ -107,6 +107,25 @@ fn each_outcome_reports_its_owner_and_whether_it_crossed() {
     assert_eq!(of("View", "TOLD"), ("session", false), "control: back on the session's own owner");
 }
 
+/// The hops a response carries report the same owner and crossing as the dispatch's outcomes (P-058 W19b-4): every host
+/// reads them off the wire instead of deciding them.
+#[test]
+fn each_hop_on_the_wire_carries_the_owner_and_crossing_of_its_outcome() {
+    let kernel = crate::support::TestKernel::server().register(cascade_program());
+    let turn = kernel.host_turn(Some("s1"));
+    let outcomes = turn.dispatch("View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+    let mut response = orbital_core_runtime::effects::response::EventResponse::success("");
+    kernel.stamp_hops(&mut response, &outcomes);
+    let hops = response.transitions.expect("the dispatch ran steps");
+    let of = |t: &str, e: &str| {
+        hops.iter().find(|hop| hop.trait_name == t && hop.event == e).map(|hop| (hop.owner.as_str(), hop.crossing)).unwrap_or_else(|| panic!("no {t}.{e} in {hops:?}"))
+    };
+    assert_eq!(of("View", "GO"), ("session", false));
+    assert_eq!(of("Desk", "ASK"), ("shared", true));
+    assert_eq!(of("Line", "WORK"), ("row", true));
+    assert_eq!(of("View", "TOLD"), ("session", false), "control: back on the session's own owner");
+}
+
 fn painting_program() -> OrbitalSchema {
     from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
         "name": "Home",

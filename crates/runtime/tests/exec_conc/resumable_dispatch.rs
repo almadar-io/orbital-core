@@ -2545,7 +2545,7 @@ fn each_hop_of_a_cascade_records_the_entity_before_and_after_it() {
         ],
         "hop 2 starts where hop 1 ended"
     );
-    let hops = orbital_core_runtime::effects::response::TransitionHop::of_outcomes(&outcomes);
+    let hops = kernel.hops_of(&outcomes, true);
     let seen: Vec<Json> = hops.iter().map(|h| serde_json::to_value(&h.observed).unwrap()).collect();
     assert_eq!(seen[0]["entityBefore"]["score"], json!(0.0));
     assert_eq!(seen[0]["entityAfter"]["score"], json!(1.0));
@@ -2559,7 +2559,7 @@ fn control_without_the_record_a_step_carries_no_after_view() {
     let (kernel, store) = build(&setup, true);
     let outcomes = drive_blocking(&kernel, start_step(&kernel, &setup.steps[0]), &host_answers(&setup, &store)).unwrap();
     assert!(entity_views(&outcomes, "score").iter().all(|(_, _, after)| after.is_none()));
-    let hops = orbital_core_runtime::effects::response::TransitionHop::of_outcomes(&outcomes);
+    let hops = kernel.hops_of(&outcomes, true);
     assert!(hops.iter().all(|h| h.observed.is_none()), "an ordinary dispatch's wire is unchanged");
 }
 

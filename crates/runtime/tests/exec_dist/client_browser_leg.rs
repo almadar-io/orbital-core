@@ -139,8 +139,8 @@ fn a_client_only_trait_adopts_the_state_the_host_ran_it_to() {
     assert_eq!(state_of(&k).as_deref(), Some("loading"));
     k.program_turn().apply_server_response(
         &host_answer(json!([
-            { "trait": "InvoiceList", "from": "loading", "to": "loading", "event": "INIT", "effects": [] },
-            { "trait": "InvoiceList", "from": "loading", "to": "browsing", "event": "LOADED", "effects": [] }
+            { "trait": "InvoiceList", "from": "loading", "to": "loading", "event": "INIT", "owner": "session", "crossing": false, "effects": [] },
+            { "trait": "InvoiceList", "from": "loading", "to": "browsing", "event": "LOADED", "owner": "session", "crossing": false, "effects": [] }
         ])),
         &Default::default(),
     )

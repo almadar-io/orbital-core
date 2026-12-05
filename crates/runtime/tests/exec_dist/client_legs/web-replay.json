@@ -34,10 +34,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "ready",
+                    "owner": "session",
                     "to": "ready",
                     "trait": "Page"
                   }
@@ -66,10 +68,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "open",
+                    "owner": "session",
                     "to": "open",
                     "trait": "Gate"
                   }
@@ -119,10 +123,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "running",
+                    "owner": "session",
                     "to": "running",
                     "trait": "Workflow"
                   }
@@ -221,26 +227,32 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "running",
+                "owner": "session",
                 "to": "running",
                 "trait": "Workflow"
               }
@@ -274,6 +286,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -287,6 +300,7 @@
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               }
@@ -543,18 +557,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE_CLICK",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               }
@@ -619,18 +637,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "running",
+                "owner": "session",
                 "to": "running",
                 "trait": "Workflow"
               }
@@ -703,10 +725,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "ready",
+                    "owner": "session",
                     "to": "ready",
                     "trait": "Page"
                   }
@@ -735,10 +759,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "open",
+                    "owner": "session",
                     "to": "open",
                     "trait": "Gate"
                   }
@@ -788,10 +814,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "running",
+                    "owner": "session",
                     "to": "running",
                     "trait": "Workflow"
                   }
@@ -913,10 +941,12 @@
           "transitioned": true,
           "transitions": [
             {
+              "crossing": false,
               "effects": [],
               "event": "MODEL_DONE",
               "firedArm": 0,
               "from": "running",
+              "owner": "session",
               "to": "awaitingApproval",
               "trait": "Workflow"
             }
@@ -964,6 +994,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -977,10 +1008,12 @@
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               },
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -997,6 +1030,7 @@
                 "event": "WORKFLOW_APPROVED",
                 "firedArm": 0,
                 "from": "awaitingApproval",
+                "owner": "session",
                 "to": "approved",
                 "trait": "Workflow"
               }
@@ -1156,26 +1190,32 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE_CLICK",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "WORKFLOW_APPROVED",
                 "firedArm": 0,
                 "from": "awaitingApproval",
+                "owner": "session",
                 "to": "approved",
                 "trait": "Workflow"
               }
@@ -1267,10 +1307,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "ready",
+                    "owner": "session",
                     "to": "ready",
                     "trait": "Page"
                   }
@@ -1299,10 +1341,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "open",
+                    "owner": "session",
                     "to": "open",
                     "trait": "Gate"
                   }
@@ -1352,10 +1396,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "running",
+                    "owner": "session",
                     "to": "running",
                     "trait": "Workflow"
                   }
@@ -1454,26 +1500,32 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "running",
+                "owner": "session",
                 "to": "running",
                 "trait": "Workflow"
               }
@@ -1507,6 +1559,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -1520,6 +1573,7 @@
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               }
@@ -1776,18 +1830,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE_CLICK",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               }
@@ -1852,18 +1910,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "INIT",
                 "firedArm": 0,
                 "from": "running",
+                "owner": "session",
                 "to": "running",
                 "trait": "Workflow"
               }
@@ -1936,10 +1998,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "ready",
+                    "owner": "session",
                     "to": "ready",
                     "trait": "Page"
                   }
@@ -1968,10 +2032,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "open",
+                    "owner": "session",
                     "to": "open",
                     "trait": "Gate"
                   }
@@ -2021,10 +2087,12 @@
                 "transitioned": true,
                 "transitions": [
                   {
+                    "crossing": false,
                     "effects": [],
                     "event": "INIT",
                     "firedArm": 0,
                     "from": "running",
+                    "owner": "session",
                     "to": "running",
                     "trait": "Workflow"
                   }
@@ -2148,6 +2216,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -2161,10 +2230,12 @@
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               },
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -2181,6 +2252,7 @@
                 "event": "WORKFLOW_APPROVED",
                 "firedArm": 0,
                 "from": "awaitingApproval",
+                "owner": "session",
                 "to": "approved",
                 "trait": "Workflow"
               }
@@ -2363,18 +2435,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE_CLICK",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Gate"
               }
@@ -2457,6 +2533,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -2475,6 +2552,7 @@
                 "event": "NOTE_EDIT",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "NoteEdit"
               }
@@ -2665,18 +2743,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "EDIT_ROW",
                 "firedArm": 0,
                 "from": "browsing",
+                "owner": "session",
                 "to": "browsing",
                 "trait": "Browse"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "NOTE_EDIT",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "NoteEdit"
               }
@@ -2760,6 +2842,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -2778,6 +2861,7 @@
                 "event": "NOTE_EDIT",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "NoteEdit"
               }
@@ -2968,18 +3052,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "EDIT_ROW",
                 "firedArm": 0,
                 "from": "browsing",
+                "owner": "session",
                 "to": "browsing",
                 "trait": "Browse"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "NOTE_EDIT",
                 "firedArm": 0,
                 "from": "ready",
+                "owner": "session",
                 "to": "ready",
                 "trait": "NoteEdit"
               }
@@ -3059,6 +3147,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -3072,6 +3161,7 @@
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "idle",
                 "trait": "Fetcher"
               }
@@ -3123,18 +3213,22 @@
               "transitioned": true,
               "transitions": [
                 {
+                  "crossing": false,
                   "effects": [],
                   "event": "NEXT",
                   "firedArm": 0,
                   "from": "idle",
+                  "owner": "session",
                   "to": "idle",
                   "trait": "Pager"
                 },
                 {
+                  "crossing": false,
                   "effects": [],
                   "event": "LOAD",
                   "firedArm": 0,
                   "from": "idle",
+                  "owner": "session",
                   "to": "idle",
                   "trait": "Fetcher"
                 }
@@ -3277,6 +3371,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -3290,6 +3385,7 @@
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "idle",
                 "trait": "Fetcher"
               }
@@ -3341,18 +3437,22 @@
               "transitioned": true,
               "transitions": [
                 {
+                  "crossing": false,
                   "effects": [],
                   "event": "NEXT",
                   "firedArm": 0,
                   "from": "idle",
+                  "owner": "session",
                   "to": "idle",
                   "trait": "Pager"
                 },
                 {
+                  "crossing": false,
                   "effects": [],
                   "event": "LOAD",
                   "firedArm": 0,
                   "from": "idle",
+                  "owner": "session",
                   "to": "idle",
                   "trait": "Fetcher"
                 }
@@ -3519,6 +3619,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -3543,14 +3644,17 @@
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -3566,10 +3670,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -3785,18 +3891,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -3919,6 +4029,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -3943,14 +4054,17 @@
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -3966,10 +4080,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -4185,18 +4301,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -4296,10 +4416,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -4469,18 +4591,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -4578,18 +4704,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
+                "owner": "session",
                 "to": "reading",
                 "trait": "Stats"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "STATS_READ",
                 "firedArm": 0,
                 "from": "measuring",
+                "owner": "session",
                 "to": "decided",
                 "trait": "Fit"
               }
@@ -4650,10 +4780,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -4823,18 +4955,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -4914,6 +5050,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -4927,14 +5064,17 @@
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
+                "owner": "session",
                 "to": "reading",
                 "trait": "Stats"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "STATS_READ",
                 "firedArm": 0,
                 "from": "measuring",
+                "owner": "session",
                 "to": "decided",
                 "trait": "Fit"
               }
@@ -5021,18 +5161,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
+                "owner": "session",
                 "to": "reading",
                 "trait": "Stats"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "STATS_READ",
                 "firedArm": 0,
                 "from": "measuring",
+                "owner": "session",
                 "to": "decided",
                 "trait": "Fit"
               }
@@ -5123,18 +5267,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -5221,18 +5369,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
+                "owner": "session",
                 "to": "reading",
                 "trait": "Stats"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "STATS_READ",
                 "firedArm": 0,
                 "from": "measuring",
+                "owner": "session",
                 "to": "decided",
                 "trait": "Fit"
               }
@@ -5310,6 +5462,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -5323,14 +5476,17 @@
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -5451,18 +5607,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
+                "owner": "session",
                 "to": "resting",
                 "trait": "Page"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "MEASURE",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "measuring",
                 "trait": "Fit"
               }
@@ -5531,6 +5691,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -5544,14 +5705,17 @@
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
+                "owner": "session",
                 "to": "reading",
                 "trait": "Stats"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "STATS_READ",
                 "firedArm": 0,
                 "from": "measuring",
+                "owner": "session",
                 "to": "decided",
                 "trait": "Fit"
               }
@@ -5638,18 +5802,22 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
+                "owner": "session",
                 "to": "reading",
                 "trait": "Stats"
               },
               {
+                "crossing": false,
                 "effects": [],
                 "event": "STATS_READ",
                 "firedArm": 0,
                 "from": "measuring",
+                "owner": "session",
                 "to": "decided",
                 "trait": "Fit"
               }
@@ -5720,10 +5888,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "OPEN",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "open",
                 "trait": "Lister"
               }
@@ -5781,6 +5951,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -5794,6 +5965,7 @@
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Lister"
               }
@@ -5877,10 +6049,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Lister"
               }
@@ -5941,10 +6115,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "FLIP",
                 "firedArm": 0,
                 "from": "off",
+                "owner": "session",
                 "to": "on",
                 "trait": "Badge"
               }
@@ -5980,10 +6156,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "OPEN",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "open",
                 "trait": "Lister"
               }
@@ -6079,10 +6257,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "OPEN",
                 "firedArm": 0,
                 "from": "idle",
+                "owner": "session",
                 "to": "open",
                 "trait": "Lister"
               }
@@ -6140,6 +6320,7 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [
                   {
                     "args": [
@@ -6153,6 +6334,7 @@
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Lister"
               }
@@ -6261,10 +6443,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "open",
+                "owner": "session",
                 "to": "open",
                 "trait": "Lister"
               }
@@ -6325,10 +6509,12 @@
             "transitioned": true,
             "transitions": [
               {
+                "crossing": false,
                 "effects": [],
                 "event": "FLIP",
                 "firedArm": 0,
                 "from": "off",
+                "owner": "session",
                 "to": "on",
                 "trait": "Badge"
               }

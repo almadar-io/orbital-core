@@ -96,7 +96,7 @@ fn mounted_then_folded(answer: serde_json::Value) -> String {
 }
 
 fn list_hop() -> serde_json::Value {
-    json!({ "trait": "List", "from": "loading", "to": "ready", "event": "LOADED", "effects": [] })
+    json!({ "trait": "List", "from": "loading", "to": "ready", "event": "LOADED", "owner": "session", "crossing": false, "effects": [] })
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn a_hosts_report_of_an_optimistic_trait_it_did_not_run_is_ignored() {
 fn control_a_host_that_ran_the_optimistic_trait_from_its_current_state_is_adopted() {
     let state = mounted_then_folded(json!({ "success": true, "emittedEvents": [],
         "states": { "List": "ready", "Machine": "describing" },
-        "transitions": [list_hop(), { "trait": "Machine", "from": "idle", "to": "describing", "event": "ADVANCE", "effects": [] }] }));
+        "transitions": [list_hop(), { "trait": "Machine", "from": "idle", "to": "describing", "event": "ADVANCE", "owner": "session", "crossing": false, "effects": [] }] }));
     assert!(state.contains("describing"), "{state}");
 }
 
@@ -118,7 +118,7 @@ fn control_a_host_that_ran_the_optimistic_trait_from_its_current_state_is_adopte
 fn edge_a_host_that_ran_the_optimistic_trait_from_a_state_the_browser_left_is_ignored() {
     let state = mounted_then_folded(json!({ "success": true, "emittedEvents": [],
         "states": { "List": "ready", "Machine": "describing" },
-        "transitions": [list_hop(), { "trait": "Machine", "from": "describing", "to": "describing", "event": "INIT", "effects": [] }] }));
+        "transitions": [list_hop(), { "trait": "Machine", "from": "describing", "to": "describing", "event": "INIT", "owner": "session", "crossing": false, "effects": [] }] }));
     assert!(state.contains("idle"), "{state}");
 }
 
@@ -126,7 +126,7 @@ fn host_paints_after_mount(machine_hop_from: Option<&str>) -> Vec<String> {
     let client = EmbeddedKernel::new(schema("optimistic"), "tab").unwrap();
     client.dispatch_mount(&[seed("List"), seed("Machine")], None, Value::Null).unwrap();
     let mut hops = vec![list_hop()];
-    hops.extend(machine_hop_from.map(|from| json!({ "trait": "Machine", "from": from, "to": "describing", "event": "INIT", "effects": [] })));
+    hops.extend(machine_hop_from.map(|from| json!({ "trait": "Machine", "from": from, "to": "describing", "event": "INIT", "owner": "session", "crossing": false, "effects": [] })));
     let response: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "emittedEvents": [],
         "states": { "List": "ready", "Machine": "describing" },
@@ -163,7 +163,7 @@ fn machine_paints_after_host_row(machine_hop_from: Option<&str>) -> Vec<String> 
     let client = EmbeddedKernel::new(schema("optimistic"), "tab").unwrap();
     client.dispatch_mount(&[seed("List"), seed("Machine")], None, Value::Null).unwrap();
     let mut hops = vec![list_hop()];
-    hops.extend(machine_hop_from.map(|from| json!({ "trait": "Machine", "from": from, "to": "idle", "event": "ADVANCE", "effects": [] })));
+    hops.extend(machine_hop_from.map(|from| json!({ "trait": "Machine", "from": from, "to": "idle", "event": "ADVANCE", "owner": "session", "crossing": false, "effects": [] })));
     let response: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "emittedEvents": [], "states": { "List": "ready", "Machine": "describing" }, "transitions": hops,
         "frames": { "from": 0, "to": 0, "ops": [["set", { "Machine": { "id": "singleton", "label": "" } }]] }
@@ -207,7 +207,7 @@ fn a_listener_the_host_could_not_run_on_its_held_copy_runs_on_the_client() {
 
 #[test]
 fn control_a_listener_the_host_ran_is_not_run_twice() {
-    let steps = machine_steps_after_host_moved(Some(json!({ "trait": "Machine", "from": "idle", "to": "idle", "event": "ADVANCE", "effects": [] })));
+    let steps = machine_steps_after_host_moved(Some(json!({ "trait": "Machine", "from": "idle", "to": "idle", "event": "ADVANCE", "owner": "session", "crossing": false, "effects": [] })));
     assert!(!steps.iter().any(|s| s.starts_with("Machine:")), "{steps:?}");
 }
 
@@ -243,10 +243,10 @@ fn revisit_schema() -> OrbitalSchema {
 }
 
 fn chart_answer(init_from: &str, loaded: bool) -> orbital_core_runtime::effects::response::EventResponse {
-    let mut hops = vec![json!({ "trait": "Chart", "from": init_from, "to": "loading", "event": "INIT", "effects": [] })];
+    let mut hops = vec![json!({ "trait": "Chart", "from": init_from, "to": "loading", "event": "INIT", "owner": "session", "crossing": false, "effects": [] })];
     let mut paints = vec![json!({ "traitName": "Chart", "event": "INIT", "fromState": init_from, "effect": ["render-ui", "main", { "type": "typography", "content": "skeleton" }] })];
     if loaded {
-        hops.push(json!({ "trait": "Chart", "from": "loading", "to": "chart", "event": "LOADED", "effects": [] }));
+        hops.push(json!({ "trait": "Chart", "from": "loading", "to": "chart", "event": "LOADED", "owner": "session", "crossing": false, "effects": [] }));
         paints.push(json!({ "traitName": "Chart", "event": "LOADED", "fromState": "loading", "effect": ["render-ui", "main", { "type": "typography", "content": "bars" }] }));
     }
     serde_json::from_value(json!({
@@ -338,9 +338,9 @@ fn runner_steps_after_a_push(runner_hop: bool, mounted: bool) -> Vec<String> {
     if mounted {
         client.dispatch_mount(&[seed("Planner"), seed("Runner")], None, Value::Null).unwrap();
     }
-    let mut hops = vec![json!({ "trait": "Planner", "from": "searching", "to": "searching", "event": "FOUND", "effects": [] })];
+    let mut hops = vec![json!({ "trait": "Planner", "from": "searching", "to": "searching", "event": "FOUND", "owner": "session", "crossing": false, "effects": [] })];
     if runner_hop {
-        hops.push(json!({ "trait": "Runner", "from": "idle", "to": "running", "event": "RUN", "effects": [] }));
+        hops.push(json!({ "trait": "Runner", "from": "idle", "to": "running", "event": "RUN", "owner": "session", "crossing": false, "effects": [] }));
     }
     let response: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "states": { "Planner": "searching", "Runner": if runner_hop { "running" } else { "idle" } }, "transitions": hops,
@@ -470,7 +470,7 @@ fn tool_steps_after_a_gap_in(resync: bool, loop_in_client: bool) -> Vec<String> 
     client.dispatch_mount(&[seed("Tool")], None, Value::Null).unwrap();
     let ahead: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "emittedEvents": [], "states": { "Tool": "waiting" },
-        "transitions": [{ "trait": "Tool", "from": "ready", "to": "waiting", "event": "ADD", "effects": [] }],
+        "transitions": [{ "trait": "Tool", "from": "ready", "to": "waiting", "event": "ADD", "owner": "session", "crossing": false, "effects": [] }],
         "frames": { "session": "tab-session", "from": 5, "to": 6, "ops": [["set", { "Tool": { "path": "terms.txt" } }]] }
     })).unwrap();
     let folded = client.apply_server_response(&ahead, &HashSet::new()).unwrap();
@@ -543,13 +543,13 @@ fn tool_steps_after_an_answer_carrying_the_emit(listed_event: &str) -> Vec<Strin
     client.dispatch_mount(&[seed("Tool")], None, Value::Null).unwrap();
     let pending: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "emittedEvents": [], "states": { "Tool": "waiting" },
-        "transitions": [{ "trait": "Tool", "from": "ready", "to": "waiting", "event": "ADD", "effects": [] }],
+        "transitions": [{ "trait": "Tool", "from": "ready", "to": "waiting", "event": "ADD", "owner": "session", "crossing": false, "effects": [] }],
         "frames": { "session": "tab-session", "from": 0, "to": 1, "ops": [["set", { "Tool": { "reqKey": "agent:c1", "path": "terms.txt" } }]] }
     })).unwrap();
     client.apply_server_response(&pending, &HashSet::new()).unwrap();
     let answer: orbital_core_runtime::effects::response::EventResponse = serde_json::from_value(json!({
         "success": true, "states": {},
-        "transitions": [{ "trait": "Tool", "from": "waiting", "to": "waiting", "event": listed_event, "effects": [] }],
+        "transitions": [{ "trait": "Tool", "from": "waiting", "to": "waiting", "event": listed_event, "owner": "session", "crossing": false, "effects": [] }],
         "emittedEvents": [{ "event": "TEXT", "payload": { "key": "agent:c1" }, "source": { "orbital": "Reader", "trait": "Reader", "dispatched": true } }]
     })).unwrap();
     let fold = client.apply_server_response(&answer, &HashSet::new()).unwrap();

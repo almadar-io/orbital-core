@@ -2118,7 +2118,7 @@ fn a_completion_that_stepped_a_browser_trait_is_a_dispatch_item_for_the_asking_t
     let outcomes = kernel.program_turn().dispatch("Viewer", None, "PONG", Value::Null).unwrap();
     let mut response = kernel.program_turn().response_for(&outcomes, "Viewer", "PONG");
     kernel.stamp_emitted_sources(&mut response);
-    response.stamp_hops(&outcomes);
+    kernel.stamp_hops(&mut response, &outcomes);
     let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: "singleton" };
     let item = kernel.host_dispatch_item(&ran, response.clone(), Some("tab-a")).expect("a browser runs Viewer");
     let frame = item.frame_value();

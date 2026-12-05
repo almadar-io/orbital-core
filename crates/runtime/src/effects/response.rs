@@ -608,6 +608,10 @@ pub struct TransitionHop {
     pub from: String,
     pub to: String,
     pub event: String,
+    /// The owner class the step ran on (`session`, `shared`, `row`), as `RuntimeKernel::outcome_owners` decides it.
+    pub owner: String,
+    /// Whether the step ran on another owner than its dispatch's first step (EXEC-CONC-10).
+    pub crossing: bool,
     /// The arm that fired, by its position among the state's arms for the event (declaration order).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired_arm: Option<usize>,
@@ -636,17 +640,14 @@ pub struct HopObservation {
 }
 
 impl TransitionHop {
-    /// The executed hops among `outcomes`, in order, each with its effects.
-    pub fn of_outcomes(outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Vec<Self> {
-        Self::of_outcomes_with(outcomes, true)
-    }
-
-    /// [`Self::of_outcomes`], each hop carrying its effects only `with_effects` (P-049).
-    pub fn of_outcomes_with(outcomes: &[(String, crate::process_result::ProcessEventResult)], with_effects: bool) -> Vec<Self> {
+    /// The executed hops among `outcomes`, in order, each with its owner from `owners` (one per outcome, decided over
+    /// them all: `RuntimeKernel::hops_of`) and its effects only `with_effects` (P-049).
+    pub fn of_outcomes_owned(outcomes: &[(String, crate::process_result::ProcessEventResult)], owners: &[(&'static str, bool)], with_effects: bool) -> Vec<Self> {
         outcomes
             .iter()
-            .filter(|(_, result)| result.executed)
-            .filter_map(|(trait_name, result)| {
+            .zip(owners)
+            .filter(|((_, result), _)| result.executed)
+            .filter_map(|((trait_name, result), (owner, crossing))| {
                 let event = result.event.clone()?;
                 let guard_result = result
                     .fired_arm
@@ -657,6 +658,8 @@ impl TransitionHop {
                     from: result.previous_state.clone(),
                     to: result.new_state.clone(),
                     event,
+                    owner: owner.to_string(),
+                    crossing: *crossing,
                     fired_arm: result.fired_arm,
                     guard_result,
                     effects: if with_effects { result.effect_runs.iter().map(HopEffect::of_run).collect() } else { Vec::new() },
@@ -799,13 +802,6 @@ impl EventResponse {
             }]),
             ..Default::default()
         }
-    }
-
-    /// The steps the host ran, on a response a tab folds: a tab adopts a client-run trait's state only from a step the
-    /// host ran from the state it holds (EXEC-DIST-4).
-    pub fn stamp_hops(&mut self, outcomes: &[(String, crate::process_result::ProcessEventResult)]) {
-        let hops = TransitionHop::of_outcomes(outcomes);
-        self.transitions = (!hops.is_empty()).then_some(hops);
     }
 
     /// A client-facing request naming an inbound hook's event: only `/api/hooks/<name>` delivers it.

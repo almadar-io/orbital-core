@@ -20,6 +20,14 @@ pub enum OwnerClass {
     Row,
 }
 
+/// One outcome's owner: its class, its id, and whether it crossed from its run's first owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeOwner {
+    pub class: &'static str,
+    pub id: String,
+    pub crossing: bool,
+}
+
 impl OwnerClass {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -96,27 +104,57 @@ impl RuntimeKernel {
     }
 
     /// Each outcome's `(owner class, crossing)` in one dispatch's outcomes (EXEC-CONC-10), as both kernels report them:
-    /// a session's traits are one owner, a row of a keyed trait is its own, any other trait is its own; a step crosses
-    /// when its owner is not the one the dispatch's first step ran on.
+    /// [`Self::outcome_owners_in`] for one run in no named session.
     pub fn outcome_owners(&self, outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Vec<(&'static str, bool)> {
-        let owner = |trait_name: &str, result: &crate::process_result::ProcessEventResult| {
-            let class = self.owner_class(trait_name);
-            let row = crate::process_result::public_entity_id(&result.entity_id);
-            let id = match class {
-                OwnerClass::Session => "session".to_string(),
-                OwnerClass::Row if !row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
-                _ => trait_name.to_string(),
-            };
-            (class.as_str(), id)
-        };
-        let first = outcomes.first().map(|(trait_name, result)| owner(trait_name, result).1);
-        outcomes
+        self.outcome_owners_in(outcomes, None, &[0]).into_iter().map(|owner| (owner.class, owner.crossing)).collect()
+    }
+
+    /// Each outcome's owner (EXEC-CONC-10), the one rule every answer and hop reports: a session's traits are one owner
+    /// (`session:<id>` when the session it stepped in is named in `sessions`, else `session`), a row of a keyed trait is
+    /// its own (`<trait>#<row>`), any other trait is its own. The outcomes are runs beginning at `starts` (a tick pass
+    /// fires each tick as a run of its own, G-ORBITAL-CORE-265); a step crosses when its owner is not its run's first.
+    pub fn outcome_owners_in(
+        &self,
+        outcomes: &[(String, crate::process_result::ProcessEventResult)],
+        sessions: Option<&[Option<std::sync::Arc<str>>]>,
+        starts: &[usize],
+    ) -> Vec<OutcomeOwner> {
+        let ids: Vec<(&'static str, String)> = outcomes
             .iter()
-            .map(|(trait_name, result)| {
-                let (class, id) = owner(trait_name, result);
-                (class, first.as_ref().is_some_and(|first| *first != id))
+            .enumerate()
+            .map(|(at, (trait_name, result))| {
+                let class = self.owner_class(trait_name);
+                let row = crate::process_result::public_entity_id(&result.entity_id);
+                let id = match class {
+                    OwnerClass::Session => match sessions.and_then(|sessions| sessions.get(at)).and_then(Option::as_ref) {
+                        Some(session) => format!("session:{session}"),
+                        None => "session".to_string(),
+                    },
+                    OwnerClass::Row if !row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
+                    _ => trait_name.to_string(),
+                };
+                (class.as_str(), id)
+            })
+            .collect();
+        ids.iter()
+            .enumerate()
+            .map(|(at, (class, id))| {
+                let start = starts.iter().rev().find(|start| **start <= at).copied().unwrap_or(0);
+                OutcomeOwner { class, id: id.clone(), crossing: ids.get(start).is_some_and(|(_, first)| first != id) }
             })
             .collect()
+    }
+
+    /// The hops of `outcomes`, each with its owner (P-058 W19b-4): the owners are decided over every outcome, then the
+    /// executed steps kept.
+    pub fn hops_of(&self, outcomes: &[(String, crate::process_result::ProcessEventResult)], with_effects: bool) -> Vec<crate::effects::response::TransitionHop> {
+        crate::effects::response::TransitionHop::of_outcomes_owned(outcomes, &self.outcome_owners(outcomes), with_effects)
+    }
+
+    /// Stamp `response` with the hops of `outcomes` the host ran ([`Self::hops_of`]).
+    pub fn stamp_hops(&self, response: &mut crate::effects::response::EventResponse, outcomes: &[(String, crate::process_result::ProcessEventResult)]) {
+        let hops = self.hops_of(outcomes, true);
+        response.transitions = (!hops.is_empty()).then_some(hops);
     }
 }
 

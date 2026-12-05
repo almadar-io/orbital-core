@@ -25,7 +25,7 @@ pub use server::os_glob_matches;
 
 use crate::config::KernelConfig;
 use crate::effects::response::{EventRequest, EventResponse};
-use crate::effects::response::{MountSeed, TransitionHop};
+use crate::effects::response::MountSeed;
 use crate::effects::FrameOp;
 use orbital_core_base::bus_event::EmittedEvent;
 use crate::entity_source::EntitySource;
@@ -370,7 +370,7 @@ impl EmbeddedKernel {
         let mut already_delivered: Vec<(String, String)> =
             already_delivered_from(&dispatch).into_iter().collect();
         already_delivered.sort();
-        let hops = TransitionHop::of_outcomes_with(&dispatch.outcomes, self.kernel.hop_effects());
+        let hops = self.kernel.hops_of(&dispatch.outcomes, self.kernel.hop_effects());
         dispatch.response.transitions = (!hops.is_empty()).then_some(hops);
         let stateful_leg = dispatch
             .stateful_leg
@@ -1043,7 +1043,7 @@ impl EmbeddedKernel {
     ) -> Result<AppliedWire, String> {
         let turn = self.kernel.program_turn();
         merged.fold_rerenders(&turn.rerender_stale());
-        let hops = TransitionHop::of_outcomes_with(&outcomes, self.kernel.hop_effects());
+        let hops = self.kernel.hops_of(&outcomes, self.kernel.hop_effects());
         merged.transitions = (!hops.is_empty()).then_some(hops);
         let server_legs = turn
             .fold_follow_on_legs(&outcomes, Some(&self.client_id), pushed, host_left)

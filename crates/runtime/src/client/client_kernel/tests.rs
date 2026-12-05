@@ -2296,8 +2296,8 @@ fn painted_after_host_answer(machine_from: &str) -> Vec<String> {
         "success": true, "emittedEvents": [],
         "states": { "List": "ready", "Machine": "describing" },
         "transitions": [
-            { "trait": "List", "from": "loading", "to": "ready", "event": "LOADED", "effects": [] },
-            { "trait": "Machine", "from": machine_from, "to": "describing", "event": "INIT", "effects": [] }],
+            { "trait": "List", "from": "loading", "to": "ready", "event": "LOADED", "owner": "session", "crossing": false, "effects": [] },
+            { "trait": "Machine", "from": machine_from, "to": "describing", "event": "INIT", "owner": "session", "crossing": false, "effects": [] }],
         "clientEffectsByTrait": [
             { "traitName": "Machine", "effect": ["render-ui", "main", { "type": "typography", "content": "loading" }] },
             { "traitName": "List", "effect": ["render-ui", "main", { "type": "typography", "content": "rows" }] }]
