@@ -155,6 +155,10 @@ pub(crate) enum OwnerMessage {
     /// One tick pass of an unwatched hosted guest, a message of the program's own mailbox; its guest's last pass still
     /// queued or running coalesces the next.
     GuestTickPass { handle: String, host: Arc<dyn super::guest_hosting::GuestHost> },
+    /// A host's raw run (a start, or the resume of a run parked without holding its process) waiting for its process to
+    /// be free (EXEC-CONC-2): it runs as the process's message, and a run it starts takes its process's hold as a host's
+    /// raw start does (P-058 W19b-3, one queue).
+    HostRun(Box<dyn FnOnce() + Send>),
 }
 
 /// One delivery an owner sent another along a crossing edge (EXEC-CONC-11): the popped delivery, and what its sender steps
@@ -599,6 +603,7 @@ impl OwnerMessage {
             },
             OwnerMessage::Pass(pass) => keyed("pass", pass.call.key()),
             OwnerMessage::GuestTickPass { handle, .. } => keyed("guest-tick-pass", handle),
+            OwnerMessage::HostRun(_) => super::process::RecordedEntry::of(id.spelled(), "host-run"),
         }
     }
 
@@ -614,7 +619,7 @@ impl OwnerMessage {
             OwnerMessage::Deliver(sent) => sent.context.session(),
             OwnerMessage::Continue(turn) if !turn.completion => turn.continuation.run.session(),
             OwnerMessage::Dispatch(message) => message.thread.context.session(),
-            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } => None,
+            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } | OwnerMessage::HostRun(_) => None,
         }
     }
 }
@@ -1175,6 +1180,30 @@ struct HeldInstance {
     waits_on: Option<String>,
 }
 
+thread_local! {
+    static HOST_RUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread runs a [`OwnerMessage::HostRun`]: a run it starts takes its process's hold as a host's raw start does.
+struct HostRunMessage;
+
+impl HostRunMessage {
+    fn enter() -> Self {
+        HOST_RUN.with(|depth| depth.set(depth.get() + 1));
+        HostRunMessage
+    }
+
+    fn running() -> bool {
+        HOST_RUN.with(|depth| depth.get() > 0)
+    }
+}
+
+impl Drop for HostRunMessage {
+    fn drop(&mut self) {
+        HOST_RUN.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 /// The process whose message this thread runs waits on a host's synchronous answer until the guard drops.
 pub(crate) struct HostAnswering {
     pool: Arc<OwnerPool>,
@@ -1368,7 +1397,7 @@ impl OwnerPool {
                 Some((trait_name, at)) => row(trait_name, at),
                 None => row("", &dispatch.viewer),
             },
-            OwnerMessage::DueTick { .. } | OwnerMessage::Continue(_) | OwnerMessage::GuestTickPass { .. } => ProcessId::Program,
+            OwnerMessage::DueTick { .. } | OwnerMessage::Continue(_) | OwnerMessage::GuestTickPass { .. } | OwnerMessage::HostRun(_) => ProcessId::Program,
         }
     }
 
@@ -1919,6 +1948,9 @@ impl OwnerPool {
             // dispatch's rest (EXEC-DIST-9).
             (OwnerMessage::EndSession { .. }, _) => !hold,
             (OwnerMessage::Dispatch(_), _) => !hold,
+            // Host work waiting for its process runs after an end of its session already sent, which a mount it carries
+            // then revives (EXEC-DIST-9).
+            (OwnerMessage::HostRun(_), _) => !hold && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
             _ => true,
         });
         let proc = procs.map.get_mut(id)?;
@@ -2163,6 +2195,11 @@ impl OwnerPool {
                 run_guest_tick_pass(&handle, &host);
                 return;
             }
+            OwnerMessage::HostRun(work) => {
+                let _host = HostRunMessage::enter();
+                work();
+                return;
+            }
             // A due tick runs as the pass ran it, not detached and not in place, in bounded turns that park on a call it
             // must wait for (P-058 L4).
             OwnerMessage::DueTick { trait_name, tick, waiter } => {
@@ -2252,7 +2289,7 @@ impl OwnerPool {
                     let started = entered.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
                 }
-                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } => return,
+                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::GuestTickPass { .. } | OwnerMessage::HostRun(_) => return,
                 OwnerMessage::EndSession { session, ended } => {
                     if !kernel.end_session_now(&session) {
                         kernel.send_end_session_with(&session, ended);
@@ -3109,7 +3146,7 @@ impl crate::kernel::Turn<'_> {
     /// mailbox runs nothing else meanwhile (EXEC-CONC-1, a process runs one message at a time). A mailbox turn and a nested
     /// run take none.
     pub(crate) fn hold_host_run(&self, trait_name: &str, entity_id: Option<&str>) -> Result<Option<SessionCallTurn>, KernelError> {
-        if current_turn().is_some() || self.inside_unit() || self.nested_here() {
+        if (current_turn().is_some() && !HostRunMessage::running()) || self.inside_unit() || self.nested_here() {
             return Ok(None);
         }
         let pool = self.owner_pool();
@@ -4659,6 +4696,32 @@ impl RuntimeKernel {
     /// The process this thread acts as on this kernel, innermost (P-058 W16): a mailbox turn's, or an in-place entry's.
     pub(crate) fn acting(&self) -> Option<ProcessId> {
         super::run_scratch::acting_on(self.id)
+    }
+
+    /// Whether a host's raw run for `session`'s process (the program's for `None`) must wait: a host run holds the process,
+    /// or earlier host work waits in its mailbox (EXEC-CONC-2).
+    pub fn host_run_waits(&self, session: Option<&str>) -> bool {
+        let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
+        self.owner_pool().procs.lock().map.get(&process).is_some_and(|proc| proc.held > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun(_))))
+    }
+
+    /// Post `work`, a host's raw run for `session`'s process, to its mailbox: it runs once no host run holds the process,
+    /// a resume ahead of the starts waiting there (EXEC-CONC-2).
+    pub fn post_host_run(&self, session: Option<&str>, resume: bool, work: Box<dyn FnOnce() + Send>) {
+        let pool = self.owner_pool();
+        let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
+        let start = pool.deposit(&process, OwnerMessage::HostRun(work), if resume { Deposit::Front } else { Deposit::PastBound }).unwrap_or(false);
+        if start {
+            pool.start(process);
+        }
+    }
+
+    /// Run the host work that is runnable now on this thread, when no scheduler thread serves this kernel's mailboxes.
+    pub fn settle_host_work(&self) {
+        let pool = self.owner_pool();
+        if !pool.threads() {
+            let _ = pool.with_here_queue(|queue| queue.settle());
+        }
     }
 
     /// The scheduler place of the process this thread acts as; `None` for the program's, or for none.

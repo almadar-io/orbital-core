@@ -695,7 +695,8 @@ fn g_cross_686_a_mount_queued_before_its_session_ended_revives_it_when_it_starts
     };
     server.kernel().free_session("tab-a");
     assert!(server.resume(flight, answered(requests)).is_err(), "the dropped dispatch's late answer was not refused");
-    assert!(!server.kernel().trait_mounted("Editor"), "control: the end, queued behind the parked dispatch's hold, ran once the server dropped it and released tab-a's mounts");
+    // The end ran first and the queued mount after it, both in the kernel once the hold was dropped (P-058 W19b-3): the
+    // mount finds the name the end cleared ("fresh", not "app").
     let (ran, mounted) = server.next().expect("tab-a's queued mount");
     assert_eq!(ran, ticket);
     assert_eq!(mounted_name(&done(mounted.expect("the queued mount revives its ended session"))), json!("fresh"));

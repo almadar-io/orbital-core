@@ -68,20 +68,6 @@ impl<T> RunQueue<T> {
         self.entries.remove(at)
     }
 
-    /// The entry [`pick`] names among those `eligible` admits, taken out.
-    pub(crate) fn take_where(&mut self, eligible: impl Fn(&T) -> bool) -> Option<Queued<T>> {
-        let free: Vec<usize> = (0..self.entries.len()).filter(|at| eligible(&self.entries[*at].item)).collect();
-        let at = pick(free.iter().map(|at| self.entries[*at].key()))?;
-        self.entries.remove(free[at])
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.entries.iter().map(|entry| &entry.item)
-    }
-
-    pub(crate) fn retain(&mut self, keep: impl Fn(&T) -> bool) {
-        self.entries.retain(|entry| keep(&entry.item));
-    }
 }
 
 /// The queue among `queues` whose best entry [`pick`] takes first, by the same rule across queues as within one.
@@ -120,14 +106,5 @@ mod tests {
         b.push(Queued::new("call", 0));
         assert_eq!(pick_across([(0, &a), (1, &b)]), Some(1));
         assert_eq!(b.take().map(|entry| entry.item), Some("call"));
-    }
-
-    #[test]
-    fn take_where_skips_what_is_not_eligible() {
-        let mut queue = RunQueue::default();
-        queue.push(Queued::new("held", 0));
-        queue.push(Queued::new("free", 1));
-        assert_eq!(queue.take_where(|item| *item != "held").map(|entry| entry.item), Some("free"));
-        assert_eq!(queue.len(), 1);
     }
 }

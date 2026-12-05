@@ -5,7 +5,6 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::kernel::scheduler::pick::{Queued, RunQueue as PickQueue};
 use super::wire::{AskerWire, CallSiteWire, FiredTick, Settled, Wake, IoReplyWire, NextWire, PendingRequestWire, ResolveProgressWire, ServerProgressWire};
 use crate::effects::response::RunTick;
 use crate::effects::executor::{ServiceHandler, SubstrateHandler};
@@ -16,7 +15,7 @@ use orbital_core_base::row_set::RowSetRef;
 use crate::config::KernelConfig;
 use crate::tick_clock::Calendar;
 use crate::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
-use crate::kernel::{EntryError, KernelError, LiveStream, RequestSession, RuntimeKernel, SessionStream};
+use crate::kernel::{EntryError, KernelError, LiveStream, RuntimeKernel, SessionStream};
 use crate::entity_source::EntitySource;
 use crate::effects::response::{EventRequest, EventResponse};
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -95,82 +94,198 @@ struct Flight {
     tick: Option<String>,
 }
 
-/// Work that arrived while a dispatch parked on a host ask held its process, waiting its turn: a new request, or the
-/// answers of a dispatch parked without holding it (a keyed ask), whose resumption is a message to its process like any
-/// other.
-enum Waiting {
-    Start { orbital: String, request: Box<EventRequest>, caller: RequestCaller, held: RequestSession },
-    Resume { flight: u64, replies: Vec<IoReply>, process: Option<String> },
-}
-
-impl Waiting {
-    /// The process the work is for: its session, `None` for the program's.
-    fn process(&self) -> Option<&str> {
-        match self {
-            Waiting::Start { request, .. } => request.client_id.as_deref(),
-            Waiting::Resume { process, .. } => process.as_deref(),
-        }
-    }
-
-    /// The pick rank: the rest of a dispatch parked on a host answer runs before a request that has not started.
-    fn rank(&self) -> u8 {
-        match self {
-            Waiting::Resume { .. } => 0,
-            Waiting::Start { .. } => 1,
-        }
-    }
-}
-
-/// The work that cannot run yet, as processes ready to run, each under the ticket it answers with.
-#[derive(Default)]
-struct RunQueue {
-    ready: PickQueue<(u64, Waiting)>,
-}
-
-impl RunQueue {
-    fn push(&mut self, ticket: u64, work: Waiting) {
-        let rank = work.rank();
-        self.ready.push(Queued::new((ticket, work), rank));
-    }
-
-    /// Whether work for `process` waits: later work for it queues behind it.
-    fn waits_for(&self, process: Option<&str>) -> bool {
-        self.ready.iter().any(|(_, work)| work.process() == process)
-    }
-
-    /// The next to run by the one pick rule: the lowest rank, then the earliest arrival, among the work whose process is
-    /// not `held`.
-    fn take_next(&mut self, held: impl Fn(Option<&str>) -> bool) -> Option<(u64, Waiting)> {
-        self.ready.take_where(|(_, work)| !held(work.process())).map(|entry| entry.item)
-    }
-
-    fn retain(&mut self, keep: impl Fn(&Waiting) -> bool) {
-        self.ready.retain(|(_, work)| keep(work));
-    }
-}
-
 /// A server-role kernel and the dispatches it has in flight.
 pub struct EmbeddedServer {
-    kernel: Arc<RuntimeKernel>,
+    core: Core,
     /// The coalesced relay of tick-stamped dispatches to the other clients.
     tick_relay: Mutex<super::tick_relay::TickRelay>,
-    flights: Mutex<HashMap<u64, Flight>>,
-    /// The parked dispatches dropped because their session ended, by flight, with that session: the host's late answer to
-    /// one is refused as `SESSION_ENDED` (EXEC-CONC-9a).
-    ended_flights: Mutex<HashMap<u64, String>>,
     /// The live streams the host reported open, by the id it closes them with: while one is open its session lives.
     streams: Mutex<HashMap<u64, SessionStream>>,
     /// The client live streams the host opened, by the id it reads and closes them with.
     live_streams: Mutex<HashMap<u64, LiveStream>>,
-    /// The run queue: what waits for its process. The kernel, not the host, picks what runs next (a resume before a later start).
-    queued: Mutex<RunQueue>,
+}
+
+/// What running a request needs, shared with the host work a process's mailbox runs for this server (P-058 W19b-3).
+#[derive(Clone)]
+pub struct Core {
+    kernel: Arc<RuntimeKernel>,
+    flights: Arc<Mutex<HashMap<u64, Flight>>>,
+    /// The parked dispatches dropped because their session ended, by flight, with that session: the host's late answer to
+    /// one is refused as `SESSION_ENDED` (EXEC-CONC-9a).
+    ended_flights: Arc<Mutex<HashMap<u64, String>>>,
     /// Row-set resolves waiting on the host; they share `next_flight`'s ids with the dispatches.
-    resolves: Mutex<HashMap<u64, ResolveContinuation>>,
-    next_flight: Mutex<u64>,
-    dispatch_stream: Mutex<Vec<crate::effects::live_push::StreamItem>>,
+    resolves: Arc<Mutex<HashMap<u64, ResolveContinuation>>>,
+    next_flight: Arc<Mutex<u64>>,
+    dispatch_stream: Arc<Mutex<Vec<crate::effects::live_push::StreamItem>>>,
     /// The `gpu/` asks, answers and completion payloads the server holds for a host that installed a GPU answerer in
-    /// it ([`Self::hold_gpu`]): their bytes never cross the host boundary.
-    held: Mutex<HeldGpu>,
+    /// it ([`EmbeddedServer::hold_gpu`]): their bytes never cross the host boundary.
+    held: Arc<Mutex<HeldGpu>>,
+    /// The answers of host work that waited for its process (a start or a resume answered `Queued`), by its ticket, in the
+    /// order its process's mailbox ran it; the host takes them with [`EmbeddedServer::next`] when told by its wake.
+    ready: Arc<Mutex<std::collections::VecDeque<(u64, Result<ServerProgress, ServerRefusal>)>>>,
+    /// Told each time an answer is ready (a host installs it): the host never polls for one.
+    on_ready: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl std::ops::Deref for EmbeddedServer {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.core
+    }
+}
+
+impl Core {
+    fn of(kernel: Arc<RuntimeKernel>) -> Self {
+        Self {
+            kernel,
+            flights: Arc::default(),
+            ended_flights: Arc::default(),
+            resolves: Arc::default(),
+            next_flight: Arc::default(),
+            dispatch_stream: Arc::default(),
+            held: Arc::default(),
+            ready: Arc::default(),
+            on_ready: Arc::default(),
+        }
+    }
+
+    /// Hold `answer`, the answer of the host work `ticket` names, for the host, and tell it.
+    fn answer_ready(&self, ticket: u64, answer: Result<ServerProgress, ServerRefusal>) {
+        self.ready.lock().push_back((ticket, answer));
+        let told = self.on_ready.lock().clone();
+        if let Some(told) = told {
+            told();
+        }
+    }
+
+    /// Open `request` through the kernel's one request lifecycle and run its plan; the answer is the kernel's, from
+    /// [`RuntimeKernel::finish_request`]. A tick firing (`runTick`) is the one request the plan has no case for.
+    fn start_now(&self, orbital: &str, request: EventRequest, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
+        let turn = self.kernel.host_turn(request.client_id.as_deref());
+        self.dispatch_stream.lock().clear();
+        let run = match turn.open_request(orbital, &request, caller).map_err(Core::refused)? {
+            Opened::Answered(answer) => return Ok(ServerProgress::Done(answer)),
+            Opened::Run(run) => run,
+        };
+        let turn_a = self.kernel.host_turn(run.runs_in());
+        let _locale = turn_a.enter_locale(request.locale.as_deref()).map_err(|e| e.to_string())?;
+        if let Some(tick) = request.run_tick.as_ref() {
+            return self.start_tick(tick, run);
+        }
+        let entity_id = Some(run.entity_id.as_str());
+        let event = request.event.as_str();
+        let payload = run.payload.clone();
+        let progress = match &run.plan {
+            RequestPlan::Input { trait_name } => turn_a.start_dispatch(trait_name, entity_id, event, payload, None, None),
+            RequestPlan::Targeted { trait_name, delivery, log } => {
+                turn_a.start_dispatch(trait_name, entity_id, event, payload, delivery.as_ref(), log.as_ref())
+            }
+            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => {
+                turn_a.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload)
+            }
+            RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => Ok(Progress::Done(Vec::new())),
+            RequestPlan::Mount { unseeded, .. } => {
+                turn_a.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload)
+            }
+            RequestPlan::Discover { handlers, .. } if handlers.is_empty() => Ok(Progress::Done(Vec::new())),
+            RequestPlan::Discover { handlers, .. } => {
+                turn_a.start_dispatch_each(handlers, entity_id, event, payload, request.delivery.as_ref(), request.dispatch_log.as_ref())
+            }
+        }
+        .map_err(dispatch_error)?;
+        self.settle(progress, run, None)
+    }
+
+    fn start_tick(&self, tick: &RunTick, run: Box<RequestRun>) -> Result<ServerProgress, ServerRefusal> {
+        let turn = self.kernel.host_turn(run.runs_in());
+        let event = run.request.event.as_str();
+        if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() {
+            return Ok(ServerProgress::Done(EventResponse::from_discovery(&[], &[], event, HashMap::new())));
+        }
+        if !self.kernel.tick_runs(&tick.trait_name, &tick.tick) {
+            return Ok(ServerProgress::Done(EventResponse::success("")));
+        }
+        let progress = turn
+            .start_dispatch_tick(&tick.trait_name, run.request.entity_id.as_deref(), &tick.tick)
+            .map_err(dispatch_error)?;
+        self.settle(progress, run, Some(tick.trait_name.clone()))
+    }
+
+    fn resume_now(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
+        let Flight { mut continuation, run, tick } = self
+            .flights
+            .lock()
+            .remove(&flight)
+            .ok_or_else(|| self.missing_flight(flight))?;
+        let replies = self.kernel.answer_callee(&mut continuation, replies).unwrap_or_default();
+        let progress = self
+            .kernel
+            .resume(continuation, replies)
+            .map_err(dispatch_error)?;
+        self.settle(progress, run, tick)
+    }
+
+    fn settle(&self, progress: Progress<DispatchOutcomes>, run: Box<RequestRun>, tick: Option<String>) -> Result<ServerProgress, ServerRefusal> {
+        let turn = self.kernel.host_turn(run.runs_in());
+        match progress {
+            Progress::Done(outcomes) => {
+                let response = match &tick {
+                    Some(trait_name) => self.finish_tick(&run, trait_name, &outcomes),
+                    None => turn.finish_request(&run, &outcomes),
+                };
+                let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
+                self.kernel.redact_stream_items(&mut stream);
+                *self.dispatch_stream.lock() = stream;
+                Ok(ServerProgress::Done(response))
+            }
+            Progress::Await {
+                continuation,
+                requests,
+            } => {
+                let flight = self.next_id();
+                self.flights.lock().insert(
+                    flight,
+                    Flight { continuation, run, tick },
+                );
+                Ok(ServerProgress::Await { flight, requests })
+            }
+        }
+    }
+
+    fn next_id(&self) -> u64 {
+        let mut next = self.next_flight.lock();
+        let id = *next;
+        *next += 1;
+        id
+    }
+
+    /// The refusal for an answer to `flight`, which no dispatch waits as: `SESSION_ENDED` when its session's end dropped it.
+    fn missing_flight(&self, flight: u64) -> ServerRefusal {
+        match self.ended_flights.lock().remove(&flight) {
+            Some(session) => ServerRefusal::of(
+                orbital_core_base::failure::SessionRefusal::Ended.refusal(),
+                format!("session {session} ended while its dispatch (flight {flight}) was parked: mount again with the frames the client holds"),
+            ),
+            None => ServerRefusal::of(Refusal::RESUME_REFUSED, format!("no dispatch is waiting as flight {flight}")),
+        }
+    }
+
+    /// A tick firing's answer: the plan has no case for it, so its response is the tick's own (it never reports a
+    /// rejected seed) under the same seal, echo, hops and stamp as a request's.
+    fn finish_tick(&self, run: &RequestRun, trait_name: &str, outcomes: &DispatchOutcomes) -> EventResponse {
+        let turn = self.kernel.host_turn(run.runs_in());
+        let entity_id = run.request.entity_id.as_deref();
+        let mut response = EventResponse::from_process_results(outcomes, "", &run.request.event);
+        turn.seal_outcomes(&mut response, outcomes, entity_id, false);
+        turn.echo_held_states(&mut response, trait_name, entity_id);
+        response.stamp_hops(outcomes);
+        self.kernel.stamp_emitted_sources(&mut response);
+        response
+    }
+
+    fn refused(failure: RequestFailure) -> ServerRefusal {
+        ServerRefusal::from(failure)
+    }
 }
 
 /// A `gpu/` ask the server holds for the host's installed answerer, as the kernel asked it.
@@ -299,17 +414,10 @@ impl EmbeddedServer {
             .register_schema(schema)
             .map_err(EntryError::Register)?;
         Ok(Self {
-            kernel,
+            core: Core::of(kernel),
             tick_relay: Mutex::new(Default::default()),
-            flights: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
-            queued: Mutex::new(RunQueue::default()),
-            resolves: Mutex::new(HashMap::new()),
-            ended_flights: Mutex::new(HashMap::new()),
-            next_flight: Mutex::new(0),
-            dispatch_stream: Mutex::new(Vec::new()),
-            held: Mutex::new(HeldGpu::default()),
         })
     }
 
@@ -320,17 +428,10 @@ impl EmbeddedServer {
         let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?;
         kernel.answer_calls_by_host();
         Ok(Self {
-            kernel,
+            core: Core::of(kernel),
             tick_relay: Mutex::new(Default::default()),
-            flights: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
-            queued: Mutex::new(RunQueue::default()),
-            resolves: Mutex::new(HashMap::new()),
-            ended_flights: Mutex::new(HashMap::new()),
-            next_flight: Mutex::new(0),
-            dispatch_stream: Mutex::new(Vec::new()),
-            held: Mutex::new(HeldGpu::default()),
         })
     }
 
@@ -346,17 +447,10 @@ impl EmbeddedServer {
             .map_err(EntryError::ForkProgram)?;
         kernel.answer_calls_by_host();
         Ok(Self {
-            kernel,
+            core: Core::of(kernel),
             tick_relay: Mutex::new(Default::default()),
-            flights: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
-            queued: Mutex::new(RunQueue::default()),
-            resolves: Mutex::new(HashMap::new()),
-            ended_flights: Mutex::new(HashMap::new()),
-            next_flight: Mutex::new(0),
-            dispatch_stream: Mutex::new(Vec::new()),
-            held: Mutex::new(HeldGpu::default()),
         })
     }
 
@@ -550,9 +644,10 @@ impl EmbeddedServer {
 
     /// Forget a dispatch the host gave up on.
     pub fn abandon(&self, flight: u64) -> bool {
-        self.queued.lock().retain(|work| !matches!(work, Waiting::Resume { flight: waiting, .. } if *waiting == flight));
         let ended = self.ended_flights.lock().remove(&flight).is_some();
-        self.flights.lock().remove(&flight).is_some() || self.resolves.lock().remove(&flight).is_some() || ended
+        let dropped = self.flights.lock().remove(&flight).is_some() || self.resolves.lock().remove(&flight).is_some() || ended;
+        self.kernel.settle_host_work();
+        dropped
     }
 
     /// Drop every parked dispatch whose session ended while it waited, with the process hold it kept (EXEC-DIST-9,
@@ -576,25 +671,10 @@ impl EmbeddedServer {
         }
         drop(ended);
         let sessions: Vec<String> = dropped.iter().filter_map(|(_, flight)| flight.run.session().map(str::to_string)).collect();
-        drop(dropped);
         for session in sessions {
             self.kernel.run_session_end(&session);
         }
-    }
-
-    /// The refusal for an answer to `flight`, which no dispatch waits as: `SESSION_ENDED` when its session's end dropped it.
-    fn missing_flight(&self, flight: u64) -> ServerRefusal {
-        match self.ended_flights.lock().remove(&flight) {
-            Some(session) => ServerRefusal::of(
-                orbital_core_base::failure::SessionRefusal::Ended.refusal(),
-                format!("session {session} ended while its dispatch (flight {flight}) was parked: mount again with the frames the client holds"),
-            ),
-            None => ServerRefusal::of(Refusal::RESUME_REFUSED, format!("no dispatch is waiting as flight {flight}")),
-        }
-    }
-
-    fn refused(failure: RequestFailure) -> ServerRefusal {
-        ServerRefusal::from(failure)
+        drop(dropped);
     }
 
     /// `reference` resolved for the session `client_id` names (the program session with none) against the
@@ -607,7 +687,7 @@ impl EmbeddedServer {
         client_id: Option<&str>,
     ) -> Result<ServerResolve, ServerRefusal> {
         let turn = self.kernel.host_turn(client_id);
-        let _admitted = turn.admit_or_refuse(client_id, false, false).map_err(Self::refused)?;
+        let _admitted = turn.admit_or_refuse(client_id, false, false).map_err(Core::refused)?;
         let progress = turn
             .start_resolve_rows(reference, client_id)
             .map_err(dispatch_error)?;
@@ -709,15 +789,21 @@ impl EmbeddedServer {
                 return Err(ServerRefusal::of(Refusal::DISPATCH_NO_REPLY, format!("a dispatch made while answering dispatch #{asker}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)")));
             }
         }
-        let mut queued = self.queued.lock();
-        if self.process_held(process.as_deref()) || queued.waits_for(process.as_deref()) {
-            let held = turn.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Self::refused)?;
+        if self.kernel.host_run_waits(process.as_deref()) {
+            let held = turn.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Core::refused)?;
             let ticket = self.next_id();
-            queued.push(ticket, Waiting::Start { orbital: orbital.to_string(), request: Box::new(request), caller, held });
+            let (core, orbital) = (self.core.clone(), orbital.to_string());
+            self.kernel.post_host_run(process.as_deref(), false, Box::new(move || {
+                let started = core.start_now(&orbital, request, caller);
+                drop(held);
+                core.answer_ready(ticket, started);
+            }));
+            self.kernel.settle_host_work();
             return Ok(ServerProgress::Queued { ticket });
         }
-        drop(queued);
-        self.start_now(orbital, request, caller)
+        let started = self.start_now(orbital, request, caller);
+        self.kernel.settle_host_work();
+        started
     }
 
     /// The requests a host start on `side` runs (EXEC-ENDPOINT-3): the kernel's boot mounts, one mount batch per owning
@@ -774,20 +860,19 @@ impl EmbeddedServer {
         to_js_readable_json(&made)
     }
 
-    /// The next queued work (a resume before a later start, else the oldest) whose process no dispatch holds now, with the
-    /// ticket it was queued under; `None` while every process that has work waiting is held or nothing waits. The host
-    /// calls it after each dispatch ends until it is `None`.
+    /// The answer of the next work that waited for its process (answered `Queued` under its ticket), in the order its
+    /// process's mailbox ran it; `None` while none is ready. The kernel runs the work, a resume before a later start, once
+    /// its process is free; the host only takes answers, when [`Self::on_ready`] tells it.
     pub fn next(&self) -> Option<(u64, Result<ServerProgress, ServerRefusal>)> {
         self.drop_ended_flights();
-        let (ticket, work) = self.queued.lock().take_next(|process| self.process_held(process))?;
-        Some((ticket, match work {
-            Waiting::Start { orbital, request, caller, held } => {
-                let started = self.start_now(&orbital, *request, caller);
-                drop(held);
-                started
-            }
-            Waiting::Resume { flight, replies, .. } => self.resume_now(flight, replies),
-        }))
+        self.kernel.settle_host_work();
+        self.ready.lock().pop_front()
+    }
+
+    /// Tell `told` each time the answer of work that waited for its process is ready to take with [`Self::next`]: the
+    /// host waits on this, never polling.
+    pub fn on_ready(&self, told: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_ready.lock() = Some(told);
     }
 
     /// A live stream of `client`'s session opened (EXEC-DIST-9): the session is not freed while one is open. Answers the
@@ -843,71 +928,6 @@ impl EmbeddedServer {
         self.flights.lock().get(&flight).is_some_and(|f| f.continuation.holds_process())
     }
 
-    /// Whether a dispatch parked on a host ask holds `process`: a client's session, `None` for the program's.
-    fn process_held(&self, process: Option<&str>) -> bool {
-        self.flights.lock().values().any(|f| f.continuation.holds_process() && f.run.session() == process)
-    }
-
-    fn next_id(&self) -> u64 {
-        let mut next = self.next_flight.lock();
-        let id = *next;
-        *next += 1;
-        id
-    }
-
-    /// Open `request` through the kernel's one request lifecycle and run its plan; the answer is the kernel's, from
-    /// [`RuntimeKernel::finish_request`]. A tick firing (`runTick`) is the one request the plan has no case for.
-    fn start_now(&self, orbital: &str, request: EventRequest, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
-        let turn = self.kernel.host_turn(request.client_id.as_deref());
-        self.dispatch_stream.lock().clear();
-        let run = match turn.open_request(orbital, &request, caller).map_err(Self::refused)? {
-            Opened::Answered(answer) => return Ok(ServerProgress::Done(answer)),
-            Opened::Run(run) => run,
-        };
-        let turn_a = self.kernel.host_turn(run.runs_in());
-        let _locale = turn_a.enter_locale(request.locale.as_deref()).map_err(|e| e.to_string())?;
-        if let Some(tick) = request.run_tick.as_ref() {
-            return self.start_tick(tick, run);
-        }
-        let entity_id = Some(run.entity_id.as_str());
-        let event = request.event.as_str();
-        let payload = run.payload.clone();
-        let progress = match &run.plan {
-            RequestPlan::Input { trait_name } => turn_a.start_dispatch(trait_name, entity_id, event, payload, None, None),
-            RequestPlan::Targeted { trait_name, delivery, log } => {
-                turn_a.start_dispatch(trait_name, entity_id, event, payload, delivery.as_ref(), log.as_ref())
-            }
-            RequestPlan::Mount { seeds, .. } if seeds.is_empty() && request.route.is_some() => {
-                turn_a.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), &[], entity_id, payload)
-            }
-            RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => Ok(Progress::Done(Vec::new())),
-            RequestPlan::Mount { unseeded, .. } => {
-                turn_a.start_dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), unseeded, entity_id, payload)
-            }
-            RequestPlan::Discover { handlers, .. } if handlers.is_empty() => Ok(Progress::Done(Vec::new())),
-            RequestPlan::Discover { handlers, .. } => {
-                turn_a.start_dispatch_each(handlers, entity_id, event, payload, request.delivery.as_ref(), request.dispatch_log.as_ref())
-            }
-        }
-        .map_err(dispatch_error)?;
-        self.settle(progress, run, None)
-    }
-
-    fn start_tick(&self, tick: &RunTick, run: Box<RequestRun>) -> Result<ServerProgress, ServerRefusal> {
-        let turn = self.kernel.host_turn(run.runs_in());
-        let event = run.request.event.as_str();
-        if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() {
-            return Ok(ServerProgress::Done(EventResponse::from_discovery(&[], &[], event, HashMap::new())));
-        }
-        if !self.kernel.tick_runs(&tick.trait_name, &tick.tick) {
-            return Ok(ServerProgress::Done(EventResponse::success("")));
-        }
-        let progress = turn
-            .start_dispatch_tick(&tick.trait_name, run.request.entity_id.as_deref(), &tick.tick)
-            .map_err(dispatch_error)?;
-        self.settle(progress, run, Some(tick.trait_name.clone()))
-    }
-
     /// Go on with `flight`, given an answer to each request it is waiting on. A refused set of
     /// answers ends the dispatch: the host asked for something it cannot supply.
     ///
@@ -916,31 +936,22 @@ impl EmbeddedServer {
     /// [`Self::next`] (EXEC-CONC-1).
     pub fn resume(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
         self.drop_ended_flights();
-        let mut queued = self.queued.lock();
         let parked = self.flights.lock().get(&flight).map(|f| (f.run.session().map(str::to_string), f.continuation.holds_process()));
         if let Some((process, false)) = parked {
-            if self.process_held(process.as_deref()) || queued.waits_for(process.as_deref()) {
+            if self.kernel.host_run_waits(process.as_deref()) {
                 let ticket = self.next_id();
-                queued.push(ticket, Waiting::Resume { flight, replies, process });
+                let core = self.core.clone();
+                self.kernel.post_host_run(process.as_deref(), true, Box::new(move || {
+                    let resumed = core.resume_now(flight, replies);
+                    core.answer_ready(ticket, resumed);
+                }));
+                self.kernel.settle_host_work();
                 return Ok(ServerProgress::Queued { ticket });
             }
         }
-        drop(queued);
-        self.resume_now(flight, replies)
-    }
-
-    fn resume_now(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
-        let Flight { mut continuation, run, tick } = self
-            .flights
-            .lock()
-            .remove(&flight)
-            .ok_or_else(|| self.missing_flight(flight))?;
-        let replies = self.kernel.answer_callee(&mut continuation, replies).unwrap_or_default();
-        let progress = self
-            .kernel
-            .resume(continuation, replies)
-            .map_err(dispatch_error)?;
-        self.settle(progress, run, tick)
+        let resumed = self.resume_now(flight, replies);
+        self.kernel.settle_host_work();
+        resumed
     }
 
     /// [`Self::resume`] with the wire's answers.
@@ -1198,45 +1209,6 @@ impl EmbeddedServer {
         to_js_readable_json(&self.held_wire(ServerProgressWire::from(&progress))).map_err(ServerRefusal::from)
     }
 
-    /// A tick firing's answer: the plan has no case for it, so its response is the tick's own (it never reports a
-    /// rejected seed) under the same seal, echo, hops and stamp as a request's.
-    fn finish_tick(&self, run: &RequestRun, trait_name: &str, outcomes: &DispatchOutcomes) -> EventResponse {
-        let turn = self.kernel.host_turn(run.runs_in());
-        let entity_id = run.request.entity_id.as_deref();
-        let mut response = EventResponse::from_process_results(outcomes, "", &run.request.event);
-        turn.seal_outcomes(&mut response, outcomes, entity_id, false);
-        turn.echo_held_states(&mut response, trait_name, entity_id);
-        response.stamp_hops(outcomes);
-        self.kernel.stamp_emitted_sources(&mut response);
-        response
-    }
-
-    fn settle(&self, progress: Progress<DispatchOutcomes>, run: Box<RequestRun>, tick: Option<String>) -> Result<ServerProgress, ServerRefusal> {
-        let turn = self.kernel.host_turn(run.runs_in());
-        match progress {
-            Progress::Done(outcomes) => {
-                let response = match &tick {
-                    Some(trait_name) => self.finish_tick(&run, trait_name, &outcomes),
-                    None => turn.finish_request(&run, &outcomes),
-                };
-                let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
-                self.kernel.redact_stream_items(&mut stream);
-                *self.dispatch_stream.lock() = stream;
-                Ok(ServerProgress::Done(response))
-            }
-            Progress::Await {
-                continuation,
-                requests,
-            } => {
-                let flight = self.next_id();
-                self.flights.lock().insert(
-                    flight,
-                    Flight { continuation, run, tick },
-                );
-                Ok(ServerProgress::Await { flight, requests })
-            }
-        }
-    }
 }
 
 /// A request the server refused or failed, with the `(code, status)` every host answers it with.

@@ -197,14 +197,13 @@ fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeye
     let ServerProgress::Done(_) = server.resume(flight, answered(requests)).unwrap() else {
         panic!("the answered dispatch commits");
     };
-    let (ticket, started) = server.next().expect("its process is free, so the oldest queued request starts");
+    assert_eq!(server.get_state("Counter", None), "two", "once its process is free the kernel ran both waiting requests (P-058 W19b-3)");
+    let (ticket, started) = server.next().expect("the oldest waiting request's answer");
     assert_eq!(ticket, first);
     assert!(matches!(started, Ok(ServerProgress::Done(_))));
-    assert_eq!(server.get_state("Counter", None), "one");
-    let (ticket, _) = server.next().expect("then the next one, in arrival order");
+    let (ticket, _) = server.next().expect("then the next one's, in arrival order");
     assert_eq!(ticket, second);
-    assert_eq!(server.get_state("Counter", None), "two");
-    assert!(server.next().is_none(), "the queue is empty");
+    assert!(server.next().is_none(), "no answer is left");
 }
 
 #[test]
