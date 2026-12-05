@@ -136,6 +136,21 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         locale: Option<String>,
     },
+    /// Open the page at `path` (EXEC-ENDPOINT-3): the kernel resolves it (the `[notFound]` page for an unmatched one),
+    /// merges `params` over the route's own, keeps the page left in its history, follows the route's locale, enters the
+    /// page and mounts it, answering [`ClientOut::Page`] first. The open page with the same params opens nothing.
+    Navigate {
+        path: String,
+        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload", optional))]
+        params: Option<Value>,
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        crumb: Option<String>,
+    },
+    /// Return to the page before the current one, with its params (`navigate-back`).
+    Back,
+    /// The host's address moved to `path` outside the kernel (an address-bar back or forward): its page opens as by
+    /// [`ClientIn::Navigate`], and the host is asked to change nothing in its address.
+    Location { path: String },
     /// An emit raised on this page outside any trait: its source trait, when declared here, runs it as its own event,
     /// then every other listener hears it.
     Emit {
@@ -167,6 +182,25 @@ pub enum ClientOut {
     Awaiting { input: u64, awaiting: Vec<AwaitingTrait> },
     /// The page input `input` entered: the seeds to mount (post them as [`ClientIn::Mount`]) and the traits that left.
     Entered { input: u64, seeds: Vec<MountSeed>, left: Vec<String> },
+    /// The page input `input` opened: the host shows it and moves its address as `history` says; the page's mount
+    /// follows. A denied page (`access`) mounts nothing; when it declares a sign-in page, that page opens next.
+    Page {
+        input: u64,
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        page: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        label: Option<String>,
+        #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
+        params: Value,
+        #[serde(rename = "notFound")]
+        not_found: bool,
+        access: crate::kernel::page_circuit::PageAccessVerdict,
+        ancestors: Vec<crate::kernel::page_circuit::PageAncestor>,
+        history: HistoryStep,
+    },
     /// One answer of input `input` was folded: what it added, to paint now.
     Folded { input: u64, response: EventResponse },
     /// Input `input` is settled: what it added past its folds, in order, and the rejections its folds surfaced, in fold
@@ -249,6 +283,36 @@ impl ClientOut {
         };
         ClientOut::Failed { input, orbital, trait_name: None, event: None, message: error.to_string(), cause, item: None }
     }
+}
+
+/// What the host does to its address for a page the port opened.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryStep {
+    /// A new entry for the page.
+    Push,
+    /// The page replaces the current entry (the first page opened).
+    Replace,
+    /// Back one entry.
+    Back,
+    /// Nothing: the address already names the page.
+    Keep,
+}
+
+/// One page the port opened: its address, its page and its params.
+#[derive(Debug, Clone, PartialEq)]
+struct Visit {
+    path: String,
+    page: String,
+    params: orbital_core_base::value::ValueMap,
+}
+
+/// The page the port has open and the pages before it.
+#[derive(Default)]
+struct Pages {
+    current: Option<Visit>,
+    history: Vec<Visit>,
 }
 
 /// Why a post failed.
@@ -381,6 +445,7 @@ struct PortState {
     unstarted: VecDeque<(u64, Job)>,
     unreleased: Vec<crate::embed::wire::Left>,
     beyond: Vec<(u64, ByTopology<Vec<AwaitingTrait>>)>,
+    pages: Pages,
 }
 
 pub struct ClientPort {
@@ -504,6 +569,98 @@ impl ClientPort {
         }
     }
 
+    /// Mount `seeds` for `route`: each seed's lifecycle event, then one mount leg per owning orbital ([`ClientIn::Mount`]).
+    fn mount(&self, input: u64, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) {
+        match self.kernel.begin_route_mount_seeded(route, crumb, seeds, payload) {
+            Ok(begun) => {
+                let seeds = begun
+                    .begun()
+                    .map(|seed| MountedSeed {
+                        trait_name: seed.trait_name().to_string(),
+                        event: seed.event().to_string(),
+                        mode: seed.mode(),
+                        response: seed.local.clone(),
+                    })
+                    .collect();
+                self.out(ClientOut::Mounted { input, seeds, awaiting: begun.awaiting().cloned().collect() });
+                self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
+                self.enqueue(input, begun.flight.as_ref(), ClientKernel::mount_job(&begun));
+            }
+            Err(failed) => {
+                let mut out = ClientOut::failed_by(input, None, &failed.error);
+                if let (ClientOut::Failed { trait_name, event, .. }, Some(seed)) = (&mut out, failed.seed) {
+                    *trait_name = Some(seed.r#trait);
+                    *event = Some(seed.event.as_str().to_string());
+                }
+                self.out(out);
+            }
+        }
+    }
+
+    /// Open the page `path` names ([`ClientIn::Navigate`]): answer [`ClientOut::Page`], keep the page left as `step`
+    /// says, follow the route's locale, enter the page and mount it. A denied page mounts nothing and opens its
+    /// declared sign-in page instead, once.
+    fn open_page(&self, input: u64, path: &str, explicit: Option<&Value>, crumb: Option<&str>, step: HistoryStep, redirected: bool) {
+        let circuit = match self.kernel.page_circuit(path) {
+            Ok(circuit) => circuit,
+            Err(e) => return self.out(ClientOut::failed_by(input, None, &e)),
+        };
+        let page_out = |params: &orbital_core_base::value::ValueMap, history: HistoryStep| ClientOut::Page {
+            input,
+            path: path.to_string(),
+            page: circuit.page.clone(),
+            label: circuit.label.clone(),
+            params: Value::object(params.clone()),
+            not_found: circuit.not_found,
+            access: circuit.access.clone(),
+            ancestors: circuit.ancestors.clone(),
+            history,
+        };
+        let Some(page) = circuit.page.clone() else {
+            tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
+            self.out(page_out(&Default::default(), HistoryStep::Keep));
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        };
+        if let crate::kernel::page_circuit::PageAccessVerdict::Denied { sign_in, .. } = &circuit.access {
+            self.out(page_out(&Default::default(), HistoryStep::Keep));
+            return match sign_in.as_deref().filter(|sign_in| !redirected && *sign_in != path) {
+                Some(sign_in) => self.open_page(input, sign_in, None, None, step, true),
+                None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+            };
+        }
+        let mut params = circuit.pattern.as_deref().and_then(|pattern| orbital_core_base::route::route_params(pattern, path)).unwrap_or_default();
+        if let Some(Value::Object(explicit)) = explicit {
+            params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let visit = Visit { path: path.to_string(), page, params };
+        let history = {
+            let mut state = self.state.lock();
+            let pages = &mut state.pages;
+            if pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
+                drop(state);
+                return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+            }
+            match pages.current.replace(visit.clone()) {
+                Some(left) if step != HistoryStep::Back => {
+                    pages.history.push(left);
+                    step
+                }
+                Some(_) => step,
+                None if step == HistoryStep::Push => HistoryStep::Replace,
+                None => step,
+            }
+        };
+        self.kernel.follow_route_locale(path);
+        self.out(page_out(&visit.params, history));
+        match self.kernel.embedded.enter(Some(path), path, circuit.traits.clone()) {
+            Ok(entered) => {
+                self.release(entered.left);
+                self.mount(input, Some(path), crumb, &entered.seeds, Value::Null);
+            }
+            Err(e) => self.out(ClientOut::failed(input, None, e)),
+        }
+    }
+
     fn handle(&self, input: u64, message: Posted, now_ms: u64) {
         let message = match message {
             Posted::In(message) => message,
@@ -543,30 +700,14 @@ impl ClientPort {
                 Ok(payload) => self.dispatch(input, &trait_name, entity_id.as_deref(), &event, payload),
                 Err(e) => self.out(ClientOut::failed(input, None, e)),
             },
-            ClientIn::Mount { route, crumb, seeds, payload } => {
-                match self.kernel.begin_route_mount_seeded(route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)) {
-                    Ok(begun) => {
-                        let seeds = begun
-                            .begun()
-                            .map(|seed| MountedSeed {
-                                trait_name: seed.trait_name().to_string(),
-                                event: seed.event().to_string(),
-                                mode: seed.mode(),
-                                response: seed.local.clone(),
-                            })
-                            .collect();
-                        self.out(ClientOut::Mounted { input, seeds, awaiting: begun.awaiting().cloned().collect() });
-                        self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
-                        self.enqueue(input, begun.flight.as_ref(), ClientKernel::mount_job(&begun));
-                    }
-                    Err(failed) => {
-                        let mut out = ClientOut::failed_by(input, None, &failed.error);
-                        if let (ClientOut::Failed { trait_name, event, .. }, Some(seed)) = (&mut out, failed.seed) {
-                            *trait_name = Some(seed.r#trait);
-                            *event = Some(seed.event.as_str().to_string());
-                        }
-                        self.out(out);
-                    }
+            ClientIn::Mount { route, crumb, seeds, payload } => self.mount(input, route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)),
+            ClientIn::Navigate { path, params, crumb } => self.open_page(input, &path, params.as_ref(), crumb.as_deref(), HistoryStep::Push, false),
+            ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
+            ClientIn::Back => {
+                let visit = self.state.lock().pages.history.pop();
+                match visit {
+                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Back, false),
+                    None => self.out(ClientOut::failed(input, None, "navigate-back: no previous page".to_string())),
                 }
             }
             ClientIn::Wake => match {

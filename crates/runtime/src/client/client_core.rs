@@ -1001,13 +1001,8 @@ impl ClientCore {
     /// The viewer's locale follows the route, as the web's `LocaleRoot` does: the declared locale the path names, else
     /// the session's own when declared, else the first declared; a program that declares none keeps the kernel's default.
     fn set_route_locale(&self, path: &str) {
-        let (Some(kernel), Some(locales)) = (&self.client_kernel, self.schema.locales.as_ref()) else {
-            return;
-        };
-        if let Some(locale) = orbital_core_base::messages::viewer_locale_of_path(locales, path, kernel.effective_locale().as_deref()) {
-            if let Err(error) = kernel.set_viewer_locale(Some(locale.to_string())) {
-                tracing::warn!(target: "almadar::client", path = %path, "route locale refused: {error}");
-            }
+        if let Some(kernel) = &self.client_kernel {
+            kernel.follow_route_locale(path);
         }
     }
 

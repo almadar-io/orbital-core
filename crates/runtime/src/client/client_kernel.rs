@@ -581,6 +581,20 @@ impl ClientKernel {
         self.embedded.kernel().set_viewer_locale(locale)
     }
 
+    /// The viewer's locale follows the route, as the web's `LocaleRoot` does: the declared locale the path names, else
+    /// the session's own when declared, else the first declared; a program that declares none keeps the kernel's default.
+    pub fn follow_route_locale(&self, path: &str) {
+        let locales = self.embedded.kernel().program().locales.clone();
+        if locales.is_empty() {
+            return;
+        }
+        if let Some(locale) = orbital_core_base::messages::viewer_locale_of_path(&locales, path, self.effective_locale().as_deref()) {
+            if let Err(error) = self.set_viewer_locale(Some(locale.to_string())) {
+                tracing::warn!(target: "almadar::client", path = %path, "route locale refused: {error}");
+            }
+        }
+    }
+
     /// The locale the kernel resolves `@locale` to now (`RuntimeKernel::effective_locale`).
     pub fn effective_locale(&self) -> Option<String> {
         self.embedded.kernel().program_turn().effective_locale()
@@ -1373,7 +1387,7 @@ mod jobs;
 mod legs;
 mod port;
 
-pub use port::{ClientIn, ClientOut, ClientPort, FailedCause, FeedFolded, LegAnswer, MountedSeed};
+pub use port::{ClientIn, ClientOut, ClientPort, FailedCause, FeedFolded, HistoryStep, LegAnswer, MountedSeed};
 
 #[cfg(test)]
 mod tests;

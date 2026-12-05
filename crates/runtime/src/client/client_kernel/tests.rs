@@ -3260,3 +3260,129 @@ fn a_woken_tick_posts_its_browser_store_write_as_its_run_tick_leg() {
 fn control_a_woken_tick_that_writes_only_its_frame_posts_nothing() {
     assert!(woken_posts(serde_json::json!([["set", "@entity.saved", 1]])).is_empty());
 }
+
+fn routed_program() -> OrbitalSchema {
+    let shows = |title: &str| {
+        serde_json::json!([
+            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "page-header", "title": title }]] }
+        ])
+    };
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "locales": ["en", "ar"], "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "ListTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows("list") } },
+                { "name": "DetailTrait", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": shows("detail") } }
+            ],
+            "pages": [
+                { "name": "ListPage", "path": "/notes", "traits": [{ "ref": "ListTrait" }] },
+                { "name": "DetailPage", "path": "/notes/:id", "traits": [{ "ref": "DetailTrait" }] },
+                { "name": "ArabicList", "path": "/ar/notes", "traits": [{ "ref": "ListTrait" }] },
+                { "name": "MissingPage", "path": "/missing", "isNotFound": true, "traits": [{ "ref": "ListTrait" }] }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn routed_port() -> ClientPort {
+    let port = ClientPort::new(routed_program(), "nav-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn navigate(path: &str) -> ClientIn {
+    ClientIn::Navigate { path: path.into(), params: None, crumb: None }
+}
+
+/// The page each `Page` out names, with its history step and params.
+fn pages_opened(outs: &[ClientOut]) -> Vec<(Option<String>, HistoryStep, Value)> {
+    outs.iter()
+        .filter_map(|out| if let ClientOut::Page { page, history, params, .. } = out { Some((page.clone(), *history, params.clone())) } else { None })
+        .collect()
+}
+
+fn seeds_mounted(outs: &[ClientOut]) -> Vec<String> {
+    outs.iter()
+        .filter_map(|out| if let ClientOut::Mounted { seeds, .. } = out { Some(seeds.iter().map(|seed| seed.trait_name.clone()).collect::<Vec<_>>()) } else { None })
+        .flatten()
+        .collect()
+}
+
+/// P-058 W19b-5: a port host opens pages by path; the kernel resolves the page and its params, keeps the history,
+/// enters and mounts the page, and tells the host how to move its address.
+#[test]
+fn a_ported_navigate_opens_the_page_the_kernel_resolves_and_mounts_it() {
+    let port = routed_port();
+    port.post(navigate("/notes"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Replace, Value::object(ValueMap::default()))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    let outs = taken(&port);
+    let mut id = ValueMap::default();
+    id.insert("id".into(), Value::string("42"));
+    assert_eq!(pages_opened(&outs), [(Some("DetailPage".to_string()), HistoryStep::Push, Value::object(id))], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"], "{outs:?}");
+    port.post(ClientIn::Back);
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Back, Value::object(ValueMap::default()))], "back returns to the page left: {outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+}
+
+/// Control: the open page with the same params opens nothing; explicit params win over the route's.
+#[test]
+fn control_a_ported_navigate_to_the_open_page_opens_nothing() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    let input = port.post(navigate("/notes/42"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && seeds_mounted(&outs).is_empty(), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(ClientIn::Navigate { path: "/notes/42".into(), params: Some(serde_json::from_value::<Value>(serde_json::json!({ "id": "7" })).unwrap()), crumb: None });
+    port.run(0);
+    let outs = taken(&port);
+    let mut id = ValueMap::default();
+    id.insert("id".into(), Value::string("7"));
+    assert_eq!(pages_opened(&outs), [(Some("DetailPage".to_string()), HistoryStep::Push, Value::object(id))], "explicit params win: {outs:?}");
+}
+
+/// Edge: an unmatched path opens the declared not-found page; an address the host moved itself asks no address
+/// change; back with no page before fails its input.
+#[test]
+fn edge_a_ported_unmatched_path_opens_the_not_found_page_and_back_with_no_history_fails() {
+    let port = routed_port();
+    let input = port.post(ClientIn::Back);
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(navigate("/nowhere"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Page { page: Some(page), not_found: true, .. } if page == "MissingPage")),
+        "{outs:?}"
+    );
+    port.post(ClientIn::Location { path: "/notes".into() });
+    port.run(0);
+    assert_eq!(pages_opened(&taken(&port)), [(Some("ListPage".to_string()), HistoryStep::Keep, Value::object(ValueMap::default()))]);
+}
+
+/// The route's locale is followed when a page opens (the native `navigating_sets_the_viewer_locale_from_the_route`).
+#[test]
+fn a_ported_navigate_follows_the_routes_locale() {
+    let port = routed_port();
+    port.post(navigate("/ar/notes"));
+    port.run(0);
+    taken(&port);
+    assert_eq!(port.kernel().effective_locale().as_deref(), Some("ar"));
+}

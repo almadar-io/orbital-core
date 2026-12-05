@@ -14,6 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct PageCircuit {
     pub route: Option<String>,
     pub page: Option<String>,
+    /// The resolved page's declared path, whose `:params` the route fills; absent when no page resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
     /// The resolved page's declared nav `@label`; absent when it declares none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -202,6 +205,7 @@ impl crate::kernel::Turn<'_> {
             return Ok(PageCircuit {
                 route: route.map(str::to_string),
                 page: None,
+                pattern: None,
                 label: None,
                 not_found,
                 mounts: Vec::new(),
@@ -242,6 +246,7 @@ impl crate::kernel::Turn<'_> {
         Ok(PageCircuit {
             route: Some(route.map_or_else(|| resolved.path.clone(), str::to_string)),
             page: Some(resolved.name.clone()),
+            pattern: Some(resolved.path.clone()),
             label: resolved.label.clone(),
             not_found,
             mounts,
