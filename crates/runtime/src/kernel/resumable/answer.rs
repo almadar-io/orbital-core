@@ -203,7 +203,6 @@ pub fn answer_batch(
                 id: p.id,
                 answer: match handle {
                     Some(handle) => {
-                        let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::HostAsk);
                         handle.join().unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string())))
                     }
                     None => {

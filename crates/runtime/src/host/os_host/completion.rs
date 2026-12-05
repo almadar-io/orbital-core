@@ -750,9 +750,9 @@ pub struct DispatchScope {
     handle: crate::kernel::owners::HostHandle,
 }
 
-/// `inner`'s answer to `request`, a synchronous host ask a scheduler thread waits on in place (P5-1 compensation).
+/// `inner`'s answer to `request`, given where it is asked: on a scheduler thread only an ask that needs no I/O is
+/// answered (EXEC-CONC-3), so nothing here waits.
 fn answered_in_place(inner: &dyn Fn(&IoRequest) -> IoAnswer, request: &IoRequest) -> IoAnswer {
-    let _blocked = crate::kernel::scheduler::Blocking::enter(crate::kernel::scheduler::BlockKind::HostAsk);
     inner(request)
 }
 

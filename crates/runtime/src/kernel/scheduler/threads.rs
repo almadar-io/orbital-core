@@ -186,17 +186,10 @@ pub(crate) fn on_scheduler_thread() -> bool {
     ON.with(|on| on.borrow().is_some())
 }
 
-/// Whether the calling thread is inside a host ask, synchronous on a scheduler thread or a parked turn's on the I/O
-/// pool: what it waits on is the host's answer.
+/// Whether the calling thread is answering a parked turn's host ask on the I/O pool: what it waits on is the host's
+/// answer. A scheduler thread is never inside one (EXEC-CONC-3).
 pub(crate) fn in_host_ask() -> bool {
-    if answering_parked() {
-        return true;
-    }
-    let on = ON.with(|on| on.borrow().clone());
-    on.is_some_and(|(schedulers, id)| {
-        let state = schedulers.state.lock();
-        state.at(id).is_some_and(|at| state.workers[at].blocked == Some(BlockKind::HostAsk))
-    })
+    answering_parked()
 }
 
 pub(super) fn unblock(held: &mut Held) {

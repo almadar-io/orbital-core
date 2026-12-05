@@ -178,13 +178,11 @@ pub(crate) fn note_message() {
 pub(crate) enum BlockKind {
     /// A call slot's one reply awaited in place: another owner's, a store driver's, a guest's.
     Call,
-    /// A synchronous host ask answered in place.
-    HostAsk,
     /// A controlled schedule's stop point.
     Schedule,
 }
 
-const KINDS: usize = 3;
+const KINDS: usize = 2;
 
 #[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 static EVER_BLOCKED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
@@ -193,7 +191,6 @@ static EVER_BLOCKED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 impl BlockKind {
     pub(crate) const ALL: [BlockKind; KINDS] = [
         BlockKind::Call,
-        BlockKind::HostAsk,
         BlockKind::Schedule,
     ];
 
@@ -204,7 +201,6 @@ impl BlockKind {
     pub(crate) fn table(self) -> &'static str {
         match self {
             BlockKind::Call => "schedulerBlockedCall",
-            BlockKind::HostAsk => "schedulerBlockedHostAsk",
             BlockKind::Schedule => "schedulerBlockedSchedule",
         }
     }
@@ -213,7 +209,6 @@ impl BlockKind {
     pub(crate) fn ever_table(self) -> &'static str {
         match self {
             BlockKind::Call => "schedulerEverBlockedCall",
-            BlockKind::HostAsk => "schedulerEverBlockedHostAsk",
             BlockKind::Schedule => "schedulerEverBlockedSchedule",
         }
     }
@@ -338,8 +333,9 @@ mod tests {
     // The table report carries one blocked row per kind; a wait off the scheduler threads changes nothing.
     #[test]
     fn the_tables_carry_a_blocked_row_per_kind() {
-        let _blocked = Blocking::enter(BlockKind::HostAsk);
+        let _blocked = Blocking::enter(BlockKind::Call);
         let tables = scheduler_tables();
-        assert!(tables.iter().any(|(table, _)| *table == "schedulerBlockedHostAsk"), "{tables:?}");
+        assert!(tables.iter().any(|(table, _)| *table == "schedulerBlockedCall"), "{tables:?}");
+        assert!(tables.iter().any(|(table, _)| *table == "schedulerBlockedSchedule"), "{tables:?}");
     }
 }
