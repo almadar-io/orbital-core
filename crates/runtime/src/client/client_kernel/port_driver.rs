@@ -20,6 +20,8 @@ use crate::effects::response::{EventRequest, EventResponse};
 /// [`ClientOut::KeepLocale`]); the next start hands it back with [`ClientIn::Kept`]. A native app keeps trails only while
 /// it runs (it has no reload), so they are not kept here.
 pub trait PortKeeper: Send + Sync {
+    /// What was kept, as the [`ClientIn::Kept`] a start posts first; nothing kept keeps nothing.
+    fn kept(&self) -> ClientIn;
     fn keep_identity(&self, identity: Option<FrameIdentity>);
     fn keep_locale(&self, locale: Option<String>);
 }
@@ -40,12 +42,6 @@ struct KeptFile {
 impl FileKept {
     pub fn at(path: impl Into<std::path::PathBuf>) -> Self {
         Self { path: path.into() }
-    }
-
-    /// What was kept, as the [`ClientIn::Kept`] a start posts first; nothing kept (no file yet) keeps nothing.
-    pub fn kept(&self) -> ClientIn {
-        let file = self.read();
-        ClientIn::Kept { identity: file.identity, locale: file.locale, trails: None }
     }
 
     fn read(&self) -> KeptFile {
@@ -72,6 +68,11 @@ impl FileKept {
 }
 
 impl PortKeeper for FileKept {
+    fn kept(&self) -> ClientIn {
+        let file = self.read();
+        ClientIn::Kept { identity: file.identity, locale: file.locale, trails: None }
+    }
+
     fn keep_identity(&self, identity: Option<FrameIdentity>) {
         self.write(|file| file.identity = identity);
     }

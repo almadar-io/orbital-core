@@ -1102,9 +1102,16 @@ impl ClientPort {
                 }
             }
             ClientIn::Credential { credential } => {
+                let held = matches!(credential, crate::kernel::page_circuit::HostCredential::Held);
                 let reopen = if self.kernel.embedded.kernel().set_host_credential(credential) { self.state.lock().pages.current.take() } else { None };
-                match reopen {
-                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
+                let return_to = |visit: &Visit| match visit.params.get("returnTo") {
+                    Some(Value::String(path)) if held && orbital_core_base::schema::types::is_host_sign_in_route(&visit.path) => Some(path.to_string()),
+                    _ => None,
+                };
+                match reopen.map(|visit| (return_to(&visit), visit)) {
+                    // The host signed in on its own screen: the viewer goes back to the page it was sent from.
+                    Some((Some(path), _)) => self.open_page(input, &path, None, None, HistoryStep::Replace, false),
+                    Some((None, visit)) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
                     None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
                 }
             }

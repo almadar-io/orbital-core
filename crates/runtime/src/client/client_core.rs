@@ -283,7 +283,7 @@ impl ClientCore {
     }
 
     /// Keep what the port asks to keep across a restart (identity, locale) in `keeper`, and hand back what it kept.
-    pub fn keeping(mut self, keeper: Arc<crate::client::client_kernel::FileKept>) -> Self {
+    pub fn keeping(mut self, keeper: Arc<dyn crate::client::client_kernel::PortKeeper>) -> Self {
         if let Some(driver) = self.driver.take() {
             driver.post(keeper.kept());
             self.driver = Some(driver.keeping(keeper));

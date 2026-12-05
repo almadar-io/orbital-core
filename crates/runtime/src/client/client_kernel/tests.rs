@@ -3710,6 +3710,36 @@ fn edge_a_ported_gated_page_whose_sign_in_is_the_hosts_route_names_it_with_the_r
     assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
 }
 
+/// A host that signs in without leaving the app (native) says the credential is held while its own sign-in screen is
+/// open: the port opens the page the viewer was sent from, replacing the screen. Control: an absent credential there
+/// keeps the screen.
+#[test]
+fn a_held_credential_on_the_hosts_sign_in_screen_opens_the_return_path() {
+    use crate::kernel::page_circuit::HostCredential;
+    let signed_out = || {
+        let mut program = serde_json::to_value(routed_program()).unwrap();
+        program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
+        program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+        let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-return").unwrap();
+        port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+        port.post(ClientIn::Credential { credential: HostCredential::Absent });
+        port.post(navigate("/vault"));
+        port.run(0);
+        taken(&port);
+        port
+    };
+    let port = signed_out();
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).into_iter().map(|(page, step, _)| (page, step)).collect::<Vec<_>>(), [(Some("Vault".to_string()), HistoryStep::Replace)], "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"]);
+    let port = signed_out();
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.run(0);
+    assert!(pages_opened(&taken(&port)).is_empty(), "control: still signed out, the screen stays");
+}
+
 /// While the host restores a stored sign-in, a page that declares no access waits too, so it never mounts as anonymous
 /// and again as the viewer; control: a page declared `access: public` opens at once.
 #[test]
