@@ -14,7 +14,7 @@ use crate::program_machine::{
     PlayedEnsures, PlayedGuard, PlayedOutcome, PlayedResult, PlayedState, PlayedStep,
 };
 use crate::resumable::{
-    drive_blocking, BlockingHost, CallSite, DispatchOutcomes, IoAnswer, IoRequest, PortHost,
+    BlockingHost, CallSite, DispatchOutcomes, IoAnswer, IoRequest, PortHost,
 };
 use orbital_core_base::client_effect::ClientEffect;
 use orbital_core_base::host_ask::{route, RelayedAnswer, RelayedAsk};
@@ -608,6 +608,22 @@ pub fn step_answer(
     }
 }
 
+/// A replayed dispatch posted as its process's message (EXEC-CONC-1), the scripted asks answered as each parks.
+fn post_start(
+    turn: &crate::kernel::Turn<'_>,
+    session: Option<&str>,
+    trait_name: &str,
+    entity_id: Option<&str>,
+    event: &str,
+    payload: Value,
+    answer: &dyn Fn(&IoRequest) -> IoAnswer,
+) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
+    let (start_trait, row, start_event) = (trait_name.to_string(), entity_id.map(str::to_string), event.to_string());
+    let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None));
+    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, None, start).naming(trait_name, event);
+    turn.post_answered(dispatch, answer)
+}
+
 /// The dispatch of a replay with no live host: asks answered by [`step_answer`], then each scripted deferring answer and
 /// each scripted client host answer delivered as its completion, in the order the asks were made, until none is left.
 pub fn replay_dispatch(
@@ -624,10 +640,7 @@ pub fn replay_dispatch(
         None => kernel.program_turn(),
     };
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
-    let dispatched = turn
-        .start_dispatch(trait_name, None, event, payload, None, None)
-        .and_then(|progress| drive_blocking(kernel, progress, &answer))
-        .map_err(|e| e.to_string())?;
+    let dispatched = post_start(&turn, session, trait_name, None, event, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
     let mut asks = host_asks(&dispatched);
     loop {
@@ -661,9 +674,7 @@ pub fn replay_dispatch(
         }
         for (ask, outcome) in answered {
             let (Some((event, payload)), Some(completion)) = (route(&ask, &outcome), ask.completion.as_ref()) else { continue };
-            let hops = turn
-                .start_dispatch(&completion.trait_name, completion.entity_id.as_deref(), &event, payload.clone(), None, None)
-                .and_then(|progress| drive_blocking(kernel, progress, &answer));
+            let hops = post_start(&turn, session, &completion.trait_name, completion.entity_id.as_deref(), &event, payload.clone(), &answer);
             if let Ok(hops) = &hops {
                 asks.extend(host_asks(hops));
             }

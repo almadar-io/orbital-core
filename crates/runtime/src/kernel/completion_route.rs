@@ -3,9 +3,10 @@
 
 use super::*;
 use crate::resumable::{
-    completion_event, drive_blocking, program_call_key, CallSite, DispatchError, DispatchOutcomes,
-    IoAnswer, IoRequest, Progress,
+    completion_event, program_call_key, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoReply,
+    IoRequest, Progress,
 };
+use super::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
 use orbital_core_base::failure::FailureKind;
 use orbital_core_base::os::OsError;
 
@@ -97,10 +98,43 @@ impl crate::kernel::Turn<'_> {
         }
         let mut route = self.begin_route(site, event, payload, failed);
         loop {
-            let result = self.start_route(site, &route).and_then(|progress| drive_blocking(self.kernel(), progress, answer));
+            let result = self.post_route(site, &route, answer);
             if let RouteEnd::Done(result) = self.finish_route(site, key, &mut route, result) {
                 let RouteRun { event, payload, failed, .. } = route;
                 return DeliveredCompletion { event, payload, failed, result };
+            }
+        }
+    }
+
+    /// A host's run of `route`'s event, posted as its row's process's message (EXEC-CONC-1): its asks parked on the host and
+    /// answered by `answer`, the poster draining until the run ends.
+    fn post_route(&self, site: &CallSite, route: &RouteRun, answer: &dyn Fn(&IoRequest) -> IoAnswer) -> Result<DispatchOutcomes, DispatchError> {
+        let program_step = self.route_program_step(site);
+        let (start_site, event, payload) = (site.clone(), route.event.clone(), route.payload.clone());
+        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
+        let dispatch = ViewerDispatch::new(None, None, None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
+        self.post_answered(dispatch, answer)
+    }
+
+    /// Post `dispatch` as [`PostTo::Viewer`] posts it, the host's asks answered by `answer` as each parks, until its reply
+    /// lands (the embedded server's drive, for a poster that answers in place). Nothing runnable while the reply is out is a
+    /// wait on itself, refused.
+    pub(crate) fn post_answered(&self, dispatch: ViewerDispatch, answer: &dyn Fn(&IoRequest) -> IoAnswer) -> Result<DispatchOutcomes, DispatchError> {
+        let kernel = self.kernel();
+        kernel.answer_calls_by_host();
+        let Some(token) = kernel.host_token() else {
+            return Err(KernelError::Internal("a dispatch was posted to a kernel with no host runner to park its host asks under".to_string()).into());
+        };
+        let reply = self.post_dispatch(dispatch.asked_by_host(token), PostTo::Viewer);
+        loop {
+            match kernel.wait_posted(token, &reply, &[]) {
+                HostWait::Replied => return reply.wait(),
+                HostWait::Idle => return Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
+                HostWait::Asking(asked) => {
+                    let _off = crate::kernel::scheduler::TurnBudget::off();
+                    let replies = kernel.posted_requests(asked).iter().map(|pending| IoReply { id: pending.id, answer: answer(&pending.request) }).collect();
+                    kernel.answer_posted(asked, replies);
+                }
             }
         }
     }
@@ -121,9 +155,16 @@ impl crate::kernel::Turn<'_> {
 
     /// Start the run of `route`'s event on its site's row.
     pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        // EXEC-FIELD-3: routed to a program-wide (`boot`) trait it is the program's own step whoever asked; `@user` stays the asker.
-        let program_step = self.program_step() || (!self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name));
-        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), &route.event, route.payload.clone(), None, None, program_step)
+        self.start_route_as(site, &route.event, route.payload.clone(), self.route_program_step(site))
+    }
+
+    // EXEC-FIELD-3: routed to a program-wide (`boot`) trait it is the program's own step whoever asked; `@user` stays the asker.
+    fn route_program_step(&self, site: &CallSite) -> bool {
+        self.program_step() || (!self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name))
+    }
+
+    fn start_route_as(&self, site: &CallSite, event: &str, payload: Value, program_step: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), event, payload, None, None, program_step)
     }
 
     /// The route's run parked or yielded: the site instance as the run left it is kept, when it may be undone.

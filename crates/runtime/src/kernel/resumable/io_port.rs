@@ -24,6 +24,9 @@ pub(crate) struct IoPort {
     shared: Arc<PortShared>,
     /// The step this view of the port asks for; `None` is a view outside any step.
     step: Option<StepHandle>,
+    /// The run whose turn asks through this view ([`Self::view_in`]); its scratch holds the call facts of asks made outside
+    /// a step and the answerer its drive installed.
+    run: Option<Arc<crate::kernel::run_scratch::RunScratch>>,
 }
 
 impl std::ops::Deref for IoPort {
@@ -102,10 +105,11 @@ pub struct AnswerNow<'a> {
     slot: NowSlot,
 }
 
-/// The call facts an ask is stamped with: its step's, else, outside any step, the asking thread's on a kernel's port
-/// (P-058 W14), else the port's own.
+/// The call facts an ask is stamped with: its step's, else, outside any step, its run's ([`IoPort::view_in`]), else (until
+/// every view carries its run) the asking thread's on a kernel's port, else the port's own.
 pub(super) enum ScratchRef<'a> {
     Step(&'a Scratch),
+    Run(&'a Arc<crate::kernel::run_scratch::RunScratch>),
     Thread(Arc<crate::kernel::run_scratch::RunScratch>),
 }
 
@@ -114,15 +118,18 @@ impl std::ops::Deref for ScratchRef<'_> {
     fn deref(&self) -> &Scratch {
         match self {
             ScratchRef::Step(scratch) => scratch,
+            ScratchRef::Run(run) => &run.outside,
             ScratchRef::Thread(run) => &run.outside,
         }
     }
 }
 
-/// Where a port keeps its installed answerer: per thread for a kernel's port, so a drive's answerer answers only the asks
-/// of the thread that drives (P-058 W14); on the port itself for a port outside any kernel.
+/// Where a port keeps its installed answerer: on the scratch of the run that drives, so a drive's answerer answers only the
+/// asks of its own run; until every view carries its run, per thread for a kernel's port (P-058 W14); on the port itself
+/// for a port with no turn, outside any kernel.
 enum NowSlot {
     Port,
+    Run(Arc<crate::kernel::run_scratch::RunScratch>),
     Thread(Arc<crate::kernel::run_scratch::RunScratch>),
 }
 
@@ -194,7 +201,7 @@ impl IoPort {
     }
 
     fn of(shared: PortShared) -> Self {
-        Self { shared: Arc::new(shared), step: None }
+        Self { shared: Arc::new(shared), step: None, run: None }
     }
 
     /// The port configured while it is still the only view of its tables.
@@ -204,7 +211,12 @@ impl IoPort {
 
     /// This port seen from the step `step` names (`None`: from outside any step). A step's asks go through the view of it.
     pub(crate) fn view(&self, step: Option<StepHandle>) -> IoPort {
-        IoPort { shared: Arc::clone(&self.shared), step }
+        IoPort { shared: Arc::clone(&self.shared), step, run: None }
+    }
+
+    /// [`Self::view`] for a turn: the asks made outside a step, and the answerer, are the scratch of the run `run`.
+    pub(crate) fn view_in(&self, step: Option<StepHandle>, run: Arc<crate::kernel::run_scratch::RunScratch>) -> IoPort {
+        IoPort { shared: Arc::clone(&self.shared), step, run: Some(run) }
     }
 
     /// The step this view asks for.
@@ -214,10 +226,11 @@ impl IoPort {
 
     /// The call facts of the step this view asks for, or of an ask outside any step.
     pub(super) fn scratch(&self) -> ScratchRef<'_> {
-        match (&self.step, &self.call_scope) {
-            (Some(step), _) => ScratchRef::Step(&step.0.scratch),
-            (None, Some(scope)) => ScratchRef::Thread(scope.scratches.entry()),
-            (None, None) => ScratchRef::Step(&self.shared.outside),
+        match (&self.step, &self.run, &self.call_scope) {
+            (Some(step), _, _) => ScratchRef::Step(&step.0.scratch),
+            (None, Some(run), _) => ScratchRef::Run(run),
+            (None, None, Some(scope)) => ScratchRef::Thread(scope.scratches.entry()),
+            (None, None, None) => ScratchRef::Step(&self.shared.outside),
         }
     }
 
@@ -691,32 +704,42 @@ impl IoPort {
 
     /// Install `answer` for the steps this port's views run, until the guard drops.
     pub(crate) fn answer_now(&self, answer: Arc<NowFn>) -> AnswerNow<'_> {
-        self.install_now(NowCall::Host(answer))
+        self.install_now(self.now_slot(), NowCall::Host(answer))
+    }
+
+    /// [`Self::answer_now`] on the scratch of `run`: the asks of the views [`Self::view_in`] gave that run's turns.
+    pub(crate) fn answer_now_in(&self, run: Arc<crate::kernel::run_scratch::RunScratch>, answer: Arc<NowFn>) -> AnswerNow<'_> {
+        self.install_now(NowSlot::Run(run), NowCall::Host(answer))
     }
 
     /// Install the kernel's own answerer ([`Self::answer_here`]) for the steps this port's views run, until the guard
     /// drops. Every answer passes the row check of `checks`, as a resumed reply does.
     pub(crate) fn answer_kernel(&self, checks: KernelRowChecks) -> AnswerNow<'_> {
-        self.install_now(NowCall::Kernel(checks))
+        self.install_now(self.now_slot(), NowCall::Kernel(checks))
     }
 
-    fn install_now(&self, call: NowCall) -> AnswerNow<'_> {
-        let slot = self.now_slot();
+    /// [`Self::answer_kernel`] on the scratch of `run`.
+    pub(crate) fn answer_kernel_in(&self, run: Arc<crate::kernel::run_scratch::RunScratch>, checks: KernelRowChecks) -> AnswerNow<'_> {
+        self.install_now(NowSlot::Run(run), NowCall::Kernel(checks))
+    }
+
+    fn install_now(&self, slot: NowSlot, call: NowCall) -> AnswerNow<'_> {
         let previous = self.with_now(&slot, |now| now.replace(call));
         AnswerNow { port: self, previous, slot }
     }
 
     fn now_slot(&self) -> NowSlot {
-        match &self.call_scope {
-            Some(scope) => NowSlot::Thread(scope.scratches.entry()),
-            None => NowSlot::Port,
+        match (&self.run, &self.call_scope) {
+            (Some(run), _) => NowSlot::Run(Arc::clone(run)),
+            (None, Some(scope)) => NowSlot::Thread(scope.scratches.entry()),
+            (None, None) => NowSlot::Port,
         }
     }
 
     fn with_now<R>(&self, slot: &NowSlot, f: impl FnOnce(&mut Option<NowCall>) -> R) -> R {
         match slot {
             NowSlot::Port => f(&mut self.now.lock()),
-            NowSlot::Thread(scratch) => f(&mut scratch.answerer.lock()),
+            NowSlot::Run(scratch) | NowSlot::Thread(scratch) => f(&mut scratch.answerer.lock()),
         }
     }
 
@@ -745,6 +768,15 @@ impl IoPort {
         let installed = self.with_now(&slot, Option::take)?;
         let answered = match &installed {
             NowCall::Host(call) => call(request),
+            // A host's port asks are its host's, never the kernel's answerer's (EXEC-BOUND); an `os/` ask the kernel's
+            // own direct answerer takes (a held `gpu/` ask) is the one exception.
+            NowCall::Kernel(_) if super::hosts::is_port_ask(request) => match request {
+                IoRequest::Os { .. } => {
+                    let direct = self.direct_os.read().clone();
+                    direct.and_then(|direct| direct.ask(request.clone(), self.scratch().site.lock().clone()))
+                }
+                _ => None,
+            },
             NowCall::Kernel(checks) => {
                 let program = Arc::clone(&checks.program.read());
                 let check = crate::kernel::row_intake::RowCheck { program: &program };

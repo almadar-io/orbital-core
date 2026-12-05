@@ -537,10 +537,8 @@ pub struct RuntimeKernel {
     mem: Arc<RwLock<mem_table::MemTable>>,
     /// The `gpu/*` handles and per-device byte budgets the kernel holds; a step works on a staged copy.
     gpu: Arc<gpu_call::GpuState>,
-    /// What a pure `mem/*` read sees: the committed table plus the running step's staged one.
-    mem_view: Arc<mem_table::StepMem>,
-    /// What a step's pure `kernel/*` reads see (EXEC-METAL-5/6).
-    introspect: Arc<kernel_introspect::StepKernel>,
+    /// What every step's pure `kernel/*` reads share (EXEC-METAL-5/6); a turn pairs it with its own scratch.
+    introspect: Arc<kernel_introspect::KernelState>,
     /// Keys of the keyed calls whose asking dispatch is parked (EXEC-CONC-0/1).
     pub(crate) keyed_parks: Arc<keyed_parks::KeyedParks>,
     /// The armed rows of the deadline ticks (EXEC-TICK-9).
@@ -816,11 +814,10 @@ impl RuntimeKernel {
 
         let ended_sessions: Arc<RwLock<HashMap<String, session_life::EndedSession>>> = Arc::default();
         let mem: Arc<RwLock<mem_table::MemTable>> = Arc::default();
-        let mem_view = Arc::new(mem_table::StepMem::new(Arc::clone(&mem), scratches.clone()));
         let view_records: Arc<view_record::ViewRecords> = Arc::default();
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = Arc::default();
         let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = Arc::default();
-        let introspect = Arc::new(kernel_introspect::StepKernel::new(scratches.clone(), Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
+        let introspect = Arc::new(kernel_introspect::KernelState::new(Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
         let renders: Arc<RwLock<RenderStore>> = Arc::default();
         let deadlines: Arc<deadlines::Deadlines> = Arc::default();
         let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = Arc::default();
@@ -853,7 +850,6 @@ impl RuntimeKernel {
             io,
             rows: entity_handler,
             mem,
-            mem_view,
             gpu: Arc::default(),
             introspect,
             sessions: Sessions {

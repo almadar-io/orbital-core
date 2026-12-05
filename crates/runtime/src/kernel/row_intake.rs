@@ -329,12 +329,20 @@ impl super::RuntimeKernel {
     /// across the start of a dispatch and its drive so the first step is answered too. Every answer passes the same row check a resumed
     /// reply passes.
     pub fn answer_now(&self, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
+        self.io.answer_now(self.row_checked(answer))
+    }
+
+    /// [`Self::answer_now`] for the run whose scratch is `run`.
+    pub(crate) fn answer_now_in(&self, run: Arc<super::run_scratch::RunScratch>, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
+        self.io.answer_now_in(run, self.row_checked(answer))
+    }
+
+    fn row_checked(&self, answer: Arc<crate::resumable::NowFn>) -> Arc<crate::resumable::NowFn> {
         let program = Arc::clone(&self.registry.program);
-        let checked: Arc<crate::resumable::NowFn> = Arc::new(move |request: &crate::resumable::IoRequest| {
+        Arc::new(move |request: &crate::resumable::IoRequest| {
             let snapshot = Arc::clone(&program.read());
             answer(request).map(|answer| RowCheck { program: &snapshot }.checked_answer(request, answer))
-        });
-        self.io.answer_now(checked)
+        })
     }
 
     /// Let the kernel answer the asks its steps make at the ask point until the guard drops, with what it answers a
@@ -342,6 +350,11 @@ impl super::RuntimeKernel {
     /// ([`Self::answer_now`]) and passes every answer through the same row check.
     pub(crate) fn answer_kernel_now(&self) -> crate::resumable::AnswerNow<'_> {
         self.io.answer_kernel(super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program) })
+    }
+
+    /// [`Self::answer_kernel_now`] for the run whose scratch is `run`: only the asks of that run's turns are answered.
+    pub(crate) fn answer_kernel_now_in(&self, run: Arc<super::run_scratch::RunScratch>) -> crate::resumable::AnswerNow<'_> {
+        self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program) })
     }
 
     /// Hold the rows of `[runtime]` entities in the kernel's own memory, never a host ask: what a host that answers this

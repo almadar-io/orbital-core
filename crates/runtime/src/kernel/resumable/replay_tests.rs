@@ -880,3 +880,39 @@ fn control_the_setting_thread_reads_its_own_call_facts() {
     port.set_substrate_call(None, Some("k".to_string()));
     assert_eq!(port.scratch().substrate_key.lock().clone(), Some("k".to_string()));
 }
+
+fn run_scratch() -> Arc<crate::kernel::run_scratch::RunScratch> {
+    Arc::default()
+}
+
+#[test]
+fn an_answerer_one_run_installs_is_not_seen_by_another_runs_asks_on_the_same_port() {
+    let port = scoped_port();
+    let (mine, other) = (run_scratch(), run_scratch());
+    let _installed = port.answer_now_in(
+        Arc::clone(&mine),
+        Arc::new(|request: &IoRequest| matches!(request, IoRequest::Random { .. }).then(|| IoAnswer::Random(Ok(vec![9, 9, 9, 9].into())))),
+    );
+    assert_ne!(port.view_in(None, other).random(4), Ok(vec![9, 9, 9, 9]), "another run's answerer answered this run's ask");
+}
+
+#[test]
+fn control_the_run_that_installed_the_answerer_is_answered_by_it_on_any_thread() {
+    let port = scoped_port();
+    let mine = run_scratch();
+    let _installed = port.answer_now_in(
+        Arc::clone(&mine),
+        Arc::new(|request: &IoRequest| matches!(request, IoRequest::Random { .. }).then(|| IoAnswer::Random(Ok(vec![9, 9, 9, 9].into())))),
+    );
+    let answered = std::thread::scope(|threads| threads.spawn(|| port.view_in(None, mine).random(4)).join().unwrap());
+    assert_eq!(answered, Ok(vec![9, 9, 9, 9]));
+}
+
+#[test]
+fn call_facts_set_outside_a_step_on_one_run_are_not_another_runs() {
+    let port = scoped_port();
+    let (mine, other) = (run_scratch(), run_scratch());
+    port.view_in(None, Arc::clone(&mine)).set_substrate_call(None, Some("k".to_string()));
+    assert_eq!(port.view_in(None, other).scratch().substrate_key.lock().clone(), None, "another run's call facts leaked into this one's asks");
+    assert_eq!(port.view_in(None, mine).scratch().substrate_key.lock().clone(), Some("k".to_string()));
+}

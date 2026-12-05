@@ -27,9 +27,9 @@ pub(super) struct Position {
     worklist: Option<Arc<Vec<WorklistEntry>>>,
 }
 
-/// What a step's pure `kernel/*` reads see; one instance serves every step, and each run's [`Position`] is held by its own scratch.
-pub(super) struct StepKernel {
-    scratches: super::run_scratch::ScratchKey,
+/// What every step's `kernel/*` reads share: the kernel's port, program, guests and step reader. Each run's [`Position`] is
+/// held by its own scratch and read through a [`StepKernel`].
+pub(super) struct KernelState {
     io: Arc<IoPort>,
     /// The registered program: its os grants answer each read, and a declared `kernel` grant turns the reads on.
     program: super::program_snapshot::ProgramSlot,
@@ -42,20 +42,39 @@ pub(super) struct StepKernel {
     pub(super) client_run: orbital_core_base::sync::Mutex<Option<Vec<(String, ProcessEventResult)>>>,
 }
 
+impl std::fmt::Debug for KernelState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelState").finish_non_exhaustive()
+    }
+}
+
+/// What a pure `kernel/*` read sees in one step: the shared kernel state and the scratch of the run the step belongs to.
+pub(super) struct StepKernel {
+    state: Arc<KernelState>,
+    scratch: Arc<super::run_scratch::RunScratch>,
+}
+
 impl std::fmt::Debug for StepKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StepKernel").finish_non_exhaustive()
     }
 }
 
-impl StepKernel {
+impl std::ops::Deref for StepKernel {
+    type Target = KernelState;
+
+    fn deref(&self) -> &KernelState {
+        &self.state
+    }
+}
+
+impl KernelState {
     pub(super) fn new(
-        scratches: super::run_scratch::ScratchKey,
         io: Arc<IoPort>,
         program: super::program_snapshot::ProgramSlot,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { scratches, io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None) }
+        Self { io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None) }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
@@ -70,16 +89,16 @@ impl StepKernel {
     fn grants(&self) -> Arc<OsGrantTable> {
         Arc::clone(&self.program.read().os_grants)
     }
+}
 
+impl StepKernel {
     fn position<R>(&self, read: impl FnOnce(&Position) -> R) -> R {
-        let scratch = self.scratches.current();
-        let position = scratch.position.read();
+        let position = self.scratch.position.read();
         read(&position)
     }
 
     pub(super) fn note(&self, write: impl FnOnce(&mut Position)) {
-        let scratch = self.scratches.current();
-        write(&mut scratch.position.write());
+        write(&mut self.scratch.position.write());
     }
 
 }
@@ -995,12 +1014,18 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
     first.into_iter().chain(second).collect()
 }
 
-impl RuntimeKernel {
-    /// What a step's pure `kernel/*` reads see.
-    pub(super) fn kernel_introspect(&self) -> Arc<dyn KernelIntrospect> {
-        self.introspect.clone()
+impl crate::kernel::Turn<'_> {
+    /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
+    pub(super) fn step_kernel(&self) -> StepKernel {
+        StepKernel { state: Arc::clone(&self.introspect), scratch: self.scratch() }
     }
 
+    pub(super) fn kernel_introspect(&self) -> Arc<dyn KernelIntrospect> {
+        Arc::new(self.step_kernel())
+    }
+}
+
+impl RuntimeKernel {
     /// `program/inputs { turns }`'s `tables`: `[{ table, entries }]`, how many entries each kernel table holds now. The
     /// owner kernels share these tables, so the program kernel's are the whole program's. One lock at a time.
     pub fn tables_fact(&self) -> Value {
@@ -1198,6 +1223,14 @@ impl RuntimeKernel {
         counted
     }
 
+    pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {
+        for (event, front) in &directives {
+            *queue = moved(std::mem::take(queue), event, *front);
+        }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     /// The step about to run is the `step`th delivery of its dispatch, with `pending` still on the worklist. Only an
     /// orbital whose grants cover `kernel/*` reads gets the worklist copied.
     pub(super) fn note_step<'a>(&self, trait_name: &str, step: usize, pending: impl Iterator<Item = &'a CascadeItem>) {
@@ -1216,20 +1249,12 @@ impl RuntimeKernel {
         } else {
             Vec::new()
         };
-        self.introspect.note(|position| {
+        self.step_kernel().note(|position| {
             position.step = step as u64;
             position.worklist = Some(Arc::new(worklist));
         });
     }
 
-    pub(super) fn reorder_queue(&self, queue: &mut VecDeque<CascadeItem>, directives: Vec<(String, bool)>) {
-        for (event, front) in &directives {
-            *queue = moved(std::mem::take(queue), event, *front);
-        }
-    }
-}
-
-impl crate::kernel::Turn<'_> {
     /// The frame the step about to run stands on.
     pub(super) fn note_frame(&self, trait_name: &str, state: &str, event: &str, entity_id: &str, now: f64) {
         if !self.introspect.enabled() {
@@ -1237,7 +1262,7 @@ impl crate::kernel::Turn<'_> {
         }
         let orbital = self.emit_source(trait_name).orbital;
         let dispatch = self.held_dispatch().unwrap_or(0);
-        self.introspect.note(|position| {
+        self.step_kernel().note(|position| {
             position.trait_name = trait_name.to_string();
             position.state = state.to_string();
             position.event = event.to_string();
@@ -1252,7 +1277,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn settle_kernel_step(&self) {
         self.scratch().queue_directives.write().clear();
         if self.introspect.enabled() {
-            self.introspect.note(|position| {
+            self.step_kernel().note(|position| {
                 position.worklist = None;
             });
         }
@@ -1267,7 +1292,7 @@ impl crate::kernel::Turn<'_> {
                 let (Some(guest), Some(request)) = (args.first(), args.get(1)) else {
                     return Some(Err(OsError::new(OsErrorKind::Invalid, "kernel/commit: takes the guest handle and the request")));
                 };
-                let prepared = match self.introspect.prepared(guest, request, true) {
+                let prepared = match self.step_kernel().prepared(guest, request, true) {
                     Ok(prepared) => prepared,
                     Err(failure) => return Some(Err(OsError::new(OsErrorKind::Invalid, failure))),
                 };
@@ -1320,8 +1345,8 @@ mod tests {
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
 
-    fn stand(kernel: &RuntimeKernel, event: &str) {
-        kernel.introspect.note(|position| {
+    fn stand(turn: &crate::kernel::Turn<'_>, event: &str) {
+        turn.step_kernel().note(|position| {
             position.event = event.to_string();
             position.worklist = Some(Arc::new(vec![WorklistEntry { event: event.to_string(), trait_name: "T".to_string(), orbital: "O".to_string() }]));
         });
@@ -1334,8 +1359,9 @@ mod tests {
         }
     }
 
-    fn seen(kernel: &RuntimeKernel) -> (Value, Value) {
-        (kernel.introspect.worklist(), kernel.introspect.frame())
+    fn seen(turn: &crate::kernel::Turn<'_>) -> (Value, Value) {
+        let view = turn.step_kernel();
+        (view.worklist(), view.frame())
     }
 
     #[test]
@@ -1345,9 +1371,10 @@ mod tests {
         let run = |event: &'static str| {
             let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
             std::thread::spawn(move || {
-                stand(&kernel, event);
+                let turn = kernel.program_turn();
+                stand(&turn, event);
                 barrier.wait();
-                let seen = seen(&kernel);
+                let seen = seen(&turn);
                 barrier.wait();
                 seen
             })
@@ -1356,14 +1383,16 @@ mod tests {
         let (first, second) = (first.join().unwrap(), second.join().unwrap());
         assert_ne!(first, second, "the runs read one position");
         assert_eq!(listed(&first.0), 1);
-        assert_eq!(listed(&seen(&kernel).0), 0, "the threads' positions leaked into this thread's");
+        assert_eq!(listed(&seen(&kernel.program_turn()).0), 0, "the threads' positions leaked into this thread's");
     }
 
     #[test]
     fn control_one_thread_reads_the_position_it_stood_on() {
         let kernel = kernel();
-        stand(&kernel, "A");
-        assert_eq!(listed(&kernel.introspect.worklist()), 1);
-        assert_eq!(kernel.introspect.frame(), record([("trait", Value::string("")), ("state", Value::string("")), ("event", Value::string("A")), ("entityId", Value::string(""))]));
+        let turn = kernel.program_turn();
+        stand(&turn, "A");
+        let view = turn.step_kernel();
+        assert_eq!(listed(&view.worklist()), 1);
+        assert_eq!(view.frame(), record([("trait", Value::string("")), ("state", Value::string("")), ("event", Value::string("A")), ("entityId", Value::string(""))]));
     }
 }

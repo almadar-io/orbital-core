@@ -290,6 +290,30 @@ pub(crate) struct Asked {
     _hold: Option<AskingHold>,
 }
 
+impl Asked {
+    /// Whether this rest is the turn that holds its process while asking.
+    fn holds(&self) -> bool {
+        self._hold.is_some()
+    }
+}
+
+/// A turn parked on asks its host answers: its process counts it as asking until [`Self::answer`] sends it its rest.
+pub(crate) struct HostParked {
+    pool: Arc<OwnerPool>,
+    who: ProcessId,
+    pub(crate) turn: YieldedTurn,
+    hold: Option<AskingHold>,
+}
+
+impl HostParked {
+    /// The host's `replies`: the turn goes to the front of its process's mailbox, where its rest resumes with them.
+    pub(crate) fn answer(self, replies: Vec<crate::resumable::IoReply>) {
+        let Self { pool, who, mut turn, hold } = self;
+        turn.asked = Some(Asked { replies: Ok(replies), _hold: hold });
+        pool.send_front(who, Box::new(turn));
+    }
+}
+
 /// A process whose turn waits on host asks: its mailbox runs no other message, a call included, since that turn waits on
 /// nobody's caller and its step is not over (EXEC-CONC-1).
 pub(crate) struct AskingHold {
@@ -1948,11 +1972,11 @@ impl OwnerPool {
             // the answer waits on it, as a call (EXEC-CONC-1, EXEC-CONC-3).
             (OwnerMessage::Dispatch(message), _) if message.dispatch.for_ask.is_some_and(|thread| proc.answering.contains(&thread)) => true,
             // A turn waiting on host asks waits on nobody's caller: only its own rest runs (S9).
-            (OwnerMessage::Continue(turn), _) if asking => turn.asked.is_some(),
+            (OwnerMessage::Continue(turn), _) if asking => turn.asked.as_ref().is_some_and(Asked::holds),
             _ if asking => false,
             // The rest of a dispatch is its process's own next message: it runs whatever its owner's hold, which is its
             // own (P5-4, P-058 L1), and the process's other messages stay behind it in the mailbox until it has ended.
-            (OwnerMessage::Continue(turn), _) if turn.abandoned || turn.continuation.running || turn.viewer || turn.session_turn.is_some() => true,
+            (OwnerMessage::Continue(turn), _) if turn.abandoned || turn.continuation.running || turn.viewer || turn.session_turn.is_some() || turn.asked.is_some() => true,
             // A call is always admitted, held or not: the turn holding its owner may be waiting on its caller (P-058 L1). Only
             // one to an instance a parked called unit holds waits (P-058 L2).
             (OwnerMessage::Call(unit, _), _) => !proc.instances.iter().any(|held| held.trait_name == self.row_owner(unit.trait_name()) && held.row == unit.row()),
@@ -2096,6 +2120,7 @@ impl OwnerPool {
         let turn_began = super::scheduler::clock_ns();
         let in_turn = InMailboxTurn::enter(MailboxTurn { pool: self as *const Self as usize, to, kind, process: Some(id.clone()), row_dispatch });
         let acting = kernel.act_as(id.clone());
+        let _message_turn = kernel.message_turn(id.clone());
         // A message that panics is dropped, a call's caller answered with the crash, and the mailbox goes on (R3).
         let ran = contained(|| {
             // The rest of a dispatch that was running when its session's end was asked ends whole (owner 2026-12-01); one
@@ -2796,6 +2821,23 @@ impl RuntimeKernel {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the I/O pool refused a parked turn's host asks; the turn ends");
         }
         Ok(())
+    }
+
+    /// Park `turn`, whose dispatch waits on `requests` the host answers (its flight hands them over), as a turn parked on
+    /// the I/O pool's answers is: its process counts it as asking and admits nothing but its rest ([`AskingHold`]). The
+    /// host's replies come through [`HostParked::answer`], which puts the turn at the front of its mailbox.
+    pub(crate) fn park_for_host(&self, mut turn: YieldedTurn, frame: Option<String>, holds: bool, requests: Vec<crate::resumable::PendingRequest>) -> Result<HostParked, (YieldedTurn, Vec<crate::resumable::PendingRequest>)> {
+        let pool = Arc::clone(&self.owners);
+        let session = turn.continuation.run.session().map(str::to_string);
+        let Some(who) = frame.map(ProcessId::Frame).or_else(|| self.running_process(session.as_deref())) else { return Err((turn, requests)) };
+        // Only an unkeyed ask holds the process; a keyed one leaves it free (EXEC-CONC-1).
+        let hold = holds.then(|| {
+            pool.procs.lock().proc_mut(&who).asking += 1;
+            AskingHold { pool: Arc::clone(&pool), process: who.clone() }
+        });
+        turn.parked_ns = super::scheduler::clock_ns();
+        ParkCounts::note(&pool.parks.on_host_asks);
+        Ok(HostParked { pool, who, turn, hold })
     }
 
     /// Park `turn`, whose dispatch waits on a store call, until that call's reply lands (P5-4): it keeps the session turn
@@ -4719,6 +4761,16 @@ mod store_ask_frame_tests {
     }
 }
 
+impl crate::kernel::Turn<'_> {
+    /// The scheduler place of the process this turn acts as; `None` for the program's, or for none.
+    pub(crate) fn owner_index(&self) -> Option<usize> {
+        match self.acting()? {
+            ProcessId::Program => None,
+            process => self.kernel().owners.place_of(&process),
+        }
+    }
+}
+
 impl RuntimeKernel {
     /// The process this thread acts as on this kernel, innermost (P-058 W16): a mailbox turn's, or an in-place entry's.
     pub(crate) fn acting(&self) -> Option<ProcessId> {
@@ -4729,7 +4781,7 @@ impl RuntimeKernel {
     /// or earlier host work waits in its mailbox (EXEC-CONC-2).
     pub fn host_run_waits(&self, session: Option<&str>) -> bool {
         let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
-        self.owner_pool().procs.lock().map.get(&process).is_some_and(|proc| proc.held > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun(_))))
+        self.owner_pool().procs.lock().map.get(&process).is_some_and(|proc| proc.held > 0 || proc.asking > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun(_))))
     }
 
     /// Post `work`, a host's raw run for `session`'s process, to its mailbox: it runs once no host run holds the process,

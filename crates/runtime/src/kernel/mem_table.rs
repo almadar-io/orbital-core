@@ -735,17 +735,16 @@ impl MemTable {
 /// What a pure `mem/*` read sees: the running step's staged table when it has one, else the committed one.
 pub(super) struct StepMem {
     committed: Arc<RwLock<MemTable>>,
-    scratches: super::run_scratch::ScratchKey,
+    scratch: Arc<super::run_scratch::RunScratch>,
 }
 
 impl StepMem {
-    pub(super) fn new(committed: Arc<RwLock<MemTable>>, scratches: super::run_scratch::ScratchKey) -> Self {
-        Self { committed, scratches }
+    pub(super) fn new(committed: Arc<RwLock<MemTable>>, scratch: Arc<super::run_scratch::RunScratch>) -> Self {
+        Self { committed, scratch }
     }
 
     fn seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
-        let scratch = self.scratches.current();
-        let staged = scratch.mem_change.read();
+        let staged = self.scratch.mem_change.read();
         match &*staged {
             Some(table) => f(table),
             None => f(&self.committed.read()),
@@ -779,11 +778,14 @@ impl KernelMem for StepMem {
     }
 }
 
-impl RuntimeKernel {
-    /// The memory a step's pure `mem/*` reads see.
+impl crate::kernel::Turn<'_> {
+    /// The memory this turn's pure `mem/*` reads see: its own scratch's staged table over the committed one.
     pub(super) fn kernel_mem(&self) -> Arc<dyn KernelMem> {
-        self.mem_view.clone()
+        Arc::new(StepMem::new(Arc::clone(&self.mem), self.scratch()))
     }
+}
+
+impl RuntimeKernel {
 
     /// The bytes of the block a live Borrow lends, as the running step sees them, for an `ffi/call` pointer argument or a `gpu/submit` write's data;
     /// `exclusive` demands an exclusive borrow (a `mutptr`).
@@ -800,7 +802,7 @@ impl RuntimeKernel {
     }
 
     fn mem_seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
-        self.mem_view.seen(f)
+        StepMem::new(Arc::clone(&self.mem), self.scratch()).seen(f)
     }
 
     /// The storage of the `shared` arena a live Arena handle names, as the running step sees it: the one `Arc` a kernel

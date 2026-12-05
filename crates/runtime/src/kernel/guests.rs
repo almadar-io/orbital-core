@@ -456,13 +456,12 @@ pub(crate) fn run_session(
         }
         // A host's `program/dispatch` into a guest is the guest program's own step (EXEC-IDENTITY-3: it may name the
         // session it signs in); the opener's session is the host's, not one of the guest's.
-        let progress = session
-            .kernel
-            .program_turn()
-            .start_dispatch(trait_name, row, event, payload.clone(), None, None)
-            .map_err(|e| io(format!("program/dispatch: {e}")))?;
-        let ran = crate::resumable::drive_concurrent(&session.kernel, progress, answer)
-            .map_err(|e| io(format!("program/dispatch: {e}")))?;
+        let (start_trait, start_row, start_event, start_payload) = (trait_name.clone(), row.map(str::to_string), event.to_string(), payload.clone());
+        let start: super::viewer_dispatch::DispatchStart =
+            Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, start_payload, None, None));
+        let ran = post_guest_start(&session.kernel, None, Some((trait_name.as_str(), event)), start, Some(answer))
+            .map_err(|e| io(format!("program/dispatch: {e}")))?
+            .ok_or_else(|| io("program/dispatch: the step asked no host, yet was left parked on one".to_string()))?;
         outcomes.extend(ran);
     }
     let replied = match (reply, &waiting) {
@@ -522,15 +521,99 @@ pub(super) fn session_option(options: Option<&Value>, op: &str) -> Result<Option
     }
 }
 
-/// The outcomes of one tick firing on a guest with no host.
+/// One route mount into the guest `kernel`, for the tab `client` (the program when none), begun as a host begins one:
+/// posted to the guest's process, the host waiting on its one reply (EXEC-SEED-7).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn post_guest_mount(
+    kernel: &Arc<RuntimeKernel>,
+    client: Option<&str>,
+    route: Option<&str>,
+    seeds: &[MountSeed],
+    payload: Value,
+) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+    use super::viewer_dispatch::{PostTo, RouteMount};
+    let mount = RouteMount { route: route.map(str::to_string), crumb: None, seeds: seeds.to_vec(), entity_id: None, payload };
+    let to = PostTo::Guest { calls_back: false, program_only: false };
+    let reply = kernel.post_route_mount(&kernel.host_turn(client), mount, client.map(str::to_string), None, to);
+    kernel.await_served_entry(reply)
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn post_guest_mount(
+    kernel: &Arc<RuntimeKernel>,
+    client: Option<&str>,
+    route: Option<&str>,
+    seeds: &[MountSeed],
+    payload: Value,
+) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+    kernel.host_turn(client).dispatch_route_mount(route, seeds, None, payload).map_err(Into::into)
+}
+
+/// One dispatch `start` begins in the guest `kernel`, for the tab `client` (the program when none), posted to the guest's
+/// process as a host's request is. The host answers each ask the dispatch parks on with `answer`; with none, `Ok(None)`
+/// says the dispatch asked a host (the parked turn is ended) and the caller refuses it.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn post_guest_start(
+    kernel: &Arc<RuntimeKernel>,
+    client: Option<&str>,
+    named: Option<(&str, &str)>,
+    start: super::viewer_dispatch::DispatchStart,
+    answer: Option<&(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync)>,
+) -> Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> {
+    use super::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
+    kernel.answer_calls_by_host();
+    let token = kernel
+        .host_token()
+        .ok_or_else(|| super::KernelError::Internal("a guest's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
+    let mut dispatch = ViewerDispatch::new(client.map(str::to_string), None, None, start).asked_by_host(token);
+    if let Some((trait_name, event)) = named {
+        dispatch = dispatch.naming(trait_name, event);
+    }
+    let reply = kernel.host_turn(client).post_dispatch(dispatch, PostTo::Guest { calls_back: false, program_only: false });
+    loop {
+        match kernel.wait_posted(token, &reply, &[]) {
+            HostWait::Replied => return reply.wait().map(Some),
+            HostWait::Asking(asked) => {
+                let Some(answer) = answer else {
+                    kernel.drop_posted(asked);
+                    return Ok(None);
+                };
+                let requests = kernel.posted_requests(asked);
+                let _off = super::scheduler::TurnBudget::off();
+                kernel.answer_posted(asked, crate::resumable::answer_batch(&requests, answer));
+            }
+            HostWait::Idle if reply.ready() => return reply.wait().map(Some),
+            HostWait::Idle => {
+                return Err(super::KernelError::SelfWait("the guest's dispatch can never be answered: nothing is runnable on its calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into());
+            }
+        }
+    }
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn post_guest_start(
+    kernel: &Arc<RuntimeKernel>,
+    client: Option<&str>,
+    _named: Option<(&str, &str)>,
+    start: super::viewer_dispatch::DispatchStart,
+    answer: Option<&(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync)>,
+) -> Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> {
+    match (start(&kernel.host_turn(client))?, answer) {
+        (crate::resumable::Progress::Done(done), _) => Ok(Some(done)),
+        (progress, Some(answer)) => crate::resumable::drive_concurrent(kernel, progress, answer).map(Some),
+        (crate::resumable::Progress::Await { .. }, None) => Ok(None),
+    }
+}
+
+/// The outcomes of one tick firing on a guest with no host: a firing that parked on a host ask is refused, there is none.
 fn ticked(
-    progress: Result<crate::resumable::Progress<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError>,
+    posted: Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError>,
     trait_name: &str,
     tick: &str,
 ) -> Result<crate::resumable::DispatchOutcomes, AgentPortFailure> {
-    match progress {
-        Ok(crate::resumable::Progress::Done(done)) => Ok(done),
-        Ok(crate::resumable::Progress::Await { .. }) => Err(failure(format!(
+    match posted {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => Err(failure(format!(
             "program/tick: tick {tick} of {trait_name} asked a host, and this guest has none"
         ))),
         Err(error) => Err(failure(format!("program/tick: tick {tick} of {trait_name}: {error}"))),
@@ -685,6 +768,7 @@ fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects
 /// Run an admitted request in its session as a host runs it: with the payload the host's request runs with
 /// (`request_payload`, EXEC-DIST-18), a mount through the route mount, anything else to its target.
 fn run_guest_request(
+    kernel: &Arc<RuntimeKernel>,
     guest: &crate::kernel::Turn<'_>,
     request: &crate::effects::response::EventRequest,
     payload: Value,
@@ -693,10 +777,10 @@ fn run_guest_request(
     guest.take_key_refusal();
     let ran = match (&request.mount, &request.target_trait) {
         (Some(seeds), _) if !seeds.is_empty() || request.route.is_some() => {
-            guest.dispatch_route_mount(request.route.as_deref(), seeds, None, payload)
+            post_guest_mount(kernel, request.client_id.as_deref(), request.route.as_deref(), seeds, payload).map_err(|e| e.to_string())
         }
         (Some(_), _) | (None, None) => Ok(Vec::new()),
-        (None, Some(target)) => guest.dispatch(target, request.entity_id.as_deref(), &request.event, payload),
+        (None, Some(target)) => guest.dispatch(target, request.entity_id.as_deref(), &request.event, payload).map_err(|e| e.to_string()),
     };
     ran.map_err(|e| AgentPortFailure {
         error: format!("program/dispatch: {e}"),
@@ -1330,21 +1414,20 @@ fn routed_mounts(
 
 /// Mount `seeds` in `guest` as the route mount of `route` (EXEC-SEED-7: its `$MOUNT` listeners run first) and collect what moved.
 fn mount_seeds(
-    guest: &crate::kernel::Turn<'_>,
+    kernel: &Arc<RuntimeKernel>,
     host: Option<&dyn super::guest_hosting::GuestHost>,
     route: Option<&str>,
     seeds: &[MountSeed],
     op: &str,
 ) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
+    let guest = kernel.program_turn();
     let payload = route.map_or(Value::Null, |route| guest.route_mount_payload(route));
     // The guest declares what it mounts, as a browser kernel does, so a delivery to a page trait waits for its lifecycle
     // event (EXEC-SEED-2).
     guest.mount_traits(seeds.iter().map(|seed| seed.r#trait.clone()));
     let mounted = match host {
         Some(host) => host.mount(route, seeds, payload),
-        None => guest
-            .dispatch_route_mount(route, seeds, None, payload)
-            .map_err(|e| e.to_string()),
+        None => post_guest_mount(kernel, None, route, seeds, payload).map_err(|e| e.to_string()),
     };
     mounted.map_err(|e| failure(format!("{op}: mounting {}: {e}", route.unwrap_or_default())))
 }
@@ -2095,7 +2178,7 @@ impl crate::kernel::Turn<'_> {
             };
             let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let outcomes = if mount {
-                mount_seeds(&guest.program_turn(), host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
+                mount_seeds(&guest, host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
             } else {
                 Vec::new()
             };
@@ -2472,7 +2555,7 @@ impl crate::kernel::Turn<'_> {
         };
         let _stamp = self.stamp_guest(guest, session.host.is_some());
         let outcomes = if mount {
-            mount_seeds(&guest.program_turn(), session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
+            mount_seeds(guest, session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
         } else {
             Vec::new()
         };
@@ -2893,7 +2976,7 @@ impl crate::kernel::Turn<'_> {
         let turn = guest.host_turn(viewer.as_deref());
         let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
         if let Some(request) = &request {
-            outcomes.extend(run_guest_request(&turn, request, payload.clone())?);
+            outcomes.extend(run_guest_request(guest, &turn, request, payload.clone())?);
         }
         for trait_name in targets.iter().filter(|_| matches!(asked, GuestAsk::Dispatch)) {
             let ran = match &session.host {
@@ -2974,12 +3057,10 @@ impl crate::kernel::Turn<'_> {
                 .into_iter()
                 .map(|row| Value::string(row.entity_id.unwrap_or_default()))
                 .collect::<Vec<_>>();
-            let done = ticked(
-                match viewer.as_deref() {
-                    Some(client) => guest.host_turn(Some(client)),
-                    None => guest.program_turn(),
-                }
-                .start_dispatch_tick(&trait_name, None, &tick), &trait_name, &tick)?;
+            let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
+            let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
+            let event = orbital_core_base::bus_event::tick_event_key(&tick);
+            let done = ticked(post_guest_start(guest, viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), start, None), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -2999,12 +3080,10 @@ impl crate::kernel::Turn<'_> {
             }
             for (armed, rows) in by_session {
                 let done = {
-                    ticked(
-                        match &armed {
-                            Some(armed) => guest.host_turn(Some(armed)),
-                            None => guest.program_turn(),
-                        }
-                        .start_tick_rows(&trait_name, &tick, &rows), &trait_name, &tick)?
+                    let (start_trait, start_tick, start_rows) = (trait_name.clone(), tick.clone(), rows.clone());
+                    let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &start_rows));
+                    let event = orbital_core_base::bus_event::tick_event_key(&tick);
+                    ticked(post_guest_start(guest, armed.as_deref(), Some((trait_name.as_str(), event.as_str())), start, None), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));

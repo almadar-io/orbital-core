@@ -40,6 +40,8 @@ pub struct ViewerDispatch {
     /// The token a host-answered kernel's host answers this dispatch's asks under: its turn parks on host asks with it
     /// ([`super::here_runner::HereRunner::park_asked`]) instead of answering them in a scope.
     pub(crate) asked_by_host: Option<u64>,
+    /// The viewer's locale the request carried: the message's turn enters it where it enters the viewer thread.
+    pub(crate) locale: Option<String>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
     pub(crate) _ticket: Option<super::mount_barrier::LineageTicket>,
 }
@@ -49,7 +51,7 @@ impl ViewerDispatch {
     /// per-thread state around each of its turns.
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, _ticket }
+        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, locale: None, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.
@@ -68,6 +70,12 @@ impl ViewerDispatch {
     /// This dispatch with its host asks answered under `token` (a host-answered kernel's embedded server).
     pub fn asked_by_host(mut self, token: u64) -> Self {
         self.asked_by_host = Some(token);
+        self
+    }
+
+    /// This dispatch as one the viewer asked in `locale`.
+    pub fn in_locale(mut self, locale: Option<&str>) -> Self {
+        self.locale = locale.map(str::to_string);
         self
     }
 

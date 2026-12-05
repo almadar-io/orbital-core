@@ -241,10 +241,14 @@ impl RuntimeKernel {
         let program = self.owners.program().upgrade();
         let on = program.as_deref().unwrap_or(self);
         let entered = on.viewer_turn(&thread);
-        let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, .. } = dispatch;
+        let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, locale, .. } = dispatch;
         let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
         let _serving = entered.serving(scope.handle());
         let held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);
+        let _locale = match locale.as_deref().map(|locale| entered.enter_locale(Some(locale))).transpose() {
+            Ok(guard) => guard,
+            Err(error) => return self.end_held(runner, held, Err(DispatchError::Kernel(error))),
+        };
         let started = {
             let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
             start(&entered)
@@ -272,6 +276,7 @@ impl RuntimeKernel {
         if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
             self.turn(Arc::clone(&end.context)).route_resumed(&end.site, &mut end.route);
         }
+        let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
         let replies = match asked.map(|asked| asked.replies) {
             None => Vec::new(),
             Some(Ok(replies)) => replies,
@@ -305,7 +310,10 @@ impl RuntimeKernel {
             Asking::Asked(continuation, requests) if pooled => return self.park_held_on_host_asks(runner, held, continuation, requests),
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
-                return here.park_asked(self, token, held, continuation, requests);
+                let (holds, what, frame) = (held.holds_its_process() && continuation.holds_process(), held.what(), held.frame());
+                let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
+                let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+                return here.park_asked(self, token, turn, frame, holds, requests);
             }
         };
         self.yield_held(runner, held, continuation, parked);

@@ -9,7 +9,8 @@ use crate::kernel::owners::DetachedScope;
 use crate::kernel::resumable::StepHandle;
 use crate::kernel::run_scratch::RunScratch;
 use crate::kernel::{identity_session::RunIdentity, IoPort, RuntimeKernel};
-use std::cell::RefCell;
+use crate::kernel::process::ProcessId;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 /// The contexts a turn entered past its first: inline while the work nests no deeper than a step usually does.
@@ -31,6 +32,10 @@ pub struct Turn<'k> {
     first: Frame,
     /// The contexts the work entered since, innermost last.
     frames: RefCell<Nested>,
+    /// The process whose message this turn runs; `None` for a turn no mailbox message made.
+    process: Option<ProcessId>,
+    /// How many units this turn has entered and not yet left.
+    units_entered: Cell<usize>,
     /// Migration only (P-058 step 11): this turn's first context on the thread's frames, for code not yet stepping by its
     /// turn.
     _root: Option<ThreadEntry>,
@@ -69,12 +74,14 @@ enum ThreadEntry {
 /// A unit entered on a turn until it drops.
 pub(crate) struct TurnUnit<'t> {
     frames: &'t RefCell<Nested>,
+    entered: &'t Cell<usize>,
     depth: usize,
     _thread: UnitGuard<'t>,
 }
 
 impl Drop for TurnUnit<'_> {
     fn drop(&mut self) {
+        self.entered.set(self.entered.get() - 1);
         self.frames.borrow_mut().truncate(self.depth);
     }
 }
@@ -99,6 +106,14 @@ impl RuntimeKernel {
         let context = Arc::clone(&thread.context);
         let detached = context.is_detached();
         Turn::born(self, Frame { context, tick: false, detached }, Some(root))
+    }
+
+    /// The turn of `process`'s mailbox message: it names its process by value and enters nothing on the thread.
+    pub(crate) fn message_turn(&self, process: ProcessId) -> Turn<'_> {
+        let context = Arc::new(RunContext::with_scratch(Arc::default()));
+        let mut turn = Turn::born(self, Frame { context, tick: false, detached: false }, None);
+        turn.process = Some(process);
+        turn
     }
 
     /// A turn stepping in a copy of `context`.
@@ -153,7 +168,7 @@ impl RuntimeKernel {
 
 impl<'k> Turn<'k> {
     fn born(kernel: &'k RuntimeKernel, first: Frame, root: Option<ThreadEntry>) -> Self {
-        Turn { kernel, first, frames: RefCell::new(Nested::new()), _root: root, _acting: None }
+        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), _root: root, _acting: None }
     }
 
     /// The kernel this turn runs on.
@@ -174,12 +189,23 @@ impl<'k> Turn<'k> {
     /// This turn's work as `process` steps it, on the same kernel (P-058 W16): the same context, entered under that
     /// process, so the step's frames and scratch are the process's, as a scheduler kernel's were.
     pub(crate) fn acting_as(&self, process: crate::kernel::process::ProcessId) -> Turn<'k> {
-        let acting = Some(self.kernel.act_as(process));
+        let acting = Some(self.kernel.act_as(process.clone()));
         let frame = self.innermost(Frame::clone);
         let root = ThreadEntry::Frame(self.kernel.push_context(Arc::clone(&frame.context), frame.tick, frame.detached));
         let mut turn = Turn::born(self.kernel, frame, Some(root));
         turn._acting = acting;
+        turn.process = Some(process);
         turn
+    }
+
+    /// The process this turn acts as: the one whose message it runs, else the one its thread acts as.
+    pub(crate) fn acting(&self) -> Option<ProcessId> {
+        self.process.clone().or_else(|| self.kernel.acting())
+    }
+
+    /// Whether this turn is inside a unit it entered.
+    pub(crate) fn unit_entered(&self) -> bool {
+        self.units_entered.get() > 0
     }
 
     fn innermost<R>(&self, read: impl FnOnce(&Frame) -> R) -> R {
@@ -209,7 +235,8 @@ impl<'k> Turn<'k> {
         let mut frames = self.frames.borrow_mut();
         let depth = frames.len();
         frames.push(Frame { context: Arc::clone(&thread.context), tick: false, detached });
-        TurnUnit { frames: &self.frames, depth, _thread: thread }
+        self.units_entered.set(self.units_entered.get() + 1);
+        TurnUnit { frames: &self.frames, entered: &self.units_entered, depth, _thread: thread }
     }
 
     /// The context this turn steps in now.
@@ -372,6 +399,22 @@ mod tests {
         let program = kernel.program_turn();
         assert!(program.thread_session().is_none(), "a program turn read the session its thread entered");
         assert_eq!(kernel.host_turn(Some("b")).thread_session().as_deref(), Some("b"), "control: a tab's turn names its own");
+    }
+
+    // A message's turn names its process and reads inside-a-unit from itself, not from its thread.
+    #[test]
+    fn a_message_turn_carries_its_process_and_its_unit_flag() {
+        use crate::kernel::process::ProcessId;
+        let kernel = kernel();
+        let turn = kernel.message_turn(ProcessId::Session("s".to_string()));
+        assert_eq!(turn.acting(), Some(ProcessId::Session("s".to_string())));
+        assert!(!turn.unit_entered());
+        {
+            let _unit = turn.enter_unit(Arc::new(super::super::RunContext::unit(None, None, None, false, false)));
+            assert!(turn.unit_entered());
+        }
+        assert!(!turn.unit_entered());
+        assert!(kernel.host_turn(None).acting().is_none(), "control: a turn no message made reads its thread");
     }
 
     // Control: what a turn enters is its own, innermost last, and is put back when the guard drops.

@@ -4,8 +4,8 @@
 //! [`RuntimeKernel::shared`] is served when it is made shared, so every entry is a message to its Program mailbox and
 //! the caller drains until the reply lands.
 
-use super::owners::{OwnerCompletion, OwnerRunner};
-use super::process_drive::{AskScope, AskScopeOf, Held};
+use super::owners::{HostParked, OwnerCompletion, OwnerRunner, YieldedTurn};
+use super::process_drive::{AskScope, AskScopeOf};
 use super::scheduler::here::HereQueue;
 use super::RuntimeKernel;
 use crate::resumable::{CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, PendingRequest};
@@ -14,18 +14,14 @@ use orbital_core_base::value::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// A called unit parked on the host's answers to its asks: its caller is waiting on its reply, and the host answers
-/// through the caller's flight.
-struct AskedCallee {
+/// A turn parked on the host's answers to its asks, by the token its flight names: it is parked in its process's
+/// mailbox record ([`HostParked`]), and the host's answers send it its rest.
+struct AskedTurn {
     token: u64,
-    continuation: DispatchContinuation,
     requests: Vec<PendingRequest>,
-    held: Held,
+    holds: bool,
+    parked: HostParked,
     kernel: Arc<RuntimeKernel>,
-    /// The process the callee steps as, resumed as it again.
-    acting: Option<super::process::ProcessId>,
-    /// The process a parked viewer's dispatch holds until it ends or is dropped (EXEC-CONC-13).
-    hold: Option<super::owners::SessionCallTurn>,
 }
 
 /// The asks of a dispatch on a kernel no host drives: answered by the kernel's own port.
@@ -45,11 +41,9 @@ pub(crate) struct HereRunner {
     /// Whether the host answers the asks of a unit another owner called, through its caller's flight.
     by_host: AtomicBool,
     next_token: AtomicU64,
-    asked: Mutex<Vec<AskedCallee>>,
+    asked: Mutex<Vec<AskedTurn>>,
     /// The call each pending call's slot (its address) sent, by token.
     calls: Mutex<Vec<(usize, u64)>>,
-    /// The hold of a parked viewer's dispatch the host just answered, kept until its resume ends or parks again.
-    carried: Mutex<Vec<(u64, super::owners::SessionCallTurn)>>,
 }
 
 impl HereRunner {
@@ -90,31 +84,26 @@ impl HereRunner {
 
     /// Whether the turn parked on `token` holds its process while the host answers (an unkeyed ask does, EXEC-CONC-13).
     pub(crate) fn holds_of(&self, token: u64) -> bool {
-        self.asked.lock().iter().any(|asked| asked.token == token && asked.continuation.holds_process())
+        self.asked.lock().iter().any(|asked| asked.token == token && asked.parked.turn.continuation.holds_process())
     }
 
     pub(crate) fn requests_of(&self, token: u64) -> Vec<PendingRequest> {
         self.asked.lock().iter().find(|asked| asked.token == token).map(|asked| asked.requests.clone()).unwrap_or_default()
     }
 
-    /// A called unit's host asks: it parks holding them, its caller's flight hands them to the host and the host's answers
-    /// come back through [`Self::answer_asked`].
-    pub(crate) fn park_asked(&self, kernel: &RuntimeKernel, token: u64, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
-        let Some(kernel) = kernel.self_ref.read().clone().and_then(|own| own.upgrade()) else {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a called unit asked the host on a kernel no host holds; its call ends");
-            return drop(held);
+    /// A turn's host asks: it parks holding them in its process's mailbox record, its flight hands them to the host and
+    /// the host's answers come back through [`Self::answer_asked`].
+    pub(crate) fn park_asked(&self, kernel: &RuntimeKernel, token: u64, turn: YieldedTurn, frame: Option<String>, holds: bool, requests: Vec<PendingRequest>) {
+        let Some(own) = kernel.self_ref.read().clone().and_then(|own| own.upgrade()) else {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a turn asked the host on a kernel no host holds; its dispatch ends");
+            return;
         };
-        let acting = continuation.owner.as_deref().cloned().or_else(|| kernel.acting());
-        let carried = {
-            let mut carried = self.carried.lock();
-            carried.iter().position(|(carried, _)| *carried == token).map(|at| carried.swap_remove(at).1)
-        };
-        let hold = match carried {
-            Some(hold) => Some(hold),
-            None if held.holds_its_process() && continuation.holds_process() => kernel.hold_parked_owner(continuation.run.session()),
-            None => None,
-        };
-        self.asked.lock().push(AskedCallee { token, continuation, requests, held, kernel, acting, hold });
+        match kernel.park_for_host(turn, frame, holds, requests.clone()) {
+            Ok(parked) => self.asked.lock().push(AskedTurn { token, requests, holds, parked, kernel: own }),
+            Err((turn, _)) => {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "a turn asked the host with no running process to park in; its dispatch ends");
+            }
+        }
     }
 
     /// End the turn parked on `token` unanswered: its rest is dropped and its reply hears that it ended; false when none is
@@ -127,30 +116,16 @@ impl HereRunner {
         taken.is_some()
     }
 
-    /// Give the host's answers to the called unit parked on `token`: it resumes and runs on; false when none is parked on it.
+    /// Give the host's answers to the turn parked on `token`: its rest goes to the front of its process's mailbox and
+    /// resumes there; false when none is parked on it. A caller parked on a callee's asks hands the replies to the callee.
     pub(crate) fn answer_asked(&self, token: u64, replies: Vec<IoReply>) -> bool {
         let taken = {
             let mut asked = self.asked.lock();
             asked.iter().position(|asked| asked.token == token).map(|at| asked.remove(at))
         };
-        let Some(AskedCallee { mut continuation, held, kernel, acting, hold, .. }) = taken else { return false };
-        let replies = kernel.answer_callee(&mut continuation, replies).unwrap_or_default();
-        if let Some(hold) = hold {
-            self.carried.lock().push((token, hold));
-        }
-        let Some(runner) = held.runner() else { return true };
-        let _viewer = held.viewer_thread().map(|thread| kernel.enter_viewer_thread(&thread));
-        let _acting = acting.map(|process| kernel.act_as(process));
-        let _now = kernel.io.kernel_answers().then(|| kernel.answer_kernel_now());
-        match kernel.resume(continuation, replies) {
-            Err(error) => kernel.end_held(&runner, held, Err(error)),
-            Ok(progress) => kernel.drive_held(&runner, progress, held),
-        }
-        let left = {
-            let mut carried = self.carried.lock();
-            carried.iter().position(|(carried, _)| *carried == token).map(|at| carried.swap_remove(at).1)
-        };
-        drop(left);
+        let Some(AskedTurn { mut parked, kernel, .. }) = taken else { return false };
+        let replies = kernel.answer_callee(&mut parked.turn.continuation, replies).unwrap_or_default();
+        parked.answer(replies);
         true
     }
 }

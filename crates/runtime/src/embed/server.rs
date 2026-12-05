@@ -141,6 +141,7 @@ struct QueuedStart {
     token: u64,
     reply: ViewerReply,
     run: Box<RequestRun>,
+    tick: Option<String>,
 }
 
 /// A request that arrived while its process held a parked dispatch: admitted then, opened and posted once its process is
@@ -285,7 +286,7 @@ impl Core {
             return self.settle(Vec::new(), run, None);
         };
         let token = self.kernel.host_token().ok_or_else(|| dispatch_error(DispatchError::Kernel(KernelError::Internal("the embedded server's kernel has no host runner to park a dispatch's host asks under".to_string()))))?;
-        let mut dispatch = ViewerDispatch::new(request.client_id.clone(), None, None, start).asked_by_host(token);
+        let mut dispatch = ViewerDispatch::new(request.client_id.clone(), None, None, start).asked_by_host(token).in_locale(request.locale.as_deref());
         if let Some((trait_name, event)) = named.as_ref() {
             dispatch = dispatch.naming(trait_name, event);
         }
@@ -303,7 +304,7 @@ impl Core {
         match wait {
             HostWait::Idle => {
                 let ticket = ticket.unwrap_or_else(|| self.next_id());
-                self.queued.lock().push(QueuedStart { ticket, token, reply, run });
+                self.queued.lock().push(QueuedStart { ticket, token, reply, run, tick });
                 Ok(ServerProgress::Queued { ticket })
             }
             wait => self.conclude(wait, token, reply, run, tick),
@@ -325,7 +326,8 @@ impl Core {
             HostWait::Asking(asked) => {
                 let requests = self.kernel.posted_requests(asked);
                 let flight = self.next_id();
-                let holds = self.kernel.posted_holds(asked);
+                // A callee's park: the dispatch's own turn waits on that call, holding its process (EXEC-CONC-1).
+                let holds = self.kernel.posted_holds(asked) || asked != token;
                 let park = ParkGuard { kernel: Arc::clone(&self.kernel), token: Some(asked) };
                 self.flights.lock().insert(flight, Flight { park, reply, holds, dispatch: token, run, tick });
                 Ok(ServerProgress::Await { flight, requests })
@@ -340,14 +342,20 @@ impl Core {
     /// Answer the starts that waited for their process once their dispatch has run or parked on host asks, each held for the
     /// host to take with [`EmbeddedServer::next`].
     fn deliver_queued(&self) {
+        // The rest of a dispatch already begun runs before a request that has not started (EXEC-CONC-2).
+        self.conclude_queued();
         self.start_waiting();
+        self.conclude_queued();
+    }
+
+    fn conclude_queued(&self) {
         let waiting = std::mem::take(&mut *self.queued.lock());
-        for QueuedStart { ticket, token, reply, run } in waiting {
+        for QueuedStart { ticket, token, reply, run, tick } in waiting {
             match self.wait_posted(token, &reply) {
-                HostWait::Idle => self.queued.lock().push(QueuedStart { ticket, token, reply, run }),
+                HostWait::Idle => self.queued.lock().push(QueuedStart { ticket, token, reply, run, tick }),
                 wait => {
                     self.dispatch_stream.lock().clear();
-                    let answer = self.conclude(wait, token, reply, run, None);
+                    let answer = self.conclude(wait, token, reply, run, tick);
                     self.answer_ready(ticket, answer);
                 }
             }
@@ -368,7 +376,7 @@ impl Core {
         let posted = |client: Option<String>, to: PostTo| {
             let (trait_name, tick_name, entity_id) = (tick.trait_name.clone(), tick.tick.clone(), run.request.entity_id.clone());
             let start = boxed_start(move |turn| turn.start_dispatch_tick(&trait_name, entity_id.as_deref(), &tick_name));
-            let mut dispatch = ViewerDispatch::new(client, None, None, start).asked_by_host(token).naming(&tick.trait_name, event);
+            let mut dispatch = ViewerDispatch::new(client, None, None, start).asked_by_host(token).in_locale(run.request.locale.as_deref()).naming(&tick.trait_name, event);
             if let (None, Some(row)) = (dispatch.client_id.as_ref(), run.request.entity_id.as_deref()) {
                 dispatch = dispatch.addressed_to(&tick.trait_name, row);
             }
@@ -1174,19 +1182,6 @@ impl EmbeddedServer {
     /// [`Self::next`] (EXEC-CONC-1).
     pub fn resume(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
         self.drop_ended_flights();
-        let parked = self.flights.lock().get(&flight).map(|f| (f.run().session().map(str::to_string), f.holds_process()));
-        if let Some((process, false)) = parked {
-            if self.kernel.host_run_waits(process.as_deref()) {
-                let ticket = self.next_id();
-                let core = self.core.clone();
-                self.kernel.post_host_run(process.as_deref(), true, Box::new(move || {
-                    let resumed = core.resume_now(flight, replies);
-                    core.answer_ready(ticket, resumed);
-                }));
-                self.kernel.settle_host_work();
-                return Ok(ServerProgress::Queued { ticket });
-            }
-        }
         let resumed = self.resume_now(flight, replies);
         self.settle_after(resumed)
     }
