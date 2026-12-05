@@ -4,14 +4,82 @@
 
 use std::sync::Arc;
 
+use orbital_core_base::sync::Mutex;
+
 use orbital_core_base::schema::types::OrbitalSchema;
 
 use std::prelude::v1::*;
 
 use super::{ClientIn, ClientOut, ClientPort, LazyAnswer, LegAnswer};
 use crate::client::bridge::{HostTopology, ServerBridge};
-use crate::client::http::BridgeError;
+use crate::client::http::{BridgeError, FeedEvent, HostFeed};
+use crate::effects::frame_delta::FrameIdentity;
 use crate::effects::response::{EventRequest, EventResponse};
+
+/// Where a host keeps what the port asks it to keep across a restart ([`ClientOut::KeepIdentity`],
+/// [`ClientOut::KeepLocale`]); the next start hands it back with [`ClientIn::Kept`]. A native app keeps trails only while
+/// it runs (it has no reload), so they are not kept here.
+pub trait PortKeeper: Send + Sync {
+    fn keep_identity(&self, identity: Option<FrameIdentity>);
+    fn keep_locale(&self, locale: Option<String>);
+}
+
+/// A [`PortKeeper`] in one JSON file (`{ identity, locale }`), as the web keeps them in its storage.
+pub struct FileKept {
+    path: std::path::PathBuf,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct KeptFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<FrameIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+}
+
+impl FileKept {
+    pub fn at(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// What was kept, as the [`ClientIn::Kept`] a start posts first; nothing kept (no file yet) keeps nothing.
+    pub fn kept(&self) -> ClientIn {
+        let file = self.read();
+        ClientIn::Kept { identity: file.identity, locale: file.locale, trails: None }
+    }
+
+    fn read(&self) -> KeptFile {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                tracing::warn!(target: "almadar::client", path = %self.path.display(), %error, "kept file not read; starting with nothing kept");
+                KeptFile::default()
+            }),
+            Err(_) => KeptFile::default(),
+        }
+    }
+
+    fn write(&self, change: impl FnOnce(&mut KeptFile)) {
+        let mut file = self.read();
+        change(&mut file);
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let written = serde_json::to_string(&file).map_err(|e| e.to_string()).and_then(|text| std::fs::write(&self.path, text).map_err(|e| e.to_string()));
+        if let Err(error) = written {
+            tracing::warn!(target: "almadar::client", path = %self.path.display(), %error, "kept file not written");
+        }
+    }
+}
+
+impl PortKeeper for FileKept {
+    fn keep_identity(&self, identity: Option<FrameIdentity>) {
+        self.write(|file| file.identity = identity);
+    }
+
+    fn keep_locale(&self, locale: Option<String>) {
+        self.write(|file| file.locale = locale);
+    }
+}
 
 /// What a run hands its host to do: the I/O that blocks, and what it paints.
 #[derive(Debug)]
@@ -28,6 +96,8 @@ pub struct PortDriver {
     port: ClientPort,
     bridge: Option<Arc<dyn ServerBridge>>,
     schema: OrbitalSchema,
+    keeper: Option<Arc<dyn PortKeeper>>,
+    feed: Mutex<Option<Box<dyn HostFeed>>>,
 }
 
 impl PortDriver {
@@ -39,7 +109,18 @@ impl PortDriver {
         bridge: Option<Arc<dyn ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy)?, bridge, schema })
+        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy)?, bridge, schema, keeper: None, feed: Mutex::new(None) })
+    }
+
+    /// Keep what the port asks to keep across a restart in `keeper`.
+    pub fn keeping(mut self, keeper: Arc<dyn PortKeeper>) -> Self {
+        self.keeper = Some(keeper);
+        self
+    }
+
+    /// Whether this host can open a live stream: only then does it post [`ClientIn::FeedStart`].
+    pub fn feeds(&self) -> bool {
+        self.bridge.is_some()
     }
 
     pub fn port(&self) -> &ClientPort {
@@ -77,6 +158,7 @@ impl PortDriver {
     /// its register says there is no host, and a lazy file it cannot read fails the navigation by name.
     pub fn run(&self, now_ms: u64) -> Vec<PortWork> {
         let mut work = Vec::new();
+        self.post_feed();
         loop {
             self.port.run(now_ms);
             let mut answered = false;
@@ -93,6 +175,27 @@ impl PortDriver {
                         self.port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Unreadable { message } });
                     }
                     ClientOut::Post { ask, orbital, leg } => work.push(PortWork::Leg { ask, orbital, leg }),
+                    ClientOut::OpenFeed { since } => {
+                        let client_id = self.port.kernel().embedded().client_id().to_string();
+                        let opened = self.bridge.as_ref().and_then(|bridge| bridge.open_feed(&client_id, since.as_deref()));
+                        if opened.is_none() {
+                            answered = true;
+                            self.port.post(ClientIn::FeedClosed { refused: true });
+                        }
+                        *self.feed.lock() = opened;
+                    }
+                    ClientOut::CloseFeed => *self.feed.lock() = None,
+                    ClientOut::KeepIdentity { identity } => {
+                        if let Some(keeper) = &self.keeper {
+                            keeper.keep_identity(identity);
+                        }
+                    }
+                    ClientOut::KeepLocale { locale } => {
+                        if let Some(keeper) = &self.keeper {
+                            keeper.keep_locale(locale);
+                        }
+                    }
+                    ClientOut::KeepTrails { .. } => {}
                     other => work.push(PortWork::Out(other)),
                 }
             }
@@ -102,20 +205,43 @@ impl PortDriver {
         }
     }
 
+    /// Post what the open stream carried since the last run, in arrival order. A stream that closed is dropped; the
+    /// kernel decides whether and when to ask for it again.
+    fn post_feed(&self) {
+        let events = self.feed.lock().as_ref().map(|feed| feed.drain()).unwrap_or_default();
+        for event in events {
+            match event {
+                FeedEvent::Opened => {
+                    self.port.post(ClientIn::FeedOpened);
+                }
+                FeedEvent::Frame { id, data } => {
+                    self.port.post(ClientIn::FeedFrame { id, data });
+                }
+                FeedEvent::Closed { refused } => {
+                    *self.feed.lock() = None;
+                    self.port.post(ClientIn::FeedClosed { refused });
+                }
+            }
+        }
+    }
+
     /// [`Self::run`] doing the I/O on the calling thread until nothing waits on the bridge: a host with no thread that
     /// paints (a terminal, a probe, a test). Answers every out in order.
     pub fn run_blocking(&self, now_ms: u64) -> Vec<ClientOut> {
         let mut outs = Vec::new();
+        let mut refused = false;
         loop {
             let mut waited = false;
             for item in self.run(now_ms) {
                 match item {
+                    PortWork::Register if refused => return outs,
                     PortWork::Register => {
                         waited = true;
                         let topology = match &self.bridge {
                             Some(bridge) => bridge.register(&self.schema),
                             None => Ok(HostTopology::CarriesCircuitState),
                         };
+                        refused |= topology.is_err();
                         self.registered(topology);
                     }
                     PortWork::Leg { ask, orbital, leg } => {

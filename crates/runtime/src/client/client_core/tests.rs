@@ -1,6 +1,24 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use super::*;
-use crate::client::client_kernel::ClientKernel;
+use crate::client::client_kernel::{ClientIn, ClientKernel};
+
+/// A core started on the kernel's first page, settled.
+fn opened(schema: OrbitalSchema) -> ClientCore {
+    let mut core = ClientCore::new(schema, None);
+    core.start(None);
+    core.run_blocking();
+    core
+}
+
+fn go(core: &mut ClientCore, path: &str, params: Option<Value>) {
+    core.post(ClientIn::Navigate { path: path.into(), params, crumb: None });
+    core.run_blocking();
+}
+
+fn back(core: &mut ClientCore) {
+    core.post(ClientIn::NavigateBack);
+    core.run_blocking();
+}
 
 /// Same shape as `orbital-core`'s own `render_ui_schema` kernel-level fixture —
 /// a bare `SHOW` transition that renders `@payload.title` into `main`.
@@ -34,16 +52,15 @@ fn render_ui_schema() -> OrbitalSchema {
 /// The render circuit (`drive_blocking` → `process_response` → `ui_slots`/
 /// `trait_content`) driven through `ClientKernel` — the same fixture and
 /// assertions a bridge-backed `ClientCore` would need to satisfy, re-run
-/// through the B4 path so a regression in `with_client_kernel`'s wiring
+/// through the client port so a regression in its wiring
 /// shows up here rather than only in the lower-level `client_kernel` tests.
 #[test]
 fn client_core_drives_render_through_client_kernel() {
     let schema = render_ui_schema();
-    let client_kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, client_kernel);
+    let mut core = ClientCore::new(schema, None);
     assert!(
-        core.server_bridge.is_none(),
-        "the client-kernel path never populates server_bridge"
+        core.bridge().is_none(),
+        "a core built with no bridge has none"
     );
 
     let mut payload = ValueMap::default();
@@ -64,20 +81,20 @@ fn client_core_drives_render_through_client_kernel() {
 #[test]
 fn split_control_paints_the_local_response_before_server_settlement() {
     let schema = render_ui_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, Arc::clone(&kernel));
+    let mut core = ClientCore::new(schema, None);
     let mut payload = ValueMap::default();
     payload.insert("title".into(), Value::string("Immediate"));
-    let begun = core
-        .begin_control("SHOW", Some("RenderTrait"), Value::object(payload))
+    core.post_control("SHOW", Some("RenderTrait"), Value::object(payload))
         .unwrap();
+    let calls = core.run();
     assert_eq!(core.current_state, "shown");
     let title = core.ui_slots["main"][0]
         .props
         .as_object()
         .and_then(|props| props.get("title"));
     assert_eq!(title, Some(&Value::string("Immediate")));
-    core.finish_control(&begun, kernel.settle(&begun));
+    assert!(calls.is_empty(), "a client-only control has no server leg to settle");
+    core.run_blocking();
     assert_eq!(core.current_state, "shown");
 }
 
@@ -133,8 +150,7 @@ fn main_titles(core: &ClientCore) -> Vec<String> {
 #[test]
 fn peer_main_writers_stack_in_first_write_order_and_clear_per_source() {
     let schema = peer_main_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = ClientCore::new(schema, None);
     core.drive_blocking("SHOW_FIRST", Some("First"), Value::Null);
     core.drive_blocking("SHOW_SECOND", Some("Second"), Value::Null);
     assert_eq!(main_titles(&core), ["first", "second"]);
@@ -159,8 +175,7 @@ fn peer_main_writers_stack_in_first_write_order_and_clear_per_source() {
 #[test]
 fn control_an_embedded_trait_never_writes_main_but_stays_spliceable() {
     let schema = peer_main_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = ClientCore::new(schema, None);
     core.drive_blocking("SHOW_FIRST", Some("First"), Value::Null);
     core.drive_blocking("SHOW_CHILD", Some("Child"), Value::Null);
     assert_eq!(main_titles(&core), ["first"]);
@@ -299,8 +314,7 @@ fn the_page_marked_initial_opens_not_the_first() {
     if let orbital_core_base::schema::types::PageRef::Inline(def) = &mut pages[1] {
         def.is_initial = Some(true);
     }
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let core = ClientCore::with_client_kernel(schema, kernel);
+    let core = opened(schema);
     assert_eq!(core.current_page.as_deref(), Some("DetailPage"));
 }
 
@@ -314,12 +328,11 @@ fn navigating_sets_the_viewer_locale_from_the_route() {
         )))
         .unwrap(),
     );
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = opened(schema);
     assert_eq!(core.locale().as_deref(), Some("en"), "control: before any route, the first declared");
-    core.navigate_to("/ar/notes", None);
+    go(&mut core, "/ar/notes", None);
     assert_eq!(core.locale().as_deref(), Some("ar"));
-    core.navigate_to("/notes/42", None);
+    go(&mut core, "/notes/42", None);
     assert_eq!(core.locale().as_deref(), Some("ar"), "a path naming no locale takes the viewer's locale, here the one the last route set");
 }
 
@@ -333,9 +346,8 @@ fn a_client_started_on_a_locale_path_paints_that_locale() {
         )))
         .unwrap(),
     );
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let core = ClientCore::with_client_kernel(schema.clone(), kernel);
-    assert_eq!(core.page_mount_route().as_deref(), Some("/ar/notes"));
+    let core = opened(schema.clone());
+    assert_eq!(core.page_path.as_deref(), Some("/ar/notes"));
     assert_eq!(core.locale().as_deref(), Some("ar"));
 
     let control_schema = {
@@ -347,8 +359,7 @@ fn a_client_started_on_a_locale_path_paints_that_locale() {
         });
         s
     };
-    let kernel = Arc::new(ClientKernel::new(control_schema.clone(), None).unwrap());
-    let control = ClientCore::with_client_kernel(control_schema, kernel);
+    let control = opened(control_schema);
     assert_eq!(control.locale().as_deref(), Some("en"), "control: a start path naming no locale takes the first declared");
 }
 
@@ -364,19 +375,19 @@ fn an_unmatched_path_enters_the_page_declared_not_found() {
         )))
         .unwrap(),
     );
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.navigate_to("/nowhere", None);
+    let mut core = opened(schema);
+    go(&mut core, "/nowhere", None);
     assert_eq!(core.current_page.as_deref(), Some("MissingPage"));
-    assert!(core.page_entered, "the host mounts the not-found page");
+    assert!(core.mount_fault.is_none(), "the not-found page mounts");
     assert_eq!(core.status_message, None);
-    core.navigate_back();
+    core.post(ClientIn::Back);
+    core.run_blocking();
     assert_eq!(
         core.current_page.as_deref(),
         Some("ListPage"),
-        "back returns to where the path was left"
+        "the system back returns to where the path was left"
     );
-    core.navigate_to("/notes/42", None);
+    go(&mut core, "/notes/42", None);
     assert_eq!(
         core.current_page.as_deref(),
         Some("DetailPage"),
@@ -389,8 +400,7 @@ fn an_unmatched_path_enters_the_page_declared_not_found() {
 #[test]
 fn main_shows_the_current_pages_writers_and_navigate_switches_page() {
     let schema = two_page_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = opened(schema);
     core.drive_blocking("INIT", Some("ListTrait"), Value::Null);
     core.drive_blocking("INIT", Some("DetailTrait"), Value::Null);
     assert_eq!(
@@ -408,10 +418,10 @@ fn main_shows_the_current_pages_writers_and_navigate_switches_page() {
             .collect()
     };
     assert_eq!(titles(&core), ["list"]);
-    core.navigate_to("/notes/42", None);
+    go(&mut core, "/notes/42", None);
     assert_eq!(core.current_page.as_deref(), Some("DetailPage"));
     assert_eq!(titles(&core), ["detail"]);
-    core.navigate_to("/nowhere", None);
+    go(&mut core, "/nowhere", None);
     assert_eq!(
         core.current_page.as_deref(),
         Some("DetailPage"),
@@ -489,8 +499,7 @@ fn dispatch_response_does_not_carry_emits_the_cascade_delivered() {
 #[test]
 fn process_response_never_replays_a_delivered_emit() {
     let schema = emit_listener_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel.clone());
+    let mut core = ClientCore::new(schema, None);
     core.drive_blocking("INIT", Some("Emitter"), Value::Null);
     core.drive_blocking("INIT", Some("Listener"), Value::Null);
     core.drive_blocking("GO", Some("Emitter"), Value::Null);
@@ -500,6 +509,7 @@ fn process_response_never_replays_a_delivered_emit() {
         core.pending_events
     );
     core.settle(8);
+    let kernel = core.kernel().unwrap();
     let listener = serde_json::to_value(kernel.snapshot_trait("Listener", None).entity).unwrap();
     let emitter = serde_json::to_value(kernel.snapshot_trait("Emitter", None).entity).unwrap();
     assert_eq!(
@@ -525,12 +535,12 @@ fn an_emitter_handling_its_own_emit_runs_it_once() {
             "effects": [["set", "@entity.count", ["+", ["default", "@entity.count", 0], 100]]] }),
         );
     let schema: OrbitalSchema = from_json_value(&schema).unwrap();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel.clone());
+    let mut core = ClientCore::new(schema, None);
     core.drive_blocking("INIT", Some("Emitter"), Value::Null);
     core.drive_blocking("INIT", Some("Listener"), Value::Null);
     core.drive_blocking("GO", Some("Emitter"), Value::Null);
     core.settle(8);
+    let kernel = core.kernel().unwrap();
     let emitter = serde_json::to_value(kernel.snapshot_trait("Emitter", None).entity).unwrap();
     assert_eq!(
         emitter.get("count").and_then(|v| v.as_f64()),
@@ -564,20 +574,19 @@ fn peer_buttons_schema() -> OrbitalSchema {
 #[test]
 fn a_control_dispatches_as_the_trait_that_rendered_it() {
     let schema = peer_buttons_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, Arc::clone(&kernel));
+    let mut core = ClientCore::new(schema, None);
     core.init_all_traits_blocking();
     assert_eq!(core.current_trait_name, "First");
     core.dispatch_control("CLICK", Some("Second"), Value::Null);
-    assert_eq!(kernel.snapshot_trait("Second", None).state, "clicked");
+    assert_eq!(core.kernel().unwrap().snapshot_trait("Second", None).state, "clicked");
     assert_eq!(
-        kernel.snapshot_trait("First", None).state,
+        core.kernel().unwrap().snapshot_trait("First", None).state,
         "idle",
         "the active trait is untouched"
     );
     core.dispatch_control("CLICK", None, Value::Null);
     assert_eq!(
-        kernel.snapshot_trait("First", None).state,
+        core.kernel().unwrap().snapshot_trait("First", None).state,
         "clicked",
         "control: no source → the active trait"
     );
@@ -615,9 +624,7 @@ fn two_orbital_schema() -> OrbitalSchema {
 #[test]
 fn navigating_to_another_orbitals_page_mounts_it() {
     let schema = two_orbital_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.init_all_traits_blocking();
+    let mut core = opened(schema);
     assert_eq!(core.current_page.as_deref(), Some("HomePage"));
     core.drive_blocking("GO", Some("HomeTrait"), Value::Null);
     assert_eq!(core.current_orbital_idx, 1);
@@ -655,14 +662,12 @@ fn items_schema() -> OrbitalSchema {
 #[test]
 fn navigate_to_ranks_the_route_across_every_orbital() {
     let schema = items_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.init_all_traits_blocking();
+    let mut core = opened(schema);
     assert_eq!(core.current_page.as_deref(), Some("HomePage"));
-    core.navigate_to("/items/new", None);
+    go(&mut core, "/items/new", None);
     assert_eq!(core.current_orbital_idx, 1);
     assert_eq!(core.current_page.as_deref(), Some("SettingsPage"));
-    core.navigate_to("/items/7", None);
+    go(&mut core, "/items/7", None);
     assert_eq!(core.current_orbital_idx, 0);
     assert_eq!(core.current_page.as_deref(), Some("HomePage"));
     assert_eq!(core.route_params.get("id"), Some(&Value::string("7")), "control: a value opens the parameter page");
@@ -672,8 +677,7 @@ fn navigate_to_ranks_the_route_across_every_orbital() {
 #[test]
 fn a_refused_dispatch_is_reported() {
     let schema = peer_buttons_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = ClientCore::new(schema, None);
     core.drive_blocking("CLICK", Some("NoSuchTrait"), Value::Null);
     assert!(matches!(core.status_message, Some((_, true))));
     core.status_message = None;
@@ -722,25 +726,21 @@ fn main_prop(core: &ClientCore, key: &str) -> Vec<String> {
 #[test]
 fn a_page_mount_inits_only_its_traits_with_the_route_params() {
     let schema = routed_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, Arc::clone(&kernel));
-    core.mount_page_blocking();
+    let mut core = opened(schema);
     assert!(core.trait_content.contains_key("ListTrait"));
     assert!(
         !core.trait_content.contains_key("DetailTrait"),
         "control: another page's trait is not mounted"
     );
 
-    core.navigate_to("/notes/42", None);
-    assert!(core.page_entered);
-    core.mount_page_blocking();
+    go(&mut core, "/notes/42", None);
+    assert_eq!(core.current_page.as_deref(), Some("DetailPage"));
     assert_eq!(main_prop(&core, "title"), ["42"]);
 
     let mut params = ValueMap::default();
     params.insert("id".into(), Value::string("7"));
     params.insert("tab".into(), Value::string("history"));
-    core.navigate_to("/notes/42", Some(&Value::object(params)));
-    core.mount_page_blocking();
+    go(&mut core, "/notes/42", Some(Value::object(params)));
     assert_eq!(
         main_prop(&core, "title"),
         ["7"],
@@ -775,29 +775,23 @@ fn localized_schema() -> OrbitalSchema {
 #[test]
 fn a_trait_two_pages_name_starts_again_with_the_params_of_the_page_opened() {
     let schema = localized_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, Arc::clone(&kernel));
-    core.mount_page_blocking();
+    let mut core = opened(schema);
     assert_eq!(main_prop(&core, "title"), ["plain"], "the plain page carries no locale param");
     assert_eq!(core.locale().as_deref(), Some("en"));
 
-    core.navigate_to("/ar/home", None);
-    core.mount_page_blocking();
+    go(&mut core, "/ar/home", None);
     assert_eq!(main_prop(&core, "title"), ["ar"]);
     assert_eq!(core.locale().as_deref(), Some("ar"));
 
-    core.navigate_to("/sl/home", None);
-    core.mount_page_blocking();
+    go(&mut core, "/sl/home", None);
     assert_eq!(main_prop(&core, "title"), ["sl"]);
     assert_eq!(core.locale().as_deref(), Some("sl"));
 
-    core.navigate_to("/home", None);
-    core.mount_page_blocking();
+    go(&mut core, "/home", None);
     assert_eq!(main_prop(&core, "title"), ["plain"], "back on the plain page the param is gone");
     assert_eq!(core.locale().as_deref(), Some("sl"), "a path naming no locale keeps the viewer's locale");
 
-    core.navigate_to("/zz/home", None);
-    core.mount_page_blocking();
+    go(&mut core, "/zz/home", None);
     assert_eq!(main_prop(&core, "title"), ["zz"], "edge: a segment that is no declared locale still reaches the trait as the param");
     assert_eq!(core.locale().as_deref(), Some("sl"), "edge: and the viewer's locale stays the one it had");
 }
@@ -806,25 +800,23 @@ fn a_trait_two_pages_name_starts_again_with_the_params_of_the_page_opened() {
 #[test]
 fn navigate_back_returns_to_the_previous_page() {
     let schema = routed_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.mount_page_blocking();
-    core.navigate_to("/notes/1", None);
-    core.navigate_to("/notes/2", None);
-    core.navigate_back();
+    let mut core = opened(schema);
+    go(&mut core, "/notes/1", None);
+    go(&mut core, "/notes/2", None);
+    back(&mut core);
     assert_eq!(core.current_page.as_deref(), Some("DetailPage"));
     assert_eq!(core.route_params.get("id"), Some(&Value::string("1")));
-    core.navigate_back();
+    back(&mut core);
     assert_eq!(core.current_page.as_deref(), Some("ListPage"));
     assert!(core.route_params.is_empty());
-    core.page_entered = false;
-    core.navigate_back();
+    core.take_painted();
+    back(&mut core);
     assert_eq!(
         core.current_page.as_deref(),
         Some("ListPage"),
         "control: nothing to go back to keeps the page"
     );
-    assert!(!core.page_entered);
+    assert!(core.route_params.is_empty());
 }
 
 /// A navigate to the page already open with the same params is no new mount, as the web's page mount key
@@ -832,19 +824,15 @@ fn navigate_back_returns_to_the_previous_page() {
 #[test]
 fn a_navigate_to_the_open_page_with_the_same_params_mounts_nothing() {
     let schema = routed_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.navigate_to("/notes/42", None);
-    core.mount_page_blocking();
-    core.page_entered = false;
-    core.navigate_to("/notes/42", None);
-    assert!(!core.page_entered, "the same page and params continue the mount");
-    core.navigate_to("/notes/43", None);
-    assert!(core.page_entered, "control: new params are a new mount");
-    core.mount_page_blocking();
-    core.page_entered = false;
-    core.navigate_to("/notes", None);
-    assert!(core.page_entered, "control: another page is a new mount");
+    let mut core = ClientCore::new(schema, None);
+    go(&mut core, "/notes/42", None);
+    core.take_painted();
+    go(&mut core, "/notes/42", None);
+    assert!(!core.take_painted(), "the same page and params continue the mount");
+    go(&mut core, "/notes/43", None);
+    assert!(core.take_painted(), "control: new params are a new mount");
+    go(&mut core, "/notes", None);
+    assert!(core.take_painted(), "control: another page is a new mount");
 }
 
 /// A `navigate` effect mounts the page it lands on, in the same blocking dispatch.
@@ -860,13 +848,10 @@ fn a_navigate_effect_mounts_the_page_it_lands_on() {
             { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["navigate", "/notes/9"]] }
         ));
     schema.orbitals[0].traits[0] = from_json_value(&list).unwrap();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.mount_page_blocking();
+    let mut core = opened(schema);
     core.drive_blocking("OPEN", Some("ListTrait"), Value::Null);
     assert_eq!(core.current_page.as_deref(), Some("DetailPage"));
-    assert_eq!(main_prop(&core, "title"), ["9"]);
-    assert!(!core.page_entered, "the blocking dispatch mounted it");
+    assert_eq!(main_prop(&core, "title"), ["9"], "the blocking dispatch mounted it");
 }
 
 fn ticking_schema(ticks: serde_json::Value) -> OrbitalSchema {
@@ -892,9 +877,9 @@ fn ticking_schema(ticks: serde_json::Value) -> OrbitalSchema {
 }
 
 fn kernel_core(ticks: serde_json::Value) -> ClientCore {
-    let schema = ticking_schema(ticks);
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    ClientCore::with_client_kernel(schema, kernel)
+    let mut core = opened(ticking_schema(ticks));
+    core.take_painted();
+    core
 }
 
 #[test]
@@ -920,20 +905,22 @@ fn exec_tick_4_control_a_host_that_reports_the_trait_off_screen_pauses_its_visib
     let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [] }]);
     let schema = ticking_schema(ticks);
     let name = schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
-    let kernel = Arc::new(ClientKernel::new(schema, None).unwrap());
-    kernel.set_trait_on_screen(&name, false);
-    assert!(kernel.frame(0).unwrap().is_empty(), "the kernel skips a [visible] tick of a trait reported off screen");
+    let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [] }]));
+    core.post(ClientIn::OnScreen { trait_name: name, on_screen: false });
+    core.run_blocking();
+    core.take_painted();
+    assert!(!core.drive_ticks_blocking(), "the kernel skips a [visible] tick of a trait reported off screen");
 }
 
 #[test]
 fn split_frame_processes_the_local_tick_before_settlement() {
     let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }]);
     let mut core = kernel_core(ticks);
-    let kernel = core.client_kernel.clone().unwrap();
-    let begun = core.begin_frame().unwrap().expect("frame tick due");
-    assert!(!begun.local().is_empty());
-    assert!(!begun.has_legs());
-    core.finish_frame(kernel.settle_frame(&begun));
+    assert_eq!(core.next_wake_in_ms(), Some(0), "the frame tick is due");
+    core.post(ClientIn::Wake);
+    let calls = core.run();
+    assert!(calls.is_empty(), "a local tick has no server leg");
+    core.run_blocking();
     assert!(core.status_message.is_none());
 }
 
@@ -953,8 +940,8 @@ fn control_an_interval_tick_waits_out_its_interval_a_tickless_orbital_runs_nothi
         None,
     );
     assert!(
-        !bare.has_ticks() && !bare.drive_ticks_blocking(),
-        "only a client-kernel core is driven by the frame"
+        !bare.drive_ticks_blocking(),
+        "a core that was never started runs no ticks"
     );
 }
 
@@ -984,12 +971,21 @@ fn exec_tick_4_a_visible_tick_runs_whether_or_not_its_trait_has_rendered_output_
 #[test]
 fn the_mount_scopes_the_tick_clock_of_a_client_kernel_core() {
     let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [] }]);
-    let schema = ticking_schema(ticks);
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel.clone());
-    kernel.remount(["Other"]);
+    let mut value = serde_json::to_value(ticking_schema(ticks)).unwrap();
+    let other = serde_json::json!({
+        "name": "Other", "linkedEntity": "E",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] }
+    });
+    value["orbitals"][0]["traits"].as_array_mut().unwrap().push(other);
+    value["orbitals"][0]["pages"] = serde_json::json!([
+        { "name": "OtherPage", "path": "/other", "isInitial": true, "traits": [{ "ref": "Other" }] },
+        { "name": "TPage", "path": "/t", "traits": [{ "ref": "T" }] }
+    ]);
+    let mut core = opened(from_json_value(&value).unwrap());
+    core.take_painted();
     assert!(!core.drive_ticks_blocking(), "T is not in the mount");
-    kernel.mount(["T"]);
+    go(&mut core, "/t", None);
+    core.take_painted();
     assert!(core.drive_ticks_blocking(), "mounting T starts its ticks");
 }
 
@@ -1066,8 +1062,7 @@ fn host_asks_preserve_order_args_and_kernel_completion_for_the_client_host() {
 #[test]
 fn host_completion_returns_to_its_authored_trait() {
     let schema = render_ui_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, Arc::clone(&kernel));
+    let mut core = ClientCore::new(schema, None);
     let completion = HostAskCompletion {
         trait_name: "RenderTrait".into(),
         success: Some("SHOW".into()),
@@ -1075,11 +1070,10 @@ fn host_completion_returns_to_its_authored_trait() {
     };
     let mut payload = ValueMap::default();
     payload.insert("title".into(), Value::string("Played"));
-    let begun = core
-        .begin_host_completion(&completion, "SHOW", Value::object(payload))
+    core.post_host_completion(&completion, "SHOW", Value::object(payload))
         .unwrap();
-    assert_eq!(begun.trait_name(), "RenderTrait");
-    assert_eq!(begun.event(), "SHOW");
+    core.run_blocking();
+    assert_eq!(core.current_state, "shown");
     assert_eq!(
         core.ui_slots["main"][0]
             .props
@@ -1087,39 +1081,36 @@ fn host_completion_returns_to_its_authored_trait() {
             .and_then(|props| props.get("title")),
         Some(&Value::string("Played"))
     );
-    core.finish_control(&begun, kernel.settle(&begun));
 }
 
 /// A page mount opens the page's concrete path, so the host can announce that route's `$MOUNT` (EXEC-SEED-7).
 #[test]
 fn a_page_mount_opens_the_concrete_path_of_its_page() {
     let schema = routed_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, Arc::clone(&kernel));
-    core.navigate_to("/notes/42", None);
+    let mut core = ClientCore::new(schema, None);
+    go(&mut core, "/notes/42", None);
     assert_eq!(
-        core.page_mount_route().as_deref(),
+        core.page_path.as_deref(),
         Some("/notes/42"),
         "the :id segment is filled from the route"
     );
     let mut params = ValueMap::default();
     params.insert("id".into(), Value::string("7"));
-    core.navigate_to("/notes/42", Some(&Value::object(params)));
+    go(&mut core, "/notes/42", Some(Value::object(params)));
+    assert_eq!(core.page_path.as_deref(), Some("/notes/42"), "edge: the page stays at the address it was opened at");
     assert_eq!(
-        core.page_mount_route().as_deref(),
-        Some("/notes/7"),
-        "edge: an explicit navigate param fills it, as it wins the payload"
+        core.route_params.get("id"),
+        Some(&Value::string("7")),
+        "edge: an explicit navigate param wins the payload"
     );
 }
 
 #[test]
 fn control_a_pattern_without_params_is_its_own_route() {
-    assert_eq!(fill_route("/notes", &ValueMap::default()), "/notes");
-    assert_eq!(
-        fill_route("/notes/:id", &ValueMap::default()),
-        "/notes/:id",
-        "edge: an unbound param keeps its segment"
-    );
+    let mut core = ClientCore::new(routed_schema(), None);
+    go(&mut core, "/notes", None);
+    assert_eq!(core.page_path.as_deref(), Some("/notes"));
+    assert_eq!(core.current_page.as_deref(), Some("ListPage"));
 }
 
 /// A page mount runs the traits the page lists AND the ones they embed through `@trait.X`
@@ -1145,9 +1136,7 @@ fn a_page_mount_also_inits_the_traits_its_traits_embed() {
         }]
     })))
     .unwrap();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.mount_page_blocking();
+    let core = opened(schema);
     assert!(core.trait_content.contains_key("Host"));
     assert!(
         core.trait_content.contains_key("Child"),
@@ -1180,9 +1169,7 @@ fn a_bare_trait_embed_render_is_a_main_entry_that_names_the_embedded_trait() {
         }]
     })))
     .unwrap();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.mount_page_blocking();
+    let core = opened(schema);
     let main = core.page_main_contents();
     assert_eq!(
         main.len(),
@@ -1230,9 +1217,7 @@ fn a_client_core_paints_i18n_from_the_catalogs_installed_in_its_kernel() {
                 std::collections::BTreeMap::from([("site:hero.title".to_string(), "Hello".to_string())]),
             )]));
         }
-        let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-        let mut core = ClientCore::with_client_kernel(schema, kernel);
-        core.mount_page_blocking();
+        let core = opened(schema);
         main_prop(&core, "title")
     };
     assert_eq!(title_with(true), ["Hello"]);
@@ -1248,8 +1233,7 @@ fn init_response(rejections: serde_json::Value) -> EventResponse {
 #[test]
 fn a_trait_whose_init_fails_to_start_paints_the_mount_error() {
     let schema = peer_buttons_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = ClientCore::new(schema, None);
     core.process_response(
         "INIT",
         Some("First".to_string()),
@@ -1282,8 +1266,7 @@ fn a_trait_whose_init_fails_to_start_paints_the_mount_error() {
 #[test]
 fn a_clean_init_and_a_failed_later_event_keep_no_mount_error() {
     let schema = peer_buttons_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = ClientCore::new(schema, None);
     core.process_response(
         "INIT",
         Some("First".to_string()),
@@ -1305,8 +1288,7 @@ fn a_clean_init_and_a_failed_later_event_keep_no_mount_error() {
 #[test]
 fn a_server_answers_emit_is_not_requeued_for_the_client() {
     let schema = peer_buttons_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = ClientCore::new(schema, None);
     let answer = |emitter: &str| -> EventResponse {
         from_json_value(&(serde_json::json!({
             "success": true,
@@ -1325,13 +1307,17 @@ fn a_server_answers_emit_is_not_requeued_for_the_client() {
 #[test]
 fn a_refused_mount_names_the_entering_traits() {
     let schema = peer_buttons_schema();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.begin_mount(vec!["First".to_string(), "Second".to_string()]);
-    core.finish_mount_page(Err(BridgeError::Server("unknown trait: X".into())));
+    let mut core = ClientCore::new(schema, None);
+    core.begin_mount(vec!["First".to_string(), "Missing".to_string()]);
+    let seed = |name: &str| crate::effects::response::MountSeed {
+        r#trait: name.into(),
+        event: crate::effects::response::LifecycleEvent::Init,
+    };
+    core.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("First"), seed("Missing")], payload: None });
+    core.run_blocking();
     let fault = core.mount_fault.clone().expect("kept");
-    assert_eq!(fault.trait_name, "First, Second");
-    assert_eq!(fault.message, "Server error: unknown trait: X");
+    assert_eq!(fault.trait_name, "First, Missing");
+    assert_eq!(core.status_message, Some((format!("Error: {}", fault.message), true)));
 }
 
 #[test]
@@ -1340,11 +1326,10 @@ fn route_precedence_navigate_opens_a_literal_page_declared_after_its_param_sibli
     schema.orbitals[0].pages.as_mut().unwrap().push(
         from_json_value(&(serde_json::json!({ "name": "TreePage", "path": "/notes/tree", "traits": [{ "ref": "ListTrait" }] }))).unwrap(),
     );
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.navigate_to("/notes/tree", None);
+    let mut core = opened(schema);
+    go(&mut core, "/notes/tree", None);
     assert_eq!(core.current_page.as_deref(), Some("TreePage"));
-    core.navigate_to("/notes/42", None);
+    go(&mut core, "/notes/42", None);
     assert_eq!(core.current_page.as_deref(), Some("DetailPage"), "control: another segment still opens the param page");
 }
 
@@ -1357,24 +1342,20 @@ fn a_boot_page_is_never_a_navigation_target() {
     }]);
     value["orbitals"][1]["pages"][0]["path"] = serde_json::json!("/");
     let schema: OrbitalSchema = from_json_value(&value).unwrap();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
+    let mut core = opened(schema);
     assert_eq!(
         (core.current_orbital_idx, core.current_page.as_deref()),
         (1, Some("SettingsPage")),
         "the app opens on the first route page, never a boot page"
     );
-    core.set_orbital(0);
-    assert_eq!(core.current_page, None, "a boot page is not an orbital's route");
-    core.navigate_to("/", None);
-    assert_eq!(core.current_orbital_idx, 1);
-    assert_eq!(core.current_page.as_deref(), Some("SettingsPage"));
-    core.navigate_to("/home", None);
+    go(&mut core, "/home", None);
     assert_eq!(
         core.status_message.as_ref().map(|(_, error)| *error),
         Some(true),
         "control: a path no route declares is still refused"
     );
+    core.set_orbital(0);
+    assert_eq!(core.current_page, None, "a boot page is not an orbital's route");
 }
 
 #[cfg(feature = "client-http")]
@@ -1406,7 +1387,9 @@ mod host_feed {
                             break;
                         }
                     }
-                    let (kind, body) = if request.starts_with("POST /api/events/ticket") {
+                    let (kind, body) = if request.starts_with("POST /api/orbitals/register") {
+                        ("application/json", "{}".to_string())
+                    } else if request.starts_with("POST /api/events/ticket") {
                         ("application/json", r#"{"ticket":"t1"}"#.to_string())
                     } else if request.starts_with("GET /api/events") {
                         ("text/event-stream", format!("id: boot-1\ndata: {frame}\n\n"))
@@ -1459,14 +1442,17 @@ mod host_feed {
 
     fn window_of(schema: OrbitalSchema, frame: &'static str) -> ClientCore {
         let bridge: Arc<dyn crate::client::bridge::ServerBridge> = Arc::new(SyncServerBridge::new(host(frame)));
-        let kernel = Arc::new(ClientKernel::new(schema.clone(), Some(bridge)).unwrap());
-        assert!(kernel.open_feed());
-        ClientCore::with_client_kernel(schema, kernel)
+        let mut core = ClientCore::new(schema, Some(bridge));
+        core.start(None);
+        core.run_blocking();
+        core.take_painted();
+        core
     }
 
     fn heard(core: &mut ClientCore) -> bool {
         for _ in 0..50 {
-            if core.drain_host_feed() {
+            core.run_blocking();
+            if core.take_painted() {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1553,28 +1539,28 @@ fn schema_with_a_lazy_blog() -> OrbitalSchema {
 #[test]
 fn navigating_to_a_lazy_page_loads_its_program_once_and_enters_its_page() {
     let schema = schema_with_a_lazy_blog();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
     let source = Arc::new(BlogFile(std::sync::atomic::AtomicUsize::new(0)));
-    core.set_lazy_source(source.clone());
-    core.navigate_to("/blog", None);
+    let lazy: Arc<dyn crate::LazySource> = source.clone();
+    let mut core = ClientCore::reading(schema, None, Some(lazy));
+    core.start(None);
+    core.run_blocking();
+    go(&mut core, "/blog", None);
     assert_eq!(core.current_page.as_deref(), Some("BlogPage"), "{:?}", core.status_message);
-    assert!(core.page_entered, "the host mounts the lazy page");
-    core.navigate_to("/notes", None);
+    assert!(core.mount_fault.is_none(), "the lazy page mounts");
+    go(&mut core, "/notes", None);
     assert_eq!(core.current_page.as_deref(), Some("ListPage"));
-    core.navigate_to("/blog", None);
+    go(&mut core, "/blog", None);
     assert_eq!(core.current_page.as_deref(), Some("BlogPage"), "a lazy page opened again");
     assert_eq!(source.0.load(std::sync::atomic::Ordering::SeqCst), 1, "its program is read once");
-    core.navigate_to("/nowhere", None);
+    go(&mut core, "/nowhere", None);
     assert_eq!(core.current_page.as_deref(), Some("BlogPage"), "control: an unknown path keeps the page");
 }
 
 #[test]
 fn control_a_lazy_page_with_no_lazy_source_keeps_the_page_and_says_why() {
     let schema = schema_with_a_lazy_blog();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), None).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel);
-    core.navigate_to("/blog", None);
+    let mut core = opened(schema);
+    go(&mut core, "/blog", None);
     assert_eq!(core.current_page.as_deref(), Some("ListPage"));
     let (message, error) = core.status_message.clone().expect("a status");
     assert!(error && message.contains("lazy/Blog.orb"), "{message}");
@@ -1618,18 +1604,11 @@ fn count_of(kernel: &ClientKernel, trait_name: &str) -> Option<f64> {
 fn a_settled_mount_never_queues_the_emits_its_cascade_delivered() {
     let schema = emit_on_init_schema();
     let server = crate::client::bridge::KernelBridge::new(schema.clone()).unwrap();
-    let kernel = Arc::new(ClientKernel::new(schema.clone(), Some(Arc::new(server) as Arc<dyn crate::client::bridge::ServerBridge>)).unwrap());
-    let mut core = ClientCore::with_client_kernel(schema, kernel.clone());
-    let seeds = [
-        crate::effects::response::MountSeed { r#trait: "Listener".into(), event: crate::effects::response::LifecycleEvent::Init },
-        crate::effects::response::MountSeed { r#trait: "Emitter".into(), event: crate::effects::response::LifecycleEvent::Init },
-    ];
-    let begun = kernel.begin_mount(&seeds, Value::Null).unwrap();
-    for (trait_name, local) in begun.locals() {
-        core.process_response("INIT", Some(trait_name.to_string()), local.clone());
-    }
-    core.process_response("INIT", None, kernel.settle_mount(&begun).unwrap());
+    let bridge: Arc<dyn crate::client::bridge::ServerBridge> = Arc::new(server);
+    let mut core = ClientCore::new(schema, Some(bridge));
+    core.start(None);
+    core.run_blocking();
     assert!(core.pending_events.is_empty(), "queued replay: {:?}", core.pending_events);
     core.settle(8);
-    assert_eq!(count_of(&kernel, "Listener"), Some(1.0), "the listener ran once");
+    assert_eq!(count_of(core.kernel().unwrap(), "Listener"), Some(1.0), "the listener ran once");
 }

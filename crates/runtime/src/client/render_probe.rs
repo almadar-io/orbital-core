@@ -158,7 +158,7 @@ where
         .map(|names| names.iter().map(String::as_str).collect());
     let build_app = |idx: usize| -> Result<ClientCore, String> {
         let bridge = make_bridge(&schema, idx)?;
-        let mut app = ClientCore::new(schema.clone(), Some(bridge));
+        let mut app = ClientCore::painting_server(schema.clone(), bridge);
         app.set_orbital(idx);
         app.init_all_traits_blocking();
         app.settle(8);
@@ -463,7 +463,7 @@ where
         .ok_or_else(|| format!("the program has no trait \"{trait_name}\""))?;
     let build_app = |idx: usize| -> Result<ClientCore, String> {
         let bridge = make_bridge(schema, idx)?;
-        let mut app = ClientCore::new(schema.clone(), Some(bridge));
+        let mut app = ClientCore::painting_server(schema.clone(), bridge);
         app.set_orbital(idx);
         app.init_all_traits_blocking();
         app.settle(8);
@@ -474,8 +474,7 @@ where
     let mut app = build_app(idx)?;
     if event != "INIT" || entity.is_some() {
         let bridge = app
-            .server_bridge
-            .clone()
+            .bridge()
             .ok_or_else(|| "the render probe holds no bridge to seed".to_string())?;
         bridge
             .seed_trait(trait_name, from, entity)

@@ -390,7 +390,7 @@ pub trait ServerBridge: Send + Sync {
 
     /// `client_id`'s live stream of the dispatches the host runs on its own (an `os/*` completion, a process stream, an
     /// `http` call a client action started). A bridge with no such stream has none.
-    fn open_feed(&self, _client_id: &str) -> Option<Box<dyn crate::client::http::HostFeed>> {
+    fn open_feed(&self, _client_id: &str, _since: Option<&str>) -> Option<Box<dyn crate::client::http::HostFeed>> {
         None
     }
 
@@ -448,8 +448,8 @@ impl ServerBridge for crate::client::http::SyncServerBridge {
         crate::client::http::SyncServerBridge::resolve_rows(self, reference)
     }
 
-    fn open_feed(&self, client_id: &str) -> Option<Box<dyn crate::client::http::HostFeed>> {
-        Some(Box::new(crate::client::http::SyncServerBridge::open_feed(self, client_id)))
+    fn open_feed(&self, client_id: &str, since: Option<&str>) -> Option<Box<dyn crate::client::http::HostFeed>> {
+        Some(Box::new(crate::client::http::SyncServerBridge::open_feed(self, client_id, since)))
     }
 
     fn set_bearer(&self, bearer: Option<String>) {

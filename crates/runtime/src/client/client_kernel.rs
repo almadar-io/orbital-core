@@ -136,7 +136,7 @@ impl Drop for Flight {
     }
 }
 
-fn next_client_id() -> String {
+pub(crate) fn next_client_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "std")]
@@ -161,7 +161,6 @@ pub struct ClientKernel {
     server_hosted: std::collections::HashSet<String>,
     begin_order: Mutex<()>,
     flights: Arc<Order>,
-    feed: Mutex<Option<Box<dyn crate::client::http::HostFeed>>>,
     /// The program the host is told when this client first needs its topology (`ServerBridge::register`).
     program: Option<OrbitalSchema>,
     /// What the host declared in answer to it; read once, before the first leg is planned.
@@ -382,7 +381,6 @@ impl ClientKernel {
             server_hosted,
             begin_order: Mutex::new(()),
             flights: Arc::new(Order::default()),
-            feed: Mutex::new(None),
             program,
             topology: Mutex::new(None),
             ported: false,
@@ -433,9 +431,22 @@ impl ClientKernel {
         &self,
         reference: &orbital_core_base::row_set::RowSetRef,
     ) -> Result<crate::row_query::RowPage, String> {
-        match &self.bridge {
+        self.resolve_rows_through(reference, self.bridge.as_deref())
+    }
+
+    /// [`Self::resolve_rows`] for a ported kernel, whose host holds the bridge: a server-held entity's rows are resolved by
+    /// `bridge`, the rest against this client's cache.
+    pub fn resolve_rows_through(
+        &self,
+        reference: &orbital_core_base::row_set::RowSetRef,
+        bridge: Option<&dyn ServerBridge>,
+    ) -> Result<crate::row_query::RowPage, String> {
+        match bridge {
             Some(bridge) if self.server_hosted.contains(&reference.entity_type) => {
                 bridge.resolve_rows(reference).map_err(|e| e.to_string())
+            }
+            None if self.server_hosted.contains(&reference.entity_type) => {
+                Err(format!("{}'s rows are held by a server, and this client has none", reference.entity_type))
             }
             _ => self.embedded.resolve_rows(reference),
         }
@@ -462,31 +473,11 @@ impl ClientKernel {
     }
 
 
-    /// Open this client's live stream on the bridge, under the client id its legs are posted with. `false` when there is no
-    /// bridge or the bridge has no stream.
-    pub fn open_feed(&self) -> bool {
-        // One stream per client, kept across page mounts: replacing it drops the session's only stream (EXEC-DIST-9).
-        if self.feed.lock().is_some() {
-            return true;
-        }
-        let Some(feed) = self.bridge.as_ref().and_then(|bridge| bridge.open_feed(self.embedded.client_id())) else {
-            return false;
-        };
-        *self.feed.lock() = Some(feed);
-        true
-    }
-
     /// Hold the bearer the host obtained for its viewer on the bridge, for every later leg, ticket and stream reconnect.
     pub fn set_bearer(&self, bearer: Option<String>) {
         if let Some(bridge) = &self.bridge {
             bridge.set_bearer(bearer);
         }
-    }
-
-    /// What the live stream carried since the last call, in arrival order (empty when no stream is open): dispatches the
-    /// host ran on its own, and persists other clients made.
-    pub fn drain_feed(&self) -> Vec<crate::client::http::FeedItem> {
-        self.feed.lock().as_ref().map(|feed| feed.drain()).unwrap_or_default()
     }
 
     /// Deliver another client's persist to the listeners declared here (Orbital_Core §6, the web's `deliverToListeners`):
@@ -1389,7 +1380,7 @@ mod legs;
 mod port;
 mod port_driver;
 
-pub use port_driver::{PortDriver, PortWork};
+pub use port_driver::{FileKept, PortDriver, PortKeeper, PortWork};
 pub use port::{ClientIn, ClientOut, ClientPort, Crumb, FailedCause, FeedFolded, HistoryStep, LazyAnswer, LegAnswer, MountedSeed, NavItem, TrailEntry};
 
 #[cfg(test)]

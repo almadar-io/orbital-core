@@ -1716,7 +1716,7 @@ struct FeedCounter {
 }
 struct CountedFeed(Arc<std::sync::atomic::AtomicUsize>);
 impl crate::client::http::HostFeed for CountedFeed {
-    fn drain(&self) -> Vec<crate::client::http::FeedItem> {
+    fn drain(&self) -> Vec<crate::client::http::FeedEvent> {
         Vec::new()
     }
 }
@@ -1732,7 +1732,7 @@ impl ServerBridge for FeedCounter {
     fn send_request(&self, _: &str, _: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
         Ok(EventResponse::success(""))
     }
-    fn open_feed(&self, _: &str) -> Option<Box<dyn crate::client::http::HostFeed>> {
+    fn open_feed(&self, _: &str, _: Option<&str>) -> Option<Box<dyn crate::client::http::HostFeed>> {
         self.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(Box::new(CountedFeed(Arc::clone(&self.live))))
@@ -1746,18 +1746,22 @@ fn a_second_page_mount_keeps_the_live_stream_it_opened() {
     let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bridge = Arc::new(FeedCounter { opened: Arc::clone(&opened), live: Arc::clone(&live) });
-    let kernel = ClientKernel::new(mount_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
-    assert!(kernel.open_feed());
-    assert!(kernel.open_feed());
+    let driver = PortDriver::new(mount_schema(), "c1", Some(bridge as Arc<dyn ServerBridge>), None).unwrap();
+    driver.post(ClientIn::FeedStart);
+    driver.run_blocking(0);
     assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1, "one stream per client");
+    driver.post(ClientIn::FeedStart);
+    driver.run_blocking(0);
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1, "a second ask opens no second stream");
     assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 1, "the stream stays held");
 }
 
 #[test]
-fn control_a_bridge_with_no_stream_opens_none() {
-    let kernel = ClientKernel::new(mount_schema(), None).unwrap();
-    assert!(!kernel.open_feed());
-    assert!(!kernel.open_feed());
+fn control_a_driver_with_no_bridge_opens_no_stream() {
+    let driver = PortDriver::new(mount_schema(), "c1", None, None).unwrap();
+    assert!(!driver.feeds());
+    driver.post(ClientIn::FeedStart);
+    driver.run_blocking(0);
 }
 
 /// G-ORBITAL-SHELL-RUST-071: `Reader` (`[client]`) asks `Vault` (server) for a part with LOAD; the vault's read finishes
@@ -2450,6 +2454,27 @@ fn a_port_mounts_before_the_register_answer_and_posts_after_it() {
     port.run(0);
     let answered = taken(&port);
     assert!(answered.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: {answered:?}");
+}
+
+/// A host that could not register the program fails each input waiting on it with the refusal, so no page waits on a
+/// host that is not there; the next input asks again.
+#[test]
+fn an_unreachable_register_fails_the_inputs_that_waited_on_it_and_the_next_input_asks_again() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    let input = port.post(add_invoice());
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Registered { answer: LegAnswer::Unreachable { message: "connection refused".into() } });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(
+        outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, cause: Some(FailedCause::Unreachable { .. }), .. } if *i == input)),
+        "{outs:?}"
+    );
+    port.post(add_invoice());
+    port.run(0);
+    let again = taken(&port);
+    assert!(matches!(again.first(), Some(ClientOut::Register)), "control: the next input asks again: {again:?}");
 }
 
 /// Track B ask n: a host that declares, after an input began, that it holds the circuit state is told what the input

@@ -773,8 +773,25 @@ impl ClientPort {
                 self.declared(Some(topology));
             }
             Err(e) => {
-                self.state.lock().asked = false;
+                // The inputs waiting on the register fail with its refusal, so no page waits on a host that turned the
+                // program down; later inputs ask again.
+                let unstarted = {
+                    let mut state = self.state.lock();
+                    state.asked = false;
+                    state.beyond.clear();
+                    std::mem::take(&mut state.unstarted)
+                };
                 self.out(ClientOut::failed_by(input, None, &e));
+                for (waiting, _) in unstarted {
+                    self.out(ClientOut::failed_by(waiting, None, &e));
+                }
+                while let Some((number, _)) = self.kernel.flights.take_front() {
+                    self.kernel.flights.finish(number);
+                    let waiting = self.state.lock().ordered.remove(&number);
+                    if let Some(waiting) = waiting {
+                        self.out(ClientOut::failed_by(waiting, None, &e));
+                    }
+                }
             }
         }
     }
@@ -923,8 +940,15 @@ impl ClientPort {
                 };
                 return self.read_lazy(input, orbital, file, files, Some(open));
             }
-        } else if let Err(e) = runtime.ensure_route_loaded(path) {
-            return self.out(ClientOut::failed(input, None, format!("Could not open {path}: {e}")));
+        } else {
+            for (orbital, file) in runtime.route_lazy_files(path) {
+                let loaded = runtime
+                    .read_lazy_in_place(&file)
+                    .and_then(|program| self.kernel.embedded.load_lazy_orbital(&orbital, program.schema));
+                if let Err(e) = loaded {
+                    return self.out(ClientOut::failed(input, None, format!("Could not open {path} ({file}): {e}")));
+                }
+            }
         }
         if orbital_core_base::schema::types::is_host_sign_in_route(path) {
             let mut params = orbital_core_base::value::ValueMap::default();

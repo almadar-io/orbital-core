@@ -263,6 +263,14 @@ impl RuntimeKernel {
         self.build_program(|next, landed| self.load_lazy_given(next, orbital, landed, Some(program)))
     }
 
+    /// Read lazy `file` through the installed source, where it stands ([`Self::reads_lazy_files`]).
+    pub fn read_lazy_in_place(&self, file: &str) -> Result<LazyProgram, String> {
+        match self.lazy.source.read().as_ref() {
+            Some(source) => source.read(file),
+            None => Err(format!("no lazy source reads {file}")),
+        }
+    }
+
     /// Whether a host installed a [`LazySource`], so the kernel reads lazy files itself.
     pub fn reads_lazy_files(&self) -> bool {
         self.lazy.source.read().as_ref().is_some_and(|source| source.reads_in_place())
