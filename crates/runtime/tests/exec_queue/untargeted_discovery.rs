@@ -43,7 +43,7 @@ fn names() -> Vec<String> {
     ["First", "Second", "Third"].map(String::from).to_vec()
 }
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

@@ -93,7 +93,7 @@ fn served_answering_calls() -> Served {
 
 fn serving(config: orbital_core_runtime::config::KernelConfig) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(

@@ -610,7 +610,7 @@ mod session_end_tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
-    fn kernel() -> RuntimeKernel {
+    fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
@@ -721,7 +721,7 @@ mod session_end_tests {
         })
     }
 
-    fn rows_kernel() -> RuntimeKernel {
+    fn rows_kernel() -> std::sync::Arc<RuntimeKernel> {
         let kernel = kernel();
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "rows", "typeContractVersion": 1, "orbitals": [{
@@ -847,7 +847,7 @@ mod session_end_tests {
         assert_eq!(kernel.records.armed_rows(), 2);
     }
 
-    fn frame_kernel() -> RuntimeKernel {
+    fn frame_kernel() -> std::sync::Arc<RuntimeKernel> {
         let kernel = kernel();
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "frames", "typeContractVersion": 1, "orbitals": [{

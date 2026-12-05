@@ -1161,7 +1161,7 @@ mod tests {
         assert_eq!(decoded(&mut table, arena, &wav(8000, 1, &[1, 2]), false).unwrap_err().kind, OsErrorKind::Closed);
     }
 
-    fn program() -> RuntimeKernel {
+    fn program() -> Arc<RuntimeKernel> {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default())
     }
@@ -1355,7 +1355,7 @@ mod tests {
     }
 
     /// A committed 64-byte bump arena two owners share.
-    fn shared_by_two() -> (RuntimeKernel, Owner, Owner, i64) {
+    fn shared_by_two() -> (std::sync::Arc<RuntimeKernel>, Owner, Owner, i64) {
         let program = program();
         let (a, b) = (Owner::new("a"), Owner::new("b"));
         let arena = arena_made_in_a_step(&program, &a);

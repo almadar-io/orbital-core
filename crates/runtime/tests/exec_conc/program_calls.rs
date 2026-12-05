@@ -68,7 +68,7 @@ fn a_viewers_unit_on_a_program_singleton_steps_on_the_programs_kernel() {
 #[test]
 fn a_session_to_program_to_session_cascade_reads_what_the_singleton_answered() {
     let served = super::owner_kernels::served_with(program());
-    let single: Arc<RuntimeKernel> = Arc::new(crate::support::TestKernel::server().register(program()));
+    let single: Arc<RuntimeKernel> = crate::support::TestKernel::server().register(program());
     for kernel in [served, single] {
         for session in ["s1", "s2", "s3"] {
             hit(&kernel, session);

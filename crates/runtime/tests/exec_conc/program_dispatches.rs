@@ -46,7 +46,7 @@ fn program() -> OrbitalSchema {
 /// The program on a kernel whose host runs its owners.
 fn served() -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -123,19 +123,3 @@ fn a_host_threads_program_dispatch_reaching_a_keyed_row_is_a_program_message_who
     assert_eq!(vec![steps(&first), steps(&second)], unserved(&["h1", "h1"]), "the program's messages differ from the same dispatches in place");
 }
 
-// Control: a thread with a viewer is the viewer's dispatch, and a kernel no host serves owners for runs it in place:
-// neither is sent to the program's mailbox.
-#[test]
-fn control_a_viewers_thread_and_an_unserved_kernel_are_answered_back() {
-    let (kernel, _sink, _handles) = served();
-    let start = || {
-        Box::new(move |turn: &orbital_core_runtime::kernel::Turn<'_>| turn.start_dispatch("Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "c1" })).unwrap(), None, None)) as orbital_core_runtime::kernel::viewer_dispatch::DispatchStart
-    };
-    {
-        let turn = kernel.host_turn(Some("viewer-c"));
-        assert!(turn.send_program_dispatch(ViewerDispatch::new(None, None, None, start())).is_err());
-    }
-    let alone = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
-    alone.register_schema(program()).unwrap();
-    assert!(alone.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, None, start())).is_err());
-}

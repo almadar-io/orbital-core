@@ -207,8 +207,6 @@ pub(crate) struct StoreLeg {
     /// A boot seed of declared `instances` (its registered key): no step asked it, so its answer is checked,
     /// never journaled.
     pub(crate) seed: Option<String>,
-    /// The ask's frame mailbox, held while `driver` runs here instead of on the frame's worker.
-    pub(crate) frame: Option<crate::kernel::owners::FrameHold>,
 }
 
 /// Accept `replies` into `c`, or into the driver dispatch it is parked on.

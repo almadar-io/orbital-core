@@ -24,7 +24,7 @@ fn program() -> OrbitalSchema {
 }
 
 fn kernel() -> Arc<RuntimeKernel> {
-    Arc::new(crate::support::TestKernel::server().register(program()))
+    crate::support::TestKernel::server().register(program())
 }
 
 fn heavy(kernel: &RuntimeKernel, n: u64) {
@@ -55,10 +55,10 @@ fn a_held_dispatch_in_one_kernel_does_not_hold_a_request_to_another() {
     worker.join().unwrap();
 }
 
-/// S9 (owner 2026-12-02): inside one kernel a light request is neither refused nor held back by the dispatch another
-/// thread stands inside of: it stands inside a unit of its own beside it.
+/// S9 (owner 2026-12-02) under one process (owner 2026-12-05): inside one kernel a light request to the process another
+/// thread's dispatch holds is never refused: it runs once the held unit ends.
 #[test]
-fn inside_one_kernel_a_light_request_runs_beside_the_held_dispatch() {
+fn inside_one_process_a_light_request_is_never_refused_and_runs_after_the_held_unit() {
     let busy = kernel();
     let schedule = Schedule::new();
     busy.follow_schedule(schedule.clone(), "k");
@@ -71,7 +71,8 @@ fn inside_one_kernel_a_light_request_runs_beside_the_held_dispatch() {
         let busy = Arc::clone(&busy);
         std::thread::spawn(move || busy.program_turn().dispatch("Desk", None, "LIGHT", Value::Null).is_ok())
     };
-    assert_eq!(schedule.await_parked(2), ["k:unit-begin", "k:unit-begin"], "the light request did not stand inside a unit beside the held dispatch");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!waiter.is_finished(), "the light request stepped Desk's process while its held unit ran");
     schedule.run_free();
     worker.join().unwrap();
     assert!(waiter.join().unwrap(), "a light request in the same kernel was refused while another dispatch was inside its unit");

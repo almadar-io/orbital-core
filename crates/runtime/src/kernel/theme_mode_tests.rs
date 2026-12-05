@@ -2,7 +2,7 @@ use orbital_core_base::json_value::from_json_value;
 use super::*;
 use crate::entity_source::InMemoryEntityCache;
 
-fn kernel_with(schema: OrbitalSchema) -> RuntimeKernel {
+fn kernel_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

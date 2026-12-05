@@ -165,14 +165,14 @@ impl RuntimeKernel {
             .collect()
     }
 
-    /// The leg of `ask`, whose driver's first pass is handed to the ask's frame mailbox, or kept to run here
-    /// ([`RuntimeKernel::send_driver_pass`]).
+    /// The leg of `ask`, whose driver's first pass is handed to the ask's frame mailbox, or run here on a kernel no host
+    /// serves ([`RuntimeKernel::send_driver_pass`]).
     pub(crate) fn store_leg(&self, ask: StoreAsk, driver: DispatchContinuation, seed: Option<String>, call: crate::kernel::store_park::StoreCall) -> StoreLeg {
         // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
         driver.run.context.carry_detached();
         match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone() }) {
-            Ok(()) => StoreLeg { ask, driver: None, seed, call, frame: None },
-            Err((pass, frame)) => StoreLeg { ask, driver: Some(pass.driver), seed, call, frame },
+            Ok(()) => StoreLeg { ask, driver: None, seed, call },
+            Err(pass) => StoreLeg { ask, driver: Some(pass.driver), seed, call },
         }
     }
 
@@ -411,7 +411,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             if let Some(leg) = c.store.take() {
-                let StoreLeg { ask, driver, seed, call, frame } = *leg;
+                let StoreLeg { ask, driver, seed, call } = *leg;
                 let reply = match driver {
                     None => match call.reply() {
                         Some(reply) => {
@@ -423,7 +423,7 @@ impl crate::kernel::Turn<'_> {
                             reply
                         }
                         None => {
-                            c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame: None }));
+                            c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
                             return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                         }
                     },
@@ -436,7 +436,7 @@ impl crate::kernel::Turn<'_> {
                         }
                         Ok(Progress::Await { continuation, requests }) => {
                             c.pending = requests.clone();
-                            c.store = Some(Box::new(StoreLeg { ask, driver: Some(continuation), seed, call, frame }));
+                            c.store = Some(Box::new(StoreLeg { ask, driver: Some(continuation), seed, call }));
                             return Ok(Progress::Await { continuation: c, requests });
                         }
                         Ok(Progress::Done(outcomes)) => {
@@ -447,11 +447,10 @@ impl crate::kernel::Turn<'_> {
                                 Ok(outcomes)
                             } else {
                                 self.store_calls.park(&call);
-                                drop(frame);
                                 match call.reply() {
                                     Some(reply) => reply,
                                     None => {
-                                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame: None }));
+                                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
                                         return Ok(Progress::Await { continuation: c, requests: Vec::new() });
                                     }
                                 }
@@ -509,7 +508,7 @@ impl crate::kernel::Turn<'_> {
                 if let Some(ask) = end.store_asks.into_iter().next() {
                     let call = self.store_calls.call_for(&ask);
                     if call.follows() {
-                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed: None, call, frame: None }));
+                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed: None, call }));
                         continue;
                     }
                     match self.store_driver_run(&ask) {

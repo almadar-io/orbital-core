@@ -5,7 +5,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::{json, Value as Json};
 
-fn kernel(applies_to: Json) -> RuntimeKernel {
+fn kernel(applies_to: Json) -> std::sync::Arc<RuntimeKernel> {
     let mut tick =
         json!({ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["set", "@entity.beats", 1]] });
     if !applies_to.is_null() {

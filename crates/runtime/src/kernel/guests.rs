@@ -2052,7 +2052,7 @@ impl crate::kernel::Turn<'_> {
                     if local && !env.is_empty() {
                         guest.set_direct_os(Some(Arc::new(LocalGuestEnv::of(&env))));
                     }
-                    (guest.shared(), Some(source))
+                    (guest, Some(source))
                 }
             };
             guest.set_runs_client_traits(!split);

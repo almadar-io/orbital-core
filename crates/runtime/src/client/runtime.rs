@@ -92,7 +92,7 @@ impl OrbitalClientRuntime {
         // `config` and are read directly by the client; only the execution
         // environment crosses into the kernel.
         let kernel_config = KernelConfig::for_environment(RuntimeEnvironment::Client);
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, entity_source, kernel_config).shared();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, entity_source, kernel_config);
 
         Self { config, kernel }
     }

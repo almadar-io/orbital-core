@@ -5,7 +5,7 @@ use crate::entity_source::InMemoryEntityCache;
 use orbital_core_base::json_value::from_json_value;
 use serde_json::json;
 
-fn counter(budget: u64) -> RuntimeKernel {
+fn counter(budget: u64) -> Arc<RuntimeKernel> {
     let map = json!(["array/len", ["array/map", "@payload.items", ["fn", "x", ["+", "@x", 1]]]]);
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "StepBudget",
@@ -210,7 +210,7 @@ fn the_budget_is_per_unit_so_a_cascade_far_past_it_in_total_succeeds() {
     assert!(peak >= 1.0 && peak < 20.0, "{peak}");
 }
 
-fn spender(config: KernelConfig) -> RuntimeKernel {
+fn spender(config: KernelConfig) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "Spend",
         "typeContractVersion": 1, "orbitals": [{
@@ -262,7 +262,7 @@ fn control_a_default_kernel_runs_the_unit_a_served_one_fails() {
     assert_eq!(spend(KernelConfig::default(), 10_000_001), None);
 }
 
-fn tally_page(budget: u64) -> RuntimeKernel {
+fn tally_page(budget: u64) -> Arc<RuntimeKernel> {
     let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
         "name": "Home",
         "entity": { "name": "View", "persistence": "runtime",
@@ -296,7 +296,7 @@ fn repaint(kernel: &RuntimeKernel) -> Vec<Rerender> {
     turn.rerender_stale()
 }
 
-fn mounted(budget: u64) -> RuntimeKernel {
+fn mounted(budget: u64) -> Arc<RuntimeKernel> {
     let kernel = tally_page(budget);
     {
         let turn = kernel.host_turn(Some("ana"));

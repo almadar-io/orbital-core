@@ -556,7 +556,7 @@ impl RuntimeKernel {
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
         schema: OrbitalSchema,
-    ) -> Result<Self, KernelError> {
+    ) -> Result<Arc<Self>, KernelError> {
         let parent = self.program();
         let existing = &parent.schemas;
         let definitions = &parent.entity_definitions;
@@ -616,9 +616,9 @@ impl RuntimeKernel {
         &self,
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
-    ) -> Result<RuntimeKernel, KernelError> {
+    ) -> Result<Arc<RuntimeKernel>, KernelError> {
         #[cfg_attr(not(feature = "wire-drivers"), allow(unused_mut))]
-        let mut fork = RuntimeKernel::new(config.environment, entity_source, config);
+        let mut fork = RuntimeKernel::assemble(config.environment, entity_source, config);
         #[cfg(feature = "wire-drivers")]
         {
             fork.tls = self.tls.clone();
@@ -650,7 +650,7 @@ impl RuntimeKernel {
         }
         fork.inherit_lazy_source(self);
         fork.reload_tick_clock();
-        Ok(fork)
+        Ok(fork.served())
     }
 
     /// One definition per trait, held by the registry alone.

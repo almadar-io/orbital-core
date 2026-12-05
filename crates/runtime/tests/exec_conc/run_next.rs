@@ -189,7 +189,7 @@ fn host_answered() -> orbital_core_runtime::config::KernelConfig {
 
 fn served_with(schema: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), host_answered()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), host_answered());
     kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -290,9 +290,9 @@ fn ran(outcomes: &DispatchOutcomes) -> Vec<String> {
     outcomes.iter().filter_map(|(t, r)| r.event.as_deref().map(|event| format!("{t}:{event}"))).collect()
 }
 
-/// `event` with `body` to `View` for `session` on a kernel no host serves owners for: every unit steps where it is, a new
-/// row's `INIT` and the delivery as two units of the one dispatch.
-fn unserved(schema: OrbitalSchema, session: &str, event: &str, body: serde_json::Value) -> Result<DispatchOutcomes, String> {
+/// `event` with `body` to `View` for `session` on a second kernel of its own that one host drives to its end: the twin a
+/// dispatch on the served kernel is compared with.
+fn alone(schema: OrbitalSchema, session: &str, event: &str, body: serde_json::Value) -> Result<DispatchOutcomes, String> {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), host_answered());
     kernel.register_schema(schema).unwrap();
@@ -302,12 +302,15 @@ fn unserved(schema: OrbitalSchema, session: &str, event: &str, body: serde_json:
         orbital_core_runtime::os_host::OsGrants::default(),
         Arc::new(orbital_core_runtime::os_host::OsHandles::default()),
     );
-    let answer = |request: &IoRequest| match request {
-        IoRequest::CallService { key: None, .. } => IoAnswer::Service(Ok(Value::Null)),
-        other => native.answer(other),
-    };
+    let sink = crate::support::hosted(
+        &kernel,
+        Arc::new(move |request: &IoRequest| match request {
+            IoRequest::CallService { key: None, .. } => IoAnswer::Service(Ok(Value::Null)),
+            other => native.answer(other),
+        }),
+    );
     let turn = kernel.host_turn(Some(session));
-    turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &answer)).map_err(|e| e.to_string())
+    turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| sink.drive(progress)).map_err(|e| e.to_string())
 }
 
 /// The calls each park numbered after `since` waited on.
@@ -403,7 +406,7 @@ fn a_reply_landed_in_a_turn_runs_its_callers_rest_next_on_that_thread() {
 // A dispatch that sends two `MARK`s to one new row of its session's own (see [`session_program`]) parks exactly twice,
 // once on each `Line:MARK`: the first call creates the row and steps its `INIT` and `MARK`, the second finds it `marked`.
 // A parked process holds only itself: handing its turn back wakes no other mailbox; no resume finds its call unanswered; its outcomes equal the same
-// dispatch whose calls wait in place and the same dispatch on a kernel with no owners; nothing is left. (`TWICE` to two
+// dispatch whose calls wait in place and the same dispatch on a kernel of its own; nothing is left. (`TWICE` to two
 // keys would not park: two distinct rows of the program session run as keyed children, which wait on their calls in
 // place, EXEC-CONC-1a.)
 #[test]
@@ -430,7 +433,7 @@ fn a_dispatch_parked_on_several_calls_ends_as_its_twin_waited_in_place() {
     assert_eq!(ran(&parked).iter().filter(|step| *step == "Line:INIT").count(), 1, "{:?}", ran(&parked));
     no_call_left(&served.kernel, "the parked dispatch ended");
     let twin = in_place(&served, "twice-twin", "TWICE", json!({ "a": "tw", "b": "tw" }));
-    let alone = unserved(session_program(), "twice-alone", "TWICE", json!({ "a": "tw", "b": "tw" })).expect("the dispatch on a kernel with no owners");
+    let alone = alone(session_program(), "twice-alone", "TWICE", json!({ "a": "tw", "b": "tw" })).expect("the dispatch on a kernel of its own");
     for other in [&twin, &alone] {
         assert_eq!(ran(&parked), ran(other), "the parked dispatch differs from its twin");
         assert_eq!(steps(&parked), steps(other), "the parked dispatch differs from its twin");
@@ -442,8 +445,7 @@ fn a_dispatch_parked_on_several_calls_ends_as_its_twin_waited_in_place() {
 // Owner 2026-12-01: a session's first delivery to a new keyed row is ONE call. The row's owner creates the row, steps its
 // `INIT` and then `MARK` as two units of the one called unit, and replies once; the caller applies both in that order.
 // The caller parks once, on `Line:MARK`, and ends as the same dispatch waited out in place, as the same dispatch on a
-// kernel with no owners (where `INIT` and `MARK` are two units of the dispatch itself), and as the three calls this
-// replaced did.
+// kernel of its own, and as the three calls this replaced did.
 #[test]
 fn a_first_delivery_to_a_new_row_is_one_call() {
     let served = served();
@@ -463,7 +465,7 @@ fn a_first_delivery_to_a_new_row_is_one_call() {
     assert_eq!(ran(&go), ["View:GO", "Line:INIT", "Line:MARK", "View:SAW"]);
     no_call_left(&served.kernel, "the first delivery to a new row ended");
     let twin = in_place(&served, "new-twin", "GO", json!({ "key": "f2" }));
-    let alone = unserved(program(), "new-alone", "GO", json!({ "key": "f3" })).expect("the dispatch on a kernel with no owners");
+    let alone = alone(program(), "new-alone", "GO", json!({ "key": "f3" })).expect("the dispatch on a kernel of its own");
     for other in [&twin, &alone] {
         assert_eq!(ran(&go), ran(other), "the one call differs from its twin");
         assert_eq!(steps(&go), steps(other), "the one call differs from its twin");
@@ -492,13 +494,13 @@ fn a_second_sessions_first_delivery_to_a_key_initialises_its_own_row_in_one_call
     for session in ["own-a", "own-b"] {
         assert_eq!(line_state(&served, session, "k1").as_deref(), Some("marked"), "{session}");
     }
-    let alone = unserved(session_program(), "own-alone", "GO", json!({ "key": "k1" })).expect("the dispatch on a kernel with no owners");
+    let alone = alone(session_program(), "own-alone", "GO", json!({ "key": "k1" })).expect("the dispatch on a kernel of its own");
     assert_eq!(ran(&alone), runs[0]);
     no_call_left(&served.kernel, "the three GOs ended");
 }
 
 // The row's `INIT` fails: the delivery never runs (`probe/row` is never asked) and the dispatch ends with `INIT`'s
-// failure, as it does waited out in place and on a kernel with no owners. One call.
+// failure, as it does waited out in place and on a kernel of its own. One call.
 #[test]
 fn an_init_that_fails_ends_the_dispatch_and_the_delivery_never_runs() {
     let served = served_with(failing_init_program());
@@ -510,7 +512,7 @@ fn an_init_that_fails_ends_the_dispatch_and_the_delivery_never_runs() {
     assert_eq!(parked_on(&served, since), [MARK]);
     let refused = "Line emitted Payload validation failed for event 'DONE'";
     let twin = in_place_result(&served, "fail-twin", "GO", json!({ "key": "x2" }));
-    let alone = unserved(failing_init_program(), "fail-alone", "GO", json!({ "key": "x3" }));
+    let alone = alone(failing_init_program(), "fail-alone", "GO", json!({ "key": "x3" }));
     for (what, result) in [("parked", &parked), ("in place", &twin), ("alone", &alone)] {
         let error = result.as_ref().err().unwrap_or_else(|| panic!("the {what} GO did not fail"));
         assert!(error.contains(refused), "the {what} GO failed otherwise: {error}");

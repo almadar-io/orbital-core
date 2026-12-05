@@ -12,7 +12,7 @@ use orbital_core_runtime::resumable::{drive_blocking, IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::Arc;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

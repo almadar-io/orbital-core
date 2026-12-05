@@ -8,7 +8,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 
-fn kernel(next_guard: Option<serde_json::Value>) -> RuntimeKernel {
+fn kernel(next_guard: Option<serde_json::Value>) -> std::sync::Arc<RuntimeKernel> {
     let mut next =
         json!({ "from": "idle", "to": "idle", "event": "POKE", "effects": [["emit", "FWD", {}]] });
     if let Some(guard) = next_guard {

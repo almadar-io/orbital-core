@@ -180,7 +180,7 @@ fn server_response_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn client_kernel_with(schema: OrbitalSchema) -> (RuntimeKernel, Arc<ServerLegCollector>) {
+fn client_kernel_with(schema: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<ServerLegCollector>) {
     let collector = Arc::new(ServerLegCollector::new());
     let config = KernelConfig {
         environment: RuntimeEnvironment::Client,
@@ -196,7 +196,7 @@ fn client_kernel_with(schema: OrbitalSchema) -> (RuntimeKernel, Arc<ServerLegCol
     (kernel, collector)
 }
 
-fn server_kernel_with(schema: OrbitalSchema) -> RuntimeKernel {
+fn server_kernel_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -1221,7 +1221,7 @@ fn tick_emit_schema(own_arm: bool) -> OrbitalSchema {
     .unwrap()
 }
 
-fn booted_ticker(own_arm: bool) -> (RuntimeKernel, Arc<ServerLegCollector>) {
+fn booted_ticker(own_arm: bool) -> (Arc<RuntimeKernel>, Arc<ServerLegCollector>) {
     let (kernel, collector) = client_kernel_with(tick_emit_schema(own_arm));
     kernel.program_turn()
         .dispatch_with_server_leg("App", "Ticker", None, "INIT", Value::Null, None)
@@ -2401,7 +2401,7 @@ fn checking_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn checking_kernel() -> (Arc<InMemoryEntityCache>, RuntimeKernel) {
+fn checking_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(checking_schema()).unwrap();
@@ -2487,15 +2487,22 @@ fn a_program_session_steps_answer_is_heard_in_its_own_run_with_the_asker_as_user
 // ones after a suspended read included, is a program-session step that reads its asker.
 #[test]
 fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answered_read() {
-    use crate::resumable::{drive_blocking, BlockingHost};
+    use crate::os_host::completion::{CompletionAnswerer, KernelCompletionSink, OsCompletionSink};
+    use crate::resumable::BlockingHost;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(checking_schema()).unwrap();
-    let host_rows = InMemoryEntityCache::new();
+    let host_rows = Arc::new(InMemoryEntityCache::new());
     host_rows.write("Team", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();
+    let answer: Arc<CompletionAnswerer> = {
+        let host_rows = Arc::clone(&host_rows);
+        Arc::new(move |request: &crate::resumable::IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
+    };
+    let sink = Arc::new(KernelCompletionSink::new(Arc::clone(&kernel), answer, Arc::new(|_: &_, _: &str, _: &_, _: Option<&str>, _| {})));
+    Arc::clone(&sink).attached();
     let turn = kernel.host_turn(Some("s1"));
     turn.bind_test_identity(signed_in_member());
     let progress = turn.start_dispatch("Viewer", None, "MADE", payload_id("t-own"), None, None).unwrap();
-    let outcomes = drive_blocking(&kernel, progress, &|request| BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)).unwrap();
+    let outcomes = sink.drive(progress).unwrap();
     assert!(host_rows.find("Invite", "m-t-own-u1").unwrap().is_some(), "{outcomes:?}");
 }
 
@@ -2764,7 +2771,7 @@ fn boot_init_create_schema() -> OrbitalSchema {
     from_json_value(&json).unwrap()
 }
 
-fn boot_init_kernel() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn boot_init_kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
     kernel.register_schema(boot_init_create_schema()).unwrap();

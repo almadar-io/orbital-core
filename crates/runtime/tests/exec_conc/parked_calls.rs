@@ -175,7 +175,7 @@ fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Ser
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..Default::default()
     };
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(program).unwrap();
     also(&kernel);
     let rows = Arc::clone(&store);
@@ -444,16 +444,6 @@ fn control_a_dispatch_a_hosts_thread_drives_waits_on_its_store_call_in_place() {
     nothing_left(&served.kernel, "the look waited out in place");
 }
 
-// Control: on a kernel with no owners served a viewer's dispatch is answered back to run in place, and nothing parks.
-#[test]
-fn control_an_unserved_kernel_answers_a_viewers_dispatch_back_and_parks_nothing() {
-    let kernel = Arc::new(crate::support::TestKernel::server().register(store_program()));
-    let turn = kernel.host_turn(Some("tab-u"));
-    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Outer", None, "TOUCH", Value::Null, None, None));
-    assert!(turn.send_viewer_dispatch(ViewerDispatch::new(Some("tab-u".to_string()), None, None, start)).is_err(), "an unserved kernel sent a viewer's dispatch to an owner");
-    assert_eq!(table(&kernel, "parkedCalls"), 0);
-}
-
 // P5-4, owner calls: a viewer's dispatch run as its session's message whose unit must step another owner's state sends
 // the unit to that owner and parks until the reply, which its next unit applies where it popped the delivery.
 
@@ -548,7 +538,7 @@ fn call_served() -> CallServed {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..Default::default()
     };
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(call_program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -2071,15 +2061,6 @@ fn a_keyed_dispatch_from_a_hosts_thread_runs_on_its_rows_owner_and_another_rows_
     );
 }
 
-// Control: on a kernel with no owners served a dispatch addressed to a keyed row is answered back to run in place.
-#[test]
-fn control_an_unserved_kernel_answers_a_keyed_dispatch_back() {
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default()));
-    kernel.register_schema(owner_store_program()).unwrap();
-    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Line", Some("u"), "TOUCH", payload(json!({ "key": "u" })), None, None));
-    assert!(kernel.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, None, start).addressed_to("Line", "u")).is_err());
-}
-
 // A host's answerer for an UNKEYED ask that itself dispatches to the very trait and session that is waiting on the ask
 // before it answers, and waits for that dispatch. A message to a busy process queues behind it, so the answer would wait for
 // the process and the process for the answer: that host thread's own request is refused with a named Down (EXEC-CALL-1),
@@ -2093,7 +2074,7 @@ fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_befo
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..Default::default()
     };
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(store_program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let program = Arc::downgrade(&kernel);
@@ -2139,7 +2120,7 @@ fn a_request_from_another_thread_during_an_unkeyed_ask_queues_and_runs_after_it(
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
         ..Default::default()
     };
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(store_program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let program = Arc::downgrade(&kernel);

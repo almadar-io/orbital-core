@@ -55,7 +55,7 @@ fn schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel(cache: &Arc<InMemoryEntityCache>) -> RuntimeKernel {
+fn kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(schema()).unwrap();
     kernel
@@ -217,7 +217,7 @@ fn control_the_embedded_server_writes_a_row_that_fits() {
 
 /// `Snapshot.before` is a bare `object` (no properties, items or additionalProperties): `orb validate` refuses it as a
 /// generic type, so only an unvalidated JSON program reaches the kernel with it.
-fn shapeless_kernel(cache: &Arc<InMemoryEntityCache>) -> RuntimeKernel {
+fn shapeless_kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{

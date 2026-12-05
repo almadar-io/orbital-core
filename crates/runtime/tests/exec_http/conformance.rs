@@ -47,7 +47,7 @@ fn endpoint_trait(name: &str) -> serde_json::Value {
     })
 }
 
-fn endpoint_kernel(pages: serde_json::Value, traits: &[&str]) -> RuntimeKernel {
+fn endpoint_kernel(pages: serde_json::Value, traits: &[&str]) -> std::sync::Arc<RuntimeKernel> {
     TestKernel::server().build(json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -63,7 +63,7 @@ fn mounted(seeds: Vec<orbital_core_runtime::effects::response::MountSeed>) -> Ve
     seeds.into_iter().map(|s| s.r#trait).collect()
 }
 
-fn full_app() -> RuntimeKernel {
+fn full_app() -> std::sync::Arc<RuntimeKernel> {
     endpoint_kernel(
         json!([
             { "name": "Home", "path": "/", "traits": [{ "ref": "RouteT" }] },
@@ -176,7 +176,7 @@ fn answer_arm(event: &str, guard: serde_json::Value, answer_event: &str, to: &st
     json!({ "from": "idle", "to": to, "event": event, "guard": guard, "effects": effects })
 }
 
-fn hooks_kernel() -> RuntimeKernel {
+fn hooks_kernel() -> std::sync::Arc<RuntimeKernel> {
     let mode = |m: &str| json!(["=", "@payload.headers.x-mode", m]);
     let echo = hook_trait(
         "Echo",

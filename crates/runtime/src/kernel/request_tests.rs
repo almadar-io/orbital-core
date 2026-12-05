@@ -5,7 +5,7 @@ use crate::effects::MountSeed;
 use crate::entity_source::InMemoryEntityCache;
 use orbital_core_base::json_value::from_json_value;
 
-fn desk() -> RuntimeKernel {
+fn desk() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&serde_json::json!({
         "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Desk",

@@ -13,7 +13,7 @@ fn arm(event: &str, effects: Json) -> Json {
     json!({ "from": "idle", "to": "idle", "event": event, "effects": effects })
 }
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let emit = json!({ "emit": { "success": "SAVED", "failure": "FAILED" } });
     let list = json!({ "emit": { "success": "LISTED" } });
     let schema: OrbitalSchema = from_json_value(&json!({

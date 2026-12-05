@@ -721,20 +721,21 @@ pub struct TraitSnapshot {
 static NEXT_KERNEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl RuntimeKernel {
-    /// Create a new kernel for the given environment with the supplied entity source.
+    /// A new kernel for `environment` over `entity_source`, behind the `Arc` every host holds and served from the start
+    /// (P-058 W19b): every kernel has its processes' mailboxes and a scheduler, so nothing it runs runs where it was
+    /// asked. A host that drives threads installs them over the calling-thread runner ([`Self::serve_here`]).
     pub fn new(
         environment: RuntimeEnvironment,
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
-    ) -> Self {
-        Self::assemble(environment, entity_source, config)
+    ) -> Arc<Self> {
+        Self::assemble(environment, entity_source, config).served()
     }
 
     /// This kernel behind the `Arc` every host holds, knowing that `Arc` and served by the calling-thread runner from the
     /// start ([`Self::serve_here`]): a host's entry to a kernel no host drives is a message to its own Program mailbox,
-    /// with nothing for the host or the entry to install (EXEC-CONC-2). A kernel wrapped any other way has no such mailbox
-    /// and its entries run only where they are.
-    pub fn shared(self) -> Arc<Self> {
+    /// with nothing for the host or the entry to install (EXEC-CONC-2).
+    fn served(self) -> Arc<Self> {
         let kernel = Arc::new_cyclic(|own| {
             *self.self_ref.write() = Some(own.clone());
             self

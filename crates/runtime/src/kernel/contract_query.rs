@@ -567,7 +567,7 @@ mod tests {
     use crate::kernel::{KernelConfig, RuntimeEnvironment};
     use serde_json::json;
 
-    fn kernel() -> RuntimeKernel {
+    fn kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -614,7 +614,7 @@ mod tests {
         json!({ "trait": "Panel", "slot": "main", "skeleton": { "shape": { "variant": "list", "rows": 3 } } })
     }
 
-    fn surface_kernel() -> RuntimeKernel {
+    fn surface_kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

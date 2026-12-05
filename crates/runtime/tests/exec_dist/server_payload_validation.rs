@@ -141,7 +141,7 @@ mod kernel_dispatch {
     use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
     use std::sync::Arc;
 
-    fn kernel(environment: RuntimeEnvironment) -> RuntimeKernel {
+    fn kernel(environment: RuntimeEnvironment) -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             environment,
             Arc::new(InMemoryEntityCache::new()),
@@ -240,7 +240,7 @@ fn dispatch_checks_orbital_aliases_and_entity_rows_through_named_definitions() {
 // A payload field typed by an entity (`data : @entity!`) carries that entity's working row (EXEC-EVAL-10): a create form's
 // row has no id yet (the store mints it, EXEC-STEP-8), so the entity's own `!` fields are not enforced at the entry
 // check, as at every row check; a present field must still fit its declared kind.
-fn entity_row_kernel() -> orbital_core_runtime::kernel::RuntimeKernel {
+fn entity_row_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::{entity_source::InMemoryEntityCache, kernel::RuntimeKernel};
     use std::sync::Arc;
@@ -311,7 +311,7 @@ mod native_record_event_admission {
         program
     }
 
-    fn kernel(program: Json) -> RuntimeKernel {
+    fn kernel(program: Json) -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()),
@@ -481,7 +481,7 @@ mod declared_input_admission {
     use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
     use std::sync::Arc;
 
-    fn kernel(environment: RuntimeEnvironment) -> RuntimeKernel {
+    fn kernel(environment: RuntimeEnvironment) -> Arc<RuntimeKernel> {
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "App",
             "typeContractVersion": 1,

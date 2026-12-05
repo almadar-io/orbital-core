@@ -8,7 +8,7 @@ use std::sync::Arc;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::json;
 
-fn kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
+fn kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{

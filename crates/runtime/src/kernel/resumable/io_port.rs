@@ -54,6 +54,9 @@ pub(crate) struct PortShared {
     pub(super) draws: Arc<Mutex<Option<rand_chacha::ChaCha20Rng>>>,
     /// `[runtime]` entities live in `memory` and are never a host ask, when the kernel is configured to own them.
     pub(super) runtime_in_kernel: std::sync::atomic::AtomicBool,
+    /// No host drives the kernel ([`Self::set_rows_in_kernel`]); with a source that holds rows, the kernel answers its row
+    /// asks itself. A fact of the kernel, never of the drive a step runs in, so a step and its replay make the same asks.
+    pub(super) rows_in_kernel: std::sync::atomic::AtomicBool,
     /// Entity -> why its driver could not ensure its declared indexes (EXEC-STORE-6).
     pub(super) index_failures: Arc<RwLock<HashMap<String, String>>>,
     pub(super) runtime_types: Arc<RwLock<HashSet<String>>>,
@@ -175,6 +178,7 @@ impl IoPort {
             clock: None,
             draws: Arc::default(),
             runtime_in_kernel: std::sync::atomic::AtomicBool::new(false),
+            rows_in_kernel: std::sync::atomic::AtomicBool::new(false),
             index_failures: Arc::default(),
             runtime_types: Arc::default(),
             memory: Arc::new(crate::entity_source::InMemoryEntityCache::new()),
@@ -698,8 +702,12 @@ impl IoPort {
 
     /// Whether the kernel's own answerer is installed: it answers from the port's source, so the source's own query and
     /// batch writes are used where the host declared no capabilities.
-    pub(super) fn kernel_answers(&self) -> bool {
-        self.with_now(&self.now_slot(), |now| now.as_ref().is_some_and(|call| matches!(call, NowCall::Kernel(_))))
+    pub(crate) fn kernel_answers(&self) -> bool {
+        self.rows_in_kernel.load(std::sync::atomic::Ordering::Relaxed) && self.source.holds_rows()
+    }
+
+    pub(crate) fn set_rows_in_kernel(&self, in_kernel: bool) {
+        self.rows_in_kernel.store(in_kernel, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn now_installed(&self) -> bool {

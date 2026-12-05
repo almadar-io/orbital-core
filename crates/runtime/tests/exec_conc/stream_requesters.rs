@@ -44,7 +44,7 @@ fn viewing_program() -> OrbitalSchema {
 /// The program served as a native host serves it: its completion sink installed and reporting work per session.
 fn served() -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
     kernel.register_schema(viewing_program()).unwrap();
     let handles = Arc::new(OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(

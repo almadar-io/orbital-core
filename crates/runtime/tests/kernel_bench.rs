@@ -107,7 +107,7 @@ fn store_program() -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel_over(source: Arc<dyn EntitySource>, schema: OrbitalSchema) -> RuntimeKernel {
+fn kernel_over(source: Arc<dyn EntitySource>, schema: OrbitalSchema) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, Default::default());
     kernel.register_schema(schema).unwrap();
     kernel
@@ -225,7 +225,7 @@ fn store_step() {
 /// The keyed program on a kernel whose host runs its owners, as the native server's is: each `Line` row is a scheduler's.
 fn served_keyed_kernel() -> Arc<RuntimeKernel> {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(kernel_over(store.clone(), keyed_program()));
+    let kernel = kernel_over(store.clone(), keyed_program());
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,

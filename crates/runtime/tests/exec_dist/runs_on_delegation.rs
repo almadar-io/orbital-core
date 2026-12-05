@@ -131,7 +131,7 @@ fn without_a_delegate_a_client_skips_a_server_effect_by_name() {
     assert!(format!("{:?}", result.outcome).contains("random-bytes is server-only"));
 }
 
-fn host_ask_kernel(env_client: bool, effect: serde_json::Value) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn host_ask_kernel(env_client: bool, effect: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let schema = serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -307,7 +307,7 @@ fn a_host_ask_cannot_declare_a_cancelled_or_streaming_route() {
     assert!(exec.execute(&empty_key, &BindingContext::new()).error.as_deref().is_some_and(|e| e.contains("non-empty")));
 }
 
-fn mic_kernel(effects: serde_json::Value) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn mic_kernel(effects: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let schema = serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -406,7 +406,7 @@ fn control_a_server_kernel_lists_no_host_ask_for_a_routed_auth_consent() {
 }
 
 // EXEC-DIST-14: a trace subscription runs on the site of the traits it observes.
-fn trace_kernel(env_client: bool, watched: serde_json::Value) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn trace_kernel(env_client: bool, watched: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let subscribe = serde_json::json!(["program/live", { "kind": "trace", "traits": watched }, { "key": "watch", "emit": { "onMessage": "MOVED", "failure": "WATCH_FAILED" } }]);
     let machine = |name: &str, dispatch: Option<&str>, effects: serde_json::Value| {
         let mut t = serde_json::json!({ "name": name, "linkedEntity": "Shell",

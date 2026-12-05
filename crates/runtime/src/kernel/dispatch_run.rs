@@ -104,6 +104,8 @@ struct TickSeed {
     state_entity: String,
     /// Run over every row of the trait's entity (the plan's `entity_id` is the placeholder).
     all_rows: bool,
+    /// A due tick's firing: the rows it sends other processes are chains of it.
+    due: bool,
 }
 
 struct SeedPlan {

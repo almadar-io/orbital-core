@@ -48,7 +48,7 @@ fn config() -> orbital_core_runtime::config::KernelConfig {
 /// The program on a kernel whose host serves its owners, and the host's answerer.
 fn served() -> (Arc<RuntimeKernel>, Arc<CompletionAnswerer>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config());
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -65,20 +65,6 @@ fn served() -> (Arc<RuntimeKernel>, Arc<CompletionAnswerer>, Arc<KernelCompletio
     ));
     handles.completions.set_sink(sink.clone());
     (kernel, answer, sink, handles)
-}
-
-/// The program on a kernel no host serves owners for, and the native host that answers its asks.
-fn unserved() -> (Arc<RuntimeKernel>, Arc<orbital_core_runtime::native_host::NativeHost>) {
-    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config()));
-    kernel.register_schema(program()).unwrap();
-    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
-        store,
-        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
-        orbital_core_runtime::os_host::OsGrants::default(),
-        Arc::new(orbital_core_runtime::os_host::OsHandles::default()),
-    ));
-    (kernel, native)
 }
 
 fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
@@ -141,18 +127,6 @@ fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answ
     }
     assert_eq!(line_state(&kernel), None, "the refused dispatch reached the keyed row");
     assert_eq!(alarms(&kernel), before, "a crossing was counted as stepped in place");
-}
-
-// Control: on a kernel no host serves owners for, the same nested dispatch steps the keyed row in place.
-#[test]
-fn control_an_unserved_kernel_runs_the_same_nested_dispatch_in_place() {
-    let (kernel, native) = unserved();
-    let other = |request: &IoRequest| native.answer(request);
-    let (outer, nested) = nested_go(&kernel, &other);
-    assert_eq!(outer, Ok(()));
-    let nested = nested.expect("the host ran the nested dispatch").expect("the nested dispatch ran in place");
-    assert!(nested.iter().any(|(trait_name, event, to)| trait_name == "Line" && event == "WORK" && to == "worked"), "{nested:?}");
-    assert_eq!(line_state(&kernel).as_deref(), Some("worked"));
 }
 
 // Control: on a served kernel the same `GO` from an outermost dispatch on the program's kernel, nested in nothing, is not

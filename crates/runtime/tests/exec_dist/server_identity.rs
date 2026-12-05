@@ -481,7 +481,7 @@ fn held_identity_schema() -> OrbitalSchema {
 }
 
 struct Counted {
-    kernel: orbital_core_runtime::kernel::RuntimeKernel,
+    kernel: std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>,
     rows: orbital_core_runtime::entity_source::InMemoryEntityCache,
     reads: std::sync::atomic::AtomicUsize,
 }
@@ -613,7 +613,7 @@ fn boot_signer_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn boot_signer() -> orbital_core_runtime::kernel::RuntimeKernel {
+fn boot_signer() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),

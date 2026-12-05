@@ -541,7 +541,7 @@ mod tests {
                 "ticks": [{ "name": "late", "interval": 100, "runsInBackground": true, "appliesTo": ["asking"], "afterEntryMs": 60000, "effects": [] }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -713,7 +713,7 @@ mod tests {
                 "ticks": [{ "name": "pulse", "interval": 100, "runsInBackground": true, "effects": [["set", "@entity.n", 1]] }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new());
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&store) as Arc<dyn EntitySource>, Default::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::clone(&store) as Arc<dyn EntitySource>, Default::default());
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -755,7 +755,7 @@ mod tests {
 
     fn send_pulse_and_drain(kernel: &Arc<RuntimeKernel>, session: &str) {
         let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
-        let kept = kernel.send_tick_rows("Beat", "pulse", Some(Arc::from(session)), vec![(singleton.clone(), singleton)]);
+        let kept = kernel.send_tick_rows("Beat", "pulse", Some(Arc::from(session)), vec![(singleton.clone(), singleton)], false);
         assert!(kept.is_empty(), "the session's scheduler, not the program kernel, owns its tick");
         until("the tick message drained", || !kernel.owner_work_in_flight());
     }

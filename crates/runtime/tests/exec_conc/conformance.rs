@@ -55,7 +55,7 @@ use orbital_core_runtime::entity_source::InMemoryEntityCache;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use std::sync::Arc;
 
-fn emit_chain(listener_listens: bool) -> (RuntimeKernel, usize) {
+fn emit_chain(listener_listens: bool) -> (std::sync::Arc<RuntimeKernel>, usize) {
     let mut listener = json!({ "name": "B", "linkedEntity": "Note",
         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
             "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD", "effects": [] }] } });
@@ -95,7 +95,7 @@ fn exec_conc_2_control_without_a_listener_the_emit_reaches_no_other_trait() {
     assert_eq!(steps, 1, "only the emitter's step ran");
 }
 
-fn session_kernel() -> RuntimeKernel {
+fn session_kernel() -> std::sync::Arc<RuntimeKernel> {
     TestKernel::server().build(json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{

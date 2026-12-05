@@ -7,7 +7,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 
-fn kernel(server_source: serde_json::Value) -> RuntimeKernel {
+fn kernel(server_source: serde_json::Value) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1,
@@ -120,7 +120,7 @@ fn held_schema(server_source: serde_json::Value) -> OrbitalSchema {
     .unwrap()
 }
 
-fn held_kernel(server_source: serde_json::Value) -> RuntimeKernel {
+fn held_kernel(server_source: serde_json::Value) -> std::sync::Arc<RuntimeKernel> {
     let kernel = crate::support::TestKernel::client().register(held_schema(server_source));
     kernel.program_turn().mount_traits(["Board", "Desk"]);
     kernel

@@ -4,7 +4,7 @@ use orbital_core_base::json_value::from_json_value;
 use super::*;
 use crate::entity_source::InMemoryEntityCache;
 
-fn kernel_with(entity_persistence: &str, linked: Option<&str>) -> RuntimeKernel {
+fn kernel_with(entity_persistence: &str, linked: Option<&str>) -> Arc<RuntimeKernel> {
     let mut t = serde_json::json!({
         "name": "Pure",
         "stateMachine": {

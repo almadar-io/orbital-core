@@ -197,7 +197,9 @@ fn poke_by_process_event(kernel: &RuntimeKernel, session: &str) -> Result<(), St
 
 /// The state of tab-a's chain when `other`'s `poke`, sent while tab-a's chain `start` is held inside its first unit, has
 /// been answered. Only the poke's arrival waits on a short sleep; no outcome depends on a duration.
-fn chain_state_when_a_poke_returns(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&RuntimeKernel) -> Result<(), String> + Send + 'static, poke: Entry) -> Option<String> {
+/// The turns the chain `start` begins yielded at the budget (`turn-yield`), run while another session's `poke` runs on a
+/// thread of its own; both end whole.
+fn chain_yields_beside_a_poke(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&RuntimeKernel) -> Result<(), String> + Send + 'static, poke: Entry) -> usize {
     let other = apart_from(kernel, "tab-a");
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
@@ -224,62 +226,54 @@ fn chain_state_when_a_poke_returns(kernel: &Arc<RuntimeKernel>, start: impl FnOn
     std::thread::sleep(Duration::from_millis(100));
     schedule.run_free();
     assert_eq!(poke.join().unwrap(), Ok(()));
-    let seen = chain_state(kernel, "tab-a");
     assert_eq!(chain.join().unwrap(), Ok(()));
     assert_eq!(chain_state(kernel, "tab-a").as_deref(), Some("finished"), "the chain did not end whole");
-    seen
+    schedule.passed().iter().filter(|point| point.ends_with(":turn-yield")).count()
 }
 
-// One scheduler, one budget (S7): a host's dispatch on a kernel with no owner pool is a message of its session's process
-// and runs as a turn bounded at `UNITS_PER_TURN` units, so a 200-unit cascade yields at 64 and another session's message
-// runs between. Red while a host entry runs the cascade unbounded in place.
+// One scheduler, one budget (S7): a host's dispatch on a kernel no host serves is a message of its session's process and
+// runs as turns bounded at `UNITS_PER_TURN` units, so a 200-unit cascade yields at 64. Another session's message runs on
+// its own waiting thread meanwhile (owner 2026-12-05: a process is the token).
 #[test]
 fn a_200_unit_cascade_on_a_no_pool_kernel_yields_at_the_turn_budget() {
-    let kernel = crate::support::TestKernel::server().register(chains()).shared();
-    let seen = chain_state_when_a_poke_returns(&kernel, go(200, "tab-a"), poke_by_dispatch);
-    assert_eq!(seen.as_deref(), Some("running"), "the other session's poke waited for the whole cascade");
+    let kernel = crate::support::TestKernel::server().register(chains());
+    assert!(chain_yields_beside_a_poke(&kernel, go(200, "tab-a"), poke_by_dispatch) >= 1, "the cascade ran unbounded");
 }
 
-// Control: a cascade inside one turn's budget is over before the other session's message runs.
+// Control: a cascade inside one turn's budget ends in one turn.
 #[test]
 fn control_a_cascade_within_the_turn_budget_ends_in_one_turn_on_a_no_pool_kernel() {
-    let kernel = crate::support::TestKernel::server().register(chains()).shared();
-    let seen = chain_state_when_a_poke_returns(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), poke_by_dispatch);
-    assert_eq!(seen.as_deref(), Some("finished"), "a short cascade yielded");
+    let kernel = crate::support::TestKernel::server().register(chains());
+    assert_eq!(chain_yields_beside_a_poke(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), poke_by_dispatch), 0, "a short cascade yielded");
 }
 
 // Every host entry is one path: a tick's cascade is bounded like a dispatch's. Red while a tick runs its cascade in
 // place.
 #[test]
 fn a_tick_with_a_200_unit_cascade_on_a_no_pool_kernel_yields_at_the_turn_budget() {
-    let kernel = crate::support::TestKernel::server().register(chains()).shared();
-    let seen = chain_state_when_a_poke_returns(&kernel, tick("long", "tab-a"), poke_by_dispatch);
-    assert_eq!(seen.as_deref(), Some("running"), "the other session's poke waited for the whole tick cascade");
+    let kernel = crate::support::TestKernel::server().register(chains());
+    assert!(chain_yields_beside_a_poke(&kernel, tick("long", "tab-a"), poke_by_dispatch) >= 1, "the tick cascade ran unbounded");
 }
 
 // Control: a tick whose cascade is inside one turn's budget ends in one turn.
 #[test]
 fn control_a_tick_within_the_turn_budget_ends_in_one_turn_on_a_no_pool_kernel() {
-    let kernel = crate::support::TestKernel::server().register(chains()).shared();
-    let seen = chain_state_when_a_poke_returns(&kernel, tick("short", "tab-a"), poke_by_dispatch);
-    assert_eq!(seen.as_deref(), Some("finished"), "a short tick cascade yielded");
+    let kernel = crate::support::TestKernel::server().register(chains());
+    assert_eq!(chain_yields_beside_a_poke(&kernel, tick("short", "tab-a"), poke_by_dispatch), 0, "a short tick cascade yielded");
 }
 
-// A `process_event` is a message too: sent while another session's cascade is held, it runs between its turns instead of
-// waiting for the whole cascade.
+// A `process_event` is a message too: a long cascade beside it yields at the budget all the same.
 #[test]
 fn a_process_event_on_a_no_pool_kernel_runs_between_the_turns_of_a_200_unit_cascade() {
-    let kernel = crate::support::TestKernel::server().register(chains()).shared();
-    let seen = chain_state_when_a_poke_returns(&kernel, go(200, "tab-a"), poke_by_process_event);
-    assert_eq!(seen.as_deref(), Some("running"), "the process event waited for the whole cascade");
+    let kernel = crate::support::TestKernel::server().register(chains());
+    assert!(chain_yields_beside_a_poke(&kernel, go(200, "tab-a"), poke_by_process_event) >= 1, "the cascade ran unbounded");
 }
 
-// Control: with a short cascade the process event comes after it.
+// Control: a short cascade beside a process event ends in one turn.
 #[test]
 fn control_a_process_event_after_a_short_cascade_runs_after_its_turn() {
-    let kernel = crate::support::TestKernel::server().register(chains()).shared();
-    let seen = chain_state_when_a_poke_returns(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), poke_by_process_event);
-    assert_eq!(seen.as_deref(), Some("finished"), "a short cascade yielded");
+    let kernel = crate::support::TestKernel::server().register(chains());
+    assert_eq!(chain_yields_beside_a_poke(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), poke_by_process_event), 0, "a short cascade yielded");
 }
 
 fn dispatches_under_a_schedule(kernel: &Arc<RuntimeKernel>) -> Vec<String> {
@@ -298,23 +292,12 @@ fn a_host_entry_on_a_threaded_kernel_is_a_program_mailbox_message() {
     assert!(sent.iter().any(|point| point.starts_with("program:")), "the host's entry was not a Program-mailbox message: {sent:?}");
 }
 
-// Control: a kernel with no mailbox to send to (no `shared` Arc, no host) runs its entry in place: no message.
-#[test]
-fn control_an_entry_on_a_kernel_with_no_mailbox_runs_in_place() {
-    use orbital_core_base::effect_types::RuntimeEnvironment;
-    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default()));
-    kernel.register_schema(program()).unwrap();
-    assert!(dispatches_under_a_schedule(&kernel).is_empty(), "an entry with no mailbox was sent");
-}
-
 // Owner 2026-12-02: a program's calling-thread queue and drain token are its own. Program B's chain is held inside its
 // first unit with B's token taken; a dispatch of program A still runs and returns (A's own work), and B's chain is not
 // run by A's caller. Red while one process-global queue and token serve every program.
 #[test]
 fn a_caller_of_one_program_never_waits_on_or_runs_another_programs_work() {
-    let (a, b) = (crate::support::TestKernel::server().register(chains()).shared(), crate::support::TestKernel::server().register(chains()).shared());
+    let (a, b) = (crate::support::TestKernel::server().register(chains()), crate::support::TestKernel::server().register(chains()));
     let schedule = Schedule::new();
     b.follow_schedule(schedule.clone(), "program");
     schedule.let_pass("program");

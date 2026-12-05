@@ -10,7 +10,7 @@ fn arm(event: &str, effects: Json) -> Json {
     json!({ "from": "idle", "to": "idle", "event": event, "effects": effects })
 }
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let emit = json!({ "emit": { "success": "SAVED", "failure": "SAVE_FAILED" } });
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "persist-success",
@@ -127,7 +127,7 @@ fn control_a_success_payload_carries_no_code_field() {
     assert!(out[0].1.get("code").is_none(), "{out:?}");
 }
 
-fn guarded_kernel() -> RuntimeKernel {
+fn guarded_kernel() -> std::sync::Arc<RuntimeKernel> {
     let emit = json!({ "emit": { "success": "SAVED", "failure": "SAVE_FAILED" } });
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "persist-guarded",

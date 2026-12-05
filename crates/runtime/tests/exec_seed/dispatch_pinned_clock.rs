@@ -52,11 +52,11 @@ fn schema_with(guard: Option<serde_json::Value>) -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel(clock: Option<f64>) -> RuntimeKernel {
+fn kernel(clock: Option<f64>) -> std::sync::Arc<RuntimeKernel> {
     kernel_over(clock, schema())
 }
 
-fn kernel_over(clock: Option<f64>, schema: OrbitalSchema) -> RuntimeKernel {
+fn kernel_over(clock: Option<f64>, schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     let config = KernelConfig {
         clock: clock.map(|t| Arc::new(move || t) as orbital_core_runtime::config::DispatchClock),
         ..KernelConfig::default()

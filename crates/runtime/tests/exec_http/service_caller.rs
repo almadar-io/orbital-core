@@ -33,7 +33,7 @@ impl ServiceHandler for Recording {
     }
 }
 
-fn kernel(handler: Arc<Recording>) -> RuntimeKernel {
+fn kernel(handler: Arc<Recording>) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{

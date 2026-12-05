@@ -5,7 +5,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::json;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "shop",
         "typeContractVersion": 1, "orbitals": [{
@@ -118,7 +118,7 @@ fn a_collected_leg_addresses_the_entity_the_caller_named_and_none_otherwise() {
     assert_eq!(open(None).server_legs[0].entity_id, None);
 }
 
-fn launchpad_like() -> RuntimeKernel {
+fn launchpad_like() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "pad",
         "typeContractVersion": 1, "orbitals": [{

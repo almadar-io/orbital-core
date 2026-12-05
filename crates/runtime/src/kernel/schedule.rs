@@ -263,7 +263,7 @@ mod tests {
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -423,7 +423,7 @@ mod tests {
         schedule.await_at("k:unit-end");
         schedule.run_free();
         ran.join().unwrap();
-        assert_eq!(schedule.passed()[..4], ["k:unit-begin", "k:guard-begin", "k:guard-end", "k:unit-end"].map(str::to_string));
+        assert_eq!(schedule.passed()[..5], ["k:message:dispatch", "k:unit-begin", "k:guard-begin", "k:guard-end", "k:unit-end"].map(str::to_string));
         assert_eq!(kernel.program_turn().get_state("Line", Some("row")).map(|s| s.current_state).as_deref(), Some("done"));
     }
 }

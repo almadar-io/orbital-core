@@ -78,18 +78,19 @@ fn two_owners_step_two_rows_in_parallel_and_the_program_reads_both() {
     assert_eq!(state(&program, "a"), "done", "and so does every other owner");
 }
 
-/// S9 (owner 2026-12-02): a kernel is no unit of exclusion. A second thread's entry into a kernel one thread stands inside
-/// is neither refused nor queued: both stand inside a unit of the one kernel at once, and both commit.
+/// S9 (owner 2026-12-02) under one process (owner 2026-12-05): a second thread's entry into a kernel one thread stands
+/// inside is never refused. `Line`'s rows are the program process's (no endpoint schedules them), so it runs once the
+/// held unit ends, and both commit; two processes' entries run side by side (`scheduler::here` tests).
 #[test]
-fn a_second_entry_into_a_kernel_another_thread_steps_in_runs_at_the_same_time() {
+fn a_second_entry_into_a_kernel_another_thread_steps_in_is_never_refused_and_runs_after_the_held_unit() {
     let program = Arc::new(crate::support::TestKernel::server().register(program()));
     let schedule = Schedule::new();
     program.follow_schedule(schedule.clone(), "k");
     let a = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "a", 1)) };
     schedule.await_at("k:unit-begin");
     let b = { let p = Arc::clone(&program); std::thread::spawn(move || work(&p, "b", 1)) };
-    let stopped = schedule.await_parked(2);
-    assert_eq!(stopped, ["k:unit-begin", "k:unit-begin"], "the second entry did not stand inside a unit beside the first");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!b.is_finished(), "the second entry stepped the program process while its held unit ran");
     schedule.run_free();
     (a.join().unwrap(), b.join().unwrap());
     assert_eq!((state(&program, "a"), state(&program, "b")), ("done".to_string(), "done".to_string()));
@@ -113,7 +114,7 @@ fn served_on(schema: OrbitalSchema, calling_thread: bool) -> Arc<RuntimeKernel> 
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
     kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -196,11 +197,11 @@ fn a_served_http_endpoints_keyed_rows_are_owned_by_schedulers_and_run_in_paralle
             kernel.program_turn().dispatch("Line", Some(&row), "WORK", from_json_value(&json!({ "key": row, "n": 1 })).unwrap()).unwrap()
         })
     }).collect();
-    // With two schedulers or more, two of them are inside a unit of an http row of theirs at once.
+    // With two scheduler threads or more, two http rows are inside a unit at once. A `scheduler-<n>` label is the row's
+    // place, not a thread (P-058 W16 slice 3), so two rows of one place may stand there together.
     if std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3 {
         let stopped = schedule.await_parked(2);
         assert!(stopped.iter().all(|point| point.starts_with("scheduler-") && point.ends_with(":unit-begin")), "{stopped:?}");
-        assert_ne!(stopped[0], stopped[1], "two http rows stepped on one scheduler at once");
     }
     schedule.run_free();
     for run in runs {
@@ -351,28 +352,6 @@ fn a_served_programs_sessions_evaluate_their_guards_in_parallel() {
     for session in &sessions {
         let turn = kernel.host_turn(Some(session.as_str()));
         assert_eq!(turn.get_state("View", None).map(|s| s.current_state).as_deref(), Some("seen"), "session {session} committed its own state");
-    }
-}
-
-/// S9 (owner 2026-12-02): on a kernel no host serves owners for, a second session's entry runs beside the first's, in a
-/// unit of its own, never refused and never queued.
-#[test]
-fn unserved_second_session_entry_runs_beside_the_first() {
-    let kernel = Arc::new(crate::support::TestKernel::server().register(session_program()));
-    let schedule = Schedule::new();
-    kernel.follow_schedule(schedule.clone(), "k");
-    let first = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s1", 4)) };
-    schedule.await_at("k:unit-begin");
-    let second = { let kernel = Arc::clone(&kernel); std::thread::spawn(move || heavy_in(&kernel, "s2", 4)) };
-    let stopped = schedule.await_parked(2);
-    assert_eq!(stopped, ["k:unit-begin", "k:unit-begin"], "the second session's entry did not stand inside a unit beside the first's");
-    schedule.run_free();
-    first.join().unwrap();
-    second.join().unwrap();
-    for session in ["s1", "s2"] {
-        let turn = kernel.host_turn(Some(session));
-        let entity = serde_json::to_value(&turn.snapshot_trait("View", None).entity).unwrap();
-        assert_eq!(entity["sum"], json!(12.0), "session {session} committed its own step");
     }
 }
 

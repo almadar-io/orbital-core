@@ -231,7 +231,7 @@ fn outcome_shape(outcomes: &[(String, orbital_core_runtime::process_result::Proc
 /// One workload's second dispatch, measured once through `dispatch` (the kernel answering its own asks) and once through
 /// `start_dispatch` driven by `drive_blocking` (resumable), each on a fresh kernel warmed by a first dispatch; prints
 /// both and asserts only that they did the same. Answers the asks the measured resumable dispatch made.
-fn engine_pair(workload: &str, kernel: impl Fn() -> (RuntimeKernel, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
+fn engine_pair(workload: &str, kernel: impl Fn() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
     use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoRequest};
     let payload = || from_json_value::<Value>(&body).unwrap();
     let (straight_kernel, _) = kernel();
@@ -262,7 +262,7 @@ fn engine_pair(workload: &str, kernel: impl Fn() -> (RuntimeKernel, Arc<dyn Enti
 }
 
 /// The fetch workload of [`fetch_dispatch_allocation_count_is_pinned`]: `PINNED_FETCH`'s kernel, seeded alike.
-fn fetch_kernel() -> (RuntimeKernel, Arc<dyn EntitySource>) {
+fn fetch_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
     k.register_schema(fetch_schema()).unwrap();
@@ -304,7 +304,7 @@ fn the_resumable_engine_costs_no_more_than_straight_through_did() {
 
 /// The cascade workload of [`a_long_cascade_retains_linear_memory_per_step`] (a self-emitting counter), its rows in the
 /// kernel's own memory so it makes no ask.
-fn cascade_kernel() -> (RuntimeKernel, Arc<dyn EntitySource>) {
+fn cascade_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let cache = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), KernelConfig { runtime_rows_in_kernel: true, ..Default::default() });
     k.register_schema(counter_schema()).unwrap();
@@ -1491,7 +1491,7 @@ fn a_fork_shares_its_program_so_its_memory_does_not_grow_with_the_program() {
 
 /// `Page` renders a `stack` of 64 rows on SHOW, each row's text built from `@payload.tag`: the same tag renders equal
 /// content, another tag renders content with nothing equal to share.
-fn page_kernel() -> RuntimeKernel {
+fn page_kernel() -> Arc<RuntimeKernel> {
     let pad = "p".repeat(512);
     let rows: Vec<serde_json::Value> = (0..64)
         .map(|i| json!({ "type": "typography", "content": ["str/concat", "@payload.tag", format!("-{i}-{pad}")] }))

@@ -48,7 +48,7 @@ fn guest_program() -> OrbitalSchema {
 /// `program` on a kernel whose host runs its owners.
 fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
     kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -167,7 +167,7 @@ fn stepping_opener() -> (Arc<RuntimeKernel>, Arc<RuntimeKernel>) {
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(opener).unwrap();
-    let opener = kernel.shared();
+    let opener = kernel;
     let guest = serde_json::to_value(guest_program()).unwrap();
     opener.program_turn().dispatch("Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
     let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();

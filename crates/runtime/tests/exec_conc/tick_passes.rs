@@ -52,13 +52,6 @@ fn a_due_tick_is_recorded_as_the_programs_message_and_runs_on_a_scheduler_thread
     until("the tick's message ran", || schedule.passed().iter().any(|point| point == "program:message:due-tick:Desk:t") && !kernel.owner_work_in_flight());
 }
 
-// Control: a kernel with no owners served sends nothing; the host fires the tick where it is.
-#[test]
-fn control_with_no_owners_served_a_due_tick_is_not_sent() {
-    let kernel = crate::support::TestKernel::server().register(program());
-    assert_eq!(kernel.send_due_tick("Desk", "t"), DueTickSent::Unserved);
-}
-
 fn payload(value: serde_json::Value) -> Value {
     from_json_value(&value).unwrap()
 }
@@ -172,7 +165,7 @@ fn served_broken(broken: Arc<AtomicBool>) -> Served {
 fn served_clocked(clock: Option<orbital_core_runtime::config::DispatchClock>) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig { clock, ..Default::default() };
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(due_program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -463,14 +456,6 @@ fn a_due_tick_whose_cascade_reaches_a_row_touches_it_and_never_counts_as_a_hosts
     assert_eq!(table(&served.kernel, "lockPathForeignProgramHost"), before[5], "a due tick's step counted as a host's turn: {deltas:?}");
 }
 
-// Control: a kernel with no owners served answers a due tick back for its host to fire where it is.
-#[test]
-fn control_with_no_owners_served_a_due_tick_is_answered_back() {
-    let kernel = crate::support::TestKernel::server().register(due_program());
-    assert_eq!(kernel.send_due_tick("Clock", "a"), DueTickSent::Unserved);
-    assert_eq!(table(&kernel, "dueTicksOpen"), 0);
-}
-
 // One scheduler: an unwatched hosted guest's tick pass is a message in its own kernel's program mailbox, recorded by a
 // schedule that follows that kernel, never work a timer thread queues or runs itself.
 mod guest_ticker {
@@ -523,11 +508,11 @@ mod guest_ticker {
         }
     }
 
-    fn opener(guest_kernel: Arc<RuntimeKernel>) -> (RuntimeKernel, String) {
+    fn opener(guest_kernel: Arc<RuntimeKernel>) -> (Arc<RuntimeKernel>, String) {
         opener_of(guest_kernel, false)
     }
 
-    fn opener_of(guest_kernel: Arc<RuntimeKernel>, crashing: bool) -> (RuntimeKernel, String) {
+    fn opener_of(guest_kernel: Arc<RuntimeKernel>, crashing: bool) -> (Arc<RuntimeKernel>, String) {
         let schema = from_json_value(&json!({ "name": "opener", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string", "default": "" }] },

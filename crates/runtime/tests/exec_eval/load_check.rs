@@ -39,7 +39,7 @@ fn table(kernel: &RuntimeKernel, name: &str) -> f64 {
     tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no {name} table"))["entries"].as_f64().unwrap()
 }
 
-fn kernel(mode: LoadCheck) -> RuntimeKernel {
+fn kernel(mode: LoadCheck) -> std::sync::Arc<RuntimeKernel> {
     RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),

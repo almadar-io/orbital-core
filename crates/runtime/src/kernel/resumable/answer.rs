@@ -572,7 +572,7 @@ mod answer_now_tests {
         assert!(matches!(&host_side, IoAnswer::Substrate(Err(failure)) if failure.message == expected.message && failure.errors == expected.errors), "{host_side:?}");
     }
 
-    fn typed_kernel() -> crate::kernel::RuntimeKernel {
+    fn typed_kernel() -> Arc<crate::kernel::RuntimeKernel> {
         let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
             "name": "Shapes",
             "typeContractVersion": 1, "orbitals": [{

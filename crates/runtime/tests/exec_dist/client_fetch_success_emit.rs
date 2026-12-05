@@ -62,7 +62,7 @@ fn row(id: &str) -> Value {
     from_json_value(&json!({ "id": id })).unwrap()
 }
 
-fn server(schema: OrbitalSchema) -> RuntimeKernel {
+fn server(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     let cache = Arc::new(InMemoryEntityCache::new());
     cache.write("Item", "i-1", &row("i-1")).unwrap();
     let kernel = RuntimeKernel::new(
@@ -74,7 +74,7 @@ fn server(schema: OrbitalSchema) -> RuntimeKernel {
     kernel
 }
 
-fn client(schema: OrbitalSchema) -> RuntimeKernel {
+fn client(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     let collector = Arc::new(ServerLegCollector::new());
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
@@ -124,7 +124,7 @@ fn generated_server_answer(dispatched: bool) -> EventResponse {
     }
 }
 
-fn apply(fetching: bool, response: &EventResponse) -> RuntimeKernel {
+fn apply(fetching: bool, response: &EventResponse) -> std::sync::Arc<RuntimeKernel> {
     let c = client(schema(fetching));
     c.program_turn().remount_traits(["Browse"]);
     let dispatch = c

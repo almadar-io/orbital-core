@@ -6,7 +6,7 @@ use orbital_core_base::json_value::from_json_value;
 use super::*;
 use crate::entity_source::InMemoryEntityCache;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "Boot",
         "typeContractVersion": 1, "orbitals": [{
@@ -218,7 +218,7 @@ fn an_unmounted_trait_keeps_nothing_held() {
     assert_eq!(body_state(&kernel), "ready");
 }
 
-fn kernel_with_listener_without_a_lifecycle_arm() -> RuntimeKernel {
+fn kernel_with_listener_without_a_lifecycle_arm() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "Boot",
         "typeContractVersion": 1, "orbitals": [{
@@ -339,7 +339,7 @@ fn control_one_session_entering_a_page_leaves_another_sessions_traits_where_they
     assert_eq!(state_in("a"), "seeded");
 }
 
-fn rail_kernel() -> RuntimeKernel {
+fn rail_kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "Rail", "typeContractVersion": 1, "orbitals": [{
             "name": "Rails",
@@ -437,7 +437,7 @@ fn control_a_clients_ordinary_request_keeps_the_hosts_copy() {
     assert!(!rail_opens_again(&kernel, Some("tab")));
 }
 
-fn paged_kernel() -> RuntimeKernel {
+fn paged_kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "Paged", "typeContractVersion": 1, "orbitals": [{
             "name": "Chat",

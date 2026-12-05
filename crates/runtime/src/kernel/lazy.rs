@@ -408,11 +408,11 @@ mod tests {
         }
     }
 
-    fn bare_kernel() -> RuntimeKernel {
+    fn bare_kernel() -> Arc<RuntimeKernel> {
         RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
     }
 
-    fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> RuntimeKernel {
+    fn kernel_with(source: Option<Arc<Files>>, ticks: bool) -> Arc<RuntimeKernel> {
         let kernel = bare_kernel();
         if let Some(source) = source {
             kernel.set_lazy_source(source);

@@ -81,6 +81,12 @@ impl<T> From<Result<T, String>> for QueryAnswer<T> {
 
 /// Abstract source for entity data. Rows travel as `Arc<Value>`, so a read hands out a pointer, not a copy.
 pub trait EntitySource: Send + Sync {
+    /// Whether this source holds the rows it is asked for; `false` for a source standing for a host that answers every
+    /// row ask itself ([`crate::resumable::HostAnswered`]).
+    fn holds_rows(&self) -> bool {
+        true
+    }
+
     /// Read an entity by type and ID.
     fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String>;
 

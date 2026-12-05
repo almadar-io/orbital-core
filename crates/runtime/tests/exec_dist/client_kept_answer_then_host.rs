@@ -52,7 +52,7 @@ fn schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn client() -> RuntimeKernel {
+fn client() -> std::sync::Arc<RuntimeKernel> {
     crate::support::TestKernel::client().register(schema())
 }
 

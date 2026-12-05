@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn unserved(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
-    crate::support::TestKernel::server().register(schema).shared()
+    crate::support::TestKernel::server().register(schema)
 }
 
 fn payload(value: serde_json::Value) -> Value {

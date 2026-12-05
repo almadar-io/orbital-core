@@ -12,7 +12,7 @@ use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, DispatchCont
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
 use serde_json::{json, Value as Json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -475,7 +475,7 @@ impl EntitySource for FailingCreates {
 }
 
 /// A kernel and the store its rows live in. `resumable` kernels hand service and substrate calls to the host.
-fn build(setup: &Setup, resumable: bool) -> (RuntimeKernel, Arc<dyn EntitySource>) {
+fn build(setup: &Setup, resumable: bool) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = if setup.fail_creates {
         Arc::new(FailingCreates(InMemoryEntityCache::new()))
     } else {
@@ -626,29 +626,75 @@ fn host_answers(setup: &Setup, store: &Arc<dyn EntitySource>) -> impl Fn(&IoRequ
     }
 }
 
+type WrongAnswer = fn(usize, &IoRequest) -> Option<IoAnswer>;
+
+fn served_host(
+    setup: &Setup,
+    store: &Arc<dyn EntitySource>,
+    log: impl Fn(&IoRequest) + Send + Sync + 'static,
+    wrong: Option<Arc<Mutex<(WrongAnswer, usize)>>>,
+) -> Arc<orbital_core_runtime::os_host::completion::CompletionAnswerer> {
+    let store = store.clone();
+    let service = setup.service.clone();
+    let substrate = setup.substrate.clone();
+    Arc::new(move |request: &IoRequest| {
+        log(request);
+        if let Some(slot) = &wrong {
+            let (wrong, at) = *slot.lock().unwrap();
+            if let Some(answer) = wrong(at, request) {
+                return answer;
+            }
+        }
+        BlockingHost {
+            source: store.as_ref(),
+            service: service.as_deref(),
+            substrate: substrate.as_deref(),
+        }
+        .answer(request)
+    })
+}
+
 struct Flight {
     setup: Setup,
-    kernel: RuntimeKernel,
+    kernel: Arc<RuntimeKernel>,
+    _sink: Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>,
+    wrong: Arc<Mutex<(WrongAnswer, usize)>>,
     store: Arc<dyn EntitySource>,
     next: usize,
     traces: Vec<Json>,
     awaiting: Option<(DispatchContinuation, Vec<PendingRequest>)>,
     awaits: usize,
-    log: Vec<IoRequest>,
+    log: Arc<Mutex<Vec<IoRequest>>>,
 }
 
 impl Flight {
     fn new(setup: &Setup) -> Self {
         let (kernel, store) = build(setup, true);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let wrong = Arc::new(Mutex::new((no_wrong_answers as WrongAnswer, 0)));
+        let _sink = crate::support::hosted(
+            &kernel,
+            served_host(
+                setup,
+                &store,
+                {
+                    let log = Arc::clone(&log);
+                    move |request| log.lock().unwrap().push(request.clone())
+                },
+                Some(Arc::clone(&wrong)),
+            ),
+        );
         Self {
             setup: setup.clone(),
             kernel,
+            _sink,
+            wrong,
             store,
             next: 0,
             traces: Vec::new(),
             awaiting: None,
             awaits: 0,
-            log: Vec::new(),
+            log,
         }
     }
 
@@ -663,7 +709,7 @@ impl Flight {
                 requests,
             } => {
                 self.awaits += 1;
-                self.log.extend(requests.iter().map(|p| p.request.clone()));
+                self.log.lock().unwrap().extend(requests.iter().map(|p| p.request.clone()));
                 self.awaiting = Some((continuation, requests));
             }
         }
@@ -709,12 +755,15 @@ impl Shuffle {
 
 /// Run every flight at once; each round answers a pseudo-randomly chosen pending await, so an answer
 /// arrives after other dispatches have gone on and in no fixed order.
-fn fly(flights: &mut [Flight], seed: u64, wrong: &dyn Fn(usize, &IoRequest) -> Option<IoAnswer>) {
+fn fly(flights: &mut [Flight], seed: u64, wrong: WrongAnswer) {
     type HostAnswer = Box<dyn Fn(&IoRequest) -> IoAnswer>;
     let answers: Vec<HostAnswer> = flights
         .iter()
         .map(|f| Box::new(host_answers(&f.setup, &f.store)) as HostAnswer)
         .collect();
+    for (i, flight) in flights.iter().enumerate() {
+        *flight.wrong.lock().unwrap() = (wrong, i);
+    }
     let mut shuffle = Shuffle(seed);
     loop {
         let waiting: Vec<usize> = (0..flights.len())
@@ -749,7 +798,7 @@ fn answers_given_later_and_shuffled_produce_the_blocking_trace_for_every_fixture
         0xFFFF_FFFF_FFFF_FFF1,
     ] {
         let mut flights: Vec<Flight> = fixtures.iter().map(|(_, s)| Flight::new(s)).collect();
-        fly(&mut flights, seed, &no_wrong_answers);
+        fly(&mut flights, seed, no_wrong_answers);
         for ((name, setup), (flight, (traces, world))) in
             fixtures.iter().zip(flights.iter().zip(expected.iter()))
         {
@@ -787,17 +836,17 @@ fn drive_blocking_answers_every_await_at_once_and_matches_the_blocking_run() {
 fn a_cascade_awaits_once_per_row_and_list_and_every_await_is_a_typed_request() {
     let setup = fetch_success();
     let mut flight = Flight::new(&setup);
-    fly(std::slice::from_mut(&mut flight), 3, &no_wrong_answers);
+    fly(std::slice::from_mut(&mut flight), 3, no_wrong_answers);
     assert!(
         flight.awaits >= 2,
         "the frame row is asked once for the dispatch and the list once: {}",
         flight.awaits
     );
-    assert!(flight
-        .log
+    let log = flight.log.lock().unwrap();
+    assert!(log
         .iter()
         .any(|r| matches!(r, IoRequest::ListRows { entity_type } if entity_type == "Item")));
-    assert!(flight.log.iter().any(
+    assert!(log.iter().any(
         |r| matches!(r, IoRequest::ReadRow { entity_type, id } if entity_type == "Item" && id == "singleton")
     ));
 }
@@ -806,15 +855,14 @@ fn a_cascade_awaits_once_per_row_and_list_and_every_await_is_a_typed_request() {
 fn a_write_is_asked_for_exactly_once_however_often_the_step_is_replayed() {
     let setup = persist_success();
     let mut flight = Flight::new(&setup);
-    fly(std::slice::from_mut(&mut flight), 11, &no_wrong_answers);
-    let creates = flight
-        .log
+    fly(std::slice::from_mut(&mut flight), 11, no_wrong_answers);
+    let log = flight.log.lock().unwrap();
+    let creates = log
         .iter()
         .filter(|r| matches!(r, IoRequest::CreateRow { entity_type, data } if entity_type == "Note" && j(data)["id"] == json!("n1")))
         .count();
     assert_eq!(creates, 1);
-    let deletes = flight
-        .log
+    let deletes = log
         .iter()
         .filter(|r| matches!(r, IoRequest::DeleteRow { .. }))
         .count();
@@ -830,7 +878,7 @@ fn control_a_wrong_answer_changes_the_trace() {
         IoRequest::ListRows { .. } => Some(IoAnswer::Rows(Ok(Vec::new()))),
         _ => None,
     };
-    fly(std::slice::from_mut(&mut flight), 5, &empty_lists);
+    fly(std::slice::from_mut(&mut flight), 5, empty_lists);
     assert_ne!(flight.traces, expected);
 }
 
@@ -860,7 +908,7 @@ fn an_error_answer_takes_the_declared_failure_path() {
         IoRequest::CreateRow { .. } => Some(IoAnswer::Row(Err("boom".to_string()))),
         _ => None,
     };
-    fly(std::slice::from_mut(&mut flight), 9, &refuse);
+    fly(std::slice::from_mut(&mut flight), 9, refuse);
     assert_eq!(flight.traces, expected);
     assert_eq!(
         world_of(&setup, &flight.kernel, &flight.store),
@@ -1636,7 +1684,19 @@ impl Flown {
 fn fly_ordered(setup: &Setup, order: &[usize]) -> Flown {
     let (kernel, store) = build(setup, true);
     let answer = host_answers(setup, &store);
-    let mut batches = Vec::new();
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let _sink = crate::support::hosted(
+        &kernel,
+        served_host(
+            setup,
+            &store,
+            {
+                let batches = Arc::clone(&batches);
+                move |request| batches.lock().unwrap().push(vec![request.clone()])
+            },
+            None,
+        ),
+    );
     let mut progress = start_step(&kernel, &setup.steps[0]);
     loop {
         match progress {
@@ -1644,14 +1704,14 @@ fn fly_ordered(setup: &Setup, order: &[usize]) -> Flown {
                 return Flown {
                     trace: trace_of(&outcomes),
                     world: world_of(setup, &kernel, &store),
-                    batches,
+                    batches: batches.lock().unwrap().clone(),
                 }
             }
             Progress::Await {
                 continuation,
                 requests,
             } => {
-                batches.push(requests.iter().map(|p| p.request.clone()).collect());
+                batches.lock().unwrap().push(requests.iter().map(|p| p.request.clone()).collect());
                 let replies: Vec<IoReply> = requests
                     .iter()
                     .map(|p| IoReply {
@@ -1673,7 +1733,7 @@ fn fly_ordered(setup: &Setup, order: &[usize]) -> Flown {
 }
 
 type Calls = (
-    RuntimeKernel,
+    Arc<RuntimeKernel>,
     Arc<dyn EntitySource>,
     DispatchContinuation,
     Vec<PendingRequest>,
@@ -2169,7 +2229,7 @@ fn api_web() -> Json {
     json!({ "api": ["Src"], "web": ["Dst"] })
 }
 
-fn placed_kernel(program: &Json, unit: Option<&str>) -> (RuntimeKernel, Arc<dyn EntitySource>) {
+fn placed_kernel(program: &Json, unit: Option<&str>) -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
     let config = KernelConfig { unit: unit.map(str::to_string), ..KernelConfig::default() };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);

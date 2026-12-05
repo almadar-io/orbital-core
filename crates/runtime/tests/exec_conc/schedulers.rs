@@ -8,7 +8,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,7 +100,7 @@ fn served_probing() -> (Arc<RuntimeKernel>, Probed) {
 fn served_parts() -> (Arc<RuntimeKernel>, Probed, Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default());
     kernel.register_schema(rows_program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -131,21 +131,6 @@ fn an_owners_message_runs_on_a_scheduler_thread_and_its_ask_on_the_io_pool() {
     let thread = probed.lock().unwrap()[0].clone();
     assert_eq!(thread, "os-worker", "the row's probe ask was answered on `{thread}`");
     assert!(table(&kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the row's message on its ask");
-}
-
-// Control: a kernel with no owners served steps the row in place on the dispatching thread; no scheduler is involved.
-#[test]
-fn control_a_kernel_with_no_owners_steps_the_row_on_the_dispatching_thread() {
-    let kernel = Arc::new(crate::support::TestKernel::server().register(rows_program()));
-    let probed: Probed = Arc::default();
-    let store = Arc::clone(kernel.entity_source());
-    let answer = |request: &IoRequest| {
-        probe_answer(&probed, request).unwrap_or_else(|| orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request))
-    };
-    let started = kernel.program_turn().start_dispatch("Desk", None, "SEND_PROBE", payload(json!({ "key": "y" })), None, None).expect("SEND_PROBE started");
-    drive_blocking(&kernel, started, &answer).expect("SEND_PROBE ran to its end");
-    let here = std::thread::current().name().unwrap_or("unnamed").to_string();
-    assert_eq!(*probed.lock().unwrap(), [here]);
 }
 
 /// Two rows of `Line` that two different row kernels own.

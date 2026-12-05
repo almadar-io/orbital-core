@@ -95,7 +95,7 @@ fn exec_data_1_a_seeder_stamps_only_a_declared_timestamp_field() {
     assert_eq!(rows[0].get_path("updatedAt"), None, "control: the undeclared sibling is not");
 }
 
-fn carried_kernel(shared: bool) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn carried_kernel(shared: bool) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     use orbital_core_runtime::entity_source::EntitySource;
     let cache = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
     let row = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
@@ -241,7 +241,7 @@ fn g_std_218_control_a_server_trait_reads_it_and_an_open_waiver_stays_open_to_a_
     assert!(open.iter().all(|e| !e.contains("@read server")), "an open-read waiver refuses nobody: {open:?}");
 }
 
-fn now_defaulted_kernel() -> (std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>, orbital_core_runtime::kernel::RuntimeKernel) {
+fn now_defaulted_kernel() -> (std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>, std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>) {
     let cache = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
     let kernel = TestKernel::server().source(cache.clone()).build(json!({
         "name": "Seen",
@@ -334,7 +334,7 @@ fn exec_data_1_a_host_seed_stamps_the_row_and_applies_its_literal_defaults() {
     assert_eq!(stored("b").get_path("status"), Some(&Value::from("closed")), "control: an authored value is kept");
 }
 
-fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::AtomicU64>) -> orbital_core_runtime::kernel::RuntimeKernel {
+fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::AtomicU64>) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let mut entity = json!({ "name": "Pulse", "persistence": persistence,
         "fields": [{ "name": "id", "type": "string" },
             { "name": "seenAt", "type": "instant", "default": "@now" },

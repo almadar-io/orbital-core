@@ -1268,7 +1268,7 @@ fn natural_value(value: Option<&Value>, what: &str) -> Result<Value, OsError> {
 mod owner_staging_tests {
     use super::*;
 
-    fn program() -> RuntimeKernel {
+    fn program() -> Arc<RuntimeKernel> {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default())
     }

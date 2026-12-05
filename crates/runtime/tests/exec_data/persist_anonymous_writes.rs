@@ -74,7 +74,7 @@ fn schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel(cache: &Arc<InMemoryEntityCache>, with_identity: bool) -> RuntimeKernel {
+fn kernel(cache: &Arc<InMemoryEntityCache>, with_identity: bool) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(schema()).unwrap();
     if with_identity {

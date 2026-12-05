@@ -130,7 +130,7 @@ fn internal_emit_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel_with(schema: OrbitalSchema) -> RuntimeKernel {
+fn kernel_with(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

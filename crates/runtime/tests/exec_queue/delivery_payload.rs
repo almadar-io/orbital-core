@@ -7,15 +7,15 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
 use serde_json::{json, Value as Json};
 
-fn kernel(sent: Json) -> RuntimeKernel {
+fn kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
     kernel_declaring(sent, json!([{ "event": "PING", "payloadSchema": [{ "name": "n", "type": "number" }] }]))
 }
 
-fn kernel_declaring(sent: Json, emits: Json) -> RuntimeKernel {
+fn kernel_declaring(sent: Json, emits: Json) -> std::sync::Arc<RuntimeKernel> {
     kernel_with_types(sent, emits, json!({}))
 }
 
-fn kernel_with_types(sent: Json, emits: Json, types: Json) -> RuntimeKernel {
+fn kernel_with_types(sent: Json, emits: Json, types: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -125,7 +125,7 @@ fn an_inbound_envelope_whose_payload_contradicts_the_event_is_rejected_as_payloa
     assert_eq!(kernel.program_turn().snapshot_trait("Receiver", None).state, "heard");
 }
 
-fn qualified_badge_kernel(sent: Json) -> RuntimeKernel {
+fn qualified_badge_kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
     kernel_with_types(
         sent,
         json!([{ "event": "PING", "payloadSchema": [{ "name": "b", "type": "Atom::Badge" }] }]),
@@ -145,7 +145,7 @@ fn control_an_emit_fitting_a_qualified_type_is_delivered() {
     assert!(outcomes.iter().any(|(name, _)| name == "Sender"), "{outcomes:?}");
 }
 
-fn completing_kernel(sent: Json) -> RuntimeKernel {
+fn completing_kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -212,7 +212,7 @@ fn control_a_completion_whose_own_payload_breaks_its_route_fires_the_failure_rou
     assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
 }
 
-fn completing_kernel_running(done_effects: Json) -> RuntimeKernel {
+fn completing_kernel_running(done_effects: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{

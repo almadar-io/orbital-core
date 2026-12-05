@@ -480,7 +480,7 @@ pub(crate) fn seed_into(
 /// In-process bridge: registers a schema in `crate::RuntimeKernel` and answers
 /// events directly (no HTTP). Used by the headless verifier (Layer 2) and embedded runs.
 pub struct KernelBridge {
-    kernel: crate::kernel::RuntimeKernel,
+    kernel: std::sync::Arc<crate::kernel::RuntimeKernel>,
     schema: orbital_core_base::schema::types::OrbitalSchema,
     /// Typed handle to the same cache the kernel reads through `Arc<dyn EntitySource>`.
     /// Kept so callers can [`seed`](Self::seed) rows before driving INIT.

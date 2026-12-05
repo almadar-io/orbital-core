@@ -223,7 +223,7 @@ fn served_deferring_with(schema: OrbitalSchema, config: KernelConfig, also: impl
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
     also(&kernel);
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());

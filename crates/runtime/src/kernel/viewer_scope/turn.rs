@@ -417,7 +417,7 @@ mod tests {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use std::sync::Arc;
 
-    fn kernel() -> RuntimeKernel {
+    fn kernel() -> Arc<RuntimeKernel> {
         RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
     }
 

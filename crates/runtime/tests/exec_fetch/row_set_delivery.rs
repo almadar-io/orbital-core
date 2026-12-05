@@ -69,7 +69,7 @@ fn schema(extra_fetch: Json, persistence: &str) -> OrbitalSchema {
     .unwrap()
 }
 
-fn seeded(kernel_env: RuntimeEnvironment, schema: OrbitalSchema) -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn seeded(kernel_env: RuntimeEnvironment, schema: OrbitalSchema) -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let k = RuntimeKernel::new(
         kernel_env,
@@ -231,7 +231,7 @@ fn the_marker_round_trips_through_a_value() {
 
 // --- EXEC-RENDER-3: a kernel write re-resolves references to the written entity type ---
 
-fn client_with_painted_ref() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn client_with_painted_ref() -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let (k, cache) = seeded(RuntimeEnvironment::Client, schema(json!({ "deliver": "ids" }), "runtime"));
     let reference = RowSetRef {
         entity_type: "Ticket".into(),

@@ -88,7 +88,7 @@ fn schema(persistence: &str, shared: bool) -> OrbitalSchema {
     .unwrap()
 }
 
-fn client_kernel(persistence: &str, shared: bool) -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn client_kernel(persistence: &str, shared: bool) -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Client,
@@ -99,7 +99,7 @@ fn client_kernel(persistence: &str, shared: bool) -> (RuntimeKernel, Arc<InMemor
     (k, cache)
 }
 
-fn mounted(persistence: &str, shared: bool) -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn mounted(persistence: &str, shared: bool) -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let (k, cache) = client_kernel(persistence, shared);
     for t in ["Driver", "Hud", "Banner"] {
         k.program_turn().dispatch_with_server_leg("Main", t, None, "INIT", Value::Null, None)
@@ -401,7 +401,7 @@ fn control_a_committed_dispatch_repaints_once_and_leaves_nothing_pending() {
     assert!(k.program_turn().rerender_stale().is_empty());
 }
 
-fn host_backed_kernel() -> RuntimeKernel {
+fn host_backed_kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "hosted",
         "typeContractVersion": 1, "orbitals": [{
@@ -466,7 +466,7 @@ fn control_a_host_answer_that_paints_nothing_leaves_the_bound_render_to_follow_t
 /// G-ORBITAL-CORE-148 (owner 2026-11-12): a kernel running client traits for a browser (a hosted guest,
 /// EXEC-ENDPOINT-3a) repaints a paint whose entity changed, as a client kernel does; std-learn-transport's own tick
 /// sets the field its own caption reads.
-fn guest_like_kernel(runs_client_traits: bool) -> RuntimeKernel {
+fn guest_like_kernel(runs_client_traits: bool) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "guest", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",

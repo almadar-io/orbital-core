@@ -58,7 +58,7 @@ fn schema(traits: Vec<Json>) -> OrbitalSchema {
     .unwrap()
 }
 
-fn client(schema: OrbitalSchema) -> RuntimeKernel {
+fn client(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     let collector = Arc::new(ServerLegCollector::new());
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
@@ -632,7 +632,7 @@ fn persist_update_of_payload() -> Json {
     json!([["persist", "update", "Note", "@payload.id", { "title": "x" }]])
 }
 
-fn client_with_collector(schema: OrbitalSchema) -> (RuntimeKernel, Arc<ServerLegCollector>) {
+fn client_with_collector(schema: OrbitalSchema) -> (std::sync::Arc<RuntimeKernel>, Arc<ServerLegCollector>) {
     let collector = Arc::new(ServerLegCollector::new());
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Client,
@@ -643,7 +643,7 @@ fn client_with_collector(schema: OrbitalSchema) -> (RuntimeKernel, Arc<ServerLeg
     (kernel, collector)
 }
 
-fn save_from_thread(kernel: RuntimeKernel, collector: Arc<ServerLegCollector>, trait_name: &'static str, times: usize) -> std::thread::JoinHandle<Vec<String>> {
+fn save_from_thread(kernel: std::sync::Arc<RuntimeKernel>, collector: Arc<ServerLegCollector>, trait_name: &'static str, times: usize) -> std::thread::JoinHandle<Vec<String>> {
     std::thread::spawn(move || {
         for _ in 0..times {
             kernel.program_turn().dispatch(trait_name, None, "SAVE", payload("n1")).unwrap();

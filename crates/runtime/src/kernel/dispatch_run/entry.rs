@@ -104,7 +104,9 @@ impl RuntimeKernel {
         }
     }
 
-    fn dispatch_crashed(&self, cause: &str) -> crate::kernel::call::Down {
+    /// Count a dispatch that panicked on this kernel and report it to the dispatch observer: the one crash record, made by
+    /// whichever containment caught it.
+    pub(in crate::kernel) fn dispatch_crashed(&self, cause: &str) -> crate::kernel::call::Down {
         *DISPATCHES_CRASHED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(self.id).or_default() += 1;
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "crashed: a dispatch panicked; it is dropped and the kernel serves the next one");
         let error = crate::kernel::call::Down::Crashed(format!("the dispatch panicked and was dropped: {cause}"));
@@ -319,7 +321,7 @@ impl RuntimeKernel {
     /// One step's firing of `tick_name` on `row` (the singleton for none): its state on the row for a keyed trait and
     /// on the singleton otherwise, as the row it covers in a tick's run (EXEC-TICK-5, [`RuntimeKernel::tick_rows`]).
     fn step_tick_plan(&self, trait_name: &str, row: Option<&str>, tick_name: &str) -> SeedPlan {
-        let mut plan = Self::tick_plan(trait_name, Some(row.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), tick_name);
+        let mut plan = Self::tick_plan(trait_name, Some(row.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), tick_name, false);
         if let (false, Some(seed)) = (self.program().listeners.is_keyed(trait_name), plan.tick.as_mut()) {
             seed.state_entity = crate::process_result::RUNTIME_SINGLETON.to_string();
         }
@@ -329,12 +331,12 @@ impl RuntimeKernel {
     /// The firing of a deadline tick on one row it took off the table: the row as the tick's run over every row would
     /// have stepped it (EXEC-TICK-5), its state held under `state_entity`.
     fn due_tick_plan(trait_name: &str, state_entity: &str, row: &str, tick_name: &str) -> SeedPlan {
-        let mut plan = Self::tick_plan(trait_name, Some(state_entity), tick_name);
+        let mut plan = Self::tick_plan(trait_name, Some(state_entity), tick_name, false);
         plan.entity_id = (!row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON).then(|| row.to_string());
         plan
     }
 
-    fn tick_plan(trait_name: &str, entity_id: Option<&str>, tick_name: &str) -> SeedPlan {
+    fn tick_plan(trait_name: &str, entity_id: Option<&str>, tick_name: &str, due: bool) -> SeedPlan {
         SeedPlan {
             trait_name: trait_name.to_string(),
             entity_id: entity_id.map(str::to_string),
@@ -349,6 +351,7 @@ impl RuntimeKernel {
                     .unwrap_or(crate::process_result::RUNTIME_SINGLETON)
                     .to_string(),
                 all_rows: entity_id.is_none(),
+                due,
             }),
             program: false,
         }
@@ -1059,7 +1062,12 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         tick_name: &str,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.contain_dispatch(move || self.start_dispatch_tick_uncontained(trait_name, entity_id, tick_name))
+        self.contain_dispatch(move || self.start_dispatch_tick_uncontained(trait_name, entity_id, tick_name, false))
+    }
+
+    /// The firing of a due tick its message runs (P-058 L4): the rows it sends other processes are chains of that firing.
+    pub(crate) fn start_due_tick(&self, trait_name: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.contain_dispatch(move || self.start_dispatch_tick_uncontained(trait_name, None, tick_name, true))
     }
 
     fn start_dispatch_tick_uncontained(
@@ -1067,6 +1075,7 @@ impl crate::kernel::Turn<'_> {
         trait_name: &str,
         entity_id: Option<&str>,
         tick_name: &str,
+        firing: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         self.ensure_trait_loaded(trait_name)?;
@@ -1082,7 +1091,7 @@ impl crate::kernel::Turn<'_> {
         // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
         // each in the session that armed it; a row a scheduler owns fires there (EXEC-CONC-10).
         if !(deadline && entity_id.is_none()) {
-            let run = self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name)]);
+            let run = self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing)]);
             return self.drive_entry(RuntimeKernel::continuation_of(run));
         }
         let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
@@ -1094,7 +1103,7 @@ impl crate::kernel::Turn<'_> {
         }
         let mut runs: Vec<DispatchRun> = Vec::new();
         for (session, rows) in by_session {
-            let kept = self.send_tick_rows(trait_name, tick_name, session.clone(), rows);
+            let kept = self.send_tick_rows(trait_name, tick_name, session.clone(), rows, firing);
             if kept.is_empty() {
                 continue;
             }
@@ -1313,7 +1322,14 @@ impl crate::kernel::Turn<'_> {
         run
     }
 
+    /// A dispatch's end: recorded to the host's observer first, then its replies released, so whoever a reply wakes
+    /// finds the dispatch that made it in the record.
     pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {
+        self.record_dispatch(run, error);
+        self.offer_replies(&run.outcomes);
+    }
+
+    fn record_dispatch(&self, run: &DispatchRun, error: Option<String>) {
         self.end_dispatch_mem(run.dispatch_id());
         let opened = run.context.peak_key().and_then(|key| DISPATCH_PEAKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key));
         if let Some((window, opened_on)) = opened {
@@ -1328,7 +1344,6 @@ impl crate::kernel::Turn<'_> {
                 );
             }
         }
-        self.offer_replies(&run.outcomes);
         if run.context.is_called() {
             return;
         }
@@ -1418,7 +1433,7 @@ mod dispatch_context_tests {
             ..Default::default()
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -1498,7 +1513,7 @@ mod dispatch_context_tests {
                 "ticks": [{ "name": "pulse", "interval": 100, "runsInBackground": true, "effects": [["set", "@entity.n", 1]] }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -1556,7 +1571,7 @@ mod dispatch_context_tests {
         .unwrap();
         let config = crate::config::KernelConfig { service_handler: Some(Arc::new(HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..Default::default() };
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -1704,7 +1719,7 @@ mod dispatch_context_tests {
             ..Default::default()
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Store;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -1838,7 +1853,7 @@ mod dispatch_peak_tests {
         ] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }

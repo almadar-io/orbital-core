@@ -60,7 +60,7 @@ impl SubstrateHandler for Host {
     }
 }
 
-fn kernel(effect: serde_json::Value, config: KernelConfig) -> RuntimeKernel {
+fn kernel(effect: serde_json::Value, config: KernelConfig) -> Arc<RuntimeKernel> {
     kernel_over(effect, config, Arc::new(InMemoryEntityCache::new()))
 }
 
@@ -68,7 +68,7 @@ fn kernel_over(
     effect: serde_json::Value,
     config: KernelConfig,
     source: Arc<dyn EntitySource>,
-) -> RuntimeKernel {
+) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -941,7 +941,7 @@ mod agent_ports {
     }
 
     /// `Desk.Chat` moves idle -> busy on `GO`, whose effect reads the running states; `STAY` fires nothing.
-    fn state_reading_kernel() -> RuntimeKernel {
+    fn state_reading_kernel() -> Arc<RuntimeKernel> {
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "Desk",
             "typeContractVersion": 1, "orbitals": [{
@@ -1182,7 +1182,7 @@ mod inbound_wait_over_a_keyed_dispatch {
             ..KernelConfig::default()
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(program()).expect("registered");
         let (gate, opened) = mpsc::channel::<()>();
         let opened = std::sync::Mutex::new(Some(opened));

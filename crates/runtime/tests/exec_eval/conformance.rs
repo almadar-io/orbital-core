@@ -132,7 +132,7 @@ fn exec_eval_7_string_operators_refuse_null_and_unset_roots_read_null() {
     assert!(serde_json::to_value(Value::Number(1.5)).unwrap().is_number(), "control: a finite number stays a number");
 }
 
-fn set_kernel(call: Json) -> RuntimeKernel {
+fn set_kernel(call: Json) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

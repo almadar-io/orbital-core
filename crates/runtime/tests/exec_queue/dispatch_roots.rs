@@ -37,7 +37,7 @@ fn listener(name: &str, ack: &str, guard: Option<Json>) -> Json {
     })
 }
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> std::sync::Arc<RuntimeKernel> {
     let prov_ack = json!([["emit", "ACK_PROV", {
         "srcTrait": "@event.source.trait", "srcEvent": "@event.event", "srcN": "@event.payload.n",
         "from": "@fromState", "to": "@toState", "state": "@state", "seen": ["array/len", "@prevEvents"]

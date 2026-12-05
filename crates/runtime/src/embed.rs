@@ -258,8 +258,7 @@ impl EmbeddedKernel {
             RuntimeEnvironment::Client,
             Arc::clone(&entities) as Arc<dyn EntitySource>,
             config,
-        )
-        .shared();
+        );
         kernel.attach_self();
         kernel
             .register_schema(schema)

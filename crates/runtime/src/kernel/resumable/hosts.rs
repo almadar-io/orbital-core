@@ -11,6 +11,9 @@ pub struct HostAnswered;
 pub(super) const HOST_ANSWERED: &str = "this host answers through Progress::Await";
 
 impl EntitySource for HostAnswered {
+    fn holds_rows(&self) -> bool {
+        false
+    }
     fn read(&self, _: &str, _: &str) -> Result<Arc<Value>, String> {
         Err(HOST_ANSWERED.to_string())
     }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use crate::support::TestKernel;
 
-fn keyed_kernel() -> RuntimeKernel {
+fn keyed_kernel() -> std::sync::Arc<RuntimeKernel> {
     TestKernel::server().build(json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [
@@ -47,7 +47,7 @@ fn exec_seed_2_a_keyed_rows_init_does_not_release_the_deliveries_held_for_the_tr
     assert_eq!(row_state(&kernel, "a"), "seeded", "control: the trait's own INIT releases the held SEED to row a");
 }
 
-fn timer_kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
+fn timer_kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
     let schema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{

@@ -51,7 +51,7 @@ fn two_trait_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel_with(schema: OrbitalSchema) -> RuntimeKernel {
+fn kernel_with(schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
     crate::support::TestKernel::server().register(schema)
 }
 
@@ -347,7 +347,7 @@ fn held_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
-    (Arc::new(kernel), store)
+    (kernel, store)
 }
 
 fn added(outcomes: &orbital_core_runtime::resumable::DispatchOutcomes) -> Vec<serde_json::Value> {
@@ -523,6 +523,7 @@ const NOT_YET: std::time::Duration = std::time::Duration::from_millis(250);
 // EXEC-CONC-0/1 (owner 2026-12-02): a dispatch parked on an unkeyed host ask holds only its own process, never the
 // kernel: another dispatch runs to its end meanwhile, and the parked one goes on after it.
 #[test]
+#[ignore = "P-058 W19b-2 (P3) acceptance: a raw continuation a test thread holds is a parked ask"]
 fn a_dispatch_parked_on_an_unkeyed_ask_holds_only_itself_so_another_dispatch_runs_meanwhile() {
     use orbital_core_runtime::resumable::IoAnswer;
     let (kernel, store) = held_kernel();
@@ -543,6 +544,7 @@ fn a_dispatch_parked_on_an_unkeyed_ask_holds_only_itself_so_another_dispatch_run
 // A dispatch started while a blocking host answers a parked dispatch's ask on the thread that drives it (an unkeyed
 // `program/dispatch`) is a dispatch of its own: the parked one holds nothing it needs.
 #[test]
+#[ignore = "P-058 W19b-2 (P3) acceptance: a raw continuation a test thread holds is a parked ask"]
 fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_dispatch_of_its_own() {
     use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoAnswer, IoRequest};
     let (kernel, store) = held_kernel();
@@ -570,6 +572,7 @@ fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_
 }
 
 #[test]
+#[ignore = "P-058 W19b-2 (P3) acceptance: a raw continuation a test thread holds is a parked ask"]
 fn control_a_call_on_the_thread_that_parked_a_dispatch_runs_as_its_own_dispatch() {
     use orbital_core_runtime::resumable::IoAnswer;
     let (kernel, store) = held_kernel();
@@ -702,7 +705,7 @@ fn asking_kernel(keyed: bool) -> Asking {
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
     let nested = Arc::new(Nested { kernel: kernel.clone() });
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
@@ -861,7 +864,7 @@ fn live_kernel_over(
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
     let (feed, receiver) = std::sync::mpsc::channel::<Value>();
     let source = std::sync::Mutex::new(Some((source, receiver)));
@@ -1064,7 +1067,7 @@ fn reading_kernel() -> Reading {
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();

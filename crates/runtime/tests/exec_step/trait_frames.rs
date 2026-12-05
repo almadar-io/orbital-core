@@ -22,7 +22,7 @@ fn from(trait_name: &str, event: &str, triggers: &str) -> Json {
     json!({ "event": event, "triggers": triggers, "source": { "kind": "trait", "trait": trait_name } })
 }
 
-fn kernel() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "frames",
         "typeContractVersion": 1, "orbitals": [{
@@ -178,7 +178,7 @@ fn control_a_trait_bound_to_the_primary_entity_reads_its_default() {
     assert_eq!(payload["v"], json!("start"));
 }
 
-fn intrinsic_kernel() -> RuntimeKernel {
+fn intrinsic_kernel() -> Arc<RuntimeKernel> {
     let paged = |name: &str| {
         listener(name, "Page", json!([]), json!([
             arm("NEXT", json!([["set", "@entity.browsePage", ["+", "@entity.browsePage", 1]], ["set", "@entity.tag", name]])),
@@ -252,7 +252,7 @@ fn snapshot_and_restore_round_trip_both_halves_of_a_shared_trait_frame() {
 // An emit whose contract is `external` still reaches a listener of the same program, from a plain step and from a
 // fetch completion step (std-api-gateway's HomeFigures never heard HomeFigureFetcher.HomeFiguresLoaded).
 
-fn external_kernel(external: bool) -> RuntimeKernel {
+fn external_kernel(external: bool) -> Arc<RuntimeKernel> {
     let scope = if external { json!("external") } else { Json::Null };
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "external-listen",

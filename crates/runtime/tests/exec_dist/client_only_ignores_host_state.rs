@@ -8,7 +8,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "split",
         "typeContractVersion": 1, "orbitals": [
@@ -115,7 +115,7 @@ fn a_host_row_for_a_trait_that_awaits_the_host_is_still_folded() {
 
 // std-confirmation-shaped: Delete runs CONFIRM in the browser, a listener persists through the host. The leg carries
 // Delete at its pre-dispatch `from`, and the host echoes that held state back without running Delete.
-fn confirm_kernel() -> RuntimeKernel {
+fn confirm_kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "crm",
         "typeContractVersion": 1, "orbitals": [
@@ -262,7 +262,7 @@ fn control_a_host_state_outside_the_clients_own_dispatch_is_folded() {
     assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("confirming"));
 }
 
-fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> RuntimeKernel {
+fn server_kernel(view_dispatch: &str, view_page: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "loader",
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
@@ -315,7 +315,7 @@ fn control_a_host_runs_a_client_only_listener_no_route_places_as_a_cli_host_runs
 
 /// `View` (`[client]`) hears `Loader.LOADED`; it is on no page itself, but `Frame` embeds it with `@trait.View`, and
 /// `frame_page` places `Frame`.
-fn embedded_view_kernel(frame_page: serde_json::Value) -> RuntimeKernel {
+fn embedded_view_kernel(frame_page: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "loader",
         "typeContractVersion": 1, "orbitals": [{ "name": "Play",
@@ -652,7 +652,7 @@ fn control_a_remount_runs_a_server_traits_lifecycle_from_the_host_state() {
     assert_ne!(remounted.states.get("Worker").map(String::as_str), Some("elsewhere"), "a server trait's carried copy is ignored: {remounted:?}");
 }
 
-fn front_client() -> RuntimeKernel {
+fn front_client() -> Arc<RuntimeKernel> {
     let collector = Arc::new(ServerLegCollector::new());
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Client,

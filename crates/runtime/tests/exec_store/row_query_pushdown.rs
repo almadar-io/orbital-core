@@ -794,7 +794,7 @@ fn fly(
     }
 }
 
-fn host_kernel() -> RuntimeKernel {
+fn host_kernel() -> std::sync::Arc<RuntimeKernel> {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(HostAnswered),
@@ -1372,7 +1372,7 @@ fn a_host_that_declines_the_write_falls_back_to_the_one_row_path() {
         .any(|er| er.is_failed()));
 }
 
-fn committing_kernel() -> RuntimeKernel {
+fn committing_kernel() -> std::sync::Arc<RuntimeKernel> {
     let k = host_kernel();
     k.set_write_capabilities("Ticket", WriteCapabilities { commit_rows: Some(true), ..WriteCapabilities::full() });
     k

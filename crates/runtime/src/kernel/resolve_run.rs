@@ -76,11 +76,11 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             let Some(leg) = c.store.take() else { break };
-            let StoreLeg { ask, driver, seed, call, frame } = *leg;
+            let StoreLeg { ask, driver, seed, call } = *leg;
             let Some(driver) = driver else {
                 // The driver's pass runs on its frame's worker; a resolve holds no thread: it parks until the reply lands.
                 if !call.ready() {
-                    c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame }));
+                    c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
                     return Ok(ResolveProgress::Await { continuation: c, requests: Vec::new() });
                 }
                 let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
@@ -110,7 +110,6 @@ impl crate::kernel::Turn<'_> {
                         driver: Some(continuation),
                         seed,
                         call,
-                        frame,
                     }));
                     return Ok(ResolveProgress::Await {
                         continuation: c,
@@ -123,8 +122,7 @@ impl crate::kernel::Turn<'_> {
                         Ok(outcomes)
                     } else {
                         self.store_calls.park(&call);
-                        drop(frame);
-                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, frame: None }));
+                        c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call }));
                         continue;
                     };
                     self.resolve_answered(&mut c, ask, seed, reply);

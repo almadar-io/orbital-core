@@ -1,7 +1,7 @@
 use orbital_core_base::json_value::from_json_value;
 use super::*;
 
-fn kernel_with_program() -> RuntimeKernel {
+fn kernel_with_program() -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),
@@ -28,7 +28,7 @@ fn kernel_with_program() -> RuntimeKernel {
     kernel
 }
 
-fn fork_of(kernel: &RuntimeKernel) -> RuntimeKernel {
+fn fork_of(kernel: &RuntimeKernel) -> Arc<RuntimeKernel> {
     kernel
         .fork_session(
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),

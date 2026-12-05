@@ -25,7 +25,7 @@ fn scripted() -> Arc<dyn CostMeter> {
     Arc::new(Scripted { clock: AtomicU64::new(1_000), allocs: AtomicU64::new(0) })
 }
 
-fn kernel() -> RuntimeKernel {
+fn kernel() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "Cost",
         "typeContractVersion": 1, "orbitals": [{

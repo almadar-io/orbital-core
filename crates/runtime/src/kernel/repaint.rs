@@ -229,7 +229,7 @@ mod session_render_tests {
     use orbital_core_base::json_value::from_json_value;
     use serde_json::json;
 
-    fn page() -> RuntimeKernel {
+    fn page() -> Arc<RuntimeKernel> {
         let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
             "name": "Home",
             "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
@@ -316,7 +316,7 @@ mod session_render_tests {
         assert!(ana.1.shares_allocation(&ben.1), "each session holds its own copy of the page's resolved content");
     }
 
-    fn counter_page() -> RuntimeKernel {
+    fn counter_page() -> Arc<RuntimeKernel> {
         let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
             "name": "Home",
             "entity": { "name": "View", "persistence": "runtime",

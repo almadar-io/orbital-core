@@ -27,7 +27,7 @@ fn viewers() -> OrbitalSchema {
 }
 
 fn unserved(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
-    Arc::new(crate::support::TestKernel::server().register(schema))
+    crate::support::TestKernel::server().register(schema)
 }
 
 fn until(what: &str, ready: impl Fn() -> bool) {

@@ -261,7 +261,7 @@ mod tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
-    fn kernel() -> RuntimeKernel {
+    fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }

@@ -10,7 +10,7 @@ use crate::support::TestKernel;
 
 type Outcomes = Vec<(String, ProcessEventResult)>;
 
-fn stamp_kernel() -> RuntimeKernel {
+fn stamp_kernel() -> std::sync::Arc<RuntimeKernel> {
     TestKernel::server().build(json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -60,7 +60,7 @@ fn exec_seed_1_one_stamp_serves_the_operator_the_binding_and_the_cascaded_listen
     assert!(second > stamp, "control: the next dispatch takes its own, later stamp ({second} vs {stamp})");
 }
 
-fn mount_kernel() -> RuntimeKernel {
+fn mount_kernel() -> std::sync::Arc<RuntimeKernel> {
     TestKernel::server().build(json!({
         "name": "Boot",
         "typeContractVersion": 1, "orbitals": [{
@@ -184,7 +184,7 @@ fn exec_seed_4_a_mount_batch_runs_seeds_in_order_syncs_the_clients_mount_once_an
     assert_eq!(body_state(&partial), "idle", "control: with no seed for Body its held delivery stays held");
 }
 
-fn figures_kernel() -> RuntimeKernel {
+fn figures_kernel() -> std::sync::Arc<RuntimeKernel> {
     TestKernel::server().build(json!({
         "name": "Home",
         "typeContractVersion": 1, "orbitals": [{

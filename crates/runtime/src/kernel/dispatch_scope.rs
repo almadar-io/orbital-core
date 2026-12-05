@@ -1037,7 +1037,7 @@ mod session_end_tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
-    fn kernel() -> RuntimeKernel {
+    fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
@@ -1160,7 +1160,7 @@ mod session_end_tests {
         assert_eq!(kernel.records.deferred_count(), 1, "the deferred ask count reads through the records");
     }
 
-    fn viewing_kernel() -> RuntimeKernel {
+    fn viewing_kernel() -> Arc<RuntimeKernel> {
         let kernel = kernel();
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "views", "typeContractVersion": 1, "orbitals": [{
@@ -1294,7 +1294,7 @@ mod session_end_tests {
 
     /// `Src`'s `GO` emits `OPEN` with the payload's key; the page trait `SessionRow` and, with `program_wide`, the boot
     /// trait `Keyed` hear it `per` that key and move to `open`, so the row is not quiet.
-    fn keyed_rows(program_wide: bool) -> RuntimeKernel {
+    fn keyed_rows(program_wide: bool) -> Arc<RuntimeKernel> {
         let kernel = kernel();
         kernel.register_schema(keyed_rows_schema(program_wide)).unwrap();
         kernel
@@ -1432,7 +1432,7 @@ mod session_end_tests {
 
     fn watched_kernel(session: &'static str) -> (Arc<RuntimeKernel>, Arc<EndWatch>) {
         let watch = Arc::new(EndWatch { inner: InMemoryEntityCache::new(), kernel: Default::default(), session, seen: Default::default() });
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, watch.clone() as Arc<dyn EntitySource>, Default::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, watch.clone() as Arc<dyn EntitySource>, Default::default());
         watch.kernel.set(Arc::downgrade(&kernel)).ok();
         kernel.register_schema(keyed_rows_schema(false)).unwrap();
         (kernel, watch)
@@ -1462,7 +1462,7 @@ mod session_end_tests {
 
     fn open_named_guest_for(kernel: &RuntimeKernel, opener: &str, handle: &str) {
         let source = Arc::new(InMemoryEntityCache::new());
-        let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default()));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
         let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
         guest.opener_session = Some(opener.to_string());
         kernel.session_lives.link_guest(Some(opener), handle);

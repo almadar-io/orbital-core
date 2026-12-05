@@ -9,7 +9,7 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::{json, Value as Json};
 
-fn kernel(schema: Json) -> RuntimeKernel {
+fn kernel(schema: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&schema).unwrap();
     crate::support::TestKernel::server().register(schema)
 }

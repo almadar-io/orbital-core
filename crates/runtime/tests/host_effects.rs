@@ -1667,7 +1667,7 @@ mod os_completion {
 
     fn wired_granted(schema: OrbitalSchema, grants: OsGrants) -> Wired {
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         let grants = Arc::new(grants);
@@ -1715,7 +1715,7 @@ mod os_completion {
         }))
         .unwrap();
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         let grants = Arc::new(OsGrants { env: vec!["HOME".to_string()], ..OsGrants::default() });
@@ -2807,7 +2807,7 @@ mod os_grants_per_orbital {
 
     fn state_of(schema: OrbitalSchema, trait_name: &str) -> String {
         let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
         kernel.register_schema(schema).unwrap();
         let host = NativeHost::new(
             store,

@@ -1311,7 +1311,7 @@ fn control_a_browser_run_seed_that_wrote_nothing_carries_no_row() {
     assert_eq!(carried_focus(&mount.legs[0].leg.entity_by_trait), None);
 }
 
-fn host_kernel() -> orbital_core_runtime::kernel::RuntimeKernel {
+fn host_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let k = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,

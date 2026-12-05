@@ -152,11 +152,11 @@ fn go_following(
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(
+    let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         store.clone(),
         config,
-    ));
+    );
     kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(
@@ -450,19 +450,22 @@ fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
+    let rows = Arc::new(InMemoryEntityCache::new());
+    let sink = crate::support::hosted(&kernel, {
+        let rows = Arc::clone(&rows);
+        Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| match request {
+            orbital_core_runtime::resumable::IoRequest::Substrate { .. } => {
+                orbital_core_runtime::resumable::IoAnswer::Substrate(Ok(from_json_value(&json!({ "ok": true })).unwrap()))
+            }
+            other => orbital_core_runtime::resumable::BlockingHost { source: &*rows, service: None, substrate: None }.answer(other),
+        })
+    });
     if mounted {
         kernel.program_turn().mount_traits(["RowsDriver"]);
     }
-    let rows = InMemoryEntityCache::new();
     let turn = kernel.host_turn(Some("tab-a"));
     let progress = turn.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
-    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| match request {
-        orbital_core_runtime::resumable::IoRequest::Substrate { .. } => {
-            orbital_core_runtime::resumable::IoAnswer::Substrate(Ok(from_json_value(&json!({ "ok": true })).unwrap()))
-        }
-        other => orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(other),
-    })
-    .unwrap()
+    sink.drive(progress).unwrap()
 }
 
 #[test]

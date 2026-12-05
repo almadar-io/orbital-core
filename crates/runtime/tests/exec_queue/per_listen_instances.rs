@@ -76,7 +76,7 @@ fn schema(key: Option<Json>, with_init: bool) -> Json {
     })
 }
 
-fn kernel(key: Option<Json>, with_init: bool) -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn kernel(key: Option<Json>, with_init: bool) -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let k = crate::support::TestKernel::server()
         .source(cache.clone() as Arc<dyn EntitySource>)
@@ -270,7 +270,7 @@ fn a_quiet_row_is_dropped_and_a_later_delivery_recreates_it_from_defaults() {
 }
 
 /// The Slot program with a `bytes` field (declared default `""`, base64 text) that SEND fills and REPLY writes back.
-fn kernel_with_bytes() -> (RuntimeKernel, Arc<InMemoryEntityCache>) {
+fn kernel_with_bytes() -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let mut program = schema(per_payload_key(), false);
     let slot = &mut program["orbitals"][1];
     slot["entity"]["fields"].as_array_mut().unwrap().push(json!({ "name": "buf", "type": "bytes", "default": "" }));
@@ -369,7 +369,7 @@ fn memory_program() -> Json {
     program
 }
 
-fn memory_kernel() -> RuntimeKernel {
+fn memory_kernel() -> std::sync::Arc<RuntimeKernel> {
     crate::support::TestKernel::server().build(memory_program())
 }
 
@@ -1109,7 +1109,7 @@ mod unkeyed_listener_of_a_keyed_row {
         p
     }
 
-    fn kernel_of(p: Json) -> RuntimeKernel {
+    fn kernel_of(p: Json) -> std::sync::Arc<RuntimeKernel> {
         crate::support::TestKernel::server()
             .source(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>)
             .build(p)
@@ -1172,7 +1172,7 @@ mod unkeyed_listener_of_a_keyed_row {
 mod guard_before_key {
     use super::*;
 
-    fn guarded_kernel() -> RuntimeKernel {
+    fn guarded_kernel() -> std::sync::Arc<RuntimeKernel> {
         let mut program = schema(per_payload_key(), false);
         program["orbitals"][1]["traits"][0]["listens"][0]["guard"] = json!(["=", "@payload.n", 1]);
         crate::support::TestKernel::server().build(program)

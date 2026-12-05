@@ -58,21 +58,21 @@ fn emit() -> serde_json::Value {
 }
 
 /// An opener whose `GO` runs `effect`; `ANSWERED` keeps the answer, `REFUSED` the failure, `OPENED` the guest handle.
-fn opener(transitions: serde_json::Value) -> RuntimeKernel {
+fn opener(transitions: serde_json::Value) -> Arc<RuntimeKernel> {
     opener_granted(transitions, serde_json::Value::Null)
 }
 
 /// [`opener`] whose program declares `os_grants` (null: none).
-fn opener_granted(transitions: serde_json::Value, os_grants: serde_json::Value) -> RuntimeKernel {
+fn opener_granted(transitions: serde_json::Value, os_grants: serde_json::Value) -> Arc<RuntimeKernel> {
     opener_configured(transitions, os_grants, KernelConfig::default())
 }
 
-fn opener_configured(transitions: serde_json::Value, os_grants: serde_json::Value, config: KernelConfig) -> RuntimeKernel {
+fn opener_configured(transitions: serde_json::Value, os_grants: serde_json::Value, config: KernelConfig) -> Arc<RuntimeKernel> {
     opener_egressing(transitions, os_grants, serde_json::Value::Null, config)
 }
 
 /// [`opener_configured`] whose program declares `egress` (null: none).
-fn opener_egressing(transitions: serde_json::Value, os_grants: serde_json::Value, egress: serde_json::Value, config: KernelConfig) -> RuntimeKernel {
+fn opener_egressing(transitions: serde_json::Value, os_grants: serde_json::Value, egress: serde_json::Value, config: KernelConfig) -> Arc<RuntimeKernel> {
     let mut all = vec![
         json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["set", "@entity.got", "@payload.value"]] }),
         json!({ "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] }),
@@ -132,7 +132,7 @@ fn run(kernel: &RuntimeKernel, event: &str) -> serde_json::Value {
     entity(kernel)
 }
 
-fn opened() -> (RuntimeKernel, String, serde_json::Value) {
+fn opened() -> (Arc<RuntimeKernel>, String, serde_json::Value) {
     let kernel = opener(json!([
         open_transition(),
         { "from": "idle", "to": "idle", "event": "ADD", "effects": [
@@ -494,7 +494,7 @@ fn control_declared_false_opens_like_no_options() {
 
 /// An opener that paints the guest's last screen inside a `guest-view` and turns its control clicks into guest dispatches.
 /// A host scopes each guest paint to its painter, so a click reaches the opener as `<Painter>.<EVENT>`.
-fn painting_opener() -> RuntimeKernel {
+fn painting_opener() -> Arc<RuntimeKernel> {
     opener(json!([
         open_transition(),
         { "from": "idle", "to": "idle", "event": "PAINT", "effects": [
@@ -590,7 +590,7 @@ fn a_bare_event_dispatch_reaches_every_guest_trait_that_handles_it_and_answers_i
 }
 
 /// A browser kernel whose `Stage` delivers a guest control as `GUEST_CONTROL`; `LOCAL` paints its slot itself.
-fn browser_stage() -> RuntimeKernel {
+fn browser_stage() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "Playground",
         "typeContractVersion": 1,
@@ -838,7 +838,7 @@ fn control_a_click_never_reaches_a_listener_of_a_trait_the_control_is_not_inside
 }
 
 /// A kernel whose `GO` opens the diary guest and `READ_GUEST` reads it, with the guest handle kept per session by the test.
-fn session_opener() -> RuntimeKernel {
+fn session_opener() -> Arc<RuntimeKernel> {
     opener(json!([
         open_transition(),
         { "from": "idle", "to": "idle", "event": "READ_GUEST", "effects": [
@@ -993,7 +993,7 @@ fn shop_with_lazy_page() -> serde_json::Value {
     program
 }
 
-fn shop_opener() -> RuntimeKernel {
+fn shop_opener() -> Arc<RuntimeKernel> {
     opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
             ["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -1018,7 +1018,7 @@ fn shop_event(kernel: &RuntimeKernel, event: &str, payload: serde_json::Value) -
     entity(kernel)
 }
 
-fn open_shop(program: serde_json::Value, options: serde_json::Value) -> (RuntimeKernel, serde_json::Value) {
+fn open_shop(program: serde_json::Value, options: serde_json::Value) -> (Arc<RuntimeKernel>, serde_json::Value) {
     let kernel = shop_opener();
     let after = shop_event(&kernel, "GO", json!({ "program": program, "options": options }));
     (kernel, after)
@@ -1489,7 +1489,7 @@ fn gated_shop(sign_in: Option<&str>) -> serde_json::Value {
     program
 }
 
-fn signing_opener() -> RuntimeKernel {
+fn signing_opener() -> Arc<RuntimeKernel> {
     opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
             ["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -1558,7 +1558,7 @@ impl orbital_core_base::cost::CostMeter for TickMeter {
     }
 }
 
-fn costed_opener() -> RuntimeKernel {
+fn costed_opener() -> Arc<RuntimeKernel> {
     let kernel = opener(json!([
         open_transition(),
         { "from": "idle", "to": "idle", "event": "ADD_COSTED", "effects": [
@@ -1626,7 +1626,7 @@ fn the_stats_read_answers_the_bytes_each_table_holds() {
     }
 }
 
-fn settled_opener() -> (RuntimeKernel, Arc<std::sync::atomic::AtomicUsize>) {
+fn settled_opener() -> (Arc<RuntimeKernel>, Arc<std::sync::atomic::AtomicUsize>) {
     let kernel = opener(json!([
         open_transition(),
         { "from": "idle", "to": "idle", "event": "CLOSE", "effects": [
@@ -1661,7 +1661,7 @@ fn control_closing_an_unknown_guest_is_refused_and_settles_nothing() {
     assert_eq!(settled.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-fn local_opener(options: serde_json::Value) -> RuntimeKernel {
+fn local_opener(options: serde_json::Value) -> Arc<RuntimeKernel> {
     opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
             ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -1702,7 +1702,7 @@ fn env_reading_guest() -> serde_json::Value {
 }
 
 /// An opener holding `kernel: { guest: [spawn] }` and the env grant `held`, opening the env guest locally with `env`.
-fn local_env_opener(held: serde_json::Value, env: serde_json::Value) -> RuntimeKernel {
+fn local_env_opener(held: serde_json::Value, env: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": held },
@@ -1815,7 +1815,7 @@ fn sealing_guest() -> serde_json::Value {
     })
 }
 
-fn sealing_opener() -> RuntimeKernel {
+fn sealing_opener() -> Arc<RuntimeKernel> {
     opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
             ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -1912,14 +1912,14 @@ mod host_ticks_unwatched_guests {
         }
     }
 
-    fn hosted_opener(ticks: &Arc<AtomicUsize>) -> RuntimeKernel {
+    fn hosted_opener(ticks: &Arc<AtomicUsize>) -> Arc<RuntimeKernel> {
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "SHUT", "effects": [["program/close", "@entity.guest", { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]] }
         ]));
-        let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.set_guest_hosting(Arc::new(CountingHosting(Arc::new(CountingHost { kernel: guest_kernel, ticks: Arc::clone(ticks) }))));
         kernel
     }
@@ -1986,7 +1986,7 @@ mod guest_clock {
         })
     }
 
-    fn opened(config: KernelConfig) -> RuntimeKernel {
+    fn opened(config: KernelConfig) -> Arc<RuntimeKernel> {
         let kernel = opener_configured(json!([
             open_transition(),
             { "from": "idle", "to": "idle", "event": "STAMP", "effects": [["program/dispatch", "G.Clock.STAMP", {}, { "guest": "@entity.guest", "emit": emit() }]] }
@@ -2163,15 +2163,15 @@ mod kernel_step {
     }
 
     /// A kernel with the guest open, whose `STEP_<n>` runs `kernel/step` with `requests[n]` and keeps the answer in `got`.
-    fn stepping(grants: serde_json::Value, requests: &[serde_json::Value]) -> RuntimeKernel {
+    fn stepping(grants: serde_json::Value, requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
         stepping_over(stepped_guest(), grants, requests)
     }
 
-    fn stepping_over(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value]) -> RuntimeKernel {
+    fn stepping_over(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
         stepping_configured(guest, grants, requests, KernelConfig::default())
     }
 
-    fn stepping_configured(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value], config: KernelConfig) -> RuntimeKernel {
+    fn stepping_configured(guest: serde_json::Value, grants: serde_json::Value, requests: &[serde_json::Value], config: KernelConfig) -> Arc<RuntimeKernel> {
         let mut transitions = vec![
             open_transition(),
             json!({ "from": "idle", "to": "idle", "event": "NATIVE_GO", "effects": [
@@ -2854,11 +2854,11 @@ mod guest_tick {
         })
     }
 
-    fn ticking(tick_options: serde_json::Value) -> RuntimeKernel {
+    fn ticking(tick_options: serde_json::Value) -> Arc<RuntimeKernel> {
         ticking_with(tick_options, ticking_guest())
     }
 
-    fn ticking_with(tick_options: serde_json::Value, guest: serde_json::Value) -> RuntimeKernel {
+    fn ticking_with(tick_options: serde_json::Value, guest: serde_json::Value) -> Arc<RuntimeKernel> {
         let kernel = opener(json!([
             open_transition(),
             { "from": "idle", "to": "idle", "event": "TICK", "effects": [["program/tick", tick_options]] },
@@ -3001,7 +3001,7 @@ mod hosted_step {
         })
     }
 
-    fn stepped(hosted: bool) -> (RuntimeKernel, Arc<AtomicUsize>) {
+    fn stepped(hosted: bool) -> (Arc<RuntimeKernel>, Arc<AtomicUsize>) {
         let reads = Arc::new(AtomicUsize::new(0));
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
@@ -3012,7 +3012,7 @@ mod hosted_step {
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         if hosted {
-            let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
             kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads) }))));
         }
         let program: Value = from_json_value(&json!({ "program": reading_guest() })).unwrap();
@@ -3052,7 +3052,7 @@ mod hosted_step {
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [step] },
             { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.step"]] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
-        let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default() }))));
         let program: Value = from_json_value(&json!({ "program": bumping_guest() })).unwrap();
         kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
@@ -3075,7 +3075,7 @@ mod hosted_step {
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
-        let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::default() }))));
         let program: Value = from_json_value(&json!({ "program": faced_guest() })).unwrap();
         kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
@@ -3090,7 +3090,7 @@ mod hosted_step {
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]), held, opener_egress, KernelConfig::default());
-        let guest_kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default()));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default() }))));
         let payload: Value = from_json_value(&json!({ "program": program })).unwrap();
         kernel.program_turn().dispatch("Opener", None, "GO", payload).unwrap();
@@ -3390,7 +3390,7 @@ fn self_program(fields: &[&str]) -> OrbitalSchema {
     .unwrap()
 }
 
-fn self_kernel(schema: OrbitalSchema) -> RuntimeKernel {
+fn self_kernel(schema: OrbitalSchema) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
     kernel.register_schema(schema).unwrap();
     kernel
@@ -3483,11 +3483,11 @@ mod guest_named_session {
     }
 
     /// The guest open under an opener whose `<event>` runs its effect, `ANSWERED` keeping the answer in `got`.
-    fn named(grants: serde_json::Value, effects: &[(&str, serde_json::Value)]) -> RuntimeKernel {
+    fn named(grants: serde_json::Value, effects: &[(&str, serde_json::Value)]) -> Arc<RuntimeKernel> {
         named_with(session_guest(), grants, effects)
     }
 
-    fn named_with(guest: serde_json::Value, grants: serde_json::Value, effects: &[(&str, serde_json::Value)]) -> RuntimeKernel {
+    fn named_with(guest: serde_json::Value, grants: serde_json::Value, effects: &[(&str, serde_json::Value)]) -> Arc<RuntimeKernel> {
         let mut transitions = vec![open_transition()];
         for (event, effect) in effects {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": event, "effects": [effect] }));
@@ -4005,7 +4005,7 @@ mod guest_anonymous_writes {
     }
 
     /// An opener whose trait is a `boot` trait, so each of its steps is the opener's program acting.
-    fn boot_opener(transitions: serde_json::Value) -> RuntimeKernel {
+    fn boot_opener(transitions: serde_json::Value) -> Arc<RuntimeKernel> {
         let mut all = vec![
             open_transition(),
             json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] }),
@@ -4284,7 +4284,7 @@ mod served_guest {
 
 /// EXEC-CONC-7: a guest is addressed by the session that opened it. No program here hands a handle across sessions, so
 /// the handle is given in a payload, as a session that learned it by any route would present it.
-fn opened_in_session(session: &str) -> (RuntimeKernel, String) {
+fn opened_in_session(session: &str) -> (Arc<RuntimeKernel>, String) {
     let kernel = opener(json!([
         open_transition(),
         { "from": "idle", "to": "idle", "event": "ADD_BY_HANDLE", "effects": [

@@ -84,7 +84,7 @@ fn self_forward_terminates() {
     );
 }
 
-fn kernel_with(defs: Vec<TraitDefinition>) -> RuntimeKernel {
+fn kernel_with(defs: Vec<TraitDefinition>) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),

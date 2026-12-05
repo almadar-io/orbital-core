@@ -158,7 +158,7 @@ fn exec_queue_1_one_worklist_delivers_an_identical_delivery_once_per_path_in_a_d
     assert_eq!(sink_runs_in_fold(json!({ "who": "a" }), json!({ "who": "b" })), 2, "control (fold): distinct payloads are distinct deliveries");
 }
 
-fn job_kernel() -> orbital_core_runtime::kernel::RuntimeKernel {
+fn job_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     use orbital_core_base::schema::types::OrbitalSchema;
     use orbital_core_runtime::config::KernelConfig;
     use orbital_core_runtime::resumable::HostAnswered;

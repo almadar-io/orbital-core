@@ -358,7 +358,7 @@ mod clock_tests {
     use crate::entity_source::InMemoryEntityCache;
     use orbital_core_base::effect_types::RuntimeEnvironment;
 
-    fn registered(ticks: serde_json::Value) -> RuntimeKernel {
+    fn registered(ticks: serde_json::Value) -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
         let program = serde_json::json!({ "name": "clock", "typeContractVersion": 1, "orbitals": [{
             "name": "Clock",

@@ -226,7 +226,7 @@ impl RuntimeKernel {
         let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage });
         let held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, None);
         let started = {
-            let _now = runner.kernel_answers().then(|| self.answer_kernel_now());
+            let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
             start(&entered)
         };
         match started {
@@ -267,7 +267,7 @@ impl RuntimeKernel {
     /// Drive `progress` for the rest of this scheduler turn (P5-1b): ended, its reply hears; yielded at a unit boundary or
     /// parked on a call, the rest goes to the front of its owner's or its frame's mailbox with what it holds.
     pub(crate) fn drive_held(&self, runner: &Arc<dyn OwnerRunner>, progress: Progress<DispatchOutcomes>, held: Held) {
-        let _now = runner.kernel_answers().then(|| self.answer_kernel_now());
+        let _now = self.io.kernel_answers().then(|| self.answer_kernel_now());
         let flight = held.token.and_then(|token| held.program.upgrade().and_then(|program| program.host_runner()).map(|here| (token, here)));
         let pooled = flight.is_none() && held.frame().is_none() && runner.threads() && super::scheduler::on_scheduler_thread();
         let driven = match flight {

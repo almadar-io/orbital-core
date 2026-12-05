@@ -99,7 +99,7 @@ fn chained_set_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel_with(schema: OrbitalSchema, cache: Arc<InMemoryEntityCache>) -> RuntimeKernel {
+fn kernel_with(schema: OrbitalSchema, cache: Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         cache as Arc<dyn EntitySource>,

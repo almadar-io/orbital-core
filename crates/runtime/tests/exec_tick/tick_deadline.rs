@@ -48,7 +48,7 @@ fn schema_with_fire_in_background(background: bool) -> OrbitalSchema {
     .unwrap()
 }
 
-fn kernel(clock: Arc<AtomicU64>) -> RuntimeKernel {
+fn kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
     let now = Arc::clone(&clock);
     crate::support::TestKernel::server()
         .config(KernelConfig {
@@ -256,9 +256,12 @@ fn state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
     turn.get_state("Timer", None).map(|state| state.current_state)
 }
 
-fn stepped(outcomes: &[(String, bool)]) -> Vec<bool> {
-    outcomes.iter().map(|(_, executed)| *executed).collect()
+/// A host's pass firing a due `tick` (P-058 L4): one message to the program, which fires each due row in the process
+/// that owns it. A kernel served here returns once the whole firing has ended.
+fn send_due(kernel: &RuntimeKernel, tick: &str) {
+    assert_eq!(kernel.send_due_tick("Timer", tick), orbital_core_runtime::kernel::owners::DueTickSent::Sent);
 }
+
 
 /// G-ORBITAL-CORE-249: the tick's `appliesTo: armed` steps only an armed instance, so a step that ran proves it ran on
 /// the armed instance of the session that armed it; the program session's and ben's instances are not armed.
@@ -270,7 +273,7 @@ fn a_deadline_armed_in_a_session_fires_in_that_session_and_not_in_another() {
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     assert_eq!(due(&kernel), vec![("Timer".to_string(), "fire".to_string())]);
-    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true], "ana's armed instance took the tick");
+    send_due(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), None, "the tick cleared ana's instant, read again in ana's session");
     assert_eq!(state_in(&kernel, "ana").as_deref(), Some("armed"));
     assert_ne!(state_in(&kernel, "ben").as_deref(), Some("armed"), "ben never armed");
@@ -283,7 +286,7 @@ fn control_a_deadline_armed_in_the_program_session_fires_there() {
     let kernel = kernel(Arc::clone(&clock));
     arm(&kernel, None, 500);
     clock.store(1_800_000_000_500, Ordering::SeqCst);
-    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true]);
+    send_due(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), None);
 }
 
@@ -295,11 +298,11 @@ fn two_sessions_arm_their_own_instants_and_only_the_due_one_fires() {
     arm_in(&kernel, "ben", 2_000);
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0));
     clock.store(1_800_000_000_500, Ordering::SeqCst);
-    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true], "only ana's row is due");
+    send_due(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_002_000.0), "ben's row is still armed");
     assert_eq!(state_in(&kernel, "ben").as_deref(), Some("armed"));
     clock.store(1_800_000_002_000, Ordering::SeqCst);
-    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true], "then ben's row fires");
+    send_due(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), None);
 }
 
@@ -311,7 +314,8 @@ fn control_two_sessions_at_one_instant_hold_two_rows() {
     arm_in(&kernel, "ana", 500);
     arm_in(&kernel, "ben", 500);
     clock.store(1_800_000_000_500, Ordering::SeqCst);
-    assert_eq!(stepped(&run_tick_outcomes(&kernel, "fire")), vec![true, true]);
+    send_due(&kernel, "fire");
+    assert_eq!(kernel.next_deadline_ms(), None, "both rows fired, each clearing its instant");
 }
 
 #[test]
@@ -324,7 +328,8 @@ fn a_sessions_row_fires_once_at_its_instant() {
     }
     clock.store(1_800_000_001_000, Ordering::SeqCst);
     assert_eq!(due(&kernel), vec![("Timer".to_string(), "askingStateTimeout".to_string())]);
-    assert_eq!(run_tick_outcomes(&kernel, "askingStateTimeout").len(), 2, "control: each session's row fires");
+    send_due(&kernel, "askingStateTimeout");
+    assert!(due(&kernel).is_empty(), "control: each session's row fired");
     clock.store(1_800_000_001_016, Ordering::SeqCst);
     assert!(due(&kernel).is_empty(), "neither row fires again at its instant");
     {
@@ -332,7 +337,6 @@ fn a_sessions_row_fires_once_at_its_instant() {
         turn.dispatch("Timer", None, "ASK", Value::Null).unwrap();
     }
     assert!(due(&kernel).is_empty(), "ana's step leaves its entry and instant unchanged: its row stays fired");
-    assert!(run_tick_outcomes(&kernel, "askingStateTimeout").is_empty());
 }
 
 /// Edge: a freed session's armed row is dropped, never fired into a session that ended (EXEC-DIST-9).

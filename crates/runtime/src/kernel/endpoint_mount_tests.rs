@@ -13,7 +13,7 @@ fn trait_json(name: &str) -> serde_json::Value {
     })
 }
 
-fn kernel(pages: serde_json::Value, traits: &[&str]) -> RuntimeKernel {
+fn kernel(pages: serde_json::Value, traits: &[&str]) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -38,7 +38,7 @@ fn names(seeds: Vec<crate::effects::response::MountSeed>) -> Vec<String> {
     seeds.into_iter().map(|s| s.r#trait).collect()
 }
 
-fn app() -> RuntimeKernel {
+fn app() -> Arc<RuntimeKernel> {
     kernel(
         serde_json::json!([
             { "name": "Home", "path": "/", "traits": [{ "ref": "RouteT" }] },
@@ -51,7 +51,7 @@ fn app() -> RuntimeKernel {
     )
 }
 
-fn lifecycle_kernel() -> RuntimeKernel {
+fn lifecycle_kernel() -> Arc<RuntimeKernel> {
     let with = |name: &str, event: &str| serde_json::json!({
         "name": name,
         "stateMachine": {
@@ -143,7 +143,7 @@ fn a_trait_listed_on_two_boot_pages_mounts_once() {
     assert_eq!(names(k.program_turn().boot_mounts(ProtocolSide::Server)), ["T"]);
 }
 
-fn composer_kernel(child_reads_payload: bool) -> RuntimeKernel {
+fn composer_kernel(child_reads_payload: bool) -> Arc<RuntimeKernel> {
     let child_effect = if child_reads_payload {
         serde_json::json!(["render-ui", "main", { "type": "text", "content": "@callsitePayload.label" }])
     } else {
@@ -204,7 +204,7 @@ fn a_traits_embedded_refs_are_read_once_at_registration_and_walked_from_the_regi
     assert!(kernel.trait_refs_from(&["Missing".to_string()]).is_empty(), "edge: an unregistered root refers to nothing");
 }
 
-fn paged() -> RuntimeKernel {
+fn paged() -> Arc<RuntimeKernel> {
     kernel(
         serde_json::json!([
             { "name": "Home", "path": "/", "isInitial": true, "traits": [{ "ref": "RouteT" }] },
@@ -276,7 +276,7 @@ fn page_circuit_unknown_trait_owner_is_an_error() {
     assert_eq!(k.program_turn().page_circuit(None, None), Err("unknown trait: Ghost".to_string()));
 }
 
-fn embed_kernel(host_embeds: bool) -> RuntimeKernel {
+fn embed_kernel(host_embeds: bool) -> Arc<RuntimeKernel> {
     let host = serde_json::json!({
         "name": "Host",
         "stateMachine": {
@@ -420,7 +420,7 @@ fn linked_trait(name: &str, entity: &str, effects: serde_json::Value) -> serde_j
 }
 
 /// One orbital per entity; the pages bind traits by name.
-fn entity_kernel(orbitals: serde_json::Value) -> RuntimeKernel {
+fn entity_kernel(orbitals: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema =
         from_json_value(&(serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": orbitals }))).unwrap();
     let kernel = RuntimeKernel::new(
@@ -477,7 +477,7 @@ fn edge_a_relation_cycle_ends_where_it_closes_and_a_self_relation_is_listed_once
     assert_eq!(k.program_turn().page_circuit(None, Some("/")).unwrap().entities, ["Team", "User"]);
 }
 
-fn fetching_kernel(effects: serde_json::Value) -> RuntimeKernel {
+fn fetching_kernel(effects: serde_json::Value) -> Arc<RuntimeKernel> {
     entity_kernel(serde_json::json!([
         { "name": "Orders", "entity": entity_json("Order", &[]),
           "traits": [linked_trait("OrderList", "Order", effects)],
@@ -515,7 +515,7 @@ fn control_a_page_with_no_match_has_no_traits_or_entities() {
 
 /// Boot listens for `$MOUNT` and persists a Note when the page and route it announces are the ones asked for;
 /// Reader is a route trait whose INIT runs after it.
-fn mount_listener_kernel() -> RuntimeKernel {
+fn mount_listener_kernel() -> Arc<RuntimeKernel> {
     let boot = serde_json::json!({
         "name": "Boot", "linkedEntity": "Note",
         "listens": [{ "event": "$MOUNT", "triggers": "SEED_PAGE" }],
@@ -582,7 +582,7 @@ fn edge_a_route_no_page_matches_delivers_no_mount() {
 // EXEC-SEED-7: a route mount's `$MOUNT` carries the page's declared ancestors, its declared label, and the crumb of the
 // navigate that opened the route, so a std atom can keep the navigation trail without the host deciding.
 
-fn nav_mount_kernel() -> RuntimeKernel {
+fn nav_mount_kernel() -> Arc<RuntimeKernel> {
     let watcher = serde_json::json!({
         "name": "Trail", "linkedEntity": "Note",
         "listens": [{ "event": "$MOUNT", "triggers": "SEEN" }],
@@ -602,7 +602,7 @@ fn nav_mount_kernel() -> RuntimeKernel {
     }]))
 }
 
-fn nav_mount_kernel_unlabeled() -> RuntimeKernel {
+fn nav_mount_kernel_unlabeled() -> Arc<RuntimeKernel> {
     entity_kernel(serde_json::json!([{
         "name": "Main", "entity": entity_json("Note", &[]),
         "traits": [{
@@ -667,7 +667,7 @@ fn circuit_json(c: &super::page_circuit::PageCircuit) -> serde_json::Value {
     serde_json::to_value(c).unwrap()
 }
 
-fn nested_paged() -> RuntimeKernel {
+fn nested_paged() -> Arc<RuntimeKernel> {
     kernel(
         serde_json::json!([
             { "name": "Home", "path": "/", "isInitial": true, "traits": [{ "ref": "RouteT" }] },
@@ -703,7 +703,7 @@ fn g_orbital_shell_typescript_106_page_circuit_names_the_declared_ancestor_pages
     assert_eq!(c["ancestors"], serde_json::json!([]), "control: a page named with no route has no ancestors");
 }
 
-fn gated() -> RuntimeKernel {
+fn gated() -> Arc<RuntimeKernel> {
     let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "App",
         "typeContractVersion": 1,
@@ -760,7 +760,7 @@ fn control_g_orbital_shell_typescript_107_a_signed_in_viewer_mounts_the_authenti
     assert_eq!(names(c.mounts), ["Mine"]);
 }
 
-fn client_trait_asking_a_boot_orbital(effect: serde_json::Value) -> RuntimeKernel {
+fn client_trait_asking_a_boot_orbital(effect: serde_json::Value) -> Arc<RuntimeKernel> {
     let collector = Arc::new(crate::server_leg::ServerLegCollector::new());
     let config = KernelConfig {
         environment: RuntimeEnvironment::Client,

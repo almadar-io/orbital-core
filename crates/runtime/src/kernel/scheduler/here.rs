@@ -4,10 +4,11 @@
 //! nothing: a caller that waits on a reply runs what is runnable until the reply lands, and when nothing is runnable the
 //! wait is a self-wait and is refused.
 //!
-//! There is one [`HereQueue`], one run queue and one drain token, per program kernel (owner 2026-12-02): the program's
-//! here-runner owns it and the program's owner kernels share it, so a caller never runs another program's work. A send
-//! only enqueues; a thread that waits on a reply takes the token and drains, and one that waits while another drains
-//! sleeps until a turn ends. A program's kernel code never runs on two threads at once.
+//! There is one [`HereQueue`] and one run queue per program kernel (owner 2026-12-02): the program's here-runner owns it
+//! and the program's owner kernels share it, so a caller never runs another program's work. A send only enqueues; a
+//! thread that waits on a reply runs runnable turns until it lands. A process is the token (owner 2026-12-05): its
+//! runnable leaves the queue while its turn runs, so no process runs on two threads at once, and two threads waiting on
+//! two processes run them side by side.
 
 use super::pick::{Queued, RunQueue};
 use super::{Ready, TurnEnd};
@@ -17,10 +18,11 @@ use std::thread::ThreadId;
 #[derive(Default)]
 struct Queue {
     ready: RunQueue<Ready>,
-    drainer: Option<ThreadId>,
+    /// The threads running a turn now, one entry per turn (a thread draining inside its own turn holds two).
+    running: Vec<ThreadId>,
 }
 
-/// One program's run queue, drain token and wake.
+/// One program's run queue and wake.
 #[derive(Default)]
 pub struct HereQueue {
     queue: Mutex<Queue>,
@@ -32,37 +34,8 @@ pub struct HereQueue {
 pub(crate) enum Drained {
     /// The caller's reply landed.
     Ready,
-    /// Nothing is runnable and no other thread is draining: the reply can never land.
+    /// Nothing is runnable and no other thread is running a turn: the reply can never land.
     Idle,
-}
-
-/// Holds the drain token from the moment a thread takes it until its outermost drain ends.
-struct Token<'a> {
-    queue: &'a HereQueue,
-    outer: bool,
-}
-
-impl<'a> Token<'a> {
-    fn take(queue: &'a HereQueue, state: &mut Queue) -> Option<Self> {
-        let me = std::thread::current().id();
-        match state.drainer {
-            None => {
-                state.drainer = Some(me);
-                Some(Token { queue, outer: true })
-            }
-            Some(holder) if holder == me => Some(Token { queue, outer: false }),
-            Some(_) => None,
-        }
-    }
-}
-
-impl Drop for Token<'_> {
-    fn drop(&mut self) {
-        if self.outer {
-            self.queue.lock().drainer = None;
-            self.queue.turn_ended.notify_all();
-        }
-    }
 }
 
 impl HereQueue {
@@ -77,49 +50,44 @@ impl HereQueue {
         self.turn_ended.notify_all();
     }
 
-    /// A host thread that mailed work and waits on no reply runs what is runnable until nothing is; a thread already
-    /// draining leaves it to its own drain.
+    /// A host thread that mailed work and waits on no reply runs what is runnable until nothing is; a thread inside a
+    /// turn leaves it to the drain it runs in.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn settle(&self) {
-        if self.lock().drainer == Some(std::thread::current().id()) {
+        if self.lock().running.contains(&std::thread::current().id()) {
             return;
         }
         let _ = self.drain_until(|| false);
     }
 
-    /// Run turns until `ready` holds, or nothing is runnable and no other thread drains.
+    /// Run turns until `ready` holds, or nothing is runnable and no other thread runs a turn that could make it so.
     pub(crate) fn drain_until(&self, ready: impl Fn() -> bool) -> Drained {
+        let me = std::thread::current().id();
         let mut state = self.lock();
         loop {
             if ready() {
                 return Drained::Ready;
             }
-            match Token::take(self, &mut state) {
-                Some(token) => {
-                    drop(state);
-                    let ran = self.run_one();
-                    drop(token);
-                    if !ran && !ready() {
-                        return Drained::Idle;
-                    }
-                    state = self.lock();
+            if let Some(Queued { item: run, .. }) = state.ready.take() {
+                state.running.push(me);
+                drop(state);
+                let end = run.turn();
+                state = self.lock();
+                if let Some(at) = state.running.iter().position(|thread| *thread == me) {
+                    state.running.swap_remove(at);
                 }
-                None => state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner()),
+                if end == TurnEnd::More {
+                    let rank = run.rank();
+                    state.ready.push(Queued::new(run, rank));
+                }
+                self.turn_ended.notify_all();
+                continue;
             }
+            if state.running.iter().all(|thread| *thread == me) {
+                return Drained::Idle;
+            }
+            state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-    }
-
-    /// Run one turn of the picked runnable. The caller holds the drain token.
-    fn run_one(&self) -> bool {
-        let picked = self.lock().ready.take();
-        let Some(Queued { item: run, .. }) = picked else { return false };
-        let end = run.turn();
-        if end == TurnEnd::More {
-            let rank = run.rank();
-            self.lock().ready.push(Queued::new(run, rank));
-        }
-        self.turn_ended.notify_all();
-        true
     }
 }
 
@@ -152,30 +120,90 @@ mod tests {
         fn abandoned(&self) {}
     }
 
-    // EXEC-CONC-2: two threads that offer at once never run two turns at once, and every offered turn runs when a waiter drains.
-    #[test]
-    fn two_threads_offering_run_at_most_one_turn_at_once() {
-        let inside = Arc::new(AtomicUsize::new(0));
+    /// A process whose turn says it has more `left` times, and waits up to a bound inside each turn for `meet` other turns.
+    struct Busy {
+        inside: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+        everyone: Arc<AtomicUsize>,
+        /// The most turns of any process inside at once.
+        peak: Arc<AtomicUsize>,
+        meet: usize,
+        left: AtomicUsize,
+        turns: Arc<AtomicUsize>,
+    }
+
+    impl Runnable for Busy {
+        fn turn(&self) -> TurnEnd {
+            let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            let together = self.everyone.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(together, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.everyone.load(Ordering::SeqCst) < self.meet && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            self.everyone.fetch_sub(1, Ordering::SeqCst);
+            self.inside.fetch_sub(1, Ordering::SeqCst);
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            if self.left.fetch_sub(1, Ordering::SeqCst) > 1 { TurnEnd::More } else { TurnEnd::Empty }
+        }
+        fn label(&self) -> String {
+            "busy".to_string()
+        }
+        fn abandoned(&self) {}
+    }
+
+    fn busy(everyone: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>, meet: usize, left: usize, turns: &Arc<AtomicUsize>) -> (Arc<Busy>, Arc<AtomicUsize>) {
         let most = Arc::new(AtomicUsize::new(0));
-        let turns = Arc::new(AtomicUsize::new(0));
+        let process = Arc::new(Busy { inside: Arc::default(), most: most.clone(), everyone: everyone.clone(), peak: peak.clone(), meet, left: AtomicUsize::new(left), turns: turns.clone() });
+        (process, most)
+    }
+
+    // Owner 2026-12-05: a process is the token. Two threads draining one process's many turns never run two of them at once.
+    #[test]
+    fn one_process_never_runs_on_two_threads_at_once() {
+        let (everyone, turns) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (process, most) = busy(&everyone, &Arc::default(), 1, 50, &turns);
         let queue = Arc::new(HereQueue::default());
+        queue.offer(process);
         let threads: Vec<_> = (0..2)
             .map(|_| {
-                let (queue, inside, most, turns) = (queue.clone(), inside.clone(), most.clone(), turns.clone());
+                let (queue, turns) = (queue.clone(), turns.clone());
+                std::thread::spawn(move || drop(queue.drain_until(|| turns.load(Ordering::SeqCst) == 50)))
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1, "one process ran two turns at once");
+        assert_eq!(turns.load(Ordering::SeqCst), 50, "a turn never ran");
+    }
+
+    // Owner 2026-12-05 (S9): two threads waiting on two processes run them side by side: each turn meets the other inside.
+    #[test]
+    fn two_processes_run_side_by_side_on_two_waiting_threads() {
+        let (everyone, turns) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let queue = Arc::new(HereQueue::default());
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (a, a_most) = busy(&everyone, &peak, 2, 1, &turns);
+        let (b, b_most) = busy(&everyone, &peak, 2, 1, &turns);
+        let threads: Vec<_> = [a, b]
+            .into_iter()
+            .map(|process| {
+                let (queue, turns) = (queue.clone(), turns.clone());
                 std::thread::spawn(move || {
-                    for _ in 0..50 {
-                        queue.offer(Arc::new(Probe { inside: inside.clone(), most: most.clone(), turns: turns.clone() }));
-                    }
-                    let _ = queue.drain_until(|| turns.load(Ordering::SeqCst) == 100);
+                    queue.offer(process);
+                    let _ = queue.drain_until(|| turns.load(Ordering::SeqCst) == 2);
                 })
             })
             .collect();
         for thread in threads {
             thread.join().unwrap();
         }
-        let _ = queue.drain_until(|| turns.load(Ordering::SeqCst) == 100);
-        assert_eq!(most.load(Ordering::SeqCst), 1, "two turns ran at once");
-        assert_eq!(turns.load(Ordering::SeqCst), 100, "an offered turn never ran");
+        assert_eq!(turns.load(Ordering::SeqCst), 2);
+        assert_eq!((a_most.load(Ordering::SeqCst), b_most.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "the two processes never ran side by side");
     }
 
     // Control: an offer runs nothing until its thread waits; the wait drains it and then finds nothing runnable.

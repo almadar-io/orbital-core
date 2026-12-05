@@ -1599,7 +1599,7 @@ mod tests {
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsHttp" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default()));
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default());
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -1978,11 +1978,11 @@ mod tests {
             }]
         })))
         .expect("schema");
-        let kernel = Arc::new(RuntimeKernel::new(
+        let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
-        ));
+        );
         kernel.register_schema(schema).expect("register");
         let answer: Arc<CompletionAnswerer> = Arc::new(|request| match request {
             IoRequest::ReadRow { .. } => IoAnswer::Row(Err("no row".to_string())),
@@ -2029,11 +2029,11 @@ mod tests {
     fn lone_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<String>) {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
-        let kernel = Arc::new(RuntimeKernel::new(
+        let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
-        ));
+        );
         let answer: Arc<CompletionAnswerer> = Arc::new(|request: &IoRequest| match request {
             IoRequest::Clock => IoAnswer::Clock(Ok(0)),
             _ => IoAnswer::Service(Err("no host".to_string())),
@@ -2130,11 +2130,11 @@ mod tests {
     fn requester_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, Asked) {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
-        let kernel = Arc::new(RuntimeKernel::new(
+        let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
-        ));
+        );
         let answer: Arc<CompletionAnswerer> = Arc::new(|_| IoAnswer::Service(Err("no host".to_string())));
         let (told, asked) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
@@ -2250,7 +2250,7 @@ mod tests {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         use crate::entity_source::{EntitySource, InMemoryEntityCache};
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
         kernel.register_schema(server_row_program(on_boot)).expect("registered");
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -2347,7 +2347,7 @@ mod tests {
             ..KernelConfig::default()
         };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(boot_emits_to_a_page_trait()).expect("registered");
         let deferred = DeferredKeys::default();
         let recorded = deferred.clone();
@@ -2472,7 +2472,7 @@ mod tests {
             ..KernelConfig::default()
         };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).expect("registered");
         let deferred = DeferredKeys::default();
         let recorded = deferred.clone();
@@ -2525,7 +2525,7 @@ mod tests {
     fn session_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<(String, Option<String>, Option<String>)>) {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), KernelConfig::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), KernelConfig::default());
         let answer: Arc<CompletionAnswerer> = Arc::new(|_| IoAnswer::Service(Err("no host".to_string())));
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
@@ -2713,11 +2713,11 @@ mod tests {
     fn a_completion_no_owner_takes_is_dropped_and_counted_and_a_served_one_is_not() {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
-        let kernel = Arc::new(RuntimeKernel::new(
+        let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(crate::entity_source::InMemoryEntityCache::new()),
             KernelConfig::default(),
-        ));
+        );
         let answer: Arc<CompletionAnswerer> = Arc::new(|_: &IoRequest| IoAnswer::Service(Err("no host".to_string())));
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
@@ -2947,11 +2947,11 @@ mod tests {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let kernel = {
-            let kernel = Arc::new(RuntimeKernel::new(
+            let kernel = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(crate::entity_source::InMemoryEntityCache::new()),
                 KernelConfig::default(),
-            ));
+            );
             let schema: orbital_core_base::schema::types::OrbitalSchema = from_json_value(&(serde_json::json!({
                 "name": "Routed", "typeContractVersion": 1, "orbitals": [{
                     "name": "R",
@@ -3160,7 +3160,7 @@ mod tests {
             service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
             ..KernelConfig::default()
         };
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, config);
         kernel
             .register_schema(from_json_value(&serde_json::json!({
                 "name": "App", "typeContractVersion": 1,
@@ -3257,7 +3257,7 @@ mod tests {
     fn marking_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Option<String>>) {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::config::KernelConfig::default()));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::config::KernelConfig::default());
         kernel.register_schema(marking_program()).expect("registered");
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
             IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
@@ -3352,7 +3352,7 @@ mod tests {
             ..KernelConfig::default()
         };
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(hook_program()).expect("registered");
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
             IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,

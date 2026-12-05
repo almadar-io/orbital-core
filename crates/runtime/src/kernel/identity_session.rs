@@ -813,7 +813,7 @@ mod run_identity_tests {
             ..Default::default()
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -942,7 +942,7 @@ mod run_identity_tests {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] }] }))
             .unwrap();
             let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-            let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+            let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
             kernel.register_schema(schema).unwrap();
             let handles = Arc::new(crate::os_host::OsHandles::default());
             let native = Arc::new(crate::native_host::NativeHost::new(
@@ -1047,7 +1047,7 @@ mod run_identity_tests {
                 ..Default::default()
             };
             let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-            let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+            let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
             kernel.register_schema(schema).unwrap();
             (kernel, store)
         }
@@ -1132,7 +1132,7 @@ mod unbound_viewer_tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    fn kernel() -> RuntimeKernel {
+    fn kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
         kernel
             .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{

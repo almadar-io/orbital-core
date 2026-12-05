@@ -58,7 +58,7 @@ fn guest() -> serde_json::Value {
     })
 }
 
-fn opener() -> RuntimeKernel {
+fn opener() -> Arc<RuntimeKernel> {
     let emit = json!({ "success": "ANSWERED", "failure": "REFUSED" });
     let ask = |event: &str, address: &str, options: serde_json::Value| {
         let mut options = options;

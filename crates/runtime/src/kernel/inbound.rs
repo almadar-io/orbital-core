@@ -281,7 +281,7 @@ mod tests {
     use crate::CascadeCut;
     use serde_json::json;
 
-    fn kernel(inbound: serde_json::Value) -> RuntimeKernel {
+    fn kernel(inbound: serde_json::Value) -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -324,7 +324,7 @@ mod tests {
         kernel
     }
 
-    fn ledger_kernel() -> (Arc<InMemoryEntityCache>, RuntimeKernel) {
+    fn ledger_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
         let cache = Arc::new(InMemoryEntityCache::new());
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
         let schema: OrbitalSchema = from_json_value(&json!({
@@ -416,7 +416,7 @@ mod tests {
         deliver_with(kernel, name, state, token, &Vault(Some("t")))
     }
 
-    fn late_kernel() -> RuntimeKernel {
+    fn late_kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "LateApp", "inbound": ["late"], "typeContractVersion": 1, "orbitals": [{
@@ -626,7 +626,7 @@ mod tests {
         );
     }
 
-    fn unanswered_delivery() -> (RuntimeKernel, InboundRoute, InboundWait, DispatchOutcomes) {
+    fn unanswered_delivery() -> (Arc<RuntimeKernel>, InboundRoute, InboundWait, DispatchOutcomes) {
         let kernel = kernel(json!(["google-calendar"]));
         let route = kernel.inbound_route("google-calendar").unwrap();
         let wait = kernel.await_inbound(&route);
@@ -824,7 +824,7 @@ mod tests {
         }
     }
 
-    fn looping_kernel() -> RuntimeKernel {
+    fn looping_kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

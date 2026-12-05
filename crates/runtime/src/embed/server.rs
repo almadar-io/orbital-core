@@ -290,7 +290,7 @@ impl EmbeddedServer {
         }
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
         let (host, config) = host_answered();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, ..config }).shared();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, ..config });
         kernel.answer_calls_by_host();
         if let Some(lazy) = lazy {
             kernel.set_lazy_source(lazy);
@@ -317,7 +317,7 @@ impl EmbeddedServer {
     /// its mounted ticks and locales carry over, nothing a dispatch left does.
     pub fn fork_session(&self) -> Result<Self, EntryError> {
         let (host, config) = host_answered();
-        let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?.shared();
+        let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?;
         kernel.answer_calls_by_host();
         Ok(Self {
             kernel,
@@ -343,7 +343,7 @@ impl EmbeddedServer {
         let kernel = self
             .kernel
             .program_context(host, config, schema)
-            .map_err(EntryError::ForkProgram)?.shared();
+            .map_err(EntryError::ForkProgram)?;
         kernel.answer_calls_by_host();
         Ok(Self {
             kernel,

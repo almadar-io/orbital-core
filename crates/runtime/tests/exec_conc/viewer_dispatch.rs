@@ -14,7 +14,7 @@ use orbital_core_runtime::kernel::schedule::{RecordedEntry, Schedule};
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
-use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest, Progress};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest, Progress};
 use serde_json::json;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -131,7 +131,7 @@ struct Served {
 
 fn served(program: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
     kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -252,31 +252,6 @@ fn a_viewers_dispatch_on_a_served_kernel_runs_on_a_scheduler_thread_and_its_ask_
     assert!(table(&served.kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the dispatch on its ask");
     assert_eq!(*served.nested_refused.lock().unwrap(), [true], "a dispatch begun while its thread answered its own process's ask was queued or run instead of refused");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
-}
-
-// Control: on a kernel with no owners served the dispatch is answered back and runs in place on the calling thread.
-#[test]
-fn control_an_unserved_kernel_runs_a_viewers_dispatch_on_the_calling_thread() {
-    let kernel = Arc::new(crate::support::TestKernel::server().register(viewer_program()));
-    let turn = kernel.host_turn(Some("tab-a"));
-    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Probe", None, "PROBE", Value::Null, None, None));
-    let dispatch = match turn.send_viewer_dispatch(ViewerDispatch::new(Some("tab-a".to_string()), None, None, start)) {
-        Ok(_) => panic!("an unserved kernel sent a viewer's dispatch to an owner"),
-        Err(dispatch) => dispatch,
-    };
-    let probed: Mutex<Vec<String>> = Mutex::default();
-    let store = Arc::clone(kernel.entity_source());
-    let answer = |request: &IoRequest| {
-        if format!("{request:?}").contains("PROBE") {
-            probed.lock().unwrap().push(std::thread::current().name().unwrap_or("unnamed").to_string());
-            return IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "probed")));
-        }
-        orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
-    };
-    let started = (dispatch.into_start())(&kernel.host_turn(Some("tab-a"))).expect("PROBE started");
-    drive_blocking(&kernel, started, &answer).expect("PROBE ran to its end");
-    let here = std::thread::current().name().unwrap_or("unnamed").to_string();
-    assert_eq!(*probed.lock().unwrap(), [here]);
 }
 
 // P5-3: fifty viewers' dispatches queued for one session kernel wait in its mailbox: none holds a thread waiting, and none has
@@ -484,7 +459,6 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
         ]
     );
 }
-
 
 /// `a` mounts `/home` and opens its live stream; with `end`, the stream drops and its session ends. Then `a`'s dispatch is
 /// sent as a host sends it: the `(code, status)` it is refused with, or none when it ran.

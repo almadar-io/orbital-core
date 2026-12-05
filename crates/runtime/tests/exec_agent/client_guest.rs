@@ -22,7 +22,7 @@ fn emit() -> Json {
 /// An opener whose `OPEN` opens `@payload.program` with `@payload.options`, `DISPATCH` dispatches `@payload.address`
 /// into it, `MOUNT` mounts `@payload.mount` in it, and `STEP` runs `kernel/step` with `@payload.request`; `got` keeps
 /// each answer. A completion's `emit` is read from the options as written, so each options record is a literal.
-fn opener() -> RuntimeKernel {
+fn opener() -> Arc<RuntimeKernel> {
     let program = json!({
         "name": "Playground",
         "typeContractVersion": 1,
@@ -61,7 +61,7 @@ fn send(kernel: &RuntimeKernel, event: &str, payload: Json) -> Json {
     serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
 }
 
-fn opened(program: &Json, options: Json) -> RuntimeKernel {
+fn opened(program: &Json, options: Json) -> std::sync::Arc<RuntimeKernel> {
     let kernel = opener();
     let after = send(&kernel, "OPEN", json!({ "program": program, "options": options }));
     assert!(after["guest"].is_string(), "the guest opened: {after}");

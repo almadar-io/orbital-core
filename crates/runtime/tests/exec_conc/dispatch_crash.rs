@@ -115,7 +115,7 @@ fn bare() -> Bare {
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = Arc::new(RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::clone(&store), config));
+    let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::clone(&store), config);
     kernel.register_schema(program()).unwrap();
     let _ = svc.kernel.set(Arc::downgrade(&kernel));
     Bare { kernel, armed, store }

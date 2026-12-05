@@ -398,7 +398,7 @@ pub(crate) mod tests {
             crate::config::KernelConfig { environment: RuntimeEnvironment::Server, runtime_rows_in_kernel: true, ..Default::default() },
         );
         kernel.register_schema(schema).unwrap();
-        GuestKernel(Some(crate::kernel::GuestSession::fresh(kernel.shared(), source, None)))
+        GuestKernel(Some(crate::kernel::GuestSession::fresh(kernel, source, None)))
     }
 
     fn guest_ask(kernel: GuestKernel, target: &str, key: Option<&str>) -> IoRequest {

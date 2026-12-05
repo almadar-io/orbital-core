@@ -54,11 +54,11 @@ impl TestKernel {
         self
     }
 
-    pub fn build(self, schema_json: Json) -> RuntimeKernel {
+    pub fn build(self, schema_json: Json) -> std::sync::Arc<RuntimeKernel> {
         self.register(schema(schema_json))
     }
 
-    pub fn register(self, schema: OrbitalSchema) -> RuntimeKernel {
+    pub fn register(self, schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(self.environment, self.source, self.config);
         kernel
             .register_schema(schema)
@@ -201,4 +201,17 @@ pub mod identity {
             _ => panic!("the identity request never asks the host"),
         }
     }
+}
+
+/// `kernel` served by a host whose `answer` answers every ask its dispatches make: the host's runner is the kernel's, as a
+/// served host's is (P-058 W19b, P4). Hold the sink for as long as the kernel is driven.
+pub fn hosted(
+    kernel: &Arc<RuntimeKernel>,
+    answer: Arc<orbital_core_runtime::os_host::completion::CompletionAnswerer>,
+) -> Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink> {
+    use orbital_core_runtime::os_host::completion::{KernelCompletionSink, OsCompletionSink};
+    let done = Arc::new(|_: &orbital_core_runtime::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {});
+    let sink = Arc::new(KernelCompletionSink::new(Arc::clone(kernel), answer, done));
+    Arc::clone(&sink).attached();
+    sink
 }

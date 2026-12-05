@@ -7,7 +7,7 @@ use serde_json::{json, Value as Json};
 use std::sync::Arc;
 
 /// `Fanner` re-triggers its own `STEP` from every `STEP_NEXT` it emits.
-fn fanner(transitions: Json, states: Json) -> RuntimeKernel {
+fn fanner(transitions: Json, states: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -83,7 +83,7 @@ fn fanner_response(kernel: &RuntimeKernel, payload: Json) -> EventResponse {
 
 /// G-NEW-3 (a first sign-in's bearer check): `Binding` verifies twice in one dispatch; each time `Bearer` asks the
 /// shared `Keys` with the same payload from the same state, and must hear its answer before it verifies.
-fn verify_twice() -> RuntimeKernel {
+fn verify_twice() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -196,7 +196,7 @@ fn control_a_chain_that_ends_under_the_cap_is_not_rejected() {
 }
 
 /// `Fanner` with an entity counter `n` the guard bounds; `set` is the effect that moves the frame.
-fn counting_fanner(set_value: Json) -> RuntimeKernel {
+fn counting_fanner(set_value: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -227,7 +227,7 @@ fn an_identical_payload_with_a_moved_frame_is_progress_not_a_cycle() {
 }
 
 /// Progress lives in the trait's persisted row (a `persist update`), never in a `set` frame.
-fn persisting_fanner(n_value: Json) -> RuntimeKernel {
+fn persisting_fanner(n_value: Json) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
@@ -276,7 +276,7 @@ fn an_identical_payload_with_a_moved_row_is_progress_not_a_cycle() {
 }
 
 /// Server reports `X` from `Source`; the client fans it through `Relay` to `Chime` (EXEC-DIST-10).
-fn relay_chain() -> RuntimeKernel {
+fn relay_chain() -> std::sync::Arc<RuntimeKernel> {
     let idle = json!([{ "name": "idle", "isInitial": true }]);
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "App",
@@ -355,7 +355,7 @@ fn the_folded_delivery_sees_the_server_emit_as_event() {
 
 /// Twin of `almadar-runtime/test/cascade-visit-key.test.ts` (one budget per dispatch): a trait's own
 /// follow-up steps draw from `CROSS_TRAIT_CASCADE_CAP` like every other step; no per-trait cap below it.
-fn self_looper(guarded: bool) -> RuntimeKernel {
+fn self_looper(guarded: bool) -> std::sync::Arc<RuntimeKernel> {
     let mut arm = json!({
         "from": "running", "to": "running", "event": "TICK",
         "effects": [["set", "@entity.n", ["+", "@entity.n", 1]], ["emit", "TICK"]]
@@ -477,7 +477,7 @@ const TWO_HOP_RESPONSE: &str = r#"{"success":true,"transitioned":true,"states":{
 
 /// EXEC-QUEUE-4: the step cap counts one settle pass. `Passer` runs two interleaved chains per pass (the worklist holds
 /// two deliveries) and the second chain ends by starting the next pass alone; `bounded` ends each chain at `length`.
-fn passer(bounded: bool) -> RuntimeKernel {
+fn passer(bounded: bool) -> std::sync::Arc<RuntimeKernel> {
     let ends = |chain: &str| -> Json {
         if bounded {
             json!([{ "from": "run", "to": "run", "event": chain, "guard": ["<", "@payload.i", 400],
@@ -597,7 +597,7 @@ fn control_a_second_ask_with_another_payload_is_delivered() {
 }
 
 /// `Caller` emits one `PING` on `GO`; `leaves` traits hear it and run a step that enqueues nothing.
-fn wide_fan(leaves: usize, leaf_effects: Json) -> RuntimeKernel {
+fn wide_fan(leaves: usize, leaf_effects: Json) -> std::sync::Arc<RuntimeKernel> {
     let mut traits = vec![json!({
         "name": "Caller",
         "stateMachine": {

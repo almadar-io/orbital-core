@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub struct R0Driver;
 
 pub struct KernelSession {
-    kernel: RuntimeKernel,
+    kernel: Arc<RuntimeKernel>,
     orbital_traits: Vec<String>,
 }
 

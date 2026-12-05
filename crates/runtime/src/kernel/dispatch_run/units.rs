@@ -35,8 +35,9 @@ impl RuntimeKernel {
             .to_string();
         let rows = self.tick_rows(&plan.trait_name, &held, &rows);
         let tick_name = plan.tick.as_ref().map(|tick| tick.name.clone()).unwrap_or_default();
+        let due = plan.tick.as_ref().is_some_and(|tick| tick.due);
         let kept: std::collections::HashSet<String> = self
-            .send_tick_rows(&plan.trait_name, &tick_name, None, rows.iter().filter_map(|row| Some((row.state_entity.clone(), row.entity_id.clone()?))).collect())
+            .send_tick_rows(&plan.trait_name, &tick_name, None, rows.iter().filter_map(|row| Some((row.state_entity.clone(), row.entity_id.clone()?))).collect(), due)
             .into_iter()
             .map(|(_, row)| row)
             .collect();

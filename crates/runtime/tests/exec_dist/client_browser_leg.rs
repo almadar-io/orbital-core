@@ -17,7 +17,7 @@ use {
     orbital_core_runtime::kernel::RuntimeKernel,
 };
 
-fn kernel(effects: serde_json::Value, local: bool) -> RuntimeKernel {
+fn kernel(effects: serde_json::Value, local: bool) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
         "typeContractVersion": 1, "orbitals": [{
@@ -77,7 +77,7 @@ fn control_a_server_entity_fetch_still_posts_its_leg() {
 
 // The host ran the browser leg's cascade on a client-only trait (`LOADED` after `INIT`): its reported state continues from
 // the state the leg carried, so the client adopts it. A host that reports a client-only trait it never ran keeps no say.
-fn cascade_kernel() -> RuntimeKernel {
+fn cascade_kernel() -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
         "typeContractVersion": 1, "orbitals": [{
@@ -175,7 +175,7 @@ fn control_a_persist_batch_on_a_server_entity_posts_a_server_leg() {
     assert_eq!(d.server_legs[0].residence, Some(LegResidence::Server));
 }
 
-fn two_entity_kernel(effects: serde_json::Value) -> RuntimeKernel {
+fn two_entity_kernel(effects: serde_json::Value) -> std::sync::Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "books",
         "typeContractVersion": 1, "orbitals": [{
@@ -250,7 +250,7 @@ fn control_a_browser_leaves_a_guest_without_local_to_the_host() {
 // A `[client]` list reloads when a `[client]` form saves (the Orb docs notes example, G-CROSS-789): the list's fetch of
 // browser-stored rows is its own server work, posted as its own leg wherever its emitter ran (EXEC-DIST-2, EXEC-DIST-10),
 // whether the form's own step delegates (a persist) or only emits. Twin: `OrbPreview.browser-store-sibling-reload`.
-fn sibling_reload_kernel(form_persists: bool, list_fetches: bool) -> RuntimeKernel {
+fn sibling_reload_kernel(form_persists: bool, list_fetches: bool) -> std::sync::Arc<RuntimeKernel> {
     let save = if form_persists {
         json!([["persist", "create", "Note", {}], ["emit", "NOTE_SAVED", {}]])
     } else {

@@ -167,7 +167,7 @@ mod tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default()))
+        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
     }
 
     #[test]
