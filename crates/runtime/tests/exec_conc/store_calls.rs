@@ -274,7 +274,8 @@ fn nested_look_on_a_thread(served: &Served, session: &'static str) -> Receiver<(
 // EXEC-CONC-1 (S9f, owner 2026-12-02): a process runs one message at a time. The host answers `Outer`'s unkeyed ask by
 // starting a dispatch into the very session whose parked dispatch it is answering: that start is refused as busy (it would
 // run beside the parked one), never run in place, so no store ask of it is ever made and no driver defers. The session's own
-// next message the answering thread sends is refused with a named end, never queued behind the answer it keeps waiting for.
+// next message the answering thread sends is admitted beside the parked dispatch, as a call, and runs (EXEC-CONC-3, amended
+// 2026-12-05), never queued behind the answer it keeps waiting for.
 // The outer dispatch ends whole. (Replaces the pre-S9f test that a nested in-place dispatch's store ask waits for the
 // driver's deferred reply; an outermost dispatch's does, see the control below.)
 #[test]
@@ -287,7 +288,7 @@ fn a_dispatch_a_host_starts_into_the_session_whose_parked_dispatch_it_answers_is
         Some(Err(refused)) => assert!(refused.contains("busy with a host-driven dispatch"), "the host's dispatch was refused for another reason: {refused}"),
         other => panic!("the host's dispatch into the held session was not refused as busy: {other:?}"),
     }
-    assert_eq!(held, Some(true), "the session's own next message, sent by the answering thread, was not refused with a named end");
+    assert_eq!(held, Some(false), "the session's own next message, sent by the answering thread, did not run beside the parked dispatch");
     assert!(served.asked.lock().unwrap().is_empty(), "a refused dispatch reached its store driver");
 }
 

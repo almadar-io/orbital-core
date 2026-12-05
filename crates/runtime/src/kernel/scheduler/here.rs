@@ -20,6 +20,8 @@ struct Queue {
     ready: RunQueue<Ready>,
     /// The threads running a turn now, one entry per turn (a thread draining inside its own turn holds two).
     running: Vec<ThreadId>,
+    /// The host threads holding a raw run of a process now, one entry per run: its release makes that process runnable.
+    holding: Vec<ThreadId>,
 }
 
 /// One program's run queue and wake.
@@ -60,7 +62,23 @@ impl HereQueue {
         let _ = self.drain_until(|| false);
     }
 
-    /// Run turns until `ready` holds, or nothing is runnable and no other thread runs a turn that could make it so.
+    /// `thread` holds a raw run of a process until [`Self::released_by`]: a caller on another thread waits on its release.
+    pub(crate) fn held_by(&self, thread: ThreadId) {
+        self.lock().holding.push(thread);
+    }
+
+    /// `thread` let a raw run go: the process it held runs its mailbox again.
+    pub(crate) fn released_by(&self, thread: ThreadId) {
+        let mut state = self.lock();
+        if let Some(at) = state.holding.iter().position(|holder| *holder == thread) {
+            state.holding.swap_remove(at);
+        }
+        drop(state);
+        self.turn_ended.notify_all();
+    }
+
+    /// Run turns until `ready` holds, or nothing is runnable and no other thread runs a turn or holds a raw run that could
+    /// make it so.
     pub(crate) fn drain_until(&self, ready: impl Fn() -> bool) -> Drained {
         let me = std::thread::current().id();
         let mut state = self.lock();
@@ -83,7 +101,7 @@ impl HereQueue {
                 self.turn_ended.notify_all();
                 continue;
             }
-            if state.running.iter().all(|thread| *thread == me) {
+            if state.running.iter().chain(&state.holding).all(|thread| *thread == me) {
                 return Drained::Idle;
             }
             state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());

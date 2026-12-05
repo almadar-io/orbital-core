@@ -520,31 +520,28 @@ fn parked_on_keyed_call(
 
 const NOT_YET: std::time::Duration = std::time::Duration::from_millis(250);
 
-// EXEC-CONC-0/1 (owner 2026-12-02): a dispatch parked on an unkeyed host ask holds only its own process, never the
-// kernel: another dispatch runs to its end meanwhile, and the parked one goes on after it.
+// EXEC-CONC-1, EXEC-CONC-3 (amended 2026-12-05): a dispatch parked on an unkeyed host ask holds its own process, never the
+// thread that would send to it: a dispatch another thread sends that process waits in its mailbox, neither refused nor a
+// self-wait, and runs once the parked one has ended.
 #[test]
-#[ignore = "G-ORBITAL-CORE-328: P-058 W19b-2 acceptance, a raw continuation a test thread holds is a parked ask"]
-fn a_dispatch_parked_on_an_unkeyed_ask_holds_only_itself_so_another_dispatch_runs_meanwhile() {
+fn a_dispatch_another_thread_sends_a_process_parked_on_an_unkeyed_ask_waits_behind_it_and_then_runs() {
     use orbital_core_runtime::resumable::IoAnswer;
     let (kernel, store) = held_kernel();
     let first = parked(&kernel, "ASK");
     let (tx, rx) = std::sync::mpsc::channel();
     let second = std::thread::spawn({
         let kernel = kernel.clone();
-        move || tx.send(added(&kernel.program_turn().dispatch("Counter", None, "BUMP", Value::Null).unwrap())).unwrap()
+        move || tx.send(kernel.program_turn().dispatch("Counter", None, "BUMP", Value::Null).map(|o| added(&o)).map_err(|e| format!("{e:?}"))).unwrap()
     });
-    assert_eq!(
-        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second dispatch waited on the kernel while the first was parked"),
-        vec![serde_json::json!(1.0)]
-    );
+    assert!(rx.recv_timeout(NOT_YET).is_err(), "the second dispatch ran while its process was parked");
+    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second dispatch never ran once the first ended"), Ok(vec![serde_json::json!(2.0)]));
     second.join().unwrap();
-    assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(2.0)]);
 }
 
 // A dispatch started while a blocking host answers a parked dispatch's ask on the thread that drives it (an unkeyed
 // `program/dispatch`) is a dispatch of its own: the parked one holds nothing it needs.
 #[test]
-#[ignore = "G-ORBITAL-CORE-328: P-058 W19b-2 acceptance, a raw continuation a test thread holds is a parked ask"]
 fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_dispatch_of_its_own() {
     use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoAnswer, IoRequest};
     let (kernel, store) = held_kernel();
@@ -572,7 +569,6 @@ fn a_dispatch_started_while_answering_a_parked_dispatchs_ask_in_place_runs_as_a_
 }
 
 #[test]
-#[ignore = "G-ORBITAL-CORE-328: P-058 W19b-2 acceptance, a raw continuation a test thread holds is a parked ask"]
 fn control_a_call_on_the_thread_that_parked_a_dispatch_runs_as_its_own_dispatch() {
     use orbital_core_runtime::resumable::IoAnswer;
     let (kernel, store) = held_kernel();
@@ -783,18 +779,17 @@ fn a_keyed_program_dispatch_runs_after_the_asking_dispatch_commits_and_its_compl
     assert_eq!(hits, 1.0, "the input ran once");
 }
 
-// EXEC-CALL-1: the unkeyed ask's host answers it from the thread that waits on the asker, and the input it dispatches is a
-// message to the asker's own process, which waits for that very answer: the host's wait would be its own answer's wait, so
-// the send is refused with a named end and GO ends, never hangs.
+// EXEC-CONC-3 (amended 2026-12-05): the unkeyed ask's host answers it from the thread that holds the asker, and the input it
+// dispatches to the asker's own process is admitted beside the parked asker, as a call: it runs, the answer comes back, and
+// GO ends on its success route, never hangs.
 #[test]
-fn an_unkeyed_program_dispatch_answered_for_its_parked_asker_is_refused_not_waited_on() {
+fn an_unkeyed_program_dispatch_answered_for_its_parked_asker_runs_beside_it() {
     let asking = asking_kernel(false);
     let ran = go(&asking);
     assert!(!ran.is_empty(), "GO did not end: {ran:?}");
     let (state, entity, hits) = tally(&asking.kernel);
-    assert_eq!(state, "failed", "the refused input answers the asker's failure route: {entity}");
-    assert!(entity["got"].as_str().unwrap_or_default().contains("waits on the host's answer"), "the refusal names why: {entity}");
-    assert!(hits.is_null(), "the input never ran, so its process was never started and holds no record: {hits}");
+    assert_eq!(state, "done", "the input's answer reaches the asker's success route: {entity}");
+    assert_eq!(hits, serde_json::json!(1.0), "the input ran once: {entity}");
 }
 
 // A keyed substrate stream (EXEC-QUEUE-13): each item the host's source yields arrives as the call's `onMessage` event, in
