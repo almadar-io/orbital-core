@@ -3646,3 +3646,36 @@ fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {
     assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")]);
     assert_eq!(seeds_mounted(&outs), ["ListTrait"]);
 }
+
+/// While the host restores a stored sign-in, a page that declares no access waits too, so it never mounts as anonymous
+/// and again as the viewer; control: a page declared `access: public` opens at once.
+#[test]
+fn a_ported_page_with_no_access_waits_while_the_host_restores_and_control_a_public_page_does_not() {
+    use crate::kernel::page_circuit::HostCredential;
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "DetailTrait" }] }));
+    let restoring = || {
+        let port = ClientPort::new(from_json_value(&program).unwrap(), "restore-test").unwrap();
+        port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+        port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+        port.run(0);
+        taken(&port);
+        port
+    };
+    let port = restoring();
+    port.post(navigate("/notes"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("ListPage".to_string()), "pending")]);
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("ListPage".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"]);
+    let port = restoring();
+    port.post(navigate("/open"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Open".to_string()), "admitted")]);
+}

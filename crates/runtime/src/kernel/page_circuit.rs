@@ -284,15 +284,21 @@ impl crate::kernel::Turn<'_> {
 
     fn page_access(&self, page: &RoutePage, route: Option<&str>) -> PageAccessVerdict {
         let viewer = self.session_identity().map(|subject| subject.to_string());
-        if page.access != Some(PageAccess::Authenticated) || viewer.is_some() {
+        if page.access == Some(PageAccess::Public) || viewer.is_some() {
             return PageAccessVerdict::Admitted { viewer };
         }
+        let gated = page.access == Some(PageAccess::Authenticated);
         if self.effect_executor.environment().is_client() {
+            // A stored sign-in still restoring holds every page that is not public, so none mounts as anonymous first.
             match *self.settings.host_credential.read() {
+                Some(HostCredential::Restoring) => return PageAccessVerdict::Pending,
                 Some(HostCredential::Held) => return PageAccessVerdict::Admitted { viewer: None },
-                Some(HostCredential::Absent) => {}
-                Some(HostCredential::Restoring) | None => return PageAccessVerdict::Pending,
+                None if gated => return PageAccessVerdict::Pending,
+                Some(HostCredential::Absent) | None => {}
             }
+        }
+        if !gated {
+            return PageAccessVerdict::Admitted { viewer };
         }
         let sign_in = self.program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
         PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }
