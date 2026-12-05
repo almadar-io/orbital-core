@@ -1556,32 +1556,27 @@ impl KernelCompletionSink {
         let turn = kernel.requester_turn(&requester);
         let _context = turn.enter_context(&requester.context);
         let scope = self.scope(requester.clone());
-        // Run as its owner's mailbox message, the route is driven on that owner's turns and parks on the calls it waits on
-        // (P-058 L3); anywhere else (outside a parking turn) each run is driven whole here.
-        if kernel.parks_here() {
-            if let Some(refused) = kernel.refused_route(site, key, &event) {
-                (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));
-                return;
-            }
-            let Some(runner) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
-            let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = runner;
-            let route = turn.begin_route(site, event, payload, failed);
-            let end = crate::kernel::process_drive::RouteReply {
-                site: site.clone(),
-                key: key.to_string(),
-                route,
-                context: Arc::clone(&requester.context),
-                client_id: requester.client_id.clone(),
-                frame: requester.store_frame.clone(),
-                _ticket,
-                _work,
-            };
-            let scope = Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) });
-            return kernel.drive_route(&runner, scope, end);
+        // A completion is its owner's mailbox message (P-058 L3): the route is driven on that owner's turns and parks on the
+        // calls it waits on.
+        if let Some(refused) = kernel.refused_route(site, key, &event) {
+            (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));
+            return;
         }
-        let answer = |request: &IoRequest| scope.answer(&*self.answer, request);
-        let delivered = turn.dispatch_route(site, key, event, payload, failed, &answer);
-        (self.done)(site, &delivered.event, &delivered.payload, requester.client_id.as_deref(), delivered.result);
+        let Some(runner) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = runner;
+        let route = turn.begin_route(site, event, payload, failed);
+        let end = crate::kernel::process_drive::RouteReply {
+            site: site.clone(),
+            key: key.to_string(),
+            route,
+            context: Arc::clone(&requester.context),
+            client_id: requester.client_id.clone(),
+            frame: requester.store_frame.clone(),
+            _ticket,
+            _work,
+        };
+        let scope = Box::new(SinkScope { scope, answer: Arc::clone(&self.answer) });
+        kernel.drive_route(&runner, scope, end);
     }
 }
 
