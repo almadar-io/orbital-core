@@ -1046,12 +1046,12 @@ mod session_end_tests {
         SessionKey::viewer(session).expect("an ordinary viewer id")
     }
 
-    /// Binds a theme, a locale, a page and an identity to the session this thread is in; answers that session.
-    fn bind_viewer(kernel: &RuntimeKernel) -> SessionKey {
-        let session = kernel.turn_here().session_key().expect("a viewer session is entered");
+    /// Binds a theme, a locale, a page and an identity to the session `turn` steps in; answers that session.
+    fn bind_viewer(kernel: &RuntimeKernel, turn: &crate::kernel::Turn<'_>) -> SessionKey {
+        let session = turn.session_key().expect("a viewer session is named");
         kernel.records.set_theme(&session, Some(Arc::from("dark")));
         kernel.records.set_locale(&session, Some(Arc::from("ar")));
-        kernel.turn_here().record_session_page("Home", "/");
+        turn.record_session_page("Home", "/");
         kernel.records.set_identity(&session, super::super::identity_session::IdentityBinding::Anonymous);
         session
     }
@@ -1069,8 +1069,8 @@ mod session_end_tests {
     fn a_scratch_sessions_theme_page_and_identity_go_with_its_guard() {
         let kernel = kernel();
         let session = {
-            let _scratch = kernel.enter_scratch_session();
-            let session = bind_viewer(&kernel);
+            let scratch = kernel.enter_scratch_session();
+            let session = bind_viewer(&kernel, &kernel.host_turn(scratch.scratch_id()));
             assert_eq!(holds_viewer(&kernel, &session), [true; 4], "control: the scratch session bound them");
             session
         };
@@ -1081,8 +1081,7 @@ mod session_end_tests {
     fn control_a_named_sessions_theme_page_and_identity_outlive_its_guard() {
         let kernel = kernel();
         {
-            let _session = kernel.enter_session("ana");
-            bind_viewer(&kernel);
+            bind_viewer(&kernel, &kernel.host_turn(Some("ana")));
         }
         assert_eq!(holds_viewer(&kernel, &key("ana")), [true; 4]);
     }
@@ -1091,8 +1090,7 @@ mod session_end_tests {
     fn a_freed_sessions_theme_page_and_identity_go_with_it() {
         let kernel = kernel();
         {
-            let _session = kernel.enter_session("ana");
-            bind_viewer(&kernel);
+            bind_viewer(&kernel, &kernel.host_turn(Some("ana")));
         }
         kernel.free_session("ana");
         assert_eq!(holds_viewer(&kernel, &key("ana")), [false; 4]);

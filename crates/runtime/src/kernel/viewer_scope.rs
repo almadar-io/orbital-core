@@ -421,6 +421,7 @@ impl Drop for FrameGuard {
 }
 
 /// A step's role as the program's, held until it drops (see [`RuntimeKernel::enter_program_step`]).
+#[cfg(test)]
 pub(crate) type ProgramStepGuard = FrameGuard;
 
 /// What a host entered on this thread: a session, or a frame that changes who the thread steps for. A scratch session's
@@ -469,12 +470,6 @@ impl RuntimeKernel {
             identity.fixed_locale(session, || self.live_locale(session));
             identity.fixed_theme(session, || self.live_theme(session));
         }
-    }
-
-    /// The turn of the work this thread steps, read from the thread's installed frames. Migration only (P-058 step 11,
-    /// W1 and W2): deleted with the thread table.
-    pub fn turn_here(&self) -> Turn<'_> {
-        Turn::of_thread(self)
     }
 
     /// The context this thread steps in: the innermost one installed on it, else a bare one holding the session a host
@@ -586,6 +581,7 @@ impl RuntimeKernel {
 
     /// Step as the program (`true`) or not (`false`) from this thread until the guard drops, whatever the step it
     /// runs inside was.
+    #[cfg(test)]
     pub(crate) fn enter_program_step(&self, program_step: bool) -> ProgramStepGuard {
         self.enter_changed(false, |context| context.program_step = program_step)
     }
@@ -598,6 +594,7 @@ impl RuntimeKernel {
     }
 
     /// Step as a tick's run from this thread until the guard drops.
+    #[cfg(test)]
     pub(crate) fn enter_tick_step(&self) -> ProgramStepGuard {
         self.enter_changed(true, |_| {})
     }
@@ -651,20 +648,16 @@ impl RuntimeKernel {
         self.step.unit.innermost().and_then(|context| context.asker.clone())
     }
 
-    /// Who asked for the program-session step this thread runs until the guard drops: `Some` for a delivery a viewer's
-    /// dispatch made to a program-wide trait, `None` for work no viewer asked for (a store driver's run, a tick).
-    pub(crate) fn enter_asker(&self, asker: Option<Arc<str>>) -> FrameGuard {
-        self.enter_changed(false, |context| context.asker = asker)
-    }
-
     /// Step work that belongs to no viewer from this thread until the guard drops: a store driver's run (EXEC-STORE-4) or
     /// a program-session tick (EXEC-IDENTITY-1); its `@user` is the anonymous viewer.
+    #[cfg(test)]
     pub(super) fn enter_store_seam(&self) -> FrameGuard {
         self.enter_changed(false, |context| context.seam = true)
     }
 
     /// Step as `identity` from this thread until the guard drops: a run being driven, or a completion of an ask that
     /// run made, which starts its own run as it.
+    #[cfg(test)]
     pub(crate) fn enter_run_identity(&self, identity: Arc<super::identity_session::RunIdentity>) -> FrameGuard {
         self.enter_changed(false, |context| context.identity = Some(identity))
     }

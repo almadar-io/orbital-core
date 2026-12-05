@@ -27,15 +27,13 @@ struct Frame {
 /// The kernel as one piece of work sees it: every kernel method, and the context that work steps in.
 pub struct Turn<'k> {
     kernel: &'k RuntimeKernel,
-    /// The context the turn was born in; `None` only on a bridged turn.
-    first: Option<Frame>,
+    /// The context the turn was born in.
+    first: Frame,
     /// The contexts the work entered since, innermost last.
     frames: RefCell<Nested>,
     /// Migration only (P-058 step 11): this turn's first context on the thread's frames, for code not yet stepping by its
     /// turn.
     _root: Option<ThreadEntry>,
-    /// Migration only (P-058 step 11): built by a caller that holds no turn yet, so it reads what its thread installed.
-    bridged: bool,
     /// The process this turn acts as, entered on its thread while the turn lives (P-058 W16); declared last so the
     /// context entered under it is let go first.
     _acting: Option<crate::kernel::run_scratch::Acting>,
@@ -70,15 +68,14 @@ enum ThreadEntry {
 
 /// A unit entered on a turn until it drops.
 pub(crate) struct TurnUnit<'t> {
-    frames: Option<(&'t RefCell<Nested>, usize)>,
+    frames: &'t RefCell<Nested>,
+    depth: usize,
     _thread: UnitGuard<'t>,
 }
 
 impl Drop for TurnUnit<'_> {
     fn drop(&mut self) {
-        if let Some((frames, depth)) = self.frames {
-            frames.borrow_mut().truncate(depth);
-        }
+        self.frames.borrow_mut().truncate(self.depth);
     }
 }
 
@@ -149,12 +146,7 @@ impl RuntimeKernel {
 
 impl<'k> Turn<'k> {
     fn born(kernel: &'k RuntimeKernel, first: Frame, root: Option<ThreadEntry>) -> Self {
-        Turn { kernel, first: Some(first), frames: RefCell::new(Nested::new()), _root: root, bridged: false, _acting: None }
-    }
-
-    /// Migration only: a turn built from what a thread's installed frames say.
-    pub(super) fn of_thread(kernel: &'k RuntimeKernel) -> Self {
-        Turn { kernel, first: None, frames: RefCell::new(Nested::new()), _root: None, bridged: true, _acting: None }
+        Turn { kernel, first, frames: RefCell::new(Nested::new()), _root: root, _acting: None }
     }
 
     /// The kernel this turn runs on.
@@ -164,9 +156,6 @@ impl<'k> Turn<'k> {
 
     /// This turn's work as it steps on `other`, a kernel of the same program: the same context, on that kernel.
     pub(crate) fn on<'o>(&self, other: &'o RuntimeKernel) -> Turn<'o> {
-        if self.bridged {
-            return other.turn_here();
-        }
         let frame = self.innermost(Frame::clone);
         if std::ptr::eq(other, self.kernel) {
             return Turn::born(other, frame, None);
@@ -179,11 +168,6 @@ impl<'k> Turn<'k> {
     /// process, so the step's frames and scratch are the process's, as a scheduler kernel's were.
     pub(crate) fn acting_as(&self, process: crate::kernel::process::ProcessId) -> Turn<'k> {
         let acting = Some(self.kernel.act_as(process));
-        if self.bridged {
-            let mut turn = self.kernel.turn_here();
-            turn._acting = acting;
-            return turn;
-        }
         let frame = self.innermost(Frame::clone);
         let root = ThreadEntry::Frame(self.kernel.push_context(Arc::clone(&frame.context), frame.tick, frame.detached));
         let mut turn = Turn::born(self.kernel, frame, Some(root));
@@ -192,12 +176,8 @@ impl<'k> Turn<'k> {
     }
 
     fn innermost<R>(&self, read: impl FnOnce(&Frame) -> R) -> R {
-        if self.bridged {
-            let kernel = self.kernel;
-            return read(&Frame { context: kernel.thread_context(), tick: kernel.step_is_tick(), detached: kernel.thread_detached() });
-        }
         let frames = self.frames.borrow();
-        read(frames.last().or(self.first.as_ref()).expect("a turn always holds a context"))
+        read(frames.last().unwrap_or(&self.first))
     }
 
     fn push(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> TurnFrame<'_> {
@@ -219,36 +199,24 @@ impl<'k> Turn<'k> {
     pub(crate) fn enter_unit(&self, context: Arc<RunContext>) -> TurnUnit<'_> {
         let detached = self.thread_detached();
         let thread = self.kernel.enter_unit(context);
-        if self.bridged {
-            return TurnUnit { frames: None, _thread: thread };
-        }
         let mut frames = self.frames.borrow_mut();
         let depth = frames.len();
         frames.push(Frame { context: Arc::clone(&thread.context), tick: false, detached });
-        TurnUnit { frames: Some((&self.frames, depth)), _thread: thread }
+        TurnUnit { frames: &self.frames, depth, _thread: thread }
     }
 
     /// The context this turn steps in now.
     pub(crate) fn thread_context(&self) -> Arc<RunContext> {
-        if self.bridged {
-            return self.kernel.thread_context();
-        }
         self.innermost(|frame| Arc::clone(&frame.context))
     }
 
     /// The session this turn steps in; `None` is the program session.
     pub fn thread_session(&self) -> Option<Arc<str>> {
-        if self.bridged {
-            return self.kernel.thread_session();
-        }
         self.innermost(|frame| frame.context.session.clone())
     }
 
     /// The viewer the program-session step this turn runs works for, when one asked for it.
     pub(crate) fn thread_asker(&self) -> Option<Arc<str>> {
-        if self.bridged {
-            return self.kernel.thread_asker();
-        }
         self.innermost(|frame| frame.context.asker.clone())
     }
 
@@ -259,49 +227,31 @@ impl<'k> Turn<'k> {
 
     /// Whether the work this turn steps is on the store seam (EXEC-STORE-4, EXEC-IDENTITY-1).
     pub(crate) fn on_seam(&self) -> bool {
-        if self.bridged {
-            return self.kernel.on_seam();
-        }
         self.innermost(|frame| frame.context.seam)
     }
 
     /// Whether the work this turn steps is detached: nobody awaits its cascade (EXEC-CONC-11).
     pub(crate) fn thread_detached(&self) -> bool {
-        if self.bridged {
-            return self.kernel.thread_detached();
-        }
         self.innermost(|frame| frame.detached)
     }
 
     /// Whether the step this turn runs is the program's own, on no viewer's behalf (EXEC-FIELD-1, EXEC-FIELD-4).
     pub(crate) fn program_step(&self) -> bool {
-        if self.bridged {
-            return self.kernel.program_step();
-        }
         self.innermost(|frame| frame.context.program_step)
     }
 
     /// Whether the step this turn runs is a tick's.
     pub(crate) fn step_is_tick(&self) -> bool {
-        if self.bridged {
-            return self.kernel.step_is_tick();
-        }
         self.innermost(|frame| frame.tick)
     }
 
     /// The identity of the run this turn drives.
     pub(crate) fn run_identity(&self) -> Option<Arc<RunIdentity>> {
-        if self.bridged {
-            return self.kernel.run_identity();
-        }
         self.innermost(|frame| frame.context.identity.clone())
     }
 
     /// The ledger of the step this turn's unit runs in.
     pub(crate) fn step_handle(&self) -> Option<StepHandle> {
-        if self.bridged {
-            return self.kernel.step_handle();
-        }
         self.innermost(|frame| frame.context.step.clone())
     }
 
@@ -312,18 +262,10 @@ impl<'k> Turn<'k> {
 
     /// What the work this turn steps writes while it runs.
     pub(crate) fn scratch(&self) -> Arc<RunScratch> {
-        if self.bridged {
-            return self.kernel.scratch();
-        }
         self.innermost(|frame| Arc::clone(&frame.context.scratch))
     }
 
     /// Step in this turn's context changed by `change` until the guard drops.
-    /// Migration only: a bridged turn enters on its thread exactly as the kernel did; it reads the thread back.
-    fn bridged_entry(&self, entry: ThreadEntry) -> TurnFrame<'_> {
-        TurnFrame { frames: &self.frames, depth: self.frames.borrow().len(), _thread: entry }
-    }
-
     fn enter_changed_as(&self, tick: bool, detached: bool, change: impl FnOnce(&mut RunContext)) -> TurnFrame<'_> {
         let mut context = self.thread_context().copied();
         change(&mut context);
@@ -336,9 +278,6 @@ impl<'k> Turn<'k> {
 
     /// Step in `context` until the guard drops.
     pub(crate) fn enter_context(&self, context: &RunContext) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Run(self.kernel.enter_context(context)));
-        }
         let detached = context.carried.get_or_init(|| Carried { detached: self.thread_detached() }).detached;
         let thread = ThreadEntry::Run(self.kernel.enter_context(context));
         self.push_entered(Arc::new(context.copied()), false, detached, thread)
@@ -346,66 +285,42 @@ impl<'k> Turn<'k> {
 
     /// Step detached work until the guard drops: its deliveries to other owners are sent, not awaited.
     pub fn enter_detached(&self) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Detached(self.kernel.enter_detached()));
-        }
         self.enter_changed_as(false, true, |_| {})
     }
 
     /// Step as the program (`true`) or not (`false`) until the guard drops.
     pub(crate) fn enter_program_step(&self, program_step: bool) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Frame(self.kernel.enter_program_step(program_step)));
-        }
         self.enter_changed(false, |context| context.program_step = program_step)
     }
 
     /// Step as a tick's run until the guard drops.
     pub(crate) fn enter_tick_step(&self) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Frame(self.kernel.enter_tick_step()));
-        }
         self.enter_changed(true, |_| {})
     }
 
     /// Step in `session` until the guard drops (EXEC-DIST-9).
     pub fn enter_session(&self, session: &str) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Session(self.kernel.enter_session(session)));
-        }
         let session: Arc<str> = Arc::from(session);
         self.enter_changed(false, |context| context.session = Some(session))
     }
 
     /// Step in the program session until the guard drops (EXEC-DIST-9).
     pub(crate) fn enter_program_session(&self) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Session(self.kernel.enter_program_session()));
-        }
         self.enter_changed(false, |context| context.session = None)
     }
 
     /// Who asked for the program-session step this turn runs, until the guard drops.
     pub(crate) fn enter_asker(&self, asker: Option<Arc<str>>) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Frame(self.kernel.enter_asker(asker)));
-        }
         self.enter_changed(false, |context| context.asker = asker)
     }
 
     /// Step work that belongs to no viewer until the guard drops (EXEC-STORE-4, EXEC-IDENTITY-1).
     pub(crate) fn enter_store_seam(&self) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Frame(self.kernel.enter_store_seam()));
-        }
         self.enter_changed(false, |context| context.seam = true)
     }
 
     /// Step as `identity` until the guard drops.
     pub(crate) fn enter_run_identity(&self, identity: Arc<RunIdentity>) -> TurnFrame<'_> {
-        if self.bridged {
-            return self.bridged_entry(ThreadEntry::Frame(self.kernel.enter_run_identity(identity)));
-        }
         self.enter_changed(false, |context| context.identity = Some(identity))
     }
 }
