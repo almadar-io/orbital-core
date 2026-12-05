@@ -4444,6 +4444,39 @@ fn time_format_locale_writes_the_date_the_viewers_language_does() {
 }
 
 #[test]
+fn time_format_locale_writes_weekdays_in_the_viewers_language() {
+    let in_locale = |code: &str, call: &str| {
+        let ctx = crate::evaluator::context::BindingContextBuilder::new().locale(Value::string(code)).build();
+        eval_with_ctx(call, &ctx)
+    };
+    assert_eq!(in_locale("sl", r#"["time/format-locale", "2026-12-05", "weekday"]"#), Value::string("sobota"));
+    assert_eq!(in_locale("en", r#"["time/format-locale", "2026-12-05", "weekday"]"#), Value::string("Saturday"));
+    assert_eq!(in_locale("sl-SI", r#"["time/format-locale", "2026-11-30", "weekday-short"]"#), Value::string("pon"));
+    assert_eq!(in_locale("en", r#"["time/format-locale", "2026-11-30", "weekday-short"]"#), Value::string("Mon"));
+    assert_eq!(
+        in_locale("sl", r#"["time/format-locale", "2026-12-16", "weekday-day-month"]"#),
+        Value::string("sreda, 16. 12.")
+    );
+    assert_eq!(
+        in_locale("en", r#"["time/format-locale", "2026-12-16", "weekday-day-month"]"#),
+        Value::string("Wednesday 16 Dec")
+    );
+    assert_eq!(
+        in_locale("sl", r#"["time/format-locale", "2026-12-06T10:00:00Z", "weekday-short-day-month"]"#),
+        Value::string("ned 6. 12.")
+    );
+    assert_eq!(
+        in_locale("en", r#"["time/format-locale", "2026-12-06", "weekday-short-day-month"]"#),
+        Value::string("Sun 6 Dec")
+    );
+}
+
+#[test]
+fn control_time_format_weekday_tokens_stay_english_without_a_locale() {
+    assert_eq!(eval(r#"["time/format", "2026-12-05", "dddd"]"#), Value::string("Saturday"));
+}
+
+#[test]
 fn edge_time_format_locale_refuses_an_unknown_locale_and_a_clock_on_a_date() {
     let err = |code: &str, call: &str| {
         let ctx = crate::evaluator::context::BindingContextBuilder::new().locale(Value::string(code)).build();

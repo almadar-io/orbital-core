@@ -518,6 +518,7 @@ impl StrictOperator for TimeFormatLocaleOp {
         let at = utc(m.ms)?;
         let (day, month, year) = (chrono::Datelike::day(&at), chrono::Datelike::month(&at), chrono::Datelike::year(&at));
         let clock = || format!("{:02}:{:02}", chrono::Timelike::hour(&at), chrono::Timelike::minute(&at));
+        let dow = chrono::Datelike::weekday(&at).num_days_from_monday() as usize;
         let refuse = |what: String| Err(OrbitalError::Eval(EvalError::InvalidArgument(what)));
         let text = match (language.as_str(), style) {
             ("en", "date") => format!("{day} {} {year}", EN_MONTH_SHORT[(month - 1) as usize]),
@@ -526,11 +527,19 @@ impl StrictOperator for TimeFormatLocaleOp {
             ("sl", "date") => format!("{day}. {month}. {year}"),
             ("sl", "day-month") => format!("{day}. {month}."),
             ("sl", "month") => format!("{} {year}", SL_MONTH_LONG[(month - 1) as usize]),
+            ("en", "weekday") => EN_WEEKDAY_LONG[dow].to_string(),
+            ("sl", "weekday") => SL_WEEKDAY_LONG[dow].to_string(),
+            ("en", "weekday-short") => EN_WEEKDAY_SHORT[dow].to_string(),
+            ("sl", "weekday-short") => SL_WEEKDAY_SHORT[dow].to_string(),
+            ("en", "weekday-day-month") => format!("{} {day} {}", EN_WEEKDAY_LONG[dow], EN_MONTH_SHORT[(month - 1) as usize]),
+            ("sl", "weekday-day-month") => format!("{}, {day}. {month}.", SL_WEEKDAY_LONG[dow]),
+            ("en", "weekday-short-day-month") => format!("{} {day} {}", EN_WEEKDAY_SHORT[dow], EN_MONTH_SHORT[(month - 1) as usize]),
+            ("sl", "weekday-short-day-month") => format!("{} {day}. {month}.", SL_WEEKDAY_SHORT[dow]),
             ("en" | "sl", "datetime") if m.shape == Shape::Date => return Err(needs_time_of_day("time/format-locale")),
             ("en", "datetime") => format!("{day} {} {year}, {}", EN_MONTH_SHORT[(month - 1) as usize], clock()),
             ("sl", "datetime") => format!("{day}. {month}. {year}, {}", clock()),
             ("en" | "sl", other) => {
-                return refuse(format!("time/format-locale style is date, day-month, datetime or month, got {other:?}"))
+                return refuse(format!("time/format-locale style is date, day-month, datetime, month, weekday, weekday-short, weekday-day-month or weekday-short-day-month, got {other:?}"))
             }
             (_, _) => return refuse(format!("time/format-locale has no date table for the locale {locale:?}")),
         };
@@ -543,6 +552,10 @@ const EN_MONTH_LONG: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const SL_MONTH_LONG: [&str; 12] =
     ["januar", "februar", "marec", "april", "maj", "junij", "julij", "avgust", "september", "oktober", "november", "december"];
+const EN_WEEKDAY_LONG: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const EN_WEEKDAY_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const SL_WEEKDAY_LONG: [&str; 7] = ["ponedeljek", "torek", "sreda", "četrtek", "petek", "sobota", "nedelja"];
+const SL_WEEKDAY_SHORT: [&str; 7] = ["pon", "tor", "sre", "čet", "pet", "sob", "ned"];
 
 pub(super) fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
