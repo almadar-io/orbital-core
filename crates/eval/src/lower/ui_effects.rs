@@ -23,23 +23,24 @@ impl NodeLowerer {
             Some(SExpression::Null) | None => None,
             Some(p) => Some(self.resolve_sexpr(p)?),
         };
-        let crumb = match args.get(2) {
-            Some(SExpression::Object(obj)) => obj
-                .get("crumb")
-                .map(|c| self.resolve_sexpr(c))
-                .transpose()?,
+        let (crumb, replace) = match args.get(2) {
+            Some(SExpression::Object(obj)) => (
+                obj.get("crumb").map(|c| self.resolve_sexpr(c)).transpose()?,
+                obj.get("replace").map(|r| self.resolve_sexpr(r)).transpose()?,
+            ),
             Some(_) => {
                 return Err(LowerError::InvalidSExpr(
-                    "navigate options (argument 3) must be an object like { crumb: <expr> }"
+                    "navigate options (argument 3) must be an object like { crumb: <expr>, replace: <expr> }"
                         .to_string(),
                 ));
             }
-            None => None,
+            None => (None, None),
         };
         Ok(OirExpr::effect(OirEffect::Navigate {
             path,
             params,
             crumb,
+            replace,
         }))
     }
 

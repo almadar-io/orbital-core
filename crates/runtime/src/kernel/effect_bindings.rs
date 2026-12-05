@@ -58,6 +58,16 @@ pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> R
                             .crumb
                             .map(|c| Ok::<_, EvalError>(Value::string(ctx.resolve_data_checked(&c)?.into_owned().to_string_value())))
                             .transpose()?,
+                        replace: o
+                            .replace
+                            .map(|r| match ctx.resolve_data_checked(&r)?.into_owned() {
+                                Value::Bool(flag) => Ok(Value::Bool(flag)),
+                                other => Err(EvalError::InvalidArgument(format!(
+                                    "navigate: replace is {}, not a boolean",
+                                    other.to_string_value()
+                                ))),
+                            })
+                            .transpose()?,
                     })
                 })
                 .transpose()?,

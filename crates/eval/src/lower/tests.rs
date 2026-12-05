@@ -518,3 +518,34 @@ fn g_cross_450_a_one_argument_minus_lowers_to_a_negation() {
     let binary = lower_sexpr(&call("-", vec![SExpression::Number(5.0), SExpression::Number(2.0)])).expect("binary minus lowers");
     assert_eq!(binary, OirExpr::sub(OirExpr::number(5.0), OirExpr::number(2.0)));
 }
+
+fn lowered_navigate(options: serde_json::Value) -> OirEffect {
+    let expr: SExpression =
+        from_json_value(&serde_json::json!(["navigate", "?open=task:t1", null, options])).unwrap();
+    match lower_sexpr(&expr).expect("lowers") {
+        OirExpr::Effect { effect } => *effect,
+        other => panic!("not an effect: {other:?}"),
+    }
+}
+
+#[test]
+fn a_navigate_replace_option_lowers_beside_its_crumb() {
+    let OirEffect::Navigate { crumb, replace, .. } =
+        lowered_navigate(serde_json::json!({ "crumb": "Task", "replace": true }))
+    else {
+        panic!("not a navigate")
+    };
+    assert_eq!(replace, Some(OirExpr::Bool { value: true }));
+    assert!(crumb.is_some());
+}
+
+#[test]
+fn control_a_navigate_without_replace_lowers_none() {
+    let OirEffect::Navigate { crumb, replace, .. } =
+        lowered_navigate(serde_json::json!({ "crumb": "Task" }))
+    else {
+        panic!("not a navigate")
+    };
+    assert!(replace.is_none());
+    assert!(crumb.is_some());
+}

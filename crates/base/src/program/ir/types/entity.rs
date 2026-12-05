@@ -23,8 +23,8 @@ pub struct OirEntity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<OirObject>,
     /// Pre-authored instances (seed data or static reference data)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instances: Vec<OirObject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<Vec<OirObject>>,
     /// Cross-references (populated during resolution)
     #[serde(default)]
     pub used_by_traits: Vec<String>,
@@ -78,7 +78,7 @@ impl OirEntity {
             persistence: OirPersistence::Persistent,
             fields: vec![],
             defaults: None,
-            instances: vec![],
+            instances: None,
             used_by_traits: vec![],
             used_by_pages: vec![],
             shared: false,

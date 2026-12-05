@@ -143,6 +143,9 @@ pub enum OirEffect {
         /// the target page's declared/derived label.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crumb: Option<OirExpr>,
+        /// `true` rewrites the address in place and keeps the mounted page (no INIT, no stack push).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace: Option<OirExpr>,
     },
 
     /// Pop the orbital-scoped navigation stack and navigate to the previous
