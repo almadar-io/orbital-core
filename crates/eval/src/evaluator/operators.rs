@@ -829,7 +829,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
                 }
                 // A namespaced head is an operator by the language's naming rule: one the installed table does not
                 // know is refused, never read as data (owner ruling 2026-10-24; data lists like it are quoted).
-                if op.contains('/')
+                if crate::lower::is_namespaced_head(op)
                     && orbital_core_base::language_data::operator_data().is_ok()
                     && !orbital_core_base::effect_types::is_known_head(op)
                 {

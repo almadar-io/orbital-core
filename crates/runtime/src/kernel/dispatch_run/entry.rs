@@ -912,11 +912,11 @@ impl crate::kernel::Turn<'_> {
                     let keys = requests
                         .iter()
                         .filter_map(|pending| match &pending.request {
-                            IoRequest::CallService { key, .. } => key.clone(),
+                            IoRequest::CallService { key: Some(key), site, .. } => Some((self.completion_receiver(site.as_ref(), None, None), key.clone())),
                             _ => None,
                         })
                         .collect();
-                    continuation.keyed = Some(Box::new(self.keyed_parks.hold(keys)));
+                    continuation.keyed = Some(Box::new(self.hold_keys(keys)));
                     drop(continuation.host_hold.take());
                 } else {
                     continuation.keyed = None;

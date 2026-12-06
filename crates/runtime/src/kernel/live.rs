@@ -107,7 +107,13 @@ pub struct LiveFrame {
 impl LiveFrame {
     /// The `program/live` frame the client receives: the item's frame with its `id`.
     pub fn value(&self) -> Value {
-        let frame = self.item.frame_value();
+        let frame = if self.item.event == LIVE_RESYNC_EVENT && self.item.dispatch.is_none() {
+            let mut fields = orbital_core_base::value::ValueMap::new();
+            fields.insert("type".to_string().into(), Value::string("resync"));
+            Value::object(fields)
+        } else {
+            self.item.frame_value()
+        };
         let Value::Object(fields) = frame else { return frame };
         let mut fields = orbital_core_base::value::ValueMap::clone(&fields);
         fields.insert("id".to_string().into(), Value::string(self.id.clone()));
@@ -139,14 +145,28 @@ impl RuntimeKernel {
             self.program_turn().end_session_by_message(client);
         }
         let session = self.open_session_stream(client);
-        let cursor = self.records.write(&key, |record| record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY))).resume(client, since));
+        let (now, window) = self.live_window_now();
+        let kept = if self.session_ended(client) { None } else { self.records.take_ended_live(client, now, window) };
+        let cursor = self.records.write(&key, |record| {
+            if record.live.is_none() {
+                record.live = kept.map(Box::new);
+            }
+            record.live.get_or_insert_with(|| Box::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY))).resume(client, since)
+        });
         Some(LiveStream { client: client.to_string(), cursor, _session: session })
+    }
+
+    /// The kernel clock and the reconnect window (ms): what an ended session's kept frames are measured against.
+    fn live_window_now(&self) -> (f64, f64) {
+        (self.clock_now(), self.config().live_reconnect_window_ms as f64)
     }
 
     /// Number `item` as the next frame of every client holding a window that it reaches: addressed to the client, and
     /// its entity's `@read` admits the identity bound to the client's session. A session whose end is asked holds none,
     /// though its record is dropped only when the end runs (EXEC-DIST-9). Answers those clients.
     pub fn live_publish(&self, item: &LiveBroadcastItem) -> Vec<String> {
+        let (now, window) = self.live_window_now();
+        self.records.sweep_ended_live(now, window);
         if let (crate::effects::LiveTarget::Origin, Some(client)) = (item.target, item.origin_client_id.as_deref()) {
             self.hold_live_window(client);
         }
@@ -199,17 +219,41 @@ pub struct LiveFrames {
     last: u64,
     sent: u64,
     frames: VecDeque<(u64, LiveBroadcastItem)>,
+    /// An unsent frame was dropped to the capacity: the next frame sent is a resync.
+    lagged: bool,
+}
+
+/// The event of the frame that tells a client that fell behind to reseed: its `program/live` value is `{ type: resync }`.
+pub const LIVE_RESYNC_EVENT: &str = "$RESYNC";
+
+fn resync_item() -> LiveBroadcastItem {
+    LiveBroadcastItem {
+        event: LIVE_RESYNC_EVENT.to_string(),
+        payload: None,
+        source: orbital_core_base::bus_event::BusEventSource::default(),
+        origin_client_id: None,
+        target: crate::effects::LiveTarget::Origin,
+        dispatch: None,
+    }
 }
 
 impl LiveFrames {
     pub fn new(boot: &str, capacity: usize) -> Self {
-        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new() }
+        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), lagged: false }
     }
 
-    /// Number `item` as the client's next frame.
+    /// Number `item` as the client's next frame. Past the capacity the oldest frame goes; one never sent marks the
+    /// client lagged, and its next frame is a resync.
     pub fn admit(&mut self, item: LiveBroadcastItem) {
         self.last += 1;
         self.frames.push_back((self.last, item));
+        while self.frames.len() > self.capacity {
+            if let Some((n, _)) = self.frames.pop_front() {
+                if n > self.sent {
+                    self.lagged = true;
+                }
+            }
+        }
     }
 
     /// The cursor of a stream `client` opens: after the frame `since` names (`<boot>-<n>`, the id of the last frame the
@@ -232,13 +276,13 @@ impl LiveFrames {
     }
 
     /// The first frame after `cursor` as `(id, item)`; sending it moves the sent mark and drops the frames sent long ago.
-    pub fn next_after(&mut self, client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
-        while self.frames.len() > self.capacity {
-            if let Some((n, _)) = self.frames.pop_front() {
-                if n > self.sent {
-                    tracing::error!(target: orbital_core_base::logging::ns::SERVER_DATA, frame = n, session = client, "session live mailbox is full: an unsent item was dropped");
-                }
-            }
+    pub fn next_after(&mut self, _client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
+        if self.lagged {
+            self.lagged = false;
+            let before_oldest = self.frames.front().map_or(self.last, |frame| frame.0 - 1);
+            let n = cursor.max(before_oldest);
+            self.sent = self.sent.max(n);
+            return Some((n, format!("{}-{n}", self.boot), resync_item()));
         }
         let at = self.frames.partition_point(|frame| frame.0 <= cursor);
         let (n, item) = self.frames.get(at).cloned()?;
@@ -252,6 +296,11 @@ impl LiveFrames {
 
     pub fn kept(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Whether a frame was numbered that no stream has sent.
+    pub fn has_unsent(&self) -> bool {
+        self.frames.back().is_some_and(|frame| frame.0 > self.sent)
     }
 }
 
@@ -445,6 +494,83 @@ mod tests {
         assert_eq!(frames.kept() as u64, SENT_KEPT);
         frames.admit(item("UNSENT"));
         assert_eq!(frames.kept() as u64, SENT_KEPT + 1);
+    }
+
+    #[test]
+    fn a_reader_5000_frames_behind_receives_one_resync_frame_then_the_kept_frames() {
+        let mut frames = LiveFrames::new("b", LIVE_FRAME_CAPACITY);
+        for n in 0..5000 {
+            frames.admit(item(&format!("E{n}")));
+        }
+        let mut cursor = 0;
+        let (n, id, first) = frames.next_after("c1", cursor).expect("a frame");
+        assert_eq!(first.event, LIVE_RESYNC_EVENT, "the resync comes before any kept frame");
+        assert_eq!(id, format!("b-{n}"));
+        cursor = n;
+        let mut events = Vec::new();
+        while let Some((n, _, kept)) = frames.next_after("c1", cursor) {
+            cursor = n;
+            events.push(kept.event);
+        }
+        assert_eq!(events.len(), LIVE_FRAME_CAPACITY, "every kept frame follows");
+        assert_eq!(events.first().map(String::as_str), Some("E904"));
+        assert_eq!(events.last().map(String::as_str), Some("E4999"));
+        assert!(!events.iter().any(|event| event == LIVE_RESYNC_EVENT), "and the resync is sent once");
+        assert!(frames.next_after("c1", cursor).is_none());
+    }
+
+    #[test]
+    fn control_a_reader_inside_the_window_receives_every_frame_and_no_resync() {
+        let mut frames = LiveFrames::new("b", 16);
+        for n in 0..16 {
+            frames.admit(item(&format!("E{n}")));
+        }
+        let mut cursor = 0;
+        let mut events = Vec::new();
+        while let Some((n, _, kept)) = frames.next_after("c1", cursor) {
+            cursor = n;
+            events.push(kept.event);
+        }
+        assert_eq!(events, (0..16).map(|n| format!("E{n}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn frames_made_while_the_stream_is_closed_survive_the_sessions_end_inside_the_reconnect_window() {
+        let records = dispatch_scope::ProcessRecords::default();
+        let mut frames = LiveFrames::new("b", 16);
+        frames.admit(item("MADE_WHILE_CLOSED"));
+        assert!(frames.has_unsent());
+        records.keep_ended_live("c1", frames, 1_000.0);
+        let mut kept = records.take_ended_live("c1", 1_000.0 + 29_999.0, 30_000.0).expect("kept inside the window");
+        let cursor = kept.resume("c1", None);
+        assert_eq!(kept.next_after("c1", cursor).map(|f| f.2.event).as_deref(), Some("MADE_WHILE_CLOSED"));
+        assert!(records.take_ended_live("c1", 1_000.0, 30_000.0).is_none(), "adopted once");
+    }
+
+    #[test]
+    fn control_frames_of_an_ended_session_are_dropped_after_the_window() {
+        let records = dispatch_scope::ProcessRecords::default();
+        let mut frames = LiveFrames::new("b", 16);
+        frames.admit(item("LATE"));
+        records.keep_ended_live("c1", frames, 1_000.0);
+        assert!(records.take_ended_live("c1", 1_000.0 + 30_001.0, 30_000.0).is_none());
+        let mut sent = LiveFrames::new("b", 16);
+        sent.admit(item("SENT"));
+        let cursor = sent.resume("c1", None);
+        sent.next_after("c1", cursor);
+        assert!(!sent.has_unsent(), "a session whose frames were all sent keeps none");
+    }
+
+    #[test]
+    fn a_resync_frame_value_is_a_resync_typed_frame_with_its_id() {
+        let mut frames = LiveFrames::new("b", 2);
+        for n in 0..3 {
+            frames.admit(item(&format!("E{n}")));
+        }
+        let (_, id, resync) = frames.next_after("c1", 0).expect("the resync");
+        let Value::Object(fields) = (LiveFrame { id: id.clone(), item: resync }).value() else { panic!("an object frame") };
+        assert_eq!(fields.get("type").and_then(Value::as_str), Some("resync"));
+        assert_eq!(fields.get("id").and_then(Value::as_str), Some(id.as_str()));
     }
 
     #[test]

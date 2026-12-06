@@ -1,7 +1,6 @@
 //! The one pump that runs every keyed substrate stream (EXEC-QUEUE-13): a stream is polled on a worker
 //! ([`super::workers::Workers`]) when its source may have an item, never on a thread of its own. A source that answers
-//! `Idle` is asked again after [`POLL_AGAIN`]; one that answers `Waiting` only when its producer calls [`wake_streams`]
-//! (or after [`WAIT_AT_MOST`]). A stream has at most one poll in flight and at most one item its reader has not taken
+//! `Waiting` is asked again only when its producer calls [`wake_streams`] (or after [`WAIT_AT_MOST`]). A stream has at most one poll in flight and at most one item its reader has not taken
 //! (Erlang's `{active, once}`, G-ORBITAL-CORE-312): a poll hands on one item and the stream is asked again only once its
 //! reader has run it, so items keep their order and a slow reader holds back only its own stream, never fills a mailbox.
 
@@ -15,7 +14,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) type StreamSource = Box<dyn FnMut() -> StreamPoll + Send + 'static>;
 
-const POLL_AGAIN: Duration = Duration::from_millis(16);
 const WAIT_AT_MOST: Duration = Duration::from_secs(5);
 
 struct Stream {
@@ -225,7 +223,6 @@ impl PollJob {
                 let taken = Taken::new(move || pump.taken(id));
                 self.completions.message(&self.key, self.lease, &self.site, item, taken).then_some(Duration::ZERO)
             }
-            StreamPoll::Idle => Some(POLL_AGAIN),
             StreamPoll::Waiting => Some(WAIT_AT_MOST),
             StreamPoll::Ended => {
                 self.completions.end_stream(&self.key, self.lease, &self.site);
@@ -353,6 +350,36 @@ mod tests {
         stream(&pump, &completions, "flowing", always_more());
         let got: Vec<Value> = (0..5).map(|_| rx.recv_timeout(Duration::from_secs(5)).map(|(_, v)| v).expect("an item")).collect();
         assert_eq!(got, (1..=5).map(|n| Value::Number(f64::from(n))).collect::<Vec<_>>());
+    }
+
+    fn counting(polls: &Arc<std::sync::atomic::AtomicUsize>) -> StreamSource {
+        let polls = Arc::clone(polls);
+        Box::new(move || {
+            polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            StreamPoll::Waiting
+        })
+    }
+
+    #[test]
+    fn a_source_with_nothing_yet_is_not_asked_again_until_it_is_woken() {
+        let pump = StreamPump::start("stream-pump-test-waiting".to_string());
+        let (completions, _rx) = collecting();
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        stream(&pump, &completions, "quiet", counting(&polls));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn control_a_woken_source_is_asked_again_at_once() {
+        let pump = StreamPump::start("stream-pump-test-woken".to_string());
+        let (completions, _rx) = collecting();
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        stream(&pump, &completions, "quiet", counting(&polls));
+        std::thread::sleep(Duration::from_millis(100));
+        pump.wake_all();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

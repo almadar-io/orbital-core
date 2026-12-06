@@ -222,7 +222,8 @@ impl SessionLives {
         });
         contain_end_step(session, "view record", || self.views.drop_process(&key));
         contain_end_step(session, "renders", || self.tables.renders.write().drop_process(&key));
-        let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key)).unwrap_or_default();
+        let now = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
+        let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key, now)).unwrap_or_default();
         contain_end_step(session, "mounts", || self.mounts.write().release(&key));
         if let Some(rows) = self.rows.get() {
             contain_end_step(session, "entity rows", || rows.delete_unheld(&self.tables.records, &dropped.rows));

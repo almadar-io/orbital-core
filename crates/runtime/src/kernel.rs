@@ -538,7 +538,7 @@ pub struct RuntimeKernel {
     gpu: Arc<gpu_call::GpuState>,
     /// What every step's pure `kernel/*` reads share (EXEC-METAL-5/6); a turn pairs it with its own scratch.
     introspect: Arc<kernel_introspect::KernelState>,
-    /// Keys of the keyed calls whose asking dispatch is parked (EXEC-CONC-0/1).
+    /// The completions no process could take, counted (the open keys are in the processes' records).
     pub(crate) keyed_parks: Arc<keyed_parks::KeyedParks>,
     /// The armed rows of the deadline ticks (EXEC-TICK-9).
     deadlines: Arc<deadlines::Deadlines>,
@@ -737,12 +737,6 @@ impl RuntimeKernel {
             kernel.owners = owners::OwnerPool::new(own.clone());
             kernel
         });
-        let woken = Arc::downgrade(&kernel.owners);
-        kernel.keyed_parks.on_settled(Box::new(move || {
-            if let Some(pool) = woken.upgrade() {
-                pool.wake();
-            }
-        }));
         kernel.serve_here();
         kernel
     }

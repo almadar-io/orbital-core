@@ -1611,7 +1611,7 @@ impl OwnerPool {
     }
 
     /// Start a drain of `id`'s mailbox when it is idle and holds messages.
-    fn wake_process(self: &Arc<Self>, id: &ProcessId) {
+    pub(crate) fn wake_process(self: &Arc<Self>, id: &ProcessId) {
         let start = {
             let mut procs = self.procs.lock();
             procs.map.get_mut(id).filter(|proc| proc.wakeable()).map(|proc| {
@@ -1848,7 +1848,7 @@ impl OwnerPool {
             (OwnerMessage::Completion(_), _) if id.is_frame() => true,
             (OwnerMessage::Completion(completion), Some(runner)) => {
                 met_completion = true;
-                !runner.completion_waits(&completion.key, &session_waits)
+                !(self.program.upgrade().is_some_and(|program| program.keyed_open_anywhere(&completion.key)) || runner.completion_waits(&completion.key, &session_waits))
             }
             (OwnerMessage::Tick { session: Some(_), .. }, _) => !hold,
             // An end waits while a dispatch of the session is parked: it never blocks the worker that must run that
@@ -3144,7 +3144,9 @@ impl crate::kernel::Turn<'_> {
         // names, which is its identity (EXEC-IDENTITY-1).
         (self.on_seam() && self.inside_unit())
             || pool.inside_unit_of(self, pool.place_of(to))
-            || current_turn().is_some_and(|turn| turn.pool == Arc::as_ptr(pool) as usize && turn.process.as_ref() == Some(to))
+            // A host-run message is a host's raw start that waited in the mailbox: what it posts is sent behind it, as a raw
+            // start's is (EXEC-CONC-2).
+            || (!HostRunMessage::running() && current_turn().is_some_and(|turn| turn.pool == Arc::as_ptr(pool) as usize && turn.process.as_ref() == Some(to)))
     }
 
     /// This thread, when it answers an ask of a turn parked on this pool (P-058 W19b): what it posts is sent, never run

@@ -58,6 +58,10 @@ pub struct KernelConfig {
     /// open on it: `program/open { serve: true }`, a guest served on owner kernels under a recorded schedule (P-058
     /// parity, owner 2026-12-01: "a test-only host", never used to serve). `false` (the default) refuses them.
     pub test_hosts: bool,
+
+    /// How long (ms) the frames an ended session had not yet sent are kept for a stream it reopens after it mounts again
+    /// (EXEC-DIST-9, G-ORBITAL-CORE-291); past it they are dropped and the client reseeds.
+    pub live_reconnect_window_ms: u64,
 }
 
 /// What registration does with a program's check at load (EXEC-LOAD-3, `kernel/load_check.rs`).
@@ -104,6 +108,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("step_budget", &self.step_budget)
             .field("load_check", &self.load_check)
             .field("test_hosts", &self.test_hosts)
+            .field("live_reconnect_window_ms", &self.live_reconnect_window_ms)
             .finish()
     }
 }
@@ -124,6 +129,7 @@ impl Default for KernelConfig {
             step_budget: COMMAND_LINE_STEP_BUDGET,
             load_check: LoadCheck::default(),
             test_hosts: false,
+            live_reconnect_window_ms: 30_000,
         }
     }
 }

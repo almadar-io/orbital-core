@@ -755,3 +755,49 @@ fn sub_node_renders_any_scalar() {
     assert_eq!(sub(&SExpr, &Node), None);
     assert_eq!(sub(&Node, &String), None);
 }
+
+fn declared_field(json: serde_json::Value) -> crate::schema::types::FieldDefinition {
+    serde_json::from_value(json).expect("a field declaration")
+}
+
+#[test]
+fn two_enum_fields_with_different_value_domains_disagree_and_both_are_named() {
+    let employment = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["active", "inactive"] }));
+    let presence = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["online", "away", "offline"] }));
+    let (first, second) = super::field_declarations_disagree(&employment, &presence).expect("the domains differ");
+    assert_eq!(first, "enum (active | inactive)");
+    assert_eq!(second, "enum (away | offline | online)");
+}
+
+#[test]
+fn a_string_field_and_an_enum_field_under_one_name_disagree() {
+    let text = declared_field(serde_json::json!({ "name": "status", "type": "string" }));
+    let domain = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["a", "b"] }));
+    assert!(super::field_declarations_disagree(&text, &domain).is_some());
+}
+
+#[test]
+fn control_the_same_enum_domain_in_another_order_and_another_requiredness_agrees() {
+    let first = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["active", "inactive"], "required": true }));
+    let second = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["inactive", "active"], "nullable": true }));
+    assert_eq!(super::field_declarations_disagree(&first, &second), None);
+    let number = declared_field(serde_json::json!({ "name": "n", "type": "number" }));
+    assert_eq!(super::field_declarations_disagree(&number, &number), None);
+}
+
+#[test]
+fn array_fields_with_different_item_types_disagree() {
+    let numbers = declared_field(serde_json::json!({ "name": "xs", "type": "array", "items": { "type": "number" } }));
+    let texts = declared_field(serde_json::json!({ "name": "xs", "type": "array", "items": { "type": "string" } }));
+    assert!(super::field_declarations_disagree(&numbers, &texts).is_some());
+    assert_eq!(super::field_declarations_disagree(&numbers, &numbers), None, "control: same items");
+}
+
+#[test]
+fn a_relation_field_and_a_string_field_under_one_name_agree() {
+    let relation = declared_field(serde_json::json!({ "name": "authorId", "type": "relation" }));
+    let text = declared_field(serde_json::json!({ "name": "authorId", "type": "string" }));
+    assert_eq!(super::field_declarations_disagree(&relation, &text), None);
+    let number = declared_field(serde_json::json!({ "name": "authorId", "type": "number" }));
+    assert!(super::field_declarations_disagree(&relation, &number).is_some(), "control: a relation is not a number");
+}

@@ -868,7 +868,7 @@ mod agent_ports {
         assert_eq!(state, "done", "{got}");
         assert_eq!(
             got["value"],
-            json!({ "success": true, "transitioned": false })
+            json!({ "success": true, "transitioned": false, "failure": "no transition" })
         );
         assert_eq!(
             host.asked.lock().clone(),

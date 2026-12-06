@@ -290,14 +290,37 @@ pub const FETCH_FAILURE_SHAPE: &[ShapeField] = &[required_field("error", "string
 pub const KEYED_FETCH_FAILURE_SHAPE: &[ShapeField] =
     &[required_field("error", "string"), omittable_field("code", "string"), field("key", "string")];
 
+/// One typed issue of a failure's `errors`, whatever made it: the kernel's own refusals (`{ kind, message }`, a closed
+/// session `{ code, status, trait, event }`, a refused key `{ code, trait, event }`), a payload misfit
+/// (`{ path, reason, expected, received }`), a validator finding (`{ code, message, path, suggestion, line, column }`)
+/// and a host's coded refusal. Every
+/// member is optional because no one member is on every producer.
+pub const FAILURE_ISSUE_SHAPE: &[ShapeField] = &[
+    omittable_field("code", "string"),
+    omittable_field("column", "number"),
+    omittable_field("event", "string"),
+    omittable_field("expected", "string"),
+    omittable_field("kind", "string"),
+    omittable_field("line", "number"),
+    omittable_field("message", "string"),
+    omittable_field("path", "string"),
+    omittable_field("reason", "string"),
+    omittable_field("received", "string"),
+    omittable_field("status", "number"),
+    omittable_field("suggestion", "string"),
+    omittable_field("trait", "string"),
+];
+
+const ISSUES_FIELD: ShapeField = ShapeField { fields: FAILURE_ISSUE_SHAPE, ..omittable_field("errors", "array") };
+
 /// An agent-port or program-host failure, keyed or not: the message, its typed issues when it has any, and the first
 /// issue's `kind` (`crashed` when the host's work for the call panicked, EXEC-CONC-3).
 pub const SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), omittable_field("errors", "array"), omittable_field("kind", "string")];
+    &[required_field("error", "string"), ISSUES_FIELD, omittable_field("kind", "string")];
 
 /// A keyed agent-port or program op's failure: the substrate failure with the call's `key` beside it.
 pub const KEYED_SUBSTRATE_FAILURE_SHAPE: &[ShapeField] =
-    &[required_field("error", "string"), omittable_field("errors", "array"), omittable_field("kind", "string"), field("key", "string")];
+    &[required_field("error", "string"), ISSUES_FIELD, omittable_field("kind", "string"), field("key", "string")];
 
 /// A `persist batch` failure: the persist failure (message and the failing operation's store code, absent for a cause
 /// that has none), the failing operation's position in the batch (absent when no single operation is at fault, such
@@ -509,10 +532,43 @@ pub fn success_payload(operator: &str, variant: CallVariant) -> ProducedPayload 
     }
 }
 
-/// What `operator` emits on `emit.failure`. `keyed` = the call site carries a
-/// `key`: only a keyed `call-service` failure has a known shape (`{ error, key }`);
-/// an unkeyed one stays opaque.
+/// The failure answer the operator table names for `operator` (`effect.failure`), if it names one.
+fn declared_failure(operator: &str) -> Option<&'static str> {
+    crate::language::registry::try_get_operator(operator)?.effect.as_ref()?.failure.as_deref()
+}
+
+/// The failure answer a table name stands for. `None` for a name this contract does not know.
+pub fn failure_shape_named(name: &str, variant: CallVariant, keyed: bool) -> Option<ProducedPayload> {
+    let shape = match name {
+        "os" => OS_FAILURE_SHAPE,
+        "tab" => TAB_FAILURE_SHAPE,
+        "model" => MODEL_FAILURE_SHAPE,
+        "host" => HOST_FAILURE_SHAPE,
+        "host-keyed" if keyed => KEYED_CALL_FAILURE_SHAPE,
+        "host-keyed" => HOST_FAILURE_SHAPE,
+        "identity" => IDENTITY_FAILURE_SHAPE,
+        "kind" => KIND_FAILURE_SHAPE,
+        "credential-admin" => CREDENTIAL_ADMIN_FAILURE_SHAPE,
+        "persist" => match variant {
+            CallVariant::PersistAction("batch") => PERSIST_BATCH_FAILURE_SHAPE,
+            _ => PERSIST_FAILURE_SHAPE,
+        },
+        "fetch" if keyed => KEYED_FETCH_FAILURE_SHAPE,
+        "fetch" => FETCH_FAILURE_SHAPE,
+        "substrate" if keyed => KEYED_SUBSTRATE_FAILURE_SHAPE,
+        "substrate" => SUBSTRATE_FAILURE_SHAPE,
+        _ => return None,
+    };
+    Some(ProducedPayload::Shape(shape))
+}
+
+/// What `operator` emits on `emit.failure`. The operator table's `effect.failure` names the answer; an operator the
+/// table does not yet name keeps the predicates below. `keyed` = the call site carries a `key`: only a keyed
+/// `call-service` failure has a known shape (`{ error, key }`); an unkeyed one stays opaque.
 pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> ProducedPayload {
+    if let Some(declared) = declared_failure(operator) {
+        return failure_shape_named(declared, variant, keyed).unwrap_or(ProducedPayload::Opaque);
+    }
     if OsOp::from_name(operator).is_some() {
         return ProducedPayload::Shape(OS_FAILURE_SHAPE);
     }
@@ -536,7 +592,7 @@ pub fn failure_payload(operator: &str, variant: CallVariant, keyed: bool) -> Pro
         "fetch" if keyed => ProducedPayload::Shape(KEYED_FETCH_FAILURE_SHAPE),
         "fetch" => ProducedPayload::Shape(FETCH_FAILURE_SHAPE),
         _ if crate::agent_ports::is_agent_port_operator(operator)
-            || crate::language::registry::is_program_host_effect(operator) =>
+            || crate::ir::is_substrate_operator(operator) =>
         {
             ProducedPayload::Shape(if keyed { KEYED_SUBSTRATE_FAILURE_SHAPE } else { SUBSTRATE_FAILURE_SHAPE })
         }
@@ -897,6 +953,24 @@ mod tests {
             assert!(undeclared_reads(&["error", "errors"], &failure, &[]).is_empty());
             assert_eq!(undeclared_reads(&["message"], &failure, &[]), vec!["message"]);
         }
+    }
+
+    #[test]
+    fn every_failure_the_operator_table_names_is_a_shape_this_contract_knows() {
+        for (name, operator) in crate::language::registry::operators().iter() {
+            let Some(declared) = operator.effect.as_ref().and_then(|e| e.failure.as_deref()) else { continue };
+            assert!(failure_shape_named(declared, CallVariant::Plain, false).is_some(), "{name} names `{declared}`");
+        }
+    }
+
+    #[test]
+    fn a_substrate_op_failure_carries_the_substrate_shape_and_its_issues_are_one_closed_record() {
+        let failure = failure_payload("audio/clock", CallVariant::Plain, false);
+        assert_eq!(failure, ProducedPayload::Shape(SUBSTRATE_FAILURE_SHAPE));
+        let ProducedPayload::Shape(shape) = failure else { unreachable!() };
+        let issues = shape.iter().find(|f| f.name == "errors").map(|f| f.fields.iter().map(|m| m.name).collect::<Vec<_>>());
+        assert_eq!(issues, Some(vec!["code", "column", "event", "expected", "kind", "line", "message", "path", "reason", "received", "status", "suggestion", "trait"]));
+        assert_eq!(failure_payload("kernel/commit", CallVariant::Plain, false), ProducedPayload::Shape(OS_FAILURE_SHAPE), "control: an os op keeps its own failure");
     }
 
     #[test]

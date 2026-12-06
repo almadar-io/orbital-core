@@ -115,6 +115,9 @@ pub(super) struct ProcessState {
     pub(super) deadlines: ArmedDeadlines,
     /// Keyed asks a row's step deferred and the host has not completed, by `(trait, row)`.
     pub(super) deferred_asks: HashMap<(String, String), Vec<super::keyed_rows::DeferredAsk>>,
+    /// The keys of deferred asks whose asking dispatch is still open, each with its open holds: a completion for one waits
+    /// in this process's mailbox until the dispatch has ended (EXEC-CONC-1).
+    pub(super) keyed_open: HashMap<String, usize>,
     /// Trait frames (`(set @entity.X)` writes), keyed `(frame key, row id)`: a `[shared]` entity's frame is
     /// `$shared::<Entity>` for every trait bound to it, any other trait's is its own name (Runtime Spec Clause 2.3).
     /// `@entity` is the row with the frame over it.
@@ -163,6 +166,9 @@ type Slot = Arc<RwLock<ProcessState>>;
 #[derive(Default)]
 pub(super) struct ProcessRecords {
     records: RwLock<HashMap<ProcessKey, Slot>>,
+    /// The live frames of an ended session that were not yet sent, by client, with the kernel clock (ms) at its end: kept
+    /// for the declared reconnect window, then dropped (EXEC-DIST-9, `KernelConfig::live_reconnect_window_ms`).
+    ended_live: RwLock<HashMap<String, (super::LiveFrames, f64)>>,
     /// Bumped when something every frame reads changes (the registered entity defaults): a record not made yet reads it too.
     frame_epoch: std::sync::atomic::AtomicU64,
     /// The processes that may hold a row armed on each deadline tick: every one that does, and perhaps some emptied since
@@ -388,6 +394,24 @@ impl ProcessRecords {
     }
 
     /// Drops the record of `session`, with every table it holds, and answers it.
+    pub(super) fn keep_ended_live(&self, client: &str, frames: super::LiveFrames, ended_at: f64) {
+        self.ended_live.write().insert(client.to_string(), (frames, ended_at));
+    }
+
+    /// Drop every ended session's frames kept past `window_ms` at `now`.
+    pub(super) fn sweep_ended_live(&self, now: f64, window_ms: f64) {
+        let mut ended = self.ended_live.write();
+        if !ended.is_empty() {
+            ended.retain(|_, (_, at)| now - *at <= window_ms);
+        }
+    }
+
+    /// The frames `client`'s ended session kept, when `now` is inside the window of its end.
+    pub(super) fn take_ended_live(&self, client: &str, now: f64, window_ms: f64) -> Option<super::LiveFrames> {
+        self.sweep_ended_live(now, window_ms);
+        self.ended_live.write().remove(client).map(|(frames, _)| frames)
+    }
+
     pub(super) fn drop_session(&self, session: &SessionKey) -> Option<ProcessState> {
         self.drop_process(KeyRef::of(session))
     }
@@ -850,6 +874,7 @@ impl ProcessState {
     /// Whether the record holds no table and no instance: a keyed row's process ends with the last thing it held.
     pub(super) fn is_idle(&self) -> bool {
         self.deferred_asks.is_empty()
+            && self.keyed_open.is_empty()
             && self.postponed.is_empty()
             && self.deadlines.rows.values().all(std::collections::BTreeMap::is_empty)
             && self.deadlines.fired.is_empty()
@@ -983,7 +1008,7 @@ pub(super) struct Dropped {
 }
 
 /// Drop everything `session` owned from the instance tables; the program session owns what is never dropped.
-pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionKey) -> Dropped {
+pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionKey, now: f64) -> Dropped {
     let InstanceTables {
         records,
         renders: _,
@@ -1000,6 +1025,9 @@ pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionK
     let waiting = records
         .drop_session(session)
         .map(|record| {
+            if let Some(frames) = record.live.filter(|frames| frames.has_unsent()) {
+                records.keep_ended_live(id, *frames, now);
+            }
             for state in record.states.instances() {
                 held.insert(state.trait_name.clone());
                 if let Some(row) = state.entity_id.as_deref() {

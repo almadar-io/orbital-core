@@ -30,6 +30,12 @@ pub fn recognized_call_head(sexpr: &SExpression) -> Option<&str> {
     .then_some(op)
 }
 
+/// A namespaced head is an operator by the language's naming rule, so an array that starts with one is a call
+/// and never data; the evaluator refuses one the installed table does not know.
+pub fn is_namespaced_head(head: &str) -> bool {
+    head.contains('/')
+}
+
 pub use orbital_core_base::schema::sexpr::strip_literal_list_marker;
 
 /// A callback written as a raw body (`(array/filter xs (== @item.v 1))`, no `(fn …)`) is

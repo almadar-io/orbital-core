@@ -515,8 +515,6 @@ impl Completions {
 pub enum StreamPoll {
     /// The next item, delivered on the call's `onMessage` route.
     Item(Value),
-    /// Nothing yet; the stream polls again shortly.
-    Idle,
     /// Nothing until the source's producer calls [`super::stream_pump::wake_streams`].
     Waiting,
     /// The source is gone; the stream closes without an event.
@@ -786,12 +784,16 @@ impl DispatchScope {
         // A store driver's work is awaited by the call of the dispatch that asked it, never by this dispatch's end: its
         // completions run in the frame's mailbox, behind the pass that asked (EXEC-STORE-4).
         let frame = self.store_frame(request);
-        let mut hold = match (&frame, self.kernel.upgrade()) {
-            (None, Some(kernel)) => Some(kernel.keyed_parks.hold(vec![key.clone()])),
-            _ => None,
-        };
         // Booked before the host answers, so work the host starts for the ask is begun in the asker's lineage.
         let requester = self.requester_of_ask(key, frame.clone());
+        let mut hold = match (&frame, self.kernel.upgrade()) {
+            (None, Some(kernel)) => {
+                let viewer = requester.session_held().or_else(|| requester.asker_held());
+                let receiver = kernel.completion_receiver(site_of(request), None, viewer.as_deref());
+                Some(kernel.hold_keys(vec![(receiver, key.clone())]))
+            }
+            _ => None,
+        };
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
         let served = serving(request, &requester);
         let previous = self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
@@ -861,12 +863,17 @@ impl DispatchScope {
 
     /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
     fn store_frame(&self, request: &IoRequest) -> Option<String> {
-        let site = match request {
-            IoRequest::Os { site, .. } | IoRequest::Substrate { site, .. } | IoRequest::Guest { site, .. } | IoRequest::GuestWork { site, .. } => site.as_ref()?,
-            _ => return None,
-        };
+        let site = site_of(request)?;
         let kernel = self.kernel.upgrade()?;
         kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone())
+    }
+}
+
+/// The call site a substrate, guest or `os` ask carries.
+fn site_of(request: &IoRequest) -> Option<&CallSite> {
+    match request {
+        IoRequest::Os { site, .. } | IoRequest::Substrate { site, .. } | IoRequest::Guest { site, .. } | IoRequest::GuestWork { site, .. } => site.as_ref(),
+        _ => None,
     }
 }
 
@@ -1192,14 +1199,11 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
         self.run_kind(&site, &key, kind);
     }
 
-    /// A dispatch that deferred `key` is still open (parked or running), or a dispatch of the session that asked waits on
-    /// a call (owner 2026-11-30, Q1).
+    /// A dispatch of the session that asked waits on a call (owner 2026-11-30, Q1); a dispatch that deferred `key` and is
+    /// still open is read from its receiver's record by the mailbox itself.
     fn completion_waits(&self, key: &str, session_waits: &dyn Fn(&str) -> bool) -> bool {
         let session = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session_held());
-        if session.is_some_and(|session| session_waits(&*session)) {
-            return true;
-        }
-        self.kernel.upgrade().is_some_and(|kernel| kernel.keyed_parks.is_open(key))
+        session.is_some_and(|session| session_waits(&*session))
     }
 }
 
@@ -1215,17 +1219,10 @@ impl KernelCompletionSink {
     /// never chosen through the session that asked the store.
     fn owner_kernel(&self, site: &CallSite, key: &str) -> Option<crate::kernel::process::ProcessId> {
         let kernel = self.kernel.upgrade()?;
-        let frame = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.store_frame.clone());
-        if let Some(frame) = frame.or_else(|| kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone())) {
-            return Some(crate::kernel::process::ProcessId::Frame(frame));
-        }
-        let owner = kernel.owner_of_site(&site.trait_name, &site.entity_id);
-        if owner != crate::kernel::process::ProcessId::Program {
-            return Some(owner);
-        }
+        let requester = self.requesters.lock().get(key).map(|(requester, _, _)| Arc::clone(requester));
         // An ask a viewer's dispatch made completes in that viewer's session, as the rest of its work runs there.
-        let viewer = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session_held().or_else(|| requester.asker_held()));
-        Some(viewer.and_then(|viewer| kernel.viewer_owner(&viewer)).unwrap_or(owner))
+        let viewer = requester.as_ref().and_then(|requester| requester.session_held().or_else(|| requester.asker_held()));
+        Some(kernel.completion_receiver(Some(site), requester.as_ref().and_then(|requester| requester.store_frame.as_deref()), viewer.as_deref()))
     }
 }
 
@@ -1472,6 +1469,7 @@ impl KernelCompletionSink {
                     let lineage = requester.lineage.clone();
                     parked.push(ParkedCompletion { site: site.clone(), key: key.to_string(), event, payload, failed, requester, ticket: ticket.map(Arc::new) });
                     drop(held);
+                    super::stream_pump::wake_streams();
                     if let Some(lineage) = lineage {
                         lineage.notify();
                     }
@@ -1562,7 +1560,7 @@ mod tests {
     }
 
     fn asked(sink: &KernelCompletionSink, key: &str) -> bool {
-        !sink.kernel.upgrade().is_some_and(|kernel| kernel.keyed_parks.is_open(key))
+        !sink.kernel.upgrade().is_some_and(|kernel| kernel.keyed_open_anywhere(key))
     }
 
     fn program_dispatch_ask(key: Option<&str>) -> IoRequest {
@@ -1613,7 +1611,7 @@ mod tests {
         let scope = sink.scope(Arc::new(Requester::default()));
         let answer = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
         assert!(matches!(answer, IoAnswer::ServiceDeferred));
-        assert!(!kernel.keyed_parks.is_open("k"));
+        assert!(!kernel.keyed_open_anywhere("k"));
         assert!(asked(&sink, "k"));
     }
 
@@ -2723,11 +2721,11 @@ mod tests {
         let (sink, kernel, ran) = lone_sink();
         let open = sink.begin_dispatch();
         assert!(matches!(open.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
-        assert_eq!(kernel.keyed_parks.open_count(), 1);
+        assert_eq!(kernel.keyed_open_count(), 1);
         complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
         assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "k1 waits while its dispatch is open");
         drop(open);
-        assert_eq!(kernel.keyed_parks.open_count(), 0);
+        assert_eq!(kernel.keyed_open_count(), 0);
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("DONE"));
     }
 
@@ -2739,9 +2737,60 @@ mod tests {
         let borrowed = sink.borrowed(&caller);
         assert!(matches!(borrowed.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         drop(borrowed);
-        assert!(kernel.keyed_parks.is_open("k1"), "the caller's dispatch still holds the key");
+        assert!(kernel.keyed_open_anywhere("k1"), "the caller's dispatch still holds the key");
         drop(open);
-        assert!(!kernel.keyed_parks.is_open("k1"));
+        assert!(!kernel.keyed_open_anywhere("k1"));
+    }
+
+    #[test]
+    fn a_completion_for_a_key_waits_while_the_process_that_deferred_it_is_still_open_and_another_process_key_does_not() {
+        use crate::kernel::process::ProcessId;
+        let (sink, kernel, ran) = lone_sink();
+        let open = sink.begin_dispatch();
+        assert!(matches!(open.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        assert!(kernel.keyed_open(&ProcessId::Program, "k1"), "the key is open in the record of the process that takes its completion");
+        assert!(!kernel.keyed_open(&ProcessId::Session("ana".to_string()), "k1"), "no other process's record holds it");
+        complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
+        assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "k1 waits while its process's dispatch is open");
+        drop(open);
+        assert!(!kernel.keyed_open(&ProcessId::Program, "k1"));
+        assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("DONE"));
+    }
+
+    #[test]
+    fn a_completion_for_a_key_held_open_in_another_processs_record_waits_for_that_hold() {
+        use crate::kernel::process::ProcessId;
+        let (sink, kernel, ran) = lone_sink();
+        let hold = kernel.hold_keys(vec![(ProcessId::Session("ana".to_string()), "k1".to_string())]);
+        complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
+        assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the completion waits while any record holds its key");
+        drop(hold);
+        assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("DONE"));
+        assert!(!kernel.keyed_open(&ProcessId::Session("ana".to_string()), "k1"));
+    }
+
+    #[test]
+    fn a_session_turn_that_defers_a_key_for_a_row_site_postpones_that_rows_completion_and_not_its_own_sessions() {
+        use crate::kernel::process::ProcessId;
+        let (_sink, kernel, _ran) = lone_sink();
+        let row = ProcessId::Row("Line".to_string(), "r1".to_string());
+        let ana = ProcessId::Session("ana".to_string());
+        let hold = kernel.hold_keys(vec![(row.clone(), "k1".to_string())]);
+        assert!(kernel.keyed_open(&row, "k1"), "the row's own record holds the key");
+        assert!(!kernel.keyed_open(&ana, "k1"), "the asking session's record does not");
+        assert!(!kernel.keyed_open(&ProcessId::Program, "k1"));
+        drop(hold);
+        assert!(!kernel.keyed_open(&row, "k1"), "released with the dispatch");
+        assert_eq!(kernel.keyed_open_count(), 0);
+    }
+
+    #[test]
+    fn control_a_viewers_program_wide_ask_is_received_by_that_viewers_session() {
+        use crate::kernel::process::ProcessId;
+        let (_sink, kernel, _ran) = lone_sink();
+        let site = site(None, None);
+        assert_eq!(kernel.completion_receiver(Some(&site), None, Some("ana")), ProcessId::Session("ana".to_string()));
+        assert_eq!(kernel.completion_receiver(Some(&site), None, None), ProcessId::Program);
     }
 
     #[test]
@@ -3048,7 +3097,7 @@ mod tests {
     fn open_stream(completions: &Arc<Completions>, key: &str, polls: Vec<StreamPoll>) {
         let mut polls = polls.into_iter();
         let answer = Completions::open_substrate_stream(completions, key, &site(None, None), move || {
-            polls.next().unwrap_or(StreamPoll::Idle)
+            polls.next().unwrap_or(StreamPoll::Waiting)
         });
         assert!(matches!(answer, IoAnswer::ServiceDeferred));
     }

@@ -8,10 +8,26 @@ use super::call::{CallSlot, Wake};
 use orbital_core_base::sync::Mutex;
 use std::sync::Arc;
 
+type Done = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
+struct Waiter {
+    done: Done,
+    slot: Arc<CallSlot<()>>,
+}
+
 #[derive(Default)]
 struct Lineage {
     open: usize,
-    watchers: Vec<Wake>,
+    waiters: Vec<Waiter>,
+}
+
+impl Lineage {
+    fn take_met(&mut self) -> Vec<Arc<CallSlot<()>>> {
+        let open = self.open;
+        let (met, waiting): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut self.waiters).into_iter().partition(|waiter| (waiter.done)(open));
+        self.waiters = waiting;
+        met.into_iter().map(|waiter| waiter.slot).collect()
+    }
 }
 
 #[derive(Default)]
@@ -27,9 +43,9 @@ impl std::fmt::Debug for MountLineage {
     }
 }
 
-fn run(wakes: Vec<Wake>) {
-    for wake in wakes {
-        wake();
+fn fill_all(slots: Vec<Arc<CallSlot<()>>>) {
+    for slot in slots {
+        slot.fill(Ok(()));
     }
 }
 
@@ -44,47 +60,40 @@ impl MountLineage {
         self.state.lock().open
     }
 
-    /// Wakes still waiting for the lineage to change.
+    /// Waiters whose condition has not held yet.
     pub fn watching(&self) -> usize {
-        self.state.lock().watchers.len()
+        self.state.lock().waiters.len()
+    }
+
+    /// A slot filled once `done` holds for the open ticket count: at once when `now` and it already does, else on the
+    /// first ticket closed or notify after which it does. The waiter is dropped when it fills.
+    fn waiter(&self, done: Done, now: bool) -> Arc<CallSlot<()>> {
+        let slot = Arc::new(CallSlot::<()>::new("a mount lineage settling".to_string(), None));
+        let mut state = self.state.lock();
+        if now && done(state.open) {
+            drop(state);
+            slot.fill(Ok(()));
+        } else {
+            state.waiters.push(Waiter { done, slot: Arc::clone(&slot) });
+        }
+        slot
     }
 
     /// Run `wake` once, the next time a ticket closes or work of the lineage changed without one closing ([`Self::notify`]).
     pub(super) fn when_changed(&self, wake: Wake) {
-        self.state.lock().watchers.push(wake);
+        self.waiter(Arc::new(|_| true), false).when_ready(wake);
     }
 
     /// Run `wake` once no ticket of the lineage is open, at once when none is.
     pub fn when_settled(self: &Arc<Self>, wake: Wake) {
-        let mut state = self.state.lock();
-        if state.open == 0 {
-            drop(state);
-            wake();
-        } else {
-            let lineage = Arc::clone(self);
-            state.watchers.push(Box::new(move || lineage.when_settled(wake)));
-        }
+        self.waiter(Arc::new(|open| open == 0), true).when_ready(wake);
     }
 
-    /// Wake every watcher to look again: work of the lineage changed without a ticket closing (a completion was held).
+    /// Look at every waiter again: work of the lineage changed without a ticket closing (a completion was held).
     pub fn notify(&self) {
-        let wakes = std::mem::take(&mut self.state.lock().watchers);
-        run(wakes);
+        let met = self.state.lock().take_met();
+        fill_all(met);
     }
-}
-
-type Done = Arc<dyn Fn(usize) -> bool + Send + Sync>;
-
-/// Fill `slot` once `done` holds for the open ticket count, looked at again on every ticket closed and every notify.
-fn fill_when(lineage: Arc<MountLineage>, slot: Arc<CallSlot<()>>, done: Done) {
-    let mut state = lineage.state.lock();
-    if done(state.open) {
-        drop(state);
-        slot.fill(Ok(()));
-        return;
-    }
-    let (next_lineage, next_slot) = (Arc::clone(&lineage), Arc::clone(&slot));
-    state.watchers.push(Box::new(move || fill_when(next_lineage, next_slot, done)));
 }
 
 #[cfg(feature = "std")]
@@ -93,8 +102,7 @@ impl super::RuntimeKernel {
     /// calling-thread scheduler runs what is runnable first; a host's thread blocks for the completions its own threads
     /// still land.
     pub fn await_lineage(&self, lineage: &Arc<MountLineage>, done: impl Fn(usize) -> bool + Send + Sync + 'static) {
-        let slot = Arc::new(CallSlot::<()>::new("a mount lineage settling".to_string(), None));
-        fill_when(Arc::clone(lineage), Arc::clone(&slot), Arc::new(done));
+        let slot = lineage.waiter(Arc::new(done), true);
         super::owners::OwnerPool::wait_on_host(Some(&*self.owners), || slot.ready(), || slot.wait_landed());
     }
 }
@@ -104,12 +112,12 @@ pub struct LineageTicket(Arc<MountLineage>);
 
 impl Drop for LineageTicket {
     fn drop(&mut self) {
-        let wakes = {
+        let met = {
             let mut state = self.0.state.lock();
             state.open -= 1;
-            std::mem::take(&mut state.watchers)
+            state.take_met()
         };
-        run(wakes);
+        fill_all(met);
     }
 }
 #[cfg(all(test, feature = "std"))]
@@ -147,6 +155,35 @@ mod tests {
         let lineage = Arc::new(MountLineage::default());
         let fired = Arc::new(AtomicUsize::new(0));
         lineage.when_settled(counting(&fired));
+        assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (1, 0));
+    }
+
+    // A waiter whose condition holds after a notify is filled once and dropped; a later notify does not fill it again.
+    #[test]
+    fn a_waiter_whose_condition_holds_after_a_notify_is_filled_once_and_dropped() {
+        let lineage = Arc::new(MountLineage::default());
+        let fired = Arc::new(AtomicUsize::new(0));
+        let ticket = lineage.ticket();
+        let slot = lineage.waiter(Arc::new(|open| open <= 1), false);
+        slot.when_ready(counting(&fired));
+        assert_eq!(lineage.watching(), 1);
+        lineage.notify();
+        lineage.notify();
+        assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (1, 0));
+        drop(ticket);
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "filled again");
+    }
+
+    // Control: a waiter whose condition does not hold stays registered through a notify and fills when it does.
+    #[test]
+    fn control_a_waiter_whose_condition_does_not_hold_stays_through_a_notify() {
+        let lineage = Arc::new(MountLineage::default());
+        let fired = Arc::new(AtomicUsize::new(0));
+        let ticket = lineage.ticket();
+        lineage.when_settled(counting(&fired));
+        lineage.notify();
+        assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (0, 1));
+        drop(ticket);
         assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (1, 0));
     }
 

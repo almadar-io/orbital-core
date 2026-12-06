@@ -315,6 +315,12 @@ fn a_malformed_call_is_an_invalid_sexpr_error() {
 }
 
 #[test]
+fn a_head_with_a_namespace_separator_is_namespaced_and_a_plain_word_is_not() {
+    assert!(is_namespaced_head("almadar-behaviors/workflow"));
+    assert!(!is_namespaced_head("plain"));
+}
+
+#[test]
 fn the_list_marker_is_stripped_and_nothing_else() {
     let marked = [SExpression::string("list"), SExpression::Number(1.0)];
     assert_eq!(strip_literal_list_marker(&marked), &marked[1..]);

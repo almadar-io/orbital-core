@@ -247,6 +247,9 @@ pub struct EmbeddedOperatorEffect {
     /// What the effect puts on the bus when called with no `onMessage` route, where that differs from `produces`.
     #[serde(default)]
     pub unrouted: Option<OperatorTypeRef>,
+    /// The name of the failure answer this effect's `emit.failure` carries (`emit_contract::failure_shape_named`).
+    #[serde(default)]
+    pub failure: Option<String>,
     #[serde(default)]
     pub config: Option<HashMap<String, OperatorTypeRef>>,
 }

@@ -129,6 +129,7 @@ fn keep_guest_clock(
         guest.set_due_sink(Some(Arc::new(move |outcomes: &super::resumable::DispatchOutcomes| {
             if viewer_watching(&viewer_ticked_ms) {
                 outbox.lock().extend(outcomes.iter().cloned());
+                crate::os_host::stream_pump::wake_streams();
             }
         })));
         let kernel = Arc::downgrade(guest);

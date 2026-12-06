@@ -831,7 +831,7 @@ fn live_kernel() -> Live {
         |receiver| {
             Box::new(move || match receiver.try_recv() {
                 Ok(item) => StreamPoll::Item(item),
-                Err(std::sync::mpsc::TryRecvError::Empty) => StreamPoll::Idle,
+                Err(std::sync::mpsc::TryRecvError::Empty) => StreamPoll::Waiting,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => StreamPoll::Ended,
             })
         },
@@ -922,7 +922,9 @@ fn a_keyed_stream_delivers_each_item_to_its_message_route_in_order_until_cancell
     let live = live_kernel();
     send_live(&live, "OPEN");
     live.feed.send(live_item(1.0)).unwrap();
+    orbital_core_runtime::os_host::stream_pump::wake_streams();
     live.feed.send(live_item(2.0)).unwrap();
+    orbital_core_runtime::os_host::stream_pump::wake_streams();
     let wait = std::time::Duration::from_secs(5);
     let first = live.delivered.recv_timeout(wait).expect("the first item arrived");
     let second = live.delivered.recv_timeout(wait).expect("the second item arrived");
@@ -930,6 +932,7 @@ fn a_keyed_stream_delivers_each_item_to_its_message_route_in_order_until_cancell
     assert_eq!((second.0.as_str(), second.1["value"]["n"].clone()), ("ITEM", serde_json::json!(2.0)), "in the order the source yielded them");
     send_live(&live, "STOP");
     live.feed.send(live_item(3.0)).unwrap();
+    orbital_core_runtime::os_host::stream_pump::wake_streams();
     assert!(live.delivered.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "cancel-call stopped the stream");
     assert_eq!(watch(&live.kernel)["count"].as_f64(), Some(2.0));
 }
@@ -966,6 +969,7 @@ fn control_an_unkeyed_subscribe_is_answered_in_place_and_refused() {
     let live = live_kernel();
     send_live(&live, "OPEN_UNKEYED");
     live.feed.send(live_item(1.0)).unwrap();
+    orbital_core_runtime::os_host::stream_pump::wake_streams();
     assert!(live.delivered.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "no stream was opened");
     let entity = watch(&live.kernel);
     assert!(entity["error"].as_str().unwrap_or_default().contains("give it a key"), "{entity}");

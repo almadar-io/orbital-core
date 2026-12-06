@@ -144,16 +144,6 @@ struct QueuedStart {
     tick: Option<String>,
 }
 
-/// A request that arrived while its process held a parked dispatch: admitted then, opened and posted once its process is
-/// free, so a session that ends meanwhile is revived by it (EXEC-DIST-9).
-struct WaitingRequest {
-    ticket: u64,
-    orbital: String,
-    request: EventRequest,
-    caller: RequestCaller,
-    _admitted: crate::kernel::RequestSession,
-}
-
 /// A server-role kernel and the dispatches it has in flight.
 pub struct EmbeddedServer {
     core: Core,
@@ -174,7 +164,6 @@ pub struct Core {
     flights: Arc<Mutex<HashMap<u64, Flight>>>,
     /// The starts posted to a busy process, by ticket, until their dispatch runs or parks.
     queued: Arc<Mutex<Vec<QueuedStart>>>,
-    waiting: Arc<Mutex<Vec<WaitingRequest>>>,
     /// The parked dispatches dropped because their session ended, by flight, with that session: the host's late answer to
     /// one is refused as `SESSION_ENDED` (EXEC-CONC-9a).
     ended_flights: Arc<Mutex<HashMap<u64, String>>>,
@@ -206,7 +195,6 @@ impl Core {
             kernel,
             flights: Arc::default(),
             queued: Arc::default(),
-            waiting: Arc::default(),
             ended_flights: Arc::default(),
             resolves: Arc::default(),
             next_flight: Arc::default(),
@@ -342,9 +330,6 @@ impl Core {
     /// Answer the starts that waited for their process once their dispatch has run or parked on host asks, each held for the
     /// host to take with [`EmbeddedServer::next`].
     fn deliver_queued(&self) {
-        // The rest of a dispatch already begun runs before a request that has not started (EXEC-CONC-2).
-        self.conclude_queued();
-        self.start_waiting();
         self.conclude_queued();
     }
 
@@ -399,33 +384,27 @@ impl Core {
         self.after_wait(wait, token, reply, run, traited, None)
     }
 
-    /// Whether a request for `process` must wait: a dispatch of its holds it, or an earlier request of its waits.
+    /// Whether a request for `process` must wait: a dispatch of its holds it, or an earlier request of its waits in its mailbox.
     fn must_wait(&self, process: Option<&str>) -> bool {
-        self.kernel.host_run_waits(process) || self.waiting.lock().iter().any(|waiting| waiting.request.client_id.as_deref() == process)
+        self.kernel.host_run_waits(process)
     }
 
-    /// Start, in arrival order, each waiting request whose process is free, holding its answer for the host.
-    fn start_waiting(&self) {
-        loop {
-            let next = {
-                let mut waiting = self.waiting.lock();
-                let mut seen: Vec<Option<String>> = Vec::new();
-                let at = waiting.iter().position(|w| {
-                    let process = w.request.client_id.clone();
-                    let free = !seen.contains(&process) && !self.kernel.host_run_waits(process.as_deref());
-                    seen.push(process);
-                    free
-                });
-                at.map(|at| waiting.remove(at))
-            };
-            let Some(WaitingRequest { ticket, orbital, request, caller, _admitted }) = next else { return };
-            self.dispatch_stream.lock().clear();
-            let started = self.start_now(&orbital, request, caller, Some(ticket));
-            drop(_admitted);
-            if !matches!(started, Ok(ServerProgress::Queued { .. })) {
-                self.answer_ready(ticket, started);
-            }
-        }
+    /// Post a request that arrived while its process held a parked dispatch to that process's mailbox, admitted now,
+    /// opened and started when the mailbox runs it, so a session that ends meanwhile is revived by it (EXEC-DIST-9).
+    fn post_waiting(&self, process: Option<&str>, ticket: u64, orbital: String, request: EventRequest, caller: RequestCaller, admitted: crate::kernel::RequestSession) {
+        let core = self.clone();
+        self.kernel.post_host_run(
+            process,
+            false,
+            Box::new(move || {
+                core.dispatch_stream.lock().clear();
+                let started = core.start_now(&orbital, request, caller, Some(ticket));
+                drop(admitted);
+                if !matches!(started, Ok(ServerProgress::Queued { .. })) {
+                    core.answer_ready(ticket, started);
+                }
+            }),
+        );
     }
 
     fn resume_now(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
@@ -1041,7 +1020,7 @@ impl EmbeddedServer {
         if self.must_wait(process.as_deref()) {
             let admitted = self.kernel.host_turn(process.as_deref()).admit_or_refuse(process.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Core::refused)?;
             let ticket = self.next_id();
-            self.waiting.lock().push(WaitingRequest { ticket, orbital: orbital.to_string(), request, caller, _admitted: admitted });
+            self.post_waiting(process.as_deref(), ticket, orbital.to_string(), request, caller, admitted);
             self.settle_after(());
             return Ok(ServerProgress::Queued { ticket });
         }
@@ -1781,6 +1760,73 @@ mod program_context_tests {
             assert_eq!(parent.get_state("AppTrait", None), "idle");
         }
         assert!(parent.fork_program(plain()).is_ok());
+    }
+
+    fn asking_server() -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Host", "linkedEntity": "Job",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [["random-bytes", 2, { "emit": { "success": "OK", "failure": "BAD" } }]] },
+                            { "from": "idle", "to": "idle", "event": "OK" },
+                            { "from": "idle", "to": "failed", "event": "BAD" }
+                        ]
+                    } }]
+            }]
+        }))
+        .unwrap();
+        EmbeddedServer::new(schema).unwrap()
+    }
+
+    fn asking_request() -> EventRequest {
+        EventRequest { event: "GO".to_string(), target_trait: Some("Host".to_string()), ..Default::default() }
+    }
+
+    fn random_replies(requests: Vec<PendingRequest>) -> Vec<IoReply> {
+        requests.into_iter().map(|pending| IoReply { id: pending.id, answer: crate::resumable::IoAnswer::Random(Ok((vec![0xfb, 0xff]).into())) }).collect()
+    }
+
+    fn awaiting(progress: Result<ServerProgress, ServerRefusal>) -> (u64, Vec<PendingRequest>) {
+        match progress {
+            Ok(ServerProgress::Await { flight, requests }) => (flight, requests),
+            other => panic!("the request should wait on the host, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_request_for_a_busy_process_waits_in_that_process_mailbox_and_starts_in_arrival_order() {
+        let server = asking_server();
+        let (held, held_requests) = awaiting(server.start("Main", asking_request()));
+        assert!(server.holds_process(held), "the fixture's unkeyed ask holds the program's process");
+        let Ok(ServerProgress::Queued { ticket: second }) = server.start("Main", asking_request()) else { panic!("the second request waits for the process") };
+        let Ok(ServerProgress::Queued { ticket: third }) = server.start("Main", asking_request()) else { panic!("the third request waits behind the second") };
+        assert!(server.next().is_none(), "nothing starts while the flight holds the process");
+        assert!(matches!(server.resume(held, random_replies(held_requests)), Ok(ServerProgress::Done(_))));
+        let (ticket, answer) = server.next().expect("the earlier request starts once the process is free");
+        assert_eq!(ticket, second);
+        let (second_flight, second_requests) = awaiting(answer);
+        assert!(server.next().is_none(), "the later request stays behind the one that now holds the process");
+        assert!(matches!(server.resume(second_flight, random_replies(second_requests)), Ok(ServerProgress::Done(_))));
+        let (ticket, answer) = server.next().expect("the later request starts after it");
+        assert_eq!(ticket, third);
+        let (third_flight, third_requests) = awaiting(answer);
+        assert!(matches!(server.resume(third_flight, random_replies(third_requests)), Ok(ServerProgress::Done(_))));
+        assert!(server.next().is_none());
+    }
+
+    #[test]
+    fn control_a_request_for_a_free_process_starts_at_once() {
+        let server = asking_server();
+        let (flight, requests) = awaiting(server.start("Main", asking_request()));
+        assert!(server.next().is_none(), "a request that started has no queued answer");
+        assert!(matches!(server.resume(flight, random_replies(requests)), Ok(ServerProgress::Done(_))));
+        let (again, _) = awaiting(server.start("Main", asking_request()));
+        assert!(server.holds_process(again));
     }
 
     #[test]

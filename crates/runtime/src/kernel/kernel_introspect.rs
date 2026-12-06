@@ -1121,7 +1121,7 @@ impl RuntimeKernel {
         let mounted_traits = self.mount_ledger.read().mounted_count();
         let deadlines_fired = self.fired_rows();
         let deadline_instants_failed = self.failed_instants();
-        let keyed_parks = self.keyed_parks.open_count();
+        let keyed_parks = self.keyed_open_count();
         let completions_dropped = self.keyed_parks.completions_dropped();
         let shared_reads = self.store_calls.in_flight_count();
         let store_call_bookings = self.store_calls.booking_count();
