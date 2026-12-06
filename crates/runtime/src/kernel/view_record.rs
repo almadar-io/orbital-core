@@ -794,6 +794,14 @@ impl InboundViews {
         Some(FramesResync { session: session.clone(), since: view.version })
     }
 
+    /// Each session's record this client holds, as the resync that asks for its frames since the version held.
+    fn held(&self) -> Vec<FramesResync> {
+        let views = self.views.lock();
+        let mut held: Vec<FramesResync> = views.iter().map(|(session, view)| FramesResync { session: session.clone(), since: view.version }).collect();
+        held.sort_by(|a, b| a.session.cmp(&b.session));
+        held
+    }
+
     /// `resync` handed out once: `None` when one was already handed out for its session at that version.
     fn claim(&self, resync: FramesResync) -> Option<FramesResync> {
         let mut views = self.views.lock();
@@ -1006,6 +1014,11 @@ impl RuntimeKernel {
     /// The resync a held delta still waits on, if one does and none was handed out for it yet.
     pub fn frames_gap(&self) -> Option<FramesResync> {
         self.inbound_views.gap()
+    }
+
+    /// The frames version this client holds of `session`'s record (EXEC-DIST-7); `None` when it holds no record of it.
+    pub fn held_frames(&self) -> Vec<FramesResync> {
+        self.inbound_views.held()
     }
 
     /// A fold's own resync, handed out once (EXEC-DIST-7): `None` when this client already asks for it.

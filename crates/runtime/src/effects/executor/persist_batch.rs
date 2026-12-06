@@ -24,7 +24,10 @@ impl EffectExecutor {
         };
         let table = self.access_table();
         let policies = table.get(entity_type);
-        let refuse = |effect: Effect, e: String, code: Option<ServerEffectCode>| {
+        let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
+        let bound = persistence.bind_held(&directives, ctx);
+        let ctx = &*bound;
+        let refuse =|effect: Effect, e: String, code: Option<ServerEffectCode>| {
             let failed = EffectResult::failed(effect, &e);
             PersistPrep::Refused(Box::new(match code {
                 Some(code) => failed.with_code(code),

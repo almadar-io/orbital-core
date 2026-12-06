@@ -89,6 +89,7 @@ impl RuntimeKernel {
                     ReadScope::Refused(_) => false,
                     scope => {
                         let mut rows = vec![row];
+                        let viewer_ctx = self.held_ctx(&scope.policy().into_iter().collect::<Vec<_>>(), &viewer_ctx);
                         apply_read_access(&mut rows, scope.policy(), None, &viewer_ctx, entity);
                         !rows.is_empty()
                     }
@@ -109,6 +110,7 @@ impl RuntimeKernel {
                     PersistOperation::Update => (Value::object(ValueMap::default()), Existing::Check(&row)),
                     _ => (Value::Null, Existing::Check(&row)),
                 };
+                let viewer_ctx = self.held_ctx(&crate::entity_access::directives_of(&policies, write), &viewer_ctx);
                 plan_write(Some(&policies), entity, write, &data, existing, actor, WriteMode::Ask, &viewer_ctx).is_ok()
             }
         };

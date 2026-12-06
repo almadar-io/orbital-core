@@ -1110,6 +1110,13 @@ fn held_references(policy: &Value, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// Whether `policy` names an `@held.<Entity>.<field>` binding: a policy only the kernel that holds the store decides.
+pub fn names_held(policy: &Value) -> bool {
+    let mut references = Vec::new();
+    held_references(policy, &mut references);
+    !references.is_empty()
+}
+
 /// The rows of `entity` whose `identity_field` is `viewer`, read straight from the store: not scoped by `entity`'s own
 /// `@read` (the membership relation is the kernel's to read). `Err` when the store failed.
 fn memberships_of(source: &dyn crate::entity_source::EntitySource, entity: &str, identity_field: &str, viewer: &Value) -> Result<Vec<Value>, String> {
@@ -1201,6 +1208,56 @@ pub fn resolve_held(
     let mut bound = ctx.clone();
     bound.set_local(HELD_ROOT, Value::object(held));
     bound
+}
+
+/// Each entity's one relation field to the `[identity]` entity, entity name to field name, over `defs`: an entity with
+/// exactly one such field has an entry, one with none or several has none (`@held` then refuses). Built once at
+/// registration and read by every site that evaluates an access policy.
+pub fn identity_fields_of<'a>(defs: impl Iterator<Item = &'a EntityDefinition> + Clone) -> HashMap<String, String> {
+    let Some(identity) = defs.clone().find(|def| def.identity).map(|def| def.name.as_str()) else {
+        return HashMap::new();
+    };
+    defs.filter_map(|def| {
+        let mut related = def.fields.iter().filter(|field| {
+            field.intrinsic != Some(true) && field.relation.as_ref().is_some_and(|relation| relation.entity == identity)
+        });
+        let field = related.next()?;
+        if related.next().is_some() {
+            return None;
+        }
+        Some((def.name.clone(), field.name.clone()?))
+    })
+    .collect()
+}
+
+/// The directives of `policies` an `operation` evaluates: `@read` for a read, `@create` for a create, `@update` for an
+/// update, both for an upsert, `@delete` for a delete.
+pub fn directives_of(policies: &EntityAccessPolicies, operation: PersistOperation) -> Vec<&Value> {
+    let named: [Option<&Value>; 2] = match operation {
+        PersistOperation::Read => [policies.read.as_ref(), None],
+        PersistOperation::Create => [policies.create.as_ref(), None],
+        PersistOperation::Update => [policies.update.as_ref(), None],
+        PersistOperation::Upsert => [policies.create.as_ref(), policies.update.as_ref()],
+        PersistOperation::Delete => [policies.delete.as_ref(), None],
+    };
+    named.into_iter().flatten().collect()
+}
+
+/// `ctx` with `@held` bound for `directives` ([`resolve_held`]): the one door every site that evaluates or compiles an
+/// access policy passes its context through. `ctx` itself, no store read, when no directive names `@held`.
+pub fn bind_held<'a>(
+    directives: &[&Value],
+    identity_fields: &HashMap<String, String>,
+    source: &dyn crate::entity_source::EntitySource,
+    ctx: &'a BindingContext,
+) -> std::borrow::Cow<'a, BindingContext> {
+    let mut references = Vec::new();
+    directives.iter().for_each(|directive| held_references(directive, &mut references));
+    if references.is_empty() {
+        return std::borrow::Cow::Borrowed(ctx);
+    }
+    let named = Value::array(directives.iter().map(|directive| (*directive).clone()).collect::<Vec<Value>>());
+    std::borrow::Cow::Owned(resolve_held(&named, identity_fields, source, ctx))
 }
 
 #[cfg(test)]

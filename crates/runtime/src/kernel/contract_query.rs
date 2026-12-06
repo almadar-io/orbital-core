@@ -397,20 +397,10 @@ impl RuntimeKernel {
         let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity), entity, crate::entity_access::ReadSite::VIEWER)
             .policy()
             .cloned();
-        let policy_json = match &policy {
-            Some(policy) => Some(
-                serde_json::to_string(policy)
-                    .map_err(|e| format!("serialize policy: {e}"))?,
-            ),
-            None => None,
-        };
-        let scoped = crate::embed::eval_wire::scope_rows_json(
-            &bindings.to_string(),
-            &serde_json::to_string(rows).map_err(|e| format!("serialize rows: {e}"))?,
-            policy_json.as_deref(),
-            None,
-            entity,
-        )?;
+        let ctx = crate::embed::eval_wire::context_of(&bindings.to_string())?;
+        let ctx = self.held_ctx(&policy.iter().collect::<Vec<_>>(), &ctx);
+        let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;
+        let scoped = orbital_core_base::js_readable::to_js_readable_json(&scoped)?;
         from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))
     }
 

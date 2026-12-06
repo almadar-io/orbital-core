@@ -2598,6 +2598,8 @@ impl RuntimeKernel {
         let hold = AskingHold { pool: Arc::clone(&pool), process: who.clone() };
         turn.parked_ns = super::scheduler::clock_ns();
         ParkCounts::note(&pool.parks.on_host_asks);
+        // A due tick's chain goes on as this turn's rest: the tick stays open until that rest ends.
+        note_rest(&turn, true);
         let answered = move || {
             let thread = std::thread::current().id();
             pool.procs.lock().proc_mut(&who).answering.push(thread);
@@ -2639,6 +2641,7 @@ impl RuntimeKernel {
         });
         turn.parked_ns = super::scheduler::clock_ns();
         ParkCounts::note(&pool.parks.on_host_asks);
+        note_rest(&turn, true);
         Ok(HostParked { pool, who, turn, hold })
     }
 

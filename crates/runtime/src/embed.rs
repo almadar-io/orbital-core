@@ -924,6 +924,11 @@ impl EmbeddedKernel {
         (self.fold_order.open_count() == 0).then(|| self.kernel.frames_gap()).flatten()
     }
 
+    /// Each session record this client holds, as the resync that asks for its frames since the version held.
+    pub fn held_frames(&self) -> Vec<crate::kernel::FramesResync> {
+        self.kernel.held_frames()
+    }
+
     /// The `$FRAMES` request a resync posts: this client's frames of its session from version `since`, in the frame
     /// protocol this kernel folds.
     pub fn frames_since_leg(&self, since: u64) -> EventRequest {

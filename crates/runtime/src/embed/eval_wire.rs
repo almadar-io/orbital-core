@@ -7,7 +7,7 @@ use orbital_core_base::json_value::from_json_value;
 use std::prelude::v1::*;
 
 use crate::entity_access::{
-    apply_read_access, plan_write, read_gate, EntityAccessPolicies, Existing, ReadScope, ReadSite, WriteActor, WriteMode,
+    apply_read_access, names_held, plan_write, read_gate, EntityAccessPolicies, Existing, ReadScope, ReadSite, WriteActor, WriteMode,
 };
 use crate::kernel::envelope::mapped_listen_payload;
 use orbital_core_base::effect_types::PersistOperation;
@@ -237,7 +237,7 @@ fn to_json<T: Serialize>(value: &T) -> Result<String, String> {
     orbital_core_base::js_readable::to_js_readable_json(value)
 }
 
-fn context_of(json: &str) -> Result<BindingContext, String> {
+pub(crate) fn context_of(json: &str) -> Result<BindingContext, String> {
     parse::<EvalContextWire>(json, "context")?.into_context()
 }
 
@@ -365,6 +365,9 @@ fn optional_value(json: Option<&str>, what: &str) -> Result<Option<Value>, Strin
     }
 }
 
+/// A policy that reads `@held` is decided where the store of memberships is: a wire door holds none, so it refuses.
+const HELD_REFUSAL: &str = "the access policy reads the viewer's memberships (`@held`), which only the kernel holding the store decides; refused here";
+
 /// The rows that pass the declared `@read` policy and the call-site `filter:` (`Value[]` as JSON), under the
 /// bindings' viewer, payload, config and clock. A predicate that fails to evaluate drops its row.
 pub fn scope_rows_json(
@@ -377,23 +380,31 @@ pub fn scope_rows_json(
     let wire = parse::<EvalContextWire>(bindings_json, "context")?;
     let rule = wire.read_rule.clone().unwrap_or_default();
     let ctx = wire.into_context()?;
-    let mut rows: Vec<Value> = parse(rows_json, "rows")?;
-    let policies = EntityAccessPolicies {
-        read: optional_value(policy_json, "policy")?,
-        read_server: rule.server,
-        ..EntityAccessPolicies::default()
-    };
+    let rows: Vec<Value> = parse(rows_json, "rows")?;
+    let policy = optional_value(policy_json, "policy")?;
     let filter = optional_value(filter_json, "filter")?;
-    let scope = read_gate(
-        Some(&policies),
-        entity_type,
-        ReadSite { program_step: rule.program_step, client_step: rule.client_step },
-    );
+    if policy.as_ref().is_some_and(names_held) {
+        return Err(HELD_REFUSAL.to_string());
+    }
+    to_json(&scope_rows(rows, policy, filter.as_ref(), rule, &ctx, entity_type)?)
+}
+
+/// [`scope_rows_json`] over a context the caller built: the rows that pass the entity's `@read` and the `filter:` under `ctx`.
+pub(crate) fn scope_rows(
+    mut rows: Vec<Value>,
+    policy: Option<Value>,
+    filter: Option<&Value>,
+    rule: ReadRuleWire,
+    ctx: &BindingContext,
+    entity_type: &str,
+) -> Result<Vec<Value>, String> {
+    let policies = EntityAccessPolicies { read: policy, read_server: rule.server, ..EntityAccessPolicies::default() };
+    let scope = read_gate(Some(&policies), entity_type, ReadSite { program_step: rule.program_step, client_step: rule.client_step });
     if let ReadScope::Refused(message) = &scope {
         return Err(message.clone());
     }
-    apply_read_access(&mut rows, scope.policy(), filter.as_ref(), &ctx, entity_type);
-    to_json(&rows)
+    apply_read_access(&mut rows, scope.policy(), filter, ctx, entity_type);
+    Ok(rows)
 }
 
 /// Whether `row` may undergo `operation` under the declared directive: a `MutationVerdictWire`. No directive allows.
@@ -419,6 +430,9 @@ pub fn check_mutation_json(
     let ctx = wire.into_context()?;
     let row: Value = parse(row_json, "row")?;
     let policy = optional_value(policy_json, "policy")?;
+    if policy.as_ref().is_some_and(names_held) {
+        return to_json(&MutationVerdictWire { allowed: false, message: Some(HELD_REFUSAL.to_string()) });
+    }
     let mut policies = EntityAccessPolicies::default();
     let (data, existing) = match operation {
         PersistOperation::Create => {

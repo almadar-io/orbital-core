@@ -57,6 +57,7 @@ enum FeedFrame {
         #[serde(default)]
         target: crate::effects::LiveTarget,
     },
+    Resync,
     #[serde(other)]
     Other,
 }
@@ -74,6 +75,7 @@ pub(crate) fn item_of_frame(data: &str) -> Result<Option<FeedItem>, String> {
                 crate::effects::LiveTarget::Origin => FeedItem::Origin(emitted),
             }))
         }
+        FeedFrame::Resync => Ok(Some(FeedItem::Resync)),
         FeedFrame::Other => Ok(None),
     }
 }

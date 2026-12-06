@@ -31,6 +31,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) entity_defaults: Arc<HashMap<String, SharedEntity>>,
     /// The entities' access directives, read by the write and the read side alike.
     pub(crate) entity_policies: Arc<EntityAccessTable>,
+    /// Each entity's one relation field to the `[identity]` entity, which `@held` reads a viewer's memberships through.
+    pub(crate) identity_fields: Arc<HashMap<String, String>>,
     /// Inverse of every registered trait's embeds (§158), rebuilt over the whole trait set.
     pub(crate) embed_index: Arc<EmbedIndex>,
     /// Per emitting trait and event, the payload fields its contract declares sealed, with the sealed type's name.
@@ -96,6 +98,7 @@ impl ProgramSnapshot {
             entity_definitions: Arc::clone(&self.entity_definitions),
             entity_defaults: Arc::clone(&self.entity_defaults),
             entity_policies: Arc::clone(&self.entity_policies),
+            identity_fields: Arc::clone(&self.identity_fields),
             embed_index: Arc::clone(&self.embed_index),
             sealed_emit_fields: Arc::clone(&self.sealed_emit_fields),
             server_listens: Arc::clone(&self.server_listens),

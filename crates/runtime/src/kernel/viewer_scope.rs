@@ -625,6 +625,11 @@ impl RuntimeKernel {
         self.presentation.theme_mode.read().unwrap_or_default()
     }
 
+    /// `ctx` with `@held` bound for `directives`, the memberships read from this kernel's own entity source.
+    pub(crate) fn held_ctx<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+        crate::entity_access::bind_held(directives, &self.program().identity_fields, &*self.io, ctx)
+    }
+
     /// Narrow `rows` to the ones `user` may read, using the entity's declared `@read` policy.
     ///
     /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
@@ -637,6 +642,7 @@ impl RuntimeKernel {
         }
         let mut ctx = BindingContext::new();
         ctx.set_user(user.clone());
+        let ctx = self.held_ctx(&policy.iter().collect::<Vec<_>>(), &ctx);
         apply_read_access(rows, policy.as_ref(), None, &ctx, entity_type);
     }
 

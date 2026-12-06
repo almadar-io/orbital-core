@@ -305,6 +305,7 @@ impl RuntimeKernel {
                 }
             }
         }
+        next.identity_fields = Arc::new(crate::entity_access::identity_fields_of(next.entity_definitions.values().map(|def| &**def)));
         {
             let defs = Arc::clone(&next.entity_definitions);
             let defaults = Arc::make_mut(&mut next.entity_defaults);
@@ -600,6 +601,7 @@ impl RuntimeKernel {
         let child = Self::new(config.environment, entity_source, config);
         child.publish_program(ProgramSnapshot {
             entity_policies: Arc::clone(&parent.entity_policies),
+            identity_fields: Arc::clone(&parent.identity_fields),
             entity_definitions: Arc::clone(&parent.entity_definitions),
             entity_defaults: Arc::clone(&parent.entity_defaults),
             ..ProgramSnapshot::default()

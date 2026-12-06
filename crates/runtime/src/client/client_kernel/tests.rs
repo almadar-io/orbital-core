@@ -2189,6 +2189,67 @@ fn control_a_fold_at_the_version_held_posts_no_resync() {
     assert_eq!(row["v"], serde_json::json!("one"));
 }
 
+fn frames_at_version_one() -> LegAnswer {
+    let delta = crate::effects::FrameDelta {
+        session: Some("port-test".into()),
+        from: 0,
+        to: 1,
+        ops: vec![crate::effects::FrameOp::Set { frames: vec![("InvoiceList".into(), ValueMap::default())] }],
+        ..Default::default()
+    };
+    as_http(Ok(EventResponse { success: true, frames: Some(delta), ..Default::default() }))
+}
+
+fn frames_posts(outs: &[ClientOut]) -> Vec<(String, Option<u64>, Option<String>)> {
+    outs.iter()
+        .filter_map(|out| match out {
+            ClientOut::Post { orbital, leg, .. } if leg.event == "$FRAMES" => Some((orbital.clone(), leg.frames_since, leg.client_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A `resync` live frame tells a reader that fell behind to refetch: it fetches its frames since the version it holds,
+/// from each orbital it mounted, under its own client id (EXEC-DIST-7).
+#[test]
+fn a_resync_live_frame_makes_the_client_fetch_its_frames_since_the_version_it_holds() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
+    port.post(add_invoice());
+    answered_by(&port, frames_at_version_one);
+    assert_eq!(port.kernel().embedded.held_frames().iter().map(|h| (h.session.as_str(), h.since)).collect::<Vec<_>>(), [("port-test", 1)]);
+    port.post(ClientIn::FeedFrame { id: None, data: serde_json::json!({ "type": "resync" }).to_string() });
+    port.run(0);
+    assert_eq!(frames_posts(&taken(&port)), vec![("Books".to_string(), Some(1), Some("port-test".to_string()))]);
+}
+
+/// Control: a frame type the client does not read still does nothing.
+#[test]
+fn control_an_unknown_live_frame_type_fetches_no_frames() {
+    let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("InvoiceList", "INIT")], payload: None });
+    port.post(add_invoice());
+    answered_by(&port, frames_at_version_one);
+    let input = port.post(ClientIn::FeedFrame { id: None, data: serde_json::json!({ "type": "elsewhere" }).to_string() });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(frames_posts(&outs).is_empty(), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+}
+
+/// Control: a client that holds no versioned record has no gap to fetch.
+#[test]
+fn control_a_resync_live_frame_to_a_client_holding_no_record_fetches_nothing() {
+    let port = registered_port();
+    let input = port.post(ClientIn::FeedFrame { id: None, data: serde_json::json!({ "type": "resync" }).to_string() });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(frames_posts(&outs).is_empty(), "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
+}
+
 /// `Alpha` (optimistic, orbital `First`) and `Beta` (orbital `Second`) each fetch on `INIT`: one mount group each.
 fn two_group_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({

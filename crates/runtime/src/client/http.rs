@@ -77,6 +77,8 @@ pub enum FeedItem {
     Peer(orbital_core_base::bus_event::EmittedEvent),
     /// A live message of this client's own running call (a bus frame targeted at its origin).
     Origin(orbital_core_base::bus_event::EmittedEvent),
+    /// The host dropped frames this reader was behind on: it fetches its frames since the version it holds.
+    Resync,
 }
 
 /// What one opened live stream tells the port that asked for it (`ClientIn::FeedOpened`, `FeedFrame`, `FeedClosed`):

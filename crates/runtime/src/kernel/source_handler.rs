@@ -24,6 +24,11 @@ impl EntitySourceHandler {
         Arc::clone(&self.program.read())
     }
 
+    /// `ctx` with `@held` bound for `directives`, the memberships read through this handler's own source.
+    fn held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+        crate::entity_access::bind_held(directives, &self.snapshot().identity_fields, &*self.source, ctx)
+    }
+
     /// This handler asking the host for the step `step` names; `None` when `step` is not a step of this kernel.
     pub(super) fn stepped(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<Self>> {
         let io = Arc::new(self.io.view(Some(IoPort::step_of(step)?)));
@@ -74,6 +79,9 @@ impl PersistenceHandler for EntitySourceHandler {
     }
     fn in_step(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
         self.stepped(step).map(|handler| handler as Arc<dyn PersistenceHandler>)
+    }
+    fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+        self.held(directives, ctx)
     }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
         if let Some(misfit) = self.outgoing_misfit(entity_type, super::row_intake::row_id(data), data) {
@@ -199,6 +207,8 @@ impl EntitySourceHandler {
         let entity_type = reference.entity_type.as_str();
         // A reference is rehydrated for the viewer asking, never as the program step that made it (EXEC-FIELD-3).
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::VIEWER)?;
+        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
         let viewer_policy = policy
@@ -308,6 +318,8 @@ impl EntitySourceHandler {
         ctx: &BindingContext,
     ) -> Result<FetchPage, String> {
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
+        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let ctx = &*bound;
         let mut tier = "interpreted";
         let mut compiled: Option<FetchPage> = None;
         // EXEC-FETCH-1: a collection fetch with no authored order is ordered by `createdAt`, then `id`. An entity that
@@ -545,6 +557,8 @@ impl FetchHandler for EntitySourceHandler {
         ctx: &BindingContext,
     ) -> Result<RowSetRef, String> {
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
+        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
         let query = Self::compile_fetch(

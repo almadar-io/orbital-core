@@ -452,7 +452,7 @@ impl RuntimeKernel {
     }
 
     /// Whether this kernel's host reports a finite ask in flight ([`SessionPending::work_in_flight`]).
-    pub(crate) fn work_in_flight(&self) -> bool {
+    pub fn work_in_flight(&self) -> bool {
         self.session_lives.pending.read().as_ref().is_some_and(|pending| pending.work_in_flight())
     }
 

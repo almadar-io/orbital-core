@@ -1404,6 +1404,27 @@ impl ClientPort {
                             None => self.kernel.peer_emit_job(&emitted),
                         }
                     }
+                    Ok(Some(FeedItem::Resync)) => {
+                        // Holding no versioned record is holding no gap: the fold's own resync asks nothing then either.
+                        let held = self.kernel.embedded.held_frames();
+                        if held.is_empty() {
+                            self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+                            return;
+                        }
+                        let mounted = self.kernel.embedded.reseed_record().mounted;
+                        let mut units: Vec<super::jobs::Unit> = held
+                            .iter()
+                            .flat_map(|resync| {
+                                mounted.iter().map(|mounted| super::jobs::Unit::Resync {
+                                    orbital: mounted.orbital.clone(),
+                                    client_id: Some(resync.session.clone()),
+                                    since: resync.since,
+                                })
+                            })
+                            .collect();
+                        units.push(super::jobs::Unit::Rerender);
+                        Ok(Job::new(Some(EventResponse { success: true, ..Default::default() }), units))
+                    }
                     Ok(None) => {
                         self.out(ClientOut::done(input, Vec::new(), Vec::new()));
                         return;
