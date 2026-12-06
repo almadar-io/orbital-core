@@ -596,17 +596,20 @@ impl RuntimeKernel {
         SessionEntry { held: EntryHeld::Host { stack: Arc::clone(&self.step.unit), thread, outer }, scratch: None }
     }
 
-    /// A session of its own for one request that names no client: its frames are dropped when the guard drops.
-    pub fn enter_scratch_session(&self) -> SessionEntry {
+    /// A session of its own for one request that names no client: its frames are dropped when the guard drops. `base` is
+    /// the context the caller's turn steps in; the session steps as a copy of it, so nothing is read of the thread's
+    /// frames to decide where it is entered.
+    pub fn enter_scratch_session(&self, base: &RunContext) -> SessionEntry {
         let id = format!(
             "{SCRATCH_PREFIX}{}",
             self.sessions.scratch_sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         self.bind_session_ends();
         self.view_records.mark_scratch(&id);
-        let mut guard = self.enter_session(&id);
-        guard.scratch = Some((Arc::clone(&self.session_lives), id));
-        guard
+        let mut context = base.copied();
+        context.session = Some(Arc::from(id.as_str()));
+        let frame = self.push_context(Arc::new(context), false, base.is_detached());
+        SessionEntry { held: EntryHeld::Frame(frame), scratch: Some((Arc::clone(&self.session_lives), id)) }
     }
 
     /// Whether `trait_name` is mounted only on a `boot` endpoint: one program-wide instance, stepped in the program

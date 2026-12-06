@@ -652,7 +652,7 @@ mod session_end_tests {
     fn a_scratch_sessions_open_keyed_asks_go_with_its_guard() {
         let kernel = kernel();
         {
-            let scratch = kernel.enter_scratch_session();
+            let scratch = kernel.enter_scratch_session(&kernel.thread_context());
             defer_in_thread_session(&kernel.host_turn(scratch.scratch_id()), "k1");
             assert_eq!(kernel.pending_asks().len(), 1, "control: the scratch session deferred its ask");
         }

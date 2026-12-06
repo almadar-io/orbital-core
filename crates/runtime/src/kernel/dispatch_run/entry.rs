@@ -190,11 +190,8 @@ impl RuntimeKernel {
         let announce_lineage = Arc::new(super::mount_barrier::MountLineage::default());
         let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
-            let (acting, row) = (self.acting(), entity_id);
-            Box::new(move |turn| match acting {
-                Some(process) => turn.acting_as(process).start_dispatch_announce(announced, row.as_deref()),
-                None => turn.start_dispatch_announce(announced, row.as_deref()),
-            })
+            let row = entity_id;
+            Box::new(move |turn| turn.start_dispatch_announce(announced, row.as_deref()))
         };
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)), true);
         match announce.resend.clone() {
@@ -305,7 +302,6 @@ impl RuntimeKernel {
             host_hold: None,
             keyed: None,
             children: Default::default(),
-            owner: None,
             #[cfg(feature = "wire-drivers")]
             socket: None,
         }
@@ -794,9 +790,6 @@ impl crate::kernel::Turn<'_> {
         mut continuation: DispatchContinuation,
         replies: Vec<IoReply>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = continuation.owner.as_deref().cloned().filter(|owner| self.acting().as_ref() != Some(owner)) {
-            return self.acting_as(owner.clone()).resume(continuation, replies).map(|progress| RuntimeKernel::owned_by(progress, &owner));
-        }
         if let Some(asks) = continuation.run.context.take_asks() {
             asks.resumed();
         }

@@ -2958,17 +2958,6 @@ impl RuntimeKernel {
         true
     }
 
-    /// `progress` of a dispatch `owner` runs, tagged so that resuming it on any kernel resumes it there.
-    pub(crate) fn owned_by(progress: crate::resumable::Progress<crate::resumable::DispatchOutcomes>, owner: &ProcessId) -> crate::resumable::Progress<crate::resumable::DispatchOutcomes> {
-        match progress {
-            crate::resumable::Progress::Await { mut continuation, requests } => {
-                continuation.owner = Some(Box::new(owner.clone()));
-                crate::resumable::Progress::Await { continuation, requests }
-            }
-            done => done,
-        }
-    }
-
     /// The kernel that owns `site`'s row: a scheduler for a program-wide row once a pool serves the program, else this one.
     pub(crate) fn owner_of_site(&self, trait_name: &str, row: &str) -> ProcessId {
         if row == crate::process_result::RUNTIME_SINGLETON || !self.scheduled_rows(trait_name) {

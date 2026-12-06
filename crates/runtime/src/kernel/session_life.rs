@@ -465,7 +465,7 @@ impl crate::kernel::Turn<'_> {
     pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
         self.bind_session_ends();
         let Some(client) = client else {
-            return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session()) } else { RequestSession::Program });
+            return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session(&self.thread_context())) } else { RequestSession::Program });
         };
         if let Err(reserved) = SessionKey::viewer(client) {
             return Err(SessionEnded::reserved(&reserved));
@@ -681,7 +681,7 @@ mod tests {
     fn a_scratch_sessions_armed_deadline_goes_with_its_guard() {
         let kernel = program();
         {
-            let scratch = kernel.enter_scratch_session();
+            let scratch = kernel.enter_scratch_session(&kernel.thread_context());
             kernel.host_turn(scratch.scratch_id()).dispatch("Ask", None, "ASK", Value::Null).unwrap();
             assert_eq!(kernel.armed_rows(), 1, "the scratch session armed its row");
         }

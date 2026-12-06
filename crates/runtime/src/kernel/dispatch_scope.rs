@@ -1069,7 +1069,7 @@ mod session_end_tests {
     fn a_scratch_sessions_theme_page_and_identity_go_with_its_guard() {
         let kernel = kernel();
         let session = {
-            let scratch = kernel.enter_scratch_session();
+            let scratch = kernel.enter_scratch_session(&kernel.thread_context());
             let session = bind_viewer(&kernel, &kernel.host_turn(scratch.scratch_id()));
             assert_eq!(holds_viewer(&kernel, &session), [true; 4], "control: the scratch session bound them");
             session
@@ -1269,7 +1269,7 @@ mod session_end_tests {
     fn a_scratch_sessions_removed_rows_go_with_its_guard() {
         let kernel = kernel();
         {
-            let _scratch = kernel.enter_scratch_session();
+            let _scratch = kernel.enter_scratch_session(&kernel.thread_context());
             let session = kernel.thread_session().expect("a scratch session is entered").to_string();
             note_removed(&kernel, &session);
             assert_eq!(removed_for(&kernel).len(), 1, "control: the scratch session noted its removed row");
@@ -1281,7 +1281,7 @@ mod session_end_tests {
     fn a_scratch_session_is_ended_once_its_guard_drops() {
         let kernel = kernel();
         let session = {
-            let _scratch = kernel.enter_scratch_session();
+            let _scratch = kernel.enter_scratch_session(&kernel.thread_context());
             let session = kernel.thread_session().expect("a scratch session is entered").to_string();
             assert!(!kernel.session_ended(&session), "control: a held scratch session is live");
             session
@@ -1472,7 +1472,7 @@ mod session_end_tests {
     fn a_scratch_sessions_guest_goes_with_its_guard() {
         let kernel = kernel();
         {
-            let _scratch = kernel.enter_scratch_session();
+            let _scratch = kernel.enter_scratch_session(&kernel.thread_context());
             let session = kernel.thread_session().expect("a scratch session is entered").to_string();
             open_guest_for(&kernel, &session);
             assert_eq!(kernel.guests.read().len(), 1, "control: the scratch session opened its guest");
@@ -1526,7 +1526,7 @@ mod session_end_tests {
         let kernel = kernel();
         let freed = told_freed(&kernel);
         let session = {
-            let _scratch = kernel.enter_scratch_session();
+            let _scratch = kernel.enter_scratch_session(&kernel.thread_context());
             kernel.thread_session().expect("a scratch session is entered").to_string()
         };
         assert_eq!(*freed.0.lock().unwrap(), vec![session], "the host was never told the scratch session ended");

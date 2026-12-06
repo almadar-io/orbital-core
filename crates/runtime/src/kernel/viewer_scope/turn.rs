@@ -41,9 +41,6 @@ pub struct Turn<'k> {
     /// Migration only (P-058 step 11): this turn's first context on the thread's frames, for code not yet stepping by its
     /// turn.
     _root: Option<ThreadEntry>,
-    /// The process this turn acts as, entered on its thread while the turn lives (P-058 W16); declared last so the
-    /// context entered under it is let go first.
-    _acting: Option<crate::kernel::run_scratch::Acting>,
 }
 
 impl std::ops::Deref for Turn<'_> {
@@ -184,7 +181,7 @@ impl<'k> Turn<'k> {
     }
 
     fn born(kernel: &'k RuntimeKernel, first: Frame, root: Option<ThreadEntry>) -> Self {
-        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), own_run: Cell::new(false), _root: root, _acting: None }
+        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), own_run: Cell::new(false), _root: root }
     }
 
     /// The kernel this turn runs on.
@@ -200,18 +197,6 @@ impl<'k> Turn<'k> {
         }
         let root = ThreadEntry::Frame(other.push_context(Arc::clone(&frame.context), frame.tick, frame.detached));
         Turn::born(other, frame, Some(root))
-    }
-
-    /// This turn's work as `process` steps it, on the same kernel (P-058 W16): the same context, entered under that
-    /// process, so the step's frames and scratch are the process's, as a scheduler kernel's were.
-    pub(crate) fn acting_as(&self, process: crate::kernel::process::ProcessId) -> Turn<'k> {
-        let acting = Some(self.kernel.act_as(process.clone()));
-        let frame = self.innermost(Frame::clone);
-        let root = ThreadEntry::Frame(self.kernel.push_context(Arc::clone(&frame.context), frame.tick, frame.detached));
-        let mut turn = Turn::born(self.kernel, frame, Some(root));
-        turn._acting = acting;
-        turn.process = Some(process);
-        turn
     }
 
     /// The process this turn acts as: the one whose message it runs, else the one its thread acts as.

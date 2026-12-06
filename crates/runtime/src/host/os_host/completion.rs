@@ -999,12 +999,6 @@ impl KernelCompletionSink {
         taken
     }
 
-    /// The context a held completion runs in (EXEC-QUEUE-10, EXEC-FIELD-3), held while its runner steps it.
-    pub fn enter_parked(&self, parked: &ParkedCompletion) -> Option<crate::kernel::viewer_dispatch::RunEntry> {
-        let kernel = self.kernel.upgrade()?;
-        Some(kernel.enter_context(&parked.requester.context))
-    }
-
     /// A held completion's run, made by its runner: told as a completion this sink dispatched is told.
     pub fn finish_parked(&self, parked: &ParkedCompletion, result: Result<DispatchOutcomes, DispatchError>) {
         (self.done)(&parked.site, &parked.event, &parked.payload, parked.requester.client_id.as_deref(), result);
@@ -1649,6 +1643,31 @@ mod tests {
         sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
         let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
         assert_eq!(ran_on, crate::kernel::process::ProcessId::Program);
+    }
+
+    // The ask is booked before the host sees it, so an answer the host mails resolves its owner from the booked requester:
+    // a viewer's ask completes on that viewer's session owner, never on the program's.
+    #[test]
+    fn a_completion_mailed_while_its_ask_is_being_answered_resolves_to_the_asking_viewers_owner() {
+        let (sink, kernel) = served_sink();
+        let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
+        let scope = sink.scope(Arc::new(viewer));
+        let seen = std::cell::RefCell::new(None);
+        let _ = scope.answer(
+            &|_: &IoRequest| {
+                *seen.borrow_mut() = Some(sink.owner_kernel(&rows_site(), "k"));
+                IoAnswer::ServiceDeferred
+            },
+            &recv_ask_at("k", Some(rows_site())),
+        );
+        let during = seen.into_inner().expect("the host answered").expect("an owner resolved");
+        assert_eq!(Some(during), kernel.viewer_owner("tab-a"));
+    }
+
+    #[test]
+    fn control_a_completion_mailed_for_a_key_nobody_booked_resolves_to_its_sites_owner() {
+        let (sink, _kernel) = served_sink();
+        assert_eq!(sink.owner_kernel(&rows_site(), "unbooked"), Some(crate::kernel::process::ProcessId::Program));
     }
 
     fn opened_ago(sink: &KernelCompletionSink, key: &str, ms: f64) {
@@ -2507,7 +2526,7 @@ mod tests {
     /// A keyed ask made in a scratch session, the completion settled while `keep` holds the guard or after it dropped.
     fn settle_scratch_ask(keep: bool) -> (Option<(String, Option<String>, Option<String>)>, String) {
         let (sink, kernel, ran) = session_sink();
-        let guard = kernel.enter_scratch_session();
+        let guard = kernel.enter_scratch_session(&kernel.thread_context());
         let scratch = kernel.thread_session().expect("a scratch session is entered").to_string();
         let key = crate::resumable::host_call_key(Some(&scratch), "Panel", "", "load-1");
         {

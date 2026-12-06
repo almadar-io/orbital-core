@@ -145,10 +145,6 @@ impl RuntimeKernel {
         match self.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(Self::continuation_of(run))) {
             Err(error) => called.finish(Err(error)),
             Ok(progress) => {
-                let progress = match (token, self.acting()) {
-                    (Some(_), Some(acting)) => Self::owned_by(progress, &acting),
-                    _ => progress,
-                };
                 self.drive_called(runner, progress, host.as_ref(), called, token)
             }
         }

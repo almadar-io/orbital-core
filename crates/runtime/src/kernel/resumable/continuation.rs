@@ -135,9 +135,6 @@ pub struct DispatchContinuation {
     pub(crate) keyed: Option<Box<crate::kernel::keyed_parks::KeyedHold>>,
     /// Program deliveries to distinct keyed rows, each its own run, driven whenever one is ready (EXEC-CONC-1a).
     pub(crate) children: std::collections::VecDeque<DispatchContinuation>,
-    /// The owner kernel that runs this dispatch when it is not the kernel a host resumes it on (EXEC-CONC-10): a
-    /// session's dispatch started on the program's kernel runs on that session's scheduler.
-    pub(crate) owner: Option<Box<crate::kernel::process::ProcessId>>,
     /// The socket call this dispatch is parked on: the connection actor's raw asks are this dispatch's (EXEC-HTTP-7).
     #[cfg(feature = "wire-drivers")]
     pub(crate) socket: Option<Box<crate::kernel::SocketLeg>>,
