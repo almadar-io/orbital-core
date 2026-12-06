@@ -751,6 +751,7 @@ impl crate::kernel::Turn<'_> {
             .run_identity()
             .is_none()
             .then(|| self.enter_run_identity(self.starting_identity(self.thread_asker().as_ref().or(self.thread_session().as_ref()))));
+        let _kernel_answers = input.host.is_none().then(|| self.kernel().answer_kernel_now_in(self.scratch()));
         let ran = match (&input.host, input.tick) {
             (Some(host), tick) => {
                 let _host_answers = self.answer_now_in(self.scratch(), Arc::new(|_: &crate::resumable::IoRequest| None));
@@ -768,6 +769,9 @@ impl crate::kernel::Turn<'_> {
             (None, Some(tick)) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
             (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), None, false),
         };
+        drop(_kernel_answers);
+        self.settle_mem(commit && ran.is_ok());
+        self.settle_gpu(commit && ran.is_ok());
         *self.scratch().dispatch_now.write() = None;
         let mut directed = self.take_queue_directives();
         directed.extend(std::mem::take(&mut *self.scratch().isolated_directives.write()));

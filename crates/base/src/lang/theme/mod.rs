@@ -503,12 +503,9 @@ pub mod stylesheet;
 pub use stylesheet::{client_themes, generate_theme_css, program_themes, program_themes_css, theme_font_files, theme_font_imports, ClientTheme};
 
 mod css;
-pub use css::{css_vars, CssVars};
+pub use css::CssVars;
 
 mod css_axes;
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod css_vars_tests;

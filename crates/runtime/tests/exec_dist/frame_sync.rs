@@ -596,6 +596,96 @@ fn a_host_write_equal_to_what_the_client_holds_is_not_sent_again() {
     assert!(!sent.contains("panel"), "{sent}");
 }
 
+/// Restore `Writer`'s frame in a client kernel; the response carries the diff against the frame it held.
+fn restored(client: &EmbeddedKernel, entity: Json) -> EventResponse {
+    client.restore(
+        "Writer",
+        None,
+        orbital_core_runtime::kernel::TraitSnapshot { state: "idle".into(), entity: from_json_value(&entity).unwrap() },
+    )
+}
+
+#[test]
+fn a_field_the_previous_frame_held_and_the_next_does_not_is_carried_as_removed_so_the_clients_copy_drops_it() {
+    let client = EmbeddedKernel::new(writer(), "tab").unwrap();
+    let first = restored(&client, json!({ "id": "d", "v": "a", "w": "b" }));
+    let second = restored(&client, json!({ "id": "d", "v": "a" }));
+    let removed = delta(&second).ops.iter().any(|op| matches!(op, FrameOp::Del { .. }));
+    assert!(removed, "the next frame lacks `w` and the diff names no removal: {:?}", delta(&second).ops);
+    let both = folded(&[delta(&first), delta(&second)]);
+    let frame = both.as_object().unwrap().values().next().expect("one frame").clone();
+    assert_eq!(frame["v"], json!("a"), "control: the field both frames hold stays: {both}");
+    assert!(frame.get("w").is_none(), "the client's copy kept the field the host dropped: {both}");
+}
+
+#[test]
+fn control_a_frame_the_next_copy_holds_unchanged_produces_no_diff_entry() {
+    let client = EmbeddedKernel::new(writer(), "tab").unwrap();
+    restored(&client, json!({ "id": "d", "v": "a", "w": "b" }));
+    let again = restored(&client, json!({ "id": "d", "v": "a", "w": "b" }));
+    assert!(again.frames.is_none(), "an unchanged frame was sent again: {:?}", again.frames);
+}
+
+#[test]
+fn control_a_host_write_of_an_unchanged_field_is_not_sent_again() {
+    let host = EmbeddedServer::new(writer()).unwrap();
+    crate::support::mount_session(&host, "Main", "tab");
+    write(&host, "v", "a");
+    let same = write(&host, "v", "a");
+    assert!(same.frames.is_none(), "an unchanged field made a diff entry: {:?}", same.frames);
+}
+
+// ---------------------------------------------------------------------------------------------
+// An inline embed that listens to a save is loaded again by it (G-CROSS-656)
+// ---------------------------------------------------------------------------------------------
+
+fn embedded_list() -> OrbitalSchema {
+    program(json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Doc", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "loads", "type": "string" }] },
+            "traits": [
+                { "name": "Saver", "linkedEntity": "Doc",
+                  "emits": [{ "event": "SAVED", "scope": "external" }, { "event": "UNRELATED", "scope": "external" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "SAVE", "effects": [["emit", "SAVED", {}]] },
+                        { "from": "idle", "to": "idle", "event": "POKE", "effects": [["emit", "UNRELATED", {}]] }] } },
+                { "name": "InlineList", "linkedEntity": "Doc",
+                  "listens": [{ "event": "SAVED", "triggers": "INIT", "source": { "kind": "trait", "trait": "Saver" } }],
+                  "stateMachine": { "states": [{ "name": "browsing", "isInitial": true }],
+                    "transitions": [{ "from": "browsing", "to": "browsing", "event": "INIT", "effects": [["set", "@entity.loads", "again"]] }] } }
+            ]
+        }]
+    }))
+}
+
+fn ran_init(answer: &EventResponse) -> bool {
+    answer
+        .transitions
+        .iter()
+        .flatten()
+        .any(|hop| hop.trait_name == "InlineList" && hop.event.as_deref() == Some("INIT"))
+}
+
+#[test]
+fn an_inline_embed_that_listens_to_a_save_runs_its_load_again_when_the_save_is_emitted() {
+    let host = EmbeddedServer::new(embedded_list()).unwrap();
+    crate::support::mount_session(&host, "Main", "tab");
+    let answer = run(&host, "Main", to("tab", "Saver", "SAVE", json!({})));
+    assert!(ran_init(&answer), "the embed did not reload on the save: {:?}", answer.transitions);
+}
+
+#[test]
+fn control_an_unrelated_emit_does_not_run_the_inline_embeds_load() {
+    let host = EmbeddedServer::new(embedded_list()).unwrap();
+    crate::support::mount_session(&host, "Main", "tab");
+    let answer = run(&host, "Main", to("tab", "Saver", "POKE", json!({})));
+    assert!(!ran_init(&answer), "an emit the embed does not listen to reloaded it: {:?}", answer.transitions);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Interleaving 2: a push sealed before a dispatch's answer, folded after it
 // ---------------------------------------------------------------------------------------------

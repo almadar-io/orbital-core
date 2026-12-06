@@ -619,7 +619,7 @@ fn host_answers(setup: &Setup, store: &Arc<dyn EntitySource>) -> impl Fn(&IoRequ
     move |request: &IoRequest| {
         BlockingHost {
             source: store.as_ref(),
-            service: service.as_deref(),
+            service: service.clone(),
             substrate: substrate.as_deref(),
         }
         .answer(request)
@@ -647,7 +647,7 @@ fn served_host(
         }
         BlockingHost {
             source: store.as_ref(),
-            service: service.as_deref(),
+            service: service.clone(),
             substrate: substrate.as_deref(),
         }
         .answer(request)
@@ -1155,7 +1155,7 @@ fn json_answers(setup: &Setup, store: &Arc<dyn EntitySource>, requests: &[Json])
             let request = IoRequest::from(wire);
             let answer = BlockingHost {
                 source: store,
-                service: setup.service.as_deref(),
+                service: setup.service.clone(),
                 substrate: setup.substrate.as_deref(),
             }
             .answer(&request);

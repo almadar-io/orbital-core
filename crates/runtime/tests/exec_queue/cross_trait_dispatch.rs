@@ -435,7 +435,7 @@ fn completion_sink(
     let sink = orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),
         Arc::new(move |request: &orbital_core_runtime::resumable::IoRequest| {
-            orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: Some(gate_host.as_ref()), substrate: None }
+            orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: Some(gate_host.clone()), substrate: None }
                 .answer(request)
         }),
         Arc::new({

@@ -1029,6 +1029,9 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Value, OsError> {
         let io = self.step_io();
         if !io.in_step() {
+            if matches!(*self.scratch().answerer.lock(), Some(crate::resumable::NowCall::Kernel(_))) {
+                return Err(OsError::no_os_host(op));
+            }
             return Err(fail(op, OsErrorKind::Unsupported, "a TLS socket is the kernel's, reached only from a resumable dispatch"));
         }
         io.socket_os(op, args, key, principal, orbital, io.step_owner_in(self.thread_session().as_deref(), &self.scratch()))

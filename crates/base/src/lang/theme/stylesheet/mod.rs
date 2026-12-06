@@ -331,7 +331,7 @@ mod tests {
         from_json_value(&json).expect("range fixture deserializes")
     }
 
-    /// The served stylesheet and the runtime var map (`css_axes` through `css_vars`) say the same thing: every skin
+    /// The served stylesheet and the runtime var map (`css_axes`) say the same thing: every skin
     /// var the stylesheet writes for an installed preset is in the runtime map with the same value, and the reverse.
     #[test]
     fn every_installed_preset_writes_the_same_skin_vars_as_the_runtime_map() {

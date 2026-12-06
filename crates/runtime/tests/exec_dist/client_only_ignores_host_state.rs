@@ -813,6 +813,63 @@ fn control_a_host_state_for_an_awaited_trait_the_host_ran_from_the_clients_state
     assert_eq!(k.program_turn().get_state("Delete", None).map(|s| s.current_state).as_deref(), Some("idle"));
 }
 
+// G-ORBITAL-CORE-130, EXEC-DIST-4: an optimistic trait a step moved here with no server work owes the host nothing, so a
+// response that lists no steps (`transitions: None`) and reports the trait's initial state is the host's never-run copy.
+fn optimistic_kernel() -> Arc<RuntimeKernel> {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "opt",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "MachineOrbital",
+            "entity": { "name": "Machine", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [
+                { "name": "Mover", "linkedEntity": "Machine", "dispatch": "optimistic",
+                  "stateMachine": {
+                      "states": [{ "name": "describing", "isInitial": true }, { "name": "moved" }],
+                      "transitions": [{ "from": "describing", "to": "moved", "event": "GO", "effects": [["set", "@entity.n", 1]] }] } },
+                { "name": "Peer", "linkedEntity": "Machine", "dispatch": "server",
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }, { "name": "answering" }],
+                      "transitions": [{ "from": "idle", "to": "answering", "event": "ASK", "effects": [["fetch", "Machine", {}]] }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    let collector = Arc::new(ServerLegCollector::new());
+    let k = RuntimeKernel::new(
+        RuntimeEnvironment::Client,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        KernelConfig { environment: RuntimeEnvironment::Client, delegate: Some(collector as Arc<dyn EffectDelegate>), ..KernelConfig::default() },
+    );
+    k.register_schema(schema).unwrap();
+    k
+}
+
+fn states_only(states: &[(&str, &str)]) -> EventResponse {
+    EventResponse {
+        success: true,
+        states: states.iter().map(|(t, s)| (t.to_string(), s.to_string())).collect(),
+        ..EventResponse::default()
+    }
+}
+
+#[test]
+fn a_host_state_with_no_steps_for_an_optimistic_trait_the_browser_moved_is_ignored() {
+    let k = optimistic_kernel();
+    let d = k.program_turn().dispatch_with_server_leg("opt", "Mover", None, "GO", Value::Null, None).unwrap();
+    assert!(d.server_legs.is_empty(), "GO owes the host nothing");
+    let state = |t: &str| k.program_turn().get_state(t, None).map(|s| s.current_state);
+    assert_eq!(state("Mover").as_deref(), Some("moved"), "control: the browser committed the step");
+    k.program_turn().apply_server_response(&states_only(&[("Mover", "describing")]), &Default::default()).unwrap();
+    assert_eq!(state("Mover").as_deref(), Some("moved"), "the host's never-run copy pulled the browser back");
+}
+
+#[test]
+fn control_a_host_state_with_no_steps_for_a_trait_that_awaits_the_host_is_folded() {
+    let k = optimistic_kernel();
+    k.program_turn().apply_server_response(&states_only(&[("Peer", "answering")]), &Default::default()).unwrap();
+    assert_eq!(k.program_turn().get_state("Peer", None).map(|s| s.current_state).as_deref(), Some("answering"));
+}
+
 // G-ORBITAL-CORE-240, EXEC-DIST-1: a host-run dispatch the browser folds may name a trait the browser's program does not
 // hold (a boot-only trait's completion that stepped this tab's page trait); such a trait is the host's, so it awaits the server.
 #[test]

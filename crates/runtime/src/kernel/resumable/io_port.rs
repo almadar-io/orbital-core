@@ -1091,7 +1091,7 @@ impl IoPort {
             }
         }
         let own = |source: &dyn EntitySource| {
-            BlockingHost { source, service: self.service.as_deref(), substrate: self.substrate.as_deref() }.answer_at(self.clock.as_ref(), request)
+            BlockingHost { source, service: self.service.clone(), substrate: self.substrate.as_deref() }.answer_at(self.clock.as_ref(), request)
         };
         match request {
             IoRequest::ReadRow { .. }

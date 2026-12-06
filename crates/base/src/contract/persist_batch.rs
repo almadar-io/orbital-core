@@ -97,6 +97,35 @@ pub fn op_entity(tuple: &[SExpression]) -> Option<&str> {
         .filter(|e| !e.starts_with('@'))
 }
 
+/// One batch operation read once: its action, the literal entity it names (`None` for a binding or an absent
+/// one) and the row it carries (`None` for `delete`). Every reader of a batch's ops goes through this value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchOp<'a> {
+    pub action: &'a str,
+    pub entity: Option<&'a str>,
+    pub data: Option<&'a SExpression>,
+}
+
+/// Read an op tuple's items (head a batch action) into a [`BatchOp`]; `None` for anything else.
+pub fn read_batch_op(tuple: &[SExpression]) -> Option<BatchOp<'_>> {
+    let action = tuple.first()?.as_str().filter(|a| BATCH_ACTIONS.contains(a))?;
+    let data = match action {
+        "create" | "upsert" => tuple.get(2),
+        "update" => tuple.get(3),
+        _ => None,
+    };
+    Some(BatchOp {
+        action,
+        entity: op_entity(tuple),
+        data,
+    })
+}
+
+/// Read an expression that is an op tuple into a [`BatchOp`]; `None` for any other expression.
+fn read_batch_op_expr(expr: &SExpression) -> Option<BatchOp<'_>> {
+    read_batch_op(op_tuple(expr)?)
+}
+
 /// Every distinct entity the batch's statically-readable ops name, in first-seen order.
 pub fn batch_entities(ops: &SExpression) -> Vec<&str> {
     let tuples: Vec<&[SExpression]> = match classify_ops(ops) {
@@ -109,7 +138,7 @@ pub fn batch_entities(ops: &SExpression) -> Vec<&str> {
         BatchOps::Expression => Vec::new(),
     };
     let mut out: Vec<&str> = Vec::new();
-    for entity in tuples.into_iter().filter_map(op_entity) {
+    for entity in tuples.into_iter().filter_map(read_batch_op).filter_map(|op| op.entity) {
         if !out.contains(&entity) {
             out.push(entity);
         }
@@ -123,10 +152,9 @@ pub fn batch_entities(ops: &SExpression) -> Vec<&str> {
 /// entity is not a literal): the batch may then write anything.
 pub fn batch_written_entities(ops: &SExpression) -> Option<std::collections::BTreeSet<&str>> {
     fn element<'a>(e: &'a SExpression, out: &mut std::collections::BTreeSet<&'a str>) -> Option<()> {
-        if is_op_tuple(e) {
-            let tuple = as_items(e)?;
-            let entity = op_entity(tuple)?;
-            if tuple.first()?.as_str()? != "delete" {
+        if let Some(op) = read_batch_op_expr(e) {
+            let entity = op.entity?;
+            if op.action != "delete" {
                 out.insert(entity);
             }
             return Some(());
@@ -195,18 +223,12 @@ pub struct BatchWrite<'a> {
 pub fn batch_writes(ops: &SExpression) -> Vec<BatchWrite<'_>> {
     op_tuples(ops)
         .into_iter()
-        .filter_map(|t| {
-            let action = t.first()?.as_str()?;
-            let entity = op_entity(t)?;
-            let data = match action {
-                "create" | "upsert" => t.get(2),
-                "update" => t.get(3),
-                _ => None,
-            };
+        .filter_map(read_batch_op)
+        .filter_map(|op| {
             Some(BatchWrite {
-                action,
-                entity,
-                data,
+                action: op.action,
+                entity: op.entity?,
+                data: op.data,
             })
         })
         .collect()
@@ -279,7 +301,7 @@ pub fn batch_touched_entities(ops: &SExpression) -> Option<std::collections::BTr
             let mut ops = Vec::new();
             value_sources(element, &walk, &mut ops)?;
             for op in ops {
-                out.insert(op_entity(op_tuple(op)?)?);
+                out.insert(read_batch_op_expr(op)?.entity?);
             }
         }
     }
@@ -490,6 +512,28 @@ mod tests {
         let ops = sx(json!(["array/concat", "@payload.ops", [["create", "B", {}]]]));
         let seen: Vec<_> = batch_writes(&ops).iter().map(|w| w.entity).collect();
         assert_eq!(seen, vec!["B"]);
+    }
+
+    #[test]
+    fn every_batch_reader_agrees_on_a_well_formed_operation_and_on_a_malformed_one() {
+        let good = sx(json!([["update", "A", "id", {"y": 2}]]));
+        assert_eq!(batch_entities(&good), vec!["A"]);
+        assert_eq!(batch_written_entities(&good).unwrap().into_iter().collect::<Vec<_>>(), vec!["A"]);
+        assert_eq!(batch_touched_entities(&good).unwrap().into_iter().collect::<Vec<_>>(), vec!["A"]);
+        let writes = batch_writes(&good);
+        assert_eq!(writes.len(), 1);
+        assert_eq!((writes[0].action, writes[0].entity, writes[0].data.is_some()), ("update", "A", true));
+        let tuple = sx(json!(["update", "A", "id", {"y": 2}]));
+        let op = read_batch_op(as_items(&tuple).unwrap()).unwrap();
+        assert_eq!((op.action, op.entity, op.data.is_some()), ("update", Some("A"), true));
+
+        let bound = sx(json!([["create", "@config.target", {}]]));
+        assert!(batch_entities(&bound).is_empty());
+        assert!(batch_written_entities(&bound).is_none());
+        assert!(batch_touched_entities(&bound).is_none());
+        assert!(batch_writes(&bound).is_empty());
+        let unknown = sx(json!(["rekey", "A", "x"]));
+        assert!(read_batch_op(as_items(&unknown).unwrap()).is_none());
     }
 
     #[test]

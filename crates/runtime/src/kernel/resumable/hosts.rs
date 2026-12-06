@@ -150,7 +150,7 @@ pub(super) fn unprovided_answer(request: &IoRequest) -> IoAnswer {
 /// The synchronous handlers of a blocking host, as one answerer of [`IoRequest`]s.
 pub struct BlockingHost<'a> {
     pub source: &'a dyn EntitySource,
-    pub service: Option<&'a dyn ServiceHandler>,
+    pub service: Option<Arc<dyn ServiceHandler>>,
     pub substrate: Option<&'a dyn SubstrateHandler>,
 }
 
@@ -235,13 +235,13 @@ impl BlockingHost<'_> {
                 key,
                 caller,
                 ..
-            } => IoAnswer::Service(match self.service {
+            } => IoAnswer::Service(match &self.service {
                 Some(handler) => {
                     handler.call(service, method, args, key.as_deref(), caller.as_ref())
                 }
                 None => Err(unprovided(request).message),
             }),
-            IoRequest::CancelCall { key } => IoAnswer::Cancelled(match self.service {
+            IoRequest::CancelCall { key } => IoAnswer::Cancelled(match &self.service {
                 Some(handler) => handler.cancel(key),
                 None => Ok(()),
             }),
@@ -327,6 +327,37 @@ mod unprovided_tests {
         let IoAnswer::Substrate(Err(failure)) = accepted(sign_out.clone()) else { panic!("a substrate refusal") };
         assert_eq!(failure.message, "no host sign-out is configured for auth/sign-out");
         assert_eq!(accepted(sign_out.clone()), unprovided_answer(&sign_out));
+    }
+
+    #[test]
+    fn a_blocking_host_owns_its_service_handler_and_still_answers_after_the_caller_drops_its_own_handle() {
+        let ask = IoRequest::CallService {
+            service: "s".to_string(),
+            method: "m".to_string(),
+            args: Value::Null,
+            key: None,
+            caller: None,
+            site: None,
+        };
+        let service: Arc<dyn ServiceHandler> = Arc::new(HostAnswered);
+        let host = BlockingHost { source: &HostAnswered, service: Some(service.clone()), substrate: None };
+        assert_eq!(Arc::strong_count(&service), 2, "the host holds its own reference to the handler");
+        drop(service);
+        assert_eq!(host.answer(&ask), IoAnswer::Service(Err(HOST_ANSWERED.to_string())));
+    }
+
+    #[test]
+    fn control_a_blocking_host_without_a_service_handler_refuses_a_service_call_in_the_tables_words() {
+        let ask = IoRequest::CallService {
+            service: "s".to_string(),
+            method: "m".to_string(),
+            args: Value::Null,
+            key: None,
+            caller: None,
+            site: None,
+        };
+        let host = BlockingHost { source: &HostAnswered, service: None, substrate: None };
+        assert_eq!(host.answer(&ask), IoAnswer::Service(Err(unprovided(&ask).message)));
     }
 
     #[test]
