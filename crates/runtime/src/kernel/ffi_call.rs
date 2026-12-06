@@ -29,8 +29,7 @@ fn buffer_bytes(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
-impl RuntimeKernel {
-
+impl crate::kernel::Turn<'_> {
     /// The arguments as the host receives them, and the borrows of the `mutptr` parameters in order.
     fn ffi_marshal(&self, signature: &FfiSignature, values: &[Value]) -> Result<(Vec<Value>, Vec<Value>), OsError> {
         if values.len() != signature.params.len() {
@@ -62,9 +61,7 @@ impl RuntimeKernel {
         }
         Ok((marshalled, mutptrs))
     }
-}
 
-impl crate::kernel::Turn<'_> {
     /// Answer an `ffi/call`: validate it against the granted signature, ask the host with plain values and bytes, and
     /// write each `mutptr` buffer back. `None` for an op outside the family. The ask is the journaled host ask, so a
     /// replayed step takes the recorded answer and never calls C again. A keyed call the host defers answers later as

@@ -950,7 +950,7 @@ fn play_step(
         .filter(|(_, r)| keep_states && r.executed)
         .map(|(t, _)| {
             // A program-wide trait's frame is the program session's, whichever session the step ran in.
-            let _program = (in_session && kernel.program_wide(t)).then(|| kernel.enter_program_session());
+            let _program = (in_session && kernel.program_wide(t)).then(|| turn.enter_program_session());
             let row = turn.snapshot_trait(t, None).entity;
             (
                 t.to_string(),

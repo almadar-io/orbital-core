@@ -1367,14 +1367,14 @@ impl OwnerPool {
         self.place_scratch(program, self.place_of(process))
     }
 
-    /// Whether this thread is running a step at place `to`.
-    fn inside_unit_of(&self, to: Option<usize>) -> bool {
-        self.kernel().is_some_and(|kernel| kernel.step.unit.inside(self.place_scratch(&kernel, to)))
+    /// Whether `turn` is running a step at place `to`.
+    fn inside_unit_of(&self, turn: &crate::kernel::Turn<'_>, to: Option<usize>) -> bool {
+        (turn.inside_unit() && turn.owner_index() == to) || self.kernel().is_some_and(|kernel| kernel.step.unit.inside(self.place_scratch(&kernel, to)))
     }
 
-    /// Whether this thread is running a step at a scheduler place.
-    fn inside_unit_of_a_scheduler(&self) -> bool {
-        self.kernel().is_some_and(|kernel| self.place_ids.iter().any(|id| kernel.step.unit.inside(*id)))
+    /// Whether `turn` is running a step at a scheduler place.
+    fn inside_unit_of_a_scheduler(&self, turn: &crate::kernel::Turn<'_>) -> bool {
+        (turn.inside_unit() && turn.owner_index().is_some()) || self.kernel().is_some_and(|kernel| self.place_ids.iter().any(|id| kernel.step.unit.inside(*id)))
     }
 
     /// Put `message` in the mailbox of the process it is for, placed on `to`; `false` when the full mailbox refused it
@@ -1861,7 +1861,6 @@ impl OwnerPool {
     /// directly (a completion of its row's ask): the program has work no open call shows.
     fn busy(&self) -> bool {
         self.procs.lock().map.values().any(|proc| proc.queued || !proc.queue.is_empty() || proc.asking > 0)
-            || self.kernel().is_some_and(|kernel| kernel.step.unit.running(kernel.id) || self.place_ids.iter().any(|id| kernel.step.unit.running(*id)))
             || self.viewer_dispatches.open() > 0
             || !self.parked.lock().turns.is_empty()
     }
@@ -3017,7 +3016,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let pool = self.owner_pool();
-        if pool.inside_unit_of(Some(pool.session_scheduler(session))) {
+        if pool.inside_unit_of(self, Some(pool.session_scheduler(session))) {
             return None;
         }
         let slot = Arc::new(super::call::CallSlot::new(format!("end of session {session}"), None));
@@ -3111,7 +3110,7 @@ impl crate::kernel::Turn<'_> {
         if self.waits_on_itself(&to) {
             return Err(dispatch);
         }
-        let thread = super::viewer_dispatch::ViewerThread::of_turn(self, dispatch.host.take());
+        let thread = super::viewer_dispatch::ViewerThread::of_turn(self);
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %to.spelled(), "owner:viewer-dispatch");
         Ok(pool.resend(&super::viewer_dispatch::Resend { to, viewer: viewer.to_string(), thread }, dispatch))
     }
@@ -3131,10 +3130,10 @@ impl crate::kernel::Turn<'_> {
             return Err(dispatch);
         }
         let pool = self.owner_pool();
-        if pool.inside_unit_of_a_scheduler() {
+        if pool.inside_unit_of_a_scheduler(self) {
             return Err(dispatch);
         }
-        let thread = super::viewer_dispatch::ViewerThread::of_turn(self, dispatch.host.take());
+        let thread = super::viewer_dispatch::ViewerThread::of_turn(self);
         // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
         // the program's.
         let row = dispatch.target.take().filter(|(trait_name, row)| row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name));
@@ -3208,8 +3207,8 @@ impl crate::kernel::Turn<'_> {
         let pool = self.owner_pool();
         // A unit on the seam this thread is running now (a store driver's run): not the seam a deferred asker's context
         // names, which is its identity (EXEC-IDENTITY-1).
-        (self.on_seam() && self.kernel().inside_unit())
-            || pool.inside_unit_of(pool.place_of(to))
+        (self.on_seam() && self.inside_unit())
+            || pool.inside_unit_of(self, pool.place_of(to))
             || current_turn().is_some_and(|turn| turn.pool == Arc::as_ptr(pool) as usize && turn.process.as_ref() == Some(to))
     }
 
@@ -3286,7 +3285,7 @@ impl crate::kernel::Turn<'_> {
         if self.nested_here() {
             return Err(RuntimeKernel::refused_nested(trait_name, row, &owner, self.owner_index(), false));
         }
-        if pool.inside_unit_of(pool.place_of(&owner)) && !parks {
+        if pool.inside_unit_of(self, pool.place_of(&owner)) && !parks {
             return Err(RuntimeKernel::refused_nested(trait_name, row, &owner, self.owner_index(), true));
         }
         Ok(UnitOwner::Call(Arc::clone(pool), owner))
@@ -4527,6 +4526,12 @@ mod store_ask_frame_tests {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// Whether this turn runs a mailbox message of its own process's place on this pool, a host's raw run not counted:
+    /// the part of [`Self::inside_unit`] no unit this turn entered shows.
+    pub(crate) fn runs_a_message_here(&self) -> bool {
+        current_turn().is_some_and(|turn| turn.pool == Arc::as_ptr(self.owner_pool()) as usize && turn.to == self.owner_index()) && !HostRunMessage::running()
+    }
+
     /// The scheduler place of the process this turn acts as; `None` for the program's, or for none.
     pub(crate) fn owner_index(&self) -> Option<usize> {
         match self.acting()? {

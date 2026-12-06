@@ -827,7 +827,7 @@ fn scoped_port() -> IoPort {
 fn step_key(port: &IoPort, owner: Option<(&str, &str)>) -> String {
     let step = StepHandle::mint(Vec::new(), Reads::default(), Asker::default());
     IoPort::stamp_step_owner(&step, owner);
-    port.view(Some(step)).host_key("list")
+    port.view(Some(step)).host_key_in(None, &run_scratch(), "list")
 }
 
 #[test]

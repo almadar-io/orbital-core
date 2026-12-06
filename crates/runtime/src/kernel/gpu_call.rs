@@ -231,14 +231,13 @@ struct Staging {
     table: GpuTable,
 }
 
-/// A kernel (by id) and the thread whose unit stages on it.
-pub(super) type StageKey = (u64, orbital_core_base::sync::ThreadKey);
+/// The run whose unit stages: its scratch's id.
+pub(super) type StageKey = u64;
 
 #[derive(Debug, Default)]
 struct GpuInner {
     committed: GpuTable,
-    /// Each running unit's staged copy, by its kernel's id and the thread it steps on: a unit stages and settles its own,
-    /// never another owner's or another process's.
+    /// Each running unit's staged copy, by its run's scratch id: a unit stages and settles its own, never another run's.
     staged: std::collections::HashMap<StageKey, Staging>,
     /// A keyed ask the host deferred, by host key: its op and what its answer does to the table once the completion
     /// brings it (a device-open mints the device, a create mints its handle, a release or close takes hold).
@@ -544,13 +543,13 @@ fn texture_bytes(width: u64, height: u64, depth: u64, mips: u64, texel: u64) -> 
 }
 
 /// The handle arguments of one device, each checked live and on that device.
-struct Scope<'a> {
-    kernel: &'a RuntimeKernel,
+struct Scope<'a, 'k> {
+    kernel: &'a crate::kernel::Turn<'k>,
     table: &'a GpuTable,
     device: i64,
 }
 
-impl Scope<'_> {
+impl Scope<'_, '_> {
     fn id(&self, value: Option<&Value>, kinds: &[&'static str]) -> Result<Value, OsError> {
         let (id, entry) = self.table.handle_of_any(value, kinds)?;
         if entry.device != self.device {
@@ -810,6 +809,52 @@ impl Scope<'_> {
 }
 
 impl RuntimeKernel {
+    /// The completion of a deferred gpu ask under host key `key`: what its answer does to the table takes hold now (a
+    /// device-open mints and registers the device, a create mints its handle). Any other key's outcome is returned as it
+    /// stands.
+    pub fn gpu_complete(
+        &self,
+        key: &str,
+        outcome: Result<Value, OsError>,
+    ) -> Result<Value, OsError> {
+        let Some((op, after)) = self.gpu.take_deferred(key) else {
+            return outcome;
+        };
+        let prefixed = |error: OsError| OsError::new(error.kind, format!("{}: {}", op.name(), error.message));
+        let answer = outcome?;
+        match after {
+            After::Nothing => Ok(answer),
+            After::Open { max_bytes } => {
+                let (id, minted) = mint_device(&answer, max_bytes).map_err(prefixed)?;
+                self.gpu.completed(|table| table.add_device(id, max_bytes)).map_err(prefixed)?;
+                Ok(minted)
+            }
+            After::Close { device } => {
+                self.gpu.completed(|table| {
+                    table.close_device(device);
+                    Ok(())
+                })?;
+                Ok(answer)
+            }
+            After::Release { id } => {
+                self.gpu.completed(|table| {
+                    table.release(id);
+                    Ok(())
+                })?;
+                Ok(answer)
+            }
+            After::Mint { field, device, bytes, minted } => {
+                let id = answered_id(&answer, field).map_err(prefixed)?;
+                self.gpu
+                    .completed(|table| table.add_handle(id, minted.kind(), device, bytes))
+                    .map_err(prefixed)?;
+                with_field(&answer, field, minted.value(id, device)).map_err(prefixed)
+            }
+        }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
     fn gpu_granted(&self, orbital: Option<&str>, kind: GpuKind) -> Result<(), OsError> {
         if self
             .program()
@@ -880,52 +925,8 @@ impl RuntimeKernel {
         }
     }
 
-    /// The completion of a deferred gpu ask under host key `key`: what its answer does to the table takes hold now (a
-    /// device-open mints and registers the device, a create mints its handle). Any other key's outcome is returned as it
-    /// stands.
-    pub fn gpu_complete(
-        &self,
-        key: &str,
-        outcome: Result<Value, OsError>,
-    ) -> Result<Value, OsError> {
-        let Some((op, after)) = self.gpu.take_deferred(key) else {
-            return outcome;
-        };
-        let prefixed = |error: OsError| OsError::new(error.kind, format!("{}: {}", op.name(), error.message));
-        let answer = outcome?;
-        match after {
-            After::Nothing => Ok(answer),
-            After::Open { max_bytes } => {
-                let (id, minted) = mint_device(&answer, max_bytes).map_err(prefixed)?;
-                self.gpu.completed(|table| table.add_device(id, max_bytes)).map_err(prefixed)?;
-                Ok(minted)
-            }
-            After::Close { device } => {
-                self.gpu.completed(|table| {
-                    table.close_device(device);
-                    Ok(())
-                })?;
-                Ok(answer)
-            }
-            After::Release { id } => {
-                self.gpu.completed(|table| {
-                    table.release(id);
-                    Ok(())
-                })?;
-                Ok(answer)
-            }
-            After::Mint { field, device, bytes, minted } => {
-                let id = answered_id(&answer, field).map_err(prefixed)?;
-                self.gpu
-                    .completed(|table| table.add_handle(id, minted.kind(), device, bytes))
-                    .map_err(prefixed)?;
-                with_field(&answer, field, minted.value(id, device)).map_err(prefixed)
-            }
-        }
-    }
-
     pub(super) fn stage_key(&self) -> StageKey {
-        (self.step.scratches.kernel(), orbital_core_base::sync::current_thread())
+        self.scratch().id()
     }
 
     /// End the step: its gpu table changes take hold when `committed`, and are dropped otherwise.
@@ -1230,7 +1231,7 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     /// Answer a `gpu/*` op: validate it against the table and the grants, unwrap its handles to ids, ask the host, and
     /// mint the sealed handles of its answer. `None` for an op outside the family. A keyed `gpu/device-open` the host
-    /// defers answers later as a completion; [`Self::gpu_complete`] mints its device.
+    /// defers answers later as a completion; [`RuntimeKernel::gpu_complete`] mints its device.
     pub(super) fn gpu_os(
         &self,
         op: OsOp,
@@ -1284,40 +1285,40 @@ mod owner_staging_tests {
     #[test]
     fn an_owners_staged_gpu_change_survives_another_owners_failed_step() {
         let program = program();
-        assert!(a_keeps_its_staging_after_bs_failed_step(&program, &Owner::new("a"), &program, &Owner::new("b")), "another owner's failed step dropped this owner's staged gpu change");
+        assert!(a_keeps_its_staging_after_bs_failed_step(&program, &Owner::new(), &program, &Owner::new()), "another owner's failed step dropped this owner's staged gpu change");
     }
 
     #[test]
     fn control_two_programs_never_share_gpu_staging() {
         let (one, other) = (program(), program());
-        assert!(a_keeps_its_staging_after_bs_failed_step(&one, &Owner::new("a"), &other, &Owner::new("b")));
+        assert!(a_keeps_its_staging_after_bs_failed_step(&one, &Owner::new(), &other, &Owner::new()));
     }
 
-    /// An owner apart from the others on one kernel: entering it again resumes the same scratch.
-    struct Owner(crate::kernel::owners::Apart);
+    #[test]
+    fn a_turns_stage_key_is_its_own_scratchs_id() {
+        let program = program();
+        let turn = program.program_turn();
+        assert_eq!(turn.stage_key(), turn.scratch().id());
+    }
+
+    /// One run's scratch: staging is keyed by its id, so entering it again resumes the same staging.
+    struct Owner(std::sync::Arc<crate::kernel::run_scratch::RunScratch>);
 
     impl Owner {
-        fn new(label: &'static str) -> Self {
-            Self(crate::kernel::owners::Apart::new(label))
-        }
-
-        fn act(&self, kernel: &RuntimeKernel) -> crate::kernel::run_scratch::Acting {
-            self.0.act(kernel)
+        fn new() -> Self {
+            Self(Default::default())
         }
 
         fn settle_gpu(&self, kernel: &RuntimeKernel, committed: bool) {
-            let _acting = self.act(kernel);
-            kernel.settle_gpu(committed);
+            kernel.gpu.settle(self.0.id(), committed);
         }
 
         fn staged_gpu<R>(&self, kernel: &RuntimeKernel, f: impl FnOnce(&mut GpuTable) -> R) -> R {
-            let _acting = self.act(kernel);
-            kernel.gpu.staged(kernel.stage_key(), f)
+            kernel.gpu.staged(self.0.id(), f)
         }
 
         fn holds_staging(&self, kernel: &RuntimeKernel) -> bool {
-            let _acting = self.act(kernel);
-            kernel.gpu.inner.lock().staged.contains_key(&kernel.stage_key())
+            kernel.gpu.inner.lock().staged.contains_key(&self.0.id())
         }
     }
 
@@ -1346,7 +1347,7 @@ mod owner_staging_tests {
     #[test]
     fn overlapping_owner_steps_both_keep_the_devices_they_added() {
         let program = program();
-        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let (a, b) = (Owner::new(), Owner::new());
         adds_device(&program, &a, 1);
         adds_device(&program, &b, 2);
         a.settle_gpu(&program, true);
@@ -1359,7 +1360,7 @@ mod owner_staging_tests {
     #[test]
     fn control_owner_steps_one_after_the_other_keep_both_devices() {
         let program = program();
-        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let (a, b) = (Owner::new(), Owner::new());
         adds_device(&program, &a, 1);
         a.settle_gpu(&program, true);
         adds_device(&program, &b, 2);
@@ -1371,7 +1372,7 @@ mod owner_staging_tests {
     fn handle_add_and_device_close(overlap: bool) -> GpuTable {
         let program = program();
         seed_devices(&program, &[1, 2]);
-        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let (a, b) = (Owner::new(), Owner::new());
         a.staged_gpu(&program, |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
         if !overlap {
             a.settle_gpu(&program, true);
@@ -1403,7 +1404,7 @@ mod owner_staging_tests {
     /// right after `a`'s commit and after `b`'s failed settle.
     fn failed_step_after_a_commit(overlap: bool) -> (String, String) {
         let program = program();
-        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let (a, b) = (Owner::new(), Owner::new());
         adds_device(&program, &a, 1);
         if overlap {
             adds_device(&program, &b, 2);
@@ -1434,7 +1435,7 @@ mod owner_staging_tests {
     fn completion_during_a_step(overlap: bool) -> GpuTable {
         let program = program();
         seed_devices(&program, &[1]);
-        let a = Owner::new("a");
+        let a = Owner::new();
         let step = |a: &Owner| {
             a.staged_gpu(&program, |table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("add handle");
         };

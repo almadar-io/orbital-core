@@ -142,7 +142,7 @@ impl RuntimeKernel {
         let called = super::owners::CalledAnswer { call, replied };
         // The unit is driven on this kernel's turns and its caller answered when its run ends: one that waits on a store
         // call parks there, holding its instance (P-058 L2).
-        match self.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(Self::continuation_of(run))) {
+        match turn.admit_entry().map_err(DispatchError::from).and_then(|()| turn.drive_entry(Self::continuation_of(run))) {
             Err(error) => called.finish(Err(error)),
             Ok(progress) => {
                 self.drive_called(runner, progress, host.as_ref(), called, token)

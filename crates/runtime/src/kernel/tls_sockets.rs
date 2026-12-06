@@ -932,13 +932,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// The program cancelled `keys` (program keys of this step's owner): a socket operation parked under one ends.
-    pub(super) fn cancel_socket_ops(&self, keys: &[&str]) {
-        for key in keys {
-            self.tls.cancelled(&self.io.host_key(key));
-        }
-    }
-
     /// Whether `key` names a keyed TLS operation parked on a deferred raw ask.
     pub fn tls_pending(&self, key: &str) -> bool {
         self.tls.parked(key).is_some()
@@ -978,6 +971,14 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// The program cancelled `keys` (program keys of this step's owner): a socket operation parked under one ends.
+    pub(super) fn cancel_socket_ops(&self, keys: &[&str]) {
+        let (session, scratch) = (self.thread_session(), self.scratch());
+        for key in keys {
+            self.tls.cancelled(&self.io.host_key_in(session.as_deref(), &scratch, key));
+        }
+    }
+
     /// The kernel's answer to an `os/` ask it owns or that rides a TLS socket; `None` when the host answers it.
     pub(super) fn tls_os(
         &self,
@@ -1030,7 +1031,7 @@ impl crate::kernel::Turn<'_> {
         if !io.in_step() {
             return Err(fail(op, OsErrorKind::Unsupported, "a TLS socket is the kernel's, reached only from a resumable dispatch"));
         }
-        io.socket_os(op, args, key, principal, orbital, io.step_owner())
+        io.socket_os(op, args, key, principal, orbital, io.step_owner_in(self.thread_session().as_deref(), &self.scratch()))
     }
 
     /// A keyed row dropped (EXEC-HTTP-7): an operation in flight its row holds on a socket closes that socket.

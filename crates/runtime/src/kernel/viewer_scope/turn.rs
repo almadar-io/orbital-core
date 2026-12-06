@@ -216,7 +216,16 @@ impl<'k> Turn<'k> {
         if self.own_run.get() {
             return Ok(());
         }
-        self.kernel.admit_entry()
+        if self.inside_unit() && !self.kernel.nested_here() {
+            return Err(crate::kernel::KernelError::Internal("an entry on a thread running a step on this kernel is refused: a dispatch is a message to its process, never a run in place".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Whether this turn runs a step on its kernel: a unit it entered, or one its thread is stepping (until S5 deletes the
+    /// thread's units).
+    pub(crate) fn inside_unit(&self) -> bool {
+        self.units_entered.get() > 0 || self.kernel.inside_unit()
     }
 
     /// Mark this turn as running its own process's work in place until the guard drops.

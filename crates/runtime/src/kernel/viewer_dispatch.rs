@@ -107,8 +107,8 @@ pub struct ViewerThread {
 
 impl ViewerThread {
     /// What `turn` steps in now, as a turn of a dispatch it began enters it.
-    pub(crate) fn of_turn(turn: &super::Turn<'_>, host: Option<ThreadEntry>) -> Self {
-        ViewerThread { context: Arc::new(turn.thread_context().viewer_entry(turn.thread_detached())), host }
+    pub(crate) fn of_turn(turn: &super::Turn<'_>) -> Self {
+        ViewerThread { context: Arc::new(turn.thread_context().viewer_entry(turn.thread_detached())), host: None }
     }
 }
 

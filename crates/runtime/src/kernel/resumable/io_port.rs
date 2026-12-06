@@ -256,26 +256,31 @@ impl IoPort {
         self
     }
 
-    /// The session and scratch of the step this view asks for: the run's own, carried with the step, so a step recorded
-    /// on one thread and replayed on another keys its asks alike (G-ORBITAL-CORE-319). Outside a step, the thread's.
-    fn step_scope(&self, scope: &CallScope) -> (Option<Arc<str>>, Arc<crate::kernel::run_scratch::RunScratch>) {
+    /// The session and run scratch of the step this view asks for: the run's own, carried with the step, so a step
+    /// recorded on one thread and replayed on another keys its asks alike (G-ORBITAL-CORE-319). A view with no step
+    /// context has the program session and the run it was taken for, if any.
+    fn step_context(&self) -> (Option<Arc<str>>, Option<Arc<crate::kernel::run_scratch::RunScratch>>) {
         #[cfg(feature = "std")]
         if let Some(context) = self.step.as_ref().and_then(|step| step.asker().context()) {
-            return (context.session_held().cloned(), Arc::clone(context.run_scratch()));
+            return (context.session_held().cloned(), Some(Arc::clone(context.run_scratch())));
         }
-        ((scope.session)(), scope.scratches.current())
+        (None, self.run.clone())
     }
 
     /// The trait and row the step in flight runs a transition of: the step's own stamp, else the run's scratch. The
     /// singleton frame is the empty row: its reserved key holds a NUL a host thread name refuses, and a row id is never
     /// empty (EXEC-STEP-1a), so no row reads as it.
-    fn step_site_of(&self, scratch: &crate::kernel::run_scratch::RunScratch) -> (String, String) {
+    fn step_site_of(&self, scratch: Option<&crate::kernel::run_scratch::RunScratch>) -> (String, String) {
         let (trait_name, row) = match self.scratch().owner.lock().clone() {
             Some(owner) => owner,
-            None => (
-                scratch.step_site.read().as_ref().map(|(name, _)| name.clone()).unwrap_or_default(),
-                scratch.step_frame.read().clone().unwrap_or_default(),
-            ),
+            None => scratch
+                .map(|scratch| {
+                    (
+                        scratch.step_site.read().as_ref().map(|(name, _)| name.clone()).unwrap_or_default(),
+                        scratch.step_frame.read().clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default(),
         };
         let row = if row == crate::process_result::RUNTIME_SINGLETON { String::new() } else { row };
         (trait_name, row)
@@ -284,22 +289,40 @@ impl IoPort {
     /// The key a keyed ask of the step in flight carries to the host ([`host_call_key`]); a port outside a kernel hands
     /// the host the program's key as it stands.
     pub(crate) fn host_key(&self, key: &str) -> String {
-        let Some(scope) = &self.call_scope else { return key.to_string() };
-        let (session, scratch) = self.step_scope(scope);
-        let (trait_name, row) = self.step_site_of(&scratch);
+        if self.call_scope.is_none() {
+            return key.to_string();
+        }
+        let (session, run) = self.step_context();
+        let (trait_name, row) = self.step_site_of(run.as_deref());
         host_call_key(session.as_deref(), &trait_name, &row, key)
+    }
+
+    /// [`Self::host_key`] for a turn: the session and run it names, never the thread's.
+    pub(crate) fn host_key_in(&self, session: Option<&str>, run: &crate::kernel::run_scratch::RunScratch, key: &str) -> String {
+        let (trait_name, row) = self.step_site_of(Some(run));
+        host_call_key(session, &trait_name, &row, key)
     }
 
     /// The owner the step in flight runs for, scoped as [`Self::host_key`] scopes its keys; `None` outside a step.
     #[cfg(feature = "wire-drivers")]
     pub(crate) fn step_owner(&self) -> Option<OwnerLabel> {
-        let scope = self.call_scope.as_ref()?;
-        let (session, scratch) = self.step_scope(scope);
-        let (trait_name, row) = self.step_site_of(&scratch);
+        self.call_scope.as_ref()?;
+        let (session, run) = self.step_context();
+        let (trait_name, row) = self.step_site_of(run.as_deref());
         if trait_name.is_empty() {
             return None;
         }
         Some(OwnerLabel { session, trait_name, row })
+    }
+
+    /// [`Self::step_owner`] for a turn: the session and run it names, never the thread's.
+    #[cfg(feature = "wire-drivers")]
+    pub(crate) fn step_owner_in(&self, session: Option<&str>, run: &crate::kernel::run_scratch::RunScratch) -> Option<OwnerLabel> {
+        let (trait_name, row) = self.step_site_of(Some(run));
+        if trait_name.is_empty() {
+            return None;
+        }
+        Some(OwnerLabel { session: session.map(Arc::from), trait_name, row })
     }
 
     /// The configured clock's time in epoch milliseconds, when the kernel has one ([`Self::clock`] reads it first).

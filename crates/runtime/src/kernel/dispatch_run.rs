@@ -449,7 +449,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
     pub fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
-        if let Err(error) = self.admit_entry() {
+        if let Err(error) = self.program_turn().admit_entry() {
             return InboundStart::Admitted(Box::new(Err(error.into())));
         }
         let admitted = match self.admit_envelope(&envelope) {

@@ -103,9 +103,9 @@ impl Held {
     pub(crate) fn answer_asks(&mut self, kernel: &RuntimeKernel, continuation: &DispatchContinuation, requests: &[PendingRequest]) -> Vec<IoReply> {
         let program = self.program.upgrade();
         let on = program.as_deref().unwrap_or(kernel);
-        let _viewer = self.viewer_thread().map(|thread| on.enter_viewer_thread(&thread));
+        let _viewer = self.viewer_thread().map(|thread| on.viewer_turn(&thread));
         let _requester = match &self.reply {
-            Some(ReplyTo::Completion(end)) => Some(kernel.enter_context(&end.context)),
+            Some(ReplyTo::Completion(end)) => Some(kernel.turn(Arc::clone(&end.context))),
             _ => None,
         };
         let replies = {
@@ -271,12 +271,12 @@ impl RuntimeKernel {
             Ok(guard) => guard,
             Err(error) => return self.end_held(runner, held, Err(DispatchError::Kernel(error))),
         };
-        let _requester = match &held.reply {
-            Some(ReplyTo::Completion(end)) => Some(self.enter_context(&end.context)),
+        let requester = match &held.reply {
+            Some(ReplyTo::Completion(end)) => Some(self.turn(Arc::clone(&end.context))),
             _ => None,
         };
-        if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
-            self.turn(Arc::clone(&end.context)).route_resumed(&end.site, &mut end.route);
+        if let (Some(ReplyTo::Completion(end)), Some(requester)) = (held.reply.as_mut(), requester.as_ref()) {
+            requester.route_resumed(&end.site, &mut end.route);
         }
         let _now = self.io.kernel_answers().then(|| self.answer_kernel_now_in(Arc::clone(continuation.run.run_scratch())));
         let replies = match asked.map(|asked| asked.replies) {

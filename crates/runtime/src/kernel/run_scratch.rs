@@ -8,8 +8,22 @@ use std::prelude::v1::*;
 
 use super::*;
 
+static SCRATCH_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The identity of one run's scratch: every scratch takes the next number, so it names a run in flight whichever kernel,
+/// thread or process steps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScratchId(u64);
+
+impl Default for ScratchId {
+    fn default() -> Self {
+        Self(SCRATCH_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RunScratch {
+    id: ScratchId,
     /// The answerer the run's drive installed for its asks ([`crate::resumable::IoPort::answer_now_in`]), held on the run's
     /// scratch so two drives on one kernel never answer each other's asks.
     pub(crate) answerer: orbital_core_base::sync::Mutex<Option<crate::resumable::NowCall>>,
@@ -55,6 +69,13 @@ pub(crate) struct RunScratch {
     pub(super) held_origin: RwLock<Option<envelope::Origin>>,
     /// The state a step committed as it suspended on I/O (G-CROSS-259), for the resumable run to carry.
     pub(crate) suspended_commit: RwLock<Option<ProvisionalCommit>>,
+}
+
+impl RunScratch {
+    /// The number this run's scratch was born with.
+    pub(crate) fn id(&self) -> u64 {
+        self.id.0
+    }
 }
 
 std::thread_local! {

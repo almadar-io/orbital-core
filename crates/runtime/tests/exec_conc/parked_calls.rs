@@ -985,7 +985,7 @@ fn a_row_kernel_delivery_that_reads_a_store_parks_and_another_rows_call_on_that_
     detached(&served.kernel, "Sender", "SEND_TOUCH", json!({ "key": touched }));
     ended(&begin_call(&served.kernel, "pr", "POKE_ROW", json!({ "key": z })), "the viewer's call to another row on the held kernel");
     assert_eq!(line_state(&served.kernel, &z), "worked");
-    until("the delivery to another row on the held kernel ran", || line_state(&served.kernel, &touched) == "touched");
+    until("the delivery to another row on the held kernel ran and ended", || line_state(&served.kernel, &touched) == "touched" && !ended_in_order(&served, &["TOUCH", "POKE_READ"]).is_empty());
     assert_eq!(ended_in_order(&served, &["TOUCH", "POKE_READ"]), ["TOUCH"], "the delivery to the parked row ran ahead of the parked one's rest");
     complete_asks_until(&served, "the parked delivery and the one behind it ended", || ended_in_order(&served, &["TOUCH", "POKE_READ"]).len() == 3);
     assert_eq!(ended_in_order(&served, &["TOUCH", "POKE_READ"]), ["TOUCH", "POKE_READ", "TOUCH"], "the parked row's own delivery did not wait for its rest");
