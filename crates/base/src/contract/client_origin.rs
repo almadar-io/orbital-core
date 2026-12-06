@@ -488,7 +488,17 @@ pub fn client_origin(
     for (emitter, part) in client_ticks.iter().chain(&browser_ticks) {
         hear(emitter, part, &mut legs);
     }
+    // The host replays an `[optimistic]` emitter's own step and cascades from it, so only a `[client]` emitter's
+    // listeners are legs a client sends (EXEC-DIST-2).
+    let client_only: HashSet<&str> = traits
+        .iter()
+        .filter(|d| d.dispatch_mode(None, &Residence::none()) == DispatchMode::HybridClientOnly)
+        .map(|d| d.name.as_str())
+        .collect();
     while let Some((trait_name, event)) = legs.pop() {
+        if !client_only.contains(trait_name.as_str()) {
+            continue;
+        }
         for (step_event, part) in steps.get(&trait_name).into_iter().flatten() {
             if *step_event == event {
                 hear(&trait_name, part, &mut legs);

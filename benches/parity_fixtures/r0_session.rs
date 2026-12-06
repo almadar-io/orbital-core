@@ -52,8 +52,8 @@ impl Session for KernelSession {
             Some(p) => orbital_core::json_value::from_json_value(&p).map_err(|e| format!("payload: {e}"))?,
             None => Value::Object(Default::default()),
         };
-        let outcomes = self
-            .kernel
+        let turn = self.kernel.program_turn();
+        let outcomes = turn
             .dispatch(&step.trait_name, None, &step.event, payload)
             .map_err(|e| format!("{}.{}: {e}", step.trait_name, step.event))?;
         let response =
@@ -61,7 +61,7 @@ impl Session for KernelSession {
         let response = serde_json::to_value(&response).map_err(|e| e.to_string())?;
         let mut states = Map::new();
         for name in &self.orbital_traits {
-            if let Some(state) = self.kernel.get_state(name, None) {
+            if let Some(state) = turn.get_state(name, None) {
                 states.insert(name.clone(), Json::String(state.current_state));
             }
         }

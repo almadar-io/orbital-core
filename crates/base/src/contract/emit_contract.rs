@@ -72,18 +72,20 @@ pub struct ShapeField {
     /// The producer may leave this field out; a consumer declaring it `!` is refused the delivery that lacks it. A
     /// field neither `required` nor `omittable` states nothing about its presence.
     pub omittable: bool,
+    /// The closed set of strings the field holds; empty when the field is not a literal union.
+    pub values: &'static [&'static str],
 }
 
 const fn field(name: &'static str, field_type: &'static str) -> ShapeField {
-    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: false }
+    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: false, values: &[] }
 }
 
 const fn required_field(name: &'static str, field_type: &'static str) -> ShapeField {
-    ShapeField { name, field_type, fields: &[], open: false, required: true, omittable: false }
+    ShapeField { name, field_type, fields: &[], open: false, required: true, omittable: false, values: &[] }
 }
 
 const fn omittable_field(name: &'static str, field_type: &'static str) -> ShapeField {
-    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: true }
+    ShapeField { name, field_type, fields: &[], open: false, required: false, omittable: true, values: &[] }
 }
 
 /// What distinguishes a call site within one operator's contract.
@@ -193,12 +195,15 @@ pub const TAB_WATCH_SHAPE: &[ShapeField] = &[field("watchId", "string"), field("
 /// `browser/tab-unwatch` hands back whether the watch was kept and the call's key.
 pub const TAB_UNWATCH_SHAPE: &[ShapeField] = &[field("stopped", "boolean"), field("key", "string")];
 
+/// The treatments `browser/tab-apply` takes and hands back.
+pub const TAB_TREATMENTS: &[&str] = &["hide", "blur", "highlight", "label", "restore"];
+
 /// `browser/tab-apply` hands back whether the element took the treatment, where, and the call's key.
 pub const TAB_APPLY_SHAPE: &[ShapeField] = &[
     field("applied", "boolean"),
     field("tab", "number"),
     field("elementId", "string"),
-    field("treatment", "string"),
+    ShapeField { values: TAB_TREATMENTS, ..field("treatment", "string") },
     field("key", "string"),
 ];
 
@@ -375,6 +380,7 @@ fn shape_of_fields(fields: &HashMap<String, OperatorTypeRef>, optional: &[String
             open: nested_open(&fields[name]),
             required: !optional.contains(name),
             omittable: optional.contains(name),
+            values: &[],
         })
         .collect();
     Box::leak(shape.into_boxed_slice())
@@ -430,7 +436,7 @@ fn answered(declared: ProducedPayload) -> ProducedPayload {
     let record: Vec<ShapeField> = fields.iter().filter(|f| f.name != "key").copied().collect();
     let mut shape = Vec::with_capacity(2);
     if !record.is_empty() {
-        shape.push(ShapeField { name: ANSWER_FIELD, field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: true, omittable: false });
+        shape.push(ShapeField { name: ANSWER_FIELD, field_type: "object", fields: Box::leak(record.into_boxed_slice()), open: false, required: true, omittable: false, values: &[] });
     }
     shape.push(field("key", "string"));
     ProducedPayload::Shape(Box::leak(shape.into_boxed_slice()))
