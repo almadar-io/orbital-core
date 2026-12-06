@@ -10,6 +10,12 @@ use orbital_core_base::sync::Mutex;
 pub trait SessionPending: Send + Sync {
     fn pending(&self, session: &str) -> bool;
 
+    /// Whether any finite ask (a deferred call, a completion being delivered) is in flight, whatever its session;
+    /// a stream is not. A guest's opener session is held while this is true of the guest's host (EXEC-DIST-9).
+    fn work_in_flight(&self) -> bool {
+        false
+    }
+
     /// The host's per-key tables, `(table, entries)`, for `program/inputs { turns }`'s `tables`.
     fn tables(&self) -> Vec<(&'static str, usize)> {
         Vec::new()
@@ -268,9 +274,16 @@ impl SessionLives {
         let pending = self.pending.read().clone();
         let expiry = *self.unconnected_expiry_ms.read();
         let now = orbital_core_base::time_util::now_millis();
+        let guest_busy: std::collections::HashSet<String> = self
+            .guests
+            .read()
+            .values()
+            .filter(|guest| guest.kernel.work_in_flight())
+            .filter_map(|guest| guest.opener_session.clone())
+            .collect();
         move |session: &str, life: &Life| {
             let ended = life.dropped || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry));
-            ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session))
+            ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session)
         }
     }
 
@@ -435,6 +448,11 @@ impl RuntimeKernel {
     /// work it reported pending ends, and on each tick pass.
     pub fn free_quiet_sessions(&self) {
         self.session_lives.free_quiet();
+    }
+
+    /// Whether this kernel's host reports a finite ask in flight ([`SessionPending::work_in_flight`]).
+    pub(crate) fn work_in_flight(&self) -> bool {
+        self.session_lives.pending.read().as_ref().is_some_and(|pending| pending.work_in_flight())
     }
 
     /// Ask for `session`'s end (EXEC-DIST-9); `false` when it ended here, its host no longer serving the kernel.

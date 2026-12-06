@@ -4,16 +4,22 @@ use std::prelude::v1::*;
 
 use crate::schema::sexpr::SExpression;
 
-/// The path of a route: its query and fragment dropped. Every matcher here reads a route through it.
-fn route_path(route: &str) -> &str {
-    route.split(['?', '#']).next().unwrap_or("")
+/// The path part of a concrete path or a pattern: a concrete path's query and fragment, and a pattern's
+/// declared query names (`/callback?code&state`), never take part in matching.
+fn path_part(text: &str) -> &str {
+    text.split(['?', '#']).next().unwrap_or("")
+}
+
+/// The query names a pattern declares after `?`, joined by `&` (EXEC-ENDPOINT-7).
+fn declared_query_names(pattern: &str) -> impl Iterator<Item = &str> {
+    pattern.split_once('?').map_or("", |(_, names)| names).split('&').filter(|name| !name.is_empty())
 }
 
 /// A concrete path matches a pattern when the segment counts agree and every pattern
-/// segment is either a `:param` or the same literal; a query or fragment is ignored.
+/// segment is either a `:param` or the same literal.
 pub fn path_matches_pattern(path: &str, pattern: &str) -> bool {
-    let path_parts: Vec<&str> = route_path(path).split('/').filter(|s| !s.is_empty()).collect();
-    let pattern_parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let path_parts: Vec<&str> = path_part(path).split('/').filter(|s| !s.is_empty()).collect();
+    let pattern_parts: Vec<&str> = path_part(pattern).split('/').filter(|s| !s.is_empty()).collect();
     if path_parts.len() != pattern_parts.len() {
         return false;
     }
@@ -55,7 +61,8 @@ pub fn best_path_match<'a>(path: &str, patterns: impl IntoIterator<Item = &'a st
 /// seed, EXEC-ENDPOINT-3): for each prefix, the pattern `best_path_match` picks, paired with the concrete prefix.
 /// A query or fragment is ignored; the root is not an ancestor entry.
 pub fn ancestor_matches<'a>(path: &str, patterns: &[&'a str]) -> Vec<(String, &'a str)> {
-    let segments: Vec<&str> = route_path(path).split('/').filter(|s| !s.is_empty()).collect();
+    let clean = path.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
     (1..segments.len())
         .filter_map(|depth| {
             let prefix = format!("/{}", segments[..depth].join("/"));
@@ -68,8 +75,8 @@ pub fn ancestor_matches<'a>(path: &str, patterns: &[&'a str]) -> Vec<(String, &'
 /// name the pattern declares (EXEC-ENDPOINT-7): percent-decoded, empty text when the query lacks it; a query key the
 /// pattern does not declare, and the fragment, never reach the page.
 pub fn route_params(pattern: &str, path: &str) -> Option<crate::value::ValueMap> {
-    let route: Vec<&str> = pattern.trim_matches('/').split('/').collect();
-    let actual: Vec<&str> = route_path(path).trim_matches('/').split('/').collect();
+    let route: Vec<&str> = path_part(pattern).trim_matches('/').split('/').collect();
+    let actual: Vec<&str> = path_part(path).trim_matches('/').split('/').collect();
     if route.len() != actual.len() {
         return None;
     }
@@ -166,6 +173,7 @@ mod tests {
         assert!(ancestor_matches("/docs", &["/", "/docs"]).is_empty());
     }
 
+    // EXEC-ENDPOINT-7: a declared query name reaches the page; an undeclared key never does.
     #[test]
     fn a_pattern_declaring_query_names_matches_the_path_and_delivers_their_values() {
         let pattern = "/connect/callback?code&state";

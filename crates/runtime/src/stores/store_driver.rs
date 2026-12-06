@@ -128,7 +128,7 @@ pub struct StoredReference {
     pub on_delete: orbital_core_base::schema::types::OnDelete,
 }
 
-/// The fields a row of `def` stores: every declared field but the `@intrinsic` and `@derived` ones. `same_store`
+/// The fields a row of `def` stores: every declared field but the `@intrinsic` ones (a `@derived` field's value is kept). `same_store`
 /// answers, for a relation's target entity the same store keeps, its declared collection (`Some(None)` for none).
 pub fn stored_columns(def: &EntityDefinition, same_store: &dyn Fn(&str) -> Option<Option<String>>) -> Vec<StoredColumn> {
     def.fields

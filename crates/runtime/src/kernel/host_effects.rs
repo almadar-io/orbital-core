@@ -311,7 +311,7 @@ impl crate::kernel::Turn<'_> {
         let caller = ServiceCaller::of_user(&ctx.user);
         let principal = caller.as_ref().map(|caller| caller.principal.as_str());
         let (orbital, _) = self.caller_position();
-        let host_key = key.map(|key| self.io.host_key_in(self.thread_session().as_deref(), &self.scratch(), key));
+        let host_key = key.map(|key| self.io.host_key_in(self.naming_session().as_deref(), &self.scratch(), key));
         let host_key = host_key.as_deref();
         #[cfg(feature = "wire-drivers")]
         let outcome = self

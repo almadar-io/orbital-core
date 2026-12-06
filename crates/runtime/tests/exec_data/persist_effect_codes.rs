@@ -974,7 +974,8 @@ fn declared_columns() -> serde_json::Value {
     serde_json::json!([
         { "name": "id", "type": "string" }, { "name": "used", "type": "boolean" },
         { "name": "status", "type": "string" }, { "name": "owner", "type": "string" },
-        { "name": "seenAt", "type": "instant" }, { "name": "watchers", "type": "relation", "many": true }
+        { "name": "seenAt", "type": "instant" }, { "name": "watchers", "type": "relation", "many": true },
+        { "name": "label", "type": "string" }
     ])
 }
 

@@ -243,6 +243,7 @@ impl SentUnit {
             completion: false,
             listen_key: None,
             row: Some(row.to_string()),
+            asker: None,
         };
         SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), visited: Default::default(), steps: 0, memory: Default::default(), context: Arc::default() }
     }

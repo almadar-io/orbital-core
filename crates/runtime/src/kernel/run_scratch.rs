@@ -63,7 +63,7 @@ pub(crate) struct RunScratch {
     pub(super) program_inbox: RwLock<VecDeque<CascadeItem>>,
     /// Deliveries a program-session step made for a viewer (its asker) to a trait that has one instance per session: taken
     /// into the run after each unit and stepped in the asker's session (EXEC-DIST-9, owner ruling 2026-11-25).
-    pub(super) asker_inbox: RwLock<VecDeque<CascadeItem>>,
+    pub(super) asker_inbox: RwLock<VecDeque<(Arc<str>, CascadeItem)>>,
     /// The origin of the dispatch whose unit the run is stepping, `None` between units.
     pub(super) held_origin: RwLock<Option<envelope::Origin>>,
     /// The state a step committed as it suspended on I/O (G-CROSS-259), for the resumable run to carry.

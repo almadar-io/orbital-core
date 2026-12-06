@@ -257,7 +257,7 @@ impl IoPort {
     fn step_context(&self) -> (Option<Arc<str>>, Option<Arc<crate::kernel::run_scratch::RunScratch>>) {
         #[cfg(feature = "std")]
         if let Some(context) = self.step.as_ref().and_then(|step| step.asker().context()) {
-            return (context.session_held().cloned(), Some(Arc::clone(context.run_scratch())));
+            return (context.naming_session(), Some(Arc::clone(context.run_scratch())));
         }
         (None, self.run.clone())
     }

@@ -50,18 +50,6 @@ impl RuntimeKernel {
         self.program_turn().start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
     }
 
-    /// [`Self::start_inbound`] for a delivery that names the session it runs as (the host has entered it): dispatched as
-    /// that session's viewer dispatches to the handler, so `@user` is the identity bound to the session (EXEC-FIELD-3).
-    pub fn start_inbound_as_session<'a>(
-        &self,
-        route: &InboundRoute,
-        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
-        raw_body: &str,
-        credential: Option<&str>,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch(&route.trait_name, None, &route.event, inbound_payload(route, headers, raw_body, credential), None, None)
-    }
-
     /// [`Self::start_inbound`] run straight through, for a blocking host: the delivery's whole answer.
     pub fn deliver_inbound<'a>(
         &self,
@@ -213,6 +201,43 @@ pub struct InboundWait {
     lineage: Arc<super::mount_barrier::MountLineage>,
     pool: std::sync::Weak<super::owners::OwnerPool>,
     _enrolled: super::reply_wait::Enrolled,
+}
+
+impl RuntimeKernel {
+    /// Where a delivery naming `session` runs: in that session's process when its handler runs per session, else
+    /// (a boot trait) in the program's process working for that session's viewer ([`crate::kernel::Turn::start_inbound_as_session`]).
+    pub fn inbound_session<'s>(&self, route: &InboundRoute, session: Option<&'s str>) -> Option<&'s str> {
+        session.filter(|_| !self.program().boot_traits.contains(&route.trait_name))
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// [`RuntimeKernel::start_inbound`] for a delivery its session's own process runs ([`RuntimeKernel::inbound_session`]):
+    /// dispatched as that session's viewer dispatches to the handler, so `@user` is the identity bound to the session (EXEC-FIELD-3).
+    pub fn start_inbound_in_session<'a>(
+        &self,
+        route: &InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch(&route.trait_name, None, &route.event, inbound_payload(route, headers, raw_body, credential), None, None)
+    }
+
+    /// [`RuntimeKernel::start_inbound`] for a delivery that names the session it works for: the program's message, as
+    /// every inbound delivery is, working for that session's viewer, so `@user` is the identity bound to the session
+    /// (EXEC-FIELD-3) in the handler and in every boot trait it reaches (EXEC-DIST-9). This turn is the program's.
+    pub fn start_inbound_as_session<'a>(
+        &self,
+        session: &str,
+        route: &InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let _asker = self.enter_asker(Some(Arc::from(session)));
+        self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
+    }
 }
 
 #[cfg(feature = "std")]

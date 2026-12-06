@@ -452,6 +452,9 @@ impl crate::kernel::Turn<'_> {
         self.forget_row_deadlines(trait_name, row);
         #[cfg(feature = "wire-drivers")]
         self.end_socket_holder_row(trait_name, row);
+        if self.thread_session().is_none() {
+            self.forget_row_asker(trait_name, row);
+        }
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }

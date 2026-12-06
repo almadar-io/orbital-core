@@ -262,6 +262,12 @@ impl<'k> Turn<'k> {
         self.innermost(|frame| frame.context.session.clone())
     }
 
+    /// The viewer a keyed ask of this turn names to the host: its session, else the viewer its program-session step works
+    /// for; none on the store seam (EXEC-DIST-9).
+    pub(crate) fn naming_session(&self) -> Option<Arc<str>> {
+        self.innermost(|frame| frame.context.naming_session())
+    }
+
     /// The viewer the program-session step this turn runs works for, when one asked for it.
     pub(crate) fn thread_asker(&self) -> Option<Arc<str>> {
         self.innermost(|frame| frame.context.asker.clone())

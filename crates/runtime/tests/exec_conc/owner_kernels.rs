@@ -423,8 +423,23 @@ fn control_sessions_and_rows_are_both_owned_by_schedulers() {
 
 struct NoRunner;
 
+struct NoAnswers;
+
+impl orbital_core_runtime::kernel::process_drive::AskScope for NoAnswers {
+    fn answer(&self, _: &RuntimeKernel, _: &orbital_core_runtime::resumable::IoRequest) -> orbital_core_runtime::resumable::IoAnswer {
+        orbital_core_runtime::resumable::IoAnswer::Unprovided
+    }
+}
+
 impl orbital_core_runtime::kernel::owners::OwnerRunner for NoRunner {
-    fn run_owned(&self, _: &RuntimeKernel, _: (&str, &str, &str), _: orbital_core_runtime::resumable::Progress<orbital_core_runtime::resumable::DispatchOutcomes>) {}
+    fn scope(&self, _: orbital_core_runtime::kernel::process_drive::AskScopeOf<'_>) -> Box<dyn orbital_core_runtime::kernel::process_drive::AskScope> {
+        Box::new(NoAnswers)
+    }
+    fn report(&self, _: &orbital_core_runtime::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>) {}
+    fn run_completion(&self, _: &RuntimeKernel, _: orbital_core_runtime::kernel::owners::OwnerCompletion, _: bool) {}
+    fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
+        false
+    }
 }
 
 /// Drops a served program kernel, after its owner pool was made when `make_pool`, and says whether the program's store
@@ -438,7 +453,7 @@ fn store_outlives_dropped_program(make_pool: bool) -> bool {
     let runner: Arc<dyn orbital_core_runtime::kernel::owners::OwnerRunner> = Arc::new(NoRunner);
     kernel.serve_owners(Arc::downgrade(&runner));
     if make_pool {
-        assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", "h1"), &kernel), "the keyed row is a scheduler's, so the pool was made");
+        assert!(kernel.place_of_site("Line", "h1").is_some(), "the keyed row is a scheduler's, so the pool was made");
     }
     let program = Arc::downgrade(&kernel);
     let held = Arc::downgrade(&store);

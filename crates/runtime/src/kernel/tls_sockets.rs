@@ -973,7 +973,7 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     /// The program cancelled `keys` (program keys of this step's owner): a socket operation parked under one ends.
     pub(super) fn cancel_socket_ops(&self, keys: &[&str]) {
-        let (session, scratch) = (self.thread_session(), self.scratch());
+        let (session, scratch) = (self.naming_session(), self.scratch());
         for key in keys {
             self.tls.cancelled(&self.io.host_key_in(session.as_deref(), &scratch, key));
         }

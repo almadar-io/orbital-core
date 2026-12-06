@@ -1110,6 +1110,7 @@ mod session_end_tests {
             completion: false,
             listen_key: None,
             row: Some("r1".to_string()),
+            asker: None,
         }
     }
 

@@ -98,6 +98,12 @@ impl RunContext {
         self.session.clone().or_else(|| self.asker.clone())
     }
 
+    /// The viewer a keyed ask of this run names to the host: its session, else the viewer its program-session step works
+    /// for; a store driver's step (on the seam) names none (EXEC-DIST-9).
+    pub(crate) fn naming_session(&self) -> Option<Arc<str>> {
+        self.session.clone().or_else(|| if self.seam { None } else { self.asker.clone() })
+    }
+
     /// Fix the run as detached unless it already carries a detachment.
     pub(crate) fn carry_detached(&self) {
         let _ = self.carried.get_or_init(|| Carried { detached: true });
@@ -292,6 +298,20 @@ impl Drop for SessionEntry {
 }
 
 impl RuntimeKernel {
+    /// Remember that `asker`'s request opened `trait_name`'s program-session row `row` (EXEC-DIST-9).
+    pub(super) fn remember_row_asker(&self, trait_name: &str, row: &str, asker: Arc<str>) {
+        self.sessions.row_askers.write().insert((trait_name.to_string(), row.to_string()), asker);
+    }
+
+    /// The viewer whose request opened `trait_name`'s program-session row `row`, when a viewer's did.
+    pub(super) fn row_asker(&self, trait_name: &str, row: &str) -> Option<Arc<str>> {
+        self.sessions.row_askers.read().get(&(trait_name.to_string(), row.to_string())).cloned()
+    }
+
+    pub(super) fn forget_row_asker(&self, trait_name: &str, row: &str) {
+        self.sessions.row_askers.write().remove(&(trait_name.to_string(), row.to_string()));
+    }
+
     /// Take the locale and theme the run's own session is bound to now, unless an outer run already fixed them.
     fn fix_starting_view(&self, context: &RunContext) {
         let session = context.session.as_ref();

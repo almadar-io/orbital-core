@@ -199,6 +199,11 @@ impl Completions {
         delivering || self.handing.lock().contains_key(key)
     }
 
+    /// Whether a claimed completion is still being delivered.
+    pub fn delivering_any(&self) -> bool {
+        !self.delivering.lock().is_empty()
+    }
+
     /// The keys of every open call, sorted: completions still wanted (streams, pending deferred answers), claimed
     /// completions whose delivery has not finished, and stream items still being handed, open until their dispatch has
     /// run even when it closed the stream (G-ORBITAL-CORE-157).
@@ -592,6 +597,10 @@ impl crate::kernel::SessionPending for OsSessionPending {
             ("keyedAsksOldestMs", keyed_oldest),
         ]
     }
+
+    fn work_in_flight(&self) -> bool {
+        self.completions.delivering_any() || self.sink.finite_pending(&self.completions.live_keys())
+    }
 }
 
 /// Dispatches a completion into a kernel as the event of the call's route: `emit.success` with the result
@@ -830,21 +839,24 @@ impl DispatchScope {
         let viewer = || self.requester.asker_held().or_else(|| self.requester.session_held());
         let Some(kernel) = self.kernel.upgrade() else {
             let asker = if session.is_none() { viewer() } else { None };
-            if session == self.requester.session_held() && asker == self.requester.asker_held() && self.requester.store_frame.is_none() {
+            let client_id = self.requester.client_id.clone().or_else(|| session.as_deref().map(str::to_string));
+            if client_id == self.requester.client_id && session == self.requester.session_held() && asker == self.requester.asker_held() && self.requester.store_frame.is_none() {
                 return self.requester.clone();
             }
             let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
-            return Arc::new(Requester { client_id: self.requester.client_id.clone(), lineage: self.requester.lineage.clone(), store_frame: None, context });
+            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context });
         };
         let asked = match session.as_deref() { Some(stepped) => kernel.host_turn(Some(stepped)), None => kernel.program_turn() }.ask_context(key);
         let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
         let detached = session.is_none() && asker.is_none() && self.requester.lineage.is_none();
         let context = asked.stepping_as(session.clone(), asker.clone(), detached);
-        let same = session == self.requester.session_held() && asker.is_none() && self.requester.store_frame.is_none() && Arc::ptr_eq(&self.requester.context, &context);
+        // The session is the tab's client id (EXEC-DIST-9): a dispatch no tab sent answers the viewer its step asked for.
+        let client_id = self.requester.client_id.clone().or_else(|| session.as_deref().map(str::to_string));
+        let same = client_id == self.requester.client_id && session == self.requester.session_held() && asker.is_none() && self.requester.store_frame.is_none() && Arc::ptr_eq(&self.requester.context, &context);
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id: self.requester.client_id.clone(), lineage: self.requester.lineage.clone(), store_frame: None, context })
+        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context })
     }
 
     /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
@@ -1825,7 +1837,7 @@ mod tests {
         scope.requester = Arc::new(Requester { client_id: None, ..(*scope.requester).clone() });
         let next = scope.requester_of_ask(&key, None);
         assert_eq!(next.client_id.as_deref(), Some("tab-1"));
-        assert_eq!(next.session.as_deref(), Some("tab-1"));
+        assert_eq!(next.session(), Some("tab-1"));
     }
 
     #[test]

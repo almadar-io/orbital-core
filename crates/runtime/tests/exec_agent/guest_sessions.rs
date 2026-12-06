@@ -916,7 +916,7 @@ impl orbital_core_runtime::kernel::SessionPending for GuestWork {
     }
 }
 
-fn closed_tab_with_guest_work(busy: bool) -> (RuntimeKernel, String, Arc<GuestWork>) {
+fn closed_tab_with_guest_work(busy: bool) -> (Arc<RuntimeKernel>, String, Arc<GuestWork>) {
     let kernel = session_opener();
     let stream = kernel.open_session_stream("tab-a");
     let handle = open_in_session(&kernel, "tab-a");

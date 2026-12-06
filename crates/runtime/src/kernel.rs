@@ -296,8 +296,14 @@ struct RepaintJob {
     visited: Arc<orbital_core_base::sync::Mutex<HashSet<String>>>,
 }
 
+/// The viewer whose request opened a program-session keyed row, by (trait, row).
+type RowAskers = HashMap<(String, String), Arc<str>>;
+
 /// Which sessions are scratch ones, who an anonymous viewer is, and the sessions that have ended.
 struct Sessions {
+    /// The viewer whose request opened each keyed row of a program-session trait, by trait and row (EXEC-DIST-9): a later
+    /// step of that row works for that viewer, whoever started it.
+    row_askers: Arc<RwLock<RowAskers>>,
     scratch_sessions: Arc<std::sync::atomic::AtomicU64>,
     /// `@user` of a session with no bound identity.
     anonymous: Value,
@@ -837,6 +843,7 @@ impl RuntimeKernel {
             gpu: Arc::default(),
             introspect,
             sessions: Sessions {
+                row_askers: Arc::default(),
                 scratch_sessions: Arc::default(),
                 anonymous: identity_session::anonymous_user(),
                 ended_sessions,

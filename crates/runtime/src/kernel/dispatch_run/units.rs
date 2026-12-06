@@ -77,6 +77,7 @@ impl RuntimeKernel {
             completion: false,
             listen_key: None,
             row: Some(row),
+            asker: None,
         }
     }
 
@@ -136,7 +137,7 @@ impl RuntimeKernel {
             })),
             tick: None,
             program,
-            for_asker: false,
+            for_asker: None,
             span,
         });
         let called = super::owners::CalledAnswer { call, replied };
@@ -287,7 +288,7 @@ impl crate::kernel::Turn<'_> {
         self.hold_origin(origin);
         let _deliver = in_flight.span.clone().entered();
         let program_scope = in_flight.program || *program;
-        let for_asker = in_flight.for_asker.then(|| asker_deliveries.as_ref().map(|held| Arc::clone(&held.asker))).flatten();
+        let for_asker = in_flight.for_asker.clone();
         let session = match &for_asker {
             Some(viewer) => Some(Arc::clone(viewer)),
             None if program_scope => None,
@@ -298,16 +299,14 @@ impl crate::kernel::Turn<'_> {
         let unit_asker = if program_scope || viewerless_tick { asker } else { context.asker().cloned() };
         let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned())) };
         let _unit = self.enter_unit(Arc::clone(&scope.context));
-        let worked_for = scope.asker().cloned();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
         let stepped = self.step_seed(in_flight, outcomes, *isolated, parks, child, &scope);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-end");
         program_deliveries.extend(std::mem::take(&mut *self.scratch().program_inbox.write()));
-        let for_viewer = std::mem::take(&mut *self.scratch().asker_inbox.write());
-        if let (Some(asker), false) = (worked_for, for_viewer.is_empty()) {
-            asker_deliveries.get_or_insert_with(|| Box::new(AskerDeliveries { asker, items: VecDeque::new() })).items.extend(for_viewer);
+        for (asker, item) in std::mem::take(&mut *self.scratch().asker_inbox.write()) {
+            asker_deliveries.get_or_insert_with(|| Box::new(AskerDeliveries { groups: VecDeque::new() })).push(asker, item);
         }
         self.settle_identity(stepped.is_ok());
         self.settle_theme(stepped.is_ok());
@@ -798,15 +797,21 @@ impl crate::kernel::Turn<'_> {
         };
         if scope.session().is_some() && self.program().boot_traits.contains(&item.trait_name) {
             debug!(trait_name = %item.trait_name, event = %item.event, "fanout:program-session");
+            if item.asker.is_none() {
+                item.asker = scope.session().cloned();
+            }
             self.scratch().program_inbox.write().push_back(item);
             return Ok(true);
         }
         // EXEC-DIST-9 (owner ruling 2026-11-25): the program-session step worked for a viewer, so a delivery to a trait
-        // with one instance per session steps that viewer's instance.
-        if scope.session().is_none() && scope.asker().is_some() && self.browser_runs(&item.trait_name) {
-            debug!(trait_name = %item.trait_name, event = %item.event, "fanout:asker-session");
-            self.scratch().asker_inbox.write().push_back(item);
-            return Ok(true);
+        // with one instance per session steps that viewer's instance. A delivery a viewer's keyed row queued works for that
+        // viewer whoever started the step (owner ruling 2026-12-04).
+        if scope.session().is_none() && self.browser_runs(&item.trait_name) {
+            if let Some(asker) = item.asker.clone().or_else(|| scope.asker().cloned()) {
+                debug!(trait_name = %item.trait_name, event = %item.event, asker = %asker, "fanout:asker-session");
+                self.scratch().asker_inbox.write().push_back((asker, item));
+                return Ok(true);
+            }
         }
         // EXEC-CONC-11: a delivery to a process this one is not is a message to that process, sent in step order; one a
         // viewer waits on is a call to it. Nothing steps another process's state in place.
@@ -902,8 +907,8 @@ impl crate::kernel::Turn<'_> {
                             cascade.queue.push_front(item);
                             return Err(fault);
                         }
-                        if self.thread_session().is_none() {
-                            if let Some(asker) = item.asker.clone().or_else(|| self.thread_asker()) {
+                        if scope.session().is_none() {
+                            if let Some(asker) = item.asker.clone().or_else(|| scope.asker().cloned()) {
                                 self.remember_row_asker(&item.trait_name, &row, asker);
                             }
                         }
@@ -1033,6 +1038,11 @@ impl crate::kernel::Turn<'_> {
                     Ok(Flow::Done)
                 }
                 Ok(()) => {
+                    if self.thread_session().is_none() {
+                        if let Some(asker) = item.asker.clone().or_else(|| self.thread_asker()) {
+                            self.remember_row_asker(&item.trait_name, &called.row, asker);
+                        }
+                    }
                     let init = RuntimeKernel::row_init(&item.trait_name, called.row.clone());
                     called.view.event = Arc::clone(&init.delivery);
                     called.creates = false;
@@ -1137,6 +1147,13 @@ impl crate::kernel::Turn<'_> {
         }
         self.scratch().queue_directives.write().clear();
         self.note_step(&item.trait_name, delivered, pending.iter());
+        // A step of a keyed row a viewer's request opened works for that viewer, whoever started it (EXEC-DIST-9).
+        let works_for = if self.thread_session().is_none() {
+            item.asker.clone().or_else(|| keyed.then(|| self.row_asker(&item.trait_name, eid)).flatten()).or_else(|| self.thread_asker())
+        } else {
+            None
+        };
+        let _works_for = works_for.as_ref().filter(|_| self.thread_asker().is_none()).map(|asker| self.enter_asker(Some(Arc::clone(asker))));
         // A source trait may not exist as a processable trait (e.g. a render-only
         // layout that only emits) — skip its own processing but still fan out.
         let result = match self.process_event_in_dispatch(
@@ -1200,6 +1217,7 @@ impl crate::kernel::Turn<'_> {
             settled: self.take_settled_rows(),
             memory,
             postponed,
+            works_for,
         })))
     }
 
@@ -1295,7 +1313,7 @@ impl crate::kernel::Turn<'_> {
             }
             Ok(UnitReply::Stepped(stepped)) => *stepped,
         };
-        let SteppedUnit { visit, trait_name: t, event: ev, row, keyed, queued_row, result, own, fanned, directives, settled, memory: delivered, postponed } = stepped;
+        let SteppedUnit { visit, trait_name: t, event: ev, row, keyed, queued_row, result, own, fanned, directives, settled, memory: delivered, postponed, works_for } = stepped;
         memory.count_delivery();
         if let Some(v) = visit {
             visited.record(v);
@@ -1334,7 +1352,12 @@ impl crate::kernel::Turn<'_> {
             }
             cascade.queue.push_front(item);
         }
-        cascade.queue.extend(fanned);
+        cascade.queue.extend(fanned.into_iter().map(|mut item| {
+            if item.asker.is_none() {
+                item.asker = works_for.clone();
+            }
+            item
+        }));
         self.reorder_queue(&mut cascade.queue, directives);
         cascade.drops = RuntimeKernel::row_drops_of(keyed.then_some((t.as_str(), row.as_str())), settled, outer_eid);
         Ok(true)
@@ -1390,6 +1413,8 @@ struct SteppedUnit {
     memory: Option<(Arc<Value>, DispatchView)>,
     /// The delivery, when it found no transition for its event: kept for the instance's next state change.
     postponed: Option<CascadeItem>,
+    /// The viewer the step worked for: the asker its follow-ups carry (EXEC-DIST-9).
+    works_for: Option<Arc<str>>,
 }
 
 /// A unit that stopped short, and the delivery to put back at the front of the worklist when it is to run again.
