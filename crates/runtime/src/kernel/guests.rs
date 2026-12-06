@@ -2637,6 +2637,11 @@ impl crate::kernel::Turn<'_> {
         Ok(answer)
     }
 
+    /// The kernel the guest `handle` runs on; `None` once it has ended.
+    pub fn guest_kernel(&self, handle: &str) -> Option<Arc<RuntimeKernel>> {
+        self.guests.read().get(handle).map(|guest| Arc::clone(&guest.kernel))
+    }
+
     /// `program/live { kind: "guest", guest }`, polled by the host's stream: one tick pass of the hosted guest `handle`,
     /// with what its deferred completions moved, painted and emitted since the last pass (EXEC-DIST-14, EXEC-CONC-7). A guest without a host of its own has no clock to tick on and is refused.
     pub fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
@@ -2753,6 +2758,11 @@ impl crate::kernel::Turn<'_> {
             }
             if form.contains_key("inbound") {
                 let ask = orbital_core_base::agent_ports::inbound_ask(form).map_err(failure)?;
+                if ask.contains_key("clientId") && self.thread_session().is_some() {
+                    return Err(failure(
+                        "program/dispatch: only a program-session step names the session an inbound delivery runs as (not-program-session)",
+                    ));
+                }
                 return self.run_in_guest(
                     &session,
                     handle,

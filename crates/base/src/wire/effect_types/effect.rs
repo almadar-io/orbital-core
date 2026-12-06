@@ -2,11 +2,13 @@
 
 use super::*;
 
-/// A `navigate`'s third argument as written: its `crumb` is an operand like the path.
+/// A `navigate`'s third argument as written: its `crumb` and `replace` are operands like the path.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NavigateOperands {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crumb: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<Value>,
 }
 
 /// Typed effect variants
@@ -131,7 +133,7 @@ pub enum Effect {
         /// The route as written: text, a binding or a call. It is text once the effect's bindings resolve.
         path: Value,
         params: Option<ValueMap>,
-        /// The optional third `navigate` argument (`(navigate path params { crumb: ... })`), which the wire
+        /// The optional third `navigate` argument (`(navigate path params { crumb: ..., replace: ... })`), which the wire
         /// carries as `NavigateOptions` (`super::client_effect`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         options: Option<NavigateOperands>,

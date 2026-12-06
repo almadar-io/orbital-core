@@ -253,6 +253,9 @@ struct CascadeItem {
     listen_key: Option<ListenKey>,
     /// The row this delivery steps: the evaluated `per` key, or the row of the step that queued it.
     row: Option<String>,
+    /// The viewer a program-session step worked for when it queued this delivery, carried from the keyed row its viewer's
+    /// request opened (EXEC-DIST-9): a delivery to a per-session trait steps that viewer's instance.
+    asker: Option<Arc<str>>,
 }
 
 impl CascadeItem {

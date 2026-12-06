@@ -154,17 +154,26 @@ struct SeedRun {
     tick: Option<TickSeed>,
     /// Whether this seed steps in the program session: the deliveries a viewer's dispatch made to the server's traits.
     program: bool,
-    /// Whether this seed steps in the run's asker's session: the deliveries a program-session step made for that viewer
-    /// to its per-session traits ([`AskerDeliveries`]).
-    for_asker: bool,
+    /// The viewer whose session this seed steps in: the deliveries program-session steps made for that viewer to its
+    /// per-session traits ([`AskerDeliveries`]).
+    for_asker: Option<Arc<str>>,
     /// One event's delivery to one trait, open until its step is done.
     span: tracing::Span,
 }
 
-/// The viewer a program-session step worked for and the deliveries it made to that viewer's per-session traits.
+/// The deliveries program-session steps made for viewers to their per-session traits, one group per viewer in the order
+/// they were made.
 struct AskerDeliveries {
-    asker: Arc<str>,
-    items: VecDeque<CascadeItem>,
+    groups: VecDeque<(Arc<str>, VecDeque<CascadeItem>)>,
+}
+
+impl AskerDeliveries {
+    fn push(&mut self, asker: Arc<str>, item: CascadeItem) {
+        match self.groups.back_mut() {
+            Some((last, items)) if *last == asker => items.push_back(item),
+            _ => self.groups.push_back((asker, VecDeque::from([item]))),
+        }
+    }
 }
 
 /// A route mount's `$MOUNT` deliveries and the row they step (EXEC-SEED-7). Boxed in [`DispatchRun`]: the layout pins

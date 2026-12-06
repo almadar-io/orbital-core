@@ -420,3 +420,42 @@ fn control_sessions_and_rows_are_both_owned_by_schedulers() {
         assert!(kernel.place_of_site("Line", &format!("k{i}")).is_some(), "row k{i} is owned by the program's own place");
     }
 }
+
+struct NoRunner;
+
+impl orbital_core_runtime::kernel::owners::OwnerRunner for NoRunner {
+    fn run_owned(&self, _: &RuntimeKernel, _: (&str, &str, &str), _: orbital_core_runtime::resumable::Progress<orbital_core_runtime::resumable::DispatchOutcomes>) {}
+}
+
+/// Drops a served program kernel, after its owner pool was made when `make_pool`, and says whether the program's store
+/// outlived it.
+fn store_outlives_dropped_program(make_pool: bool) -> bool {
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default()));
+    kernel.register_schema(http_program()).unwrap();
+    let runner: Arc<dyn orbital_core_runtime::kernel::owners::OwnerRunner> = Arc::new(NoRunner);
+    kernel.serve_owners(Arc::downgrade(&runner));
+    if make_pool {
+        assert!(!Arc::ptr_eq(&kernel.owner_of_site("Line", "h1"), &kernel), "the keyed row is a scheduler's, so the pool was made");
+    }
+    let program = Arc::downgrade(&kernel);
+    let held = Arc::downgrade(&store);
+    drop((kernel, store, runner));
+    assert!(program.upgrade().is_none(), "the program kernel itself is freed");
+    held.upgrade().is_some()
+}
+
+/// The central orb opens and closes app programs all day: a closed program's owner schedulers and everything they share
+/// (its schemas, tables and store) go with its kernel (G-CROSS-632).
+#[test]
+fn a_dropped_program_frees_its_owner_schedulers() {
+    assert!(!store_outlives_dropped_program(true), "the owner pool kept the closed program's schedulers and store alive");
+}
+
+/// Control: a program that never made its owner pool frees its store too.
+#[test]
+fn control_a_dropped_program_without_owners_frees_its_store() {
+    assert!(!store_outlives_dropped_program(false));
+}

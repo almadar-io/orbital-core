@@ -68,6 +68,7 @@ impl OirEffect {
                 path,
                 params,
                 crumb,
+                replace,
             } => {
                 path.collect_bindings()
                     .into_iter()
@@ -79,6 +80,11 @@ impl OirEffect {
                 }
                 if let Some(c) = crumb {
                     c.collect_bindings()
+                        .into_iter()
+                        .for_each(|b| bindings.push(b));
+                }
+                if let Some(r) = replace {
+                    r.collect_bindings()
                         .into_iter()
                         .for_each(|b| bindings.push(b));
                 }
@@ -324,10 +330,12 @@ impl OirEffect {
                 path,
                 params,
                 crumb,
+                replace,
             } => {
                 out.push(path);
                 push_opt(&mut out, params);
                 push_opt(&mut out, crumb);
+                push_opt(&mut out, replace);
             }
             Self::NavigateBack => {}
             Self::RenderUi { .. } => {}

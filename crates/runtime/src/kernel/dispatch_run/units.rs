@@ -267,10 +267,12 @@ impl crate::kernel::Turn<'_> {
                         *seed = Some(self.begin_program_deliveries(std::mem::take(program_deliveries)));
                         Ok(Flow::More)
                     }
-                    None if asker_deliveries.as_ref().is_some_and(|held| !held.items.is_empty()) => {
-                        let items = asker_deliveries.as_mut().map(|held| std::mem::take(&mut held.items)).unwrap_or_default();
+                    None if asker_deliveries.as_ref().is_some_and(|held| !held.groups.is_empty()) => {
+                        let Some((asker, items)) = asker_deliveries.as_mut().and_then(|held| held.groups.pop_front()) else {
+                            return Ok(Flow::Done);
+                        };
                         let mut begun = self.begin_announce(None, items);
-                        begun.for_asker = true;
+                        begun.for_asker = Some(asker);
                         *seed = Some(begun);
                         Ok(Flow::More)
                     }
@@ -375,7 +377,7 @@ impl crate::kernel::Turn<'_> {
             stage: Stage::Released(Cascade::new(deliveries)),
             tick: None,
             program: false,
-            for_asker: false,
+            for_asker: None,
             span,
         }
     }
@@ -457,7 +459,7 @@ impl crate::kernel::Turn<'_> {
             stage,
             tick,
             program,
-            for_asker: false,
+            for_asker: None,
             span,
         }
     }
@@ -900,6 +902,11 @@ impl crate::kernel::Turn<'_> {
                             cascade.queue.push_front(item);
                             return Err(fault);
                         }
+                        if self.thread_session().is_none() {
+                            if let Some(asker) = item.asker.clone().or_else(|| self.thread_asker()) {
+                                self.remember_row_asker(&item.trait_name, &row, asker);
+                            }
+                        }
                     }
                     item.listen_key = None;
                     item.row = Some(row.clone());
@@ -1321,6 +1328,9 @@ impl crate::kernel::Turn<'_> {
             // A same-trait cascade stays on the row that made it (EXEC-STEP-1a), a queued singleton row included.
             if keyed || queued_row {
                 item.row = Some(row.clone());
+            }
+            if item.asker.is_none() {
+                item.asker = works_for.clone();
             }
             cascade.queue.push_front(item);
         }

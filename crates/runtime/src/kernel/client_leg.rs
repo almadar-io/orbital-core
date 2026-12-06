@@ -1596,6 +1596,7 @@ impl crate::kernel::Turn<'_> {
                     completion: false,
                     listen_key: None,
                     row: None,
+                    asker: None,
                 });
                 continue;
             }

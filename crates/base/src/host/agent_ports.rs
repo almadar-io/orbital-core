@@ -405,19 +405,21 @@ pub enum DispatchPlan {
         options: ValueMap,
     },
     /// Deliver `body` and `headers` to the inbound handler `name` through the kernel's inbound route, credential
-    /// and answer path (EXEC-INBOUND-1); the host answers the handler's `{ status, body }`.
+    /// and answer path (EXEC-INBOUND-1); the host answers the handler's `{ status, body }`. With `client_id` the
+    /// delivery runs as the identity bound to that session, which only a program-session step may name.
     Inbound {
         name: String,
         body: String,
         headers: ValueMap,
+        client_id: Option<String>,
     },
 }
 
 const INBOUND_SHAPE: &str =
-    "program/dispatch: an inbound delivery is { inbound: name, body?: text, headers?: { name: text } }";
+    "program/dispatch: an inbound delivery is { inbound: name, body?: text, headers?: { name: text }, clientId?: text }";
 
 fn inbound_plan(options: &ValueMap) -> Result<DispatchPlan, String> {
-    if options.keys().any(|key| !["inbound", "body", "headers"].contains(&key.as_str())) {
+    if options.keys().any(|key| !["inbound", "body", "headers", "clientId"].contains(&key.as_str())) {
         return Err(INBOUND_SHAPE.to_string());
     }
     let Some(Value::String(name)) = options.get("inbound").filter(|v| v.as_str().is_some_and(|n| !n.is_empty())) else {
@@ -433,23 +435,31 @@ fn inbound_plan(options: &ValueMap) -> Result<DispatchPlan, String> {
         Some(Value::Object(headers)) if headers.values().all(|v| v.as_str().is_some()) => headers.clone().into_inner(),
         Some(_) => return Err(INBOUND_SHAPE.to_string()),
     };
-    Ok(DispatchPlan::Inbound { name: name.clone().into_inner(), body, headers })
+    let client_id = match options.get("clientId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(client)) if !client.is_empty() => Some(client.clone().into_inner()),
+        Some(_) => return Err(INBOUND_SHAPE.to_string()),
+    };
+    Ok(DispatchPlan::Inbound { name: name.clone().into_inner(), body, headers, client_id })
 }
 
 /// The `{ inbound, body, headers }` ask a host delivers (EXEC-INBOUND-1), from a delivery `options` record: the same check
 /// `program/dispatch { inbound }` makes, with an absent body or headers given as empty.
 pub fn inbound_ask(options: &ValueMap) -> Result<ValueMap, String> {
     match inbound_plan(options)? {
-        DispatchPlan::Inbound { name, body, headers } => Ok(inbound_ask_of(name, body, headers)),
+        DispatchPlan::Inbound { name, body, headers, client_id } => Ok(inbound_ask_of(name, body, headers, client_id)),
         _ => Err(INBOUND_SHAPE.to_string()),
     }
 }
 
-pub fn inbound_ask_of(name: String, body: String, headers: ValueMap) -> ValueMap {
+pub fn inbound_ask_of(name: String, body: String, headers: ValueMap, client_id: Option<String>) -> ValueMap {
     let mut ask = ValueMap::default();
     ask.insert("inbound".into(), Value::string(name));
     ask.insert("body".into(), Value::string(body));
     ask.insert("headers".into(), Value::object(headers));
+    if let Some(client_id) = client_id {
+        ask.insert("clientId".into(), Value::string(client_id));
+    }
     ask
 }
 
@@ -1026,7 +1036,7 @@ mod tests {
             None,
             "Chat",
         );
-        let DispatchPlan::Inbound { name, body, headers } = plan else { panic!("{plan:?}") };
+        let DispatchPlan::Inbound { name, body, headers, .. } = plan else { panic!("{plan:?}") };
         assert_eq!((name.as_str(), body.as_str()), ("github", "{}"));
         assert_eq!(headers.get("x-sig").and_then(Value::as_str), Some("s"));
         let bare = plan_dispatch(&[value(serde_json::json!({ "inbound": "github" }))], &inputs, None, "Chat");

@@ -1061,6 +1061,13 @@ impl KernelCompletionSink {
 
     /// Whether a deferred key of `session` is still wanted: a pending ask, an open stream or subscription. `live` is
     /// the keys of every open call ([`Completions::live_keys`]).
+    /// Whether a finite ask (not a stream) of any requester is still open among `live`, or a completion is parked for
+    /// a runner.
+    pub fn finite_pending(&self, live: &[String]) -> bool {
+        self.parked.lock().as_ref().is_some_and(|parked| !parked.is_empty())
+            || self.requesters.lock().iter().any(|(key, (_, stream, _))| !*stream && live.contains(key))
+    }
+
     pub fn session_pending(&self, session: &str, live: &[String]) -> bool {
         self.requesters
             .lock()
@@ -1710,6 +1717,21 @@ mod tests {
         let _ = scope.answer(&|_: &IoRequest| IoAnswer::Os(Ok(Value::Null.into())), &recv_ask("k"));
         assert_eq!(sink.open_keyed_asks(), (0, 0));
     }
+
+    #[test]
+    fn an_open_deferred_call_is_work_in_flight() {
+        let (sink, _kernel) = served_sink();
+        sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
+        assert!(sink.finite_pending(&["k".to_string()]));
+        assert!(!sink.finite_pending(&[]), "control: a key no longer live is not in flight");
+    }
+
+    #[test]
+    fn control_an_open_stream_is_not_work_in_flight() {
+        let (sink, _kernel) = served_sink();
+        sink.requesters.lock().insert("s".to_string(), (Arc::new(Requester::default()), true, None));
+        assert!(!sink.finite_pending(&["s".to_string()]));
+    }
     use orbital_core_base::json_value::from_json_value;
     use crate::resumable::CallRoutes;
     use orbital_core_base::value::ValueMap;
@@ -1792,6 +1814,32 @@ mod tests {
         let mut scope = scope_of(None, Some("viewer-5"));
         scope.requester = Arc::new(Requester { store_frame: Some("store-9".to_string()), ..(*scope.requester).clone() });
         assert_eq!(scope.requester_of_ask(&key, Some("store-9".to_string())).asker(), None);
+    }
+
+    // EXEC-DIST-9: a dispatch no tab sent (a frame read off a shared socket) whose step asked for a viewer names that
+    // viewer's tab, so the completion reaches the tab that is waiting on it.
+    #[test]
+    fn an_ask_scoped_to_a_viewer_in_a_dispatch_no_tab_sent_is_answered_to_that_viewers_tab() {
+        let key = crate::resumable::host_call_key(Some("tab-1"), "T", "", "k");
+        let mut scope = scope_of(None, None);
+        scope.requester = Arc::new(Requester { client_id: None, ..(*scope.requester).clone() });
+        let next = scope.requester_of_ask(&key, None);
+        assert_eq!(next.client_id.as_deref(), Some("tab-1"));
+        assert_eq!(next.session.as_deref(), Some("tab-1"));
+    }
+
+    #[test]
+    fn control_an_unscoped_ask_in_a_dispatch_no_tab_sent_is_answered_to_no_tab() {
+        let key = crate::resumable::host_call_key(None, "T", "", "k");
+        let mut scope = scope_of(None, None);
+        scope.requester = Arc::new(Requester { client_id: None, ..(*scope.requester).clone() });
+        assert_eq!(scope.requester_of_ask(&key, None).client_id, None);
+    }
+
+    #[test]
+    fn control_a_tabs_own_dispatch_keeps_its_tab() {
+        let key = crate::resumable::host_call_key(Some("tab-1"), "T", "", "k");
+        assert_eq!(scope_of(Some("tab-1"), None).requester_of_ask(&key, None).client_id.as_deref(), Some("c"));
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {

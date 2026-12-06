@@ -235,8 +235,9 @@ fn control_another_key_after_leave_is_a_new_mount_and_so_is_the_old_key_after_an
     assert_eq!(seeded(&back), ["A", "B"], "revisiting a page seeds it again");
 }
 
-// EXEC-TICK-4: a `[background]` tick runs on the host only, so the browser clock never fires it; every other tick of a
-// mounted trait fires there, a server-awaited trait's included, and the server admits what it emits (G-CROSS-979).
+// EXEC-TICK-3: a `[background]` tick runs where its trait's rows live: the server's for a trait the server runs, so the
+// browser clock never fires it there, and the browser's for a `[client]` trait, which has no other host. Every other
+// tick of a mounted trait fires in the browser, a server-awaited trait's included (G-CROSS-979).
 fn placed() -> EmbeddedKernel {
     let tick = |trait_name: &str, dispatch: Option<&str>, background: bool| {
         let mut def = json!({
@@ -254,7 +255,7 @@ fn placed() -> EmbeddedKernel {
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
-            "traits": [tick("Awaited", None, false), tick("Server", Some("server"), false), tick("Background", Some("client"), true), tick("Browser", Some("client"), false), tick("Optimistic", Some("optimistic"), false)]
+            "traits": [tick("Awaited", None, false), tick("Server", Some("server"), false), tick("Background", Some("client"), true), tick("Browser", Some("client"), false), tick("Optimistic", Some("optimistic"), false), tick("ServerBackground", Some("server"), true), tick("AwaitedBackground", None, true)]
         }]
     }))
     .unwrap();
@@ -262,12 +263,55 @@ fn placed() -> EmbeddedKernel {
 }
 
 #[test]
-fn the_browser_clock_never_fires_a_background_tick() {
+fn the_browser_clock_never_fires_a_background_tick_of_a_trait_the_server_runs() {
     let fired = fired(&placed(), 0);
-    assert!(!fired.iter().any(|t| t == "Background"), "{fired:?}");
+    assert!(!fired.iter().any(|t| t == "ServerBackground" || t == "AwaitedBackground"), "{fired:?}");
+}
+
+#[test]
+fn a_client_traits_background_tick_fires_in_the_browser_its_only_host() {
+    let fired = fired(&placed(), 0);
+    assert!(fired.iter().any(|t| t == "Background"), "{fired:?}");
 }
 
 #[test]
 fn control_the_browser_clock_fires_every_other_mounted_tick_whatever_the_dispatch_mode() {
-    assert_eq!(fired(&placed(), 0), ["Awaited", "Server", "Browser", "Optimistic"]);
+    assert_eq!(fired(&placed(), 0), ["Awaited", "Server", "Background", "Browser", "Optimistic"]);
+}
+
+// A deadline tick (EXEC-TICK-9) of a `[client]` trait is armed and stepped in the browser, so its `[background]` tick
+// fires there; the same tick on a trait the server runs stays the host's.
+fn deadline(dispatch: &str) -> EmbeddedKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }, { "name": "n", "type": "number", "default": 0 }
+            ] },
+            "traits": [{
+                "name": "Delay", "linkedEntity": "E", "dispatch": dispatch,
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                    "transitions": [{ "from": "idle", "to": "waiting", "event": "START", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 0, "ms"]]] }]
+                },
+                "ticks": [{ "name": "due", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["waiting"],
+                            "effects": [["set", "@entity.n", 1], ["set", "@entity.dueAt", null]] }]
+            }]
+        }]
+    }))
+    .unwrap();
+    let k = EmbeddedKernel::new(schema, "c").unwrap();
+    k.dispatch("Delay", None, "START", orbital_core_base::value::Value::Null).unwrap();
+    k
+}
+
+#[test]
+fn a_client_traits_background_deadline_fires_in_the_browser() {
+    assert_eq!(fired(&deadline("client"), 0), ["Delay"]);
+}
+
+#[test]
+fn control_a_server_traits_background_deadline_never_fires_in_the_browser() {
+    assert!(fired(&deadline("server"), 0).is_empty());
 }

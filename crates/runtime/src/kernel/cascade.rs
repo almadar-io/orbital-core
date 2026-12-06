@@ -371,6 +371,7 @@ impl crate::kernel::Turn<'_> {
                 completion,
                 listen_key: None,
                 row: None,
+                asker: None,
             });
         }
         let fanned_before = fanned.len();
@@ -438,6 +439,7 @@ impl crate::kernel::Turn<'_> {
                 completion: false,
                 row: (l.key.is_none() && source.instance_key.is_some()).then(|| RUNTIME_SINGLETON.to_string()),
                 listen_key: l.key.map(|expr| ListenKey { expr, emitter: source_trait.to_string() }),
+                asker: None,
             });
         }
     }

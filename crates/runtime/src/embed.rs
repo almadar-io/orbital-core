@@ -1211,7 +1211,7 @@ impl EmbeddedKernel {
                     self.kernel
                         .due_deadline_ticks()
                         .into_iter()
-                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name)) && !self.kernel.tick_is_background(trait_name, tick)),
+                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name)) && self.kernel.browser_fires_tick(trait_name, tick)),
                 );
             }
             due

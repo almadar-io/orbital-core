@@ -112,7 +112,7 @@ impl TickClock {
         Self::from_orbital_iter(programs.iter().flat_map(|p| p.orbitals.iter()), false)
     }
 
-    /// A browser's clock: every tick but the `[background]` ones, which run on the host only (EXEC-TICK-4, G-CROSS-979).
+    /// A browser's clock: every tick [`TraitDefinition::browser_fires`] admits (EXEC-TICK-3, G-CROSS-979).
     pub fn browser_from_schema(schema: &OrbitalSchema) -> Self {
         Self::from_orbital_iter(schema.orbitals.iter(), true)
     }
@@ -125,7 +125,7 @@ impl TickClock {
                 let TraitReference::Inline(def) = reference else {
                     continue;
                 };
-                for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline() && !(browser && tick.background)) {
+                for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline() && (!browser || def.browser_fires(tick))) {
                     if !seen.insert((def.name.clone(), tick.name.clone())) {
                         continue;
                     }

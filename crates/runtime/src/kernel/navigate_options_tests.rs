@@ -17,6 +17,7 @@ fn navigate_carries_crumb_options() {
         params: None,
         options: Some(orbital_core_base::effect_types::NavigateOperands {
             crumb: Some(Value::string("@payload.title")),
+            replace: None,
         }),
     };
 
@@ -81,4 +82,40 @@ fn g_cross_359_navigate_path_resolves_a_payload_binding() {
 #[test]
 fn control_g_cross_359_a_literal_navigate_path_passes_through() {
     assert_eq!(navigate_path_of("/notes/:id", ValueMap::default()), "/notes/:id");
+}
+
+#[test]
+fn navigate_carries_replace_option_from_lolo_text() {
+    let expr: orbital_core_base::schema::sexpr::SExpression = from_json_value(&(serde_json::json!(
+        ["navigate", "?open=task:t1", null, { "replace": true }]
+    )))
+    .unwrap();
+    let effect = orbital_core_base::effect_types::parse_effect(&expr).expect("table").expect("a navigate effect");
+    let Ok(Effect::Navigate { options, .. }) = resolve_effect_bindings(effect, &BindingContextBuilder::new().build()) else {
+        panic!("expected resolved navigate effect");
+    };
+    assert_eq!(options.and_then(|o| o.replace), Some(Value::Bool(true)));
+}
+
+#[test]
+fn control_navigate_without_replace_carries_none() {
+    let expr: orbital_core_base::schema::sexpr::SExpression = from_json_value(&(serde_json::json!(
+        ["navigate", "/items", null, { "crumb": "Items" }]
+    )))
+    .unwrap();
+    let effect = orbital_core_base::effect_types::parse_effect(&expr).expect("table").expect("a navigate effect");
+    let Ok(Effect::Navigate { options, .. }) = resolve_effect_bindings(effect, &BindingContextBuilder::new().build()) else {
+        panic!("expected resolved navigate effect");
+    };
+    assert_eq!(options.and_then(|o| o.replace), None);
+}
+
+#[test]
+fn a_non_boolean_replace_fails_resolution() {
+    let expr: orbital_core_base::schema::sexpr::SExpression = from_json_value(&(serde_json::json!(
+        ["navigate", "?a=1", null, { "replace": "yes" }]
+    )))
+    .unwrap();
+    let effect = orbital_core_base::effect_types::parse_effect(&expr).expect("table").expect("a navigate effect");
+    assert!(resolve_effect_bindings(effect, &BindingContextBuilder::new().build()).is_err());
 }

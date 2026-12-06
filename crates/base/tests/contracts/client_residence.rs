@@ -341,3 +341,15 @@ fn a_tick_runs_on_the_server_only_when_background_or_server_awaited() {
         assert!(!client.tick_runs_on_client(&background, Some(entity), &r), "[background] runs with no tab open");
     }
 }
+
+#[test]
+fn an_oir_entity_serializes_explicit_empty_instances_and_omits_absent_ones() {
+    let mut e = orbital_core_base::ir::OirEntity::new("RunningTimer");
+    let absent = serde_json::to_value(&e).unwrap();
+    assert!(absent.get("instances").is_none(), "{absent}");
+    e.instances = Some(vec![]);
+    let empty = serde_json::to_value(&e).unwrap();
+    assert_eq!(empty["instances"], json!([]), "{empty}");
+    let back: orbital_core_base::ir::OirEntity = serde_json::from_value(empty).unwrap();
+    assert_eq!(back.instances, Some(vec![]));
+}
