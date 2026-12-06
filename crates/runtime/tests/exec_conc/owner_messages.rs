@@ -9,6 +9,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::{DispatchClock, KernelConfig};
 use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::{RuntimeKernel, CROSS_TRAIT_CASCADE_CAP};
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, DispatchScope, KernelCompletionSink, OsCompletionSink, OsSessionPending};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -366,13 +367,13 @@ fn session_asking_program() -> OrbitalSchema {
 
 /// `session`'s viewer sends `ASK` as a host serves it: the deferred key and its call site.
 fn asked_in_session(served: &Served, session: &str) -> (String, CallSite) {
-    let turn = served.kernel.host_turn(Some(session));
-    let scope = served.sink.begin_dispatch_for(Some(session));
-    let inner = Arc::clone(&served.answer);
-    let answer = |request: &IoRequest| scope.answer(&*inner, request);
-    let started = turn.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
-    drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
-    drop(scope);
+    let start: DispatchStart = Box::new(|turn| turn.start_dispatch("View", None, "ASK", payload(json!({})), None, None));
+    served
+        .kernel
+        .host_turn(Some(session))
+        .post_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start), PostTo::Viewer)
+        .wait()
+        .expect("ASK ran to its end");
     served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")
 }
 

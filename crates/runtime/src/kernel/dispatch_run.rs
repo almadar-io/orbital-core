@@ -90,7 +90,12 @@ enum Stage {
         drops: VecDeque<keyed_rows::RowDrop>,
         /// The `kernel/queue-*` directives the seed steps staged, applied when the queue is formed.
         directives: Vec<(String, bool)>,
+        /// `None` until the keyed rows the seed is addressed to are made (EXEC-STEP-1a); then the drops their `ROW_INIT`s
+        /// owed, judged once the seed has stepped.
+        made: Option<VecDeque<keyed_rows::RowDrop>>,
     },
+    /// The `ROW_INIT`s of the keyed rows the seed made, stepped before the seed; the drops they owe wait for it.
+    Made { cascade: Cascade, owed: VecDeque<keyed_rows::RowDrop> },
     Main(Cascade),
     /// The one unit another owner called this kernel for (EXEC-CONC-13).
     Called(Box<units::CalledStage>),
@@ -258,7 +263,7 @@ impl DispatchRun {
     /// The reply slot of the call to another owner the run's seed in flight is parked on (P5-4).
     pub(crate) fn parked_owner_call(&self) -> Option<&Arc<super::owners::CalledSlot>> {
         match &self.seed.as_ref()?.stage {
-            Stage::Released(cascade) | Stage::Main(cascade) => cascade.called.as_deref().map(super::owners::PendingCall::slot),
+            Stage::Released(cascade) | Stage::Made { cascade, .. } | Stage::Main(cascade) => cascade.called.as_deref().map(super::owners::PendingCall::slot),
             _ => None,
         }
     }

@@ -784,7 +784,9 @@ fn same_object(a: &Value, b: &Value) -> bool {
 mod run_identity_tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::RuntimeKernel;
-    use crate::resumable::{DispatchOutcomes, HostAnswered, IoAnswer, IoReply, IoRequest, PendingRequest, Progress};
+    use crate::kernel::viewer_dispatch::{DispatchStart, HostWait, PostTo, ViewerDispatch, ViewerReply};
+    use crate::kernel::Turn;
+    use crate::resumable::{DispatchOutcomes, HostAnswered, IoAnswer, IoReply, IoRequest, PendingRequest};
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
     use orbital_core_base::value::Value;
@@ -815,6 +817,8 @@ mod run_identity_tests {
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+        kernel.serve_here();
+        kernel.answer_calls_by_host();
         kernel.register_schema(schema).unwrap();
         (kernel, store)
     }
@@ -830,20 +834,40 @@ mod run_identity_tests {
         })
     }
 
-    type Parked = (crate::resumable::DispatchContinuation, Vec<PendingRequest>);
+    /// A dispatch posted to `ana`'s session and parked on host asks: its reply, the token it was posted under, the
+    /// token it parked under and its asks.
+    struct Parked {
+        reply: ViewerReply,
+        token: u64,
+        asked: u64,
+        requests: Vec<PendingRequest>,
+    }
 
-    fn parked_go(kernel: &RuntimeKernel) -> Parked {
-        let turn = kernel.host_turn(Some("ana"));
-        match turn.start_dispatch("Page", None, "GO", Value::Null, None, None).unwrap() {
-            Progress::Await { continuation, requests } => (continuation, requests),
-            Progress::Done(_) => panic!("GO parks on its ask"),
+    /// Post `start` as `session`'s message, host asks parked, and wait until it parks or ends: its reply when it ended.
+    fn post_parked(kernel: &RuntimeKernel, session: &str, start: DispatchStart) -> Result<Parked, ViewerReply> {
+        let token = kernel.host_token().expect("a host-answered kernel has a runner");
+        let reply = kernel.host_turn(Some(session)).post_dispatch(ViewerDispatch::new(None, None, None, start).asked_by_host(token), PostTo::Viewer);
+        parked_or_replied(kernel, token, reply)
+    }
+
+    fn parked_or_replied(kernel: &RuntimeKernel, token: u64, reply: ViewerReply) -> Result<Parked, ViewerReply> {
+        match kernel.wait_posted(token, &reply, &[]) {
+            HostWait::Asking(asked) => Ok(Parked { requests: kernel.posted_requests(asked), reply, token, asked }),
+            HostWait::Replied => Err(reply),
+            HostWait::Idle => panic!("the posted dispatch neither ended nor asked the host"),
         }
     }
 
+    fn parked_go(kernel: &RuntimeKernel) -> Parked {
+        let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("Page", None, "GO", Value::Null, None, None));
+        post_parked(kernel, "ana", start).unwrap_or_else(|_| panic!("GO parks on its ask"))
+    }
+
     /// Answer the parked dispatch's asks (its call, and its rows from the store) until it ends.
-    fn finish(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, (mut continuation, mut requests): Parked) -> DispatchOutcomes {
+    fn finish(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, mut parked: Parked) -> DispatchOutcomes {
         loop {
-            let replies = requests
+            let replies = parked
+                .requests
                 .iter()
                 .map(|pending| IoReply {
                     id: pending.id,
@@ -853,33 +877,27 @@ mod run_identity_tests {
                     },
                 })
                 .collect();
-            match kernel.resume(continuation, replies).expect("resumed") {
-                Progress::Done(outcomes) => return outcomes,
-                Progress::Await { continuation: next, requests: more } => {
-                    continuation = next;
-                    requests = more;
-                }
+            assert!(kernel.answer_posted(parked.asked, replies), "the dispatch was not parked on the host");
+            match parked_or_replied(kernel, parked.token, parked.reply) {
+                Ok(next) => parked = next,
+                Err(reply) => return reply.wait().expect("the dispatch ended"),
             }
         }
     }
 
     /// `GO` started in `ana`'s session and parked on its call, its store reads answered on the way.
     fn parked_go_at_its_call(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>) -> Parked {
-        let (mut continuation, mut requests) = parked_go(kernel);
-        while !requests.iter().any(|pending| matches!(pending.request, IoRequest::CallService { .. })) {
-            let replies = requests
+        let mut parked = parked_go(kernel);
+        while !parked.requests.iter().any(|pending| matches!(pending.request, IoRequest::CallService { .. })) {
+            let replies = parked
+                .requests
                 .iter()
                 .map(|pending| IoReply { id: pending.id, answer: crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(&pending.request) })
                 .collect();
-            match kernel.resume(continuation, replies).expect("resumed") {
-                Progress::Await { continuation: next, requests: more } => {
-                    continuation = next;
-                    requests = more;
-                }
-                Progress::Done(_) => panic!("GO ended before its call"),
-            }
+            assert!(kernel.answer_posted(parked.asked, replies), "the dispatch was not parked on the host");
+            parked = parked_or_replied(kernel, parked.token, parked.reply).unwrap_or_else(|_| panic!("GO ended before its call"));
         }
-        (continuation, requests)
+        parked
     }
 
     fn look(kernel: &RuntimeKernel) -> Option<String> {
@@ -920,13 +938,12 @@ mod run_identity_tests {
     mod completions {
         use super::*;
         use crate::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
-        use crate::resumable::{drive_blocking, CallSite, DispatchError};
+        use crate::resumable::{CallSite, DispatchError};
         use std::sync::Mutex;
 
         struct Served {
             kernel: Arc<RuntimeKernel>,
             sink: Arc<KernelCompletionSink>,
-            answer: Arc<CompletionAnswerer>,
             asked: Arc<Mutex<Vec<(String, CallSite)>>>,
             marks: Arc<Mutex<Vec<String>>>,
             _handles: Arc<crate::os_host::OsHandles>,
@@ -974,19 +991,15 @@ mod run_identity_tests {
                     }
                 })
             };
-            let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
+            let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
             handles.completions.set_sink(sink.clone());
-            Served { kernel, sink, answer, asked, marks, _handles: handles }
+            Served { kernel, sink, asked, marks, _handles: handles }
         }
 
         fn ask_in(served: &Served, session: &str) -> (String, CallSite) {
             let turn = served.kernel.host_turn(Some(session));
-            let scope = served.sink.begin_dispatch_for(Some(session));
-            let inner = Arc::clone(&served.answer);
-            let answer = |request: &IoRequest| scope.answer(&*inner, request);
-            let started = turn.start_dispatch("View", None, "ASK", Value::Null, None, None).expect("ASK started");
-            drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
-            drop(scope);
+            let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
+            turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
             served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")
         }
 
@@ -1049,29 +1062,32 @@ mod run_identity_tests {
             };
             let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
             let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
+            kernel.serve_here();
+            kernel.answer_calls_by_host();
             kernel.register_schema(schema).unwrap();
             (kernel, store)
         }
 
-        /// `GO` started in `session`, driven to its keyed call and dropped there: the ask's key.
+        /// `GO` posted as `session`'s message, driven to its keyed call and dropped there: the ask's key.
         fn dropped_in(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, session: &str) -> String {
-            let turn = kernel.host_turn(Some(session));
-            let mut progress = turn.start_dispatch("Keyed", None, "GO", Value::Null, None, None).unwrap();
+            let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("Keyed", None, "GO", Value::Null, None, None));
+            let mut parked = post_parked(kernel, session, start).unwrap_or_else(|_| panic!("GO ended before its call"));
             loop {
-                let Progress::Await { continuation, requests } = progress else { panic!("GO ended before its call") };
-                let key = requests.iter().find_map(|pending| match &pending.request {
+                let key = parked.requests.iter().find_map(|pending| match &pending.request {
                     IoRequest::CallService { key: Some(key), .. } => Some(key.clone()),
                     _ => None,
                 });
                 if let Some(key) = key {
-                    drop(continuation);
+                    kernel.drop_posted(parked.asked);
                     return key;
                 }
-                let replies = requests
+                let replies = parked
+                    .requests
                     .iter()
                     .map(|pending| IoReply { id: pending.id, answer: crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(&pending.request) })
                     .collect();
-                progress = kernel.resume(continuation, replies).expect("resumed");
+                assert!(kernel.answer_posted(parked.asked, replies), "the dispatch was not parked on the host");
+                parked = parked_or_replied(kernel, parked.token, parked.reply).unwrap_or_else(|_| panic!("GO ended before its call"));
             }
         }
 

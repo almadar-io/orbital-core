@@ -49,6 +49,9 @@ impl ServiceHandler for HostAnswered {
     fn cancel(&self, _: &str) -> Result<(), String> {
         Err(HOST_ANSWERED.to_string())
     }
+    fn answered_by_host(&self) -> bool {
+        true
+    }
 }
 
 impl SubstrateHandler for HostAnswered {

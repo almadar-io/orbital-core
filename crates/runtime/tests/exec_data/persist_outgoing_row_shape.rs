@@ -262,7 +262,7 @@ fn a_write_of_an_entity_with_no_checkable_shape_is_unchecked_counted_and_its_row
     let read = in_kernel.effect_results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(matches!(read.outcome, EffectOutcome::Executed), "a row the kernel's own source holds is read unchecked too: {read:?}");
     let stored = cache.find("Snapshot", "s1").unwrap().expect("the row is written");
-    let progress = turn.start_dispatch("Recorder", None, "LIST", Value::Null, None, None).unwrap();
+    let progress = kernel.program_turn().start_dispatch("Recorder", None, "LIST", Value::Null, None, None).unwrap();
     let outcomes = drive_blocking(&kernel, progress, &|request| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![stored.clone()])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),

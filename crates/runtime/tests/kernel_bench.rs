@@ -11,6 +11,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::effects::response::EventRequest;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, CallSite, DispatchError, DispatchOutcomes, HostAnswered, IoAnswer, IoRequest};
 use serde_json::json;
@@ -115,8 +116,14 @@ fn kernel_over(source: Arc<dyn EntitySource>, schema: OrbitalSchema) -> Arc<Runt
 
 /// Start `trait_name.event` with `body` and drive it to its end, its asks answered from `store`.
 fn step_on(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, session: Option<&str>, trait_name: &str, event: &str, body: &Value) {
-    let answer = |request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request);
     let turn = kernel.host_turn(session);
+    if session.is_some() {
+        let (trait_name, event, body) = (trait_name.to_string(), event.to_string(), body.clone());
+        let start: DispatchStart = Box::new(move |t| t.start_dispatch(&trait_name, None, &event, body, None, None));
+        turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().unwrap();
+        return;
+    }
+    let answer = |request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request);
     let started = turn.start_dispatch(trait_name, None, event, body.clone(), None, None).unwrap();
     drive_blocking(kernel, started, &answer).unwrap();
 }

@@ -254,11 +254,11 @@ fn ended(begun: &Receiver<Begun>, what: &str) -> DispatchOutcomes {
 
 /// `Desk`'s `LOOK` in `session` driven to its end on a thread of its own as a host's thread drives a request in place,
 /// never as a message: the dispatch the parked ones are compared with.
-fn look_in_place(served: &Served, session: &str) -> Receiver<Result<DispatchOutcomes, String>> {
+fn look_in_place(served: &Served, session: Option<&str>) -> Receiver<Result<DispatchOutcomes, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
+    let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.map(str::to_string));
     std::thread::spawn(move || {
-        let turn = kernel.host_turn(Some(&session));
+        let turn = kernel.host_turn(session.as_deref());
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
         let result = turn
@@ -324,7 +324,7 @@ fn more_viewers_waiting_on_store_calls_than_scheduler_threads_park_and_a_light_r
         results.iter().all(Option::is_some)
     });
     nothing_left(&served.kernel, "every parked look ended");
-    let in_place = look_in_place(&served, "in-place");
+    let in_place = look_in_place(&served, None);
     let waited: Mutex<Option<Result<DispatchOutcomes, String>>> = Mutex::new(None);
     complete_asks_until(&served, "the look waited out in place ended", || {
         let mut waited = waited.lock().unwrap();
@@ -429,20 +429,6 @@ fn a_dispatch_nested_in_place_inside_a_viewers_message_is_refused_and_the_outer_
     assert!(nested[0].is_err(), "the nested look waited out on a scheduler thread: {nested:?}");
     complete_asks_until(&served, "the refused look's driver settled", || left_over(&served.kernel).is_empty());
     nothing_left(&served.kernel, "the refused nested look");
-}
-
-// Control: a dispatch a host's thread drives on a served kernel, never a message, waits on its store call in place: its
-// session keeps its turn and nothing parks.
-#[test]
-fn control_a_dispatch_a_hosts_thread_drives_waits_on_its_store_call_in_place() {
-    let served = served();
-    let look = look_in_place(&served, "host-thread");
-    until("the look waits on its call", || table(&served.kernel, "sessionsWaitingOnCalls") == 1);
-    assert_eq!(table(&served.kernel, "parkedCalls"), 0, "a dispatch a host's thread drives parked");
-    complete_asks_until(&served, "the look ended", || table(&served.kernel, "sessionsWaitingOnCalls") == 0 && table(&served.kernel, "sharedReads") == 0);
-    let outcomes = look.recv_timeout(BOUND).expect("the look ended").expect("the look succeeded");
-    assert_eq!(looked(&outcomes), Some("seen".to_string()));
-    nothing_left(&served.kernel, "the look waited out in place");
 }
 
 // P5-4, owner calls: a viewer's dispatch run as its session's message whose unit must step another owner's state sends
@@ -584,11 +570,11 @@ fn begin_call(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, bo
 }
 
 /// The same dispatch driven to its end by a host's thread in place, never as a message: its call waits in place.
-fn call_in_place(served: &CallServed, session: &str, event: &'static str, body: serde_json::Value) -> Receiver<Result<DispatchOutcomes, String>> {
+fn call_in_place(served: &CallServed, event: &'static str, body: serde_json::Value) -> Receiver<Result<DispatchOutcomes, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
+    let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
     std::thread::spawn(move || {
-        let turn = kernel.host_turn(Some(&session));
+        let turn = kernel.program_turn();
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
         let result = turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
@@ -651,7 +637,7 @@ fn more_viewers_calling_a_held_row_than_scheduler_threads_park_and_a_light_reque
     let results: Mutex<Vec<Option<Begun>>> = Mutex::new((0..count).map(|_| None).collect());
     until("every parked caller ended", || collect(&calls, &results));
     no_call_left(&served.kernel, "every parked caller ended");
-    let twin = call_in_place(&served, "call-twin", "GATE", json!({ "key": "k1" })).recv_timeout(BOUND).expect("the call waited out in place ended").expect("the call waited out in place succeeded");
+    let twin = call_in_place(&served, "GATE", json!({ "key": "k1" })).recv_timeout(BOUND).expect("the call waited out in place ended").expect("the call waited out in place succeeded");
     assert!(call_steps(&twin).iter().any(|(t, event, state, ..)| t == "Line" && event == "HOLDW" && state == "held"), "{:?}", call_steps(&twin));
     for (index, result) in results.into_inner().unwrap().into_iter().enumerate() {
         let (sent, outcomes) = result.expect("every caller ended");
@@ -709,7 +695,7 @@ fn a_parked_caller_whose_callee_panics_ends_with_the_crash_as_in_place() {
     let parked = parked.expect_err("the parked caller ended with its callee's crash");
     assert!(parked.contains("crashed"), "{parked}");
     no_call_left(&served.kernel, "the parked caller's callee crashed");
-    let in_place = call_in_place(&served, "crash-twin", "CRASH", json!({ "key": "kb" })).recv_timeout(BOUND).expect("the caller in place ended");
+    let in_place = call_in_place(&served, "CRASH", json!({ "key": "kb" })).recv_timeout(BOUND).expect("the caller in place ended");
     let in_place = in_place.expect_err("the caller in place ended with its callee's crash");
     assert!(in_place.contains("crashed"), "{in_place}");
     no_call_left(&served.kernel, "the caller in place's callee crashed");
@@ -792,7 +778,7 @@ fn control_a_call_queued_behind_a_held_owner_steps_for_a_live_session() {
 fn control_a_dispatch_a_hosts_thread_drives_waits_on_its_owner_call_in_place() {
     let _one_held = held_one_at_a_time();
     let served = call_served();
-    let call = call_in_place(&served, "host-call", "GATE", json!({ "key": "kh" }));
+    let call = call_in_place(&served, "GATE", json!({ "key": "kh" }));
     until("the caller waits on its call and its callee is held", || table(&served.kernel, "ownerCallersWaiting") == 1 && served.held.load(Ordering::SeqCst) == 1);
     assert_eq!(table(&served.kernel, "parkedOwnerCalls"), 0, "a dispatch a host's thread drives parked");
     served.hold.open();
@@ -1142,7 +1128,7 @@ fn on_one_picking_thread_a_called_unit_that_reads_a_store_parks_and_the_programs
     assert!(sent);
     let parked = outcomes.unwrap_or_else(|error| panic!("the parked peek failed: {error}"));
     assert_eq!(peeked(&parked), Some("seen".to_string()));
-    let twin = call_in_place_on(&served, "peek-twin", "ASKPEEK");
+    let twin = call_in_place_on(&served, "ASKPEEK");
     let named = |outcomes: &DispatchOutcomes| -> Vec<(String, String, String, String)> {
         outcomes.iter().map(|(name, step)| (name.clone(), step.event.clone().unwrap_or_default(), step.previous_state.clone(), step.new_state.clone())).collect()
     };
@@ -1152,12 +1138,12 @@ fn on_one_picking_thread_a_called_unit_that_reads_a_store_parks_and_the_programs
     assert_eq!(table(&served.kernel, "parkResumesNotReady"), 0, "a parked unit was resumed before its reply landed");
 }
 
-/// `event` to `View` in `session` driven to its end by a host's thread, its store asks completed as they come.
-fn call_in_place_on(served: &Served, session: &str, event: &'static str) -> DispatchOutcomes {
+/// `event` to `View` driven to its end by a host's thread, its store asks completed as they come.
+fn call_in_place_on(served: &Served, event: &'static str) -> DispatchOutcomes {
     let (tx, rx) = std::sync::mpsc::channel();
-    let (kernel, sink, answer, session) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), session.to_string());
+    let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
     std::thread::spawn(move || {
-        let turn = kernel.host_turn(Some(&session));
+        let turn = kernel.program_turn();
         let scope = sink.begin_dispatch();
         let ask = |request: &IoRequest| scope.answer(&*answer, request);
         let result = turn.start_dispatch("View", None, event, Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));

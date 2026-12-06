@@ -11,9 +11,10 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::owners::DueTickSent;
 use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
-use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -103,7 +104,6 @@ type Report = (String, Result<usize, String>);
 struct Host {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     ran: Arc<Mutex<Vec<Report>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
@@ -142,7 +142,7 @@ fn host(serves: bool) -> Host {
     // The twin is a one-kernel host: its owners run on the calling thread in the canonical order (EXEC-CONC-2).
     let sink = Arc::new(if serves { sink } else { sink.on_calling_thread() });
     handles.completions.set_sink(sink.clone());
-    Host { kernel, sink, answer, asked, ran, _handles: handles }
+    Host { kernel, sink, asked, ran, _handles: handles }
 }
 
 /// The viewer `s1`'s `event` to `View` run to its end as a host serves it: the keyed ask it made its row defer.
@@ -150,11 +150,9 @@ fn ask(host: &Host, event: &str, body: serde_json::Value) -> (String, CallSite) 
     let before = host.asked.lock().unwrap().len();
     {
         let turn = host.kernel.host_turn(Some("s1"));
-        let scope = host.sink.begin_dispatch_for(Some("tab-1"));
-        let inner = Arc::clone(&host.answer);
-        let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = turn.start_dispatch("View", None, event, payload(body), None, None).expect("the asking dispatch started");
-        drive_blocking(&host.kernel, started, &answer).expect("the asking dispatch ran to its end");
+        let event = event.to_string();
+        let start: DispatchStart = Box::new(move |t| t.start_dispatch("View", None, &event, payload(body), None, None));
+        turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
     }
     until("the row's ask was deferred", || host.asked.lock().unwrap().len() > before);
     host.asked.lock().unwrap()[before].clone()

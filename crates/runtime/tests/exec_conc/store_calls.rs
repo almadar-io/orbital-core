@@ -8,7 +8,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::Schedule;
-use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, DispatchScope, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -208,12 +208,14 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
     let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
     std::thread::spawn(move || {
         let turn = kernel.host_turn(session);
-        let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = turn
-            .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
-            .and_then(|progress| drive_blocking(&kernel, progress, &ask));
-        drop(scope);
+        let result = if session.is_some() {
+            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None));
+            turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait()
+        } else {
+            let scope = sink.begin_dispatch();
+            let ask = |request: &IoRequest| scope.answer(&*answer, request);
+            turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask))
+        };
         let _ = tx.send(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
     });
     rx
@@ -473,8 +475,8 @@ fn the_store_call_tables_return_to_zero_once_the_asking_session_is_freed_while_i
     until("the call is parked on its driver's work", || store_tables(&served)[1] > 0);
     served.kernel.free_session("tab-a");
     complete_on_a_thread(&served, asked).join().unwrap();
-    // Owner 2026-12-01: the asker runs in hand on its thread, so the free waits for it and it hears its reply.
-    assert_call_ended(&asker.recv_timeout(BOUND).expect("the asker ended"), "reply");
+    // P5-4: the asker is its session's message parked on the call, and a free nobody waits on drops it.
+    assert_call_ended(&asker.recv_timeout(BOUND).expect("the asker ended"), "the asking session freed");
     tables_return_to_zero(&served, "the asking session freed");
 }
 

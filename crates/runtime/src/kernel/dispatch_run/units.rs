@@ -355,13 +355,6 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// The request's locale held on `owner` while it starts the run, so the run it builds keeps it (EXEC-SEED-1): the
-    /// slot is per kernel, and a dispatch handed to its session's owner would otherwise start with none.
-    pub(in crate::kernel) fn carry_locale(&self, owner: &super::process::ProcessId) -> Option<LocaleGuard> {
-        let locale = self.scratch().dispatch_locale.read().clone();
-        self.acting_as(owner.clone()).hold_locale(locale.as_deref())
-    }
-
     /// The deliveries a viewer's dispatch made to the server's traits, stepped as one seed in the program session.
     fn begin_program_deliveries(&self, deliveries: VecDeque<CascadeItem>) -> SeedRun {
         let mut run = self.begin_announce(None, deliveries);
@@ -452,6 +445,7 @@ impl crate::kernel::Turn<'_> {
                 fanned: Vec::new(),
                 drops: VecDeque::new(),
                 directives: Vec::new(),
+                made: None,
             }
         } else {
             Stage::Released(Cascade::new(released.into()))
@@ -510,15 +504,47 @@ impl crate::kernel::Turn<'_> {
                         fanned: Vec::new(),
                         drops: VecDeque::new(),
                         directives: Vec::new(),
+                        made: None,
                     };
                 }
                 Ok(Flow::More)
             }
-            Stage::Scopes { idx, own, fanned, drops, directives } => {
+            Stage::Made { cascade, owed } => {
+                let more = self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope);
+                owed.extend(cascade.drops.drain(..));
+                if !more? {
+                    *stage = Stage::Scopes {
+                        idx: 0,
+                        own: Vec::new(),
+                        fanned: Vec::new(),
+                        drops: VecDeque::new(),
+                        directives: Vec::new(),
+                        made: Some(std::mem::take(owed)),
+                    };
+                }
+                Ok(Flow::More)
+            }
+            Stage::Scopes { idx, own, fanned, drops, directives, made } => {
                 if let Some(drop) = drops.front() {
                     self.run_row_drop(&[own.as_slice(), fanned.as_slice()], &VecDeque::new(), drop)?;
                     drops.pop_front();
                     return Ok(Flow::More);
+                }
+                // A seed addressed to a keyed row its scope holds no instance of yet makes the row first, as a delivery
+                // does: its id is the key, and its ROW_INIT steps before the seed (EXEC-STEP-1a).
+                if made.is_none() && tick.is_none() && event_name.as_str() != keyed_rows::ROW_INIT_EVENT {
+                    let mut inits = VecDeque::new();
+                    for scope in seed_scopes.iter() {
+                        if self.is_keyed_row(scope, eid) && self.keyed_instance_missing(scope, eid) {
+                            self.create_keyed_row(scope, eid)?;
+                            inits.push_back(RuntimeKernel::row_init(scope, eid.to_string()));
+                        }
+                    }
+                    *made = Some(VecDeque::new());
+                    if !inits.is_empty() {
+                        *stage = Stage::Made { cascade: Cascade::new(inits), owed: VecDeque::new() };
+                        return Ok(Flow::More);
+                    }
                 }
                 let Some(scope) = seed_scopes.get(*idx) else {
                     let queue: VecDeque<CascadeItem> = std::mem::take(own)
@@ -527,7 +553,9 @@ impl crate::kernel::Turn<'_> {
                         .collect();
                     let mut queue = queue;
                     self.reorder_queue(&mut queue, std::mem::take(directives));
-                    *stage = Stage::Main(Cascade::new(queue));
+                    let mut main = Cascade::new(queue);
+                    main.drops.extend(made.take().unwrap_or_default());
+                    *stage = Stage::Main(main);
                     return Ok(Flow::More);
                 };
                 let from = self.current_state_name(scope, Some(eid));

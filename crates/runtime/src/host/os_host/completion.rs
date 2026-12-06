@@ -1015,8 +1015,8 @@ impl KernelCompletionSink {
         self.begin_dispatch_for(None)
     }
 
-    /// Start tracking one dispatch serving `client_id`, in no route mount's lineage; the session this thread entered is
-    /// its requester's.
+    /// Start tracking one dispatch serving `client_id`, in no route mount's lineage, in the program session; a dispatch
+    /// in a session names it with [`Self::begin_dispatch_as`].
     pub fn begin_dispatch_for(&self, client_id: Option<&str>) -> DispatchScope {
         self.begin_dispatch_in(client_id, None)
     }
@@ -1024,8 +1024,7 @@ impl KernelCompletionSink {
     /// [`Self::begin_dispatch_for`] for a dispatch that is a route mount's work (EXEC-SEED-7): the keyed asks it defers
     /// hold `lineage`'s tickets until their completions have run.
     pub fn begin_dispatch_in(&self, client_id: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> DispatchScope {
-        let session = self.kernel.upgrade().and_then(|kernel| kernel.thread_session());
-        self.begin_dispatch_as(client_id, lineage, session)
+        self.begin_dispatch_as(client_id, lineage, None)
     }
 
     /// [`Self::begin_dispatch_in`] for a dispatch that steps in `session`, named by its message, never read off a thread.
@@ -2086,7 +2085,7 @@ mod tests {
         let asking = {
             let turn = kernel.host_turn(Some("tab-1"));
             turn.bind_test_identity(viewer("ada"));
-            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            let scope = sink.begin_dispatch_as(Some("tab-1"), None, Some(Arc::from("tab-1")));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
             scope
         };
@@ -2124,7 +2123,7 @@ mod tests {
         {
             let turn = kernel.host_turn(Some("tab-1"));
             turn.bind_test_identity(viewer("ada"));
-            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            let scope = sink.begin_dispatch_as(Some("tab-1"), None, Some(Arc::from("tab-1")));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         }
         let mut at = site(Some("DONE"), None);
@@ -2289,15 +2288,14 @@ mod tests {
 
     /// `kind` set on the viewer's `Panel`, then `GO` sent from `client` (its asks deferred), parking `Bg` on its keyed ask;
     /// the deferred key.
-    fn upload_asked_by(sink: &KernelCompletionSink, kernel: &RuntimeKernel, deferred: &DeferredKeys, client: Option<&str>) -> String {
+    fn upload_asked_by(kernel: &RuntimeKernel, deferred: &DeferredKeys) -> String {
+        use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
         let turn = kernel.host_turn(Some("tab-1"));
         turn.bind_test_identity(viewer("ada"));
         let kind = Value::object(ValueMap::from_iter([("kind".into(), Value::string("image".to_string()))]));
         turn.dispatch("Panel", None, "SET", kind).expect("the viewer set its kind");
-        let scope = sink.begin_dispatch_for(client);
-        let answer = |request: &IoRequest| scope.answer(&*sink.answer, request);
-        let started = turn.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
-        crate::resumable::drive_blocking(kernel, started, &answer).expect("GO ran to its end");
+        let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", None, "GO", Value::Null, None, None));
+        turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
         deferred.first()
     }
 
@@ -2313,7 +2311,7 @@ mod tests {
     #[test]
     fn a_program_wide_completion_steps_the_askers_instance_of_a_page_trait() {
         let (sink, kernel, ran, deferred) = panel_seen_sink();
-        let key = upload_asked_by(&sink, &kernel, &deferred, Some("tab-1"));
+        let key = upload_asked_by(&kernel, &deferred);
         complete_bg(&sink, key);
         let seen = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(seen, vec![Value::string("image".to_string())], "the asker's Panel stepped, reading its own kind");
@@ -2322,7 +2320,7 @@ mod tests {
     #[test]
     fn control_the_program_sessions_page_trait_keeps_its_own_state() {
         let (sink, kernel, ran, deferred) = panel_seen_sink();
-        let key = upload_asked_by(&sink, &kernel, &deferred, Some("tab-1"));
+        let key = upload_asked_by(&kernel, &deferred);
         complete_bg(&sink, key);
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         let program_panel = kernel.program_turn().snapshot_trait("Panel", None);
@@ -2404,13 +2402,12 @@ mod tests {
     }
 
     /// `GO` sent by the viewer of `tab-1`: what `Bg` was refused in that dispatch, and the keys it deferred.
-    fn go_as_a_viewer(sink: &KernelCompletionSink, kernel: &RuntimeKernel) -> Vec<String> {
+    fn go_as_a_viewer(kernel: &RuntimeKernel) -> Vec<String> {
+        use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
         let turn = kernel.host_turn(Some("tab-1"));
         turn.bind_test_identity(viewer("ada"));
-        let scope = sink.begin_dispatch_for(Some("tab-1"));
-        let answer = |request: &IoRequest| scope.answer(&*sink.answer, request);
-        let started = turn.start_dispatch("Panel", None, "GO", Value::Null, None, None).expect("GO started");
-        let outcomes = crate::resumable::drive_blocking(kernel, started, &answer).expect("GO ran to its end");
+        let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", None, "GO", Value::Null, None, None));
+        let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
         bg_refusals(&outcomes)
     }
 
@@ -2418,7 +2415,7 @@ mod tests {
     #[test]
     fn a_program_wide_traits_completion_may_write_a_server_only_field() {
         let (sink, kernel, ran, deferred) = stamping_sink(stamping_program(true));
-        let refused = go_as_a_viewer(&sink, &kernel);
+        let refused = go_as_a_viewer(&kernel);
         assert_eq!(refused, Vec::<String>::new(), "the step that made the row");
         complete_bg(&sink, deferred.first());
         let refused = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
@@ -2427,8 +2424,8 @@ mod tests {
 
     #[test]
     fn control_a_program_wide_traits_first_step_writes_a_server_only_field() {
-        let (sink, kernel, _ran, deferred) = stamping_sink(stamping_program(false));
-        let refused = go_as_a_viewer(&sink, &kernel);
+        let (_sink, kernel, _ran, deferred) = stamping_sink(stamping_program(false));
+        let refused = go_as_a_viewer(&kernel);
         assert_eq!(refused, Vec::<String>::new());
         assert!(deferred.0.lock().is_empty());
     }
@@ -2499,7 +2496,7 @@ mod tests {
         let (sink, kernel, ran) = session_sink();
         {
             let _session = kernel.enter_session("tab-1");
-            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            let scope = sink.begin_dispatch_as(Some("tab-1"), None, Some(Arc::from("tab-1")));
             assert!(matches!(scope.answer(&deferred, &substrate_ask("host-made".to_string(), "Panel")), IoAnswer::ServiceDeferred));
         }
         settle_on_a_thread(&sink, "host-made".to_string(), "Panel");
@@ -2554,7 +2551,7 @@ mod tests {
         {
             let turn = kernel.host_turn(Some("tab-1"));
             turn.bind_test_identity(viewer("ada"));
-            let scope = sink.begin_dispatch_for(Some("tab-1"));
+            let scope = sink.begin_dispatch_as(Some("tab-1"), None, Some(Arc::from("tab-1")));
             assert!(matches!(scope.answer(&|_| IoAnswer::Os(Ok(Value::Null.into())), &listens("s1")), IoAnswer::Os(Ok(_))));
         }
         for _ in 0..2 {
@@ -3203,12 +3200,18 @@ mod tests {
     }
 
     /// A kernel serving [`marking_program`] whose keyed asks defer, and the `mark` each completion's step left.
-    fn marking_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Option<String>>) {
+    fn marking_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<Option<String>>, AskedKey) {
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), crate::config::KernelConfig::default());
         kernel.register_schema(marking_program()).expect("registered");
+        let asked = AskedKey::default();
+        let recorded = asked.clone();
         let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::Os { key: Some(key), site: Some(site), .. } => {
+                *recorded.0.lock() = Some((key.clone(), site.clone()));
+                IoAnswer::ServiceDeferred
+            }
             IoRequest::Os { key: Some(_), .. } => IoAnswer::ServiceDeferred,
             other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
         });
@@ -3217,8 +3220,12 @@ mod tests {
         let done: Arc<CompletionDone> = Arc::new(move |site: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
             let _ = told.lock().send(result.ok().and_then(|outcomes| mark_of(&outcomes, &site.trait_name)));
         });
-        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, marks)
+        (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, marks, asked)
     }
+
+    /// The last keyed ask the marking sink's answerer deferred, with its site.
+    #[derive(Clone, Default)]
+    struct AskedKey(Arc<Mutex<Option<(String, CallSite)>>>);
 
     /// Drive `started` through a dispatch scope for `client`: the keyed ask it deferred, with its site, and the `mark`
     /// `trait_name`'s step left.
@@ -3246,7 +3253,7 @@ mod tests {
     /// and the completion of its keyed ask continues that step, so it reads no viewer either.
     #[test]
     fn a_completion_of_a_keyed_ask_a_program_session_tick_made_reads_no_viewer_when_the_program_session_is_signed_in() {
-        let (sink, kernel, marks) = marking_sink();
+        let (sink, kernel, marks, _) = marking_sink();
         kernel.program_turn().bind_test_identity(viewer("ada"));
         let started = kernel.program_turn().start_dispatch_tick("Clock", None, "beat").expect("the tick started");
         let (asked, ticked_as) = drive_marking(&sink, &kernel, None, started, "Clock");
@@ -3258,14 +3265,15 @@ mod tests {
 
     #[test]
     fn control_a_completion_of_a_viewers_keyed_ask_reads_that_viewer() {
-        let (sink, kernel, marks) = marking_sink();
+        use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
+        let (sink, kernel, marks, asks) = marking_sink();
         let asked = {
             let turn = kernel.host_turn(Some("tab-1"));
             turn.bind_test_identity(viewer("bea"));
-            let started = turn.start_dispatch("View", None, "ASK", Value::Null, None, None).expect("ASK started");
-            let (asked, asked_as) = drive_marking(&sink, &kernel, Some("tab-1"), started, "View");
-            assert_eq!(asked_as.as_deref(), Some("bea"));
-            asked
+            let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
+            let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
+            assert_eq!(mark_of(&outcomes, "View").as_deref(), Some("bea"));
+            asks.0.lock().clone().expect("the step deferred its keyed ask")
         };
         complete_asked(&sink, asked);
         let completed_as = marks.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");

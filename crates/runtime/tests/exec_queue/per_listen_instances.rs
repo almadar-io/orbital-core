@@ -247,6 +247,33 @@ fn a_key_that_is_not_a_non_empty_string_is_refused_never_the_singleton() {
     }
 }
 
+fn host_start(k: &RuntimeKernel, row: &str, event: &str, payload: Json) -> Vec<(String, Json)> {
+    emits(&k.program_turn().dispatch("PerKey", Some(row), event, val(payload)).unwrap())
+}
+
+// G-ORBITAL-CORE-292: a host's entry addressed to a keyed row that is not made yet makes it as a delivery does: its id is
+// the key, its INIT steps first, and the entry's step reads the key as `@entity.id`.
+#[test]
+fn a_host_entry_to_an_unmade_keyed_row_makes_it_and_reads_its_key_as_the_entity_id() {
+    let (k, cache) = kernel(per_payload_key(), true);
+    let emitted = host_start(&k, "A", "SEND", json!({ "n": 4 }));
+    assert_eq!(named(&emitted, "INITED"), [json!({ "key": "A" })], "{emitted:?}");
+    assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 4 })], "{emitted:?}");
+    assert_eq!(rows(&cache), ["A"]);
+    assert_eq!(state(&k, Some("A")).as_deref(), Some("busy"));
+}
+
+// Control: an entry to a row that is already made steps it with its id and runs no INIT.
+#[test]
+fn control_a_host_entry_to_a_made_row_keeps_its_id_and_runs_no_init() {
+    let (k, cache) = kernel(per_payload_key(), true);
+    go(&k, json!("A"), 1);
+    let emitted = host_start(&k, "A", "REPLY", json!({}));
+    assert!(named(&emitted, "INITED").is_empty(), "{emitted:?}");
+    assert_eq!(named(&emitted, "REPLIED"), [json!({ "key": "A", "val": 1 })], "{emitted:?}");
+    assert!(rows(&cache).is_empty(), "idle with default fields: the row is dropped");
+}
+
 // EXEC-STEP-1b: a quiet keyed row is dropped, a later delivery recreates it from defaults.
 #[test]
 fn a_quiet_row_is_dropped_and_a_later_delivery_recreates_it_from_defaults() {

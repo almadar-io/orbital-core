@@ -225,6 +225,12 @@ pub trait ServiceHandler: Send + Sync {
     /// finished (or never started) is not an error.
     fn cancel(&self, key: &str) -> Result<(), String>;
 
+    /// Whether this handler only marks that the host answers calls itself (through `Progress::Await`): the kernel never
+    /// answers a call with it.
+    fn answered_by_host(&self) -> bool {
+        false
+    }
+
     /// This handler as the step `step` names it sees the host ([`PersistenceHandler::in_step`]).
     fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn ServiceHandler>> {
         None

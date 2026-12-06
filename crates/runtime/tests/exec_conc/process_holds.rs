@@ -14,7 +14,7 @@ use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink};
-use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest, Progress};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,7 @@ fn program() -> OrbitalSchema {
 /// The program on a kernel whose host runs its owners; every ask the scheduler threads make is answered by the host.
 struct Served {
     kernel: Arc<RuntimeKernel>,
+    gate: Arc<Gate>,
     _sink: Arc<KernelCompletionSink>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
@@ -91,32 +92,62 @@ fn served() -> Served {
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| native.answer(request));
+    let gate = Arc::new(Gate::default());
+    let probe = Arc::clone(&gate);
+    let answer: Arc<CompletionAnswerer> = Arc::new(move |request: &IoRequest| {
+        if format!("{request:?}").contains("PROBE") {
+            probe.hold();
+            return IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "held")));
+        }
+        native.answer(request)
+    });
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, _sink: sink, _handles: handles }
+    Served { kernel, gate, _sink: sink, _handles: handles }
 }
 
-/// `viewer`'s `PROBE` started on this thread as a host's thread starts a dispatch in place: it stops at its unkeyed ask,
-/// its session held for it until [`release`].
-fn hold(kernel: &Arc<RuntimeKernel>, viewer: &str) -> Progress<DispatchOutcomes> {
-    let turn = kernel.host_turn(Some(viewer));
-    let held = turn.start_dispatch("Probe", None, "PROBE", Value::Null, None, None).expect("PROBE started");
-    assert!(matches!(&held, Progress::Await { requests, .. } if !requests.is_empty()), "PROBE did not stop at its ask");
+/// The host's answer to `PROBE`'s ask, held until [`Gate::open`]: the ask is in flight and its session's turn parked on it.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn hold(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn await_asked(&self) {
+        let state = self.state.lock().unwrap();
+        let (_state, waited) = self.changed.wait_timeout_while(state, BOUND, |state| !state.0).unwrap();
+        assert!(!waited.timed_out(), "PROBE never asked its host");
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+/// `viewer`'s `PROBE` as its session's message: it parks at its unkeyed ask, which the host holds until [`release`].
+fn hold(served: &Served, viewer: &str) -> Receiver<Begun> {
+    let started: Arc<Mutex<Vec<String>>> = Arc::default();
+    let held = begin_on(&served.kernel, viewer, "Probe", "PROBE", serde_json::Value::Null, &started);
+    served.gate.await_asked();
     held
 }
 
-/// The host answers the held dispatch's ask and drives it to its end on this thread.
-fn release(kernel: &RuntimeKernel, held: Progress<DispatchOutcomes>) -> DispatchOutcomes {
-    let store = Arc::clone(kernel.entity_source());
-    let answer = |request: &IoRequest| {
-        if format!("{request:?}").contains("PROBE") {
-            return IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "held")));
-        }
-        orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
-    };
-    drive_blocking(kernel, held, &answer).expect("the held dispatch ended")
+/// The host answers the held dispatch's ask and it runs to its end.
+fn release(served: &Served, held: Receiver<Begun>) -> DispatchOutcomes {
+    served.gate.open();
+    ended(&held, "the held dispatch")
 }
 
 /// What a begun dispatch came to: whether it was sent to its owner, and its outcomes or failure.
@@ -125,6 +156,11 @@ type Begun = (bool, Result<DispatchOutcomes, String>);
 /// `event` to `Chain` for `viewer`, begun as a host's request thread begins it, on a thread of its own; its start is
 /// logged in `started` as it begins on its owner.
 fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: serde_json::Value, started: &Arc<Mutex<Vec<String>>>) -> Receiver<Begun> {
+    begin_on(kernel, viewer, "Chain", event, body, started)
+}
+
+/// [`begin`] for `trait_name`.
+fn begin_on(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, event: &'static str, body: serde_json::Value, started: &Arc<Mutex<Vec<String>>>) -> Receiver<Begun> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, viewer, started) = (Arc::clone(kernel), viewer.to_string(), Arc::clone(started));
     std::thread::spawn(move || {
@@ -132,7 +168,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: s
         let who = viewer.clone();
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
             started.lock().unwrap().push(who);
-            turn.start_dispatch("Chain", None, event, payload(body), None, None)
+            turn.start_dispatch(trait_name, None, event, payload(body), None, None)
         });
         let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
@@ -222,7 +258,7 @@ fn label(pick: &str) -> String {
     pick.strip_prefix("pick:").expect("a pick point").to_string()
 }
 
-// S9f (owner 2026-12-02): a host's thread starts a dispatch that stops at its unkeyed ask. It holds only its own
+// S9f (owner 2026-12-02): a session's message stops at its unkeyed ask and parks on it. It holds only its own
 // process: ten other sessions' dispatches for the same session kernel run to their ends meanwhile, each with the outcomes
 // of the same dispatch on a kernel with no owners, and the parked one then goes on.
 #[test]
@@ -230,7 +266,9 @@ fn a_session_parked_on_an_unkeyed_ask_holds_only_itself_so_ten_others_on_its_ker
     let served = served();
     let viewers = viewers_with(&served.kernel, "held", 11);
     assert_eq!(viewers.len(), 11);
-    let held = hold(&served.kernel, &viewers[0]);
+    let parks = table(&served.kernel, "parksOnHostAsks");
+    let held = hold(&served, &viewers[0]);
+    assert!(table(&served.kernel, "parksOnHostAsks") > parks, "the held session's turn did not park on its ask");
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
     for viewer in &viewers[1..] {
         let begun = begin(&served.kernel, viewer, "SECOND", serde_json::Value::Null, &started);
@@ -238,8 +276,7 @@ fn a_session_parked_on_an_unkeyed_ask_holds_only_itself_so_ten_others_on_its_ker
         assert_eq!(new_state(&outcomes, "Chain"), "early", "{viewer}");
         assert_eq!(steps_of(&outcomes), twin(viewer, "SECOND", serde_json::Value::Null), "{viewer}'s outcomes differ from the twin's");
     }
-    assert_eq!(table(&served.kernel, "sessionsWaitingOnCalls"), 1, "the parked session does not hold its process");
-    assert_eq!(new_state(&release(&served.kernel, held), "Probe"), "idle");
+    assert_eq!(new_state(&release(&served, held), "Probe"), "idle");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
 
@@ -249,13 +286,13 @@ fn a_session_parked_on_an_unkeyed_ask_holds_only_itself_so_ten_others_on_its_ker
 fn control_the_parked_sessions_own_next_message_waits_for_it() {
     let served = served();
     let viewers = viewers_with(&served.kernel, "own", 1);
-    let held = hold(&served.kernel, &viewers[0]);
+    let held = hold(&served, &viewers[0]);
     let started: Arc<Mutex<Vec<String>>> = Arc::default();
     let next = begin(&served.kernel, &viewers[0], "SECOND", serde_json::Value::Null, &started);
     until("the message is queued", || table(&served.kernel, "viewerDispatchesQueued") == 1);
     assert!(next.recv_timeout(Duration::from_millis(300)).is_err(), "the parked session's own message ran while it was parked");
     assert!(started.lock().unwrap().is_empty());
-    release(&served.kernel, held);
+    release(&served, held);
     assert_eq!(new_state(&ended(&next, "the session's own next message"), "Chain"), "early");
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }

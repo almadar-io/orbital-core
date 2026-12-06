@@ -8,6 +8,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::OsCompletionSink;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink};
@@ -217,12 +218,9 @@ fn the_viewers_response_carries_the_rows_outcomes_renders_and_emits() {
 fn a_called_unit_that_asks_the_host_runs_in_a_resumable_dispatch() {
     let served = served();
     {
-        let scope = served.sink.begin_dispatch_for(Some("tab-1"));
-        let turn = scope.turn(&served.kernel, Some("s1"));
-        let inner = Arc::clone(&served.answer);
-        let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = turn.start_dispatch("View", None, "HIT", payload(json!({ "key": "k4", "n": 5 })), None, None).expect("HIT started");
-        drive_blocking(&served.kernel, started, &answer).expect("HIT ran to its end");
+        let turn = served.kernel.host_turn(Some("s1"));
+        let start: DispatchStart = Box::new(|t| t.start_dispatch("View", None, "HIT", payload(json!({ "key": "k4", "n": 5 })), None, None));
+        turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, None, start), PostTo::Viewer).wait().expect("HIT ran to its end");
     }
     assert_eq!(view_field(&served.kernel, "s1", "seen"), json!(10.0), "the viewer saw what the called row wrote");
     until("no call is left open", || calls_closed(&served.kernel));

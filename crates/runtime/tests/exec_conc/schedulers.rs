@@ -79,11 +79,17 @@ fn rows_program() -> OrbitalSchema {
 /// The name of each thread the host was asked `os/getenv PROBE` on; every other ask is the native host's.
 type Probed = Arc<Mutex<Vec<String>>>;
 
-fn probe_answer(probed: &Probed, request: &IoRequest) -> Option<IoAnswer> {
+/// Held shut, the host's answer to `PROBE` waits until it is opened.
+type ProbeGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+fn probe_answer(probed: &Probed, gate: Option<&ProbeGate>, request: &IoRequest) -> Option<IoAnswer> {
     if !format!("{request:?}").contains("PROBE") {
         return None;
     }
     probed.lock().unwrap().push(std::thread::current().name().unwrap_or("unnamed").to_string());
+    if let Some((open, opened)) = gate.map(|gate| &**gate) {
+        let _open = opened.wait_while(open.lock().unwrap(), |open| !*open).unwrap();
+    }
     Some(IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "probed"))))
 }
 
@@ -97,6 +103,11 @@ fn served_probing() -> (Arc<RuntimeKernel>, Probed) {
 
 /// [`served_probing`]'s kernel with the host parts that keep it served, for a test that drops them all.
 fn served_parts() -> (Arc<RuntimeKernel>, Probed, Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
+    served_parts_with(None)
+}
+
+/// [`served_parts`] whose host holds its answer to `PROBE` behind `gate`.
+fn served_parts_with(gate: Option<ProbeGate>) -> (Arc<RuntimeKernel>, Probed, Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default());
@@ -111,7 +122,7 @@ fn served_parts() -> (Arc<RuntimeKernel>, Probed, Arc<orbital_core_runtime::os_h
     let probed: Probed = Arc::default();
     let answer = {
         let probed = Arc::clone(&probed);
-        Arc::new(move |request: &IoRequest| probe_answer(&probed, request).unwrap_or_else(|| native.answer(request)))
+        Arc::new(move |request: &IoRequest| probe_answer(&probed, gate.as_ref(), request).unwrap_or_else(|| native.answer(request)))
     };
     let done = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(orbital_core_runtime::os_host::completion::KernelCompletionSink::new(kernel.clone(), answer, done));
@@ -215,6 +226,21 @@ fn probe_messages(schedule: &Arc<Schedule>) -> Vec<String> {
     detached(&kernel, "SEND_PROBE", "y");
     until("the probe's delivery ran", || schedule.passed().iter().any(|point| point.contains(":message:deliver:Line:PROBE")) && !kernel.owner_work_in_flight());
     messages(schedule)
+}
+
+// A row's message parked while the I/O pool answers its ask is work in flight, though no viewer waits on it: a host
+// waiting for the kernel to go quiet waits for its rest and never reads the kernel idle in between.
+#[test]
+fn a_message_parked_on_the_io_pools_answer_is_work_in_flight() {
+    let gate: ProbeGate = Arc::default();
+    let (kernel, probed, sink, handles) = served_parts_with(Some(Arc::clone(&gate)));
+    detached(&kernel, "SEND_PROBE", "y");
+    until("the row asked its probe", || !probed.lock().unwrap().is_empty());
+    assert!(kernel.owner_work_in_flight(), "the kernel read idle while a row's message waited on its ask");
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    until("the row's rest ran", || !kernel.owner_work_in_flight());
+    drop((kernel, sink, handles));
 }
 
 // EXEC-CONC-2, EXEC-CONC-9: a controlled schedule is the scheduler with a picker. The same program records the same

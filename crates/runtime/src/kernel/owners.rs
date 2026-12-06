@@ -1820,8 +1820,12 @@ impl OwnerPool {
         Ok(())
     }
 
+    /// Whether a turn of `session` waits on a call or a host ask, or its rest waits to run: the session is not quiet
+    /// (EXEC-DIST-9).
     fn session_waits(&self, session: &str) -> bool {
-        self.procs.lock().map.get(&ProcessId::Session(session.to_string())).is_some_and(|proc| proc.held > 0)
+        let who = ProcessId::Session(session.to_string());
+        let held = self.procs.lock().map.get(&who).is_some_and(|proc| proc.held > 0 || proc.asking > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::Continue(_))));
+        held || self.parked.lock().turns.iter().any(|parked| parked.who == who && !parked.turn.abandoned)
     }
 
     /// Whether a parked turn holds the program's mailbox (P-058 L1).
@@ -1856,7 +1860,7 @@ impl OwnerPool {
     /// Whether any owner has messages waiting or one running, or a scheduler is running a dispatch it was handed
     /// directly (a completion of its row's ask): the program has work no open call shows.
     fn busy(&self) -> bool {
-        self.procs.lock().map.values().any(|proc| proc.queued || !proc.queue.is_empty())
+        self.procs.lock().map.values().any(|proc| proc.queued || !proc.queue.is_empty() || proc.asking > 0)
             || self.kernel().is_some_and(|kernel| kernel.step.unit.running(kernel.id) || self.place_ids.iter().any(|id| kernel.step.unit.running(*id)))
             || self.viewer_dispatches.open() > 0
             || !self.parked.lock().turns.is_empty()
@@ -4530,20 +4534,6 @@ mod store_ask_frame_tests {
         served.kernel.follow_schedule(schedule.clone(), "program");
         tick_parked(&served, "ana");
         complete_asks_until(&served, "the live session's tick ended", || beat_n(&served.kernel, "ana") == Some(1.0) && !served.kernel.owner_work_in_flight());
-    }
-}
-
-impl crate::kernel::Turn<'_> {
-    /// The scheduler a dispatch with a viewer runs on, when this is the program's kernel and a pool serves it
-    /// (EXEC-CONC-10): the session this thread entered, else the viewer that asked for the program-session step it
-    /// runs. A viewer's whole dispatch runs there, its program-wide units holding the program's turn, so the program's
-    /// kernel never steps a session's instances and never waits on a session.
-    pub(crate) fn session_owner(&self) -> Option<ProcessId> {
-        if self.owner_index().is_some() {
-            return None;
-        }
-        let viewer = self.thread_session().or_else(|| self.thread_asker())?;
-        self.viewer_owner(&viewer)
     }
 }
 

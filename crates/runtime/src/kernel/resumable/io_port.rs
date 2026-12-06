@@ -771,6 +771,7 @@ impl IoPort {
             NowCall::Host(call) => call(request),
             // A host's port asks are its host's, never the kernel's answerer's (EXEC-BOUND); an `os/` ask the kernel's
             // own direct answerer takes (a held `gpu/` ask) is the one exception.
+            NowCall::Kernel(_) if matches!(request, IoRequest::CallService { .. }) && self.service.as_ref().is_some_and(|service| service.answered_by_host()) => None,
             NowCall::Kernel(_) if super::hosts::is_port_ask(request) => match request {
                 IoRequest::Os { .. } => {
                     let direct = self.direct_os.read().clone();

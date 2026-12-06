@@ -9,6 +9,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -194,6 +195,11 @@ fn step_others_until(schedule: &Schedule, frames: &[String], done: impl Fn() -> 
 /// `Desk`'s `event` driven to its end on this thread in `session` (`None`: the program session).
 fn dispatch_desk(served: &Served, session: Option<&str>, event: &str) -> Result<DispatchOutcomes, String> {
     let turn = served.kernel.host_turn(session);
+    if session.is_some() {
+        let event = event.to_string();
+        let start: DispatchStart = Box::new(move |t| t.start_dispatch("Desk", None, &event, Value::Null, None, None));
+        return turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().map_err(|e| e.to_string());
+    }
     let scope = served.sink.begin_dispatch();
     let answer = Arc::clone(&served.answer);
     let ask = |request: &IoRequest| scope.answer(&*answer, request);
@@ -212,15 +218,11 @@ fn look_on_a_thread(served: &Served, session: &'static str) -> Receiver<Looked> 
 /// EXEC-STORE-7) in `session`, driven on a thread of its own.
 fn desk_on_a_thread(served: &Served, session: &'static str, event: &'static str) -> Receiver<Looked> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
+    let kernel = Arc::clone(&served.kernel);
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(session));
-        let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&*answer, request);
-        let result = turn
-            .start_dispatch("Desk", None, event, Value::Null, None, None)
-            .and_then(|progress| drive_blocking(&kernel, progress, &ask));
-        drop(scope);
+        let start: DispatchStart = Box::new(move |t| t.start_dispatch("Desk", None, event, Value::Null, None, None));
+        let result = turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait();
         let _ = tx.send(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
     });
     rx

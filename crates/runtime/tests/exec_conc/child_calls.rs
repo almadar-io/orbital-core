@@ -192,21 +192,16 @@ fn complete_asks_until(served: &Served, what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// `GO` for `viewer`, begun as a host's request thread begins it (a message to the viewer's session kernel) when
-/// `message`, else driven to its end on a host's thread of its own.
-fn go(served: &Served, viewer: &str, message: bool) -> Receiver<Result<DispatchOutcomes, String>> {
+/// `GO` for `viewer`, begun as a host's request thread begins it: a message to the viewer's session.
+fn go(served: &Served, viewer: &str) -> Receiver<Result<DispatchOutcomes, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let (kernel, sink, viewer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), viewer.to_string());
+    let (kernel, viewer) = (Arc::clone(&served.kernel), viewer.to_string());
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&viewer));
-        let result = if message {
-            let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
-            match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
-                Ok(reply) => reply.wait().map_err(|e| e.to_string()),
-                Err(_) => Err("answered back to run in place".to_string()),
-            }
-        } else {
-            turn.start_dispatch("Desk", None, "GO", Value::Null, None, None).and_then(|progress| sink.drive(progress)).map_err(|e| e.to_string())
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+        let result = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+            Ok(reply) => reply.wait().map_err(|e| e.to_string()),
+            Err(_) => Err("answered back to run in place".to_string()),
         };
         let _ = tx.send(result);
     });
@@ -222,16 +217,15 @@ fn got(outcomes: &DispatchOutcomes) -> usize {
     outcomes.iter().filter(|(t, r)| t == "Worker" && r.executed && r.event.as_deref() == Some("GOT")).count()
 }
 
-/// `GO` run as `message` or on a host's thread: both rows' reads are in flight together before either is answered, no
+/// `GO` as a viewer's message: both rows' reads are in flight together before either is answered, no
 /// child stepped another owner's state in place, and it ends with each row's fetch answered on its own route.
-fn both_rows_read_together(message: bool) -> (Served, DispatchOutcomes, u64) {
+fn both_rows_read_together() -> (Served, DispatchOutcomes, u64) {
     let served = served();
-    let warm = go(&served, "warm", true);
+    let warm = go(&served, "warm");
     complete_asks_until(&served, "the warm-up ended", || warm.try_recv().is_ok());
     served.asked.lock().unwrap().clear();
     let parks = table(&served.kernel, "parksOnOwnerCalls");
-    let viewer = if message { "child-message" } else { "child-host" };
-    let done = go(&served, viewer, message);
+    let done = go(&served, "child-message");
     until("both rows' reads are in flight together", || served.asked.lock().unwrap().len() == 2);
     assert!(done.try_recv().is_err(), "the dispatch ended before either read was answered");
     let ended: Mutex<Option<Result<DispatchOutcomes, String>>> = Mutex::new(None);
@@ -254,18 +248,9 @@ fn both_rows_read_together(message: bool) -> (Served, DispatchOutcomes, u64) {
 // both reads are in flight together, nothing is stepped in place, and nothing parks in the tables once it ends.
 #[test]
 fn a_viewers_message_whose_children_call_two_rows_parks_on_both_and_reads_them_together() {
-    let (_served, outcomes, parked) = both_rows_read_together(true);
+    let (_served, outcomes, parked) = both_rows_read_together();
     assert!(parked >= 1, "the dispatch never parked on its children's calls");
-    let (_twin, waited, _) = both_rows_read_together(false);
-    assert_eq!(steps(&outcomes), steps(&waited), "the parked dispatch differs from the same dispatch waited out in place");
-}
-
-// Control: the same dispatch driven by a host's thread calls each row from its child the same way and waits in place for
-// the first reply; nothing parks.
-#[test]
-fn control_a_hosts_thread_whose_children_call_two_rows_waits_in_place_and_reads_them_together() {
-    let (_served, _outcomes, parked) = both_rows_read_together(false);
-    assert_eq!(parked, 0, "a host's thread parked");
+    assert_eq!(got(&outcomes), 2);
 }
 
 fn complete(served: &Served, key: String, site: CallSite) {
@@ -277,11 +262,11 @@ fn state(kernel: &RuntimeKernel, trait_name: &str, row: &str) -> String {
     kernel.program_turn().get_state(trait_name, Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
-/// `GO` of [`ordered_program`] run as `message` or on a host's thread, the second child's read answered and its row done
+/// `GO` of [`ordered_program`] as a viewer's message, the second child's read answered and its row done
 /// before the first child's read is answered.
-fn second_child_answered_first(message: bool) -> DispatchOutcomes {
+fn second_child_answered_first() -> DispatchOutcomes {
     let served = served_with(ordered_program(false));
-    let done = go(&served, if message { "order-message" } else { "order-host" }, message);
+    let done = go(&served, "order-message");
     until("both children's reads are in flight", || served.asked.lock().unwrap().len() == 2);
     let ask_of = |driver: &str| served.asked.lock().unwrap().iter().find(|(_, site)| site.trait_name == driver).cloned().unwrap_or_else(|| panic!("no ask of {driver}"));
     let (key, site) = ask_of("NotesDriver");
@@ -300,9 +285,9 @@ fn unserved() -> DispatchOutcomes {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(ordered_program(true)).unwrap();
     let rows = InMemoryEntityCache::new();
-    let turn = kernel.host_turn(Some("order-alone"));
-    let progress = turn.start_dispatch("Desk", None, "GO", Value::Null, None, None).unwrap();
-    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| orbital_core_runtime::resumable::BlockingHost { source: &rows, service: None, substrate: None }.answer(request)).unwrap()
+    let _ = rows;
+    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(|turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+    kernel.host_turn(Some("order-alone")).post_dispatch(ViewerDispatch::new(Some("order-alone".to_string()), None, None, start), orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().unwrap()
 }
 
 // P-058 L7, order: the order of a dispatch's outcomes is the program's, never its replies'. The second child's read is
@@ -314,7 +299,5 @@ fn children_whose_second_reply_lands_first_report_in_declared_order() {
     let order: Vec<&str> = alone.iter().map(|(t, ..)| t.as_str()).filter(|t| *t != "Desk").collect();
     assert_eq!(order.first().copied(), Some("Worker"), "the twin did not run its first child first: {alone:?}");
     assert_eq!(order.last().copied(), Some("Other"), "the twin did not run its second child last: {alone:?}");
-    for message in [true, false] {
-        assert_eq!(steps(&second_child_answered_first(message)), alone, "message: {message}");
-    }
+    assert_eq!(steps(&second_child_answered_first()), alone);
 }

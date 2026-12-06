@@ -9,6 +9,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -166,14 +167,17 @@ fn ask(host: &Host, session: Option<&str>, trait_name: &str, event: &str, body: 
     let before = host.asked.lock().unwrap().len();
     {
         let turn = host.kernel.host_turn(session);
-        let scope = match session {
-            Some(_) => host.sink.begin_dispatch_for(Some("tab-1")),
-            None => host.sink.begin_dispatch(),
-        };
-        let inner = Arc::clone(&host.answer);
-        let answer = |request: &IoRequest| scope.answer(&*inner, request);
-        let started = turn.start_dispatch(trait_name, None, event, payload(body), None, None).expect("the asking dispatch started");
-        drive_blocking(&host.kernel, started, &answer).expect("the asking dispatch ran to its end");
+        if session.is_some() {
+            let (trait_name, event) = (trait_name.to_string(), event.to_string());
+            let start: DispatchStart = Box::new(move |t| t.start_dispatch(&trait_name, None, &event, payload(body), None, None));
+            turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
+        } else {
+            let scope = host.sink.begin_dispatch();
+            let inner = Arc::clone(&host.answer);
+            let answer = |request: &IoRequest| scope.answer(&*inner, request);
+            let started = turn.start_dispatch(trait_name, None, event, payload(body), None, None).expect("the asking dispatch started");
+            drive_blocking(&host.kernel, started, &answer).expect("the asking dispatch ran to its end");
+        }
     }
     until("the ask was deferred", || host.asked.lock().unwrap().len() > before);
     host.asked.lock().unwrap()[before].clone()
@@ -360,9 +364,9 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
     let entered = {
         let kernel = Arc::clone(&served.kernel);
         std::thread::spawn(move || {
-            let _on = kernel.act_as_viewer(&neighbour);
             let turn = kernel.host_turn(Some(&neighbour));
-            turn.start_dispatch("View", None, "READ", Value::Null, None, None).map(|_| ()).map_err(|error| error.to_string())
+            let start: DispatchStart = Box::new(|t| t.start_dispatch("View", None, "READ", Value::Null, None, None));
+            turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().map(|_| ()).map_err(|error| error.to_string())
         })
     };
     until("a host thread's step on the session kernel ran while the answer waits", || entered.is_finished());

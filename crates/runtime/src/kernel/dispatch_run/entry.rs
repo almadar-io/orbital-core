@@ -562,10 +562,6 @@ impl crate::kernel::Turn<'_> {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).start_dispatch_each(traits, entity_id, event_name, payload, delivery, log).map(|progress| RuntimeKernel::owned_by(progress, &owner));
-        }
         self.admit_entry()?;
         self.require_payload(traits.iter().map(|t| (t.as_str(), event_name)), &payload)?;
         let run = self.run_of_each(traits, entity_id, event_name, payload, delivery, log);
@@ -698,10 +694,6 @@ impl crate::kernel::Turn<'_> {
         log: Option<&DispatchLog>,
         program_step: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, program_step).map(|progress| RuntimeKernel::owned_by(progress, &owner));
-        }
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
         self.require_payload([(trait_name, event_name)], &payload)?;
@@ -719,10 +711,6 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).start_dispatch_mount(seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
-        }
         self.start_dispatch_route_mount(None, seeds, entity_id, payload)
     }
 
@@ -734,10 +722,6 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).start_dispatch_route_mount(route, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
-        }
         self.start_dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
     }
 
@@ -750,10 +734,6 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).start_dispatch_route_mount_crumbed(route, crumb, seeds, entity_id, payload).map(|progress| RuntimeKernel::owned_by(progress, &owner));
-        }
         let payload = self.with_route_params(route, payload);
         self.admit_entry()?;
         self.require_payload(
@@ -769,10 +749,6 @@ impl crate::kernel::Turn<'_> {
         deliveries: VecDeque<CascadeItem>,
         entity_id: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        if let Some(owner) = self.session_owner() {
-            let _locale = self.carry_locale(&owner);
-            return self.acting_as(owner.clone()).start_dispatch_announce(deliveries, entity_id).map(|progress| RuntimeKernel::owned_by(progress, &owner));
-        }
         self.admit_entry()?;
         let mut run = self.run_of_mount(&[], entity_id, Value::Null);
         run.preamble = Some(Box::new(Preamble {
@@ -1805,7 +1781,7 @@ mod dispatch_context_tests {
 mod dispatch_peak_tests {
     use super::*;
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
-    use crate::resumable::{drive_blocking, IoRequest};
+    use crate::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
     use serde_json::json;
@@ -1874,12 +1850,11 @@ mod dispatch_peak_tests {
     // the one that built the pass; every peak window the ask opened is closed once it has ended.
     #[test]
     fn a_viewers_store_ask_on_a_served_kernel_leaves_no_peak_window_open() {
-        let (kernel, sink, answer) = served();
+        let (kernel, _sink, _answer) = served();
         {
             let turn = kernel.host_turn(Some("tab-a"));
-            let scope = sink.begin_dispatch_for(Some("tab-a"));
-            let progress = turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
-            drive_blocking(&kernel, progress, &|request: &IoRequest| scope.answer(&*answer, request)).unwrap();
+            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None));
+            turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().unwrap();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while (kernel.frame_mailbox_count() > 0 || open_peaks(&kernel) > 0) && std::time::Instant::now() < deadline {
@@ -1892,10 +1867,9 @@ mod dispatch_peak_tests {
     // Control: with no owners served the driver's pass runs nested on the asking kernel, and closes its window there.
     #[test]
     fn control_a_store_ask_on_an_unserved_kernel_leaves_no_peak_window_open() {
-        let (kernel, store) = kernel();
+        let (kernel, _store) = kernel();
         let turn = kernel.host_turn(Some("tab-a"));
-        let progress = turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).unwrap();
-        drive_blocking(&kernel, progress, &|request: &IoRequest| crate::resumable::BlockingHost { source: &*store, service: None, substrate: None }.answer(request)).unwrap();
+        turn.dispatch("Desk", None, "LOOK", Value::Null).unwrap();
         assert_eq!(turn.get_state("Desk", None).map(|state| state.current_state).as_deref(), Some("seen"));
         assert_eq!(open_peaks(&kernel), 0);
     }
