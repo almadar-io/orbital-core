@@ -86,13 +86,22 @@ pub fn dispatch_outcome(response: &EventResponse) -> Value {
 }
 
 /// A `program/*` answer as its asker reads it, answered in place or deferred alike: a `program/dispatch` declared
-/// input or event request answers the dispatch outcome ([`dispatch_outcome`]); a `wire` request and an inbound
-/// delivery answer what the host answered, as does every other op. `args` is the ask the host was given.
+/// input or event request answers the dispatch outcome ([`dispatch_outcome`]); a `wire` request answers the whole response, plus `failure` (the text [`dispatch_failure`] gives) when the
+/// dispatch did not take effect, and an inbound delivery answers what the host answered, as does every other op. `args` is the ask the host was given.
 pub fn program_answer(op: &str, args: &[Value], answer: Value) -> Result<Value, crate::effects::executor::SubstrateFailure> {
     let raw = op != "program/dispatch"
         || matches!(args, [Value::Object(_)])
         || matches!(args.get(2), Some(Value::Object(options)) if options.get("wire") == Some(&Value::Bool(true)));
     if raw {
+        let wire = op == "program/dispatch" && matches!(args.get(2), Some(Value::Object(options)) if options.get("wire") == Some(&Value::Bool(true)));
+        if wire {
+            if let Ok(response) = orbital_core_base::value_deserialize::from_value::<EventResponse>(&answer) {
+                if let (Some(failure), Value::Object(mut map)) = (dispatch_failure(&response), answer.clone()) {
+                    map.insert("failure".into(), Value::string(failure));
+                    return Ok(Value::Object(map));
+                }
+            }
+        }
         return Ok(answer);
     }
     let response: EventResponse = orbital_core_base::value_deserialize::from_value(&answer).map_err(|e| {
@@ -213,6 +222,29 @@ mod tests {
             outcome,
             "edge: a whole number the host answers as the kernel holds numbers (1.0) still reads as an event response"
         );
+    }
+
+    #[test]
+    fn a_wire_answer_of_a_refused_dispatch_carries_the_failure_text() {
+        let text = |s: &str| Value::string(s.to_string());
+        let object = |json: Json| from_json_value::<Value>(&json).unwrap();
+        let refused = EventResponse { guard_failed: Some("T.GO".to_string()), ..EventResponse::default() };
+        let answer = from_json_value::<Value>(&serde_json::to_value(&refused).unwrap()).unwrap();
+        let args = vec![text("O.T.GO"), object(serde_json::json!({})), object(serde_json::json!({ "orbital": "O", "event": "GO", "wire": true }))];
+        let shaped = program_answer("program/dispatch", &args, answer).unwrap();
+        assert_eq!(shaped.get("failure").and_then(Value::as_str), Some("guard failed: T.GO"), "{shaped:?}");
+        assert!(shaped.get("emittedEvents").is_some(), "the whole response is kept: {shaped:?}");
+    }
+
+    #[test]
+    fn control_a_wire_answer_of_a_dispatch_that_took_effect_carries_no_failure() {
+        let object = |json: Json| from_json_value::<Value>(&json).unwrap();
+        let taken = EventResponse { success: true, transitioned: true, ..EventResponse::default() };
+        let answer = from_json_value::<Value>(&serde_json::to_value(&taken).unwrap()).unwrap();
+        let args = vec![Value::string("O.T.GO".to_string()), object(serde_json::json!({})), object(serde_json::json!({ "orbital": "O", "event": "GO", "wire": true }))];
+        let shaped = program_answer("program/dispatch", &args, answer.clone()).unwrap();
+        assert!(shaped.get("failure").is_none(), "{shaped:?}");
+        assert_eq!(shaped, answer);
     }
 
     #[test]

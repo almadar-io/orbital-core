@@ -580,7 +580,7 @@ fn note_frame_parked() {
 }
 
 /// The most messages one owner's or one store frame's mailbox holds waiting (owner 2026-11-30 night: a bound with a
-/// refusal, never unbounded growth). A box ramp's busiest lane took 33,622 turns over six ramps; a mailbox this deep is
+/// refusal, never unbounded growth). A box ramp's busiest mailbox took 33,622 turns over six ramps; a mailbox this deep is
 /// minutes of backlog at the measured turn cost and tens of megabytes held, a program that is no longer keeping up.
 pub(crate) const MAILBOX_BOUND: usize = 65_536;
 
@@ -1072,7 +1072,7 @@ impl Runnable for ProcRun {
     }
 }
 
-/// The scheduler kernels that run viewers' sessions and program-wide rows (EXEC-CONC-10), and every process's mailbox. The
+/// Every process's mailbox, and the scheduler places that run viewers' sessions and program-wide rows (EXEC-CONC-10). The
 /// first `sessions` schedulers place sessions, the rest rows (owner 2026-11-30); a scheduler is where a process runs, never
 /// its identity, so a process's messages stay in its own mailbox in arrival order whichever kernel it is placed on.
 pub(crate) struct OwnerPool {
@@ -3025,7 +3025,7 @@ impl crate::kernel::Turn<'_> {
     /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3, owner 2026-11-30 night, R1): sent to the mailbox
     /// of the session kernel the viewer's dispatches run on, and run there by a scheduler thread in the viewer's session,
     /// asker and detachment and in the host's per-thread state; the caller waits on the reply, from inside another
-    /// process's turn too (a message to the callee's process, the wait compensated). Answered back, refused, for a thread
+    /// process's turn too (a message to the callee's process). Answered back, refused, for a thread
     /// with no viewer, and where nothing could answer it while the thread waits: inside a store frame's work or a store
     /// driver's run, or a thread running a step on the viewer's own kernel or holding that process's turn.
     pub fn send_viewer_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
@@ -3094,8 +3094,7 @@ impl crate::kernel::Turn<'_> {
 
     /// A dispatch or mount a guest's host begins on this, the guest's, program (P-058): sent as
     /// [`Self::send_viewer_dispatch`] sends it, else as [`Self::send_program_dispatch`], judged by this program's owners
-    /// alone. A thread running another program's owner's turn (the guest's opener's) sends it and waits, the wait
-    /// compensated. A guest that `calls_back` into its opener (opened with `program: true`) from an opener's turn that
+    /// alone. A thread running another program's owner's turn (the guest's opener's) sends it and waits. A guest that `calls_back` into its opener (opened with `program: true`) from an opener's turn that
     /// is running, not parked on a host ask, is refused: the opener's turn would wait holding the process the guest's
     /// call back needs, and a synchronous frame cannot park.
     pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {

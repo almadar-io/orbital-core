@@ -2,7 +2,7 @@
 //! begins for a viewer off the scheduler threads is sent to the mailbox of the session kernel that viewer's dispatches
 //! run on, and a scheduler thread runs it there, in the viewer's session and asker and in the host's own per-thread
 //! state, re-entered around every turn; the thread that began it waits for its result. A dispatch begun on a scheduler
-//! thread, on a kernel no host serves owners for, or nested in place runs where it is, as before.
+//! thread, on a kernel no host serves owners for, or nested inside another dispatch's turn runs where it is.
 
 use super::call::{CallSlot, Callee, Down, OpenCalls};
 use super::RuntimeKernel;
