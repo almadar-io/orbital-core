@@ -880,6 +880,7 @@
     "llm/generate": "llm/generate",
     "llm/switch": "llm/switch",
     "llm/token-count": "llm/token-count",
+    "locale/set": "locale/set",
     "log": "log",
     "math/abs": "math/abs",
     "math/acos": "math/acos",

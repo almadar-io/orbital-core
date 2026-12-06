@@ -241,7 +241,7 @@
           "border-width": "1px",
           "border-width-thin": "1px",
           "border-width-thick": "2px",
-          "game-panel-border-image": "url('https://almadar-kflow-assets.web.app/shared/ui-game-shell/kenney-ui-pack-sci-fi/ui/metalPanel_blue.png')",
+          "game-panel-border-image": "url('https://almadar-public.fsn1.your-objectstorage.com/assets/kflow-assets/shared/ui-game-shell/kenney-ui-pack-sci-fi/ui/metalPanel_blue.png')",
           "game-panel-border-image-slice": "26 fill",
           "game-panel-border-image-width": "22px",
           "font-family": "\"Rajdhani\", \"Kenney Future\", ui-sans-serif, system-ui, sans-serif",
