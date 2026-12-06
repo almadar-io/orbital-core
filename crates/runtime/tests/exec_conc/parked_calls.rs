@@ -309,8 +309,8 @@ fn more_viewers_waiting_on_store_calls_than_scheduler_threads_park_and_a_light_r
     let looks: Vec<Receiver<Begun>> = (0..count).map(|i| begin(&served.kernel, &format!("parked-{i}"), "Desk", "LOOK")).collect();
     until("every look is parked on its store call", || table(&served.kernel, "parkedCalls") == count as u64);
     assert_eq!(table(&served.kernel, "sessionsWaitingOnCalls"), count as u64, "a parked dispatch's session does not keep its turn");
-    let blocked = table(&served.kernel, "schedulerBlockedCall");
-    assert!(blocked < count as u64, "{blocked} scheduler threads are blocked on store calls while {count} dispatches wait on theirs: the waiting dispatches hold their threads");
+    let threads = table(&served.kernel, "schedulerThreads");
+    assert_eq!(threads, table(&served.kernel, "schedulerSlots"), "{threads} scheduler threads while {count} dispatches wait on store calls: a waiting dispatch held its thread and another was started");
     ended(&begin(&served.kernel, "light", "Outer", "TOUCH"), "another session's light request");
     assert!(looks.iter().all(|look| look.try_recv().is_err()), "a look ended before its driver answered");
     let results: Mutex<Vec<Option<Begun>>> = Mutex::new((0..count).map(|_| None).collect());
@@ -629,8 +629,8 @@ fn more_viewers_calling_a_held_row_than_scheduler_threads_park_and_a_light_reque
         table(&served.kernel, "parkedOwnerCalls") == count as u64 && served.held.load(Ordering::SeqCst) == 1
     });
     assert_eq!(table(&served.kernel, "sessionsWaitingOnCalls"), count as u64, "a parked caller's session does not keep its turn");
-    let blocked = table(&served.kernel, "schedulerBlockedCall");
-    assert!(blocked < count as u64, "{blocked} scheduler threads are blocked on owner calls while {count} dispatches wait on theirs: the waiting dispatches hold their threads");
+    let threads = table(&served.kernel, "schedulerThreads");
+    assert_eq!(threads, table(&served.kernel, "schedulerSlots"), "{threads} scheduler threads while {count} dispatches wait on owner calls: a waiting dispatch held its thread and another was started");
     ended(&begin_call(&served.kernel, "call-light", "READ", json!({})), "another session's light request");
     assert!(calls.iter().all(|call| call.try_recv().is_err()), "a caller ended before the row's owner went on");
     served.hold.open();

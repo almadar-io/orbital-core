@@ -172,83 +172,8 @@ pub(crate) fn note_message() {
     MESSAGES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Why a scheduler thread is blocked inside a message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
-pub(crate) enum BlockKind {
-    /// A call slot's one reply awaited in place: another owner's, a store driver's, a guest's.
-    Call,
-    /// A controlled schedule's stop point.
-    Schedule,
-}
-
-const KINDS: usize = 2;
-
-#[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
-static EVER_BLOCKED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
-
-#[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
-impl BlockKind {
-    pub(crate) const ALL: [BlockKind; KINDS] = [
-        BlockKind::Call,
-        BlockKind::Schedule,
-    ];
-
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    pub(crate) fn table(self) -> &'static str {
-        match self {
-            BlockKind::Call => "schedulerBlockedCall",
-            BlockKind::Schedule => "schedulerBlockedSchedule",
-        }
-    }
-
-    /// The row counting every wait of this kind a scheduler thread ever entered.
-    pub(crate) fn ever_table(self) -> &'static str {
-        match self {
-            BlockKind::Call => "schedulerEverBlockedCall",
-            BlockKind::Schedule => "schedulerEverBlockedSchedule",
-        }
-    }
-
-    pub(crate) fn ever_blocked(self) -> usize {
-        usize::try_from(EVER_BLOCKED[self.index()].load(Ordering::Relaxed)).unwrap_or(usize::MAX)
-    }
-}
-
-/// A wait inside a message, held for as long as the wait lasts. On a scheduler thread the outermost one gives the
-/// thread's slot up, so a spare runs the queues meanwhile; anywhere else it does nothing.
-#[must_use = "a wait is compensated only while its guard is held"]
-pub(crate) struct Blocking {
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    held: threads::Held,
-}
-
-impl Blocking {
-    #[allow(clippy::let_and_return)]
-    pub(crate) fn enter(kind: BlockKind) -> Self {
-        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        let entered = Blocking { held: threads::block(kind) };
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-        let entered = {
-            let _ = kind;
-            Blocking {}
-        };
-        entered
-    }
-}
-
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl Drop for Blocking {
-    fn drop(&mut self) {
-        threads::unblock(&mut self.held);
-    }
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use threads::{answering_parked_for, holds_a_turn, in_host_ask, on_scheduler_thread, run_next_tables, scheduler_tables, AnsweringParked, Schedulers};
+pub(crate) use threads::{answering_parked_for, holds_a_turn, on_scheduler_thread, run_next_tables, scheduler_tables, AnsweringParked, Schedulers};
 
 /// Whether the calling thread is one of the process's scheduler threads.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -264,11 +189,6 @@ pub(crate) fn holds_a_turn() -> bool {
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 pub(crate) fn answering_parked_for() -> Option<usize> {
     None
-}
-
-#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-pub(crate) fn in_host_ask() -> bool {
-    false
 }
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
@@ -312,14 +232,5 @@ mod tests {
     fn control_with_no_turn_armed_no_unit_yields() {
         assert!((0..2 * UNITS_PER_TURN).all(|_| !spend_unit()));
         assert!(!turn_yielded());
-    }
-
-    // The table report carries one blocked row per kind; a wait off the scheduler threads changes nothing.
-    #[test]
-    fn the_tables_carry_a_blocked_row_per_kind() {
-        let _blocked = Blocking::enter(BlockKind::Call);
-        let tables = scheduler_tables();
-        assert!(tables.iter().any(|(table, _)| *table == "schedulerBlockedCall"), "{tables:?}");
-        assert!(tables.iter().any(|(table, _)| *table == "schedulerBlockedSchedule"), "{tables:?}");
     }
 }

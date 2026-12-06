@@ -7,7 +7,7 @@
 //! single-threaded wasm32 host has no thread to park and no run queue to pick from.
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-use super::scheduler::{BlockKind, Blocking, Ready, Runnable, Schedulers, TurnEnd};
+use super::scheduler::{Ready, Runnable, Schedulers, TurnEnd};
 use super::RuntimeKernel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -30,6 +30,9 @@ struct Points {
     /// The mailboxes of the kernels following this schedule run on its one-slot scheduler, each turn picked at `pick:<label>`.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     picking: bool,
+    /// The runnables offered at a pick point not yet allowed: held here, on no queue and no thread, until it is.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    held: Vec<(String, Ready)>,
 }
 
 pub use super::process::RecordedEntry;
@@ -43,7 +46,8 @@ pub struct Schedule {
     one_slot: std::sync::OnceLock<Arc<Schedulers>>,
 }
 
-/// A mailbox as a picking schedule's picker sees it: each turn waits at `pick:<label>` until the schedule lets it pass.
+/// A mailbox as a picking schedule's picker sees it: each turn is offered at `pick:<label>`; one the schedule does not
+/// let pass yet is held by the schedule, its thread free to run another, and queued again once it is allowed.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 struct Picked {
     schedule: Arc<Schedule>,
@@ -53,8 +57,12 @@ struct Picked {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 impl Runnable for Picked {
     fn turn(&self) -> TurnEnd {
-        self.schedule.at(format!("pick:{}", self.ready.label()));
-        self.ready.turn()
+        let held = Arc::new(Picked { schedule: Arc::clone(&self.schedule), ready: Arc::clone(&self.ready) });
+        if self.schedule.offer(format!("pick:{}", self.ready.label()), held) {
+            self.ready.turn()
+        } else {
+            TurnEnd::Empty
+        }
     }
 
     fn label(&self) -> String {
@@ -94,7 +102,6 @@ impl Schedule {
     /// Park `point` until it is allowed or the schedule runs free.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn park(&self, mut points: std::sync::MutexGuard<'_, Points>, point: String) {
-        let _blocked = Blocking::enter(BlockKind::Schedule);
         points.parked.push(point.clone());
         self.moved.notify_all();
         loop {
@@ -148,8 +155,47 @@ impl Schedule {
     /// Let the kernel stopped at `point`, or the next one to reach it, pass once.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn allow(&self, point: &str) {
-        self.points.lock().unwrap_or_else(PoisonError::into_inner).allowed.push(point.to_string());
+        let released = {
+            let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+            points.allowed.push(point.to_string());
+            let at = points.held.iter().position(|(held, _)| held == point);
+            at.map(|at| points.held.remove(at))
+        };
         self.moved.notify_all();
+        self.requeue(released);
+    }
+
+    /// Offer `held` at the pick `point`: `true` when it passes now; else the schedule holds it until `point` is allowed.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn offer(&self, point: String, held: Ready) -> bool {
+        let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+        let passes = |label: &String| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')) || (label == "program" && point == "pick:program");
+        let allowed = points.allowed.iter().position(|p| *p == point);
+        if points.free || points.passing.iter().any(passes) || allowed.is_some() {
+            if let Some(at) = allowed {
+                points.allowed.remove(at);
+            }
+            if let Some(at) = points.parked.iter().position(|p| *p == point) {
+                points.parked.remove(at);
+            }
+            points.passed.push(point);
+            self.moved.notify_all();
+            return true;
+        }
+        points.parked.push(point.clone());
+        points.held.push((point, held));
+        self.moved.notify_all();
+        false
+    }
+
+    /// Queue the held runnables `released` again on the schedule's scheduler.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn requeue(&self, released: impl IntoIterator<Item = (String, Ready)>) {
+        for (_, ready) in released {
+            if let Err(ready) = self.scheduler().enqueue(ready, 0) {
+                ready.abandoned();
+            }
+        }
     }
 
     /// Never stop the kernel labelled `label`: its points pass and are recorded.
@@ -159,8 +205,14 @@ impl Schedule {
 
     /// Stop holding anyone: every point passes from now on.
     pub fn run_free(&self) {
-        self.points.lock().unwrap_or_else(PoisonError::into_inner).free = true;
+        let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+        points.free = true;
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let released = std::mem::take(&mut points.held);
+        drop(points);
         self.moved.notify_all();
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        self.requeue(released);
     }
 
     /// The points passed so far, in the order they were passed.

@@ -323,8 +323,7 @@ fn a_viewers_two_dispatches_run_in_order_and_the_first_yields_to_another_owner()
 }
 
 /// The dispatches `viewers` began, each ended before the next began, under a one-slot picking schedule that runs free
-/// throughout (a pick it stops at blocks its thread, whose slot a spare takes: the stops are not one slot until W6): what
-/// the schedule recorded.
+/// throughout: what the schedule recorded.
 fn recorded_dispatches(viewers: &[&str]) -> Vec<RecordedEntry> {
     let served = served(viewer_program());
     let schedule = Schedule::new();

@@ -273,11 +273,12 @@ fn control_a_picking_schedules_messages_run_on_its_own_scheduler_and_their_asks_
     assert!(table(&kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the row's message on its ask");
 }
 
-// P5-1 compensation: more owners stopped inside a message at once than the scheduler has slots; each stopped thread is
-// compensated by a spare, so every one of them reaches its unit. Without compensation only as many as the slots would.
+// W19b S7: more owners offered at a picking schedule's pick at once than its scheduler's one slot: each is held by the
+// schedule, not on a thread, so every one of them is offered before any runs, and all run once the schedule is free.
 #[test]
-fn more_owners_stopped_inside_a_message_than_slots_all_reach_their_unit() {
+fn more_owners_held_at_their_pick_than_the_picking_slot_all_wait_at_once() {
     let schedule = Schedule::new();
+    schedule.pick_runnables();
     let start = |schedule: &Arc<Schedule>| {
         let kernel = served_with(rows_program());
         kernel.follow_schedule(schedule.clone(), "program");
@@ -285,16 +286,9 @@ fn more_owners_stopped_inside_a_message_than_slots_all_reach_their_unit() {
         detached(&kernel, "SEND_TICK", "r");
         kernel
     };
-    let mut kernels = vec![start(&schedule)];
-    schedule.await_parked(1);
-    let slots = usize::try_from(table(&kernels[0], "schedulerSlots")).unwrap();
-    assert!(slots >= 2, "the scheduler reports {slots} slots");
-    for _ in 0..slots {
-        kernels.push(start(&schedule));
-    }
-    let parked = schedule.await_parked(slots + 1);
-    assert!(parked.iter().all(|point| point.ends_with(":unit-begin")), "{parked:?}");
-    assert!(table(&kernels[0], "schedulerBlockedSchedule") >= 1, "no stopped scheduler thread is counted");
+    let kernels: Vec<_> = (0..3).map(|_| start(&schedule)).collect();
+    let parked = schedule.await_parked(3);
+    assert!(parked.iter().all(|point| point.starts_with("pick:")), "{parked:?}");
     schedule.run_free();
     until("every owner ran its message", || kernels.iter().all(|kernel| !kernel.owner_work_in_flight()));
 }
@@ -306,9 +300,9 @@ fn the_turns_report_carries_the_schedulers_rows() {
     detached(&kernel, "SEND_TICK", "r");
     until("the row's message ran", || !kernel.owner_work_in_flight());
     let slots = table(&kernel, "schedulerSlots");
-    assert!(slots >= 2 && table(&kernel, "schedulerThreads") >= slots, "slots {slots}, threads {}", table(&kernel, "schedulerThreads"));
+    assert!(slots >= 2 && table(&kernel, "schedulerThreads") == slots, "slots {slots}, threads {}", table(&kernel, "schedulerThreads"));
     assert!(table(&kernel, "schedulerMessagesRun") >= 1);
-    for row in ["schedulerSpares", "schedulerRunQueue", "schedulerStolen", "schedulerSpareCapReached", "schedulerBlockedCall"] {
+    for row in ["schedulerRunQueue", "schedulerStolen", "schedulerClockTimersArmed"] {
         table(&kernel, row);
     }
     let tables = value_to_json(&kernel.tables_fact());
@@ -332,18 +326,14 @@ fn five_hundred_kernels_made_and_dropped_leave_no_threads_behind() {
         drop((kernel, probed, sink, handles));
     }
     let threads = table(&first, "schedulerThreads");
-    assert!(threads <= slots + 256, "500 kernels left {threads} scheduler threads for {slots} slots");
+    assert_eq!(threads, slots, "500 kernels left {threads} scheduler threads for {slots} slots");
 }
 
-// S9 ratchet (one way to wait): no wait inside the kernel holds a scheduler thread; only a host ask answered in place
-// and a controlled schedule's stop may; a lineage or inbound wait is a call-slot wait. The counts are process-wide and
-// cumulative, so the test reads them before and after its own work.
+// S9 ratchet (one way to wait): no wait inside the kernel holds a scheduler thread. With no spare to stand in, a
+// thread held by a wait would keep its slot; the owners' messages all end on the slots' own threads.
 #[test]
 fn no_in_kernel_wait_blocks_a_scheduler_thread() {
-    const FORBIDDEN: [&str; 1] = ["Call"];
     let kernel = served_with(rows_program());
-    let ever = |kernel: &RuntimeKernel| FORBIDDEN.map(|kind| table(kernel, &format!("schedulerEverBlocked{kind}")));
-    let before = ever(&kernel);
     let Some((a, b)) = two_rows_apart(&kernel) else {
         eprintln!("skipped: one row kernel cannot hold two rows apart");
         return;
@@ -352,7 +342,5 @@ fn no_in_kernel_wait_blocks_a_scheduler_thread() {
         detached(&kernel, event, row);
     }
     until("every owner ran its messages", || !kernel.owner_work_in_flight());
-    let after = ever(&kernel);
-    let blocked: Vec<(&str, u64)> = FORBIDDEN.iter().zip(before.iter().zip(after.iter())).map(|(kind, (before, after))| (*kind, after - before)).filter(|(_, n)| *n > 0).collect();
-    assert!(blocked.is_empty(), "a scheduler thread blocked inside the kernel: {blocked:?}");
+    assert_eq!(table(&kernel, "schedulerThreads"), table(&kernel, "schedulerSlots"), "a scheduler thread was started beside the slots' own");
 }

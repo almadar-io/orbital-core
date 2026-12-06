@@ -6,7 +6,6 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::scheduler::{BlockKind, Blocking};
 use super::RuntimeKernel;
 use orbital_core_base::sync::{Condvar, Mutex};
 use std::borrow::Cow;
@@ -224,9 +223,7 @@ impl<T> CallSlot<T> {
     /// Wait in place until the reply has landed, leaving it in the slot: for callers that read it with [`Self::reply`].
     pub(crate) fn wait_landed(&self) {
         let mut state = self.state.lock();
-        let mut blocked = None;
         while !state.filled {
-            blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
             self.ready.wait(&mut state);
         }
     }
@@ -239,14 +236,12 @@ impl<T> CallSlot<T> {
         };
         {
             let mut state = self.state.lock();
-            let mut blocked = None;
-            while !state.filled {
+                while !state.filled {
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     break;
                 }
-                blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
-                self.ready.wait_for(&mut state, deadline - now);
+                    self.ready.wait_for(&mut state, deadline - now);
             }
         }
         self.fill(Err(Down::Timeout));
@@ -260,12 +255,10 @@ impl<T> CallSlot<T> {
     /// Wait in place for the reply and take it: for the one caller that owns the answer.
     pub(crate) fn wait(&self) -> Result<T, Down> {
         let mut state = self.state.lock();
-        let mut blocked = None;
         loop {
             if let Some(reply) = state.reply.take() {
                 return reply;
             }
-            blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
             self.ready.wait(&mut state);
         }
     }
@@ -276,8 +269,7 @@ impl<T> CallSlot<T> {
         let deadline = std::time::Instant::now() + timeout;
         {
             let mut state = self.state.lock();
-            let mut blocked = None;
-            loop {
+                loop {
                 if let Some(reply) = state.reply.take() {
                     return reply;
                 }
@@ -285,8 +277,7 @@ impl<T> CallSlot<T> {
                 if now >= deadline {
                     break;
                 }
-                blocked.get_or_insert_with(|| Blocking::enter(BlockKind::Call));
-                self.ready.wait_for(&mut state, deadline - now);
+                    self.ready.wait_for(&mut state, deadline - now);
             }
         }
         self.fill(Err(Down::Timeout));

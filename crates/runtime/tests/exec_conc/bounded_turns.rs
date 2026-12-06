@@ -157,7 +157,7 @@ fn unbounded_twin(row: &str, n: usize) -> Vec<Step> {
 const LONG: usize = 3 * UNITS_PER_TURN;
 
 // P5-1b with S9: a chain of more units than a turn's budget, on one row kernel, yields its turn: a message to another
-// owner, queued behind it, runs before the chain ends, and so does a message to another row of the chain's own kernel
+// owner, queued before its first turn and offered at its pick, runs before the chain ends, and so does a message to another row of the chain's own kernel
 // (another process); and the chain's steps are exactly those of the same chain run unbounded on a kernel with no
 // owners.
 #[test]
@@ -176,12 +176,13 @@ fn a_cascade_longer_than_its_turn_lets_another_owner_run_and_stays_one_dispatch(
     let go_pick = schedule.await_parked(1);
     assert!(go_pick[0].starts_with("pick:"), "{go_pick:?}");
     let chain_owner = go_pick[0].strip_prefix("pick:").expect("a pick point").to_string();
-    schedule.allow(&go_pick[0]);
-    schedule.await_at(&format!("{chain_owner}:unit-begin"));
     detached(&served.kernel, "SEND_POKE", &stranger, 0);
     detached(&served.kernel, "SEND_POKE", &neighbour, 0);
     let offered = schedule.await_parked(3);
-    assert!(offered.iter().filter(|point| point.starts_with("pick:")).count() == 2, "{offered:?}");
+    assert!(offered.iter().all(|point| point.starts_with("pick:")), "{offered:?}");
+    schedule.let_pass(&chain_owner);
+    schedule.allow(&go_pick[0]);
+    until("the chain yielded its first turn", || schedule.passed().iter().any(|point| point == &format!("{chain_owner}:turn-yield")));
     schedule.run_free();
     until("the chain and both pokes ran", || {
         line_state(&served.kernel, "a") == "finished" && line_state(&served.kernel, &stranger) == "poked" && line_state(&served.kernel, &neighbour) == "poked" && !served.kernel.owner_work_in_flight()

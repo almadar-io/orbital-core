@@ -217,14 +217,11 @@ impl InboundWait {
     /// `inbound-unanswered`, naming the handler and what the other dispatches failed with. When `timeout` elapses first it
     /// is [`RuntimeKernel::inbound_answer`] of `outcomes`.
     pub fn answer(&self, outcomes: &DispatchOutcomes, ticks_wanted: impl Fn() -> bool + Send + Sync + 'static, timeout: Option<std::time::Duration>) -> InboundAnswer {
-        use super::call::Down;
         let (slot, route) = (&self.waiter.slot, &self.waiter.route);
         let deadline = timeout.map(|limit| std::time::Instant::now() + limit);
         self.settle_without_reply(Arc::new(ticks_wanted));
         let pool = self.pool.upgrade();
-        if let Err(refused) = super::owners::OwnerPool::wait_on_host(pool.as_deref(), "an inbound delivery's late answer", || slot.ready(), || slot.wait_landed_before(deadline)) {
-            slot.fill(Err(Down::Refused(refused.to_string())));
-        }
+        super::owners::OwnerPool::wait_on_host(pool.as_deref(), || slot.ready(), || slot.wait_landed_before(deadline));
         match slot.reply() {
             Some(Ok(answer)) => answer,
             Some(Err(down)) => inbound_down_answer(&down, route, &self.waiter.failures.lock()),

@@ -89,13 +89,13 @@ fn fill_when(lineage: Arc<MountLineage>, slot: Arc<CallSlot<()>>, done: Done) {
 
 #[cfg(feature = "std")]
 impl super::RuntimeKernel {
-    /// Wait until `done` holds for `lineage`'s open ticket count: the one call-slot wait (EXEC-CONC-2). A scheduler
-    /// thread is refused by name; the calling-thread scheduler runs what is runnable first; a host's thread blocks for
-    /// the completions its own threads still land.
-    pub fn await_lineage(&self, lineage: &Arc<MountLineage>, done: impl Fn(usize) -> bool + Send + Sync + 'static) -> Result<(), super::KernelError> {
+    /// Wait until `done` holds for `lineage`'s open ticket count: the one call-slot wait (EXEC-CONC-2). The
+    /// calling-thread scheduler runs what is runnable first; a host's thread blocks for the completions its own threads
+    /// still land.
+    pub fn await_lineage(&self, lineage: &Arc<MountLineage>, done: impl Fn(usize) -> bool + Send + Sync + 'static) {
         let slot = Arc::new(CallSlot::<()>::new("a mount lineage settling".to_string(), None));
         fill_when(Arc::clone(lineage), Arc::clone(&slot), Arc::new(done));
-        super::owners::OwnerPool::wait_on_host(Some(&*self.owners), slot.what(), || slot.ready(), || slot.wait_landed())
+        super::owners::OwnerPool::wait_on_host(Some(&*self.owners), || slot.ready(), || slot.wait_landed());
     }
 }
 
@@ -161,7 +161,7 @@ mod tests {
             std::thread::yield_now();
         }
         drop(ticket);
-        waiter.join().unwrap().unwrap();
+        waiter.join().unwrap();
         assert_eq!(lineage.watching(), 0);
     }
 }

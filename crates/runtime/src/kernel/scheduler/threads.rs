@@ -1,5 +1,5 @@
 use super::pick::{pick_across, RunQueue};
-use super::{BlockKind, Ready, Timing, TurnEnd, KINDS, MESSAGES, RUN_NEXT_STREAK};
+use super::{Ready, Timing, TurnEnd, MESSAGES, RUN_NEXT_STREAK};
 use crate::kernel::scheduler::clock_ns;
 use crate::os_host::supervise::{self, Exit, Supervised};
 use orbital_core_base::logging::ns::RUNTIME_KERNEL;
@@ -14,17 +14,10 @@ type Queued = super::pick::Queued<Ready>;
 
 /// The most slots a process starts, however many cores it reports.
 const MAX_SLOTS: usize = 64;
-/// The most spare threads besides one per slot. Each spare stands in for a thread blocked inside a message, so this
-/// bounds the waits a process overlaps (a box ramp of 160 viewers blocks a few dozen at once), well under the
-/// per-process thread limits (2,048 on macOS) after the request, worker and I/O threads. Reaching it is logged at
-/// error level and counted (`schedulerSpareCapReached`); the empty slot is filled when a blocked thread returns.
-pub(crate) const MAX_SPARES: usize = 512;
 /// How long a thread with nothing to run keeps looking before it sleeps: a message a turn just sent (a delivery, a
 /// reply-bearing completion) usually arrives within microseconds, and a sleep and wake costs tens of microseconds of
 /// system calls; spinning longer would hold a core on an idle process.
 pub(crate) const SPIN_BEFORE_SLEEP: Duration = Duration::from_micros(50);
-/// How long a spare with no slot waits before it ends, as an idle `os-worker` does.
-const SPARE_IDLE: Duration = Duration::from_secs(30);
 
 /// One slot per core the process may use, at least two (so one long turn never leaves a one-core container with
 /// nothing else running), at most [`MAX_SLOTS`].
@@ -35,10 +28,7 @@ pub(crate) fn slot_count() -> usize {
 struct Worker {
     id: u64,
     slot: Option<usize>,
-    /// The slot it gave up when it blocked, taken back when the wait ends if no spare took it.
-    released: Option<usize>,
     sleeping: bool,
-    blocked: Option<BlockKind>,
     in_hand: Option<Ready>,
     wake: Arc<Condvar>,
     /// The runnable a reply landed in this thread's turn made ready: run as soon as the turn ends.
@@ -82,7 +72,6 @@ pub(crate) struct Schedulers {
     left: Condvar,
     queued: AtomicUsize,
     stolen: AtomicU64,
-    capped: AtomicU64,
     run_next_used: AtomicU64,
     run_next_bypassed: AtomicU64,
     woken: AtomicU64,
@@ -101,7 +90,6 @@ static SHARED: OnceLock<Arc<Schedulers>> = OnceLock::new();
 
 thread_local! {
     static ON: RefCell<Option<(Arc<Schedulers>, u64)>> = const { RefCell::new(None) };
-    static DEPTH: Cell<usize> = const { Cell::new(0) };
     static ANSWERING_PARKED: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
@@ -136,47 +124,9 @@ pub(crate) fn holds_a_turn() -> bool {
     on_scheduler_thread() || answering_parked()
 }
 
-/// What an entered [`super::Blocking`] holds: whether it counted a level on this thread, and the scheduler thread
-/// whose slot it gave up.
-pub(super) struct Held {
-    counted: bool,
-    released: Option<(Arc<Schedulers>, u64)>,
-}
-
-pub(super) fn block(kind: BlockKind) -> Held {
-    let on = ON.with(|on| on.borrow().clone());
-    let Some((schedulers, id)) = on else { return Held { counted: false, released: None } };
-    let outermost = DEPTH.with(|depth| {
-        let n = depth.get();
-        depth.set(n + 1);
-        n == 0
-    });
-    if !outermost {
-        return Held { counted: true, released: None };
-    }
-    super::EVER_BLOCKED[kind.index()].fetch_add(1, Ordering::Relaxed);
-    schedulers.block(id, kind);
-    Held { counted: true, released: Some((schedulers, id)) }
-}
-
 /// Whether the calling thread is one of the process's scheduler threads.
 pub(crate) fn on_scheduler_thread() -> bool {
     ON.with(|on| on.borrow().is_some())
-}
-
-/// Whether the calling thread is answering a parked turn's host ask on the I/O pool: what it waits on is the host's
-/// answer. A scheduler thread is never inside one (EXEC-CONC-3).
-pub(crate) fn in_host_ask() -> bool {
-    answering_parked()
-}
-
-pub(super) fn unblock(held: &mut Held) {
-    if std::mem::take(&mut held.counted) {
-        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-    if let Some((schedulers, id)) = held.released.take() {
-        schedulers.unblock(id);
-    }
 }
 
 impl Schedulers {
@@ -196,7 +146,6 @@ impl Schedulers {
             left: Condvar::new(),
             queued: AtomicUsize::new(0),
             stolen: AtomicU64::new(0),
-            capped: AtomicU64::new(0),
             run_next_used: AtomicU64::new(0),
             run_next_bypassed: AtomicU64::new(0),
             woken: AtomicU64::new(0),
@@ -245,10 +194,7 @@ impl Schedulers {
             return Err(ready);
         }
         let Some(at) = state.at(id) else { return Err(ready) };
-        let slot = match (state.workers[at].slot, state.workers[at].blocked) {
-            (Some(slot), None) => slot,
-            _ => return Err(ready),
-        };
+        let Some(slot) = state.workers[at].slot else { return Err(ready) };
         if let Some(earlier) = state.workers[at].next.replace(Queued::new(ready, rank)) {
             state.queues[slot].push(earlier);
             self.queued.fetch_add(1, Ordering::AcqRel);
@@ -260,7 +206,7 @@ impl Schedulers {
     fn spawn(self: &Arc<Self>, state: &mut State, slot: Option<usize>) -> bool {
         let id = state.next_id;
         state.next_id += 1;
-        state.workers.push(Worker { id, slot, released: None, sleeping: false, blocked: None, in_hand: None, wake: Arc::new(Condvar::new()), next: None, streak: 0, signalled_at: None });
+        state.workers.push(Worker { id, slot, sleeping: false, in_hand: None, wake: Arc::new(Condvar::new()), next: None, streak: 0, signalled_at: None });
         if let Some(slot) = slot {
             state.holders[slot] = Some(id);
         }
@@ -289,7 +235,6 @@ impl Schedulers {
     /// the queues intact (they live in `self`, not in the body).
     fn run(self: &Arc<Self>, id: u64) -> Exit {
         ON.with(|on| *on.borrow_mut() = Some((Arc::clone(self), id)));
-        DEPTH.with(|depth| depth.set(0));
         self.recover(id);
         while let Some((ready, slot)) = self.next(id) {
             let end = ready.turn();
@@ -306,7 +251,6 @@ impl Schedulers {
             match state.at(id) {
                 Some(at) => {
                     let worker = &mut state.workers[at];
-                    worker.blocked = None;
                     worker.sleeping = false;
                     worker.in_hand.take()
                 }
@@ -329,29 +273,9 @@ impl Schedulers {
                 self.leave(&mut state, id);
                 return None;
             }
-            let slot = match state.workers[at].slot {
-                Some(slot) => slot,
-                None => match state.free_slot() {
-                    Some(slot) => {
-                        state.holders[slot] = Some(id);
-                        state.workers[at].slot = Some(slot);
-                        slot
-                    }
-                    None => {
-                        let wake = Arc::clone(&state.workers[at].wake);
-                        state.workers[at].sleeping = true;
-                        self.idle_sleeps.fetch_add(1, Ordering::Relaxed);
-                        let idle = wake.wait_for(&mut state, SPARE_IDLE).timed_out();
-                        let at = state.at(id)?;
-                        state.workers[at].sleeping = false;
-                        self.note_woken(&mut state, at);
-                        if idle && state.workers[at].slot.is_none() && !state.stopping {
-                            self.leave(&mut state, id);
-                            return None;
-                        }
-                        continue;
-                    }
-                },
+            let Some(slot) = state.workers[at].slot else {
+                self.leave(&mut state, id);
+                return None;
             };
             if state.workers[at].streak < RUN_NEXT_STREAK {
                 if let Some(Queued { item: ready, since_ns: since, .. }) = state.workers[at].next.take() {
@@ -446,7 +370,7 @@ impl Schedulers {
     }
 
     /// Work is queued on `home`: wake the thread that holds it if it sleeps, else another sleeping slot holder (it
-    /// steals), else give a free slot to a spare.
+    /// steals), else give a slot a thread left free to a new thread.
     fn kick(self: &Arc<Self>, state: &mut State, home: usize) {
         let sleeping_holder = |worker: &Worker| worker.sleeping && worker.slot.is_some();
         let woken = state.holders[home]
@@ -465,57 +389,9 @@ impl Schedulers {
         }
     }
 
-    /// Give `slot` to a parked spare, or to a new one while fewer than [`MAX_SPARES`] spares exist.
+    /// Give `slot`, which a thread that ended left free, to a new thread: the process keeps one thread per slot.
     fn hand(self: &Arc<Self>, state: &mut State, slot: usize) {
-        if let Some(at) = state.workers.iter().position(|worker| worker.slot.is_none() && worker.sleeping && worker.blocked.is_none()) {
-            let worker = &mut state.workers[at];
-            worker.slot = Some(slot);
-            worker.sleeping = false;
-            worker.signalled_at = Some(clock_ns());
-            worker.wake.notify_one();
-            let id = worker.id;
-            state.holders[slot] = Some(id);
-            self.woken.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let spares = state.workers.len().saturating_sub(self.slots);
-        if spares >= MAX_SPARES {
-            let times = self.capped.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::error!(target: RUNTIME_KERNEL, scheduler = %self.name, spares, bound = MAX_SPARES, times, "scheduler: every spare thread is in use; a run queue's slot stays empty until a blocked thread returns");
-            return;
-        }
         self.spawn(state, Some(slot));
-    }
-
-    fn block(self: &Arc<Self>, id: u64, kind: BlockKind) {
-        let mut state = self.state.lock();
-        let Some(at) = state.at(id) else { return };
-        state.workers[at].blocked = Some(kind);
-        let released = state.workers[at].slot.take();
-        state.workers[at].released = released;
-        if let Some(slot) = released {
-            state.holders[slot] = None;
-            // A runnable waiting to run next on this thread must not wait out its block.
-            if let Some(waiting) = state.workers[at].next.take() {
-                state.queues[slot].push(waiting);
-                self.queued.fetch_add(1, Ordering::AcqRel);
-            }
-            if self.queued.load(Ordering::Acquire) > 0 {
-                self.kick(&mut state, slot);
-            }
-        }
-    }
-
-    fn unblock(&self, id: u64) {
-        let mut state = self.state.lock();
-        let Some(at) = state.at(id) else { return };
-        state.workers[at].blocked = None;
-        if let Some(slot) = state.workers[at].released.take() {
-            if state.workers[at].slot.is_none() && state.holders[slot].is_none() {
-                state.holders[slot] = Some(id);
-                state.workers[at].slot = Some(slot);
-            }
-        }
     }
 
     fn leave(self: &Arc<Self>, state: &mut State, id: u64) {
@@ -534,7 +410,7 @@ impl Schedulers {
         self.left.notify_all();
     }
 
-    /// A thread's supervised body ended: on purpose (stopped, an idle spare) or given up on after repeated crashes.
+    /// A thread's supervised body ended: on purpose (stopped) or given up on after repeated crashes.
     fn ended(self: &Arc<Self>, id: u64, ended: Supervised) {
         let abandoned = {
             let mut state = self.state.lock();
@@ -546,32 +422,20 @@ impl Schedulers {
             held
         };
         if ended == Supervised::GaveUp {
-            tracing::error!(target: RUNTIME_KERNEL, scheduler = %self.name, "a scheduler thread crashed too often and is given up on: its slot goes to a spare");
+            tracing::error!(target: RUNTIME_KERNEL, scheduler = %self.name, "a scheduler thread crashed too often and is given up on: its slot goes to a new thread");
         }
         if let Some(ready) = abandoned {
             ready.abandoned();
         }
     }
 
-    fn counts(&self) -> (usize, usize, [usize; KINDS]) {
-        let state = self.state.lock();
-        let mut blocked = [0usize; KINDS];
-        for worker in &state.workers {
-            if let Some(kind) = worker.blocked {
-                blocked[kind.index()] += 1;
-            }
-        }
-        (state.workers.len(), self.queued.load(Ordering::Acquire), blocked)
+    fn counts(&self) -> (usize, usize) {
+        (self.state.lock().workers.len(), self.queued.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
     pub(crate) fn threads(&self) -> usize {
         self.state.lock().workers.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn blocked(&self, kind: BlockKind) -> usize {
-        self.counts().2[kind.index()]
     }
 
     #[cfg(test)]
@@ -614,27 +478,22 @@ impl Schedulers {
 /// The scheduler's rows of the kernel's table report: the process's scheduler threads (all zero before a mailbox
 /// first had mail).
 pub(crate) fn scheduler_tables() -> Vec<(&'static str, usize)> {
-    let (slots, threads, queued, stolen, capped, blocked) = match SHARED.get() {
+    let (slots, threads, queued, stolen) = match SHARED.get() {
         Some(schedulers) => {
-            let (threads, queued, blocked) = schedulers.counts();
-            (schedulers.slots, threads, queued, schedulers.stolen.load(Ordering::Relaxed), schedulers.capped.load(Ordering::Relaxed), blocked)
+            let (threads, queued) = schedulers.counts();
+            (schedulers.slots, threads, queued, schedulers.stolen.load(Ordering::Relaxed))
         }
-        None => (0, 0, 0, 0, 0, [0; KINDS]),
+        None => (0, 0, 0, 0),
     };
     let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-    let mut rows = vec![
+    vec![
         ("schedulerSlots", slots),
         ("schedulerThreads", threads),
-        ("schedulerSpares", threads.saturating_sub(slots)),
         ("schedulerRunQueue", queued),
         ("schedulerMessagesRun", count(MESSAGES.load(Ordering::Relaxed))),
         ("schedulerStolen", count(stolen)),
-        ("schedulerSpareCapReached", count(capped)),
         ("schedulerClockTimersArmed", super::clock::Clock::shared().armed()),
-    ];
-    rows.extend(BlockKind::ALL.iter().map(|kind| (kind.table(), blocked[kind.index()])));
-    rows.extend(BlockKind::ALL.iter().map(|kind| (kind.ever_table(), kind.ever_blocked())));
-    rows
+    ]
 }
 
 /// The process's run-next running totals: turns taken from a thread's run-next slot, and slots that waited one queue
@@ -642,7 +501,7 @@ pub(crate) fn scheduler_tables() -> Vec<(&'static str, usize)> {
 /// Then the process's queue-to-run legs (by its queue's holder, stolen, from a run-next slot), its threads' idle
 /// sleeps and signalled wakes, and how long a signalled thread took to run.
 pub(crate) fn run_next_tables() -> Vec<(&'static str, usize)> {
-    let idle = Schedulers { name: String::new(), slots: 0, state: Mutex::new(State { queues: Vec::new(), holders: Vec::new(), workers: Vec::new(), next_id: 0, stopping: true }), left: Condvar::new(), queued: AtomicUsize::new(0), stolen: AtomicU64::new(0), capped: AtomicU64::new(0), run_next_used: AtomicU64::new(0), run_next_bypassed: AtomicU64::new(0), woken: AtomicU64::new(0), to_run_own: Timing::default(), to_run_stolen: Timing::default(), to_run_next: Timing::default(), idle_sleeps: AtomicU64::new(0), idle_wakes: AtomicU64::new(0), wake_latency: Timing::default() };
+    let idle = Schedulers { name: String::new(), slots: 0, state: Mutex::new(State { queues: Vec::new(), holders: Vec::new(), workers: Vec::new(), next_id: 0, stopping: true }), left: Condvar::new(), queued: AtomicUsize::new(0), stolen: AtomicU64::new(0), run_next_used: AtomicU64::new(0), run_next_bypassed: AtomicU64::new(0), woken: AtomicU64::new(0), to_run_own: Timing::default(), to_run_stolen: Timing::default(), to_run_next: Timing::default(), idle_sleeps: AtomicU64::new(0), idle_wakes: AtomicU64::new(0), wake_latency: Timing::default() };
     let schedulers = SHARED.get().map_or(&idle, |shared| shared.as_ref());
     let count = |n: &AtomicU64| usize::try_from(n.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
     let mut rows = vec![("runNextUsed", count(&schedulers.run_next_used)), ("runNextBypassed", count(&schedulers.run_next_bypassed))];
@@ -656,7 +515,7 @@ pub(crate) fn run_next_tables() -> Vec<(&'static str, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Blocking, Runnable};
+    use super::super::Runnable;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Condvar, Mutex};
@@ -880,16 +739,15 @@ mod tests {
         assert_eq!(order_behind_a_held_turn([("first", 1), ("second", 1), ("third", 1)]), ["held", "first", "second", "third"]);
     }
 
-    /// `x` holds one thread, blocked on a gate inside its message (`compensated` says whether through [`Blocking`]); answers
-    /// whether `y`, queued behind it on the same queue, ran before the gate opened.
-    fn ran_while_blocked(name: &str, slots: usize, compensated: bool) -> (bool, Arc<Schedulers>) {
+    /// `x` holds one thread, blocked on a gate inside its message; answers whether `y`, queued behind it on the same
+    /// queue, ran before the gate opened.
+    fn ran_while_blocked(name: &str, slots: usize) -> (bool, Arc<Schedulers>) {
         let schedulers = Schedulers::start(name, slots);
         let (gate, inside, ran) = (Arc::new(Gate::default()), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let x = {
             let (gate, inside) = (gate.clone(), inside.clone());
             Fake::new("x", 1, move |_, _| {
                 inside.store(true, Ordering::SeqCst);
-                let _blocked = compensated.then(|| Blocking::enter(BlockKind::Call));
                 gate.wait();
             })
         };
@@ -901,39 +759,27 @@ mod tests {
         };
         schedulers.enqueue(y, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
         let ran_early = within(|| ran.load(Ordering::SeqCst));
-        if compensated {
-            assert_eq!(schedulers.blocked(BlockKind::Call), 1, "the blocked thread is counted under its kind");
-        }
         gate.open();
         until("y ran", || ran.load(Ordering::SeqCst));
         (ran_early, schedulers)
     }
 
-    // A thread blocked in a call wait is compensated: a spare runs the next message meanwhile.
+    // A message that holds its thread holds its slot: no spare stands in, so on one slot the next message waits for it.
     #[test]
-    fn a_scheduler_thread_blocked_in_a_call_wait_is_compensated() {
-        let (ran, schedulers) = ran_while_blocked("orb-sched-test-compensated", 1, true);
-        assert!(ran, "the message queued behind a blocked thread waited for it");
-        assert!(schedulers.threads() >= 2, "no spare stood in for the blocked thread");
-        until("the wait is no longer counted", || schedulers.blocked(BlockKind::Call) == 0);
-        schedulers.stop();
-    }
-
-    // Control: the same wait without the guard holds the only slot, and the next message waits.
-    #[test]
-    fn control_an_uncompensated_wait_holds_its_slot() {
-        let (ran, schedulers) = ran_while_blocked("orb-sched-test-uncompensated", 1, false);
-        assert!(!ran, "a message ran beside an uncompensated wait on a one-slot scheduler");
+    fn a_message_holding_its_thread_holds_its_slot() {
+        let (ran, schedulers) = ran_while_blocked("orb-sched-test-held", 1);
+        assert!(!ran, "a message ran beside a held thread on a one-slot scheduler");
+        assert_eq!(schedulers.threads(), 1, "a thread was started beside the held one");
         schedulers.stop();
     }
 
     // An idle queue steals: with one thread held by a message, the other runs what is queued behind it.
     #[test]
     fn an_idle_queue_steals_from_a_busy_one() {
-        let (ran, schedulers) = ran_while_blocked("orb-sched-test-steal", 2, false);
+        let (ran, schedulers) = ran_while_blocked("orb-sched-test-steal", 2);
         assert!(ran, "the message queued behind a busy thread was not stolen by the idle one");
         assert!(schedulers.stolen() >= 1, "nothing was counted as stolen");
-        assert_eq!(schedulers.threads(), 2, "stealing needs no spare");
+        assert_eq!(schedulers.threads(), 2, "stealing starts no thread");
         schedulers.stop();
     }
 
@@ -1148,25 +994,5 @@ mod tests {
         let woken = schedulers.woken() - before;
         schedulers.stop();
         assert_eq!(woken, 1, "one queued runnable woke {woken} threads");
-    }
-
-    // A thread that blocks after filling its run-next slot gives the runnable up with its slot: a spare runs it meanwhile.
-    #[test]
-    fn a_run_next_runnable_does_not_wait_out_its_threads_block() {
-        let schedulers = Schedulers::start("orb-sched-test-next-block", 1);
-        let ran: Ran = Arc::default();
-        let resumed = recorded(&ran, "resumed");
-        let lander = {
-            let (ran, schedulers) = (ran.clone(), Arc::clone(&schedulers));
-            once("lander", move || {
-                assert!(schedulers.run_next(Arc::clone(&resumed)).is_ok());
-                let _blocked = Blocking::enter(BlockKind::Call);
-                until("the resumed runnable ran while this thread was blocked", || ran.lock().unwrap().iter().any(|(name, _)| name == "resumed"));
-            })
-        };
-        schedulers.enqueue(lander, 0).unwrap_or_else(|_| panic!("no scheduler thread runs"));
-        until("the resumed runnable ran", || !ran.lock().unwrap().is_empty());
-        until("the block ended", || schedulers.blocked(BlockKind::Call) == 0);
-        schedulers.stop();
     }
 }

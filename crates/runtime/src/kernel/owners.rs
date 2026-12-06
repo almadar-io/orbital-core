@@ -813,15 +813,8 @@ impl PendingCall {
     pub(crate) fn wait(self) -> Result<super::dispatch_run::CalledReply, super::dispatch_run::Fault> {
         use super::dispatch_run::Fault;
         let pool = self.pool.upgrade();
-        // A call made inside a host ask (a guest's dispatch run in place while its opener's turn is parked on it) waits as
-        // part of the host's answer (EXEC-CONC-2).
         let what = format!("the call for {}", self.slot.what());
-        let waited = match pool.as_deref() {
-            #[cfg(feature = "std")]
-            Some(threaded) if threaded.threads() && super::scheduler::in_host_ask() => OwnerPool::wait_on_host(Some(threaded), &what, || self.slot.ready(), || self.slot.wait_landed()),
-            _ => OwnerPool::wait_in_place(pool.as_deref(), &what, || self.slot.ready(), || self.slot.wait_landed()),
-        };
-        waited.map_err(Fault::Kernel)?;
+        OwnerPool::wait_in_place(pool.as_deref(), &what, || self.slot.ready(), || self.slot.wait_landed()).map_err(Fault::Kernel)?;
         match self.slot.wait() {
             Ok(called) => called.map_err(Fault::Kernel),
             Err(down) => Err(Fault::Down(down)),
@@ -1744,9 +1737,8 @@ impl OwnerPool {
     }
 
     /// A wait no turn can park for. A reply already in is taken. The calling-thread scheduler runs what is runnable until
-    /// `ready`, and a reply nothing runnable can land is a wait on itself, refused; a scheduler thread never waits in place
-    /// (a message to a busy process queues), so its drive is refused; a host's thread, which serves no mailbox, blocks in
-    /// `block` (EXEC-CONC-2).
+    /// `ready`, and a reply nothing runnable can land is a wait on itself, refused; a host's thread, which serves no
+    /// mailbox, blocks in `block` (EXEC-CONC-2). A scheduler thread never reaches it: every turn parks on a reply.
     pub(crate) fn wait_in_place(pool: Option<&OwnerPool>, what: &str, ready: impl Fn() -> bool, block: impl FnOnce()) -> Result<(), KernelError> {
         if ready() {
             return Ok(());
@@ -1756,12 +1748,7 @@ impl OwnerPool {
                 Some(super::scheduler::here::Drained::Ready) => Ok(()),
                 _ => Err(KernelError::SelfWait(format!("{what} can never be answered: nothing is runnable on the calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)"))),
             },
-            Some(pool) => {
-                pool.refuse_hold_of_a_scheduler_thread(what)?;
-                block();
-                Ok(())
-            }
-            None => {
+            _ => {
                 block();
                 Ok(())
             }
@@ -1769,35 +1756,21 @@ impl OwnerPool {
     }
 
     /// [`Self::wait_in_place`] for a reply a host's own thread may still land (a deferred ask's completion closing a
-    /// lineage ticket): the calling-thread scheduler runs what is runnable, then the host's thread blocks for the rest. A
-    /// scheduler thread inside a synchronous host ask is answering that ask, and its wait is part of the host's answer.
+    /// lineage ticket): the calling-thread scheduler runs what is runnable, then the host's thread blocks for the rest.
     #[cfg(feature = "std")]
-    pub(crate) fn wait_on_host(pool: Option<&OwnerPool>, what: &str, ready: impl Fn() -> bool, block: impl FnOnce()) -> Result<(), KernelError> {
+    pub(crate) fn wait_on_host(pool: Option<&OwnerPool>, ready: impl Fn() -> bool, block: impl FnOnce()) {
         if ready() {
-            return Ok(());
+            return;
         }
         match pool {
             Some(pool) if !pool.threads() => {
                 let _ = pool.with_here_queue(|queue| queue.drain_until(&ready));
             }
-            Some(_) if super::scheduler::in_host_ask() => {}
-            Some(pool) => pool.refuse_hold_of_a_scheduler_thread(what)?,
-            None => {}
+            _ => {}
         }
         if !ready() {
             block();
         }
-        Ok(())
-    }
-
-    /// A scheduler thread never waits in place: the turn that would is refused before it sends what it would wait for. The
-    /// callers that cannot park, because a synchronous stack frame is waiting on the reply, are a dispatch a host's in-place answer starts (`served` arms no park), a resolve's store read
-    /// (`resolve_run`), and a unit of a drive armed not to park outside a host ask (`units.rs` `call_unit`).
-    pub(crate) fn refuse_hold_of_a_scheduler_thread(&self, what: &str) -> Result<(), KernelError> {
-        if self.threads() && super::scheduler::holds_a_turn() {
-            return Err(KernelError::Internal(format!("{what} would hold a scheduler thread: a turn that cannot park on a reply is refused, it never waits in place")));
-        }
-        Ok(())
     }
 
     /// Whether a turn of `session` waits on a call or a host ask, or its rest waits to run: the session is not quiet
@@ -3611,32 +3584,6 @@ mod store_ask_frame_tests {
         OwnerPool::wait_in_place(Some(&*pool), "the probe", || false, || blocked = true).unwrap();
         assert!(blocked, "a host thread did not block for a reply that was not in");
         OwnerPool::wait_in_place(Some(&*pool), "the probe", || true, || panic!("blocked for a reply already in")).unwrap();
-    }
-
-    // A turn a scheduler thread runs is never blocked in place: its wait is refused, and a send it would wait on is not made.
-    #[test]
-    fn a_scheduler_threads_wait_in_place_is_refused() {
-        let kernel = served();
-        let pool = kernel.owner_pool();
-        let (refused, blocked) = std::sync::mpsc::channel();
-        let held = Arc::clone(&pool);
-        let schedulers = super::super::scheduler::Schedulers::shared();
-        struct Probe(Arc<OwnerPool>, std::sync::mpsc::Sender<(bool, bool)>);
-        impl super::super::scheduler::Runnable for Probe {
-            fn turn(&self) -> super::super::scheduler::TurnEnd {
-                let mut blocked = false;
-                let waited = OwnerPool::wait_in_place(Some(&*self.0), "the probe", || false, || blocked = true);
-                let _ = self.1.send((waited.is_err(), blocked));
-                super::super::scheduler::TurnEnd::Empty
-            }
-            fn label(&self) -> String {
-                "probe".to_string()
-            }
-            fn abandoned(&self) {}
-        }
-        assert!(schedulers.enqueue(Arc::new(Probe(held, refused)), 0).is_ok(), "no scheduler thread runs");
-        let (refused, blocked) = blocked.recv_timeout(std::time::Duration::from_secs(30)).expect("the probe turn ran");
-        assert!(refused && !blocked, "a scheduler thread's wait was not refused: refused {refused}, blocked {blocked}");
     }
 
     // A dispatch posted from a turn that holds the process it is for is refused (nothing could answer it while its poster

@@ -218,9 +218,7 @@ impl RuntimeKernel {
                     Err(error) => return ViewerReply::answered(Err(error)),
                     Ok(announced) => announced,
                 };
-                if let Err(error) = self.await_lineage(&announce_lineage, |open| open == 0) {
-                    return ViewerReply::answered(Err(error.into()));
-                }
+                self.await_lineage(&announce_lineage, |open| open == 0);
                 drop(announcing);
                 ViewerReply::answered(post(seeding, lineage, false).wait().map(|seeded| {
                     outcomes.extend(seeded);
