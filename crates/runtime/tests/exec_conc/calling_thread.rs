@@ -48,10 +48,7 @@ fn viewer_reaches_a_row(kernel: &Arc<RuntimeKernel>) -> (String, String) {
         turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
     }
     until("the row stepped", || state(kernel, None, "Line", Some("k1")) == "done" && !kernel.owner_work_in_flight());
-    let desk = {
-        let _viewer = kernel.enter_session("viewer");
-        state(kernel, Some("viewer"), "Desk", None)
-    };
+    let desk = state(kernel, Some("viewer"), "Desk", None);
     (desk, state(kernel, None, "Line", Some("k1")))
 }
 
@@ -206,7 +203,6 @@ fn chain_yields_beside_a_poke(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&R
     let chain = {
         let kernel = Arc::clone(kernel);
         std::thread::spawn(move || {
-            let _viewer = kernel.enter_session("tab-a");
             start(&kernel)
         })
     };
@@ -216,7 +212,6 @@ fn chain_yields_beside_a_poke(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&R
     let poke = {
         let (kernel, sent) = (Arc::clone(kernel), Arc::clone(&sent));
         std::thread::spawn(move || {
-            let _viewer = kernel.enter_session(&other);
             sent.store(true, std::sync::atomic::Ordering::SeqCst);
             poke(&kernel, &other)
         })
@@ -303,7 +298,6 @@ fn a_caller_of_one_program_never_waits_on_or_runs_another_programs_work() {
     let held = {
         let b = Arc::clone(&b);
         std::thread::spawn(move || {
-            let _viewer = b.enter_session("tab-b");
             go(200, "tab-b")(&b)
         })
     };
@@ -313,7 +307,6 @@ fn a_caller_of_one_program_never_waits_on_or_runs_another_programs_work() {
     let caller = {
         let (a, answered) = (Arc::clone(&a), Arc::clone(&answered));
         std::thread::spawn(move || {
-            let _viewer = a.enter_session("tab-a");
             let result = poke_by_dispatch(&a, "tab-a");
             answered.store(true, std::sync::atomic::Ordering::SeqCst);
             result

@@ -593,8 +593,9 @@ mod answer_now_tests {
 
     fn found_through_answer_now(kernel: &crate::kernel::RuntimeKernel, row: Value) -> Result<Option<Arc<Value>>, String> {
         let answer: Arc<NowFn> = Arc::new(move |_: &IoRequest| Some(IoAnswer::Row(Ok(row.clone()))));
-        let _now = kernel.answer_now(answer);
-        kernel.step_find("T", "1")
+        let turn = kernel.program_turn();
+        let _now = turn.answer_now(answer);
+        turn.step_find("T", "1")
     }
 
     #[test]

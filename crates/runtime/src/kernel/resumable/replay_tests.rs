@@ -820,8 +820,7 @@ fn g_orb_565_a_sealed_replay_that_diverges_names_the_divergence() {
 }
 
 fn scoped_port() -> IoPort {
-    let scope = CallScope { session: Arc::new(|| None), scratches: crate::kernel::run_scratch::ScratchKey::detached(1) };
-    port().with_call_scope(scope)
+    port().with_scoped_keys()
 }
 
 fn step_key(port: &IoPort, owner: Option<(&str, &str)>) -> String {

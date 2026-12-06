@@ -409,14 +409,6 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
-/// What a unit's steps read of who they step for, and where the running unit's [`run_scratch::RunScratch`] is found.
-struct StepScope {
-    /// The context of the unit this kernel is running, innermost last (a nested run, EXEC-SEED-1, stacks its own): empty
-    /// between units, when the host's entered session is the only one.
-    unit: Arc<viewer_scope::UnitStack>,
-    scratches: run_scratch::ScratchKey,
-}
-
 /// What a viewer's presentation holds beside the program's theme presets (`ProgramSnapshot`).
 struct Presentation {
     /// The kernel's tracked light/dark toggle, independent of what a
@@ -481,7 +473,6 @@ pub struct RuntimeKernel {
     grants: Grants,
     registry: Registry,
     presentation: Presentation,
-    step: StepScope,
     config: KernelConfig,
     machine: StateMachineCore,
     effect_executor: Arc<EffectExecutor>,
@@ -756,21 +747,12 @@ impl RuntimeKernel {
     ) -> Self {
         let event_bus = shared_bus();
         let program: program_snapshot::ProgramSlot = Arc::default();
-        let unit_stack: Arc<viewer_scope::UnitStack> = Arc::default();
         let id = NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let scratches = run_scratch::ScratchKey::of(id, Arc::clone(&unit_stack));
-        let call_scope = crate::resumable::CallScope {
-            session: {
-                let units = Arc::clone(&unit_stack);
-                Arc::new(move || units.session())
-            },
-            scratches: scratches.clone(),
-        };
         let io = Arc::new(
             IoPort::new(entity_source, config.service_handler.clone(), config.substrate_handler.clone())
                 .with_clock(config.clock.clone())
                 .with_runtime_rows(config.runtime_rows_in_kernel)
-                .with_call_scope(call_scope),
+                .with_scoped_keys(),
         );
         let entity_source: Arc<dyn EntitySource> = io.clone();
         let records: Arc<dispatch_scope::ProcessRecords> = Arc::default();
@@ -877,7 +859,6 @@ impl RuntimeKernel {
             #[cfg(feature = "wire-drivers")]
             tls,
             i18n: Arc::default(),
-            step: StepScope { unit: unit_stack, scratches },
             grants: Grants {
                 #[cfg(feature = "std")]
                 os_anchors: Arc::default(),

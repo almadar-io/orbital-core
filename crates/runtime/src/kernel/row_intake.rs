@@ -322,17 +322,7 @@ mod shape_tests {
 }
 
 impl super::RuntimeKernel {
-    /// Let the host answer the asks its steps make at the ask point until the guard drops: `answer` gives the answer to
-    /// an ask, or `None` for one it cannot answer at once, which stops the step as an ask no one answers does. An
-    /// answered ask is journaled and the step goes on, so it is evaluated once. Only rows, `os`, the clock, randomness,
-    /// secrets and plain service calls are given to it, and never a keyed `call-service` (EXEC-QUEUE-8). Hold the guard
-    /// across the start of a dispatch and its drive so the first step is answered too. Every answer passes the same row check a resumed
-    /// reply passes.
-    pub fn answer_now(&self, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
-        self.io.answer_now_in(self.scratch(), self.row_checked(answer))
-    }
-
-    /// [`Self::answer_now`] for the run whose scratch is `run`.
+    /// [`crate::kernel::Turn::answer_now`] for the run whose scratch is `run`.
     pub(crate) fn answer_now_in(&self, run: Arc<super::run_scratch::RunScratch>, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
         self.io.answer_now_in(run, self.row_checked(answer))
     }
@@ -347,7 +337,7 @@ impl super::RuntimeKernel {
 
     /// Let the kernel answer the asks of the run whose scratch is `run` at the ask point until the guard drops, with what it
     /// answers a dispatch no host drives: its own source, service, substrate and `os` answerer. It gives what the host may
-    /// give ([`Self::answer_now`]) and passes every answer through the same row check; only the asks of that run's turns
+    /// give ([`crate::kernel::Turn::answer_now`]) and passes every answer through the same row check; only the asks of that run's turns
     /// are answered.
     pub(crate) fn answer_kernel_now_in(&self, run: Arc<super::run_scratch::RunScratch>) -> crate::resumable::AnswerNow<'_> {
         self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program) })
@@ -359,10 +349,23 @@ impl super::RuntimeKernel {
         self.io.serve_runtime_rows(true);
     }
 
-    /// A row read through the port as one resumable step: the ask is answered by the installed answerer, if any.
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Let the host answer the asks its steps make at the ask point until the guard drops: `answer` gives the answer to
+    /// an ask, or `None` for one it cannot answer at once, which stops the step as an ask no one answers does. An
+    /// answered ask is journaled and the step goes on, so it is evaluated once. Only rows, `os`, the clock, randomness,
+    /// secrets and plain service calls are given to it, and never a keyed `call-service` (EXEC-QUEUE-8). Hold the guard
+    /// across the start of a dispatch and its drive so the first step is answered too. Every answer passes the same row check a resumed
+    /// reply passes.
+    pub fn answer_now(&self, answer: Arc<crate::resumable::NowFn>) -> crate::resumable::AnswerNow<'_> {
+        self.kernel().answer_now_in(self.scratch(), answer)
+    }
+
+    /// A row read through this turn's port as one resumable step: the ask is answered by the installed answerer, if any.
     #[cfg(test)]
     pub(crate) fn step_find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
         use crate::entity_source::EntitySource;
-        self.io.run_step(Vec::new(), |io| io.find(entity_type, id)).0
+        self.step_io().run_step(Vec::new(), |io| io.find(entity_type, id)).0
     }
 }

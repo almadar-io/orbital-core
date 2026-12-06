@@ -403,7 +403,7 @@ fn control_another_sessions_trait_memory_survives_a_page_entered_elsewhere() {
         let turn = kernel.host_turn(Some("b"));
         turn.remount_traits(["Rail"]);
     }
-    let _s = kernel.enter_session("a");
+    let _s = kernel.host_turn(Some("a"));
     assert!(!rail_opens_again(&kernel, Some("a")));
 }
 

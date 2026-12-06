@@ -1,8 +1,7 @@
 //! What one running unit of a kernel writes while it steps: its dispatch stamp and locale, the trait and frame its call
 //! sites are stamped with, the identity, theme, locale and `mem/*` changes it staged, the deliveries and worklist
 //! directives it made, and the origin and provisional commit it holds. The run owns its [`RunScratch`] (its context holds
-//! it), so it follows the run to whichever thread resumes it and two runs on one kernel share none of it; a thread with no
-//! unit installed writes the scratch of its host entry.
+//! it), so it follows the run to whichever thread resumes it and two runs on one kernel share none of it.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -132,43 +131,6 @@ fn acting_scratch(kernel: u64) -> u64 {
     ACTING.try_with(|acting| acting.borrow().iter().rev().find(|entry| entry.kernel == kernel).map(|entry| entry.scratch)).ok().flatten().unwrap_or(kernel)
 }
 
-/// Which kernel's scratch to resolve, and the unit frames it is read through.
-#[derive(Clone)]
-pub(crate) struct ScratchKey {
-    id: u64,
-    units: Arc<viewer_scope::UnitStack>,
-}
-
-impl ScratchKey {
-    pub(super) fn of(id: u64, units: Arc<viewer_scope::UnitStack>) -> Self {
-        Self { id, units }
-    }
-
-    /// A key on a kernel no thread has installed a unit for: every thread reads its default scratch.
-    #[cfg(test)]
-    pub(crate) fn detached(id: u64) -> Self {
-        Self { id, units: Arc::new(viewer_scope::UnitStack::default()) }
-    }
-
-    /// What keys the frames and scratch this key reads: the process this thread acts as on the kernel, else the kernel.
-    pub(super) fn kernel(&self) -> u64 {
-        acting_scratch(self.id)
-    }
-
-    /// The scratch of the run this thread steps on this kernel.
-    pub(crate) fn current(&self) -> Arc<RunScratch> {
-        self.units.scratch(self.kernel())
-    }
-
-}
-
-impl RuntimeKernel {
-    /// What the unit this thread steps on this kernel writes while it runs.
-    pub(crate) fn scratch(&self) -> Arc<RunScratch> {
-        self.step.scratches.current()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,13 +143,14 @@ mod tests {
     }
 
     #[test]
-    fn one_thread_reads_back_the_stamp_and_origin_it_set() {
+    fn one_turn_reads_back_the_stamp_and_origin_it_set() {
         let kernel = kernel();
-        let _stamp = kernel.program_turn().hold_stamp(11.0);
+        let turn = kernel.program_turn();
+        let _stamp = turn.hold_stamp(11.0);
         let mut origin = envelope::Origin { seq: 7, ..Default::default() };
-        kernel.program_turn().hold_origin(&mut origin);
-        assert_eq!(kernel.scratch().dispatch_now.read().unwrap(), 11.0);
-        assert_eq!(kernel.program_turn().held_dispatch(), Some(7));
+        turn.hold_origin(&mut origin);
+        assert_eq!(turn.scratch().dispatch_now.read().unwrap(), 11.0);
+        assert_eq!(turn.held_dispatch(), Some(7));
     }
 
     #[test]
@@ -197,12 +160,12 @@ mod tests {
         let run = |now: f64, seq: u64| {
             let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
             std::thread::spawn(move || {
-                let _run = kernel.enter_context(&viewer_scope::RunContext::default());
-                let stamp = kernel.program_turn().hold_stamp(now);
+                let turn = kernel.turn(Arc::new(viewer_scope::RunContext::default()));
+                let stamp = turn.hold_stamp(now);
                 let mut origin = envelope::Origin { seq, ..Default::default() };
-                kernel.program_turn().hold_origin(&mut origin);
+                turn.hold_origin(&mut origin);
                 barrier.wait();
-                let seen = (stamp.now, kernel.scratch().dispatch_now.read().unwrap(), kernel.program_turn().held_dispatch());
+                let seen = (stamp.now, turn.scratch().dispatch_now.read().unwrap(), turn.held_dispatch());
                 barrier.wait();
                 seen
             })
@@ -210,7 +173,7 @@ mod tests {
         let (first, second) = (run(1.0, 1), run(2.0, 2));
         assert_eq!(first.join().unwrap(), (1.0, 1.0, Some(1)));
         assert_eq!(second.join().unwrap(), (2.0, 2.0, Some(2)));
-        assert!(kernel.scratch().dispatch_now.read().is_none(), "the runs' stamps leaked into this thread's scratch");
+        assert!(kernel.program_turn().scratch().dispatch_now.read().is_none(), "the runs' stamps leaked into a turn born after them");
     }
 
     #[test]
@@ -218,17 +181,17 @@ mod tests {
         let kernel = kernel();
         let context = Arc::new(viewer_scope::RunContext::default());
         let (stamp, origin) = {
-            let _run = kernel.enter_context(&context);
-            let stamp = kernel.program_turn().hold_stamp(5.0);
+            let turn = kernel.turn(Arc::clone(&context));
+            let stamp = turn.hold_stamp(5.0);
             let mut origin = envelope::Origin { seq: 9, ..Default::default() };
-            kernel.program_turn().hold_origin(&mut origin);
+            turn.hold_origin(&mut origin);
             (stamp, origin)
         };
         let resumed = {
             let kernel = Arc::clone(&kernel);
             std::thread::spawn(move || {
-                let _run = kernel.enter_context(&context);
-                (kernel.scratch().dispatch_now.read().unwrap(), kernel.program_turn().held_dispatch())
+                let turn = kernel.turn(context);
+                (turn.scratch().dispatch_now.read().unwrap(), turn.held_dispatch())
             })
             .join()
             .unwrap()

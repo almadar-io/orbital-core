@@ -1412,8 +1412,15 @@ mod dispatch_context_tests {
     }
 
     /// [`finish`], answering what the dispatch's steps did.
-    fn finished(kernel: &RuntimeKernel, store: &Store, (mut continuation, mut requests): Parked) -> DispatchOutcomes {
+    fn finished(kernel: &RuntimeKernel, store: &Store, parked: Parked) -> DispatchOutcomes {
+        finished_noting(kernel, store, parked, &mut Vec::new())
+    }
+
+    /// [`finished`], noting for every step the run takes whether its own context carries it detached: a run is detached
+    /// by what it carries, whichever thread drives it.
+    fn finished_noting(kernel: &RuntimeKernel, store: &Store, (mut continuation, mut requests): Parked, detached: &mut Vec<bool>) -> DispatchOutcomes {
         loop {
+            detached.push(continuation.run.context.is_detached());
             let replies = requests
                 .iter()
                 .map(|pending| IoReply {
@@ -1448,7 +1455,7 @@ mod dispatch_context_tests {
         let (kernel, store) = asking_page();
         let parked = parked_go(&kernel);
         {
-            let _session = kernel.enter_session("ana");
+            let _turn = kernel.host_turn(Some("ana"));
             finish(&kernel, &store, parked);
         }
         assert_eq!(page_state(&kernel, "ana"), "asked");
@@ -1553,7 +1560,7 @@ mod dispatch_context_tests {
         let (kernel, store) = parking_beat();
         let parked = parked_pulse(&kernel);
         {
-            let _foreign = kernel.enter_session("mallory");
+            let _foreign = kernel.host_turn(Some("mallory"));
             finish(&kernel, &store, parked);
         }
         assert_eq!(program_beat_n(&kernel), Some(1.0), "the tick resumed under another session did not step the program session");
@@ -1563,7 +1570,7 @@ mod dispatch_context_tests {
         let parked = parked_pulse(&kernel);
         let resuming = Arc::clone(&kernel);
         std::thread::spawn(move || {
-            let _foreign = resuming.enter_session("mallory");
+            let _foreign = resuming.host_turn(Some("mallory"));
             finish(&resuming, &store, parked);
         })
         .join()
@@ -1572,69 +1579,58 @@ mod dispatch_context_tests {
         assert_eq!(beat_in(&kernel, "mallory"), (None, None), "the tick resumed on another thread stepped that session");
     }
 
-    type Seen = Arc<std::sync::Mutex<Vec<bool>>>;
-
-    /// Whether each dispatch that ends is detached, read while it is still being driven.
-    fn watch_drives(kernel: &Arc<RuntimeKernel>) -> Seen {
-        let seen: Seen = Arc::default();
-        let record = Arc::clone(&seen);
-        let driven = Arc::downgrade(kernel);
-        kernel.set_dispatch_observer(Some(Arc::new(crate::dispatch_trace::DispatchObserver {
-            enabled: Box::new(|| true),
-            cost: Box::new(|| false),
-            completed: Box::new(move |_: crate::dispatch_trace::DispatchTraceRecord| {
-                record.lock().unwrap().push(driven.upgrade().is_some_and(|kernel| kernel.thread_detached()));
-            }),
-        })));
-        seen
-    }
-
-    fn driven_detached(seen: &Seen) -> Vec<bool> {
-        seen.lock().unwrap().clone()
-    }
-
+    /// A dispatch's run is detached by the context it carries, whatever thread resumes it.
     #[test]
     fn a_detached_dispatch_resumed_on_another_thread_is_still_detached() {
         let (kernel, store) = asking_page();
-        let seen = watch_drives(&kernel);
-        let parked = {
-            let _detached = kernel.enter_detached();
-            parked_go(&kernel)
+        let parked = match kernel.host_turn(Some("ana")).detached().start_dispatch("Page", None, "GO", Value::Null, None, None).unwrap() {
+            Progress::Await { continuation, requests } => (continuation, requests),
+            Progress::Done(_) => panic!("GO parks on its ask"),
         };
         let resuming = Arc::clone(&kernel);
-        std::thread::spawn(move || finish(&resuming, &store, parked)).join().unwrap();
-        assert_eq!(driven_detached(&seen), vec![true], "the resumed run waited on deliveries a detached run only sends");
-    }
-
-    #[test]
-    fn a_detached_units_context_reads_detached_while_another_unit_on_the_thread_does_not() {
-        use crate::kernel::viewer_scope::RunContext;
-        let (kernel, _) = asking_page();
-        assert!(!kernel.thread_detached());
-        let detached = Arc::new(RunContext::default()).stepping_as(None, None, true);
-        let plain = Arc::new(RunContext::default()).stepping_as(None, None, false);
-        {
-            let _sent = kernel.enter_context(&detached);
-            assert!(kernel.thread_detached());
-            let _called = kernel.enter_context(&plain);
-            assert!(!kernel.thread_detached(), "a unit whose context is not detached read the thread's detachment");
-        }
-        assert!(!kernel.thread_detached());
-    }
-
-    #[test]
-    fn control_a_dispatch_resumed_on_a_detached_thread_is_not_detached() {
-        let (kernel, store) = asking_page();
-        let seen = watch_drives(&kernel);
-        let parked = parked_go(&kernel);
-        let resuming = Arc::clone(&kernel);
-        std::thread::spawn(move || {
-            let _detached = resuming.enter_detached();
-            finish(&resuming, &store, parked)
+        let noted = std::thread::spawn(move || {
+            let mut noted = Vec::new();
+            finished_noting(&resuming, &store, parked, &mut noted);
+            noted
         })
         .join()
         .unwrap();
-        assert_eq!(driven_detached(&seen), vec![false]);
+        assert!(!noted.is_empty() && noted.iter().all(|detached| *detached), "the resumed run waited on deliveries a detached run only sends: {noted:?}");
+    }
+
+    #[test]
+    fn a_detached_units_context_reads_detached_while_another_unit_on_the_turn_does_not() {
+        use crate::kernel::viewer_scope::RunContext;
+        let (kernel, _) = asking_page();
+        let turn = kernel.program_turn();
+        assert!(!turn.thread_detached());
+        let detached = Arc::new(RunContext::default()).stepping_as(None, None, true);
+        let plain = Arc::new(RunContext::default()).stepping_as(None, None, false);
+        {
+            let _sent = turn.enter_context(&detached);
+            assert!(turn.thread_detached());
+            assert!(!kernel.program_turn().thread_detached(), "a second turn born while this one is detached read its detachment");
+            let _called = turn.enter_context(&plain);
+            assert!(!turn.thread_detached(), "a unit whose context is not detached read the turn's detachment");
+        }
+        assert!(!turn.thread_detached());
+    }
+
+    #[test]
+    fn control_a_dispatch_resumed_beside_a_detached_turn_is_not_detached() {
+        let (kernel, store) = asking_page();
+        let parked = parked_go(&kernel);
+        let resuming = Arc::clone(&kernel);
+        let noted = std::thread::spawn(move || {
+            let turn = resuming.program_turn();
+            let _detached = turn.enter_detached();
+            let mut noted = Vec::new();
+            finished_noting(&resuming, &store, parked, &mut noted);
+            noted
+        })
+        .join()
+        .unwrap();
+        assert!(!noted.is_empty() && noted.iter().all(|detached| !*detached), "{noted:?}");
     }
 
     /// `Page`'s `GO` reads `@user.id`, `@locale` and `@currentTheme` before and after an ask it parks on, then `Echo`

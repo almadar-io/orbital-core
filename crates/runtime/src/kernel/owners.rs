@@ -947,16 +947,6 @@ fn runs_frame(frame: &str) -> bool {
     current_turn().is_some_and(|turn| matches!(&turn.process, Some(ProcessId::Frame(own)) if own == frame))
 }
 
-/// Detached work a thread runs, until the guard drops: its deliveries to other owners are sent, not awaited
-/// ([`RuntimeKernel::enter_detached`]).
-pub struct DetachedScope(#[allow(dead_code)] super::viewer_scope::FrameGuard);
-
-impl DetachedScope {
-    pub(super) fn of(frame: super::viewer_scope::FrameGuard) -> Self {
-        DetachedScope(frame)
-    }
-}
-
 /// How a message goes into a mailbox.
 #[derive(Clone, Copy)]
 enum Deposit {
@@ -1369,12 +1359,12 @@ impl OwnerPool {
 
     /// Whether `turn` is running a step at place `to`.
     fn inside_unit_of(&self, turn: &crate::kernel::Turn<'_>, to: Option<usize>) -> bool {
-        (turn.inside_unit() && turn.owner_index() == to) || self.kernel().is_some_and(|kernel| kernel.step.unit.inside(self.place_scratch(&kernel, to)))
+        turn.inside_unit() && turn.owner_index() == to
     }
 
     /// Whether `turn` is running a step at a scheduler place.
     fn inside_unit_of_a_scheduler(&self, turn: &crate::kernel::Turn<'_>) -> bool {
-        (turn.inside_unit() && turn.owner_index().is_some()) || self.kernel().is_some_and(|kernel| self.place_ids.iter().any(|id| kernel.step.unit.inside(*id)))
+        turn.inside_unit() && turn.owner_index().is_some()
     }
 
     /// Put `message` in the mailbox of the process it is for, placed on `to`; `false` when the full mailbox refused it
@@ -2516,22 +2506,6 @@ impl RuntimeKernel {
         tables
     }
 
-    /// Admit a dispatch entry on this thread. A thread that is running a step on this kernel enters only while it answers
-    /// a host ask of its own message ([`Self::nested_here`]): any other entry is refused, a dispatch posted from it is a
-    /// message to its process. A message to a busy process is not an entry: it queues in the
-    /// process's mailbox, where selective receive holds it while the process waits on a call or a host ask.
-    pub(crate) fn admit_entry(&self) -> Result<(), KernelError> {
-        if self.inside_unit() && !self.nested_here() {
-            return Err(KernelError::Internal("an entry on a thread running a step on this kernel is refused: a dispatch is a message to its process, never a run in place".to_string()));
-        }
-        Ok(())
-    }
-
-    /// Whether this thread is running a step on this kernel.
-    pub(crate) fn inside_unit(&self) -> bool {
-        self.step.unit.inside(self.step.scratches.kernel())
-    }
-
     /// Whether this thread answers a host ask of a mailbox message it runs, in a raw start that holds that message's turn
     /// (owner 2026-12-01): a synchronous frame that cannot park, so it may not wait on or call another process.
     pub(crate) fn nested_here(&self) -> bool {
@@ -3450,8 +3424,9 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _on = kernel.act_as(owner);
-        let _unit = stepping(&kernel);
-        assert!(matches!(kernel.program_turn().unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+        let turn = kernel.program_turn();
+        let _unit = stepping(&turn);
+        assert!(matches!(turn.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
     }
 
     // A called unit runs detached: its own crossing to another owner is sent, never called, so a callee never waits
@@ -3461,12 +3436,13 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _on = kernel.act_as(owner);
-        let _unit = stepping(&kernel);
-        assert!(matches!(kernel.detached_turn().unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Send(..)));
+        let turn = kernel.detached_turn();
+        let _unit = stepping(&turn);
+        assert!(matches!(turn.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Send(..)));
         let place = kernel.place_of_site("Line", "k1");
         let elsewhere = row_elsewhere(&kernel, place);
         let _on_row = kernel.act_as_site("Line", "k1");
-        assert!(matches!(kernel.detached_turn().unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Send(..)));
+        assert!(matches!(turn.unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Send(..)));
     }
 
     /// This thread answering a host ask of a mailbox message of `kernel`'s pool: a raw start it makes holds that turn.
@@ -3482,9 +3458,10 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _on = kernel.act_as(owner);
-        let _unit = stepping(&kernel);
+        let turn = kernel.program_turn();
+        let _unit = stepping(&turn);
         let _answering = answering_its_holders_ask(&kernel);
-        let refused = match kernel.program_turn().unit_owner("Line", Some("k1")) {
+        let refused = match turn.unit_owner("Line", Some("k1")) {
             Err(KernelError::NestedCrossing(edge)) => {
                 assert_eq!((edge.trait_name.as_str(), edge.row.as_deref()), ("Line", Some("k1")));
                 edge.to_string()
@@ -3493,7 +3470,7 @@ mod store_ask_frame_tests {
             Ok(_) => panic!("a nested dispatch reached another owner's row"),
         };
         assert!(refused.contains("nested in place") && refused.contains("Line") && refused.contains("k1") && refused.contains("scheduler-"), "{refused}");
-        assert!(matches!(kernel.program_turn().unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)), Err(KernelError::NestedCrossing(edge)) if edge.to == "program"));
+        assert!(matches!(turn.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)), Err(KernelError::NestedCrossing(edge)) if edge.to == "program"));
     }
 
     // Control: the same nested dispatch steps its own state (a store ask frame it runs), while a child run inside it
@@ -3503,12 +3480,13 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _on = kernel.act_as(owner);
-        let _unit = stepping(&kernel);
+        let turn = kernel.program_turn();
+        let _unit = stepping(&turn);
         let _answering = answering_its_holders_ask(&kernel);
         let store_frame = "store-own";
         kernel.open_store_ask_frame_for_test(store_frame);
-        assert!(matches!(kernel.program_turn().unit_owner("Desk", Some(store_frame)).unwrap(), UnitOwner::Here));
-        assert!(matches!(kernel.program_turn().unit_owner("Line", Some("k1")), Err(KernelError::NestedCrossing(edge)) if edge.trait_name == "Line" && edge.row.as_deref() == Some("k1")));
+        assert!(matches!(turn.unit_owner("Desk", Some(store_frame)).unwrap(), UnitOwner::Here));
+        assert!(matches!(turn.unit_owner("Line", Some("k1")), Err(KernelError::NestedCrossing(edge)) if edge.trait_name == "Line" && edge.row.as_deref() == Some("k1")));
     }
 
     // Step 4d: a viewer's unit on the program's own state (a `boot` singleton) is a call to the program's kernel.
@@ -3517,8 +3495,9 @@ mod store_ask_frame_tests {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _on = kernel.act_as(owner);
-        let _unit = stepping(&kernel);
-        assert!(matches!(kernel.program_turn().unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, ProcessId::Program)));
+        let turn = kernel.program_turn();
+        let _unit = stepping(&turn);
+        assert!(matches!(turn.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, ProcessId::Program)));
     }
 
     // A store ask frame's messages step on a row kernel, never a session kernel or the program's, and one key always
@@ -3743,9 +3722,9 @@ mod store_ask_frame_tests {
         empty_mailbox(&pool, &line("other"));
     }
 
-    /// This thread runs a step on `kernel` until the guard drops.
-    fn stepping(kernel: &RuntimeKernel) -> super::super::viewer_scope::UnitGuard<'_> {
-        kernel.enter_unit(Arc::new(super::super::viewer_dispatch::RunContext::default()))
+    /// `turn` runs a step on its kernel until the guard drops.
+    fn stepping<'t>(turn: &'t crate::kernel::Turn<'_>) -> impl Drop + 't {
+        turn.enter_unit(Arc::new(super::super::viewer_dispatch::RunContext::default()))
     }
 
     fn row_turn(pool: &Arc<OwnerPool>, to: Option<usize>, row: &str) -> InMailboxTurn {
@@ -3765,9 +3744,10 @@ mod store_ask_frame_tests {
         {
             assert!(matches!(kernel.detached_turn().unit_owner("Line", Some(&sibling)).unwrap(), UnitOwner::Send(..)));
         }
-        let _unit = stepping(&kernel);
-        assert!(matches!(kernel.program_turn().unit_owner("Line", Some(&sibling)), Err(KernelError::NestedCrossing(edge)) if edge.row.as_deref() == Some(sibling.as_str())), "a caller running a step on the callee's kernel without parking waits on itself");
-        assert!(matches!(kernel.program_turn().unit_owner_in("Line", Some(&sibling), true, None).unwrap(), UnitOwner::Call(..)), "a caller that parks gives its thread up");
+        let turn = kernel.program_turn();
+        let _unit = stepping(&turn);
+        assert!(matches!(turn.unit_owner("Line", Some(&sibling)), Err(KernelError::NestedCrossing(edge)) if edge.row.as_deref() == Some(sibling.as_str())), "a caller running a step on the callee's kernel without parking waits on itself");
+        assert!(matches!(turn.unit_owner_in("Line", Some(&sibling), true, None).unwrap(), UnitOwner::Call(..)), "a caller that parks gives its thread up");
     }
 
     // A row kernel's turn reaches another row kernel's row by a call, a store frame's work reaches the program's state by a
@@ -3780,22 +3760,27 @@ mod store_ask_frame_tests {
         let elsewhere = row_elsewhere(&kernel, place);
         {
             let _on = kernel.act_as_site("Line", "k1");
-            let _unit = stepping(&kernel);
-            assert!(matches!(kernel.program_turn().unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Call(..)));
+            let turn = kernel.program_turn();
+            let _unit = stepping(&turn);
+            assert!(matches!(turn.unit_owner("Line", Some(&elsewhere)).unwrap(), UnitOwner::Call(..)));
         }
         {
             let _on = kernel.act_as_frame("store-1");
-            let _unit = stepping(&kernel);
+            let turn = kernel.program_turn();
+            let detached = kernel.detached_turn();
+            let _unit = stepping(&turn);
+            let _detached_unit = stepping(&detached);
             let _frame = InMailboxTurn::enter(MailboxTurn { pool: Arc::as_ptr(&pool) as usize, to: kernel.place_of_frame("store-1"), kind: MessageKind::Other, process: Some(frame("store-1")) });
-            assert!(matches!(kernel.program_turn().unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, ProcessId::Program)));
-            assert!(matches!(kernel.program_turn().unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
-            assert!(matches!(kernel.detached_turn().unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, ProcessId::Program)), "a frame's pass parks on its reply even when nobody waits on the frame");
+            assert!(matches!(turn.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, ProcessId::Program)));
+            assert!(matches!(turn.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+            assert!(matches!(detached.unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)).unwrap(), UnitOwner::Call(_, ProcessId::Program)), "a frame's pass parks on its reply even when nobody waits on the frame");
         }
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _on = kernel.act_as(owner);
-        let _unit = stepping(&kernel);
-        let _seam = kernel.enter_store_seam();
-        assert!(matches!(kernel.program_turn().unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+        let turn = kernel.program_turn();
+        let _unit = stepping(&turn);
+        let _seam = turn.enter_store_seam();
+        assert!(matches!(turn.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
     }
 
     // P-058 L1: a turn of the program's mailbox parked on a store call holds that mailbox: its other messages wait; the rest
@@ -4263,59 +4248,43 @@ mod store_ask_frame_tests {
         }
     }
 
-    // S9e (owner 2026-12-02): an entry on a thread that runs a step on a kernel is refused unless the thread answers its
+    // S9e (owner 2026-12-02): an entry on a turn that runs a step on a kernel is refused unless the turn answers its
     // holder's host ask; the answer's scope ends with it.
     #[test]
-    fn an_entry_on_a_stepping_thread_is_refused_unless_it_answers_its_holders_ask() {
+    fn an_entry_on_a_stepping_turn_is_refused_unless_it_answers_its_holders_ask() {
         let kernel = keyed_rows();
         let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
         let _on = kernel.act_as(owner);
-        assert!(kernel.admit_entry().is_ok(), "control: an entry on a thread running no step was refused");
-        let unit = stepping(&kernel);
-        assert!(kernel.admit_entry().is_err(), "an entry on a stepping thread was admitted");
-        assert!(!kernel.nested_here());
+        let turn = kernel.program_turn();
+        assert!(turn.admit_entry().is_ok(), "control: an entry on a turn running no step was refused");
+        let unit = stepping(&turn);
+        assert!(turn.admit_entry().is_err(), "an entry on a stepping turn was admitted");
+        assert!(!turn.nested_here());
         {
             let _answering = answering_its_holders_ask(&kernel);
-            assert!(kernel.admit_entry().is_ok(), "an answering entry was refused");
-            assert!(kernel.nested_here());
+            assert!(turn.admit_entry().is_ok(), "an answering entry was refused");
+            assert!(turn.nested_here());
         }
-        assert!(!kernel.nested_here(), "the answer outlived its scope");
-        assert!(kernel.admit_entry().is_err(), "the answer's end admitted an entry");
+        assert!(!turn.nested_here(), "the answer outlived its scope");
+        assert!(turn.admit_entry().is_err(), "the answer's end admitted an entry");
         drop(unit);
-        assert!(kernel.admit_entry().is_ok());
+        assert!(turn.admit_entry().is_ok());
     }
 
-    // Owner 2026-12-01: a session kernel's dispatch begun under a step that runs on the program's kernel is nested in it;
-    // its unit on the program's singleton is refused naming the edge, never stepped in place.
+    // S9 (owner 2026-12-02): a kernel is no unit of exclusion. A step in one turn leaves another turn's entry on the same
+    // kernel admitted, on this thread and on another.
     #[test]
-    fn a_thread_stepping_on_the_callees_kernel_is_refused_naming_the_edge() {
-        let kernel = keyed_rows();
-        let owner = kernel.viewer_owner("viewer").expect("a served program has session kernels");
-        let _program = stepping(&kernel);
-        let _on = kernel.act_as(owner);
-        let _session = stepping(&kernel);
-        match kernel.program_turn().unit_owner("Desk", Some(crate::process_result::RUNTIME_SINGLETON)) {
-            Err(KernelError::NestedCrossing(edge)) => {
-                assert_eq!(edge.trait_name, "Desk");
-                assert_eq!(edge.to, "program");
-                assert!(edge.from.starts_with("scheduler-"), "{edge}");
-            }
-            Err(other) => panic!("refused with another error: {other}"),
-            Ok(_) => panic!("a dispatch under a step on the program's kernel stepped the program's singleton in place"),
-        }
-    }
-
-    // S9 (owner 2026-12-02): a kernel is no unit of exclusion. A step on one thread leaves another thread's entry on the
-    // same kernel admitted.
-    #[test]
-    fn a_step_on_one_thread_leaves_another_threads_entry_on_the_kernel_admitted() {
+    fn a_step_in_one_turn_leaves_another_turns_entry_on_the_kernel_admitted() {
         let kernel = keyed_rows();
         let _on = kernel.act_as_site("Line", "k1");
-        let _unit = stepping(&kernel);
+        let stepper = kernel.program_turn();
+        let _unit = stepping(&stepper);
+        assert!(stepper.admit_entry().is_err(), "control: the stepping turn's own entry was admitted");
+        assert!(kernel.program_turn().admit_entry().is_ok(), "a step in one turn refused another turn's entry");
         let other = Arc::clone(&kernel);
         assert!(std::thread::spawn(move || {
             let _on = other.act_as_site("Line", "k1");
-            other.admit_entry().is_ok()
+            other.program_turn().admit_entry().is_ok()
         }).join().unwrap(), "a step on another thread refused an entry");
     }
 
@@ -4526,12 +4495,6 @@ mod store_ask_frame_tests {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// Whether this turn runs a mailbox message of its own process's place on this pool, a host's raw run not counted:
-    /// the part of [`Self::inside_unit`] no unit this turn entered shows.
-    pub(crate) fn runs_a_message_here(&self) -> bool {
-        current_turn().is_some_and(|turn| turn.pool == Arc::as_ptr(self.owner_pool()) as usize && turn.to == self.owner_index()) && !HostRunMessage::running()
-    }
-
     /// The scheduler place of the process this turn acts as; `None` for the program's, or for none.
     pub(crate) fn owner_index(&self) -> Option<usize> {
         match self.acting()? {
@@ -4580,13 +4543,6 @@ impl RuntimeKernel {
             ProcessId::Program => None,
             process => pool.place_of(&process),
         }
-    }
-
-    /// What keys the program's own frames and scratch, then each scheduler place's.
-    pub(crate) fn place_scratch_ids(&self) -> Vec<u64> {
-        let mut ids = vec![self.id];
-        ids.extend(self.owners.place_ids.iter().copied());
-        ids
     }
 
     /// Act as `process` on this kernel until the guard drops.

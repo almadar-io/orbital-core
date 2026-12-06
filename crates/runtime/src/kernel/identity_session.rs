@@ -320,12 +320,6 @@ impl RuntimeKernel {
         self.program().schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
     }
 
-    /// The identity of the run this thread drives, while it drives one.
-    #[cfg(test)]
-    pub(crate) fn run_identity(&self) -> Option<Arc<RunIdentity>> {
-        self.step.unit.innermost().and_then(|context| context.identity().cloned())
-    }
-
     /// The row of a `[runtime]` identity: its declared defaults, `id` the subject, and each declared field a verified
     /// claim of the same name carries. It lives in the session's binding.
     fn runtime_identity_row(&self, decl: &IdentityDecl, subject: &str, verified: &Value) -> Value {
@@ -1165,7 +1159,7 @@ mod unbound_viewer_tests {
     fn stepping(kernel: &RuntimeKernel, session: &str) -> (bool, Value) {
         let turn = kernel.host_turn(Some(session));
         let run = turn.starting_identity(Some(&Arc::from(session)));
-        let _entered = kernel.enter_run_identity(run.clone());
+        let _entered = turn.enter_run_identity(run.clone());
         (run.unbound(), turn.session_viewer().expect("a user"))
     }
 
@@ -1179,7 +1173,7 @@ mod unbound_viewer_tests {
         assert_eq!(user.get("roster"), Some(&Value::Bool(true)), "the user read is the roster-stamped copy: {user:?}");
         let rebuilt = with_roster(user.clone(), true);
         assert_eq!(rebuilt.get("id"), Some(&Value::string("anonymous")));
-        assert!(kernel.run_identity().is_none(), "no run steps on this thread once the run's guard dropped");
+        assert!(kernel.host_turn(Some("s1")).run_identity().is_none(), "a turn born after the run's guard dropped steps no run identity");
     }
 
     #[test]

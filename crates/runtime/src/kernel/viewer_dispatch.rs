@@ -9,7 +9,6 @@ use super::RuntimeKernel;
 use crate::resumable::{DispatchError, DispatchOutcomes, Progress};
 use std::sync::Arc;
 
-pub use super::viewer_scope::RunEntry;
 pub(crate) use super::viewer_scope::RunContext;
 
 /// Enters a host's per-thread state for one turn of a dispatch; what it returns is held for the turn and dropped after.
@@ -98,32 +97,16 @@ impl ViewerDispatch {
 }
 
 /// Who a viewer's dispatch runs as on whichever thread runs its turn: the context the thread that began it stepped in
-/// (its session, asker, detachment and who it stepped as), and the host's per-thread state.
+/// (its session, asker, detachment and who it stepped as).
 #[derive(Clone)]
 pub struct ViewerThread {
     pub(crate) context: Arc<RunContext>,
-    pub(crate) host: Option<ThreadEntry>,
 }
 
 impl ViewerThread {
     /// What `turn` steps in now, as a turn of a dispatch it began enters it.
     pub(crate) fn of_turn(turn: &super::Turn<'_>) -> Self {
-        ViewerThread { context: Arc::new(turn.thread_context().viewer_entry(turn.thread_detached())), host: None }
-    }
-}
-
-/// The scopes one turn of a viewer's dispatch holds on its thread; each puts back what the thread had when it drops.
-pub(crate) struct ViewerThreadGuard {
-    _host: Option<Box<dyn std::any::Any>>,
-    _context: super::viewer_scope::FrameGuard,
-}
-
-impl RuntimeKernel {
-    /// Run this thread as `thread` until the guard drops.
-    pub(crate) fn enter_viewer_thread(&self, thread: &ViewerThread) -> ViewerThreadGuard {
-        let context = self.enter_viewer_context(&thread.context);
-        let host = thread.host.as_ref().map(|enter| enter());
-        ViewerThreadGuard { _host: host, _context: context }
+        ViewerThread { context: Arc::new(turn.thread_context().viewer_entry(turn.thread_detached())) }
     }
 }
 

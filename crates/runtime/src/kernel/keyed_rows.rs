@@ -652,7 +652,7 @@ mod session_end_tests {
     fn a_scratch_sessions_open_keyed_asks_go_with_its_guard() {
         let kernel = kernel();
         {
-            let scratch = kernel.enter_scratch_session(&kernel.thread_context());
+            let scratch = kernel.enter_scratch_session();
             defer_in_thread_session(&kernel.host_turn(scratch.scratch_id()), "k1");
             assert_eq!(kernel.pending_asks().len(), 1, "control: the scratch session deferred its ask");
         }
@@ -663,8 +663,9 @@ mod session_end_tests {
     fn a_program_row_whose_key_holds_the_separator_is_quiet_checked_as_itself() {
         let kernel = kernel();
         let row = format!("x{SESSION_SEPARATOR}ana");
-        kernel.program_turn().queue_quiet_checks(vec![(ProcessKey::Program, "Keyed".to_string(), row.clone())]);
-        assert_eq!(*kernel.scratch().settled_rows.read(), vec![("Keyed".to_string(), row)]);
+        let turn = kernel.program_turn();
+        turn.queue_quiet_checks(vec![(ProcessKey::Program, "Keyed".to_string(), row.clone())]);
+        assert_eq!(*turn.scratch().settled_rows.read(), vec![("Keyed".to_string(), row)]);
     }
 
     #[test]
@@ -699,7 +700,7 @@ mod session_end_tests {
         let kernel = kernel();
         let turn = kernel.host_turn(Some("ana"));
         turn.queue_quiet_checks(vec![(ProcessKey::from(&SessionKey::viewer("ana").unwrap()), "Keyed".to_string(), "x".to_string())]);
-        assert_eq!(*kernel.scratch().settled_rows.read(), vec![("Keyed".to_string(), "x".to_string())]);
+        assert_eq!(*turn.scratch().settled_rows.read(), vec![("Keyed".to_string(), "x".to_string())]);
     }
 
     #[test]
@@ -886,7 +887,7 @@ mod session_end_tests {
         assert!(!held_anywhere(&kernel, "Driver", "store-1"), "the frame's own instance outlived its exit");
         assert!(held_anywhere(&kernel, "Bystander", "store-1"), "an instance the frame's record does not hold went with it: a scan of the table");
         assert!(!kernel.records.holds(KeyRef::Frame("store-1")), "the frame's record outlived its exit");
-        assert_eq!(kernel.thread_session().as_deref(), Some("ana"));
+        assert_eq!(turn.thread_session().as_deref(), Some("ana"));
         assert_eq!(kernel.records.read(&SessionKey::Program, |record| record.removed_rows.len()).unwrap_or(0), 0, "the exit was told to the program session's client");
     }
 
@@ -940,8 +941,9 @@ mod session_end_tests {
         kernel.program_turn().end_store_frame("store-1");
         assert!(kernel.is_retired_store_ask("store-1"), "the frame ended with a deferred ask open and is not retired");
         assert!(held_anywhere(&kernel, "Driver", "store-1"), "an instance waiting on the host went with the exit");
-        kernel.program_turn().end_asks_of_row_key("Driver", "store-1", "k1");
-        assert!(kernel.program_turn().drop_settled_rows(&[], &VecDeque::new(), RUNTIME_SINGLETON).is_ok(), "the drop of the settled frame row failed");
+        let turn = kernel.program_turn();
+        turn.end_asks_of_row_key("Driver", "store-1", "k1");
+        assert!(turn.drop_settled_rows(&[], &VecDeque::new(), RUNTIME_SINGLETON).is_ok(), "the drop of the settled frame row failed");
         assert!(!held_anywhere(&kernel, "Driver", "store-1"));
         assert_eq!(kernel.records.frame_counts(), (0, 0), "the frame's record outlived its last ask");
         assert!(kernel.pending_asks().is_empty());

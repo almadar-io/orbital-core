@@ -87,8 +87,8 @@ fn held_id(kernel: &RuntimeKernel, session: Option<&str>) -> String {
 fn a_session_instance_key_holds_no_session_separator() {
     let kernel = kernel_with_program();
     {
-        let _ana = kernel.enter_session("ana");
-        kernel.host_turn(Some("ana")).create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
+        let ana = kernel.host_turn(Some("ana"));
+        ana.create_instance("NoteView", RUNTIME_SINGLETON, 0).expect("the instance is made");
         let id = held_id(&kernel, Some("ana"));
         assert!(!id.contains(SESSION_SEPARATOR), "the session is part of the instance's key: {id:?}");
         assert_eq!(id, RUNTIME_SINGLETON);

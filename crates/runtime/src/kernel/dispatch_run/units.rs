@@ -435,14 +435,7 @@ impl crate::kernel::Turn<'_> {
             None => delivery_record_value(&event_name, &payload, &BusEventSource::default()),
         });
         let stage = if released.is_empty() {
-            Stage::Scopes {
-                idx: 0,
-                own: Vec::new(),
-                fanned: Vec::new(),
-                drops: VecDeque::new(),
-                directives: Vec::new(),
-                made: None,
-            }
+            Stage::MakeRows
         } else {
             Stage::Released(Cascade::new(released.into()))
         };
@@ -491,149 +484,144 @@ impl crate::kernel::Turn<'_> {
             tick,
             ..
         } = seed;
-        match stage {
-            Stage::Released(cascade) => {
-                if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
-                    *stage = Stage::Scopes {
-                        idx: 0,
-                        own: Vec::new(),
-                        fanned: Vec::new(),
-                        drops: VecDeque::new(),
-                        directives: Vec::new(),
-                        made: None,
-                    };
+        loop {
+            break match stage {
+                Stage::Released(cascade) => {
+                    if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
+                        *stage = Stage::MakeRows;
+                    }
+                    Ok(Flow::More)
                 }
-                Ok(Flow::More)
-            }
-            Stage::Made { cascade, owed } => {
-                let more = self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope);
-                owed.extend(cascade.drops.drain(..));
-                if !more? {
-                    *stage = Stage::Scopes {
-                        idx: 0,
-                        own: Vec::new(),
-                        fanned: Vec::new(),
-                        drops: VecDeque::new(),
-                        directives: Vec::new(),
-                        made: Some(std::mem::take(owed)),
-                    };
-                }
-                Ok(Flow::More)
-            }
-            Stage::Scopes { idx, own, fanned, drops, directives, made } => {
-                if let Some(drop) = drops.front() {
-                    self.run_row_drop(&[own.as_slice(), fanned.as_slice()], &VecDeque::new(), drop)?;
-                    drops.pop_front();
-                    return Ok(Flow::More);
-                }
-                // A seed addressed to a keyed row its scope holds no instance of yet makes the row first, as a delivery
-                // does: its id is the key, and its ROW_INIT steps before the seed (EXEC-STEP-1a).
-                if made.is_none() && tick.is_none() && event_name.as_str() != keyed_rows::ROW_INIT_EVENT {
+                // A seed addressed to a keyed row its scope holds no instance of yet makes the row first, as a delivery does:
+                // its id is the key, and its ROW_INIT steps before the seed (EXEC-STEP-1a).
+                Stage::MakeRows => {
                     let mut inits = VecDeque::new();
-                    for scope in seed_scopes.iter() {
-                        if self.is_keyed_row(scope, eid) && self.keyed_instance_missing(scope, eid) {
-                            self.create_keyed_row(scope, eid)?;
-                            inits.push_back(RuntimeKernel::row_init(scope, eid.to_string()));
+                    if tick.is_none() && event_name.as_str() != keyed_rows::ROW_INIT_EVENT {
+                        for scope in seed_scopes.iter() {
+                            if self.is_keyed_row(scope, eid) && self.keyed_instance_missing(scope, eid) {
+                                self.create_keyed_row(scope, eid)?;
+                                inits.push_back(RuntimeKernel::row_init(scope, eid.to_string()));
+                            }
                         }
                     }
-                    *made = Some(VecDeque::new());
-                    if !inits.is_empty() {
-                        *stage = Stage::Made { cascade: Cascade::new(inits), owed: VecDeque::new() };
+                    if inits.is_empty() {
+                        *stage = Stage::scopes(None);
+                        continue;
+                    }
+                    *stage = Stage::Made(Box::new(super::MadeStage { cascade: Cascade::new(inits), owed: VecDeque::new() }));
+                    Ok(Flow::More)
+                }
+                Stage::Made(made) => {
+                    let super::MadeStage { cascade, owed } = &mut **made;
+                    let more = self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope);
+                    owed.extend(cascade.drops.drain(..));
+                    if !more? {
+                        let owed = std::mem::take(owed);
+                        *stage = Stage::scopes((!owed.is_empty()).then(|| Box::new(owed)));
+                    }
+                    Ok(Flow::More)
+                }
+                Stage::Scopes { idx, own, fanned, drops, directives, owed } => {
+                    if let Some(drop) = drops.front() {
+                        self.run_row_drop(&[own.as_slice(), fanned.as_slice()], &VecDeque::new(), drop)?;
+                        drops.pop_front();
                         return Ok(Flow::More);
                     }
-                }
-                let Some(scope) = seed_scopes.get(*idx) else {
-                    let queue: VecDeque<CascadeItem> = std::mem::take(own)
-                        .into_iter()
-                        .chain(std::mem::take(fanned))
-                        .collect();
-                    let mut queue = queue;
-                    self.reorder_queue(&mut queue, std::mem::take(directives));
-                    let mut main = Cascade::new(queue);
-                    main.drops.extend(made.take().unwrap_or_default());
-                    *stage = Stage::Main(main);
-                    return Ok(Flow::More);
-                };
-                let from = self.current_state_name(scope, Some(eid));
-                let frame = self.step_frame(scope, eid);
-                if self.step_io().suspended() {
-                    return Err(Fault::Suspended);
-                }
-                let visit = visited.visit(scope, event_name, &from, payload, &VisitFrame::of(&frame));
-                let remembered = keyed_rows::memory_scope(scope, eid, self.is_keyed_row(scope, eid));
-                let view = memory.view(&remembered, seed_delivery);
-                self.note_step(scope, memory.delivered(), own.iter().chain(fanned.iter()));
-                let ran = match tick {
-                    Some(tick) => {
-                        self.process_tick_in_dispatch(scope, eid, &tick.state_entity, &tick.name)
+                    let Some(scope) = seed_scopes.get(*idx) else {
+                        let queue: VecDeque<CascadeItem> = std::mem::take(own)
+                            .into_iter()
+                            .chain(std::mem::take(fanned))
+                            .collect();
+                        let mut queue = queue;
+                        self.reorder_queue(&mut queue, std::mem::take(directives));
+                        let mut main = Cascade::new(queue);
+                        if let Some(owed) = owed.take() {
+                            main.drops.extend(*owed);
+                        }
+                        *stage = Stage::Main(main);
+                        return Ok(Flow::More);
+                    };
+                    let from = self.current_state_name(scope, Some(eid));
+                    let frame = self.step_frame(scope, eid);
+                    if self.step_io().suspended() {
+                        return Err(Fault::Suspended);
                     }
-                    None => self.process_event_in_dispatch(
+                    let visit = visited.visit(scope, event_name, &from, payload, &VisitFrame::of(&frame));
+                    let remembered = keyed_rows::memory_scope(scope, eid, self.is_keyed_row(scope, eid));
+                    let view = memory.view(&remembered, seed_delivery);
+                    self.note_step(scope, memory.delivered(), own.iter().chain(fanned.iter()));
+                    let ran = match tick {
+                        Some(tick) => {
+                            self.process_tick_in_dispatch(scope, eid, &tick.state_entity, &tick.name)
+                        }
+                        None => self.process_event_in_dispatch(
+                            scope,
+                            Some(eid),
+                            event_name,
+                            Arc::clone(payload),
+                            Some(&view),
+                            false,
+                        ),
+                    };
+                    let result = match ran {
+                        Ok(r) => Some(r),
+                        Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
+                        Err(fault) => return Err(fault),
+                    };
+                    if let Some(refusal) = self.emit_rejection(scope, result.as_ref()) {
+                        self.refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
+                        return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
+                    }
+                    visited.record(visit);
+                    if result.is_some() && !*isolated {
+                        fanned.extend(self.release_mount_after(scope, eid, event_name));
+                    }
+                    if result.as_ref().is_some_and(|r| r.executed && r.previous_state != r.new_state) && !*isolated {
+                        fanned.extend(self.release_postponed(scope, eid));
+                    }
+                    let followups = self.step_followups(
                         scope,
-                        Some(eid),
                         event_name,
-                        Arc::clone(payload),
-                        Some(&view),
-                        false,
-                    ),
-                };
-                let result = match ran {
-                    Ok(r) => Some(r),
-                    Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
-                    Err(fault) => return Err(fault),
-                };
-                if let Some(refusal) = self.emit_rejection(scope, result.as_ref()) {
-                    self.refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
-                    return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
+                        payload,
+                        result.as_ref(),
+                        seed_scopes,
+                        tick.is_none(),
+                    );
+                    let directed = self.take_queue_directives();
+                    if *isolated {
+                        self.scratch().isolated_directives.write().extend(directed);
+                    } else {
+                        own.extend(followups.own);
+                        fanned.extend(followups.fanned);
+                        directives.extend(directed);
+                    }
+                    let mut result = result;
+                    if let Some(result) = result.as_mut() {
+                        result.consumed_emits = followups.consumed_emits;
+                    }
+                    if let (Some(result), None) = (&result, tick.as_ref()) {
+                        memory.record_delivery(&remembered, seed_delivery, view);
+                        if result.executed {
+                            memory.record_transition(&remembered, &result.previous_state, &result.new_state);
+                        }
+                    }
+                    if let Some(result) = result {
+                        outcomes.push((scope.clone(), result.released()));
+                    }
+                    let quiet = (tick.is_none() && !*isolated && self.is_keyed_row(scope, eid)).then_some((scope.as_str(), eid.as_str()));
+                    *drops = if *isolated { VecDeque::new() } else { self.row_drops_after(quiet, eid) };
+                    *idx += 1;
+                    Ok(Flow::More)
                 }
-                visited.record(visit);
-                if result.is_some() && !*isolated {
-                    fanned.extend(self.release_mount_after(scope, eid, event_name));
-                }
-                if result.as_ref().is_some_and(|r| r.executed && r.previous_state != r.new_state) && !*isolated {
-                    fanned.extend(self.release_postponed(scope, eid));
-                }
-                let followups = self.step_followups(
-                    scope,
-                    event_name,
-                    payload,
-                    result.as_ref(),
-                    seed_scopes,
-                    tick.is_none(),
-                );
-                let directed = self.take_queue_directives();
-                if *isolated {
-                    self.scratch().isolated_directives.write().extend(directed);
-                } else {
-                    own.extend(followups.own);
-                    fanned.extend(followups.fanned);
-                    directives.extend(directed);
-                }
-                let mut result = result;
-                if let Some(result) = result.as_mut() {
-                    result.consumed_emits = followups.consumed_emits;
-                }
-                if let (Some(result), None) = (&result, tick.as_ref()) {
-                    memory.record_delivery(&remembered, seed_delivery, view);
-                    if result.executed {
-                        memory.record_transition(&remembered, &result.previous_state, &result.new_state);
+                Stage::Main(cascade) => {
+                    if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
+                        Ok(Flow::More)
+                    } else {
+                        Ok(Flow::Done)
                     }
                 }
-                if let Some(result) = result {
-                    outcomes.push((scope.clone(), result.released()));
-                }
-                let quiet = (tick.is_none() && !*isolated && self.is_keyed_row(scope, eid)).then_some((scope.as_str(), eid.as_str()));
-                *drops = if *isolated { VecDeque::new() } else { self.row_drops_after(quiet, eid) };
-                *idx += 1;
-                Ok(Flow::More)
-            }
-            Stage::Main(cascade) => {
-                if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
-                    Ok(Flow::More)
-                } else {
-                    Ok(Flow::Done)
-                }
-            }
-            Stage::Called(called) => self.step_called(called),
+                Stage::Called(called) => self.step_called(called),
+            };
         }
     }
 

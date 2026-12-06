@@ -1166,39 +1166,33 @@ mod tests {
         RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default())
     }
 
-    /// An owner apart from the others on one kernel: entering it again resumes the same scratch.
-    struct Owner(crate::kernel::owners::Apart);
+    /// An owner apart from the others on one kernel: each of its turns steps in its one session and scratch.
+    struct Owner(Arc<crate::kernel::run_scratch::RunScratch>, Arc<str>);
 
     impl Owner {
         fn new(label: &'static str) -> Self {
-            Self(crate::kernel::owners::Apart::new(label))
+            Self(Arc::default(), Arc::from(label))
         }
 
-        fn act(&self, kernel: &RuntimeKernel) -> crate::kernel::run_scratch::Acting {
-            self.0.act(kernel)
+        fn turn<'k>(&self, kernel: &'k RuntimeKernel) -> crate::kernel::Turn<'k> {
+            let context = Arc::new(crate::kernel::viewer_scope::RunContext::with_scratch(Arc::clone(&self.0)));
+            kernel.turn(context.stepping_as(Some(Arc::clone(&self.1)), None, false))
         }
 
         fn settle_mem(&self, kernel: &RuntimeKernel, committed: bool) {
-            let _acting = self.act(kernel);
-            kernel.program_turn().settle_mem(committed);
+            self.turn(kernel).settle_mem(committed);
         }
 
         fn staged_mem<R>(&self, kernel: &RuntimeKernel, f: impl FnOnce(&mut MemTable) -> R) -> R {
-            let _acting = self.act(kernel);
-            kernel.program_turn().with_staged_mem(f)
+            self.turn(kernel).with_staged_mem(f)
         }
     }
 
     fn arena_made_in_a_step(kernel: &RuntimeKernel, owner: &Owner) -> i64 {
-        let _acting = owner.act(kernel);
-        arena_made_in_a_step_of(kernel, None)
+        arena_made_in_a_step_of(&owner.turn(kernel))
     }
 
-    fn arena_made_in_a_step_of(kernel: &RuntimeKernel, session: Option<&str>) -> i64 {
-        let turn = match session {
-            Some(session) => kernel.host_turn(Some(session)),
-            None => kernel.program_turn(),
-        };
+    fn arena_made_in_a_step_of(turn: &crate::kernel::Turn<'_>) -> i64 {
         turn.with_staged_mem(|table| handle(table.arena_new(ArenaKind::Bump, 64, None).unwrap().get("arena"), ARENA).unwrap())
     }
 
@@ -1256,14 +1250,11 @@ mod tests {
 
     fn adopted_survives(staged: bool) -> bool {
         let program = program();
-        let (a, b) = (Owner::new("a"), Owner::new("b"));
+        let a = Owner::new("a");
         if staged {
             arena_made_in_a_step(&program, &a);
         }
-        let adopted = {
-            let _b = b.act(&program);
-            program.adopt_shared_arena(Arc::new(SharedArena::new(64))).unwrap()
-        };
+        let adopted = program.adopt_shared_arena(Arc::new(SharedArena::new(64))).unwrap();
         let adopted = handle(Some(&adopted), ARENA).unwrap();
         a.settle_mem(&program, true);
         let held = program.mem.read();
@@ -1321,14 +1312,14 @@ mod tests {
 
     fn made_failed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
         let turn = kernel.host_turn(Some(session));
-        let made = arena_made_in_a_step_of(kernel, Some(session));
+        let made = arena_made_in_a_step_of(&turn);
         turn.settle_mem(false);
         made
     }
 
     fn replayed_in(kernel: &RuntimeKernel, session: &str) -> i64 {
         let turn = kernel.host_turn(Some(session));
-        let made = arena_made_in_a_step_of(kernel, Some(session));
+        let made = arena_made_in_a_step_of(&turn);
         turn.settle_mem(true);
         made
     }

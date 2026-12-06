@@ -40,6 +40,9 @@ pub(super) struct KernelState {
     /// The outcomes of the steps a `.lolo` kernel took with `kernel/step "self"` in the client dispatch it runs now: the
     /// client dispatch's own collector, which the message running the `.lolo` kernel's step reaches from its own scratch.
     pub(super) client_run: orbital_core_base::sync::Mutex<Option<Vec<(String, ProcessEventResult)>>>,
+    /// The scratch of every unit a turn of this kernel steps now, one entry per unit entered; the introspection counts
+    /// sum each scratch once.
+    live: orbital_core_base::sync::Mutex<Vec<Arc<super::run_scratch::RunScratch>>>,
 }
 
 impl std::fmt::Debug for KernelState {
@@ -74,7 +77,7 @@ impl KernelState {
         program: super::program_snapshot::ProgramSlot,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None) }
+        Self { io, program, guests, owner: std::sync::OnceLock::new(), client_run: orbital_core_base::sync::Mutex::new(None), live: orbital_core_base::sync::Mutex::new(Vec::new()) }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
@@ -88,6 +91,29 @@ impl KernelState {
 
     fn grants(&self) -> Arc<OsGrantTable> {
         Arc::clone(&self.program.read().os_grants)
+    }
+
+    fn enter_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        self.live.lock().push(Arc::clone(scratch));
+    }
+
+    fn leave_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        let mut live = self.live.lock();
+        if let Some(at) = live.iter().rposition(|held| Arc::ptr_eq(held, scratch)) {
+            live.swap_remove(at);
+        }
+    }
+
+    /// The scratch of every unit stepping now, each once.
+    fn live_scratches(&self) -> Vec<Arc<super::run_scratch::RunScratch>> {
+        let live = self.live.lock();
+        let mut alive: Vec<Arc<super::run_scratch::RunScratch>> = Vec::with_capacity(live.len());
+        for held in live.iter() {
+            if !alive.iter().any(|seen| Arc::ptr_eq(seen, held)) {
+                alive.push(Arc::clone(held));
+            }
+        }
+        alive
     }
 }
 
@@ -1031,6 +1057,16 @@ impl crate::kernel::Turn<'_> {
 }
 
 impl RuntimeKernel {
+    /// Note the scratch of a unit a turn enters, so the introspection counts see it while the unit steps.
+    pub(crate) fn enter_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        self.introspect.enter_scratch(scratch);
+    }
+
+    /// The unit [`Self::enter_scratch`] noted has ended.
+    pub(crate) fn leave_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
+        self.introspect.leave_scratch(scratch);
+    }
+
     /// `program/inputs { turns }`'s `tables`: `[{ table, entries }]`, how many entries each kernel table holds now. The
     /// owner kernels share these tables, so the program kernel's are the whole program's. One lock at a time.
     pub fn tables_fact(&self) -> Value {
@@ -1178,13 +1214,11 @@ impl RuntimeKernel {
         let (mut program_inbox, mut asker_inbox) = (0, 0);
         let (mut settled_rows, mut render_scopes, mut step_costs, mut dispatch_peaks) = (0, 0, 0, 0);
         let client_run = self.introspect.client_run.lock().as_ref().map_or(0, Vec::len);
-        for id in self.place_scratch_ids() {
-            for scratch in self.step.unit.scratches(id) {
-                program_inbox += scratch.program_inbox.read().len();
-                asker_inbox += scratch.asker_inbox.read().len();
-                render_scopes += scratch.render_scopes.read().len();
-                settled_rows += scratch.settled_rows.read().len();
-            }
+        for scratch in self.introspect.live_scratches() {
+            program_inbox += scratch.program_inbox.read().len();
+            asker_inbox += scratch.asker_inbox.read().len();
+            render_scopes += scratch.render_scopes.read().len();
+            settled_rows += scratch.settled_rows.read().len();
         }
         step_costs += self.step_costs.lock().len();
         dispatch_peaks += self.dispatch_peaks_count();

@@ -73,8 +73,9 @@ pub(crate) struct PortShared {
     pub(super) store_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Where a sealed operator's fresh entropy comes from; never journaled.
     pub(super) entropy: Arc<dyn Fn() -> Result<[u8; 32], String> + Send + Sync>,
-    /// Who the step in flight asks for, read when a keyed ask is handed to the host ([`Self::host_key`]).
-    pub(super) call_scope: Option<CallScope>,
+    /// Whether a keyed ask is scoped to its step's owner when handed to the host ([`Self::host_key`]); a port outside a
+    /// kernel hands the host the program's key as it stands.
+    pub(super) scoped_keys: bool,
     /// Answers the `os/` asks made with no journal in flight ([`DirectOs`]).
     pub(super) direct_os: Arc<RwLock<Option<Arc<dyn DirectOs>>>>,
     /// The answerer the driving host installed for its drive ([`Self::answer_now`]).
@@ -157,13 +158,6 @@ impl Drop for AnswerNow<'_> {
     }
 }
 
-/// The kernel's view of the step in flight a keyed ask belongs to: the session its context installed on this thread and
-/// the trait and frame the step runs on (EXEC-QUEUE-10).
-pub(crate) struct CallScope {
-    pub(crate) session: Arc<dyn Fn() -> Option<Arc<str>> + Send + Sync>,
-    pub(crate) scratches: crate::kernel::run_scratch::ScratchKey,
-}
-
 impl IoPort {
     pub(crate) fn new(
         source: Arc<dyn EntitySource>,
@@ -190,7 +184,7 @@ impl IoPort {
             index_paths: Arc::default(),
             store_seq: Arc::default(),
             entropy: Arc::new(fresh_entropy),
-            call_scope: None,
+            scoped_keys: false,
             direct_os: Arc::default(),
             now: Mutex::new(None),
         })
@@ -205,20 +199,21 @@ impl IoPort {
         Arc::get_mut(&mut self.shared).expect("a port is configured before any view of it is taken")
     }
 
-    /// This port seen from the step `step` names (`None`: from outside any step). A step's asks go through the view of it.
+    /// This port seen from the step `step` names (`None`: from outside any step). A step's asks go through the view of it;
+    /// they belong to the run its asker names, else to this view's run.
     pub(crate) fn view(&self, step: Option<StepHandle>) -> IoPort {
-        let run = step.as_ref().and_then(|step| self.run_of(step));
+        let run = step.as_ref().and_then(Self::run_of).or_else(|| self.run.clone());
         IoPort { shared: Arc::clone(&self.shared), step, run }
     }
 
-    /// The run a step's asks belong to: the run its asker names, else, on a kernel's port, the run this thread steps.
+    /// The run a step's asks belong to: the run its asker names.
     #[cfg_attr(not(feature = "std"), allow(unused_variables))]
-    fn run_of(&self, step: &StepHandle) -> Option<Arc<crate::kernel::run_scratch::RunScratch>> {
+    fn run_of(step: &StepHandle) -> Option<Arc<crate::kernel::run_scratch::RunScratch>> {
         #[cfg(feature = "std")]
         if let Some(context) = step.asker().context() {
             return Some(Arc::clone(context.run_scratch()));
         }
-        self.call_scope.as_ref().map(|scope| scope.scratches.current())
+        None
     }
 
     /// [`Self::view`] for a turn: the asks made outside a step, and the answerer, are the scratch of the run `run`.
@@ -251,8 +246,8 @@ impl IoPort {
     }
 
     /// Keyed asks name the kernel's step in flight to the host.
-    pub(crate) fn with_call_scope(mut self, scope: CallScope) -> Self {
-        self.configured().call_scope = Some(scope);
+    pub(crate) fn with_scoped_keys(mut self) -> Self {
+        self.configured().scoped_keys = true;
         self
     }
 
@@ -289,7 +284,7 @@ impl IoPort {
     /// The key a keyed ask of the step in flight carries to the host ([`host_call_key`]); a port outside a kernel hands
     /// the host the program's key as it stands.
     pub(crate) fn host_key(&self, key: &str) -> String {
-        if self.call_scope.is_none() {
+        if !self.scoped_keys {
             return key.to_string();
         }
         let (session, run) = self.step_context();
@@ -303,19 +298,7 @@ impl IoPort {
         host_call_key(session, &trait_name, &row, key)
     }
 
-    /// The owner the step in flight runs for, scoped as [`Self::host_key`] scopes its keys; `None` outside a step.
-    #[cfg(feature = "wire-drivers")]
-    pub(crate) fn step_owner(&self) -> Option<OwnerLabel> {
-        self.call_scope.as_ref()?;
-        let (session, run) = self.step_context();
-        let (trait_name, row) = self.step_site_of(run.as_deref());
-        if trait_name.is_empty() {
-            return None;
-        }
-        Some(OwnerLabel { session, trait_name, row })
-    }
-
-    /// [`Self::step_owner`] for a turn: the session and run it names, never the thread's.
+    /// The owner the step in flight runs for, in `session` and `run`, scoped as [`Self::host_key`] scopes its keys.
     #[cfg(feature = "wire-drivers")]
     pub(crate) fn step_owner_in(&self, session: Option<&str>, run: &crate::kernel::run_scratch::RunScratch) -> Option<OwnerLabel> {
         let (trait_name, row) = self.step_site_of(Some(run));

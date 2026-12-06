@@ -465,7 +465,7 @@ impl crate::kernel::Turn<'_> {
     pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
         self.bind_session_ends();
         let Some(client) = client else {
-            return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session(&self.thread_context())) } else { RequestSession::Program });
+            return Ok(if wire { RequestSession::Scratch(self.enter_scratch_session()) } else { RequestSession::Program });
         };
         if let Err(reserved) = SessionKey::viewer(client) {
             return Err(SessionEnded::reserved(&reserved));
@@ -630,10 +630,11 @@ mod tests {
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
         let on = kernel.act_as(owner);
         let parked = kernel.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn");
-        let stepping = kernel.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));
+        let turn = kernel.program_turn();
+        let stepping = turn.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));
         kernel.free_session("ana");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the end is queued behind the session's parked message");
-        assert!(kernel.program_turn().admit_request(Some("ana"), true, true).is_err(), "the mount ran past the queued end");
+        assert!(turn.admit_request(Some("ana"), true, true).is_err(), "the mount ran past the queued end");
         assert_eq!(kernel.queued_session_ends("ana"), vec![false], "the refused mount dropped or ran the queued end");
         drop(stepping);
         drop(parked);
@@ -681,7 +682,7 @@ mod tests {
     fn a_scratch_sessions_armed_deadline_goes_with_its_guard() {
         let kernel = program();
         {
-            let scratch = kernel.enter_scratch_session(&kernel.thread_context());
+            let scratch = kernel.enter_scratch_session();
             kernel.host_turn(scratch.scratch_id()).dispatch("Ask", None, "ASK", Value::Null).unwrap();
             assert_eq!(kernel.armed_rows(), 1, "the scratch session armed its row");
         }

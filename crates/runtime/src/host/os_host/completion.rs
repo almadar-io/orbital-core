@@ -2449,20 +2449,28 @@ mod tests {
         assert!(deferred.0.lock().is_empty());
     }
 
-    /// A sink whose completions report the event, the client they were delivered for and the session they ran in.
-    fn session_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<(String, Option<String>, Option<String>)>) {
+    /// A sink whose completions report the event and the client they were delivered for; [`ran_in`] names the session
+    /// they step in.
+    fn session_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, std::sync::mpsc::Receiver<(String, Option<String>)>) {
         use crate::config::KernelConfig;
         use orbital_core_base::effect_types::RuntimeEnvironment;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), KernelConfig::default());
         let answer: Arc<CompletionAnswerer> = Arc::new(|_| IoAnswer::Service(Err("no host".to_string())));
         let (told, ran) = std::sync::mpsc::channel();
         let told = Mutex::new(told);
-        let seen = Arc::downgrade(&kernel);
         let done: Arc<CompletionDone> = Arc::new(move |_, event, _, client_id, _| {
-            let session = seen.upgrade().and_then(|k| k.thread_session()).map(|s| s.to_string());
-            let _ = told.lock().send((event.to_string(), client_id.map(str::to_string), session));
+            let _ = told.lock().send((event.to_string(), client_id.map(str::to_string)));
         });
         (attach(KernelCompletionSink::new(kernel.clone(), answer, done)), kernel, ran)
+    }
+
+    /// The session the completion of `key` steps in: `dispatch_completion` enters its requester's context on a turn of
+    /// its own, so the requester the ask booked is the session the run reads (the done callback is given no turn).
+    fn ran_in(sink: &Arc<KernelCompletionSink>, kernel: &RuntimeKernel, key: &str, trait_name: &str) -> Option<String> {
+        let requester = sink.requesters.lock().get(key).map(|(requester, _, _)| Arc::clone(requester)).expect("the ask booked a requester");
+        let mut at = site(Some("DONE"), None);
+        at.trait_name = trait_name.to_string();
+        program_wide_requester(kernel, &at, requester).session().map(str::to_string)
     }
 
     fn substrate_ask(key: String, trait_name: &str) -> IoRequest {
@@ -2485,12 +2493,13 @@ mod tests {
         let (sink, kernel, ran) = session_sink();
         let key = crate::resumable::host_call_key(None, "Http", "", "send-1");
         {
-            let _session = kernel.enter_session("tab-1");
+            let _turn = kernel.host_turn(Some("tab-1"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Http")), IoAnswer::ServiceDeferred));
         }
+        let session = ran_in(&sink, &kernel, &key, "Http");
         settle_on_a_thread(&sink, key, "Http");
-        let (event, client, session) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
+        let (event, client) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(event, "DONE");
         assert_eq!(session, None, "the step that asked ran in the program session");
         assert_eq!(client.as_deref(), Some("tab-1"), "the result is still delivered for the client");
@@ -2501,12 +2510,13 @@ mod tests {
         let (sink, kernel, ran) = session_sink();
         let key = crate::resumable::host_call_key(Some("tab-1"), "Panel", "", "load-1");
         {
-            let _session = kernel.enter_session("tab-1");
+            let _turn = kernel.host_turn(Some("tab-1"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Panel")), IoAnswer::ServiceDeferred));
         }
+        let session = ran_in(&sink, &kernel, &key, "Panel");
         settle_on_a_thread(&sink, key, "Panel");
-        let (_, client, session) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
+        let (_, client) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!((client.as_deref(), session.as_deref()), (Some("tab-1"), Some("tab-1")));
     }
 
@@ -2514,43 +2524,45 @@ mod tests {
     fn edge_a_key_the_kernel_did_not_scope_keeps_the_dispatchs_session() {
         let (sink, kernel, ran) = session_sink();
         {
-            let _session = kernel.enter_session("tab-1");
+            let _turn = kernel.host_turn(Some("tab-1"));
             let scope = sink.begin_dispatch_as(Some("tab-1"), None, Some(Arc::from("tab-1")));
             assert!(matches!(scope.answer(&deferred, &substrate_ask("host-made".to_string(), "Panel")), IoAnswer::ServiceDeferred));
         }
+        let session = ran_in(&sink, &kernel, "host-made", "Panel");
         settle_on_a_thread(&sink, "host-made".to_string(), "Panel");
-        let (_, _, session) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
+        ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
         assert_eq!(session.as_deref(), Some("tab-1"));
     }
 
     /// A keyed ask made in a scratch session, the completion settled while `keep` holds the guard or after it dropped.
-    fn settle_scratch_ask(keep: bool) -> (Option<(String, Option<String>, Option<String>)>, String) {
+    fn settle_scratch_ask(keep: bool) -> (Option<(String, Option<String>)>, Option<String>, String) {
         let (sink, kernel, ran) = session_sink();
-        let guard = kernel.enter_scratch_session(&kernel.thread_context());
-        let scratch = kernel.thread_session().expect("a scratch session is entered").to_string();
+        let guard = kernel.enter_scratch_session();
+        let scratch = guard.scratch_id().expect("a scratch session is entered").to_string();
         let key = crate::resumable::host_call_key(Some(&scratch), "Panel", "", "load-1");
         {
             let scope = sink.begin_dispatch_for(None);
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Panel")), IoAnswer::ServiceDeferred));
         }
+        let session = ran_in(&sink, &kernel, &key, "Panel");
         let held = keep.then_some(guard);
         settle_on_a_thread(&sink, key, "Panel");
         let dispatched = ran.recv_timeout(std::time::Duration::from_millis(500)).ok();
         drop(held);
-        (dispatched, scratch)
+        (dispatched, session, scratch)
     }
 
     // EXEC-DIST-9: a scratch session ends when its guard drops; a completion that arrives after is dropped.
     #[test]
     fn a_completion_after_its_scratch_sessions_guard_dropped_dispatches_nothing() {
-        let (dispatched, scratch) = settle_scratch_ask(false);
+        let (dispatched, _, scratch) = settle_scratch_ask(false);
         assert_eq!(dispatched, None, "the completion stepped into the dropped scratch session {scratch}");
     }
 
     #[test]
     fn control_a_completion_while_its_scratch_session_is_held_runs_in_it() {
-        let (dispatched, scratch) = settle_scratch_ask(true);
-        let (_, _, session) = dispatched.expect("dispatched");
+        let (dispatched, session, scratch) = settle_scratch_ask(true);
+        dispatched.expect("dispatched");
         assert_eq!(session.as_deref(), Some(scratch.as_str()));
     }
 
@@ -3164,7 +3176,9 @@ mod tests {
     fn a_program_steps_ask_completes_as_a_program_step_and_its_write_is_the_programs() {
         let (sink, _kernel, cache, ran) = writing_completion_sink();
         {
-            let _step = _kernel.enter_program_step(true);
+            let turn = _kernel.program_turn();
+            let parked = [crate::resumable::PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: defers("k1") }];
+            let _held = turn.hold_ask_context(&turn.thread_context(), true, false, &parked);
             let scope = sink.begin_dispatch();
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         }
@@ -3178,7 +3192,7 @@ mod tests {
     fn control_an_anonymous_viewers_ask_completes_as_that_viewer_and_its_write_is_refused() {
         let (sink, kernel, cache, ran) = writing_completion_sink();
         {
-            let _session = kernel.enter_session("tab-1");
+            let _turn = kernel.host_turn(Some("tab-1"));
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         }

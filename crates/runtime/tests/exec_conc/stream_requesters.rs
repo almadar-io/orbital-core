@@ -131,8 +131,7 @@ fn book_stream(served: &Served, session: Option<&str>, key: &str, source: Source
         entity_id: RUNTIME_SINGLETON.to_string(),
         emit: CallRoutes { on_message: Some("ITEM".to_string()), ..CallRoutes::default() },
     };
-    let _viewer = session.map(|session| served.kernel.enter_session(session));
-    let scope = served.sink.begin_dispatch_for(session);
+    let scope = served.sink.begin_dispatch_as(session, None, session.map(Arc::from));
     let completions = Arc::clone(&served.handles.completions);
     let source = Mutex::new(Some(source));
     let inner = |request: &IoRequest| match request {

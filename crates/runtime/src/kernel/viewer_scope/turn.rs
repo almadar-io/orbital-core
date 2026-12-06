@@ -3,9 +3,8 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::{Carried, FrameGuard, RunContext, RunEntry, SessionEntry, UnitGuard};
-use crate::kernel::viewer_dispatch::{ViewerThread, ViewerThreadGuard};
-use crate::kernel::owners::DetachedScope;
+use super::{Carried, RunContext};
+use crate::kernel::viewer_dispatch::ViewerThread;
 use crate::kernel::resumable::StepHandle;
 use crate::kernel::run_scratch::RunScratch;
 use crate::kernel::{identity_session::RunIdentity, IoPort, RuntimeKernel};
@@ -38,9 +37,6 @@ pub struct Turn<'k> {
     units_entered: Cell<usize>,
     /// The turn runs its own process's work in place ([`Turn::run_own`]): an entry it starts is admitted.
     own_run: Cell<bool>,
-    /// Migration only (P-058 step 11): this turn's first context on the thread's frames, for code not yet stepping by its
-    /// turn.
-    _root: Option<ThreadEntry>,
 }
 
 impl std::ops::Deref for Turn<'_> {
@@ -56,18 +52,6 @@ impl std::ops::Deref for Turn<'_> {
 pub struct TurnFrame<'t> {
     frames: &'t RefCell<Nested>,
     depth: usize,
-    /// Migration only (P-058 step 11): the same context on the thread's frames, for code not yet stepping by its turn.
-    _thread: ThreadEntry,
-}
-
-/// Migration only: what the same entry holds on the thread's frames.
-#[allow(dead_code)]
-enum ThreadEntry {
-    Frame(FrameGuard),
-    Run(RunEntry),
-    Detached(DetachedScope),
-    Session(SessionEntry),
-    Viewer(ViewerThreadGuard),
 }
 
 /// A unit entered on a turn until it drops.
@@ -75,11 +59,13 @@ pub(crate) struct TurnUnit<'t> {
     frames: &'t RefCell<Nested>,
     entered: &'t Cell<usize>,
     depth: usize,
-    _thread: UnitGuard<'t>,
+    kernel: &'t RuntimeKernel,
+    scratch: Arc<RunScratch>,
 }
 
 impl Drop for TurnUnit<'_> {
     fn drop(&mut self) {
+        self.kernel.leave_scratch(&self.scratch);
         self.entered.set(self.entered.get() - 1);
         self.frames.borrow_mut().truncate(self.depth);
     }
@@ -94,23 +80,21 @@ impl Drop for TurnFrame<'_> {
 impl RuntimeKernel {
     /// A turn stepping in `context`, detached as the context carries it.
     pub(crate) fn turn(&self, context: Arc<RunContext>) -> Turn<'_> {
-        let root = ThreadEntry::Frame(self.enter_viewer_context(&context));
         let detached = context.is_detached();
-        Turn::born(self, Frame { context, tick: false, detached }, Some(root))
+        Turn::born(self, Frame { context, tick: false, detached })
     }
 
     /// The turn of a viewer's dispatch run as `thread`.
     pub(crate) fn viewer_turn(&self, thread: &ViewerThread) -> Turn<'_> {
-        let root = ThreadEntry::Viewer(self.enter_viewer_thread(thread));
         let context = Arc::clone(&thread.context);
         let detached = context.is_detached();
-        Turn::born(self, Frame { context, tick: false, detached }, Some(root))
+        Turn::born(self, Frame { context, tick: false, detached })
     }
 
     /// The turn of `process`'s mailbox message: it names its process by value and enters nothing on the thread.
     pub(crate) fn message_turn(&self, process: ProcessId) -> Turn<'_> {
         let context = Arc::new(RunContext::with_scratch(Arc::default()));
-        let mut turn = Turn::born(self, Frame { context, tick: false, detached: false }, None);
+        let mut turn = Turn::born(self, Frame { context, tick: false, detached: false });
         turn.process = Some(process);
         turn
     }
@@ -125,12 +109,8 @@ impl RuntimeKernel {
         let Some(session) = session else {
             return self.program_turn();
         };
-        let root = ThreadEntry::Session(self.enter_session(session));
-        let context = match self.step.unit.innermost() {
-            Some(context) => context,
-            None => Arc::new(RunContext { session: self.step.unit.session(), ..RunContext::with_scratch(self.scratch()) }),
-        };
-        Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, Some(root))
+        let context = Arc::new(RunContext { session: Some(Arc::from(session)), ..RunContext::with_scratch(Arc::default()) });
+        Turn::born(self, Frame { context, tick: false, detached: false })
     }
 
     /// A host's turn in `session` for the dispatch its scope `host` serves: a run it starts carries that scope.
@@ -162,12 +142,11 @@ impl RuntimeKernel {
         self.program_turn().detached()
     }
 
-    /// A host's turn in the program session, whatever session its thread entered (P-058 step 11 port step 2b): a host
-    /// names the program session by value, as it names a tab's with [`Self::host_turn`].
+    /// A host's turn in the program session, with a fresh scratch (P-058 step 11 port step 2b): a host names the program
+    /// session by value, as it names a tab's with [`Self::host_turn`].
     pub fn program_turn(&self) -> Turn<'_> {
-        let root = ThreadEntry::Session(self.enter_program_session());
-        let context = self.thread_context();
-        Turn::born(self, Frame { context, tick: self.step_is_tick(), detached: self.thread_detached() }, Some(root))
+        let context = Arc::new(RunContext::with_scratch(Arc::default()));
+        Turn::born(self, Frame { context, tick: false, detached: false })
     }
 }
 
@@ -180,8 +159,8 @@ impl<'k> Turn<'k> {
         self
     }
 
-    fn born(kernel: &'k RuntimeKernel, first: Frame, root: Option<ThreadEntry>) -> Self {
-        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), own_run: Cell::new(false), _root: root }
+    fn born(kernel: &'k RuntimeKernel, first: Frame) -> Self {
+        Turn { kernel, first, frames: RefCell::new(Nested::new()), process: None, units_entered: Cell::new(0), own_run: Cell::new(false) }
     }
 
     /// The kernel this turn runs on.
@@ -192,22 +171,12 @@ impl<'k> Turn<'k> {
     /// This turn's work as it steps on `other`, a kernel of the same program: the same context, on that kernel.
     pub(crate) fn on<'o>(&self, other: &'o RuntimeKernel) -> Turn<'o> {
         let frame = self.innermost(Frame::clone);
-        if std::ptr::eq(other, self.kernel) {
-            return Turn::born(other, frame, None);
-        }
-        let root = ThreadEntry::Frame(other.push_context(Arc::clone(&frame.context), frame.tick, frame.detached));
-        Turn::born(other, frame, Some(root))
+        Turn::born(other, frame)
     }
 
     /// The process this turn acts as: the one whose message it runs, else the one its thread acts as.
     pub(crate) fn acting(&self) -> Option<ProcessId> {
         self.process.clone().or_else(|| self.kernel.acting())
-    }
-
-    /// Whether this turn is inside a unit it entered.
-    #[cfg(test)]
-    pub(crate) fn unit_entered(&self) -> bool {
-        self.units_entered.get() > 0
     }
 
     /// Admit a dispatch entry on this turn: the kernel's rule ([`RuntimeKernel::admit_entry`]), and always for the turn's
@@ -222,10 +191,20 @@ impl<'k> Turn<'k> {
         Ok(())
     }
 
-    /// Whether this turn runs a step on its kernel: a unit it entered, or one its thread is stepping (until S5 deletes the
-    /// thread's units).
+    /// Whether this turn runs a step on its kernel: a unit it entered itself.
     pub(crate) fn inside_unit(&self) -> bool {
-        self.units_entered.get() > 0 || self.kernel.inside_unit()
+        self.units_entered.get() > 0
+    }
+
+    /// Whether this turn entered a frame or a unit past its birth.
+    pub(in crate::kernel) fn entered_past_birth(&self) -> bool {
+        !self.frames.borrow().is_empty() || self.units_entered.get() > 0
+    }
+
+    /// Whether a dispatch this turn starts writes the scratch this turn steps in: a host's turn is born in the run it
+    /// starts; a mailbox message's turn starts each run apart, unless it entered a frame or unit of a run.
+    pub(in crate::kernel) fn starts_in_its_scratch(&self) -> bool {
+        self.process.is_none() || self.entered_past_birth()
     }
 
     /// Mark this turn as running its own process's work in place until the guard drops.
@@ -240,28 +219,37 @@ impl<'k> Turn<'k> {
 
     fn push(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> TurnFrame<'_> {
         let context = if !context.seam && self.on_seam() { Arc::new(RunContext { seam: true, ..context.copied() }) } else { context };
-        let thread = ThreadEntry::Frame(self.kernel.push_context(Arc::clone(&context), tick, detached));
-        self.push_entered(context, tick, detached, thread)
+        self.push_entered(context, tick, detached)
     }
 
-    /// Hold `context` as this turn's innermost, `thread` being the same entry on the thread's frames.
-    fn push_entered(&self, context: Arc<RunContext>, tick: bool, detached: bool, thread: ThreadEntry) -> TurnFrame<'_> {
+    /// Hold `context` as this turn's innermost.
+    fn push_entered(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> TurnFrame<'_> {
         let mut frames = self.frames.borrow_mut();
         let depth = frames.len();
         frames.push(Frame { context, tick, detached });
-        TurnFrame { frames: &self.frames, depth, _thread: thread }
+        TurnFrame { frames: &self.frames, depth }
     }
 
     /// Step a unit in `context` until the guard drops: it writes the scratch of the run it is inside and steps on the seam
     /// when that run does.
     pub(crate) fn enter_unit(&self, context: Arc<RunContext>) -> TurnUnit<'_> {
         let detached = self.thread_detached();
-        let thread = self.kernel.enter_unit(context);
+        let outer = self.scratch();
+        let seam = !context.seam && self.on_seam();
+        let inherits = !Arc::ptr_eq(&outer, &context.scratch);
+        let context = if seam || inherits { Arc::new(RunContext { seam: seam || context.seam, scratch: outer, ..context.copied() }) } else { context };
+        let scratch = Arc::clone(&context.scratch);
+        self.kernel.enter_scratch(&scratch);
         let mut frames = self.frames.borrow_mut();
         let depth = frames.len();
-        frames.push(Frame { context: Arc::clone(&thread.context), tick: false, detached });
+        frames.push(Frame { context, tick: false, detached });
         self.units_entered.set(self.units_entered.get() + 1);
-        TurnUnit { frames: &self.frames, entered: &self.units_entered, depth, _thread: thread }
+        TurnUnit { frames: &self.frames, entered: &self.units_entered, depth, kernel: self.kernel, scratch }
+    }
+
+    /// The context of a unit this turn is about to enter ([`RunContext::unit`]), holding the scratch of the run it steps in.
+    pub(crate) fn unit_context(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<RunIdentity>>, program_step: bool, seam: bool) -> RunContext {
+        RunContext { session, asker, identity, program_step, seam, ..RunContext::with_scratch(self.scratch()) }
     }
 
     /// The context this turn steps in now.
@@ -343,8 +331,7 @@ impl<'k> Turn<'k> {
     /// Step in `context` until the guard drops.
     pub(crate) fn enter_context(&self, context: &RunContext) -> TurnFrame<'_> {
         let detached = context.carried.get_or_init(|| Carried { detached: self.thread_detached() }).detached;
-        let thread = ThreadEntry::Run(self.kernel.enter_context(context));
-        self.push_entered(Arc::new(context.copied()), false, detached, thread)
+        self.push_entered(Arc::new(context.copied()), false, detached)
     }
 
     /// Step detached work until the guard drops: its deliveries to other owners are sent, not awaited.
@@ -405,25 +392,55 @@ mod tests {
         RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default())
     }
 
-    // P-058 step 11, one identity: a turn steps in the context it was given, whatever its thread entered after, and two
-    // turns on one thread keep their own.
+    // P-058 step 11, one identity: a turn steps in the context it was given, whatever another turn on its thread entered
+    // after, and two turns on one thread keep their own.
     #[test]
-    fn a_turn_reads_its_own_context_whatever_its_thread_entered() {
+    fn a_turn_reads_its_own_context_whatever_another_turn_entered() {
         let kernel = kernel();
         let (a, b) = (kernel.host_turn(Some("a")), kernel.host_turn(Some("b")));
-        let _host = kernel.enter_session("entered-on-the-thread");
-        assert_eq!(b.thread_session().as_deref(), Some("b"), "a turn read a session its thread entered after its birth");
+        let other = kernel.host_turn(Some("entered-by-another-turn"));
+        let _entered = other.enter_session("entered-deeper");
+        assert_eq!(b.thread_session().as_deref(), Some("b"), "a turn read a session another turn entered after its birth");
         assert_eq!(a.thread_session().as_deref(), Some("a"), "one turn read another's session");
     }
 
-    // P-058 step 11 port step 2b: a program turn steps in the program session even on a thread that entered a tab's.
+    // P-058 step 11 port step 2b: a program turn steps in the program session even beside a turn that entered a tab's.
     #[test]
-    fn a_program_turn_steps_in_the_program_session_whatever_its_thread_entered() {
+    fn a_program_turn_steps_in_the_program_session_whatever_another_turn_entered() {
         let kernel = kernel();
-        let _host = kernel.enter_session("entered-on-the-thread");
+        let tab = kernel.host_turn(Some("entered-by-another-turn"));
+        let _entered = tab.enter_session("entered-deeper");
         let program = kernel.program_turn();
-        assert!(program.thread_session().is_none(), "a program turn read the session its thread entered");
+        assert!(program.thread_session().is_none(), "a program turn read the session another turn entered");
+        assert!(!program.step_is_tick() && !program.thread_detached(), "a program turn is born with a fresh context");
         assert_eq!(kernel.host_turn(Some("b")).thread_session().as_deref(), Some("b"), "control: a tab's turn names its own");
+    }
+
+    // D1: a turn is inside a unit only when it entered one itself; a second turn on the thread is not, and it reads the unit's scratch
+    // only through the unit's own turn.
+    #[test]
+    fn a_turn_is_inside_a_unit_only_when_it_entered_one_itself() {
+        let kernel = kernel();
+        let (inside, beside) = (kernel.host_turn(None), kernel.host_turn(None));
+        assert!(!inside.inside_unit() && !inside.entered_past_birth());
+        let unit = inside.enter_unit(Arc::new(inside.unit_context(None, None, None, false, false)));
+        assert!(inside.inside_unit() && inside.entered_past_birth());
+        assert!(!beside.inside_unit() && beside.admit_entry().is_ok(), "a turn born on the thread of a running unit is not inside it");
+        assert!(inside.admit_entry().is_err(), "a turn inside a unit it entered admits no entry in place");
+        drop(unit);
+        assert!(!inside.inside_unit() && inside.admit_entry().is_ok());
+    }
+
+    // A unit entered on a turn writes the scratch of the run it is inside and steps on the seam when that run does.
+    #[test]
+    fn a_unit_entered_on_a_turn_inherits_its_scratch_and_seam() {
+        let kernel = kernel();
+        let turn = kernel.host_turn(Some("s"));
+        let outer = turn.scratch();
+        let _seam = turn.enter_store_seam();
+        let _unit = turn.enter_unit(Arc::new(super::super::RunContext::unit(None, None, None, false, false)));
+        assert!(Arc::ptr_eq(&turn.scratch(), &outer), "a unit wrote a scratch of its own");
+        assert!(turn.on_seam(), "a unit inside a seam run left the seam");
     }
 
     // A message's turn names its process and reads inside-a-unit from itself, not from its thread.
@@ -433,12 +450,12 @@ mod tests {
         let kernel = kernel();
         let turn = kernel.message_turn(ProcessId::Session("s".to_string()));
         assert_eq!(turn.acting(), Some(ProcessId::Session("s".to_string())));
-        assert!(!turn.unit_entered());
+        assert!(!turn.inside_unit());
         {
             let _unit = turn.enter_unit(Arc::new(super::super::RunContext::unit(None, None, None, false, false)));
-            assert!(turn.unit_entered());
+            assert!(turn.inside_unit());
         }
-        assert!(!turn.unit_entered());
+        assert!(!turn.inside_unit());
         assert!(kernel.host_turn(None).acting().is_none(), "control: a turn no message made reads its thread");
     }
 
