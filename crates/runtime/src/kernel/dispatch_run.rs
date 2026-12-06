@@ -274,6 +274,12 @@ impl DispatchRun {
         self.origin.seq
     }
 
+    /// The reference the run's own work is attributed to.
+    #[cfg(test)]
+    pub(crate) fn dispatch(&self) -> Option<viewer_scope::DispatchRef> {
+        self.context.dispatch()
+    }
+
     /// The trait the run's first seed steps, before any seed began.
     pub(crate) fn first_trait(&self) -> Option<&str> {
         self.plans.front().map(|plan| plan.trait_name.as_str())

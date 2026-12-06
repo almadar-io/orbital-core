@@ -99,6 +99,14 @@ impl RuntimeKernel {
         turn
     }
 
+    /// The turn of a message, started from the context it was born with: a dispatch it starts steps at that instant and in
+    /// that locale, in a scratch the message's own.
+    pub(crate) fn message_context_turn(&self, context: &Arc<RunContext>) -> Turn<'_> {
+        *context.scratch.dispatch_now.write() = Some(context.now);
+        *context.scratch.dispatch_locale.write() = context.locale.clone();
+        self.turn(Arc::clone(context))
+    }
+
     /// A turn stepping in a copy of `context`.
     pub(crate) fn turn_of(&self, context: &RunContext) -> Turn<'_> {
         self.turn(Arc::new(context.copied()))
@@ -249,7 +257,8 @@ impl<'k> Turn<'k> {
 
     /// The context of a unit this turn is about to enter ([`RunContext::unit`]), holding the scratch of the run it steps in.
     pub(crate) fn unit_context(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<RunIdentity>>, program_step: bool, seam: bool) -> RunContext {
-        RunContext { session, asker, identity, program_step, seam, ..RunContext::with_scratch(self.scratch()) }
+        let (now, locale) = self.stamp();
+        RunContext { session, asker, identity, program_step, seam, now, locale, route: self.thread_route(), dispatch: self.thread_dispatch(), ..RunContext::with_scratch(self.scratch()) }
     }
 
     /// The context this turn steps in now.
@@ -266,6 +275,16 @@ impl<'k> Turn<'k> {
     /// for; none on the store seam (EXEC-DIST-9).
     pub(crate) fn naming_session(&self) -> Option<Arc<str>> {
         self.innermost(|frame| frame.context.naming_session())
+    }
+
+    /// The page route the work this turn steps runs for, when a dispatch opened one.
+    pub(crate) fn thread_route(&self) -> Option<Arc<super::RouteFacts>> {
+        self.innermost(|frame| frame.context.route.clone())
+    }
+
+    /// The dispatch the work this turn steps belongs to.
+    pub(crate) fn thread_dispatch(&self) -> Option<super::DispatchRef> {
+        self.innermost(|frame| frame.context.dispatch)
     }
 
     /// The viewer the program-session step this turn runs works for, when one asked for it.
@@ -348,6 +367,11 @@ impl<'k> Turn<'k> {
     /// Step as the program (`true`) or not (`false`) until the guard drops.
     pub(crate) fn enter_program_step(&self, program_step: bool) -> TurnFrame<'_> {
         self.enter_changed(false, |context| context.program_step = program_step)
+    }
+
+    /// Step the work of the page route `route` opened until the guard drops.
+    pub(crate) fn enter_route(&self, route: Option<Arc<super::RouteFacts>>) -> TurnFrame<'_> {
+        self.enter_changed(false, |context| context.route = route)
     }
 
     /// Step as a tick's run until the guard drops.

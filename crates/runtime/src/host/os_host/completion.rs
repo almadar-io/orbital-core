@@ -1194,7 +1194,7 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
     }
 
     fn run_completion(&self, _kernel: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _postponed: bool) {
-        let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt } = completion;
+        let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt, .. } = completion;
         let _receipt = receipt;
         self.run_kind(&site, &key, kind);
     }
@@ -1310,11 +1310,16 @@ impl KernelCompletionSink {
                 None => return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: its owner kernel did not resolve"))),
             },
         };
+        let context = match &requester {
+            Some(requester) => Arc::clone(&requester.context),
+            None => Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(crate::resumable::call_key_session(key).flatten().map(Arc::from), kernel.clock_now())),
+        };
         let completion = crate::kernel::owners::OwnerCompletion {
             site: site.clone(),
             key: key.to_string(),
             kind,
             receipt: Some(crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket, taken))),
+            context,
         };
         let sent = match to {
             To::Owner(owner) => kernel.mail_completion(owner, completion),

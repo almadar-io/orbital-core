@@ -281,8 +281,25 @@ pub fn field_declarations_disagree(
     first: &crate::schema::types::FieldDefinition,
     second: &crate::schema::types::FieldDefinition,
 ) -> Option<(String, String)> {
+    if narrows_plain(first, second) || narrows_plain(second, first) {
+        return None;
+    }
     let (first, second) = (declared_shape_of(first), declared_shape_of(second));
     (first != second).then_some((first, second))
+}
+
+/// One side names a value domain or a money tag over the other side's plain type: the entity's own declaration is the
+/// one that stands, so the narrower one is enforced where it was declared and nothing is silently replaced.
+fn narrows_plain(narrow: &crate::schema::types::FieldDefinition, plain: &crate::schema::types::FieldDefinition) -> bool {
+    let name = |field: &crate::schema::types::FieldDefinition| match serde_json::to_value(&field.field_type) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    };
+    let (narrow_type, plain_type) = (name(narrow), name(plain));
+    let plain_is_bare = plain.values.is_none() && plain.items.is_none();
+    let domain_over_string = narrow.values.is_some() && matches!(narrow_type.as_str(), "enum" | "string") && plain_type == "string";
+    let money_over_number = narrow_type == "money" && plain_type == "number";
+    plain_is_bare && (domain_over_string || money_over_number)
 }
 
 fn declared_shape_of(field: &crate::schema::types::FieldDefinition) -> String {

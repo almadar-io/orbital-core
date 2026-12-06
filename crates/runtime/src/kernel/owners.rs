@@ -169,8 +169,9 @@ pub(crate) struct DueWaiter {
 pub(crate) enum OwnerMessage {
     /// A delivery along a crossing edge: a call nobody waits on. It carries what a call carries but the reply (P-058 W3).
     Deliver(Box<SentUnit>),
-    /// `due`: sent by a due tick's firing, which stays open until this firing on the receiver ends.
-    Tick { trait_name: String, tick: String, session: Option<Arc<str>>, rows: Vec<(String, String)>, due: bool },
+    /// `due`: sent by a due tick's firing, which stays open until this firing on the receiver ends. `context` is the sender's,
+    /// in the session that armed the rows (`None` for the program session).
+    Tick { trait_name: String, tick: String, rows: Vec<(String, String)>, due: bool, context: Arc<super::viewer_dispatch::RunContext> },
     /// A host's answer to a keyed ask one of this owner's rows made, run by the sink that booked the ask.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Completion(OwnerCompletion),
@@ -179,12 +180,12 @@ pub(crate) enum OwnerMessage {
     /// One tick a tick pass found due (P-058 L4): fired over its trait's rows in the program session, as a message of
     /// its own. The one door of every due tick: the timer's and a host's own pass alike; a pass that wants what the
     /// tick moved waits on `waiter`.
-    DueTick { trait_name: String, tick: String, waiter: Option<Box<DueWaiter>>, asked_by_host: Option<u64> },
+    DueTick { trait_name: String, tick: String, waiter: Option<Box<DueWaiter>>, asked_by_host: Option<u64>, context: Arc<super::viewer_dispatch::RunContext> },
     /// The rest of a cascade this owner's turn yielded (P5-1b): at the front of its mailbox, never refused by the bound.
     Continue(Box<YieldedTurn>),
     /// The end of a session this scheduler runs (EXEC-DIST-9): run in the owner's turn, never refused by the bound.
     /// `ended` is told once it has run, for a host's thread that waits on it (P-058 L8).
-    EndSession { session: String, ended: Option<super::call::Callee<()>> },
+    EndSession { session: String, ended: Option<super::call::Callee<()>>, context: Arc<super::viewer_dispatch::RunContext> },
     /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3), run as its session's message; its caller waits.
     Dispatch(Box<super::viewer_dispatch::ViewerMessage>),
     /// A store ask's driver pass, the first message of its frame (EXEC-STORE-4): every completion of the frame's asks
@@ -193,7 +194,7 @@ pub(crate) enum OwnerMessage {
     /// A host's raw run (a start, or the resume of a run parked without holding its process) waiting for its process to
     /// be free (EXEC-CONC-2): it runs as the process's message, and a run it starts takes its process's hold as a host's
     /// raw start does (P-058 W19b-3, one queue).
-    HostRun(Box<dyn FnOnce() + Send>),
+    HostRun { work: Box<dyn FnOnce() + Send>, context: Arc<super::viewer_dispatch::RunContext> },
 }
 
 /// One delivery an owner sent another along a crossing edge (EXEC-CONC-11): the popped delivery, and what its sender steps
@@ -645,7 +646,7 @@ impl OwnerMessage {
                 },
             },
             OwnerMessage::Pass(pass) => keyed("pass", pass.call.key()),
-            OwnerMessage::HostRun(_) => super::process::RecordedEntry::of(id.spelled(), "host-run"),
+            OwnerMessage::HostRun { .. } => super::process::RecordedEntry::of(id.spelled(), "host-run"),
         }
     }
 
@@ -656,12 +657,12 @@ impl OwnerMessage {
     /// is sent.
     fn session(&self) -> Option<&str> {
         match self {
-            OwnerMessage::Tick { session, .. } => session.as_deref(),
+            OwnerMessage::Tick { context, .. } => context.session(),
             OwnerMessage::Call(unit, _) => unit.session(),
             OwnerMessage::Deliver(sent) => sent.context.session(),
             OwnerMessage::Continue(turn) if !turn.completion => turn.continuation.run.session(),
             OwnerMessage::Dispatch(message) => message.thread.context.session(),
-            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun(_) => None,
+            OwnerMessage::Continue(_) | OwnerMessage::Completion(_) | OwnerMessage::EndSession { .. } | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } => None,
         }
     }
 }
@@ -690,6 +691,8 @@ pub struct OwnerCompletion {
     pub kind: CompletionKind,
     /// What the sender holds until the completion has run or is dropped unrun.
     pub receipt: Option<Receipt>,
+    /// What the answered ask's step stepped in, held for it when the wait began.
+    pub(crate) context: Arc<super::viewer_dispatch::RunContext>,
 }
 
 /// A value held by a mailed completion and dropped with it.
@@ -1313,8 +1316,10 @@ impl OwnerPool {
         match message {
             OwnerMessage::Pass(_) => ProcessId::Program,
             OwnerMessage::EndSession { session, .. } => ProcessId::Session(session.clone()),
-            OwnerMessage::Tick { session: Some(session), .. } => ProcessId::Session(session.to_string()),
-            OwnerMessage::Tick { trait_name, rows, .. } => row(trait_name, rows.first().map_or("", |(_, row)| row.as_str())),
+            OwnerMessage::Tick { trait_name, rows, context, .. } => match context.session() {
+                Some(session) => ProcessId::Session(session.to_string()),
+                None => row(trait_name, rows.first().map_or("", |(_, row)| row.as_str())),
+            },
             OwnerMessage::Deliver(sent) => match (sent.context.session_held(), on_session) {
                 (Some(session), true) => ProcessId::Session(session.to_string()),
                 _ => match &sent.at {
@@ -1322,8 +1327,8 @@ impl OwnerPool {
                     None => row(sent.trait_name(), sent.row()),
                 },
             },
-            OwnerMessage::Completion(completion) => match (crate::resumable::call_key_session(&completion.key), on_session) {
-                (Some(Some(session)), true) => ProcessId::Session(session.to_string()),
+            OwnerMessage::Completion(completion) => match (completion.context.session(), on_session) {
+                (Some(session), true) => ProcessId::Session(session.to_string()),
                 _ => row(&completion.site.trait_name, &completion.site.entity_id),
             },
             OwnerMessage::Call(unit, _) => row(unit.trait_name(), unit.row()),
@@ -1332,7 +1337,7 @@ impl OwnerPool {
                 Some((trait_name, at)) => row(trait_name, at),
                 None => row("", &dispatch.viewer),
             },
-            OwnerMessage::DueTick { .. } | OwnerMessage::Continue(_) | OwnerMessage::HostRun(_) => ProcessId::Program,
+            OwnerMessage::DueTick { .. } | OwnerMessage::Continue(_) | OwnerMessage::HostRun { .. } => ProcessId::Program,
         }
     }
 
@@ -1850,14 +1855,14 @@ impl OwnerPool {
                 met_completion = true;
                 !(self.program.upgrade().is_some_and(|program| program.keyed_open_anywhere(&completion.key)) || runner.completion_waits(&completion.key, &session_waits))
             }
-            (OwnerMessage::Tick { session: Some(_), .. }, _) => !hold,
+            (OwnerMessage::Tick { context, .. }, _) if context.session().is_some() => !hold,
             // An end waits while a dispatch of the session is parked: it never blocks the worker that must run that
             // dispatch's rest (EXEC-DIST-9).
             (OwnerMessage::EndSession { .. }, _) => !hold,
             (OwnerMessage::Dispatch(_), _) => !hold,
             // Host work waiting for its process runs after an end of its session already sent, which a mount it carries
             // then revives (EXEC-DIST-9).
-            (OwnerMessage::HostRun(_), _) => !hold && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
+            (OwnerMessage::HostRun { .. }, _) => !hold && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
             _ => true,
         });
         let proc = procs.map.get_mut(id)?;
@@ -2086,19 +2091,19 @@ impl OwnerPool {
             // A store driver's first pass runs on its row kernel, in bounded turns that park on the calls it waits for,
             // apart from the detachment of whoever asked (P-058 L5).
             OwnerMessage::Pass(pass) => {
-                kernel.program_turn().run_driver_pass(*pass, runner);
+                kernel.message_context_turn(&pass.context).run_driver_pass(*pass, runner);
                 return;
             }
-            OwnerMessage::HostRun(work) => {
+            OwnerMessage::HostRun { work, .. } => {
                 let _host = HostRunMessage::enter();
                 work();
                 return;
             }
             // A due tick runs as the pass ran it, not detached and not in place, in bounded turns that park on a call it
             // must wait for (P-058 L4).
-            OwnerMessage::DueTick { trait_name, tick, waiter, asked_by_host } => {
+            OwnerMessage::DueTick { trait_name, tick, waiter, asked_by_host, context } => {
                 let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                match kernel.program_turn().start_due_tick(&trait_name, &tick) {
+                match kernel.turn(Arc::clone(&context)).start_due_tick(&trait_name, &tick) {
                     Ok(progress) => kernel.drive_due_tick(in_turn, runner, (&trait_name, &event), progress, waiter, asked_by_host),
                     Err(error) => {
                         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start");
@@ -2143,7 +2148,10 @@ impl OwnerPool {
         };
         {
             // A completion sets its own scope from who asked; every other message is nobody's answer.
-            let entered = kernel.program_turn();
+            let entered = match &next {
+                OwnerMessage::Tick { context, .. } => kernel.message_context_turn(context),
+                _ => kernel.program_turn(),
+            };
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
             let started = match next {
                 OwnerMessage::Continue(mut turn) => {
@@ -2177,14 +2185,13 @@ impl OwnerPool {
                     let first = (sent.trait_name().to_string(), sent.row().to_string(), sent.event().to_string());
                     (first, entered.start_crossing(*sent))
                 }
-                OwnerMessage::Tick { trait_name, tick, session, rows, .. } => {
+                OwnerMessage::Tick { trait_name, tick, rows, .. } => {
                     let first = (trait_name.clone(), rows.first().map(|r| r.1.clone()).unwrap_or_default(), orbital_core_base::bus_event::tick_event_key(&tick));
-                    let _owner = session.as_deref().map(|session| entered.enter_session(session));
                     let started = entered.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
                 }
-                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun(_) => return,
-                OwnerMessage::EndSession { session, ended } => {
+                OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } => return,
+                OwnerMessage::EndSession { session, ended, .. } => {
                     if !kernel.end_session_now(&session) {
                         kernel.send_end_session_with(&session, ended);
                     } else if let Some(ended) = ended {
@@ -2368,7 +2375,8 @@ impl RuntimeKernel {
             return false;
         }
         let to = Some(pool.session_scheduler(session));
-        pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended });
+        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session)), self.clock_now()));
+        pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended, context });
         pool.drain_here_until(|| self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
         true
     }
@@ -2388,7 +2396,7 @@ impl RuntimeKernel {
             proc.queue
                 .iter()
                 .filter_map(|message| match message {
-                    OwnerMessage::EndSession { session: queued, ended } if queued == session => Some(ended.is_some()),
+                    OwnerMessage::EndSession { session: queued, ended, .. } if queued == session => Some(ended.is_some()),
                     _ => None,
                 })
                 .collect()
@@ -2442,7 +2450,9 @@ impl RuntimeKernel {
             pool.due_ticks.coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return DueTickSent::Coalesced;
         }
-        if pool.send(None, OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host }) {
+        // No instant here: the tick's run reads the host's clock inside its own turn, where a crash of that read is contained.
+        let context = Arc::new(super::viewer_dispatch::RunContext::default());
+        if pool.send(None, OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host, context }) {
             pool.drain_here_until(|| !pool.due_ticks.book.lock().open.contains_key(&key));
             return DueTickSent::Sent;
         }
@@ -2900,7 +2910,9 @@ impl RuntimeKernel {
         }
         self.owner_pool().row_id(trait_name, row)
     }
+}
 
+impl crate::kernel::Turn<'_> {
     /// Hand the rows of a tick this kernel does not own to their schedulers; answers the rows it keeps. A viewer's rows
     /// go to that viewer's scheduler, which steps them in its session.
     pub(super) fn send_tick_rows(&self, trait_name: &str, tick: &str, session: Option<Arc<str>>, rows: Vec<(String, String)>, due: bool) -> Vec<(String, String)> {
@@ -2910,7 +2922,7 @@ impl RuntimeKernel {
             if Some(owner) == self.owner_index() {
                 return rows;
             }
-            pool.mail_tick(ProcessId::Session(session.to_string()), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), session: Some(session), rows, due });
+            pool.mail_tick(ProcessId::Session(session.to_string()), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due, context: self.envelope_in(Some(session)) });
             return Vec::new();
         }
         if !self.scheduled_rows(trait_name) {
@@ -2930,14 +2942,12 @@ impl RuntimeKernel {
         for rows in sent.into_values() {
             for row in rows {
                 let process = pool.row_id(trait_name, &row.1);
-                pool.mail_tick(process, OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), session: None, rows: vec![row], due });
+                pool.mail_tick(process, OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows: vec![row], due, context: self.envelope_in(None) });
             }
         }
         kept
     }
-}
 
-impl crate::kernel::Turn<'_> {
     /// A host's thread asks for `session`'s end and waits for it (P-058 L8, owner 2026-12-01): a message to the session's
     /// scheduler's mailbox, behind any end already queued there. `None` where
     /// [`Self::send_viewer_dispatch`] runs in place.
@@ -3046,7 +3056,7 @@ impl crate::kernel::Turn<'_> {
         if self.waits_on_itself(&to) {
             return Err(dispatch);
         }
-        let thread = super::viewer_dispatch::ViewerThread::of_turn(self);
+        let thread = super::viewer_dispatch::ViewerThread::of_turn(self, dispatch.route.as_deref().map(|route| self.route_facts(route)));
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %to.spelled(), "owner:viewer-dispatch");
         Ok(pool.resend(&super::viewer_dispatch::Resend { to, viewer: viewer.to_string(), thread }, dispatch))
     }
@@ -3069,7 +3079,7 @@ impl crate::kernel::Turn<'_> {
         if pool.inside_unit_of_a_scheduler(self) {
             return Err(dispatch);
         }
-        let thread = super::viewer_dispatch::ViewerThread::of_turn(self);
+        let thread = super::viewer_dispatch::ViewerThread::of_turn(self, dispatch.route.as_deref().map(|route| self.route_facts(route)));
         // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
         // the program's.
         let row = dispatch.target.take().filter(|(trait_name, row)| row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name));
@@ -3481,7 +3491,7 @@ mod store_ask_frame_tests {
     }
 
     fn tick_message() -> OwnerMessage {
-        OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), session: None, rows: Vec::new(), due: false }
+        OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: Vec::new(), due: false, context: Arc::default() }
     }
 
     fn line(row: &str) -> ProcessId {
@@ -3600,7 +3610,7 @@ mod store_ask_frame_tests {
     }
 
     fn tick_at(trait_name: &str, row: &str) -> OwnerMessage {
-        OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: "t".to_string(), session: None, rows: vec![(row.to_string(), row.to_string())], due: false }
+        OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: "t".to_string(), rows: vec![(row.to_string(), row.to_string())], due: false, context: Arc::default() }
     }
 
     #[test]
@@ -3656,7 +3666,7 @@ mod store_ask_frame_tests {
         let pool = Arc::clone(kernel.owner_pool());
         let to = Some(pool.sessions);
         fill_mailbox(&pool, &line(""));
-        pool.send(to, OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), session: None, rows: vec![("other".to_string(), "other".to_string())], due: false });
+        pool.send(to, OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: vec![("other".to_string(), "other".to_string())], due: false, context: Arc::default() });
         assert_eq!(queue_len(&pool, &line("other")), 1, "another row's mailbox was refused");
         empty_mailbox(&pool, &line(""));
         empty_mailbox(&pool, &line("other"));
@@ -3971,7 +3981,7 @@ mod store_ask_frame_tests {
             let _hold = running_frame(&pool, "store-full");
             fill_frame(&pool, MAILBOX_BOUND);
             let driver = kernel.program_turn().idle_continuation();
-            pool.send(Some(pool.frame_scheduler("store-full")), OwnerMessage::Pass(Box::new(super::super::store_park::DriverPass { driver, call: call.clone() })));
+            pool.send(Some(pool.frame_scheduler("store-full")), OwnerMessage::Pass(Box::new(super::super::store_park::DriverPass { driver, call: call.clone(), context: Arc::default() })));
             clear_frame(&pool);
         }
         assert!(call.ready(), "the refused pass's call was not ended");
@@ -4075,7 +4085,7 @@ mod store_ask_frame_tests {
     }
 
     fn refused_completion(key: &str) -> OwnerMessage {
-        OwnerMessage::Completion(OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: true, entity_id: "store-full".into(), emit: Default::default() }, key: key.into(), kind: CompletionKind::Ended, receipt: None })
+        OwnerMessage::Completion(OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: true, entity_id: "store-full".into(), emit: Default::default() }, key: key.into(), kind: CompletionKind::Ended, receipt: None, context: Arc::default() })
     }
 
     /// The call of `store-full`, whose frame mailbox is held, then `send` sent while the mailbox holds `fill` messages.
@@ -4365,7 +4375,7 @@ mod store_ask_frame_tests {
         }
         let parks = park_row(&served.kernel, "parksOnStoreCalls");
         let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
-        assert!(served.kernel.send_tick_rows("Beat", "pulse", Some(Arc::from(session)), vec![(singleton.clone(), singleton)], false).is_empty(), "the session's kernel, not the program's, owns its tick");
+        assert!(served.kernel.program_turn().send_tick_rows("Beat", "pulse", Some(Arc::from(session)), vec![(singleton.clone(), singleton)], false).is_empty(), "the session's kernel, not the program's, owns its tick");
         until("the tick parked on its store call", || served.kernel.parked_call_count() == 1 && !served.asked.lock().is_empty());
         assert_eq!(served.kernel.session_call_counts().0, 1, "the parked tick's session does not keep its turn");
         assert_eq!(park_row(&served.kernel, "parksOnStoreCalls"), parks + 1);
@@ -4425,6 +4435,162 @@ mod store_ask_frame_tests {
         tick_parked(&served, "ana");
         complete_asks_until(&served, "the live session's tick ended", || beat_n(&served.kernel, "ana") == Some(1.0) && !served.kernel.owner_work_in_flight());
     }
+
+    type Envelope = Arc<crate::kernel::viewer_dispatch::RunContext>;
+
+    /// `id`'s mailbox as a scheduler running one of its messages holds it: what is sent to it queues and nothing runs it.
+    fn held_mailbox(pool: &OwnerPool, id: &ProcessId) {
+        pool.procs.lock().proc_mut(id).queued = true;
+    }
+
+    /// The contexts the messages queued in `id`'s mailbox were born with, in arrival order.
+    fn queued_contexts(pool: &OwnerPool, id: &ProcessId) -> Vec<Envelope> {
+        pool.procs.lock().map.get(id).map_or_else(Vec::new, |proc| {
+            proc.queue
+                .iter()
+                .filter_map(|message| match message {
+                    OwnerMessage::Tick { context, .. } | OwnerMessage::DueTick { context, .. } | OwnerMessage::EndSession { context, .. } | OwnerMessage::HostRun { context, .. } => Some(Arc::clone(context)),
+                    OwnerMessage::Completion(completion) => Some(Arc::clone(&completion.context)),
+                    OwnerMessage::Pass(pass) => Some(Arc::clone(&pass.context)),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// What a context names to the turn that runs it: session, asker, stamp and locale.
+    fn named_by(context: &Envelope) -> (Option<String>, Option<String>, f64, Option<String>) {
+        (context.session().map(str::to_string), context.asker().map(|asker| asker.to_string()), context.now(), context.locale().cloned())
+    }
+
+    /// A program turn of `kernel` at the instant `now`.
+    fn at(kernel: &RuntimeKernel, now: f64) -> crate::kernel::Turn<'_> {
+        let turn = kernel.program_turn();
+        *turn.scratch().dispatch_now.write() = Some(now);
+        turn
+    }
+
+    // A tick sent to a session's scheduler is born with the session that armed its rows and the sender's stamp and locale.
+    #[test]
+    fn a_session_tick_message_carries_the_rows_session_and_the_senders_stamp_and_locale() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        let ana = ProcessId::Session("ana".to_string());
+        held_mailbox(&pool, &ana);
+        let rows = || vec![("k1".to_string(), "k1".to_string())];
+        let (turn, other) = (at(&kernel, 5.0), at(&kernel, 6.0));
+        let _locale = turn.enter_locale(Some("ar")).expect("a program declaring no locales accepts any");
+        let _other_locale = other.enter_locale(Some("en")).expect("a program declaring no locales accepts any");
+        assert!(turn.send_tick_rows("Line", "t", Some(Arc::from("ana")), rows(), false).is_empty());
+        assert!(other.send_tick_rows("Line", "t", Some(Arc::from("ana")), rows(), false).is_empty());
+        let sent: Vec<_> = queued_contexts(&pool, &ana).iter().map(named_by).collect();
+        assert_eq!(sent, [(Some("ana".to_string()), None, 5.0, Some("ar".to_string())), (Some("ana".to_string()), None, 6.0, Some("en".to_string()))], "each tick carries its own sender's stamp and locale");
+        empty_mailbox(&pool, &ana);
+    }
+
+    // Control: a program-wide row's tick carries no session, and the asker of the program-session step that sent it.
+    #[test]
+    fn control_a_program_wide_ticks_message_carries_the_senders_asker_and_no_session() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        let row = line("k1");
+        held_mailbox(&pool, &row);
+        let rows = || vec![("k1".to_string(), "k1".to_string())];
+        let (turn, other) = (at(&kernel, 5.0), at(&kernel, 5.0));
+        let _asker = turn.enter_asker(Some(Arc::from("bo")));
+        let _other_asker = other.enter_asker(Some(Arc::from("cy")));
+        assert!(turn.send_tick_rows("Line", "t", None, rows(), false).is_empty());
+        assert!(other.send_tick_rows("Line", "t", None, rows(), false).is_empty());
+        let sent: Vec<_> = queued_contexts(&pool, &row).iter().map(named_by).collect();
+        assert_eq!(sent, [(None, Some("bo".to_string()), 5.0, None), (None, Some("cy".to_string()), 5.0, None)]);
+        empty_mailbox(&pool, &row);
+    }
+
+    // A due tick is born where the timer crossed into the kernel: the program session, no asker, and no instant (its run
+    // reads the clock inside its own turn).
+    #[test]
+    fn a_due_tick_message_is_born_in_the_program_session_with_no_instant_of_its_own() {
+        let kernel = served();
+        let pool = Arc::clone(kernel.owner_pool());
+        held_mailbox(&pool, &ProcessId::Program);
+        assert_eq!(kernel.send_due_tick("Driver", "t"), DueTickSent::Sent);
+        let sent = queued_contexts(&pool, &ProcessId::Program);
+        assert_eq!(sent.len(), 1);
+        let (session, asker, now, locale) = named_by(&sent[0]);
+        assert_eq!((session, asker, locale), (None, None, None));
+        assert_eq!(now, 0.0, "a due tick carries no instant: its run reads the clock");
+        empty_mailbox(&pool, &ProcessId::Program);
+    }
+
+    // A session's end is born with the session it ends and the kernel's clock; another session's end names its own.
+    #[test]
+    fn a_session_end_message_carries_the_session_it_ends_and_the_kernels_clock() {
+        let kernel = served();
+        let pool = Arc::clone(kernel.owner_pool());
+        let (ana, bo) = (ProcessId::Session("ana".to_string()), ProcessId::Session("bo".to_string()));
+        held_mailbox(&pool, &ana);
+        held_mailbox(&pool, &bo);
+        let before = kernel.clock_now();
+        assert!(kernel.send_end_session("ana"));
+        assert!(kernel.send_end_session("bo"));
+        let after = kernel.clock_now();
+        for (process, session) in [(&ana, "ana"), (&bo, "bo")] {
+            let sent = queued_contexts(&pool, process);
+            assert_eq!(sent.len(), 1, "{session}");
+            let (named, asker, now, locale) = named_by(&sent[0]);
+            assert_eq!((named.as_deref(), asker, locale), (Some(session), None, None));
+            assert!(before <= now && now <= after, "{session}: {now}");
+        }
+        empty_mailbox(&pool, &ana);
+        empty_mailbox(&pool, &bo);
+    }
+
+    // A host's raw run is born in the session it is posted for; the program's names none.
+    #[test]
+    fn a_host_run_message_carries_the_session_it_was_posted_for_and_the_kernels_clock() {
+        let kernel = served();
+        let pool = Arc::clone(kernel.owner_pool());
+        let ana = ProcessId::Session("ana".to_string());
+        held_mailbox(&pool, &ana);
+        held_mailbox(&pool, &ProcessId::Program);
+        let before = kernel.clock_now();
+        kernel.post_host_run(Some("ana"), false, Box::new(|| {}));
+        kernel.post_host_run(None, false, Box::new(|| {}));
+        let after = kernel.clock_now();
+        for (process, session) in [(&ana, Some("ana")), (&ProcessId::Program, None)] {
+            let sent = queued_contexts(&pool, process);
+            assert_eq!(sent.len(), 1, "{session:?}");
+            let (named, asker, now, locale) = named_by(&sent[0]);
+            assert_eq!((named.as_deref(), asker, locale), (session, None, None));
+            assert!(before <= now && now <= after, "{session:?}: {now}");
+        }
+        empty_mailbox(&pool, &ana);
+        empty_mailbox(&pool, &ProcessId::Program);
+    }
+
+    // A host's answer is born where it crossed into the kernel: the session its key names and the kernel's clock.
+    #[test]
+    fn a_completion_message_carries_the_session_its_key_names_and_the_kernels_clock() {
+        use crate::os_host::completion::OsCompletionSink;
+        let served = deferring(tick_store_program());
+        let pool = Arc::clone(served.kernel.owner_pool());
+        held_mailbox(&pool, &ProcessId::Program);
+        let site = crate::resumable::CallSite { orbital: None, trait_name: "Beat".into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.into(), emit: Default::default() };
+        let before = served.kernel.clock_now();
+        for session in [Some("ana"), None] {
+            let key = crate::resumable::host_call_key(session, "Beat", "", "k");
+            served.sink.complete(&site, &key, Ok(Value::Null));
+        }
+        let after = served.kernel.clock_now();
+        let sent = queued_contexts(&pool, &ProcessId::Program);
+        assert_eq!(sent.len(), 2);
+        for (context, session) in sent.iter().zip([Some("ana"), None]) {
+            let (named, asker, now, locale) = named_by(context);
+            assert_eq!((named.as_deref(), asker, locale), (session, None, None));
+            assert!(before <= now && now <= after, "{session:?}: {now}");
+        }
+        empty_mailbox(&pool, &ProcessId::Program);
+    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -4465,7 +4631,7 @@ impl RuntimeKernel {
     /// or earlier host work waits in its mailbox (EXEC-CONC-2).
     pub fn host_run_waits(&self, session: Option<&str>) -> bool {
         let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
-        self.owner_pool().procs.lock().map.get(&process).is_some_and(|proc| proc.held > 0 || proc.asking > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun(_))))
+        self.owner_pool().procs.lock().map.get(&process).is_some_and(|proc| proc.held > 0 || proc.asking > 0 || proc.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun { .. })))
     }
 
     /// Post `work`, a host's raw run for `session`'s process, to its mailbox: it runs once no host run holds the process,
@@ -4473,7 +4639,8 @@ impl RuntimeKernel {
     pub fn post_host_run(&self, session: Option<&str>, resume: bool, work: Box<dyn FnOnce() + Send>) {
         let pool = self.owner_pool();
         let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
-        let start = pool.deposit(&process, OwnerMessage::HostRun(work), if resume { Deposit::Front } else { Deposit::PastBound }).unwrap_or(false);
+        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(session.map(Arc::from), self.clock_now()));
+        let start = pool.deposit(&process, OwnerMessage::HostRun { work, context }, if resume { Deposit::Front } else { Deposit::PastBound }).unwrap_or(false);
         if start {
             pool.start(process);
         }

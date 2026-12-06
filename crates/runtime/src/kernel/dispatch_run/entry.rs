@@ -617,16 +617,22 @@ impl crate::kernel::Turn<'_> {
             Some(route) => self.route_mount_deliveries(route, crumb)?,
             None => VecDeque::new(),
         };
+        let facts = route.map(|route| self.route_facts(route));
         let mut outcomes = Vec::new();
         if !announced.is_empty() {
             let _announcing = Announcing::enter(&self.records, self.session_key());
             let row = entity_id.map(str::to_string);
-            outcomes.extend(self.run_here(move |kernel| kernel.start_dispatch_announce(announced, row.as_deref()))?);
+            let facts = facts.clone();
+            outcomes.extend(self.run_here(move |kernel| {
+                let _route = kernel.enter_route(facts);
+                kernel.start_dispatch_announce(announced, row.as_deref())
+            })?);
         }
         self.declare_boot_mount(route, seeds, &payload);
         let (seeds, row) = (seeds.to_vec(), entity_id.map(str::to_string));
         outcomes.extend(self.run_here(move |kernel| {
             kernel.admit_entry()?;
+            let _route = kernel.enter_route(facts);
             kernel.drive_entry(RuntimeKernel::continuation_of(kernel.run_of_mount(&seeds, row.as_deref(), payload)))
         })?);
         Ok(outcomes)
@@ -734,7 +740,10 @@ impl crate::kernel::Turn<'_> {
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
             &payload,
         )?;
-        let run = self.run_of_route_mount(route, crumb, seeds, entity_id, payload)?;
+        let run = {
+            let _route = self.enter_route(route.map(|route| self.route_facts(route)));
+            self.run_of_route_mount(route, crumb, seeds, entity_id, payload)?
+        };
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
@@ -1240,6 +1249,8 @@ impl crate::kernel::Turn<'_> {
                 tracing::debug_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "dispatch", targets = 0)
             }
         };
+        let origin = self.next_dispatch_origin();
+        let dispatch = crate::kernel::viewer_scope::DispatchRef::of(origin.seq);
         let mut run = DispatchRun {
             trace_seeds: plans
                 .iter()
@@ -1254,7 +1265,7 @@ impl crate::kernel::Turn<'_> {
             seed: None,
             outcomes: Vec::new(),
             locale: self.scratch().dispatch_locale.read().clone(),
-            origin: self.next_dispatch_origin(),
+            origin,
             provisional: None,
             program_deliveries: VecDeque::new(),
             asker_deliveries: None,
@@ -1262,7 +1273,7 @@ impl crate::kernel::Turn<'_> {
             continues_program_step: false,
             isolated: false,
             span,
-            context: Box::new(self.starting_context()),
+            context: Box::new(self.starting_context().of_dispatch(dispatch)),
         };
         if peaks_tracked() {
             let key = (self.kernel() as *const RuntimeKernel as usize, run.dispatch_id());

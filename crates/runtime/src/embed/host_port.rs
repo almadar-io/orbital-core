@@ -98,6 +98,8 @@ impl HostPort {
                     let progress = self.server.start(&orbital, request);
                     self.settle(ticket, Origin::Boot { orbital }, progress);
                 }
+                // The tick clock starts at boot on every host: the first pass captures the instant.
+                self.tick_pass(now_ms);
                 boot
             }
             PortIn::Completion { site, key, outcome } => {
@@ -121,20 +123,7 @@ impl HostPort {
             }
             PortIn::Wake => {
                 let pass = self.tickets.lock().mint();
-                for (orbital, fired) in self.server.tick_pass(now_ms) {
-                    for fired in fired {
-                        let ticket = self.tickets.lock().mint();
-                        let request = EventRequest {
-                            event: tick_event_key(&fired.tick),
-                            run_tick: Some(RunTick { trait_name: fired.trait_name.clone(), tick: fired.tick.clone() }),
-                            target_trait: Some(fired.trait_name.clone()),
-                            ..Default::default()
-                        };
-                        let progress = self.server.start(&orbital, request);
-                        let origin = Origin::Tick { orbital: orbital.clone(), trait_name: fired.trait_name, tick: fired.tick };
-                        self.settle(ticket, origin, progress);
-                    }
-                }
+                self.tick_pass(now_ms);
                 pass
             }
             PortIn::StreamOpened { client } => self.server.open_session_stream(&client),
@@ -153,6 +142,24 @@ impl HostPort {
         let in_ms = self.server.next_wake_in_ms(now_ms);
         self.tickets.lock().out.push_back(PortOut::NextWake { in_ms });
         ticket
+    }
+
+    /// One pass of the program's ticks at `now_ms`: each tick due starts under a ticket of its own.
+    fn tick_pass(&self, now_ms: u64) {
+        for (orbital, fired) in self.server.tick_pass(now_ms) {
+            for fired in fired {
+                let ticket = self.tickets.lock().mint();
+                let request = EventRequest {
+                    event: tick_event_key(&fired.tick),
+                    run_tick: Some(RunTick { trait_name: fired.trait_name.clone(), tick: fired.tick.clone() }),
+                    target_trait: Some(fired.trait_name.clone()),
+                    ..Default::default()
+                };
+                let progress = self.server.start(&orbital, request);
+                let origin = Origin::Tick { orbital: orbital.clone(), trait_name: fired.trait_name, tick: fired.tick };
+                self.settle(ticket, origin, progress);
+            }
+        }
     }
 
     /// The oldest output not yet taken.

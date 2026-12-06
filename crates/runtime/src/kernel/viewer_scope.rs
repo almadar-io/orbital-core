@@ -7,6 +7,29 @@ pub use turn::{Turn, TurnFrame};
 
 const SCRATCH_PREFIX: &str = "scratch-";
 
+/// The page route work runs for and its params, as the dispatch that carried it opened it.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct RouteFacts {
+    pub(crate) route: String,
+    pub(crate) params: Value,
+}
+
+/// The dispatch a piece of work belongs to: the id its run was started under, the reference a reply is matched by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DispatchRef(u64);
+
+impl DispatchRef {
+    pub(crate) fn of(id: u64) -> Self {
+        DispatchRef(id)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn id(self) -> u64 {
+        self.0
+    }
+}
+
 /// Who a dispatch runs for: the session it was started in and the viewer that asked for it. The run carries it from
 /// its start and steps in it wherever and whenever it is driven, so a dispatch resumed on another thread, or by a
 /// completion, is still that viewer's (EXEC-DIST-9, EXEC-FIELD-3).
@@ -36,6 +59,10 @@ pub(crate) struct RunContext {
     now: f64,
     /// The dispatch's locale when the context was sent or called.
     locale: Option<String>,
+    /// The page route the work runs for and its params, when a dispatch opened one.
+    route: Option<Arc<RouteFacts>>,
+    /// The dispatch the work belongs to; a unit a run sends or calls keeps its sender's.
+    dispatch: Option<DispatchRef>,
     /// The ledger of the step the unit runs in: the asks the unit makes are journaled in it. A context a host keeps, or a
     /// delivery's, holds none; the step that enters it mints its own.
     step: Option<super::resumable::StepHandle>,
@@ -57,6 +84,8 @@ impl std::fmt::Debug for RunContext {
             .field("seam", &self.seam)
             .field("now", &self.now)
             .field("locale", &self.locale)
+            .field("route", &self.route)
+            .field("dispatch", &self.dispatch)
             .finish()
     }
 }
@@ -140,9 +169,40 @@ impl RunContext {
             seam: false,
             now: 0.0,
             locale: None,
+            route: None,
+            dispatch: None,
             step: None,
             scratch,
         }
+    }
+
+    /// This context stamped with the instant and locale of the dispatch it belongs to.
+    #[cfg(test)]
+    pub(crate) fn stamped(self, now: f64, locale: Option<String>) -> Self {
+        RunContext { now, locale, ..self }
+    }
+
+    /// The context of work no turn sent, born where it crossed into the kernel (a host thread's tick, a transport's session
+    /// end, a driver thread's completion): in `session`, at `now`, asked by no viewer.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn at_boundary(session: Option<Arc<str>>, now: f64) -> Self {
+        RunContext { session, now, ..RunContext::default() }
+    }
+
+    /// This context stepping in `session`; a frame session has no asker, the program session keeps its own.
+    pub(crate) fn in_session(self, session: Option<Arc<str>>) -> Self {
+        let asker = if session.is_some() { None } else { self.asker.clone() };
+        RunContext { session, asker, ..self }
+    }
+
+    /// This context as the work of the page route `route` opened.
+    pub(crate) fn on_route(self, route: Option<Arc<RouteFacts>>) -> Self {
+        RunContext { route, ..self }
+    }
+
+    /// This context as the work of the dispatch `dispatch`.
+    pub(crate) fn of_dispatch(self, dispatch: DispatchRef) -> Self {
+        RunContext { dispatch: Some(dispatch), ..self }
     }
 
     /// The context one unit steps in: its session and asker, who the run steps as, and the role of the unit itself.
@@ -212,6 +272,8 @@ impl RunContext {
             seam: self.seam,
             now: self.now,
             locale: self.locale.clone(),
+            route: self.route.clone(),
+            dispatch: self.dispatch,
             step: self.step.clone(),
             scratch: Arc::clone(&self.scratch),
         }
@@ -231,7 +293,7 @@ impl RunContext {
     pub(crate) fn resumed_as(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, program_step: bool, seam: bool, detached: bool) -> Self {
         let carried = std::sync::OnceLock::new();
         let _ = carried.set(self.carried.get().cloned().unwrap_or(Carried { detached }));
-        RunContext { session, asker, carried, peak: None, host: None, called: self.called, identity: self.identity.clone(), asks: None, program_step: self.program_step || program_step, seam: self.seam || seam, now: self.now, locale: self.locale.clone(), step: None, scratch: Arc::clone(&self.scratch) }
+        RunContext { session, asker, carried, peak: None, host: None, called: self.called, identity: self.identity.clone(), asks: None, program_step: self.program_step || program_step, seam: self.seam || seam, now: self.now, locale: self.locale.clone(), route: self.route.clone(), dispatch: self.dispatch, step: None, scratch: Arc::clone(&self.scratch) }
     }
 
     pub(crate) fn seam(&self) -> bool {
@@ -244,6 +306,18 @@ impl RunContext {
 
     pub(crate) fn locale(&self) -> Option<&String> {
         self.locale.as_ref()
+    }
+
+    /// The page route the work runs for, when a dispatch opened one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn route(&self) -> Option<&Arc<RouteFacts>> {
+        self.route.as_ref()
+    }
+
+    /// The dispatch the work belongs to.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn dispatch(&self) -> Option<DispatchRef> {
+        self.dispatch
     }
 
     pub(crate) fn host(&self) -> Option<&super::owners::HostHandle> {
@@ -596,7 +670,8 @@ impl crate::kernel::Turn<'_> {
         let (session, asker) = (self.thread_session(), self.thread_asker());
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
         let scratch = if self.starts_in_its_scratch() { self.scratch() } else { Arc::default() };
-        let context = RunContext { session, asker, host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), ..RunContext::with_scratch(scratch) };
+        let (now, locale) = self.stamp();
+        let context = RunContext { session, asker, host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale, route: self.thread_route(), dispatch: self.thread_dispatch(), ..RunContext::with_scratch(scratch) };
         self.fix_starting_view(&context);
         context
     }
@@ -779,6 +854,103 @@ mod program_step_tests {
         assert!(!nested.step_role().program_step, "the nested step's context is its own, not its parent's");
         assert!(program.step_role().program_step, "control: the parent's context keeps its role");
     }
+
+    fn sourced() -> RunContext {
+        let route = Arc::new(RouteFacts { route: "/desk".to_string(), params: Value::Null });
+        RunContext::unit(Some(Arc::from("s1")), None, None, false, false).stamped(7.0, Some("ar".to_string())).on_route(Some(route)).of_dispatch(DispatchRef::of(9))
+    }
+
+    fn carried(context: &RunContext) -> (f64, Option<&str>, Option<&str>, Option<DispatchRef>) {
+        (context.now(), context.locale().map(String::as_str), context.route().map(|route| route.route.as_str()), context.dispatch())
+    }
+
+    #[test]
+    fn every_builder_of_a_context_carries_the_stamp_locale_route_and_dispatch_of_its_source() {
+        let kernel = kernel();
+        let source = Arc::new(sourced());
+        let identity = kernel.program_turn().starting_identity(None);
+        let want = (7.0, Some("ar"), Some("/desk"), Some(DispatchRef::of(9)));
+        let built = [
+            ("copied", source.copied()),
+            ("as_run", source.as_run(false, Arc::clone(&identity))),
+            ("viewer_entry", source.viewer_entry(false)),
+            ("for_ask", source.for_ask(Arc::clone(&identity), false)),
+            ("resumed_as", source.resumed_as(None, None, false, false, false)),
+        ];
+        for (builder, context) in &built {
+            assert_eq!(carried(context), want, "{builder}");
+        }
+        assert_eq!(carried(&source.stepping_as(Some(Arc::from("s2")), None, true)), want, "stepping_as");
+    }
+
+    #[test]
+    fn control_a_context_nothing_stamped_carries_no_stamp_locale_route_or_dispatch() {
+        assert_eq!(carried(&RunContext::default()), (0.0, None, None, None));
+        assert_eq!(carried(&RunContext::at_boundary(None, 3.0)), (3.0, None, None, None), "a boundary names its instant and nothing else");
+    }
+
+    #[test]
+    fn every_builder_on_a_turn_carries_the_turns_stamp_locale_route_and_dispatch() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _unit = turn.enter_unit(Arc::new(sourced()));
+        *turn.scratch().dispatch_now.write() = Some(5.0);
+        let _locale = turn.enter_locale(Some("fr")).expect("a program declaring no locales accepts any");
+        let unit = RunContext::unit(None, None, None, false, false);
+        let want = (5.0, Some("fr"), Some("/desk"), Some(DispatchRef::of(9)));
+        let built = [
+            ("envelope", turn.envelope()),
+            ("envelope_in", turn.envelope_in(Some(Arc::from("s2")))),
+            ("carrier", turn.carrier(&unit)),
+            ("starting_context", Arc::new(turn.starting_context())),
+            ("unit_context", Arc::new(turn.unit_context(None, None, None, false, false))),
+        ];
+        for (builder, context) in &built {
+            assert_eq!(carried(context), want, "{builder}");
+        }
+    }
+
+    #[test]
+    fn control_a_turn_with_no_route_or_dispatch_gives_every_context_none() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        *turn.scratch().dispatch_now.write() = Some(5.0);
+        let unit = RunContext::unit(None, None, None, false, false);
+        for (builder, context) in [("envelope", turn.envelope()), ("carrier", turn.carrier(&unit)), ("starting_context", Arc::new(turn.starting_context()))] {
+            assert_eq!((context.route().is_none(), context.dispatch(), context.now()), (true, None, 5.0), "{builder}");
+        }
+    }
+
+    #[test]
+    fn an_envelope_in_a_session_names_that_session_and_the_programs_keeps_its_asker() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _asker = turn.enter_asker(Some(Arc::from("bo")));
+        let program = turn.envelope_in(None);
+        assert_eq!((program.session(), program.asker().map(|asker| &**asker)), (None, Some("bo")));
+        let session = turn.envelope_in(Some(Arc::from("ana")));
+        assert_eq!((session.session(), session.asker()), (Some("ana"), None), "a frame session has no asker");
+    }
+
+    #[test]
+    fn a_called_units_context_names_the_dispatch_that_called_it() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let identity = turn.starting_identity(None);
+        let _unit = turn.enter_unit(Arc::new(sourced()));
+        let sent = turn.carrier(&RunContext::unit(None, None, None, false, false));
+        let called = sent.as_run(true, identity);
+        assert_eq!(called.dispatch(), Some(DispatchRef::of(9)), "the called unit's work is attributed to its caller's dispatch");
+        assert!(called.is_called());
+    }
+
+    #[test]
+    fn control_a_dispatch_started_fresh_names_its_own() {
+        let kernel = kernel();
+        let (first, second) = (kernel.program_turn().idle_continuation(), kernel.program_turn().idle_continuation());
+        assert_eq!(first.run.dispatch(), Some(DispatchRef::of(first.run.dispatch_id())));
+        assert_ne!(first.run.dispatch(), second.run.dispatch(), "two dispatches share no reference");
+    }
 }
 
 /// A dispatch's stamp and locale are written on the scratch of the turn that starts it, never read off its thread.
@@ -809,19 +981,52 @@ impl crate::kernel::Turn<'_> {
         Ok(LocaleGuard { scratch })
     }
 
-    /// The context a unit this turn steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp
-    /// and locale this turn steps in now. A callee or receiver steps as it, its detachment its own.
-    pub(in crate::kernel) fn carrier(&self, unit: &RunContext) -> Arc<RunContext> {
-        Arc::new(RunContext {
-            session: unit.session.clone(),
-            asker: unit.asker.clone(),
+    /// The page route `route` and the params it opens, as the work a dispatch of it runs carries them.
+    pub(in crate::kernel) fn route_facts(&self, route: &str) -> Arc<RouteFacts> {
+        Arc::new(RouteFacts { route: route.to_string(), params: self.route_mount_payload(route) })
+    }
+
+    /// The instant and locale the work this turn steps carries: the dispatch's one `now` (the kernel's clock before it
+    /// has stamped one) and the locale the run fixed, else the dispatch's; never the viewer's global one.
+    pub(in crate::kernel) fn stamp(&self) -> (f64, Option<String>) {
+        let scratch = self.scratch();
+        let now = scratch.dispatch_now.read().unwrap_or_else(|| self.clock_now());
+        let locale = self.run_locale().map(|locale| locale.to_string()).or_else(|| scratch.dispatch_locale.read().clone());
+        (now, locale)
+    }
+
+    /// What every context this turn sends is born with: its session, asker, host scope, identity, role, stamp, route and
+    /// dispatch, in a scratch of its own.
+    fn birth_context(&self) -> RunContext {
+        let (now, locale) = self.stamp();
+        RunContext {
+            session: self.thread_session(),
+            asker: self.thread_asker(),
             host: self.host_handle(),
             identity: self.run_identity(),
             program_step: self.program_step(),
             seam: self.on_seam(),
-            now: self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now()),
-            locale: self.scratch().dispatch_locale.read().clone(),
+            now,
+            locale,
+            route: self.thread_route(),
+            dispatch: self.thread_dispatch(),
             ..RunContext::default()
-        })
+        }
+    }
+
+    /// The context a message this turn sends is born with: what this turn steps in now. The receiver's turn starts from it.
+    pub(in crate::kernel) fn envelope(&self) -> Arc<RunContext> {
+        Arc::new(self.birth_context())
+    }
+
+    /// [`Self::envelope`] for a message whose work steps in `session` (`None` the program session), not in this turn's.
+    pub(in crate::kernel) fn envelope_in(&self, session: Option<Arc<str>>) -> Arc<RunContext> {
+        Arc::new(self.birth_context().in_session(session))
+    }
+
+    /// The context a unit this turn steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp,
+    /// locale, route and dispatch this turn steps in now. A callee or receiver steps as it, its detachment its own.
+    pub(in crate::kernel) fn carrier(&self, unit: &RunContext) -> Arc<RunContext> {
+        Arc::new(RunContext { session: unit.session.clone(), asker: unit.asker.clone(), ..self.birth_context() })
     }
 }

@@ -71,6 +71,8 @@ pub(crate) struct StoreCall {
 pub(crate) struct DriverPass {
     pub(crate) driver: DispatchContinuation,
     pub(crate) call: StoreCall,
+    /// What the asking step stepped in when it sent the pass; the frame's turn starts from it.
+    pub(crate) context: Arc<super::viewer_scope::RunContext>,
 }
 
 impl std::fmt::Debug for StoreCall {

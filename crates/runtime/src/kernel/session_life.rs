@@ -784,7 +784,7 @@ mod tests {
 
     fn send_pulse_and_drain(kernel: &Arc<RuntimeKernel>, session: &str) {
         let singleton = crate::process_result::RUNTIME_SINGLETON.to_string();
-        let kept = kernel.send_tick_rows("Beat", "pulse", Some(Arc::from(session)), vec![(singleton.clone(), singleton)], false);
+        let kept = kernel.program_turn().send_tick_rows("Beat", "pulse", Some(Arc::from(session)), vec![(singleton.clone(), singleton)], false);
         assert!(kept.is_empty(), "the session's scheduler, not the program kernel, owns its tick");
         until("the tick message drained", || !kernel.owner_work_in_flight());
     }

@@ -15,7 +15,7 @@ impl Drop for CrashNote {
 impl RuntimeKernel {
 
     /// Replace the front tick plan that runs over every row by one plan per row of its trait's entity.
-    pub(super) fn expand_tick_rows(&self, plans: &mut VecDeque<SeedPlan>, io: &crate::resumable::IoPort) -> Result<(), Fault> {
+    pub(super) fn expand_tick_rows(&self, by: &crate::kernel::Turn<'_>, plans: &mut VecDeque<SeedPlan>, io: &crate::resumable::IoPort) -> Result<(), Fault> {
         let Some(front) = plans.front() else {
             return Ok(());
         };
@@ -36,7 +36,7 @@ impl RuntimeKernel {
         let rows = self.tick_rows(&plan.trait_name, &held, &rows);
         let tick_name = plan.tick.as_ref().map(|tick| tick.name.clone()).unwrap_or_default();
         let due = plan.tick.as_ref().is_some_and(|tick| tick.due);
-        let kept: std::collections::HashSet<String> = self
+        let kept: std::collections::HashSet<String> = by
             .send_tick_rows(&plan.trait_name, &tick_name, None, rows.iter().filter_map(|row| Some((row.state_entity.clone(), row.entity_id.clone()?))).collect(), due)
             .into_iter()
             .map(|(_, row)| row)
@@ -231,7 +231,7 @@ impl crate::kernel::Turn<'_> {
                 .front()
                 .is_some_and(|plan| plan.tick.as_ref().is_some_and(|tick| tick.all_rows))
             {
-                self.expand_tick_rows(plans, io)?;
+                self.expand_tick_rows(self, plans, io)?;
                 return Ok(Flow::More);
             }
             return match plans.pop_front() {

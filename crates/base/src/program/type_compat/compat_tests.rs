@@ -770,10 +770,16 @@ fn two_enum_fields_with_different_value_domains_disagree_and_both_are_named() {
 }
 
 #[test]
-fn a_string_field_and_an_enum_field_under_one_name_disagree() {
+fn a_value_domain_over_a_plain_string_and_money_over_a_number_agree() {
     let text = declared_field(serde_json::json!({ "name": "status", "type": "string" }));
     let domain = declared_field(serde_json::json!({ "name": "status", "type": "enum", "values": ["a", "b"] }));
-    assert!(super::field_declarations_disagree(&text, &domain).is_some());
+    assert_eq!(super::field_declarations_disagree(&text, &domain), None);
+    assert_eq!(super::field_declarations_disagree(&domain, &text), None);
+    let money = declared_field(serde_json::json!({ "name": "fee", "type": "money" }));
+    let number = declared_field(serde_json::json!({ "name": "fee", "type": "number" }));
+    assert_eq!(super::field_declarations_disagree(&money, &number), None);
+    assert!(super::field_declarations_disagree(&money, &text).is_some(), "control: money is not a string");
+    assert!(super::field_declarations_disagree(&domain, &number).is_some(), "control: a domain is not a number");
 }
 
 #[test]

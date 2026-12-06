@@ -99,9 +99,11 @@ pub struct ViewerThread {
 }
 
 impl ViewerThread {
-    /// What `turn` steps in now, as a turn of a dispatch it began enters it.
-    pub(crate) fn of_turn(turn: &super::Turn<'_>) -> Self {
-        ViewerThread { context: Arc::new(turn.thread_context().viewer_entry(turn.thread_detached())) }
+    /// What `turn` steps in now, as a turn of a dispatch it began enters it; `route` is the page route that dispatch opens,
+    /// when it opens one.
+    pub(crate) fn of_turn(turn: &super::Turn<'_>, route: Option<Arc<super::viewer_scope::RouteFacts>>) -> Self {
+        let context = turn.thread_context().viewer_entry(turn.thread_detached());
+        ViewerThread { context: Arc::new(match route { Some(route) => context.on_route(Some(route)), None => context }) }
     }
 }
 
