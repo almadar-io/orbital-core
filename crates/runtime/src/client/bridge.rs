@@ -610,7 +610,7 @@ impl KernelBridge {
             .host_token()
             .ok_or_else(|| crate::kernel::KernelError::Internal("the bridge's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
         let PostedStart { start, named, route } = posted;
-        let mut dispatch = ViewerDispatch::new(None, None, None, start).asked_by_host(token);
+        let mut dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token);
         if let Some((trait_name, event)) = named.as_ref() {
             dispatch = dispatch.naming(trait_name, event);
         }

@@ -112,7 +112,7 @@ impl crate::kernel::Turn<'_> {
         let program_step = self.route_program_step(site);
         let (start_site, event, payload) = (site.clone(), route.event.clone(), route.payload.clone());
         let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
-        let dispatch = ViewerDispatch::new(None, None, None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
+        let dispatch = ViewerDispatch::new(None, None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
         self.post_answered(dispatch, answer)
     }
 

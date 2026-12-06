@@ -198,7 +198,7 @@ fn dispatch_desk(served: &Served, session: Option<&str>, event: &str) -> Result<
     if session.is_some() {
         let event = event.to_string();
         let start: DispatchStart = Box::new(move |t| t.start_dispatch("Desk", None, &event, Value::Null, None, None));
-        return turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().map_err(|e| e.to_string());
+        return turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().map_err(|e| e.to_string());
     }
     let scope = served.sink.begin_dispatch();
     let answer = Arc::clone(&served.answer);
@@ -222,7 +222,7 @@ fn desk_on_a_thread(served: &Served, session: &'static str, event: &'static str)
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(session));
         let start: DispatchStart = Box::new(move |t| t.start_dispatch("Desk", None, event, Value::Null, None, None));
-        let result = turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait();
+        let result = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait();
         let _ = tx.send(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
     });
     rx

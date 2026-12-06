@@ -77,60 +77,6 @@ impl RunScratch {
     }
 }
 
-std::thread_local! {
-    /// The processes this thread acts as on each kernel, innermost last: `(kernel, process, scratch id)` (P-058 W16).
-    static ACTING: std::cell::RefCell<Vec<ActingEntry>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct ActingEntry {
-    kernel: u64,
-    process: super::process::ProcessId,
-    scratch: u64,
-    token: u64,
-    label: Option<Arc<str>>,
-}
-
-static ACTING_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// This thread acts as a process on a kernel until the guard drops: the steps it runs are that process's, and the unit
-/// frames and scratch it reads are keyed by `scratch` (P-058 W16: the process, not a kernel copy, is who steps).
-#[must_use = "the thread acts as the process only while the guard lives"]
-pub struct Acting(u64);
-
-impl Acting {
-    pub(crate) fn enter(kernel: u64, process: super::process::ProcessId, scratch: u64, label: Option<Arc<str>>) -> Self {
-        let token = ACTING_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ACTING.with(|acting| acting.borrow_mut().push(ActingEntry { kernel, process, scratch, token, label }));
-        Acting(token)
-    }
-}
-
-impl Drop for Acting {
-    fn drop(&mut self) {
-        let token = self.0;
-        let _ = ACTING.try_with(|acting| {
-            let mut acting = acting.borrow_mut();
-            if let Some(at) = acting.iter().rposition(|entry| entry.token == token) {
-                acting.remove(at);
-            }
-        });
-    }
-}
-
-/// The process this thread acts as on `kernel`, innermost, if any.
-pub(crate) fn acting_on(kernel: u64) -> Option<super::process::ProcessId> {
-    ACTING.with(|acting| acting.borrow().iter().rev().find(|entry| entry.kernel == kernel).map(|entry| entry.process.clone()))
-}
-
-/// The schedule label the innermost acting entry on `kernel` carries, if it names one.
-pub(crate) fn acting_label(kernel: u64) -> Option<Arc<str>> {
-    ACTING.with(|acting| acting.borrow().iter().rev().find(|entry| entry.kernel == kernel).and_then(|entry| entry.label.clone()))
-}
-
-fn acting_scratch(kernel: u64) -> u64 {
-    ACTING.try_with(|acting| acting.borrow().iter().rev().find(|entry| entry.kernel == kernel).map(|entry| entry.scratch)).ok().flatten().unwrap_or(kernel)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

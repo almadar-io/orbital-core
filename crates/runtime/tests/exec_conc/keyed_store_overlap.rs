@@ -209,7 +209,7 @@ fn go_following(
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some("tab-a"));
         let _sink = sink;
-        if let Ok(outcomes) = turn.post_dispatch(ViewerDispatch::new(None, None, None, Box::new(start)), PostTo::Viewer).wait() {
+        if let Ok(outcomes) = turn.post_dispatch(ViewerDispatch::new(None, None, Box::new(start)), PostTo::Viewer).wait() {
             let _ = tx.send(outcomes);
         }
     });
@@ -463,7 +463,7 @@ fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
     let turn = kernel.host_turn(Some("tab-a"));
     let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
     let _sink = sink;
-    turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().unwrap()
+    turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap()
 }
 
 #[test]

@@ -2314,7 +2314,7 @@ mod tests {
         let kind = Value::object(ValueMap::from_iter([("kind".into(), Value::string("image".to_string()))]));
         turn.dispatch("Panel", None, "SET", kind).expect("the viewer set its kind");
         let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", None, "GO", Value::Null, None, None));
-        turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
+        turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
         deferred.first()
     }
 
@@ -2426,7 +2426,7 @@ mod tests {
         let turn = kernel.host_turn(Some("tab-1"));
         turn.bind_test_identity(viewer("ada"));
         let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", None, "GO", Value::Null, None, None));
-        let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
+        let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
         bg_refusals(&outcomes)
     }
 
@@ -3304,7 +3304,7 @@ mod tests {
             let turn = kernel.host_turn(Some("tab-1"));
             turn.bind_test_identity(viewer("bea"));
             let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
-            let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
+            let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
             assert_eq!(mark_of(&outcomes, "View").as_deref(), Some("bea"));
             asks.0.lock().clone().expect("the step deferred its keyed ask")
         };
@@ -3362,7 +3362,7 @@ mod tests {
             let _ = gate.recv();
             turn.start_dispatch_program("Hook", "LATER", Value::Null)
         });
-        let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, delivery.lock().clone(), None, start);
+        let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, delivery.lock().clone(), start);
         match kernel.program_turn().send_program_dispatch(dispatch) {
             Ok(reply) => (reply, open),
             Err(_) => panic!("the program's mailbox did not take the dispatch"),

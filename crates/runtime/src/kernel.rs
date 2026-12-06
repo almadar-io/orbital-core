@@ -216,7 +216,6 @@ pub mod dispatch_run;
 pub(crate) mod envelope;
 pub mod inbound;
 pub(crate) mod run_scratch;
-pub use run_scratch::Acting;
 pub(crate) mod keyed_parks;
 pub(crate) mod store_park;
 pub(crate) mod call;

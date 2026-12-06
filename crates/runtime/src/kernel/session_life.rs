@@ -604,7 +604,7 @@ mod tests {
         ask_in(&kernel, "ana");
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
         let stepping = {
-            let _on = kernel.act_as(owner);
+            let _on = kernel.in_mailbox_of(owner);
             kernel.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn")
         };
         let freeing = std::thread::spawn(move || drop(stream));
@@ -628,7 +628,7 @@ mod tests {
         let _stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         let owner = kernel.viewer_owner("ana").expect("a host serves the program's owners");
-        let on = kernel.act_as(owner);
+        let on = kernel.in_mailbox_of(owner);
         let parked = kernel.hold_session_turn(Some("ana")).expect("a session's process holds its session's turn");
         let turn = kernel.program_turn();
         let stepping = turn.enter_unit(Arc::new(crate::kernel::viewer_dispatch::RunContext::default()));

@@ -840,7 +840,7 @@ mod run_identity_tests {
     /// Post `start` as `session`'s message, host asks parked, and wait until it parks or ends: its reply when it ended.
     fn post_parked(kernel: &RuntimeKernel, session: &str, start: DispatchStart) -> Result<Parked, ViewerReply> {
         let token = kernel.host_token().expect("a host-answered kernel has a runner");
-        let reply = kernel.host_turn(Some(session)).post_dispatch(ViewerDispatch::new(None, None, None, start).asked_by_host(token), PostTo::Viewer);
+        let reply = kernel.host_turn(Some(session)).post_dispatch(ViewerDispatch::new(None, None, start).asked_by_host(token), PostTo::Viewer);
         parked_or_replied(kernel, token, reply)
     }
 
@@ -993,7 +993,7 @@ mod run_identity_tests {
         fn ask_in(served: &Served, session: &str) -> (String, CallSite) {
             let turn = served.kernel.host_turn(Some(session));
             let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
-            turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
+            turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
             served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")
         }
 

@@ -170,7 +170,7 @@ fn ask(host: &Host, session: Option<&str>, trait_name: &str, event: &str, body: 
         if session.is_some() {
             let (trait_name, event) = (trait_name.to_string(), event.to_string());
             let start: DispatchStart = Box::new(move |t| t.start_dispatch(&trait_name, None, &event, payload(body), None, None));
-            turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
+            turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
         } else {
             let scope = host.sink.begin_dispatch();
             let inner = Arc::clone(&host.answer);
@@ -366,7 +366,7 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
         std::thread::spawn(move || {
             let turn = kernel.host_turn(Some(&neighbour));
             let start: DispatchStart = Box::new(|t| t.start_dispatch("View", None, "READ", Value::Null, None, None));
-            turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().map(|_| ()).map_err(|error| error.to_string())
+            turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().map(|_| ()).map_err(|error| error.to_string())
         })
     };
     until("a host thread's step on the session kernel ran while the answer waits", || entered.is_finished());

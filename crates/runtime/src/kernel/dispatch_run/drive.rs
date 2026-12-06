@@ -314,7 +314,7 @@ impl crate::kernel::Turn<'_> {
                 start(&entered)
             })
         };
-        let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, None, sent);
+        let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, sent);
         let dispatch = match target {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
             None => dispatch,

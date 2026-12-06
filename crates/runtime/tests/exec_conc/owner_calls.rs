@@ -220,7 +220,7 @@ fn a_called_unit_that_asks_the_host_runs_in_a_resumable_dispatch() {
     {
         let turn = served.kernel.host_turn(Some("s1"));
         let start: DispatchStart = Box::new(|t| t.start_dispatch("View", None, "HIT", payload(json!({ "key": "k4", "n": 5 })), None, None));
-        turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, None, start), PostTo::Viewer).wait().expect("HIT ran to its end");
+        turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, start), PostTo::Viewer).wait().expect("HIT ran to its end");
     }
     assert_eq!(view_field(&served.kernel, "s1", "seen"), json!(10.0), "the viewer saw what the called row wrote");
     until("no call is left open", || calls_closed(&served.kernel));

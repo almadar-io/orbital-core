@@ -120,7 +120,7 @@ fn step_on(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, session: Optio
     if session.is_some() {
         let (trait_name, event, body) = (trait_name.to_string(), event.to_string(), body.clone());
         let start: DispatchStart = Box::new(move |t| t.start_dispatch(&trait_name, None, &event, body, None, None));
-        turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().unwrap();
+        turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap();
         return;
     }
     let answer = |request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request);

@@ -371,7 +371,7 @@ fn asked_in_session(served: &Served, session: &str) -> (String, CallSite) {
     served
         .kernel
         .host_turn(Some(session))
-        .post_dispatch(ViewerDispatch::new(Some(session.to_string()), None, None, start), PostTo::Viewer)
+        .post_dispatch(ViewerDispatch::new(Some(session.to_string()), None, start), PostTo::Viewer)
         .wait()
         .expect("ASK ran to its end");
     served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")

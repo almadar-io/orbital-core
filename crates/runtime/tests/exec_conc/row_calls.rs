@@ -152,7 +152,7 @@ fn ask(host: &Host, event: &str, body: serde_json::Value) -> (String, CallSite) 
         let turn = host.kernel.host_turn(Some("s1"));
         let event = event.to_string();
         let start: DispatchStart = Box::new(move |t| t.start_dispatch("View", None, &event, payload(body), None, None));
-        turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
+        turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
     }
     until("the row's ask was deferred", || host.asked.lock().unwrap().len() > before);
     host.asked.lock().unwrap()[before].clone()

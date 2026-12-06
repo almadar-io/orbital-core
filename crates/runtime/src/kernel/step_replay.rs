@@ -620,7 +620,7 @@ fn post_start(
 ) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
     let (start_trait, row, start_event) = (trait_name.to_string(), entity_id.map(str::to_string), event.to_string());
     let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None));
-    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, None, start).naming(trait_name, event);
+    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, event);
     turn.post_answered(dispatch, answer)
 }
 

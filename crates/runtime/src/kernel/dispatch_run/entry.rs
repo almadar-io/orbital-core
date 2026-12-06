@@ -180,7 +180,7 @@ impl RuntimeKernel {
             Box::new(move |turn| turn.start_dispatch_mount(&seeds, row.as_deref(), payload))
         };
         let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>, announces: bool| {
-            let dispatch = ViewerDispatch::new(client_id.clone(), lineage, None, start);
+            let dispatch = ViewerDispatch::new(client_id.clone(), lineage, start);
             let dispatch = if announces { dispatch.announcing() } else { dispatch };
             by.post_dispatch(match route.as_deref() { Some(route) => dispatch.routing(route), None => dispatch }, to)
         };
@@ -206,7 +206,7 @@ impl RuntimeKernel {
                     };
                     announce_lineage.when_settled(Box::new(move || {
                         drop(announcing);
-                        pool.resend(&resend, match route.as_deref() { Some(route) => ViewerDispatch::new(client_id, lineage, None, seeding).routing(route), None => ViewerDispatch::new(client_id, lineage, None, seeding) }).when_ready(move |seeded| {
+                        pool.resend(&resend, match route.as_deref() { Some(route) => ViewerDispatch::new(client_id, lineage, seeding).routing(route), None => ViewerDispatch::new(client_id, lineage, seeding) }).when_ready(move |seeded| {
                             outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
                         });
                     }));
@@ -1355,7 +1355,6 @@ mod dispatch_context_tests {
     #[test]
     fn w14_a_mount_announcing_for_a_session_is_seen_by_every_kernel_that_runs_it() {
         let (program, _) = asking_page();
-        let _scheduler = program.act_apart("scheduler");
         let _announcing = Announcing::enter(&program.records, crate::kernel::dispatch_scope::table_key(None));
         assert!(program.program_turn().mount_announcing(), "a scheduler place running the announce did not see it announcing");
     }
@@ -1363,10 +1362,6 @@ mod dispatch_context_tests {
     #[test]
     fn w14_control_no_mount_announcing_holds_nothing_back() {
         let (program, _) = asking_page();
-        {
-            let _scheduler = program.act_apart("scheduler");
-            assert!(!program.program_turn().mount_announcing());
-        }
         assert!(!program.program_turn().mount_announcing());
     }
 
@@ -1843,7 +1838,7 @@ mod dispatch_peak_tests {
         {
             let turn = kernel.host_turn(Some("tab-a"));
             let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None));
-            turn.post_dispatch(ViewerDispatch::new(None, None, None, start), PostTo::Viewer).wait().unwrap();
+            turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while (kernel.frame_mailbox_count() > 0 || open_peaks(&kernel) > 0) && std::time::Instant::now() < deadline {

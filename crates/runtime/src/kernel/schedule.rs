@@ -218,12 +218,9 @@ impl RuntimeKernel {
         self.followed_schedule().map_or_else(Vec::new, |schedule| schedule.recorded())
     }
 
-    /// The label this thread's steps go by in the schedule: the kernel's own for the program, `scheduler-<n>` for the
+    /// The label a step goes by in the schedule: the kernel's own for the program, `scheduler-<n>` for the
     /// place of the process it acts as (P-058 W16: one kernel, the place names the scheduler).
     fn schedule_label(&self, own: &str, place: Option<usize>) -> String {
-        if let Some(label) = super::run_scratch::acting_label(self.id) {
-            return label.to_string();
-        }
         place.map_or_else(|| own.to_string(), |index| format!("scheduler-{index}"))
     }
 

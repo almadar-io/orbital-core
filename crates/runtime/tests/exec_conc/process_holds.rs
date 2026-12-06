@@ -170,7 +170,7 @@ fn begin_on(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str,
             started.lock().unwrap().push(who);
             turn.start_dispatch(trait_name, None, event, payload(body), None, None)
         });
-        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, None, start)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };

@@ -11,9 +11,6 @@ use std::sync::Arc;
 
 pub(crate) use super::viewer_scope::RunContext;
 
-/// Enters a host's per-thread state for one turn of a dispatch; what it returns is held for the turn and dropped after.
-pub type ThreadEntry = Arc<dyn Fn() -> Box<dyn std::any::Any> + Send + Sync>;
-
 /// What starts a dispatch: everything it reads is its own, so any thread may run it.
 pub type DispatchStart = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
 
@@ -23,7 +20,6 @@ pub struct ViewerDispatch {
     pub(crate) client_id: Option<String>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) lineage: Option<Arc<super::mount_barrier::MountLineage>>,
-    pub(crate) host: Option<ThreadEntry>,
     pub(crate) start: DispatchStart,
     /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
     pub(crate) target: Option<(String, String)>,
@@ -46,11 +42,10 @@ pub struct ViewerDispatch {
 }
 
 impl ViewerDispatch {
-    /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7), with `host` re-entering the host's
-    /// per-thread state around each of its turns.
-    pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, host: Option<ThreadEntry>, start: DispatchStart) -> Self {
+    /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
+    pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, host, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, locale: None, _ticket }
+        ViewerDispatch { client_id, lineage, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, locale: None, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.

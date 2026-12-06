@@ -470,9 +470,8 @@ pub(crate) fn run_session(
         let (start_trait, start_row, start_event, start_payload) = (trait_name.clone(), row.map(str::to_string), event.to_string(), payload.clone());
         let start: super::viewer_dispatch::DispatchStart =
             Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, start_payload, None, None));
-        let ran = post_guest_start(&session.kernel, &session.kernel.program_turn(), None, Some((trait_name.as_str(), event)), None, start, Some(answer))
-            .map_err(|e| io(format!("program/dispatch: {e}")))?
-            .ok_or_else(|| io("program/dispatch: the step asked no host, yet was left parked on one".to_string()))?;
+        let ran = post_guest_start(&session.kernel, &session.kernel.program_turn(), None, Some((trait_name.as_str(), event)), None, start, answer)
+            .map_err(|e| io(format!("program/dispatch: {e}")))?;
         outcomes.extend(ran);
     }
     let replied = match (reply, &waiting) {
@@ -563,8 +562,7 @@ fn post_guest_mount(
 }
 
 /// One dispatch `start` begins in the guest `kernel`, for the tab `client` (the program when none), posted to the guest's
-/// process as a host's request is. The host answers each ask the dispatch parks on with `answer`; with none, `Ok(None)`
-/// says the dispatch asked a host (the parked turn is ended) and the caller refuses it.
+/// process as a host's request is. The host answers each ask the dispatch parks on with `answer`.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn post_guest_start(
     kernel: &Arc<RuntimeKernel>,
@@ -573,14 +571,14 @@ fn post_guest_start(
     named: Option<(&str, &str)>,
     row: Option<&str>,
     start: super::viewer_dispatch::DispatchStart,
-    answer: Option<&(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync)>,
-) -> Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> {
+    answer: &(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync),
+) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
     use super::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
     kernel.answer_calls_by_host();
     let token = kernel
         .host_token()
         .ok_or_else(|| super::KernelError::Internal("a guest's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
-    let mut dispatch = ViewerDispatch::new(client.map(str::to_string), None, None, start).asked_by_host(token);
+    let mut dispatch = ViewerDispatch::new(client.map(str::to_string), None, start).asked_by_host(token);
     if let Some((trait_name, event)) = named {
         dispatch = dispatch.naming(trait_name, event);
         if let Some(row) = row {
@@ -590,17 +588,13 @@ fn post_guest_start(
     let reply = by.post_dispatch(dispatch, PostTo::Guest { calls_back: false, program_only: false });
     loop {
         match kernel.wait_posted(token, &reply, &[]) {
-            HostWait::Replied => return reply.wait().map(Some),
+            HostWait::Replied => return reply.wait(),
             HostWait::Asking(asked) => {
-                let Some(answer) = answer else {
-                    kernel.drop_posted(asked);
-                    return Ok(None);
-                };
                 let requests = kernel.posted_requests(asked);
                 let _off = super::scheduler::TurnBudget::off();
                 kernel.answer_posted(asked, crate::resumable::answer_batch(&requests, answer));
             }
-            HostWait::Idle if reply.ready() => return reply.wait().map(Some),
+            HostWait::Idle if reply.ready() => return reply.wait(),
             HostWait::Idle => {
                 return Err(super::KernelError::SelfWait("the guest's dispatch can never be answered: nothing is runnable on its calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into());
             }
@@ -616,17 +610,22 @@ fn post_guest_start(
     _named: Option<(&str, &str)>,
     _row: Option<&str>,
     start: super::viewer_dispatch::DispatchStart,
-    answer: Option<&(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync)>,
-) -> Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> {
-    match (start(by)?, answer) {
-        (crate::resumable::Progress::Done(done), _) => Ok(Some(done)),
-        (progress, Some(answer)) => crate::resumable::drive_concurrent(kernel, progress, answer).map(Some),
-        (crate::resumable::Progress::Await { .. }, None) => Ok(None),
+    answer: &(dyn Fn(&crate::resumable::IoRequest) -> crate::resumable::IoAnswer + Sync),
+) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+    match start(by)? {
+        crate::resumable::Progress::Done(done) => Ok(done),
+        progress => crate::resumable::drive_concurrent(kernel, progress, answer),
     }
 }
 
+/// A guest with no host of its own answers each ask its steps park on as a host that provides nothing: the step takes the
+/// ask's failure route, as on every kernel with no host.
+fn no_host(_: &crate::resumable::IoRequest) -> crate::resumable::IoAnswer {
+    crate::resumable::IoAnswer::Unprovided
+}
+
 /// One dispatch into the guest `kernel` with no host of its own, for the tab `viewer` (the program when none), posted to
-/// the guest's process and waited on; a step that asks a host is refused, there is none.
+/// the guest's process and waited on; its asks are answered by [`no_host`].
 fn post_guest_dispatch(
     kernel: &Arc<RuntimeKernel>,
     by: &crate::kernel::Turn<'_>,
@@ -639,21 +638,17 @@ fn post_guest_dispatch(
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
         Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
-    post_guest_start(kernel, by, viewer, Some((trait_name, event)), row, start, None)?
-        .ok_or_else(|| super::KernelError::Internal(format!("the guest's dispatch of {trait_name} {event} asked a host, and a guest with no host has none to answer it")).into())
+    post_guest_start(kernel, by, viewer, Some((trait_name, event)), row, start, &no_host)
 }
 
-/// The outcomes of one tick firing on a guest with no host: a firing that parked on a host ask is refused, there is none.
+/// The outcomes of one tick firing on a guest with no host, its asks answered by [`no_host`].
 fn ticked(
-    posted: Result<Option<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError>,
+    posted: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>,
     trait_name: &str,
     tick: &str,
 ) -> Result<crate::resumable::DispatchOutcomes, AgentPortFailure> {
     match posted {
-        Ok(Some(done)) => Ok(done),
-        Ok(None) => Err(failure(format!(
-            "program/tick: tick {tick} of {trait_name} asked a host, and this guest has none"
-        ))),
+        Ok(done) => Ok(done),
         Err(error) => Err(failure(format!("program/tick: tick {tick} of {trait_name}: {error}"))),
     }
 }
@@ -870,7 +865,7 @@ fn dispatch_served(
     let (start_trait, start_row, start_event) = (trait_name.to_string(), row.map(str::to_string), event.to_string());
     let start: super::viewer_dispatch::DispatchStart =
         Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
-    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, None, start).naming(trait_name, event);
+    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(viewer.map(str::to_string), None, start).naming(trait_name, event);
     if let Some(row) = row {
         dispatch = dispatch.addressed_to(trait_name, row);
     }
@@ -3108,7 +3103,7 @@ impl crate::kernel::Turn<'_> {
             let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
             let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
             let event = orbital_core_base::bus_event::tick_event_key(&tick);
-            let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, None), &trait_name, &tick)?;
+            let done = ticked(post_guest_start(guest, &guest.host_turn(viewer.as_deref()), viewer.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host), &trait_name, &tick)?;
             starts.push(outcomes.len());
             stepped_in.extend(std::iter::repeat_n(viewer.clone(), done.len()));
             outcomes.extend(done);
@@ -3131,7 +3126,7 @@ impl crate::kernel::Turn<'_> {
                     let (start_trait, start_tick, start_rows) = (trait_name.clone(), tick.clone(), rows.clone());
                     let start: super::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &start_rows));
                     let event = orbital_core_base::bus_event::tick_event_key(&tick);
-                    ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, None), &trait_name, &tick)?
+                    ticked(post_guest_start(guest, &guest.host_turn(armed.as_deref()), armed.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, &no_host), &trait_name, &tick)?
                 };
                 starts.push(outcomes.len());
                 stepped_in.extend(std::iter::repeat_n(armed.clone(), done.len()));

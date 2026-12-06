@@ -620,16 +620,12 @@ mod tests {
         let kernel = Arc::new(kernel);
         let schedule = crate::kernel::schedule::Schedule::new();
         kernel.follow_schedule(schedule.clone(), "program");
-        let load = |label: &'static str| {
+        let load = || {
             let kernel = kernel.clone();
-            std::thread::spawn(move || {
-                let _owner = kernel.act_apart(label);
-                kernel.ensure_trait_loaded("Hear").unwrap()
-            })
+            std::thread::spawn(move || kernel.ensure_trait_loaded("Hear").unwrap())
         };
-        let (loading_a, loading_b) = (load("a"), load("b"));
-        schedule.await_at("a:lazy-load");
-        schedule.await_at("b:lazy-load");
+        let (loading_a, loading_b) = (load(), load());
+        assert_eq!(schedule.await_parked(2), ["program:lazy-load", "program:lazy-load"], "both owners are held where they saw the orbital pending");
         schedule.run_free();
         loading_a.join().unwrap();
         loading_b.join().unwrap();
@@ -648,14 +644,8 @@ mod tests {
     fn control_a_lazy_orbital_two_owners_need_one_after_the_other_is_loaded_once() {
         let source = files(false, false);
         let kernel = kernel_with(Some(source.clone()), false);
-        {
-            let _a = kernel.act_apart("a");
-            kernel.ensure_trait_loaded("Hear").unwrap();
-        }
-        {
-            let _b = kernel.act_apart("b");
-            kernel.ensure_trait_loaded("Hear").unwrap();
-        }
+        kernel.ensure_trait_loaded("Hear").unwrap();
+        kernel.ensure_trait_loaded("Hear").unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 1);
     }
 
