@@ -1124,9 +1124,11 @@ struct ParkedTurns {
 
 struct ParkedTurn {
     id: u64,
-    /// The process whose mailbox it goes back to: a store frame's message goes back to its frame's (P-058 L5).
+    /// The process whose mailbox it goes back to.
     who: ProcessId,
     turn: YieldedTurn,
+    /// The hold the park itself took on `who`, given back once the rest is back at the front of its mailbox.
+    hold: Option<SessionCallTurn>,
 }
 
 /// An instance a called unit parked on its process holds, and the store call it waits on.
@@ -1190,7 +1192,7 @@ pub(crate) struct SessionCallTurn {
 
 impl Drop for SessionCallTurn {
     fn drop(&mut self) {
-        let session = {
+        {
             let mut procs = self.pool.procs.lock();
             if let Some(proc) = procs.map.get_mut(&self.process) {
                 if let Some((trait_name, row)) = self.instance.take() {
@@ -1204,14 +1206,9 @@ impl Drop for SessionCallTurn {
                 proc.held = proc.held.saturating_sub(1);
             }
             procs.retire(&self.process);
-            self.process.is_session()
         };
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if session {
-            self.pool.wake_after_session_turn(self.pool.place_of(&self.process));
-        } else {
-            self.pool.wake_process(&self.process);
-        }
+        self.pool.wake_after_turn(&self.process);
         if let Some(holder) = self.holder {
             if let Some(runner) = self.pool.runner() {
                 if let Some(queue) = runner.here_queue() {
@@ -1462,13 +1459,13 @@ impl OwnerPool {
     /// the turn at the front of that mailbox.
     fn park(self: &Arc<Self>, who: ProcessId, turn: YieldedTurn, call: &super::store_park::StoreCall) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %who.spelled(), call = %call.key(), "owner:parked-on-call");
-        self.park_until(who, turn, |wake| call.when_ready(wake));
+        self.park_until(who, turn, None, |wake| call.when_ready(wake));
     }
 
     /// Park `turn`, whose dispatch waits on the reply to a call it sent another owner (P5-4), as [`Self::park`] does.
     fn park_on_owner_call(self: &Arc<Self>, who: ProcessId, turn: YieldedTurn, slot: &CalledSlot) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %who.spelled(), what = %turn.what, "owner:parked-on-owner-call");
-        self.park_until(who, turn, |wake| slot.when_ready(wake));
+        self.park_until(who, turn, None, |wake| slot.when_ready(wake));
     }
 
     /// Park `turn`, a message of store ask `frame` run on kernel `to` that waits on a call (P-058 L5): the frame's mailbox
@@ -1478,7 +1475,8 @@ impl OwnerPool {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, what = %turn.what, "owner:frame-parked");
         let who = ProcessId::Frame(frame.to_string());
         self.procs.lock().proc_mut(&who).held += 1;
-        self.park_until(who, turn, when_ready);
+        let hold = SessionCallTurn { pool: Arc::clone(self), process: who.clone(), instance: None, holder: None };
+        self.park_until(who, turn, Some(hold), when_ready);
     }
 
     /// Keep `what` as the latest park, numbered; the oldest of more than [`PARK_LOG`] goes.
@@ -1492,13 +1490,13 @@ impl OwnerPool {
         log.1.push_back((at, what));
     }
 
-    fn park_until(self: &Arc<Self>, who: ProcessId, mut turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
+    fn park_until(self: &Arc<Self>, who: ProcessId, mut turn: YieldedTurn, hold: Option<SessionCallTurn>, when_ready: impl FnOnce(super::store_park::Wake)) {
         turn.parked_ns = super::scheduler::clock_ns();
         let id = {
             let mut parked = self.parked.lock();
             let id = parked.next;
             parked.next += 1;
-            parked.turns.push(ParkedTurn { id, who, turn });
+            parked.turns.push(ParkedTurn { id, who, turn, hold });
             id
         };
         let pool = Arc::downgrade(self);
@@ -1514,12 +1512,7 @@ impl OwnerPool {
             let mut parked = self.parked.lock();
             parked.turns.iter().position(|held| held.id == id).map(|at| parked.turns.swap_remove(at))
         };
-        if let Some(ParkedTurn { who, mut turn, .. }) = woken {
-            if who.is_frame() {
-                if let Some(proc) = self.procs.lock().map.get_mut(&who) {
-                    proc.held = proc.held.saturating_sub(1);
-                }
-            }
+        if let Some(ParkedTurn { who, mut turn, hold, .. }) = woken {
             if !turn.abandoned {
                 let landed_ns = super::scheduler::clock_ns();
                 if turn.viewer {
@@ -1528,6 +1521,7 @@ impl OwnerPool {
                 turn.resume = Some(Resume { landed_ns });
             }
             self.send_front(who, Box::new(turn));
+            drop(hold);
         }
     }
 
@@ -1566,10 +1560,7 @@ impl OwnerPool {
             Unrun::SessionEnded => tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, message = %message.point_in(id), "owner message: a message of an ended session dropped unrun"),
         }
         match (why, id, message) {
-            (Unrun::Refused, ProcessId::Frame(frame), message) => {
-                drop(message);
-                self.refuse_call_of(frame);
-            }
+            (Unrun::Refused, _, OwnerMessage::Pass(pass)) => self.refuse_call_of(pass.call.key()),
             (Unrun::Refused, _, OwnerMessage::Call(_, call)) => call.end(super::call::Down::Refused(refused_text())),
             (Unrun::Refused, _, OwnerMessage::Dispatch(message)) => message.reply.send(Err(crate::resumable::DispatchError::Down(super::call::Down::Refused(refused_text())))),
             (Unrun::Refused, _, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. }) => {
@@ -1628,11 +1619,10 @@ impl OwnerPool {
         }
     }
 
-    /// A session's turn came back: wake the mailboxes placed on its own kernel, whose dispatches, ticks and end wait on it,
-    /// and each mailbox whose last scan met a completion, which may wait on it (a keyed ask completes where its row
-    /// lives). No other message waits on a session's turn.
-    fn wake_after_session_turn(self: &Arc<Self>, own: Option<usize>) {
-        let woken = self.wake_where(|id, proc| self.place_of(id) == own || proc.completions);
+    /// A process's turn came back: wake its own mailbox, whose messages waited on it, and each mailbox whose last scan met
+    /// a completion, which may wait on it (a keyed ask completes where its row lives). No other message waits on a turn.
+    fn wake_after_turn(self: &Arc<Self>, id: &ProcessId) {
+        let woken = self.wake_where(|other, proc| other == id || proc.completions);
         self.parks.session_turn_wakes.fetch_add(woken, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1832,7 +1822,6 @@ impl OwnerPool {
         let proc = procs.map.get(id)?;
         let session_waits = |session: &str| procs.map.get(&ProcessId::Session(session.to_string())).is_some_and(|session| session.held > 0);
         let hold = proc.held > 0;
-        let owner_held = hold && !id.is_session();
         let mut met_completion = false;
         let asking = proc.asking > 0;
         let at = proc.queue.iter().position(|message| match (message, runner) {
@@ -1848,21 +1837,15 @@ impl OwnerPool {
             // A call is always admitted, held or not: the turn holding its owner may be waiting on its caller (P-058 L1). Only
             // one to an instance a parked called unit holds waits (P-058 L2).
             (OwnerMessage::Call(unit, _), _) => !proc.instances.iter().any(|held| held.trait_name == self.row_owner(unit.trait_name()) && held.row == unit.row()),
-            _ if owner_held => false,
-            // A store frame's answer runs after the pass that asked, in the frame's own order: no dispatch's end postpones it.
-            (OwnerMessage::Completion(_), _) if id.is_frame() => true,
+            // A held process runs only what its parked turn names: its rest, a call, an answering dispatch. The rest waits.
+            _ if hold => false,
             (OwnerMessage::Completion(completion), Some(runner)) => {
                 met_completion = true;
                 !(self.program.upgrade().is_some_and(|program| program.keyed_open_anywhere(&completion.key)) || runner.completion_waits(&completion.key, &session_waits))
             }
-            (OwnerMessage::Tick { context, .. }, _) if context.session().is_some() => !hold,
-            // An end waits while a dispatch of the session is parked: it never blocks the worker that must run that
-            // dispatch's rest (EXEC-DIST-9).
-            (OwnerMessage::EndSession { .. }, _) => !hold,
-            (OwnerMessage::Dispatch(_), _) => !hold,
             // Host work waiting for its process runs after an end of its session already sent, which a mount it carries
             // then revives (EXEC-DIST-9).
-            (OwnerMessage::HostRun { .. }, _) => !hold && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
+            (OwnerMessage::HostRun { .. }, _) => !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
             _ => true,
         });
         let proc = procs.map.get_mut(id)?;
@@ -2659,7 +2642,7 @@ impl RuntimeKernel {
             ParkCounts::note(if on_owner { &pool.parks.on_owner_calls } else { &pool.parks.on_store_calls });
             pool.log_park(format!("children:{}", children.len()));
             note_rest(&turn, true);
-            pool.park_until(who, turn, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
+            pool.park_until(who, turn, None, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
             return Ok(());
         }
         let call = turn.continuation.parked_on_call().cloned();
@@ -4248,6 +4231,24 @@ mod store_ask_frame_tests {
         until("the message is postponed", || idle_holding(&pool, &line(""), 1));
         drop(held);
         until("the message ran once its process was released", || idle_holding(&pool, &line(""), 0));
+    }
+
+    // G-ORBITAL-CORE-339: one hold rule for every kind of process. A session whose own message is parked postpones a
+    // message no arm names, as a row does; the control is the same message to a session nothing holds.
+    #[test]
+    fn a_message_for_a_held_session_waits_in_its_mailbox_as_a_held_rows_does() {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        let viewer = ProcessId::Session("held-viewer".to_string());
+        let free = ProcessId::Session("free-viewer".to_string());
+        pool.procs.lock().proc_mut(&viewer).held += 1;
+        let held = SessionCallTurn { pool: Arc::clone(&pool), process: viewer.clone(), instance: None, holder: None };
+        assert!(pool.mail(viewer.clone(), tick_message()));
+        assert!(pool.mail(free.clone(), tick_message()));
+        until("control: the free session's message ran", || idle_holding(&pool, &free, 0));
+        until("the held session's message is postponed", || idle_holding(&pool, &viewer, 1));
+        drop(held);
+        until("the message ran once its session was released", || idle_holding(&pool, &viewer, 0));
     }
 
     fn row_elsewhere(kernel: &Arc<RuntimeKernel>, place: Option<usize>) -> String {
