@@ -2950,6 +2950,100 @@ mod kernel_step {
         assert_eq!((got["delivered"].as_bool(), got["failure"].is_null()), (Some(true), true), "control: a plain dry step runs: {got}");
         assert_eq!(guest_states(&kernel)["Src"], "idle", "the dry step left the guest as it was");
     }
+
+    fn entered_guest() -> serde_json::Value {
+        let waivers = json!({ "read": "test fixture: access is not under test", "create": "test fixture: access is not under test", "update": "test fixture: access is not under test", "delete": "test fixture: access is not under test" });
+        let lifecycle = |name: &str, entity: &str| {
+            json!({ "name": name, "linkedEntity": entity,
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT" },
+                        { "from": "idle", "to": "idle", "event": "WRITE", "effects": [["set", "@entity.n", 9]] }
+                    ] } })
+        };
+        let fields = json!([{ "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 5 }, { "name": "tag", "type": "string", "default": "t" }]);
+        json!({
+            "name": "Entered",
+            "typeContractVersion": 1,
+            "orbitals": [
+                { "name": "Docs",
+                  "entity": { "name": "Doc", "shared": true, "persistence": "persistent", "access_waivers": waivers, "collection": "docs", "fields": fields },
+                  "traits": [lifecycle("Quiet", "Doc")] },
+                { "name": "Cells",
+                  "entity": { "name": "Cell", "persistence": "runtime", "fields": fields },
+                  "traits": [lifecycle("Marker", "Cell")] },
+                { "name": "Slates",
+                  "entity": { "name": "Slate", "shared": true, "persistence": "runtime", "fields": fields },
+                  "traits": [lifecycle("Keeper", "Slate")] }
+            ]
+        })
+    }
+
+    fn kept(trait_name: &str, event: &str, entry: bool) -> serde_json::Value {
+        json!({ "trait": trait_name, "from": "idle", "event": event, "payload": {}, "entry": entry })
+    }
+
+    /// A kernel with the entered guest open, whose `STEP_<n>` commits `requests[n]` and keeps the answer in `stepped_<n>`.
+    fn committing_kernel(requests: &[serde_json::Value]) -> Arc<RuntimeKernel> {
+        let mut transitions = vec![open_transition()];
+        for (n, req) in requests.iter().enumerate() {
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("STEP_{n}"), "effects": [
+                ["kernel/commit", "@entity.guest", req, { "emit": { "success": format!("KEPT_{n}"), "failure": "REFUSED" } }]
+            ] }));
+            transitions.push(json!({ "from": "idle", "to": "idle", "event": format!("KEPT_{n}"), "effects": [
+                ["set", format!("@entity.stepped_{n}"), "@payload.value.step"]
+            ] }));
+        }
+        let kernel = opener_granted(serde_json::Value::Array(transitions), step_grant());
+        let program: Value = from_json_value(&json!({ "program": entered_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        kernel
+    }
+
+    fn committed(kernel: &RuntimeKernel, n: usize) -> serde_json::Value {
+        let answer = run(kernel, &format!("STEP_{n}"));
+        assert!(answer["refused"].is_null(), "the commit ran: {answer}");
+        answer[format!("stepped_{n}")].clone()
+    }
+
+    #[test]
+    fn a_committed_step_that_writes_nothing_on_a_persistent_shared_entity_answers_the_declared_defaults() {
+        let kernel = committing_kernel(&[kept("Quiet", "INIT", true)]);
+        let got = committed(&kernel, 0);
+        assert_eq!(got["fired"], true, "{got}");
+        assert_eq!((got["entity"]["n"].as_f64(), got["entity"]["tag"].as_str()), (Some(5.0), Some("t")), "{got}");
+    }
+
+    #[test]
+    fn control_a_committed_step_that_writes_nothing_on_a_runtime_entity_answers_the_declared_defaults() {
+        let kernel = committing_kernel(&[kept("Marker", "INIT", true)]);
+        let got = committed(&kernel, 0);
+        assert_eq!((got["entity"]["n"].as_f64(), got["entity"]["tag"].as_str()), (Some(5.0), Some("t")), "{got}");
+    }
+
+    #[test]
+    fn a_mount_entry_seed_forgets_what_the_trait_wrote_to_its_own_entity() {
+        let kernel = committing_kernel(&[kept("Marker", "WRITE", false), kept("Marker", "INIT", true)]);
+        assert_eq!(committed(&kernel, 0)["entity"]["n"], 9.0);
+        let got = committed(&kernel, 1);
+        assert_eq!(got["before"]["n"], 5.0, "the write to the trait's own frame is gone on entry: {got}");
+    }
+
+    #[test]
+    fn control_a_mount_entry_seed_keeps_what_was_written_to_a_shared_entitys_frame() {
+        let kernel = committing_kernel(&[kept("Keeper", "WRITE", false), kept("Keeper", "INIT", true)]);
+        assert_eq!(committed(&kernel, 0)["entity"]["n"], 9.0);
+        let got = committed(&kernel, 1);
+        assert_eq!(got["before"]["n"], 9.0, "a shared entity's frame outlasts a mount entry: {got}");
+    }
+
+    #[test]
+    fn control_a_lifecycle_step_that_is_not_an_entry_keeps_what_the_trait_wrote() {
+        let kernel = committing_kernel(&[kept("Marker", "WRITE", false), kept("Marker", "INIT", false)]);
+        assert_eq!(committed(&kernel, 0)["entity"]["n"], 9.0);
+        let got = committed(&kernel, 1);
+        assert_eq!(got["before"]["n"], 9.0, "only an entry starts the trait from the top: {got}");
+    }
 }
 
 // program/tick { guest } (owner ruling 2026-11-20): one tick pass of a guest with no host of its own, on the asking
@@ -3420,6 +3514,69 @@ mod hosted_step {
         assert_eq!(reads.load(Ordering::SeqCst), 0, "{got}");
         let emits = got["emits"].as_array().cloned().unwrap_or_default();
         assert!(emits.iter().any(|e| e["event"] == "MISS"), "{got}");
+    }
+
+    fn asking_guest() -> serde_json::Value {
+        json!({
+            "name": "Asking",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Asker", "linkedEntity": "Cell",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "ASK", "effects": [
+                                ["program/eval", { "name": "P", "typeContractVersion": 1, "orbitals": [] }, { "emit": { "success": "GOT", "failure": "MISS" } }]
+                            ] },
+                            { "from": "idle", "to": "idle", "event": "GOT" },
+                            { "from": "idle", "to": "idle", "event": "MISS" }
+                        ] } }]
+            }]
+        })
+    }
+
+    fn stepped_asking(hosted: bool) -> (Arc<RuntimeKernel>, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let kernel = opener_granted(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", if hosted { json!({ "split": true }) } else { json!({}) }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] },
+            { "from": "idle", "to": "idle", "event": "STEP", "effects": [
+                ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Asker", "from": "idle", "event": "ASK", "payload": {} }]]
+            ] }
+        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
+        if hosted {
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads) }))));
+        }
+        let program: Value = from_json_value(&json!({ "program": asking_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
+        (kernel, reads)
+    }
+
+    #[test]
+    fn a_step_on_a_guest_with_no_host_ends_a_substrate_ask_with_the_unprovided_failure_on_its_failure_route() {
+        let (kernel, reads) = stepped_asking(false);
+        let got = run(&kernel, "STEP")["got"].clone();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "{got}");
+        assert!(got["refused"].is_null(), "{got}");
+        assert!(!got.to_string().contains("awaiting host I/O"), "the ask is ended, never left parked: {got}");
+        let emits = got["emits"].as_array().cloned().unwrap_or_default();
+        assert!(emits.iter().any(|e| e["event"] == "MISS"), "the failure route fired: {got}");
+        assert!(got.to_string().contains("no substrate host configured for program/eval"), "{got}");
+    }
+
+    #[test]
+    fn control_a_hosted_guests_substrate_op_with_no_handler_fails_in_its_kernel_and_asks_its_host_nothing() {
+        let (kernel, reads) = stepped_asking(true);
+        let got = run(&kernel, "STEP")["got"].clone();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "{got}");
+        let emits = got["emits"].as_array().cloned().unwrap_or_default();
+        assert!(emits.iter().any(|e| e["event"] == "MISS"), "{got}");
+        assert!(got.to_string().contains("no substrate host configured for program/eval"), "{got}");
     }
 }
 

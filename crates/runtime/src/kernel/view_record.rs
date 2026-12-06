@@ -516,16 +516,32 @@ impl crate::kernel::Turn<'_> {
 
     /// A delegated leg carried the client's copy of the frame at `slot` (EXEC-DIST-11): the record holds those field
     /// values as what the client shows, so a host write is diffed against them and not against what the record last sent
-    /// (EXEC-DIST-7). A frame the record does not hold yet, or a session that keeps no record, changes nothing.
+    /// (EXEC-DIST-7). A field the browser reads that the copy lacks is dropped from the record, so the host's next write
+    /// of it is a difference and is sent. A frame the record does not hold yet, or a session that keeps no record, changes nothing.
     pub(super) fn hold_client_copy(&self, slot: &(String, String), copy: &Value) {
         let Cursor::Session(session) = self.view_cursor() else { return };
         let Some(fields) = copy.as_object() else { return };
         let frame = self.client_frame_key(slot);
+        let facts = self.browser_facts();
+        let narrowed = facts.reads.get(slot.0.as_str());
         let mut parts = self.view_records.parts.lock();
         let Some(record) = parts.get_mut(&session).and_then(|view| view.record.as_mut()) else { return };
         let logs = record.logs();
         let Some(held) = record.frames.get_mut(&frame) else { return };
         let mut changed = false;
+        let current = held.entity.to_value();
+        if let Some(current) = current.as_object() {
+            let lacking = |field: &str| fields.get(field).is_none() && narrowed.is_none_or(|read| read.keeps(field));
+            if current.keys().any(|field| lacking(field.as_str())) {
+                let kept: ValueMap = current
+                    .iter()
+                    .filter(|(field, _)| !lacking(field.as_str()))
+                    .map(|(field, value)| (field.clone(), value.clone()))
+                    .collect();
+                held.entity = SharedEntity::from_value_ref(&Value::object(kept));
+                changed = true;
+            }
+        }
         for (field, value) in fields.iter() {
             let field = field.clone();
             if held.entity.get(&field) != Some(value) {

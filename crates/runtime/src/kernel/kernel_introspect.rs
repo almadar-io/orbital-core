@@ -703,6 +703,16 @@ impl crate::kernel::Turn<'_> {
             return Err("a guest step nested inside a run of this kernel is refused: a crossing is a message to its process, never a step in place".to_string());
         }
         let commit = input.commit;
+        // EXEC-SEED-8: a mount's lifecycle seed enters its trait from the top, as `mount_traits` starts it natively.
+        if commit
+            && input.entry
+            && !input.own
+            && input.host.is_none()
+            && entity_id.is_none()
+            && crate::effects::response::LifecycleEvent::parse(event).is_some()
+        {
+            self.start_from_initial(&[input.trait_name.to_string()]);
+        }
         let held = self.snapshot_trait(input.trait_name, entity_id);
         let unmounted = held.state.is_empty();
         let held = if held.state.is_empty() {
@@ -769,6 +779,7 @@ impl crate::kernel::Turn<'_> {
             (None, Some(tick)) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
             (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), None, false),
         };
+        let framed = (input.host.is_none() && ran.is_ok()).then(|| self.step_frame(input.trait_name, row));
         drop(_kernel_answers);
         self.settle_mem(commit && ran.is_ok());
         self.settle_gpu(commit && ran.is_ok());
@@ -787,6 +798,9 @@ impl crate::kernel::Turn<'_> {
             .facts
             .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()));
         let mut answer = step_answer(&result, keyed.as_deref(), before, residence.as_ref());
+        if let (Some(framed), Value::Object(fields)) = (framed, &mut answer) {
+            fields.insert("entity".into(), result.entity_data.merged(&framed).to_value());
+        }
         if let (true, Value::Object(fields)) = (input.facts, &mut answer) {
             fields.insert("owesHost".into(), Value::Bool(self.step_owes_host(input.trait_name, &result)));
             fields.insert("entryBefore".into(), result.entry.as_ref().map_or(Value::Null, |entry| entry.entity_before.to_value()));

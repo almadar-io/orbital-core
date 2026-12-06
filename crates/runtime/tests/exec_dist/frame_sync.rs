@@ -547,6 +547,9 @@ fn publishing() -> OrbitalSchema {
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "CLOSE", "effects": [
                         ["set", "@entity.v", "@entity.panel"], ["set", "@entity.panel", ""],
+                        ["render-ui", "side", { "type": "guest-view", "program": "@entity.panel" }]] },
+                      { "from": "idle", "to": "idle", "event": "RESET", "effects": [
+                        ["set", "@entity.panel", ""],
                         ["render-ui", "side", { "type": "guest-view", "program": "@entity.panel" }]] }] } }
             ]
         }]
@@ -592,6 +595,49 @@ fn a_host_write_equal_to_its_old_copy_but_not_the_clients_is_sent() {
 #[test]
 fn a_host_write_equal_to_what_the_client_holds_is_not_sent_again() {
     let (answer, _host, _client) = close_panel_twice(None);
+    let sent = serde_json::to_string(&answer.frames).unwrap();
+    assert!(!sent.contains("panel"), "{sent}");
+}
+
+/// The host closes the panel, then resets it; the second leg carries the client's copy of `Publisher`'s frame, without `panel`
+/// when `without_panel`. Answers the second close.
+fn second_close_carrying(without_panel: bool) -> EventResponse {
+    let host = EmbeddedServer::new(publishing()).unwrap();
+    host.set_stateful(true);
+    crate::support::mount_session(&host, "Main", "tab");
+    let client = EmbeddedKernel::new(publishing(), "tab").unwrap();
+    let mut answers = Vec::new();
+    for event in ["CLOSE", "RESET"] {
+        let wire = client.dispatch("Publisher", None, event, Value::Null).unwrap();
+        for mut posted in legs_of(&client, &wire) {
+            if !answers.is_empty() {
+                let copy = if without_panel { json!({ "v": "" }) } else { json!({ "v": "", "panel": "" }) };
+                posted.leg.entity_by_trait = Some(orbital_core_base::value::ValueMap::from_iter([(
+                    "Publisher".into(),
+                    from_json_value(&copy).unwrap(),
+                )]));
+            }
+            let answer = run(&host, &posted.orbital, posted.leg.clone());
+            fold(&client, &posted, &answer);
+            answers.push(answer);
+        }
+    }
+    answers.pop().expect("a second answer")
+}
+
+/// G-CROSS-1017: the client's carried copy lacks `panel`, which the record last sent as ""; the host writes "" again.
+/// The client holds no `panel`, so the write is a difference and is sent (EXEC-DIST-7).
+#[test]
+fn a_host_write_of_a_field_the_clients_carried_copy_lacks_is_sent_even_when_equal_to_the_last_sent_value() {
+    let answer = second_close_carrying(true);
+    let sent = serde_json::to_string(&answer.frames).unwrap();
+    assert!(sent.contains("panel"), "the client lacks `panel` and the host's write was not sent: {sent} WHOLE {}", serde_json::to_string(&answer).unwrap());
+}
+
+/// Control: the carried copy holds `panel` as "", so the same host write is not sent again.
+#[test]
+fn control_a_host_write_equal_to_the_value_the_carried_copy_holds_is_not_sent_again() {
+    let answer = second_close_carrying(false);
     let sent = serde_json::to_string(&answer.frames).unwrap();
     assert!(!sent.contains("panel"), "{sent}");
 }
