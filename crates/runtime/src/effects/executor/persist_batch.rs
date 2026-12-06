@@ -292,7 +292,7 @@ impl EffectExecutor {
             emit: None,
         };
         let Some(persistence) = self.persistence.clone() else {
-            return EffectResult::noop(effect, "no persistence handler configured");
+            return Self::no_store_handler(effect, "Persist batch", "", "no persistence handler configured");
         };
         let evaluated = match SExpression::try_from(ops.clone())
             .map_err(Into::into)
@@ -546,5 +546,33 @@ impl EffectExecutor {
             completed.push(batch_entry(b, &result));
         }
         batch_summary(effect, completed, total)
+    }
+}
+
+#[cfg(test)]
+mod no_handler_tests {
+    use super::*;
+    use orbital_core_base::effect_types::FetchEmit;
+    use orbital_core_base::json_value::from_json_value;
+
+    fn create_batch() -> Effect {
+        let ops = from_json_value(&serde_json::json!([["create", "Note", { "id": "n1" }]])).unwrap();
+        Effect::PersistBatch { ops, emit: None }
+    }
+
+    #[test]
+    fn a_persist_batch_on_a_host_with_no_persistence_handler_fails_typed_and_routes_its_declared_failure() {
+        let result = EffectExecutor::server().execute(&create_batch(), &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.error.as_deref(), Some("no persistence handler configured"));
+        let emit = FetchEmit { success: Some("SAVED".into()), failure: Some("SAVE_FAILED".into()), ..FetchEmit::default() };
+        assert_eq!(result.with_declared_routes(&emit).routed_failure().as_deref(), Some("SAVE_FAILED"));
+    }
+
+    #[test]
+    fn control_a_persist_batch_on_a_host_with_a_persistence_handler_still_succeeds() {
+        let executor = EffectExecutor::server().with_persistence(Arc::new(InMemoryPersistence::new()));
+        let result = executor.execute(&create_batch(), &BindingContext::new());
+        assert!(result.is_executed(), "{result:?}");
     }
 }

@@ -470,7 +470,7 @@ mod guest_ticker {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount(&self, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
+        fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<DispatchOutcomes, String> {

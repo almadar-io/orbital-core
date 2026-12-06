@@ -45,7 +45,7 @@ impl EffectExecutor {
                 effect,
             )
         } else {
-            EffectResult::noop(effect, "no persistence handler configured")
+            Self::no_store_handler(effect, "Persist", entity_type, "no persistence handler configured")
         }
     }
 
@@ -712,8 +712,44 @@ impl EffectExecutor {
                 }
             }
         } else {
-            EffectResult::noop(effect, "no persistence handler configured")
+            Self::no_store_handler(effect, "Persist", entity_type, "no persistence handler configured")
         }
+    }
+}
+
+#[cfg(test)]
+mod no_handler_tests {
+    use super::*;
+    use orbital_core_base::effect_types::FetchEmit;
+
+    fn create_note() -> Effect {
+        let mut row = ValueMap::default();
+        row.insert("id".into(), Value::string("n1"));
+        Effect::Persist {
+            operation: PersistOperation::Create,
+            entity_type: "Note".to_string(),
+            data: Value::object(row),
+            id: None,
+            emit: None,
+            guard: None,
+            before: false,
+        }
+    }
+
+    #[test]
+    fn a_persist_on_a_host_with_no_persistence_handler_fails_typed_and_routes_its_declared_failure() {
+        let result = EffectExecutor::server().execute(&create_note(), &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.error.as_deref(), Some("no persistence handler configured"));
+        let emit = FetchEmit { success: Some("SAVED".into()), failure: Some("SAVE_FAILED".into()), ..FetchEmit::default() };
+        assert_eq!(result.with_declared_routes(&emit).routed_failure().as_deref(), Some("SAVE_FAILED"));
+    }
+
+    #[test]
+    fn control_a_persist_on_a_host_with_a_persistence_handler_still_succeeds() {
+        let executor = EffectExecutor::server().with_persistence(Arc::new(InMemoryPersistence::new()));
+        let result = executor.execute(&create_note(), &BindingContext::new());
+        assert!(result.is_executed(), "{result:?}");
     }
 }
 

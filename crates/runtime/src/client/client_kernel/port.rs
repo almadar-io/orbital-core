@@ -189,6 +189,9 @@ pub enum ClientIn {
     Location { path: String },
     /// The host read the lazy file [`ClientOut::ReadLazy`] `ask` named; the navigation waiting on it continues.
     LazyRead { ask: u64, answer: LazyAnswer },
+    /// The host finished the `host-ask` of `op`: `succeeded` when it answered `ok`. A completed `auth/sign-out` drops
+    /// the identity the host kept ([`ClientOut::KeepIdentity`]).
+    HostAsked { op: String, succeeded: bool },
     /// The viewer is about to open `path` (the pointer reached a link to it): when its page's program is lazy and not
     /// loaded, the kernel asks for the file now, once, so the navigation finds it loaded. A path the kernel already
     /// holds asks for nothing.
@@ -483,6 +486,8 @@ pub enum FeedFolded {
 #[derive(Default)]
 struct Kept {
     identity: Option<FrameIdentity>,
+    /// The identity the kernel still held when a sign-out dropped the kept one: not kept again until a frame changes it.
+    signed_out: Option<FrameIdentity>,
     /// `None` until the session first names a locale; then the locale kept, `None` when dropped.
     locale: Option<Option<String>>,
 }
@@ -1148,6 +1153,16 @@ impl ClientPort {
             ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
             ClientIn::LazyRead { ask, answer } => self.lazy_read(input, ask, answer),
             ClientIn::Prefetch { path } => self.prefetch(input, &path),
+            ClientIn::HostAsked { op, succeeded } => {
+                if succeeded && op == "auth/sign-out" {
+                    let held = self.kernel.embedded.session_identity_frame();
+                    let mut state = self.state.lock();
+                    state.kept.identity = None;
+                    state.kept.signed_out = held;
+                    state.outbox.push_back(ClientOut::KeepIdentity { identity: None });
+                }
+                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+            }
             ClientIn::Start => match self.kernel.embedded.page_circuit(None, None) {
                 Ok(circuit) => match circuit.route {
                     Some(route) => self.open_page(input, &route, None, None, HistoryStep::Replace, false),
@@ -1571,7 +1586,8 @@ impl ClientPort {
         let identity = self.kernel.embedded.session_identity_frame();
         let locale = self.session_locale();
         let mut state = self.state.lock();
-        if let Some(identity) = identity {
+        if let Some(identity) = identity.filter(|identity| state.kept.signed_out.as_ref() != Some(identity)) {
+            state.kept.signed_out = None;
             if state.kept.identity.as_ref() != Some(&identity) {
                 state.kept.identity = Some(identity.clone());
                 let identity = identity.user.is_some().then_some(identity);

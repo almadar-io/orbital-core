@@ -390,7 +390,8 @@ impl EffectExecutor {
             }
             EffectResult::executed(effect)
         } else {
-            EffectResult::noop(effect, "no service handler configured")
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "cancel-call effect failed: no service handler configured");
+            EffectResult::failed(effect, "no service handler configured")
         }
     }
 
@@ -562,5 +563,36 @@ impl EffectExecutor {
         let mut result = EffectResult::failed(effect, &failure.message);
         result.return_value = Some(Value::array(failure.errors));
         result
+    }
+}
+
+#[cfg(test)]
+mod no_handler_tests {
+    use super::*;
+
+    struct Canceller;
+
+    impl ServiceHandler for Canceller {
+        fn call(&self, _: &str, _: &str, _: &Value, _: Option<&str>, _: Option<&ServiceCaller>) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+
+        fn cancel(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cancel_call_on_a_host_with_no_service_handler_fails_typed_instead_of_doing_nothing() {
+        let result = EffectExecutor::server().execute(&Effect::CancelCall { key: "k".into() }, &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.error.as_deref(), Some("no service handler configured"));
+    }
+
+    #[test]
+    fn control_a_cancel_call_on_a_host_with_a_service_handler_still_succeeds() {
+        let executor = EffectExecutor::server().with_service_handler(Arc::new(Canceller));
+        let result = executor.execute(&Effect::CancelCall { key: "k".into() }, &BindingContext::new());
+        assert!(result.is_executed(), "{result:?}");
     }
 }

@@ -98,10 +98,11 @@ fn cancel_call_on_a_list_with_a_non_string_member_fails_before_cancelling_any() 
 }
 
 #[test]
-fn cancel_call_without_a_service_handler_is_a_noop_on_a_server() {
+fn cancel_call_without_a_service_handler_fails_on_a_server() {
     let executor = EffectExecutor::server();
     let effect = Effect::CancelCall { key: "k".into() };
-    assert!(executor.execute(&effect, &BindingContext::new()).is_noop());
+    let result = executor.execute(&effect, &BindingContext::new());
+    assert!(result.is_failed(), "{result:?}");
 }
 
 #[test]

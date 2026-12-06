@@ -201,13 +201,22 @@ impl crate::kernel::Turn<'_> {
         if let Some(refusal) = refused {
             // A refused success completion reaches the asker's failure route, whether its own payload or a payload its
             // cascade emits broke a declared contract: the asker always hears an answer (owner 2026-11-12, G-CROSS-581).
+            let error = format!("{} was refused: {refusal}", route.event);
+            let Some(failure) = failure else {
+                // No failure route is declared: the ask ends in the named failure (`kind: invalid`, what a route's
+                // `kind` would say) handed to whoever drives the completion, never a warning and a quiet end.
+                tracing::error!(
+                    target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                    trait_name = %site.trait_name, event = %route.event, key = program_call_key(key), kind = FailureKind::Invalid.as_str(),
+                    "{error}; the asker declares no failure route",
+                );
+                return RouteEnd::Done(Err(DispatchError::Kernel(KernelError::PayloadInvalid(error))));
+            };
             tracing::warn!(
                 target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-                trait_name = %site.trait_name, event = %route.event, refusal = %refusal, routed_to_failure = failure.is_some(),
+                trait_name = %site.trait_name, event = %route.event, refusal = %refusal, routed_to_failure = true,
                 "a completion payload broke its route's declared contract",
             );
-            let Some(failure) = failure else { return RouteEnd::Done(result) };
-            let error = format!("{} was refused: {refusal}", route.event);
             RuntimeKernel::to_failure_route(route, key, failure, error, FailureKind::Invalid);
             return RouteEnd::Again;
         }
@@ -284,4 +293,78 @@ pub(crate) enum RouteEnd {
     Done(Result<DispatchOutcomes, DispatchError>),
     /// The route goes on to its failure route, to be started.
     Again,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use crate::resumable::CallRoutes;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::types::OrbitalSchema;
+
+    fn asker_kernel() -> Arc<RuntimeKernel> {
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Asker", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                    "events": [
+                        { "key": "DONE", "name": "Done", "payloadSchema": [{ "name": "n", "type": "number" }] },
+                        { "key": "FAILED", "name": "Failed", "payloadSchema": [{ "name": "error", "type": "string" }, { "name": "kind", "type": "string" }, { "name": "key", "type": "string" }] }
+                    ],
+                    "transitions": [
+                        { "from": "idle", "to": "done", "event": "DONE" },
+                        { "from": "idle", "to": "failed", "event": "FAILED" }
+                    ]
+                } }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn site(failure: Option<&str>) -> CallSite {
+        CallSite {
+            orbital: None,
+            trait_name: "Asker".to_string(),
+            follow_on: false,
+            entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(),
+            emit: CallRoutes { success: Some("DONE".to_string()), failure: failure.map(str::to_string), ..CallRoutes::default() },
+        }
+    }
+
+    fn row_asks(request: &IoRequest) -> IoAnswer {
+        match request {
+            IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
+            other => panic!("the completion asks only for its row, got {other:?}"),
+        }
+    }
+
+    fn refused_payload() -> Value {
+        from_json_value(&serde_json::json!({ "n": "one" })).unwrap()
+    }
+
+    #[test]
+    fn a_refused_success_payload_with_no_failure_route_ends_the_ask_in_a_named_invalid_failure() {
+        let kernel = asker_kernel();
+        let delivered = kernel.program_turn().dispatch_route(&site(None), "k1", "DONE".to_string(), refused_payload(), false, &row_asks);
+        let Err(error) = delivered.result else { panic!("the refusal ends the ask in an error") };
+        assert!(error.to_string().starts_with("DONE was refused:"), "{error}");
+        assert_eq!(error.failure_kind(), FailureKind::Invalid);
+        assert!(!delivered.failed, "no failure route ran");
+    }
+
+    #[test]
+    fn control_a_refused_success_payload_with_a_declared_failure_route_fires_that_route() {
+        let kernel = asker_kernel();
+        let delivered = kernel.program_turn().dispatch_route(&site(Some("FAILED")), "k1", "DONE".to_string(), refused_payload(), false, &row_asks);
+        assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
+        assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
+        assert_eq!(delivered.payload.get_path("kind").and_then(Value::as_str), Some("invalid"));
+    }
 }

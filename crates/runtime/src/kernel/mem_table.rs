@@ -18,7 +18,7 @@ const BLOCK: &str = "Block";
 const BORROW: &str = "Borrow";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArenaKind {
+pub(super) enum ArenaKind {
     Bump,
     Stack,
     Shared,
@@ -169,6 +169,8 @@ struct ArenaEntry {
     reserved: Arc<AtomicU64>,
     /// The dispatch a `stack` arena lives for.
     dispatch: Option<u64>,
+    /// The viewer session whose step minted it, freed with that session; `None` for a program-owned arena.
+    session: Option<Arc<str>>,
     /// The storage of a `shared` arena.
     shared: Option<Arc<SharedArena>>,
     /// Held from another kernel: its committed blocks are reachable here by atomic cell ops and, once frozen, by reads;
@@ -389,11 +391,11 @@ impl MemTable {
         self.blocks.iter().any(|(id, block)| block.arena == arena && self.block_borrowed(*id))
     }
 
-    fn arena_new(&mut self, kind: ArenaKind, capacity: u64, dispatch: Option<u64>) -> Result<Value, OsError> {
+    pub(super) fn arena_new(&mut self, kind: ArenaKind, capacity: u64, dispatch: Option<u64>, session: Option<Arc<str>>) -> Result<Value, OsError> {
         let capacity_int = as_int64(capacity)?;
         let id = self.mint()?;
         let shared = (kind == ArenaKind::Shared).then(|| Arc::new(SharedArena::new(capacity)));
-        self.arenas.insert(id, ArenaEntry { kind, capacity, used: 0, reserved: Arc::new(AtomicU64::new(0)), dispatch, shared, adopted: false });
+        self.arenas.insert(id, ArenaEntry { kind, capacity, used: 0, reserved: Arc::new(AtomicU64::new(0)), dispatch, session, shared, adopted: false });
         Ok(record([(
             "arena",
             sealed(
@@ -704,6 +706,7 @@ impl MemTable {
                 used: capacity,
                 reserved: Arc::new(AtomicU64::new(capacity)),
                 dispatch: None,
+                session: None,
                 shared: Some(arena),
                 adopted: true,
             },
@@ -726,6 +729,13 @@ impl MemTable {
             .filter(|(_, arena)| arena.kind == ArenaKind::Stack && arena.dispatch == Some(dispatch))
             .map(|(id, _)| *id)
             .collect();
+        for id in dead {
+            self.discard_arena(id);
+        }
+    }
+
+    fn end_session(&mut self, session: &str) {
+        let dead: Vec<i64> = self.arenas.iter().filter(|(_, arena)| arena.session.as_deref() == Some(session)).map(|(id, _)| *id).collect();
         for id in dead {
             self.discard_arena(id);
         }
@@ -799,6 +809,13 @@ impl RuntimeKernel {
         }
     }
 
+    /// A session ended: every arena its steps minted, with its blocks and borrows, is freed; a program-owned arena stays.
+    pub(super) fn end_session_mem(&self, session: &str) {
+        if self.mem.read().arenas.values().any(|arena| arena.session.as_deref() == Some(session)) {
+            self.mem.write().end_session(session);
+        }
+    }
+
     fn mem_granted(&self, orbital: Option<&str>, need: &OsRequirement) -> Result<(), OsError> {
         if self.program().os_grants.allows(orbital, need) {
             return Ok(());
@@ -867,7 +884,7 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    fn with_staged_mem<R>(&self, f: impl FnOnce(&mut MemTable) -> R) -> R {
+    pub(super) fn with_staged_mem<R>(&self, f: impl FnOnce(&mut MemTable) -> R) -> R {
         let scratch = self.scratch();
         let mut staged = scratch.mem_change.write();
         f(staged.get_or_insert_with(|| {
@@ -952,7 +969,8 @@ impl crate::kernel::Turn<'_> {
                     ),
                     ArenaKind::Bump | ArenaKind::Shared => None,
                 };
-                self.with_staged_mem(|table| table.arena_new(kind, capacity, dispatch))
+                let session = self.thread_session();
+                self.with_staged_mem(|table| table.arena_new(kind, capacity, dispatch, session))
             }
             OsOp::ArenaDrop => {
                 let arena = handle(args.first(), ARENA)?;
@@ -1028,7 +1046,7 @@ mod tests {
     /// staged table replaces the committed one only on commit, as `settle_mem` does.
     fn step(committed: &mut MemTable, commits: bool) -> i64 {
         let mut staged = committed.clone();
-        let arena = staged.arena_new(ArenaKind::Shared, 64, None).unwrap();
+        let arena = staged.arena_new(ArenaKind::Shared, 64, None, None).unwrap();
         let arena_id = handle(arena.get("arena"), ARENA).unwrap();
         let block = staged.alloc(arena_id, 16, 8).unwrap();
         let block_id = handle(block.get("block"), BLOCK).unwrap();
@@ -1093,7 +1111,7 @@ mod tests {
     }
 
     fn bump(table: &mut MemTable, capacity: u64) -> i64 {
-        let arena = table.arena_new(ArenaKind::Bump, capacity, None).unwrap();
+        let arena = table.arena_new(ArenaKind::Bump, capacity, None, None).unwrap();
         handle(arena.get("arena"), ARENA).unwrap()
     }
 
@@ -1193,7 +1211,7 @@ mod tests {
     }
 
     fn arena_made_in_a_step_of(turn: &crate::kernel::Turn<'_>) -> i64 {
-        turn.with_staged_mem(|table| handle(table.arena_new(ArenaKind::Bump, 64, None).unwrap().get("arena"), ARENA).unwrap())
+        turn.with_staged_mem(|table| handle(table.arena_new(ArenaKind::Bump, 64, None, None).unwrap().get("arena"), ARENA).unwrap())
     }
 
     #[test]
@@ -1283,7 +1301,7 @@ mod tests {
         a.settle_mem(&program, true);
         let made = arena_made_in_a_step(&program, &a);
         b.staged_mem(&program, |table| {
-            let arena = handle(table.arena_new(ArenaKind::Bump, 64, None).unwrap().get("arena"), ARENA).unwrap();
+            let arena = handle(table.arena_new(ArenaKind::Bump, 64, None, None).unwrap().get("arena"), ARENA).unwrap();
             table.alloc(arena, 8, 8).unwrap();
             table.arena_drop(before).unwrap();
         });

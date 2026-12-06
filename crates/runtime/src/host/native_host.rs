@@ -497,7 +497,7 @@ pub(crate) mod tests {
         fn register(&self, _schema: OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount(&self, _route: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+        fn mount(&self, _route: Option<&str>, _crumb: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
         }
         fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {

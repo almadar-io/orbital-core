@@ -836,3 +836,41 @@ fn a_ported_client_asks_its_host_to_keep_the_identity_only_when_it_changes() {
     port.post(ClientIn::FeedFrame { id: None, data: frame.to_string() });
     assert_eq!(kept(&port), vec![None], "the anonymous session drops the kept identity");
 }
+
+fn kept_identities(port: &orbital_core_runtime::client::ClientPort) -> Vec<Option<serde_json::Value>> {
+    use orbital_core_runtime::client::ClientOut;
+    port.run(0);
+    std::iter::from_fn(|| port.take())
+        .filter_map(|out| match out {
+            ClientOut::KeepIdentity { identity } => Some(identity.and_then(|i| i.user).map(|u| serde_json::to_value(u).unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn port_keeping_ada() -> orbital_core_runtime::client::ClientPort {
+    use orbital_core_runtime::client::{ClientIn, ClientPort, LegAnswer};
+    let port = ClientPort::new(header_schema(), "tab").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Kept { identity: Some(identity_frame(json!({ "id": "u1", "name": "Ada" }))), locale: None, trails: None });
+    assert_eq!(kept_identities(&port).len(), 1, "the identity is kept before the sign-out");
+    port
+}
+
+#[test]
+fn a_ported_client_drops_the_kept_identity_when_the_hosts_sign_out_ask_completes() {
+    use orbital_core_runtime::client::ClientIn;
+    let port = port_keeping_ada();
+    port.post(ClientIn::HostAsked { op: "auth/sign-out".to_string(), succeeded: true });
+    assert_eq!(kept_identities(&port), vec![None], "the completed sign-out drops the kept identity");
+    assert!(kept_identities(&port).is_empty(), "the held identity is not kept again before a frame changes it");
+}
+
+#[test]
+fn control_a_failed_sign_out_ask_or_another_hosts_ask_keeps_the_identity() {
+    use orbital_core_runtime::client::ClientIn;
+    let port = port_keeping_ada();
+    port.post(ClientIn::HostAsked { op: "auth/sign-out".to_string(), succeeded: false });
+    port.post(ClientIn::HostAsked { op: "audio/play-sound".to_string(), succeeded: true });
+    assert!(kept_identities(&port).is_empty(), "nothing drops the kept identity");
+}

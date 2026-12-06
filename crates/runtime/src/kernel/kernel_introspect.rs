@@ -447,7 +447,7 @@ impl super::guest_hosting::GuestHost for SelfHost {
     fn register(&self, _: OrbitalSchema) -> Result<(), String> {
         Err("a kernel stepping itself registers nothing".to_string())
     }
-    fn mount(&self, _: Option<&str>, _: &[crate::effects::MountSeed], _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
+    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::MountSeed], _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
         Err("a kernel stepping itself mounts nothing".to_string())
     }
     fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<crate::resumable::DispatchOutcomes, String> {

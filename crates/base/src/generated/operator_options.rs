@@ -965,11 +965,12 @@ pub struct ProgramNavigateOptions {
     pub remount: Option<bool>,
     pub mount: Option<bool>,
     pub local: Option<bool>,
+    pub crumb: Option<String>,
 }
 
 impl ProgramNavigateOptions {
     pub const OPERATOR: &'static str = "program/navigate";
-    pub const FIELDS: &'static [&'static str] = &["guest", "route", "rows", "remount", "mount", "local"];
+    pub const FIELDS: &'static [&'static str] = &["guest", "route", "rows", "remount", "mount", "local", "crumb"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1004,12 +1005,16 @@ impl ProgramNavigateOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "local", expected: "true or false" })?),
         };
-        Ok(Self { guest, route, rows, remount, mount, local })
+        let crumb = match fields.get("crumb") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "crumb", expected: "text" })?),
+        };
+        Ok(Self { guest, route, rows, remount, mount, local, crumb })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { guest: _, route: _, rows: _, remount: _, mount: _, local: _ } = self;
+        let Self { guest: _, route: _, rows: _, remount: _, mount: _, local: _, crumb: _ } = self;
         Self::FIELDS
     }
 }

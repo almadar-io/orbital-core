@@ -1042,6 +1042,9 @@ fn shop_opener() -> Arc<RuntimeKernel> {
         { "from": "idle", "to": "idle", "event": "REMOUNT", "effects": [
             ["program/navigate", { "guest": "@entity.guest", "route": "@payload.route", "rows": "@payload.rows", "remount": true }, { "emit": emit() }]
         ] },
+        { "from": "idle", "to": "idle", "event": "NAV_CRUMB", "effects": [
+            ["program/navigate", { "guest": "@entity.guest", "route": "@payload.route", "rows": "@payload.rows", "crumb": "@payload.crumb" }, { "emit": emit() }]
+        ] },
         { "from": "idle", "to": "idle", "event": "NAV_SEEDS", "effects": [
             ["program/navigate", { "guest": "@entity.guest", "route": "@payload.route", "mount": false }, { "emit": emit() }]
         ] }
@@ -1254,6 +1257,49 @@ fn a_guest_runs_a_mount_listener_that_is_also_a_page_seed_before_any_seed_lifecy
 fn control_a_guest_without_a_mount_listener_mounts_its_page_on_an_empty_store() {
     let (_, after) = open_shop(shop_with_mount_seeder(false), json!({ "route": "/list" }));
     assert!(painted(&after["got"]).contains(&"none listed".to_string()), "{after}");
+}
+
+/// `shop()` with a boot trait that hears each route mount's `$MOUNT` and stores a row only when the navigate's crumb is "Seven".
+fn shop_with_crumb_seeder() -> serde_json::Value {
+    let mut program = shop();
+    let seeder = json!({
+        "name": "Seeder",
+        "linkedEntity": "ShopItem",
+        "listens": [{ "event": "$MOUNT", "triggers": "SEED" }],
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "events": [{ "key": "SEED", "name": "SEED", "payload": [
+                { "name": "route", "type": "string", "required": true },
+                { "name": "crumb", "type": "string" }
+            ] }],
+            "transitions": [
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [] },
+                { "from": "idle", "to": "idle", "event": "SEED", "guard": ["=", "@payload.crumb", "Seven"], "effects": [
+                    ["persist", "create", "ShopItem", { "name": "crumb Seven" }]
+                ] }
+            ]
+        }
+    });
+    program["orbitals"][0]["traits"].as_array_mut().unwrap().push(seeder);
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().iter_mut()
+        .find(|p| p["name"] == "Bg").unwrap()["traits"].as_array_mut().unwrap().push(json!({ "ref": "Seeder" }));
+    program
+}
+
+#[test]
+fn a_guest_navigate_carries_its_crumb_into_the_route_mount() {
+    let (kernel, _) = open_shop(shop_with_crumb_seeder(), json!({ "route": "/other" }));
+    let after = shop_event(&kernel, "NAV_CRUMB", json!({ "route": "/list", "rows": [], "crumb": "Seven" }));
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+    assert!(painted(&after["got"]).contains(&"crumb Seven".to_string()), "the $MOUNT listener heard the navigate's crumb before ListT's INIT fetch: {after}");
+}
+
+#[test]
+fn control_a_guest_navigate_without_a_crumb_delivers_none() {
+    let (kernel, _) = open_shop(shop_with_crumb_seeder(), json!({ "route": "/other" }));
+    let after = shop_event(&kernel, "NAV", json!({ "route": "/list", "rows": [] }));
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+    assert!(painted(&after["got"]).contains(&"none listed".to_string()), "no crumb, no crumb row: {after}");
 }
 
 #[test]
@@ -1959,7 +2005,7 @@ mod host_ticks_unwatched_guests {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount(&self, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
+        fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
@@ -3010,7 +3056,7 @@ mod hosted_step {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount(&self, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
+        fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
         fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value) -> Result<DispatchOutcomes, String> {

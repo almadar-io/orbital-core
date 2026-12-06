@@ -225,6 +225,12 @@ impl SessionLives {
         let now = self.program.read().as_ref().and_then(std::sync::Weak::upgrade).map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
         let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key, now)).unwrap_or_default();
         contain_end_step(session, "mounts", || self.mounts.write().release(&key));
+        contain_end_step(session, "arenas and gpu devices", || {
+            if let Some(kernel) = self.program.read().as_ref().and_then(std::sync::Weak::upgrade) {
+                kernel.end_session_mem(session);
+                kernel.end_session_gpu(session);
+            }
+        });
         if let Some(rows) = self.rows.get() {
             contain_end_step(session, "entity rows", || rows.delete_unheld(&self.tables.records, &dropped.rows));
         }
@@ -729,6 +735,39 @@ mod tests {
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
         drop(stream);
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]), "the second free emptied the ended mark");
+    }
+
+    fn arena_in(kernel: &RuntimeKernel, session: Option<&str>) {
+        let turn = kernel.host_turn(session);
+        let owner = turn.thread_session();
+        turn.with_staged_mem(|table| table.arena_new(crate::kernel::mem_table::ArenaKind::Bump, 64, None, owner)).expect("an arena");
+        turn.settle_mem(true);
+    }
+
+    fn arenas_held(kernel: &RuntimeKernel) -> usize {
+        kernel.mem.read().entry_count()
+    }
+
+    #[test]
+    fn a_session_that_minted_an_arena_frees_it_when_it_ends() {
+        let kernel = program();
+        arena_in(&kernel, Some("ana"));
+        assert_eq!(arenas_held(&kernel), 1);
+        kernel.free_session("ana");
+        assert_eq!(arenas_held(&kernel), 0, "the arena outlived the session that minted it");
+    }
+
+    #[test]
+    fn control_another_sessions_arena_and_a_program_owned_arena_survive_a_sessions_end() {
+        let kernel = program();
+        arena_in(&kernel, Some("ana"));
+        arena_in(&kernel, Some("bo"));
+        arena_in(&kernel, None);
+        assert_eq!(arenas_held(&kernel), 3);
+        kernel.free_session("ana");
+        assert_eq!(arenas_held(&kernel), 2, "the end freed an arena another session or the program owns");
+        kernel.free_session("bo");
+        assert_eq!(arenas_held(&kernel), 1, "a session's end freed the program-owned arena");
     }
 
     /// A session trait whose `pulse` tick, in any state, sets `@entity.n`.

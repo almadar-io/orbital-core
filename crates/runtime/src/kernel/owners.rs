@@ -691,6 +691,8 @@ pub struct OwnerCompletion {
     pub kind: CompletionKind,
     /// What the sender holds until the completion has run or is dropped unrun.
     pub receipt: Option<Receipt>,
+    /// The process whose mailbox takes it, as the ask booked it (`RuntimeKernel::completion_receiver`).
+    pub(crate) receiver: ProcessId,
     /// What the answered ask's step stepped in, held for it when the wait began.
     pub(crate) context: Arc<super::viewer_dispatch::RunContext>,
 }
@@ -1324,10 +1326,7 @@ impl OwnerPool {
                     None => row(sent.trait_name(), sent.row()),
                 },
             },
-            OwnerMessage::Completion(completion) => match (completion.context.session(), on_session) {
-                (Some(session), true) => ProcessId::Session(session.to_string()),
-                _ => row(&completion.site.trait_name, &completion.site.entity_id),
-            },
+            OwnerMessage::Completion(completion) => completion.receiver.clone(),
             OwnerMessage::Call(unit, _) => row(unit.trait_name(), unit.row()),
             OwnerMessage::Dispatch(dispatch) if on_session => ProcessId::Session(dispatch.viewer.clone()),
             OwnerMessage::Dispatch(dispatch) => match &dispatch.dispatch.target {
@@ -4071,7 +4070,28 @@ mod store_ask_frame_tests {
     }
 
     fn refused_completion(key: &str) -> OwnerMessage {
-        OwnerMessage::Completion(OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: true, entity_id: "store-full".into(), emit: Default::default() }, key: key.into(), kind: CompletionKind::Ended, receipt: None, context: Arc::default() })
+        OwnerMessage::Completion(OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: true, entity_id: "store-full".into(), emit: Default::default() }, key: key.into(), kind: CompletionKind::Ended, receipt: None, receiver: frame(key), context: Arc::default() })
+    }
+
+    fn booked_completion(receiver: ProcessId, session: Option<&str>) -> OwnerMessage {
+        let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(session.map(Arc::from)));
+        OwnerMessage::Completion(OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: true, entity_id: "row-1".into(), emit: Default::default() }, key: "k".into(), kind: CompletionKind::Ended, receipt: None, receiver, context })
+    }
+
+    #[test]
+    fn a_completion_goes_to_the_receiver_booked_at_its_ask_even_when_its_context_session_differs() {
+        let kernel = served();
+        let pool = kernel.owner_pool();
+        let booked = ProcessId::Session("ana".to_string());
+        assert_eq!(pool.process_of(Some(0), &booked_completion(booked.clone(), Some("bo"))), booked);
+    }
+
+    #[test]
+    fn control_a_completion_booked_for_the_program_goes_to_the_program_whatever_its_context_session() {
+        let kernel = served();
+        let pool = kernel.owner_pool();
+        assert_eq!(pool.process_of(Some(0), &booked_completion(ProcessId::Program, Some("bo"))), ProcessId::Program);
+        assert_eq!(pool.process_of(Some(0), &booked_completion(ProcessId::Program, None)), ProcessId::Program);
     }
 
     /// The call of `store-full`, whose frame mailbox is held, then `send` sent while the mailbox holds `fill` messages.

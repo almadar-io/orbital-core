@@ -32,6 +32,8 @@ struct DeviceEntry {
     max_bytes: u64,
     used: u64,
     live: bool,
+    /// The viewer session whose step opened it, freed with that session; `None` for a program-owned device.
+    session: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,7 +101,7 @@ impl GpuTable {
         self.handle(value, kind)
     }
 
-    fn add_device(&mut self, id: i64, max_bytes: u64) -> Result<(), OsError> {
+    fn add_device(&mut self, id: i64, max_bytes: u64, session: Option<Arc<str>>) -> Result<(), OsError> {
         if self.devices.contains_key(&id) {
             return Err(refuse(
                 OsErrorKind::Io,
@@ -112,9 +114,23 @@ impl GpuTable {
                 max_bytes,
                 used: 0,
                 live: true,
+                session,
             },
         );
         Ok(())
+    }
+
+    /// Drop every device `session` opened and the handles made on them.
+    fn end_session(&mut self, session: &str) {
+        let dead: Vec<i64> = self.devices.iter().filter(|(_, device)| device.session.as_deref() == Some(session)).map(|(id, _)| *id).collect();
+        for id in dead {
+            self.devices.remove(&id);
+            self.handles.retain(|_, handle| handle.device != id);
+        }
+    }
+
+    fn holds_session(&self, session: &str) -> bool {
+        self.devices.values().any(|device| device.session.as_deref() == Some(session))
     }
 
     fn add_handle(
@@ -288,6 +304,21 @@ impl GpuState {
         self.inner.lock().pending.remove(key)
     }
 
+    /// Drop what `session` opened from the committed table and from every running step's staged one.
+    fn session_ended(&self, session: &str) {
+        let mut inner = self.inner.lock();
+        inner.committed.end_session(session);
+        for staging in inner.staged.values_mut() {
+            staging.base.end_session(session);
+            staging.table.end_session(session);
+        }
+    }
+
+    fn holds_session(&self, session: &str) -> bool {
+        let inner = self.inner.lock();
+        inner.committed.holds_session(session) || inner.staged.values().any(|staging| staging.table.holds_session(session))
+    }
+
     /// Apply a completion's change in the committed table and in every running step's staged one.
     fn completed(&self, change: impl Fn(&mut GpuTable) -> Result<(), OsError>) -> Result<(), OsError> {
         let mut inner = self.inner.lock();
@@ -306,6 +337,7 @@ enum After {
     Nothing,
     Open {
         max_bytes: u64,
+        session: Option<Arc<str>>,
     },
     Close {
         device: i64,
@@ -809,6 +841,14 @@ impl Scope<'_, '_> {
 }
 
 impl RuntimeKernel {
+    /// A session ended: every device its steps opened, with the handles made on them, leaves the table; a program-owned
+    /// device stays.
+    pub(super) fn end_session_gpu(&self, session: &str) {
+        if self.gpu.holds_session(session) {
+            self.gpu.session_ended(session);
+        }
+    }
+
     /// The completion of a deferred gpu ask under host key `key`: what its answer does to the table takes hold now (a
     /// device-open mints and registers the device, a create mints its handle). Any other key's outcome is returned as it
     /// stands.
@@ -824,9 +864,9 @@ impl RuntimeKernel {
         let answer = outcome?;
         match after {
             After::Nothing => Ok(answer),
-            After::Open { max_bytes } => {
+            After::Open { max_bytes, session } => {
                 let (id, minted) = mint_device(&answer, max_bytes).map_err(prefixed)?;
-                self.gpu.completed(|table| table.add_device(id, max_bytes)).map_err(prefixed)?;
+                self.gpu.completed(|table| table.add_device(id, max_bytes, session.clone())).map_err(prefixed)?;
                 Ok(minted)
             }
             After::Close { device } => {
@@ -898,9 +938,9 @@ impl crate::kernel::Turn<'_> {
         }
         match after {
             After::Nothing => Ok(answer),
-            After::Open { max_bytes } => {
+            After::Open { max_bytes, session } => {
                 let (id, minted) = mint_device(&answer, max_bytes)?;
-                self.gpu.staged(self.stage_key(), |table| table.add_device(id, max_bytes))?;
+                self.gpu.staged(self.stage_key(), |table| table.add_device(id, max_bytes, session))?;
                 Ok(minted)
             }
             After::Close { device } => {
@@ -987,7 +1027,7 @@ impl crate::kernel::Turn<'_> {
                 let max_bytes = self.gpu_max_bytes(orbital)?;
                 Ok(Plan {
                     ask: vec![args[0].clone()],
-                    after: After::Open { max_bytes },
+                    after: After::Open { max_bytes, session: self.thread_session() },
                 })
             }
             OsOp::GpuDeviceClose => {
@@ -1336,12 +1376,12 @@ mod owner_staging_tests {
 
     fn seed_devices(program: &RuntimeKernel, ids: &[i64]) {
         for &id in ids {
-            program.gpu.completed(|table| table.add_device(id, 64)).expect("seed device");
+            program.gpu.completed(|table| table.add_device(id, 64, None)).expect("seed device");
         }
     }
 
     fn adds_device(kernel: &RuntimeKernel, owner: &Owner, id: i64) {
-        owner.staged_gpu(kernel, |table| table.add_device(id, 64)).expect("add device");
+        owner.staged_gpu(kernel, |table| table.add_device(id, 64, None)).expect("add device");
     }
 
     #[test]
@@ -1442,7 +1482,7 @@ mod owner_staging_tests {
         if overlap {
             step(&a);
         }
-        program.gpu.completed(|table| table.add_device(2, 64)).expect("complete device");
+        program.gpu.completed(|table| table.add_device(2, 64, None)).expect("complete device");
         program.gpu.completed(|table| table.add_handle(11, GPU_BUFFER, 1, 4)).expect("complete handle");
         if !overlap {
             step(&a);
@@ -1463,5 +1503,31 @@ mod owner_staging_tests {
         let table = completion_during_a_step(false);
         assert!(live_device(&table, 2) && live_handle(&table, 11) && live_handle(&table, 10));
         assert_eq!(table.devices.get(&1).map(|device| device.used), Some(12));
+    }
+
+    fn devices_of_two_sessions_and_the_program() -> Arc<RuntimeKernel> {
+        let program = program();
+        program.gpu.completed(|table| table.add_device(1, 64, Some(Arc::from("ana")))).expect("ana's device");
+        program.gpu.completed(|table| table.add_handle(10, GPU_BUFFER, 1, 8)).expect("a buffer on ana's device");
+        program.gpu.completed(|table| table.add_device(2, 64, Some(Arc::from("bo")))).expect("bo's device");
+        program.gpu.completed(|table| table.add_device(3, 64, None)).expect("the program's device");
+        program
+    }
+
+    #[test]
+    fn a_session_that_opened_a_device_loses_it_and_its_handles_when_it_ends() {
+        let program = devices_of_two_sessions_and_the_program();
+        program.end_session_gpu("ana");
+        let table = committed(&program);
+        assert!(!table.devices.contains_key(&1), "the device outlived the session that opened it");
+        assert!(!table.handles.contains_key(&10), "a handle on the ended session's device stayed");
+    }
+
+    #[test]
+    fn control_another_sessions_device_and_a_program_owned_device_survive_a_sessions_end() {
+        let program = devices_of_two_sessions_and_the_program();
+        program.end_session_gpu("ana");
+        let table = committed(&program);
+        assert!(live_device(&table, 2) && live_device(&table, 3));
     }
 }

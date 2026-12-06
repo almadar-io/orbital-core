@@ -61,7 +61,7 @@ pub trait GuestHost: Send + Sync {
     fn deferred_denials(&self) -> Vec<(String, u64)>;
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
     /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`.
-    fn mount(&self, route: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
+    fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
     /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row).
     fn dispatch(
         &self,

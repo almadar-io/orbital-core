@@ -1211,7 +1211,7 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
     }
 
     fn run_completion(&self, _kernel: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _postponed: bool) {
-        let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt, context } = completion;
+        let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt, context, receiver: _ } = completion;
         let _receipt = receipt;
         self.run_kind(&site, &key, kind, &context);
     }
@@ -1299,10 +1299,6 @@ impl KernelCompletionSink {
     /// `.lolo` kernel is parked by the run its owner's mailbox gives it ([`Self::dispatch_completion`]). A completion no owner takes is dropped and its waiter hears the
     /// `Down` ([`Self::drop_completion`]).
     fn to_owner(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind, taken: Option<Taken>) {
-        enum To {
-            Owner(crate::kernel::process::ProcessId),
-            Frame(String),
-        }
         let ticket = self.handed_ticket(key);
         let Some(me) = self.me.get().cloned() else {
             drop(ticket);
@@ -1318,10 +1314,10 @@ impl KernelCompletionSink {
             Some(requester) => requester.store_frame.clone(),
             None => kernel.is_store_ask_frame(&site.entity_id).then(|| site.entity_id.clone()),
         };
-        let to = match frame {
-            Some(frame) => To::Frame(frame),
+        let receiver = match frame {
+            Some(frame) => crate::kernel::process::ProcessId::Frame(frame),
             None => match self.owner_kernel(site, key) {
-                Some(owner) => To::Owner(owner),
+                Some(owner) => owner,
                 None => return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: its owner kernel did not resolve"))),
             },
         };
@@ -1335,11 +1331,9 @@ impl KernelCompletionSink {
             kind,
             receipt: Some(crate::kernel::owners::Receipt::new(self.mailing(key, &me, ticket, taken))),
             context,
+            receiver: receiver.clone(),
         };
-        let sent = match to {
-            To::Owner(owner) => kernel.mail_completion(owner, completion),
-            To::Frame(frame) => kernel.mail_completion(crate::kernel::process::ProcessId::Frame(frame), completion),
-        };
+        let sent = kernel.mail_completion(receiver, completion);
         if let Err(refused) = sent {
             let crate::kernel::owners::OwnerCompletion { key, receipt, .. } = refused;
             let _receipt = receipt;

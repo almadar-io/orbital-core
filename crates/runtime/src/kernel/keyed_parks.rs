@@ -70,8 +70,7 @@ impl RuntimeKernel {
         self.records.count(|state| state.keyed_open.len())
     }
 
-    /// Whether any process's record holds `key` open. The mailbox asks this, because the booking names its receiver by
-    /// `completion_receiver` and the mailbox names its process by the message's place; they are not yet one rule.
+    /// Whether any process's record holds `key` open.
     pub(crate) fn keyed_open_anywhere(&self, key: &str) -> bool {
         self.records.count(|state| usize::from(state.keyed_open.contains_key(key))) > 0
     }

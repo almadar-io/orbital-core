@@ -540,11 +540,12 @@ fn post_guest_mount(
     by: &crate::kernel::Turn<'_>,
     client: Option<&str>,
     route: Option<&str>,
+    crumb: Option<&str>,
     seeds: &[MountSeed],
     payload: Value,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
     use super::viewer_dispatch::{PostTo, RouteMount};
-    let mount = RouteMount { route: route.map(str::to_string), crumb: None, seeds: seeds.to_vec(), entity_id: None, payload };
+    let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload };
     let to = PostTo::Guest { calls_back: false, program_only: false };
     let reply = kernel.post_route_mount(by, mount, client.map(str::to_string), None, to);
     kernel.await_served_entry(reply)
@@ -556,10 +557,11 @@ fn post_guest_mount(
     by: &crate::kernel::Turn<'_>,
     _client: Option<&str>,
     route: Option<&str>,
+    crumb: Option<&str>,
     seeds: &[MountSeed],
     payload: Value,
 ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-    by.dispatch_route_mount(route, seeds, None, payload).map_err(Into::into)
+    by.dispatch_route_mount_crumbed(route, crumb, seeds, None, payload).map_err(Into::into)
 }
 
 /// One dispatch `start` begins in the guest `kernel`, for the tab `client` (the program when none), posted to the guest's
@@ -703,8 +705,17 @@ fn guest_row(args: &[Value]) -> Result<Option<String>, AgentPortFailure> {
 /// client's `request` (with its `route` and `mount`), run as a host runs one, or the session's `end`.
 enum GuestAsk {
     Dispatch,
-    Request { route: Option<String>, mount: Option<Vec<MountSeed>> },
+    Request { route: Option<String>, crumb: Option<String>, mount: Option<Vec<MountSeed>> },
     End,
+}
+
+/// The `crumb` option of a route mount: the crumb of the navigate that opened the route, as text. Absent: none.
+fn crumb_option(value: Option<&Value>, op: &str) -> Result<Option<String>, AgentPortFailure> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(crumb)) => Ok(Some(crumb.to_string())),
+        Some(_) => Err(failure(format!("{op}: `crumb` is the navigate's crumb, as text"))),
+    }
 }
 
 fn guest_ask(options: Option<&Value>, viewer: Option<&str>) -> Result<GuestAsk, AgentPortFailure> {
@@ -738,14 +749,18 @@ fn guest_ask(options: Option<&Value>, viewer: Option<&str>) -> Result<GuestAsk, 
         ),
         Some(_) => return Err(failure("program/dispatch: a request's `mount` is a list of { trait, event }")),
     };
-    if (route.is_some() || mount.is_some()) && !request {
-        return Err(failure("program/dispatch: `route` and `mount` name a client request's page; they need `request: true`"));
+    let crumb = crumb_option(options.get("crumb"), "program/dispatch")?;
+    if (route.is_some() || mount.is_some() || crumb.is_some()) && !request {
+        return Err(failure("program/dispatch: `route`, `crumb` and `mount` name a client request's page; they need `request: true`"));
+    }
+    if crumb.is_some() && route.is_none() {
+        return Err(failure("program/dispatch: `crumb` is the crumb of the route a request opens; it needs `route`"));
     }
     match (request, end, viewer) {
         (false, false, _) => Ok(GuestAsk::Dispatch),
         (true, true, _) => Err(failure("program/dispatch: a request and a session's end are two calls")),
         (_, _, None) => Err(failure("program/dispatch: `request` and `end` act for a client session: name its `session`")),
-        (true, false, Some(_)) => Ok(GuestAsk::Request { route, mount }),
+        (true, false, Some(_)) => Ok(GuestAsk::Request { route, crumb, mount }),
         (false, true, Some(_)) => Ok(GuestAsk::End),
     }
 }
@@ -758,6 +773,7 @@ fn guest_event_request(
     payload: &Value,
     row: Option<&str>,
     route: Option<String>,
+    crumb: Option<String>,
     mount: Option<Vec<MountSeed>>,
 ) -> Result<crate::effects::response::EventRequest, AgentPortFailure> {
     let target_trait = match (targets, &mount) {
@@ -772,6 +788,7 @@ fn guest_event_request(
         target_trait,
         client_id: Some(client.to_string()),
         route,
+        crumb,
         mount,
         ..Default::default()
     })
@@ -811,7 +828,7 @@ fn run_guest_request(
     guest.take_key_refusal();
     let ran = match (&request.mount, &request.target_trait) {
         (Some(seeds), _) if !seeds.is_empty() || request.route.is_some() => {
-            post_guest_mount(kernel, guest, request.client_id.as_deref(), request.route.as_deref(), seeds, payload).map_err(|e| e.to_string())
+            post_guest_mount(kernel, guest, request.client_id.as_deref(), request.route.as_deref(), request.crumb.as_deref(), seeds, payload).map_err(|e| e.to_string())
         }
         (Some(_), _) | (None, None) => Ok(Vec::new()),
         (None, Some(target)) => {
@@ -1454,6 +1471,7 @@ fn mount_seeds(
     guest: &crate::kernel::Turn<'_>,
     host: Option<&dyn super::guest_hosting::GuestHost>,
     route: Option<&str>,
+    crumb: Option<&str>,
     seeds: &[MountSeed],
     op: &str,
 ) -> Result<Vec<(String, ProcessEventResult)>, AgentPortFailure> {
@@ -1462,8 +1480,8 @@ fn mount_seeds(
     // event (EXEC-SEED-2).
     guest.mount_traits(seeds.iter().map(|seed| seed.r#trait.clone()));
     let mounted = match host {
-        Some(host) => host.mount(route, seeds, payload),
-        None => post_guest_mount(kernel, guest, None, route, seeds, payload).map_err(|e| e.to_string()),
+        Some(host) => host.mount(route, crumb, seeds, payload),
+        None => post_guest_mount(kernel, guest, None, route, crumb, seeds, payload).map_err(|e| e.to_string()),
     };
     mounted.map_err(|e| failure(format!("{op}: mounting {}: {e}", route.unwrap_or_default())))
 }
@@ -1769,8 +1787,12 @@ impl RuntimeKernel {
                     Some(Value::String(route)) => Some(route.to_string()),
                     Some(_) => return Err(failure("program/dispatch: `route` is a path string")),
                 };
+                let crumb = crumb_option(option("crumb").as_ref(), "program/dispatch")?;
+                if crumb.is_some() && route.is_none() {
+                    return Err(failure("program/dispatch: `crumb` is the crumb of the route a mount opens; it needs `route`"));
+                }
                 let wire = embedded
-                    .dispatch_route_mount(route.as_deref(), &seeds, None, payload)
+                    .dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &seeds, None, payload)
                     .map_err(|e| failure(format!("program/dispatch: {e}")))?;
                 if let Some(failed) = &wire.failed {
                     return Err(failure(format!("program/dispatch: the mount's seed {}.{} failed: {}", failed.trait_name, failed.event, failed.message)));
@@ -2214,7 +2236,7 @@ impl crate::kernel::Turn<'_> {
             };
             let served = if serve { Some(serve_guest(&guest)?) } else { None };
             let outcomes = if mount {
-                mount_seeds(&guest, &opening, host.as_deref(), resolved.as_deref(), &seeds, "program/open")?
+                mount_seeds(&guest, &opening, host.as_deref(), resolved.as_deref(), None, &seeds, "program/open")?
             } else {
                 Vec::new()
             };
@@ -2494,7 +2516,7 @@ impl crate::kernel::Turn<'_> {
         ))
     }
 
-    /// `program/navigate { guest, route, rows?, remount? }`: load the lazy page `route` names, seed its `rows`, mount the
+    /// `program/navigate { guest, route, rows?, remount?, crumb? }` (`crumb`: the navigate's crumb, delivered in `$MOUNT`): load the lazy page `route` names, seed its `rows`, mount the
     /// traits of the route the guest has not mounted yet (every trait of it with `remount: true`) and answer as
     /// `program/open` does.
     pub(super) fn navigate_guest(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
@@ -2524,6 +2546,7 @@ impl crate::kernel::Turn<'_> {
             Some(Value::Bool(mount)) => *mount,
             Some(_) => return Err(failure("program/navigate: `mount` is true or false")),
         };
+        let crumb = crumb_option(options.get("crumb"), "program/navigate")?;
         if remount {
             // A remount enters the page afresh: each of its mounted traits starts again from its initial state with no
             // frame, so its lifecycle event is the one it handles there.
@@ -2595,7 +2618,7 @@ impl crate::kernel::Turn<'_> {
         let navigating = guest.program_turn();
         let _stamp = self.guest_now(session.host.is_some()).map(|now| navigating.hold_stamp(now));
         let outcomes = if mount {
-            mount_seeds(guest, &navigating, session.host.as_deref(), resolved.as_deref(), &fresh, "program/navigate")?
+            mount_seeds(guest, &navigating, session.host.as_deref(), resolved.as_deref(), crumb.as_deref(), &fresh, "program/navigate")?
         } else {
             Vec::new()
         };
@@ -3007,8 +3030,8 @@ impl crate::kernel::Turn<'_> {
         let _cost = cost.then(RuntimeKernel::cost_scope);
         let asked = guest_ask(args.get(2), viewer.as_deref())?;
         let request = match (&asked, viewer.as_deref()) {
-            (GuestAsk::Request { route, mount }, Some(client)) => {
-                Some(guest_event_request(client, &targets, event, &payload, row.as_deref(), route.clone(), mount.clone())?)
+            (GuestAsk::Request { route, crumb, mount }, Some(client)) => {
+                Some(guest_event_request(client, &targets, event, &payload, row.as_deref(), route.clone(), crumb.clone(), mount.clone())?)
             }
             _ => None,
         };
