@@ -3,6 +3,7 @@
 
 mod conformance;
 mod kernel_get_state_singleton;
+mod membership_policy;
 mod persist_anonymous_writes;
 mod persist_batch;
 mod persist_create_required_fields;

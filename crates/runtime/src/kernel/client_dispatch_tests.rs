@@ -2102,7 +2102,7 @@ fn control_a_route_traits_response_makes_no_live_items() {
 #[test]
 fn a_completions_program_wide_emit_reaches_the_asking_tab_too() {
     let kernel = server_kernel_with(program_wide_schema());
-    let ran = HostRan { orbital: None, trait_name: "Worker", event: "GO", payload: &Value::Null, entity_id: "singleton" };
+    let ran = HostRan { orbital: None, trait_name: "Worker", event: "GO", payload: &Value::Null, entity_id: None };
     let items = kernel.live_items_of_completion(&ran, worker_response(&kernel), Some("tab-a"));
     let targets: Vec<_> = items.iter().map(|i| (i.event.as_str(), i.target)).collect();
     assert_eq!(targets, [("PING", crate::effects::LiveTarget::Peers), ("PING", crate::effects::LiveTarget::Origin)]);
@@ -2112,7 +2112,7 @@ fn a_completions_program_wide_emit_reaches_the_asking_tab_too() {
 #[test]
 fn edge_a_completion_nobody_asked_for_reaches_every_connection_once() {
     let kernel = server_kernel_with(program_wide_schema());
-    let ran = HostRan { orbital: None, trait_name: "Worker", event: "GO", payload: &Value::Null, entity_id: "singleton" };
+    let ran = HostRan { orbital: None, trait_name: "Worker", event: "GO", payload: &Value::Null, entity_id: None };
     assert_eq!(kernel.live_items_of_completion(&ran, worker_response(&kernel), None).len(), 1);
 }
 
@@ -2123,11 +2123,37 @@ fn a_completion_that_stepped_a_browser_trait_is_a_dispatch_item_for_the_asking_t
     let mut response = kernel.program_turn().response_for(&outcomes, "Viewer", "PONG");
     kernel.stamp_emitted_sources(&mut response);
     kernel.stamp_hops(&mut response, &outcomes);
-    let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: "singleton" };
+    let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: None };
     let item = kernel.host_dispatch_item(&ran, response.clone(), Some("tab-a")).expect("a browser runs Viewer");
     let frame = item.frame_value();
     assert_eq!(serde_json::to_value(&frame).unwrap()["type"], "dispatch");
     assert!(kernel.host_dispatch_item(&ran, response, None).is_none(), "control: no asking tab, no dispatch");
+}
+
+fn viewer_completion_response(kernel: &RuntimeKernel) -> EventResponse {
+    let outcomes = kernel.program_turn().dispatch("Viewer", None, "PONG", Value::Null).unwrap();
+    let mut response = kernel.program_turn().response_for(&outcomes, "Viewer", "PONG");
+    kernel.stamp_emitted_sources(&mut response);
+    kernel.stamp_hops(&mut response, &outcomes);
+    response
+}
+
+#[test]
+fn a_completion_naming_no_entity_yields_the_singletons_items() {
+    let kernel = server_kernel_with(program_wide_schema());
+    let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: None };
+    let items = kernel.live_items_of_completion(&ran, viewer_completion_response(&kernel), Some("tab-a"));
+    let dispatch = items.iter().find_map(|i| i.dispatch.as_ref()).expect("the dispatch item");
+    assert_eq!(dispatch.request.entity_id.as_deref(), Some("singleton"));
+}
+
+#[test]
+fn control_a_completion_naming_an_entity_keeps_it_in_its_items() {
+    let kernel = server_kernel_with(program_wide_schema());
+    let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: Some("row-1") };
+    let items = kernel.live_items_of_completion(&ran, viewer_completion_response(&kernel), Some("tab-a"));
+    let dispatch = items.iter().find_map(|i| i.dispatch.as_ref()).expect("the dispatch item");
+    assert_eq!(dispatch.request.entity_id.as_deref(), Some("row-1"));
 }
 
 fn host_painted_shelf_schema() -> OrbitalSchema {

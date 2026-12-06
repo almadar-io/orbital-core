@@ -644,8 +644,10 @@ impl crate::kernel::Turn<'_> {
         let viewer_decided = !hybrid
             && self.effect_executor.environment().is_client()
             && self.guards_read_viewer(trait_name, event);
+        let mut host_painted: HashSet<String> = HashSet::new();
         if viewer_decided {
             delegating_traits.insert(trait_name.to_string());
+            host_painted.insert(trait_name.to_string());
         }
         let viewer_listeners: Vec<String> = if self.effect_executor.environment().is_client() {
             outcomes
@@ -670,6 +672,7 @@ impl crate::kernel::Turn<'_> {
             Vec::new()
         };
         let viewer_decided = viewer_decided || !viewer_listeners.is_empty();
+        host_painted.extend(viewer_listeners.iter().cloned());
         delegating_traits.extend(viewer_listeners);
         // The browser holds no rows of a host-stored entity, so the options of a relation field are the host's to give:
         // a step of a trait the host reports that paints one is the host's to paint.
@@ -1071,6 +1074,15 @@ impl crate::kernel::Turn<'_> {
                 "residence: one dispatch of {trait_name} on {event} reaches browser-stored data and server data; split it with an emit and a listen"
             ));
             server_legs.clear();
+        }
+        // EXEC-DIST-2b: a step the host decides on the viewer applies none of its own effects in the browser; the host's replay answers them.
+        if !server_legs.is_empty() && !host_painted.is_empty() {
+            if let Some(by_trait) = response.client_effects_by_trait.as_mut() {
+                by_trait.retain(|effect| !host_painted.contains(&effect.trait_name));
+                if by_trait.is_empty() {
+                    response.client_effects_by_trait = None;
+                }
+            }
         }
         if !server_legs.is_empty() {
             OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
@@ -1916,7 +1928,7 @@ impl crate::kernel::Turn<'_> {
                 continue;
             }
             let slot = self.frame_slot(trait_name, &entity_type, eid);
-            self.set_carried_row(slot, carried_id);
+            self.set_carried_row(slot.clone(), carried_id);
             let held = self.browser_held(trait_name, row);
             self.write_trait_frame(
                 trait_name,
@@ -1924,6 +1936,7 @@ impl crate::kernel::Turn<'_> {
                 eid,
                 &SharedEntity::from_value_ref(held.as_ref().unwrap_or(row)),
             );
+            self.hold_client_copy(&slot, held.as_ref().unwrap_or(row));
         }
     }
 

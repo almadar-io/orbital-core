@@ -160,3 +160,42 @@ fn an_orbital_source_with_both_ids_matches_by_id_after_a_rename() {
     a["id"] = json!("orb_A");
     assert!(heard(vec![a], "Play"));
 }
+
+fn mapped_program() -> Json {
+    let mut emitter = player("Play", None);
+    emitter["stateMachine"]["transitions"][0]["effects"] = json!([["set", "@entity.kind", "k1"], ["emit", "TURN", { "dir": "up" }]]);
+    let mut mapped = listener(json!({ "kind": "trait", "trait": "Play" }));
+    mapped["listens"][0]["payloadMapping"] = json!({ "who": "@user.id", "kind": "@entity.kind", "dir": "@payload.dir" });
+    json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "A",
+            "entity": { "name": "S", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }] },
+            "traits": [emitter, mapped]
+        }]
+    })
+}
+
+fn mapped_payload(signed_in: bool) -> Json {
+    let k = kernel(mapped_program());
+    crate::support::identity::enable(&k, &[]);
+    if signed_in {
+        crate::support::identity::sign_in_as(&k, "s1", "alice", json!({}));
+    }
+    let outcomes = k.host_turn(Some("s1")).dispatch("Play", None, "UP", Value::Null).unwrap();
+    let (_, heard) = outcomes.iter().find(|(t, r)| t == "Mechanic" && r.executed).expect("the listener ran");
+    serde_json::to_value(&*heard.payload).unwrap()
+}
+
+#[test]
+fn a_listen_mapping_reads_the_emitting_steps_viewer_and_entity() {
+    let payload = mapped_payload(true);
+    assert_eq!((payload["who"].as_str(), payload["kind"].as_str()), (Some("alice"), Some("k1")), "{payload}");
+}
+
+#[test]
+fn control_a_listen_mapping_still_reads_the_payload_and_a_signed_out_viewer_is_not_a_user() {
+    let payload = mapped_payload(false);
+    assert_eq!(payload["dir"].as_str(), Some("up"), "{payload}");
+    assert_ne!(payload["who"].as_str(), Some("alice"), "{payload}");
+}

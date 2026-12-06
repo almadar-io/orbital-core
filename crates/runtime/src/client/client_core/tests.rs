@@ -11,7 +11,7 @@ fn opened(schema: OrbitalSchema) -> ClientCore {
 }
 
 fn go(core: &mut ClientCore, path: &str, params: Option<Value>) {
-    core.post(ClientIn::Navigate { path: path.into(), params, crumb: None });
+    core.post(ClientIn::Navigate { path: path.into(), params, crumb: None, replace: None });
     core.run_blocking();
 }
 
@@ -747,6 +747,27 @@ fn a_page_mount_inits_only_its_traits_with_the_route_params() {
         "an explicit navigate param wins over the route"
     );
     assert_eq!(main_prop(&core, "subtitle"), ["history"]);
+}
+
+/// A `navigate` effect with `replace` and a `?query` path rewrites the open page's address in place: the page stays,
+/// nothing mounts again. Control: the same effect without `replace` leaves the address alone.
+#[test]
+fn a_replace_navigate_effect_rewrites_the_open_address_and_control_without_replace_does_not() {
+    let navigate = |replace: Option<bool>| orbital_core_base::client_effect::ClientEffect::Navigate {
+        path: "?open=x".into(),
+        params: None,
+        options: Some(orbital_core_base::client_effect::NavigateOptions { crumb: None, replace }),
+    };
+    let mut core = opened(routed_schema());
+    go(&mut core, "/notes/42", None);
+    core.execute_client_effect(navigate(None), "T");
+    core.run_blocking();
+    assert_eq!(core.page_path.as_deref(), Some("/notes/42"), "control: no replace, the same page and params open nothing");
+    core.execute_client_effect(navigate(Some(true)), "T");
+    core.run_blocking();
+    assert_eq!(core.page_path.as_deref(), Some("/notes/42?open=x"));
+    assert_eq!(core.current_page.as_deref(), Some("DetailPage"));
+    assert_eq!(main_prop(&core, "title"), ["42"], "the page is not mounted again");
 }
 
 fn localized_schema() -> OrbitalSchema {

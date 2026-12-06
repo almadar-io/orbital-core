@@ -2375,7 +2375,7 @@ impl RuntimeKernel {
             return false;
         }
         let to = Some(pool.session_scheduler(session));
-        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session)), self.clock_now()));
+        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session))));
         pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended, context });
         pool.drain_here_until(|| self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
         true
@@ -4522,24 +4522,22 @@ mod store_ask_frame_tests {
         empty_mailbox(&pool, &ProcessId::Program);
     }
 
-    // A session's end is born with the session it ends and the kernel's clock; another session's end names its own.
+    // A session's end is born with the session it ends and no instant; another session's end names its own.
     #[test]
-    fn a_session_end_message_carries_the_session_it_ends_and_the_kernels_clock() {
+    fn a_session_end_message_carries_the_session_it_ends_and_no_instant() {
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let (ana, bo) = (ProcessId::Session("ana".to_string()), ProcessId::Session("bo".to_string()));
         held_mailbox(&pool, &ana);
         held_mailbox(&pool, &bo);
-        let before = kernel.clock_now();
         assert!(kernel.send_end_session("ana"));
         assert!(kernel.send_end_session("bo"));
-        let after = kernel.clock_now();
         for (process, session) in [(&ana, "ana"), (&bo, "bo")] {
             let sent = queued_contexts(&pool, process);
             assert_eq!(sent.len(), 1, "{session}");
             let (named, asker, now, locale) = named_by(&sent[0]);
             assert_eq!((named.as_deref(), asker, locale), (Some(session), None, None));
-            assert!(before <= now && now <= after, "{session}: {now}");
+            assert_eq!(now, 0.0, "{session}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ana);
         empty_mailbox(&pool, &bo);
@@ -4547,47 +4545,43 @@ mod store_ask_frame_tests {
 
     // A host's raw run is born in the session it is posted for; the program's names none.
     #[test]
-    fn a_host_run_message_carries_the_session_it_was_posted_for_and_the_kernels_clock() {
+    fn a_host_run_message_carries_the_session_it_was_posted_for_and_no_instant() {
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let ana = ProcessId::Session("ana".to_string());
         held_mailbox(&pool, &ana);
         held_mailbox(&pool, &ProcessId::Program);
-        let before = kernel.clock_now();
         kernel.post_host_run(Some("ana"), false, Box::new(|| {}));
         kernel.post_host_run(None, false, Box::new(|| {}));
-        let after = kernel.clock_now();
         for (process, session) in [(&ana, Some("ana")), (&ProcessId::Program, None)] {
             let sent = queued_contexts(&pool, process);
             assert_eq!(sent.len(), 1, "{session:?}");
             let (named, asker, now, locale) = named_by(&sent[0]);
             assert_eq!((named.as_deref(), asker, locale), (session, None, None));
-            assert!(before <= now && now <= after, "{session:?}: {now}");
+            assert_eq!(now, 0.0, "{session:?}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ana);
         empty_mailbox(&pool, &ProcessId::Program);
     }
 
-    // A host's answer is born where it crossed into the kernel: the session its key names and the kernel's clock.
+    // A host's answer is born where it crossed into the kernel: the session its key names, with no instant.
     #[test]
-    fn a_completion_message_carries_the_session_its_key_names_and_the_kernels_clock() {
+    fn a_completion_message_carries_the_session_its_key_names_and_no_instant() {
         use crate::os_host::completion::OsCompletionSink;
         let served = deferring(tick_store_program());
         let pool = Arc::clone(served.kernel.owner_pool());
         held_mailbox(&pool, &ProcessId::Program);
         let site = crate::resumable::CallSite { orbital: None, trait_name: "Beat".into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.into(), emit: Default::default() };
-        let before = served.kernel.clock_now();
         for session in [Some("ana"), None] {
             let key = crate::resumable::host_call_key(session, "Beat", "", "k");
             served.sink.complete(&site, &key, Ok(Value::Null));
         }
-        let after = served.kernel.clock_now();
         let sent = queued_contexts(&pool, &ProcessId::Program);
         assert_eq!(sent.len(), 2);
         for (context, session) in sent.iter().zip([Some("ana"), None]) {
             let (named, asker, now, locale) = named_by(context);
             assert_eq!((named.as_deref(), asker, locale), (session, None, None));
-            assert!(before <= now && now <= after, "{session:?}: {now}");
+            assert_eq!(now, 0.0, "{session:?}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ProcessId::Program);
     }
@@ -4639,7 +4633,7 @@ impl RuntimeKernel {
     pub fn post_host_run(&self, session: Option<&str>, resume: bool, work: Box<dyn FnOnce() + Send>) {
         let pool = self.owner_pool();
         let process = session.map_or(ProcessId::Program, |session| ProcessId::Session(session.to_string()));
-        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(session.map(Arc::from), self.clock_now()));
+        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(session.map(Arc::from)));
         let start = pool.deposit(&process, OwnerMessage::HostRun { work, context }, if resume { Deposit::Front } else { Deposit::PastBound }).unwrap_or(false);
         if start {
             pool.start(process);

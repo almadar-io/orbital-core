@@ -3339,7 +3339,7 @@ fn routed_port() -> ClientPort {
 }
 
 fn navigate(path: &str) -> ClientIn {
-    ClientIn::Navigate { path: path.into(), params: None, crumb: None }
+    ClientIn::Navigate { path: path.into(), params: None, crumb: None, replace: None }
 }
 
 /// The page each `Page` out names, with its history step and params.
@@ -3404,12 +3404,59 @@ fn control_a_ported_navigate_to_the_open_page_opens_nothing() {
     let outs = taken(&port);
     assert!(pages_opened(&outs).is_empty() && seeds_mounted(&outs).is_empty(), "{outs:?}");
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)), "{outs:?}");
-    port.post(ClientIn::Navigate { path: "/notes/42".into(), params: Some(serde_json::from_value::<Value>(serde_json::json!({ "id": "7" })).unwrap()), crumb: None });
+    port.post(ClientIn::Navigate { path: "/notes/42".into(), params: Some(serde_json::from_value::<Value>(serde_json::json!({ "id": "7" })).unwrap()), crumb: None, replace: None });
     port.run(0);
     let outs = taken(&port);
     let mut id = ValueMap::default();
     id.insert("id".into(), Value::string("7"));
     assert_eq!(pages_opened(&outs), [(Some("DetailPage".to_string()), HistoryStep::Push, Value::object(id))], "explicit params win: {outs:?}");
+}
+
+/// A replacing navigation to a `?query` path on the open page rewrites its address in place: one `Page` out answering a
+/// `Replace` for the same page and the whole new path, no mount; a second `?` rewrites from the page's path, not from
+/// the first query. Control: the same without `replace` opens nothing (the page and params are the open ones).
+#[test]
+fn a_replacing_query_navigation_rewrites_the_open_address_without_mounting_and_control_a_push_opens_nothing() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    let replace = |path: &str| ClientIn::Navigate { path: path.into(), params: None, crumb: None, replace: Some(true) };
+    let paths = |outs: &[ClientOut]| -> Vec<(String, HistoryStep)> {
+        outs.iter().filter_map(|out| if let ClientOut::Page { path, history, .. } = out { Some((path.clone(), *history)) } else { None }).collect()
+    };
+    port.post(ClientIn::Navigate { path: "?open=task:7".into(), params: None, crumb: None, replace: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(pages_opened(&outs).is_empty() && seeds_mounted(&outs).is_empty(), "control: {outs:?}");
+    port.post(replace("?open=task:7"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(paths(&outs), [("/notes/42?open=task:7".to_string(), HistoryStep::Replace)], "{outs:?}");
+    assert_eq!(pages_opened(&outs)[0].0.as_deref(), Some("DetailPage"), "{outs:?}");
+    assert!(seeds_mounted(&outs).is_empty(), "no mount, so no new INIT: {outs:?}");
+    port.post(replace("?tab=b"));
+    port.run(0);
+    assert_eq!(paths(&taken(&port)), [("/notes/42?tab=b".to_string(), HistoryStep::Replace)]);
+    port.post(replace("?"));
+    port.run(0);
+    assert_eq!(paths(&taken(&port)), [("/notes/42".to_string(), HistoryStep::Replace)], "an empty `?` removes the query");
+}
+
+/// A `?` path with no page open has no path to take: the input fails. Control: a replace to another path of another page
+/// still opens that page and mounts it.
+#[test]
+fn a_query_navigation_with_no_page_open_fails_and_control_a_replace_to_another_page_mounts_it() {
+    let port = routed_port();
+    let input = port.post(ClientIn::Navigate { path: "?open=1".into(), params: None, crumb: None, replace: Some(true) });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, .. } if *i == input)), "{outs:?}");
+    port.post(ClientIn::Navigate { path: "/notes".into(), params: None, crumb: None, replace: Some(true) });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
 }
 
 /// Edge: an unmatched path opens the declared not-found page; an address the host moved itself asks no address
@@ -3651,7 +3698,7 @@ fn a_ported_trail_starts_from_the_ancestors_and_navigate_back_follows_it() {
     let outs = taken(&port);
     assert_eq!(pages_opened(&outs), [(Some("ListPage".to_string()), HistoryStep::Push, Value::object(ValueMap::default()))], "{outs:?}");
     assert_eq!(trail_of(&outs), Some(pairs(&[("/notes", "ListPage")])));
-    port.post(ClientIn::Navigate { path: "/notes/7".into(), params: None, crumb: Some("Groceries".into()) });
+    port.post(ClientIn::Navigate { path: "/notes/7".into(), params: None, crumb: Some("Groceries".into()), replace: None });
     port.run(0);
     assert_eq!(trail_of(&taken(&port)), Some(pairs(&[("/notes", "ListPage"), ("/notes/7", "Groceries")])));
     port.post(ClientIn::NavigateBack);
@@ -3853,6 +3900,7 @@ fn a_ported_navigation_with_new_params_on_the_open_path_mounts_again_and_control
         path: "/notes".into(),
         params: Some(Value::object(pairs.iter().map(|(k, v)| (k.to_string().into(), Value::string(*v))).collect::<ValueMap>())),
         crumb: None,
+        replace: None,
     };
     port.post(with(&[("tab", "x"), ("id", "a")]));
     port.run(0);

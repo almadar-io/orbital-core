@@ -268,19 +268,22 @@ impl crate::kernel::Turn<'_> {
         result: Option<&ProcessEventResult>,
         direct_scopes: &[String],
         fans_out: bool,
+        viewer: Option<&Value>,
     ) -> StepFollowups {
+        let facts = result.zip(viewer).map(|(emitted_by, user)| envelope::ListenFacts { user, emitted_by });
         let source = self.emit_source_on(trait_name, result.map_or(RUNTIME_SINGLETON, |r| r.entity_id.as_str()));
         let mut own: Vec<CascadeItem> = Vec::new();
         let mut fanned = Vec::new();
         let mut consumed_emits = Vec::new();
         if fans_out {
-            self.collect_listener_targets(
+            self.collect_listener_targets_in(
                 &source,
                 trait_name,
                 event,
                 payload,
                 direct_scopes,
                 &mut fanned,
+                facts.as_ref(),
             );
         }
         for (index, er) in result
@@ -305,7 +308,7 @@ impl crate::kernel::Turn<'_> {
                     }
                 }
                 let (own_before, fanned_before) = (own.len(), fanned.len());
-                self.emit_followup(
+                self.emit_followup_in(
                     trait_name,
                     &source,
                     handled,
@@ -314,6 +317,7 @@ impl crate::kernel::Turn<'_> {
                     ep,
                     &mut own,
                     &mut fanned,
+                    facts.as_ref(),
                 );
                 if own.len() > own_before || fanned.len() > fanned_before {
                     consumed_emits.push(index);
@@ -357,6 +361,23 @@ impl crate::kernel::Turn<'_> {
         own: &mut Vec<CascadeItem>,
         fanned: &mut Vec<CascadeItem>,
     ) {
+        self.emit_followup_in(trait_name, source, handled, completion, emitted, payload, own, fanned, None);
+    }
+
+    /// [`Self::emit_followup`] for an `emit` a step made: its listeners' `with` mappings read that step's facts.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_followup_in(
+        &self,
+        trait_name: &str,
+        source: &BusEventSource,
+        handled: bool,
+        completion: bool,
+        emitted: &str,
+        payload: &Value,
+        own: &mut Vec<CascadeItem>,
+        fanned: &mut Vec<CascadeItem>,
+        facts: Option<&envelope::ListenFacts<'_>>,
+    ) {
         if handled {
             let shared = Arc::new(payload.clone());
             own.push(CascadeItem {
@@ -376,7 +397,7 @@ impl crate::kernel::Turn<'_> {
             });
         }
         let fanned_before = fanned.len();
-        self.collect_listener_targets(source, trait_name, emitted, payload, &[], fanned);
+        self.collect_listener_targets_in(source, trait_name, emitted, payload, &[], fanned, facts);
         for item in &mut fanned[fanned_before..] {
             item.completion = completion;
         }
@@ -390,6 +411,21 @@ impl crate::kernel::Turn<'_> {
         source_payload: &Value,
         direct_scopes: &[String],
         out: &mut Vec<CascadeItem>,
+    ) {
+        self.collect_listener_targets_in(source, source_trait, event, source_payload, direct_scopes, out, None);
+    }
+
+    /// [`Self::collect_listener_targets`] for an event a step emitted: a `with` mapping reads that step's `@user` and `@entity`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_listener_targets_in(
+        &self,
+        source: &BusEventSource,
+        source_trait: &str,
+        event: &str,
+        source_payload: &Value,
+        direct_scopes: &[String],
+        out: &mut Vec<CascadeItem>,
+        facts: Option<&envelope::ListenFacts<'_>>,
     ) {
         let listeners = self.local_only(self.program().listeners.matching(event, source));
         let listeners = self.without_browser_listeners(listeners);
@@ -406,7 +442,7 @@ impl crate::kernel::Turn<'_> {
         let ctx = listeners
             .iter()
             .any(|l| l.payload_mapping.is_some())
-            .then(|| BindingContextBuilder::new().payload(source_payload.clone()).now(self.entry_ms() as f64).build());
+            .then(|| self.listen_mapping_context(source_payload, facts));
         let delivery = Arc::new(delivery_record_value(event, source_payload, source));
         let shared_digest = Arc::new(std::sync::OnceLock::new());
         for l in listeners {

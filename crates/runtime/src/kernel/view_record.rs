@@ -514,6 +514,32 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
+    /// A delegated leg carried the client's copy of the frame at `slot` (EXEC-DIST-11): the record holds those field
+    /// values as what the client shows, so a host write is diffed against them and not against what the record last sent
+    /// (EXEC-DIST-7). A frame the record does not hold yet, or a session that keeps no record, changes nothing.
+    pub(super) fn hold_client_copy(&self, slot: &(String, String), copy: &Value) {
+        let Cursor::Session(session) = self.view_cursor() else { return };
+        let Some(fields) = copy.as_object() else { return };
+        let frame = self.client_frame_key(slot);
+        let mut parts = self.view_records.parts.lock();
+        let Some(record) = parts.get_mut(&session).and_then(|view| view.record.as_mut()) else { return };
+        let logs = record.logs();
+        let Some(held) = record.frames.get_mut(&frame) else { return };
+        let mut changed = false;
+        for (field, value) in fields.iter() {
+            let field = field.clone();
+            if held.entity.get(&field) != Some(value) {
+                held.entity.set_field(field, value.clone());
+                changed = true;
+            }
+        }
+        if logs && changed {
+            let bytes = frame_held_bytes(&frame, &held.entity);
+            record.bytes = record.bytes - held.bytes + bytes;
+            held.bytes = bytes;
+        }
+    }
+
     /// What a client at version `since` of this session's record needs: nothing when it is current, else a snapshot
     /// (`from` 0, `clear` and every frame). `None` when this session keeps no record. The answer a protocol 1 client
     /// gets; [`Self::frames_since_at`] is protocol 2's.

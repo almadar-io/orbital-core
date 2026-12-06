@@ -198,26 +198,41 @@ impl crate::kernel::Turn<'_> {
         }
         let params = match request.route.as_deref() {
             Some(route) => self.route_mount_payload(route),
-            None => self.opened_page_params(request),
+            None => self.opened_page_params(Self::request_targets(request)),
         };
         RuntimeKernel::merge_route_params(params, payload)
     }
 
-    /// The params this session opened its page with, when `request` targets a trait of that page.
-    fn opened_page_params(&self, request: &EventRequest) -> Value {
+    /// A route mount's payload for `seeds`, for every entry that runs one (EXEC-SEED-7, EXEC-DIST-15): the params of the
+    /// route it names; for one naming no route, the params this session opened its page with, when a seed is a trait of
+    /// that page. A key the payload carries wins.
+    pub(crate) fn mount_payload(&self, route: Option<&str>, seeds: &[crate::effects::response::MountSeed], payload: Value) -> Value {
+        let params = match route {
+            Some(route) => self.route_mount_payload(route),
+            None => self.opened_page_params(seeds.iter().map(|seed| seed.r#trait.as_str())),
+        };
+        RuntimeKernel::merge_route_params(params, payload)
+    }
+
+    fn request_targets(request: &EventRequest) -> impl Iterator<Item = &str> {
+        request
+            .mount
+            .iter()
+            .flatten()
+            .map(|seed| seed.r#trait.as_str())
+            .chain(request.target_trait.as_deref())
+            .chain(request.traits.iter().flatten().map(|t| t.r#trait.as_str()))
+    }
+
+    /// The params this session opened its page with, when one of `targets` is a trait of that page.
+    fn opened_page_params<'t>(&self, targets: impl Iterator<Item = &'t str>) -> Value {
         let Some(opened) = self.session_key().and_then(|session| self.records.page(&session)) else {
             return Value::Null;
         };
         let Ok(circuit) = self.page_circuit(Some(&*opened.page), None) else {
             return Value::Null;
         };
-        let mut targets = request
-            .mount
-            .iter()
-            .flatten()
-            .map(|seed| seed.r#trait.as_str())
-            .chain(request.target_trait.as_deref())
-            .chain(request.traits.iter().flatten().map(|t| t.r#trait.as_str()));
+        let mut targets = targets;
         if targets.any(|target| circuit.traits.iter().any(|t| t == target)) {
             opened.params
         } else {

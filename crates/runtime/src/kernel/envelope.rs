@@ -47,6 +47,24 @@ pub(super) struct Admitted {
     pub(super) inbound: Inbound,
 }
 
+/// What a listen's `with` mapping reads besides the payload: the viewer and the entity of the step that emitted.
+pub(super) struct ListenFacts<'a> {
+    pub(super) user: &'a Value,
+    pub(super) emitted_by: &'a ProcessEventResult,
+}
+
+impl crate::kernel::Turn<'_> {
+    /// The context a listen's `with` mapping is evaluated in: the emitted payload, the dispatch's instant and, when a
+    /// step emitted it, that step's `@user` and `@entity`.
+    pub(super) fn listen_mapping_context(&self, source_payload: &Value, facts: Option<&ListenFacts<'_>>) -> BindingContext {
+        let builder = BindingContextBuilder::new().payload(source_payload.clone()).now(self.entry_ms() as f64);
+        match facts {
+            Some(facts) => builder.user(facts.user.clone()).entity(facts.emitted_by.entity_data.to_value()).build(),
+            None => builder.build(),
+        }
+    }
+}
+
 /// `source_payload` through a listener's `with` mapping: the payload the listener's trigger is delivered with.
 pub(crate) fn mapped_listen_payload(
     evaluator: &Evaluator,

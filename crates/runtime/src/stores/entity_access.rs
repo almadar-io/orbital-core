@@ -1088,6 +1088,121 @@ pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: Re
     }
 }
 
+/// The binding root a policy reads a viewer's memberships through: `@held.<Entity>.<field>`.
+const HELD_ROOT: &str = "held";
+
+/// The `(Entity, field)` of every `@held.<Entity>.<field>` binding `policy` names, in document order. A binding of
+/// that root with any other shape names nothing here, so it stays unbound and the policy refuses.
+fn held_references(policy: &Value, out: &mut Vec<(String, String)>) {
+    match policy {
+        Value::String(s) => {
+            let Some(path) = s.strip_prefix("@held.") else { return };
+            if let Some((entity, field)) = path.split_once('.') {
+                let named = (entity.to_string(), field.to_string());
+                if !entity.is_empty() && !field.is_empty() && !field.contains(['.', '[']) && !out.contains(&named) {
+                    out.push(named);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| held_references(item, out)),
+        Value::Object(map) => map.values().for_each(|item| held_references(item, out)),
+        _ => {}
+    }
+}
+
+/// The rows of `entity` whose `identity_field` is `viewer`, read straight from the store: not scoped by `entity`'s own
+/// `@read` (the membership relation is the kernel's to read). `Err` when the store failed.
+fn memberships_of(source: &dyn crate::entity_source::EntitySource, entity: &str, identity_field: &str, viewer: &Value) -> Result<Vec<Value>, String> {
+    use crate::entity_source::QueryAnswer;
+    use orbital_core_base::row_set::{row_field, same_value, RowCompareOp, RowPredicate, RowQuery};
+    let query = RowQuery {
+        filter: Some(RowPredicate::Compare { field: identity_field.to_string(), op: RowCompareOp::Eq, value: viewer.clone() }),
+        ..RowQuery::default()
+    };
+    match source.query_page(entity, &query) {
+        QueryAnswer::Rows(page) => Ok(page.rows),
+        QueryAnswer::Failed(message) => Err(message),
+        QueryAnswer::Declined(_) => {
+            let mut held = Vec::new();
+            source.scan(entity, &mut |row| {
+                if row_field(row, identity_field).is_some_and(|value| same_value(value, viewer)) {
+                    held.push((**row).clone());
+                }
+                crate::row_query::ScanControl::Continue
+            })?;
+            Ok(held)
+        }
+    }
+}
+
+/// EXEC-FIELD-5: binds `@held.<Entity>.<field>` for the access directive `policy`: the `<field>` values, without
+/// repeats and in the store's order, over the viewer's own rows of `<Entity>`, where the viewer's own rows are those
+/// whose one relation field to the `[identity]` entity (`identity_fields`, entity name to field name) is `@user.id`.
+/// The returned context is `ctx` with that one binding added, so a read compiles `array/includes` over it to a pushed
+/// `Member` and a write evaluates it against the incoming data or the existing row. Resolved afresh on every call:
+/// a membership written earlier in the same step counts.
+///
+/// A policy that names no `@held` binding gets `ctx` back and the store is not asked. Anonymous (`@user.id` absent,
+/// empty or `anonymous`) holds nothing and the store is not asked. A membership read that fails, or an entity with no
+/// declared identity field, leaves its binding unresolved: the policy then refuses (fail closed).
+pub fn resolve_held(
+    policy: &Value,
+    identity_fields: &HashMap<String, String>,
+    source: &dyn crate::entity_source::EntitySource,
+    ctx: &BindingContext,
+) -> BindingContext {
+    let mut references = Vec::new();
+    held_references(policy, &mut references);
+    if references.is_empty() {
+        return ctx.clone();
+    }
+    let viewer = ctx.resolve("user.id").filter(|id| id.as_str().is_some_and(|id| !id.is_empty() && id != orbital_core_base::viewer::ANONYMOUS));
+    let mut by_entity: Vec<(String, Option<Vec<Value>>)> = Vec::new();
+    for (entity, _) in &references {
+        if by_entity.iter().any(|(name, _)| name == entity) {
+            continue;
+        }
+        let rows = match (&viewer, identity_fields.get(entity)) {
+            (None, _) => Some(Vec::new()),
+            (Some(_), None) => {
+                tracing::warn!(entity = %entity, "`@held` names an entity with no relation field to the identity entity; policy refuses");
+                None
+            }
+            (Some(viewer), Some(field)) => match memberships_of(source, entity, field, viewer) {
+                Ok(rows) => Some(rows),
+                Err(message) => {
+                    tracing::warn!(entity = %entity, error = %message, "membership read failed; policy refuses");
+                    None
+                }
+            },
+        };
+        by_entity.push((entity.clone(), rows));
+    }
+    let mut held = orbital_core_base::value::ValueMap::default();
+    for (entity, rows) in &by_entity {
+        let Some(rows) = rows else { continue };
+        let mut fields = orbital_core_base::value::ValueMap::default();
+        for (named, field) in &references {
+            if named != entity {
+                continue;
+            }
+            let mut values: Vec<Value> = Vec::new();
+            for row in rows {
+                if let Some(value) = orbital_core_base::row_set::row_field(row, field).filter(|v| !v.is_null()) {
+                    if !values.contains(value) {
+                        values.push(value.clone());
+                    }
+                }
+            }
+            fields.insert(field.clone().into(), Value::array(values));
+        }
+        held.insert(entity.clone().into(), Value::object(fields));
+    }
+    let mut bound = ctx.clone();
+    bound.set_local(HELD_ROOT, Value::object(held));
+    bound
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

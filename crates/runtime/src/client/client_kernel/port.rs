@@ -159,6 +159,11 @@ pub enum ClientIn {
         params: Option<Value>,
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         crumb: Option<String>,
+        /// Rewrite the address in place (EXEC-ENDPOINT-7): on the open page it keeps the page mounted. A `path` starting
+        /// with `?` is the open page's own path with that query.
+        #[serde(default)]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        replace: Option<bool>,
     },
     /// Open the program's first page (EXEC-ENDPOINT-3): the `[initial]` page, else the first route page.
     Start,
@@ -1040,6 +1045,21 @@ impl ClientPort {
             params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         let visit = Visit { path: path.to_string(), page, params };
+        let query_less = |path: &str| path.split(['?', '#']).next().unwrap_or("").to_string();
+        let rewritten_in_place = step == HistoryStep::Replace
+            && !redirected
+            && self.state.lock().pages.current.as_ref().is_some_and(|current| {
+                current.page == visit.page && current.path != visit.path && query_less(&current.path) == query_less(&visit.path)
+            });
+        if rewritten_in_place {
+            let trail = {
+                let mut state = self.state.lock();
+                state.pages.current = Some(visit.clone());
+                state.pages.crumbs()
+            };
+            self.out(page_out(&visit.params, HistoryStep::Replace, Vec::new(), trail));
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
         if self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
@@ -1112,7 +1132,19 @@ impl ClientPort {
                 Err(e) => self.out(ClientOut::failed(input, None, e)),
             },
             ClientIn::Mount { route, crumb, seeds, payload } => self.mount(input, route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)),
-            ClientIn::Navigate { path, params, crumb } => self.open_page(input, &path, params.as_ref(), crumb.as_deref(), HistoryStep::Push, false),
+            ClientIn::Navigate { path, params, crumb, replace } => {
+                let step = if replace == Some(true) { HistoryStep::Replace } else { HistoryStep::Push };
+                let path = if path.starts_with('?') {
+                    let open = self.state.lock().pages.current.as_ref().map(|current| current.path.split(['?', '#']).next().unwrap_or("").to_string());
+                    let Some(open) = open else {
+                        return self.out(ClientOut::failed(input, None, format!("navigate to {path}: no page is open to take the path from")));
+                    };
+                    format!("{open}{}", if path == "?" { "" } else { path.as_str() })
+                } else {
+                    path
+                };
+                self.open_page(input, &path, params.as_ref(), crumb.as_deref(), step, false)
+            }
             ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
             ClientIn::LazyRead { ask, answer } => self.lazy_read(input, ask, answer),
             ClientIn::Prefetch { path } => self.prefetch(input, &path),

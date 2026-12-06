@@ -575,6 +575,7 @@ impl EmbeddedKernel {
         payload: Value,
     ) -> Result<MountWire, String> {
         let turn = self.kernel.program_turn();
+        let seed_payload = turn.mount_payload(route, seeds, payload.clone());
         let announced = match route {
             Some(route) => {
                 turn.record_route_page(route)?;
@@ -589,7 +590,7 @@ impl EmbeddedKernel {
                 &seed.r#trait,
                 entity_id,
                 seed.event.as_str(),
-                payload.clone(),
+                seed_payload.clone(),
             ) {
                 Ok(wire) => dispatched.push((seed, wire)),
                 Err(message) => {

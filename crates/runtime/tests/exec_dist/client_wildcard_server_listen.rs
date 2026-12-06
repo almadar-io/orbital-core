@@ -467,6 +467,104 @@ fn control_a_listener_step_that_reads_no_viewer_and_only_emits_is_the_hosts_when
     assert!(client_keeper.is_empty(), "{client_keeper:?}");
 }
 
+/// What a browser applies of its own for a step the host decides on the viewer: the traits whose `navigate` it
+/// painted, and the legs it posted. `guarded` makes the anonymous arm (the one a browser, which has no viewer, takes) the
+/// step that navigates.
+fn viewer_guard_navigations(guarded: bool) -> (Vec<String>, Vec<(String, Option<String>)>) {
+    let init = if guarded {
+        json!([{ "from": "idle", "to": "idle", "event": "INIT", "guard": ["=", "@user.role", "anonymous"], "effects": [["navigate", "/welcome"]] },
+               { "from": "idle", "to": "idle", "event": "INIT", "guard": ["!=", "@user.role", "anonymous"], "effects": [["navigate", "/home"]] }])
+    } else {
+        json!([{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["navigate", "/welcome"]] }])
+    };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Landing",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "SignedIn", "linkedEntity": "View",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": init } }],
+            "pages": [{ "name": "Landing", "path": "/", "traits": [{ "ref": "SignedIn" }] },
+                      { "name": "Home", "path": "/home", "traits": [] },
+                      { "name": "Welcome", "path": "/welcome", "traits": [] }] }]
+    }))
+    .unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let wire = k.dispatch("SignedIn", None, "INIT", Value::Null).unwrap();
+    let navigated = navigated_by(&wire.response);
+    let legs = wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect();
+    (navigated, legs)
+}
+
+fn navigated_by(response: &orbital_core_runtime::effects::response::EventResponse) -> Vec<String> {
+    response
+        .client_effects_by_trait
+        .iter()
+        .flatten()
+        .filter(|e| serde_json::to_value(&e.effect).is_ok_and(|v| v[0] == "navigate"))
+        .map(|e| e.trait_name.clone())
+        .collect()
+}
+
+#[test]
+fn a_browser_that_posts_a_step_whose_guard_reads_the_viewer_applies_none_of_its_navigation() {
+    let (navigated, legs) = viewer_guard_navigations(true);
+    assert!(legs.contains(&("INIT".to_string(), Some("SignedIn".to_string()))), "{legs:?}");
+    assert!(navigated.is_empty(), "{navigated:?}");
+}
+
+#[test]
+fn control_a_step_that_reads_no_viewer_keeps_its_own_navigation_in_the_browser() {
+    let (navigated, legs) = viewer_guard_navigations(false);
+    assert!(legs.is_empty(), "{legs:?}");
+    assert_eq!(navigated, vec!["SignedIn".to_string()]);
+}
+
+/// The listener twin: a `[client]` dock's ask is heard by a host keeper that decides on `@user`; the keeper's anonymous
+/// arm navigates (a refusal's redirect), a keeper that reads no viewer navigates the same way.
+fn viewer_guard_listener_navigations(guarded: bool) -> (Vec<String>, Vec<(String, Option<String>)>) {
+    let send = if guarded {
+        json!([{ "from": "ready", "to": "ready", "event": "SEND", "guard": ["=", "@user.role", "anonymous"], "effects": [["navigate", "/signin"]] },
+               { "from": "ready", "to": "ready", "event": "SEND", "guard": ["!=", "@user.role", "anonymous"], "effects": [["emit", "SEND_TAKEN", {}]] }])
+    } else {
+        json!([{ "from": "ready", "to": "ready", "event": "SEND", "effects": [["navigate", "/signin"], ["emit", "SEND_TAKEN", {}]] }])
+    };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Chat",
+            "entity": { "name": "Talk", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Dock", "linkedEntity": "Talk", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "open", "isInitial": true }],
+                    "transitions": [{ "from": "open", "to": "open", "event": "TYPE", "effects": [["emit", "ASK_SEND", {}]] }] },
+                "emits": [{ "event": "ASK_SEND", "scope": "external" }] },
+              { "name": "Keeper", "linkedEntity": "Talk", "dispatch": null,
+                "listens": [{ "event": "ASK_SEND", "triggers": "SEND", "source": { "kind": "any" } }],
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": send },
+                "emits": [{ "event": "SEND_TAKEN", "scope": "internal" }] }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Dock" }, { "ref": "Keeper" }] },
+                      { "name": "Signin", "path": "/signin", "traits": [] }] }]
+    }))
+    .unwrap();
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
+    let wire = k.dispatch("Dock", None, "TYPE", Value::Null).unwrap();
+    let navigated = navigated_by(&wire.response);
+    let legs = wire.server_legs.iter().map(|r| (r.leg.event.clone(), r.leg.target_trait.clone())).collect();
+    (navigated, legs)
+}
+
+#[test]
+fn a_browser_that_posts_a_listener_step_whose_guard_reads_the_viewer_applies_none_of_its_navigation() {
+    let (navigated, legs) = viewer_guard_listener_navigations(true);
+    assert!(legs.contains(&("SEND".to_string(), Some("Keeper".to_string()))), "{legs:?}");
+    assert!(navigated.is_empty(), "{navigated:?}");
+}
+
+#[test]
+fn control_a_server_run_listener_step_that_reads_no_viewer_keeps_its_own_navigation_in_the_browser() {
+    let (navigated, legs) = viewer_guard_listener_navigations(false);
+    assert_eq!(legs, vec![("SEND".to_string(), Some("Keeper".to_string()))]);
+    assert_eq!(navigated, vec!["Keeper".to_string()]);
+}
+
 /// The kflow delete shape (G-CROSS-894): a confirmation (`[optimistic]`) answers its own button, and a `[client]` grid
 /// that listens to that answer asks a worker only the host hears. The grid's ask is server work of its own and leaves as
 /// a leg beside the confirmation's, never dropped (EXEC-DIST-2).

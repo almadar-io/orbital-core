@@ -14,7 +14,7 @@ pub struct HostRan<'a> {
     pub trait_name: &'a str,
     pub event: &'a str,
     pub payload: &'a Value,
-    pub entity_id: &'a str,
+    pub entity_id: Option<&'a str>,
 }
 
 impl RuntimeKernel {
@@ -77,7 +77,7 @@ impl RuntimeKernel {
         let response = self.completion_push(ran.trait_name, response)?;
         let response = self.client_view(response);
         let payload = self.browser_completion_payload(ran.trait_name, ran.payload);
-        Some(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, crate::process_result::public_entity_id(ran.entity_id), response, client_id))
+        Some(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, crate::process_result::public_entity_id(ran.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), response, client_id))
     }
 }
 

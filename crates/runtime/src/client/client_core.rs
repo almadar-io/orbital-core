@@ -1240,7 +1240,8 @@ impl ClientCore {
             ClientEffect::Navigate { path, params, options } => {
                 debug!(path = %path, "Navigate effect");
                 let crumb = options.as_ref().and_then(|o| o.crumb.clone());
-                self.post(ClientIn::Navigate { path: path.clone(), params: params.clone(), crumb });
+                let replace = options.as_ref().and_then(|o| o.replace);
+                self.post(ClientIn::Navigate { path: path.clone(), params: params.clone(), crumb, replace });
             }
             ClientEffect::NavigateBack => {
                 debug!("Navigate-back effect");

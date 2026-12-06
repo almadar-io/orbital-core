@@ -242,6 +242,7 @@ impl RuntimeKernel {
         let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
         let _serving = entered.serving(scope.handle());
         let mut held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);
+        let locale = locale.or_else(|| entered.thread_context().locale().cloned());
         held.locale = locale.clone();
         let _locale = match locale.as_deref().map(|locale| entered.enter_locale(Some(locale))).transpose() {
             Ok(guard) => guard,

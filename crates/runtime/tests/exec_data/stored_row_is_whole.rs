@@ -92,3 +92,28 @@ fn control_a_whole_row_reads_as_stored() {
     assert_eq!(row.get_path("0.priority"), Some(&Value::string("high")));
     assert_eq!(row.get_path("0.note"), None, "an optional field the row lacks stays absent");
 }
+
+#[test]
+fn a_stored_null_under_a_declared_default_reads_as_the_default() {
+    let (error, listed) = list_one(json!({ "id": "t1", "title": "Write", "priority": null }));
+    assert_eq!(error, None);
+    let row = listed.expect("LISTED delivers the rows");
+    assert_eq!(row.get_path("0.priority"), Some(&Value::string("normal")));
+}
+
+#[test]
+fn control_a_stored_null_in_a_nullable_field_stays_null() {
+    let (error, listed) = list_one(json!({ "id": "t1", "title": "Write", "priority": "high", "note": null }));
+    assert_eq!(error, None);
+    let row = listed.expect("LISTED delivers the rows");
+    assert_eq!(row.get_path("0.note"), Some(&Value::Null));
+}
+
+#[test]
+fn control_a_stored_null_in_a_required_field_with_no_default_is_still_a_misfit() {
+    let (error, _) = list_one(json!({ "id": "t1", "title": null, "priority": "high" }));
+    assert!(
+        error.as_deref().is_some_and(|e| e.contains("does not fit its declaration") && e.contains("title")),
+        "Task.title declares no null and no default: {error:?}"
+    );
+}

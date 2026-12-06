@@ -683,6 +683,9 @@ pub struct Requester {
     /// made the ask (its completion reads that viewer as `@user`), who it steps as, whether it was a program-session
     /// step or on the seam, whether it was detached, and the locale and theme it fixed. Its completion resumes in it.
     pub(crate) context: Arc<crate::kernel::viewer_dispatch::RunContext>,
+    /// The process whose mailbox takes this booking's completion, decided once when the ask is booked; `None` for a
+    /// requester no booking made.
+    pub(crate) receiver: Option<crate::kernel::process::ProcessId>,
 }
 
 impl Requester {
@@ -786,14 +789,16 @@ impl DispatchScope {
         let frame = self.store_frame(request);
         // Booked before the host answers, so work the host starts for the ask is begun in the asker's lineage.
         let requester = self.requester_of_ask(key, frame.clone());
-        let mut hold = match (&frame, self.kernel.upgrade()) {
-            (None, Some(kernel)) => {
-                let viewer = requester.session_held().or_else(|| requester.asker_held());
-                let receiver = kernel.completion_receiver(site_of(request), None, viewer.as_deref());
-                Some(kernel.hold_keys(vec![(receiver, key.clone())]))
-            }
+        let kernel = self.kernel.upgrade();
+        let receiver = kernel.as_ref().map(|kernel| {
+            let viewer = requester.session_held().or_else(|| requester.asker_held());
+            kernel.completion_receiver(site_of(request), frame.as_deref(), viewer.as_deref())
+        });
+        let mut hold = match (&frame, &kernel, &receiver) {
+            (None, Some(kernel), Some(receiver)) => Some(kernel.hold_keys(vec![(receiver.clone(), key.clone())])),
             _ => None,
         };
+        let requester = Arc::new(Requester { receiver, ..(*requester).clone() });
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
         let served = serving(request, &requester);
         let previous = self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
@@ -846,7 +851,7 @@ impl DispatchScope {
                 return self.requester.clone();
             }
             let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
-            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context });
+            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context, receiver: None });
         };
         let asked = match session.as_deref() { Some(stepped) => kernel.host_turn(Some(stepped)), None => kernel.program_turn() }.ask_context(key);
         let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
@@ -858,7 +863,7 @@ impl DispatchScope {
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context })
+        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_frame: None, context, receiver: None })
     }
 
     /// The store ask frame the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
@@ -1046,7 +1051,11 @@ impl KernelCompletionSink {
             client_id: client_id.map(str::to_string),
             lineage,
             store_frame: None,
-            context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false)),
+            context: Arc::new(match self.kernel.upgrade() {
+                Some(kernel) => crate::kernel::viewer_dispatch::RunContext::at_boundary(session),
+                None => crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false),
+            }),
+            receiver: None,
         }))
     }
 
@@ -1137,12 +1146,20 @@ impl KernelCompletionSink {
         }
     }
 
-    /// The requester of `key`: taken for a finite ask, with its lineage ticket, kept for a stream's later items.
-    fn requester_of(&self, key: &str) -> (Arc<Requester>, Option<LineageTicket>) {
+    /// The requester of `key` running in `context`, the one its completion was mailed with: taken for a finite ask, with its
+    /// lineage ticket, kept for a stream's later items.
+    fn requester_of(&self, key: &str, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) -> (Arc<Requester>, Option<LineageTicket>) {
         let mut requesters = self.requesters.lock();
+        let mailed = |requester: Arc<Requester>| {
+            if Arc::ptr_eq(&requester.context, context) {
+                requester
+            } else {
+                Arc::new(Requester { context: Arc::clone(context), ..(*requester).clone() })
+            }
+        };
         match requesters.get(key) {
-            Some((requester, true, _)) => (requester.clone(), None),
-            Some(_) => requesters.remove(key).map(|(requester, _, ticket)| (requester, ticket)).unwrap_or_default(),
+            Some((requester, true, _)) => (mailed(requester.clone()), None),
+            Some(_) => requesters.remove(key).map(|(requester, _, ticket)| (mailed(requester), ticket)).unwrap_or_default(),
             None => {
                 tracing::debug!(key, "completion:no-requester");
                 (Arc::new(Requester::detached()), None)
@@ -1194,9 +1211,9 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
     }
 
     fn run_completion(&self, _kernel: &RuntimeKernel, completion: crate::kernel::owners::OwnerCompletion, _postponed: bool) {
-        let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt, .. } = completion;
+        let crate::kernel::owners::OwnerCompletion { site, key, kind, receipt, context } = completion;
         let _receipt = receipt;
-        self.run_kind(&site, &key, kind);
+        self.run_kind(&site, &key, kind, &context);
     }
 
     /// A dispatch of the session that asked waits on a call (owner 2026-11-30, Q1); a dispatch that deferred `key` and is
@@ -1219,10 +1236,8 @@ impl KernelCompletionSink {
     /// never chosen through the session that asked the store.
     fn owner_kernel(&self, site: &CallSite, key: &str) -> Option<crate::kernel::process::ProcessId> {
         let kernel = self.kernel.upgrade()?;
-        let requester = self.requesters.lock().get(key).map(|(requester, _, _)| Arc::clone(requester));
-        // An ask a viewer's dispatch made completes in that viewer's session, as the rest of its work runs there.
-        let viewer = requester.as_ref().and_then(|requester| requester.session_held().or_else(|| requester.asker_held()));
-        Some(kernel.completion_receiver(Some(site), requester.as_ref().and_then(|requester| requester.store_frame.as_deref()), viewer.as_deref()))
+        let booked = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.receiver.clone());
+        Some(booked.unwrap_or_else(|| kernel.completion_receiver(Some(site), None, None)))
     }
 }
 
@@ -1312,7 +1327,7 @@ impl KernelCompletionSink {
         };
         let context = match &requester {
             Some(requester) => Arc::clone(&requester.context),
-            None => Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(crate::resumable::call_key_session(key).flatten().map(Arc::from), kernel.clock_now())),
+            None => Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(crate::resumable::call_key_session(key).flatten().map(Arc::from))),
         };
         let completion = crate::kernel::owners::OwnerCompletion {
             site: site.clone(),
@@ -1345,27 +1360,27 @@ impl KernelCompletionSink {
     }
 
     /// Run a host's answer, taken from its owner's mailbox once the dispatch that asked had ended.
-    fn run_kind(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind) {
+    fn run_kind(&self, site: &CallSite, key: &str, kind: crate::kernel::owners::CompletionKind, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         match kind {
-            crate::kernel::owners::CompletionKind::Complete(outcome) => self.complete_now(site, key, outcome),
-            crate::kernel::owners::CompletionKind::Settle(outcome) => self.settle_now(site, key, outcome),
+            crate::kernel::owners::CompletionKind::Complete(outcome) => self.complete_now(site, key, outcome, context),
+            crate::kernel::owners::CompletionKind::Settle(outcome) => self.settle_now(site, key, outcome, context),
             crate::kernel::owners::CompletionKind::Ended => self.ended_now(site, key),
         }
     }
 
-    fn complete_now(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>) {
+    fn complete_now(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         let outcome = self.finish_tls(key, outcome);
         let Some(kernel) = self.owner_turn() else { return };
         match kernel.completion_route(site, key, outcome) {
-            Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed),
+            Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed, context),
             None => self.answer_unrouted(key),
         }
     }
 
-    fn settle_now(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>) {
+    fn settle_now(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         let failed = outcome.is_err();
         match crate::resumable::substrate_completion_event(site, key, outcome) {
-            Some((event, payload)) => self.dispatch_completion(site, key, event, payload, failed),
+            Some((event, payload)) => self.dispatch_completion(site, key, event, payload, failed, context),
             None => self.answer_unrouted(key),
         }
     }
@@ -1415,7 +1430,7 @@ fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Ar
     }
     let asker = requester.asker_held().or_else(|| requester.session_held());
     let context = requester.context.stepping_as(None, asker.clone(), asker.is_none() && requester.lineage.is_none());
-    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_frame: requester.store_frame.clone(), context })
+    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_frame: requester.store_frame.clone(), context, receiver: requester.receiver.clone() })
 }
 
 impl KernelCompletionSink {
@@ -1451,10 +1466,10 @@ impl KernelCompletionSink {
 
     /// EXEC-QUEUE-10: the completion runs in the session that asked, so `@user` is that session's identity, and a key
     /// it defers again keeps that requester. The route itself runs through [`RuntimeKernel::dispatch_route`].
-    fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool) {
+    fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         // A completion that outlives its kernel has nothing to dispatch into.
         let Some(kernel) = self.owner_turn() else { return };
-        let (requester, ticket) = self.requester_of(key);
+        let (requester, ticket) = self.requester_of(key, context);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
         let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
@@ -1692,6 +1707,61 @@ mod tests {
         assert_eq!(sink.owner_kernel(&rows_site(), "unbooked"), Some(crate::kernel::process::ProcessId::Program));
     }
 
+    #[test]
+    fn a_completion_goes_to_the_receiver_its_booking_named_not_to_one_worked_out_when_it_lands() {
+        use crate::kernel::process::ProcessId;
+        let (sink, _kernel) = served_sink();
+        let booked = Requester { receiver: Some(ProcessId::Session("tab-z".to_string())), ..Requester::default() };
+        sink.requesters.lock().insert("k".to_string(), (Arc::new(booked), false, None));
+        assert_eq!(sink.owner_kernel(&rows_site(), "k"), Some(ProcessId::Session("tab-z".to_string())));
+    }
+
+    #[test]
+    fn a_booking_stores_the_receiver_its_site_and_viewer_name_and_a_rebooking_replaces_it() {
+        let (sink, kernel) = served_sink();
+        let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
+        let scope = sink.scope(Arc::new(viewer));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
+        let first = sink.requesters.lock().get("k").map(|(requester, _, _)| requester.receiver.clone()).expect("the ask is booked");
+        assert_eq!(first, kernel.viewer_owner("tab-a"));
+        let program = sink.scope(Arc::new(Requester::default()));
+        let _ = program.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
+        let second = sink.requesters.lock().get("k").map(|(requester, _, _)| requester.receiver.clone()).expect("the ask is booked");
+        assert_eq!(second, Some(crate::kernel::process::ProcessId::Program), "the key's one entry names the latest booking's receiver");
+    }
+
+    #[test]
+    fn a_booked_requesters_completion_runs_in_the_context_it_was_mailed_with() {
+        use crate::kernel::viewer_dispatch::RunContext;
+        let (sink, _kernel) = served_sink();
+        let booked = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
+        sink.requesters.lock().insert("k".to_string(), (Arc::new(booked), false, None));
+        let mailed = Arc::new(RunContext::unit(Some(Arc::from("tab-b")), Some(Arc::from("ana")), None, false, false).stamped(7.0, Some("ar".to_string())));
+        let (requester, _) = sink.requester_of("k", &mailed);
+        assert!(Arc::ptr_eq(&requester.context, &mailed));
+        assert_eq!((requester.session(), requester.asker(), requester.context.locale().cloned(), requester.context.now()), (Some("tab-b"), Some("ana"), Some("ar".to_string()), 7.0));
+        assert_eq!(requester.client_id.as_deref(), Some("tab"), "who the answer is for is the booking's");
+    }
+
+    #[test]
+    fn control_a_completion_mailed_with_its_bookings_own_context_runs_as_booked() {
+        let (sink, _kernel) = served_sink();
+        let booked = Arc::new(requester(Some("tab-a"), None));
+        sink.requesters.lock().insert("k".to_string(), (Arc::clone(&booked), false, None));
+        let (requester, _) = sink.requester_of("k", &booked.context);
+        assert!(Arc::ptr_eq(&requester, &booked));
+    }
+
+    #[test]
+    fn control_a_completion_with_no_booked_requester_runs_detached_whatever_it_was_mailed_with() {
+        use crate::kernel::viewer_dispatch::RunContext;
+        let (sink, _kernel) = served_sink();
+        let mailed = Arc::new(RunContext::at_boundary(Some(Arc::from("tab-b"))).stamped(3.0, None));
+        let (requester, ticket) = sink.requester_of("unbooked", &mailed);
+        assert!(!Arc::ptr_eq(&requester.context, &mailed));
+        assert!(requester.store_frame.is_none() && ticket.is_none());
+    }
+
     fn opened_ago(sink: &KernelCompletionSink, key: &str, ms: f64) {
         sink.opened.lock().get_mut(key).expect("the ask's open time is booked").0 -= ms;
     }
@@ -1858,7 +1928,7 @@ mod tests {
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {
-        Requester { client_id: None, lineage: None, store_frame: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)) }
+        Requester { client_id: None, lineage: None, store_frame: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)), receiver: None }
     }
 
     // A session whose viewer a program-session ask is still running for is not quiet: freeing it would drop the identity

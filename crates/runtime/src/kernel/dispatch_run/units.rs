@@ -295,7 +295,7 @@ impl crate::kernel::Turn<'_> {
             None => context.session_held().cloned(),
         };
         let viewerless_tick = in_flight.tick.is_some() && session.is_none();
-        let asker = if in_flight.program { context.viewer() } else { None };
+        let asker = if in_flight.program { context.viewer() } else { context.asker().cloned() };
         let unit_asker = if program_scope || viewerless_tick { asker } else { context.asker().cloned() };
         let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned())) };
         let _unit = self.enter_unit(Arc::clone(&scope.context));
@@ -580,6 +580,10 @@ impl crate::kernel::Turn<'_> {
                     if result.as_ref().is_some_and(|r| r.executed && r.previous_state != r.new_state) && !*isolated {
                         fanned.extend(self.release_postponed(scope, eid));
                     }
+                    let emitting_viewer = match result.as_ref() {
+                        Some(_) => Some(self.session_user()?),
+                        None => None,
+                    };
                     let followups = self.step_followups(
                         scope,
                         event_name,
@@ -587,6 +591,7 @@ impl crate::kernel::Turn<'_> {
                         result.as_ref(),
                         seed_scopes,
                         tick.is_none(),
+                        emitting_viewer.as_ref(),
                     );
                     let directed = self.take_queue_directives();
                     if *isolated {
@@ -1182,6 +1187,13 @@ impl crate::kernel::Turn<'_> {
                 debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index(), "delivery:no-transition");
             }
         }
+        let emitting_viewer = match result.as_ref() {
+            Some(_) => match self.session_user() {
+                Ok(viewer) => Some(viewer),
+                Err(fault) => return Err(UnitFailed { fault, requeue: Some(Box::new(item)) }),
+            },
+            None => None,
+        };
         let CascadeItem {
             trait_name,
             event,
@@ -1197,7 +1209,7 @@ impl crate::kernel::Turn<'_> {
             own,
             fanned,
             consumed_emits,
-        } = self.step_followups(&trait_name, &event, &payload, result.as_ref(), &[], fans_out);
+        } = self.step_followups(&trait_name, &event, &payload, result.as_ref(), &[], fans_out, emitting_viewer.as_ref());
         let mut result = result;
         if let Some(result) = result.as_mut() {
             result.consumed_emits = consumed_emits;

@@ -885,3 +885,57 @@ fn the_sixty_fifth_postponed_message_drops_the_oldest_and_counts_it() {
     assert_eq!(table(&kernel, "messagesPostponed"), 65);
     assert_eq!(table(&kernel, "messagesPostponedDropped"), 1);
 }
+
+/// [`asker_rows_program`] with a second hop: `Line` answers `HIT` by emitting `NEXT` to `Then`'s row, which goes to
+/// `alice` when its step reads the viewer `alice` as `@user`, else to `other`.
+fn asker_chain_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "askers", "typeContractVersion": 1, "orbitals": [
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [{ "event": "HIT", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "PUSH", "effects": [["emit", "HIT", { "key": "@payload.key" }]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Work",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [
+            { "name": "Line", "linkedEntity": "Job",
+              "emits": [{ "event": "NEXT", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "listens": [{ "event": "HIT", "triggers": "HIT", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "passed" }], "transitions": [
+                  { "from": "idle", "to": "passed", "event": "HIT", "effects": [["emit", "NEXT", { "key": "@payload.key" }]] }] } },
+            { "name": "Then", "linkedEntity": "Job",
+              "listens": [{ "event": "NEXT", "triggers": "NEXT", "key": "@payload.key", "source": { "kind": "trait", "trait": "Line" } }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "alice" }, { "name": "other" }], "transitions": [
+                  { "from": "idle", "to": "alice", "event": "NEXT", "guard": ["=", "@user.id", "alice"] },
+                  { "from": "idle", "to": "other", "event": "NEXT", "guard": ["!=", "@user.id", "alice"] }] } }],
+          "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }, { "ref": "Then" }] }] }] }))
+    .unwrap()
+}
+
+/// The viewer `s1`, signed in as `alice`, pushes `HIT` to `Line`'s row `a`, whose step emits on to `Then`'s row `a`:
+/// that row's state.
+fn chained_row() -> String {
+    let served = served_deferring_with(asker_chain_program(), KernelConfig::default(), |kernel| {
+        identity::enable(kernel, &[]);
+        identity::sign_in_as(kernel, "s1", "alice", json!({}));
+    });
+    served.kernel.host_turn(Some("s1")).detached().dispatch("View", None, "PUSH", payload(json!({ "key": "a" }))).unwrap();
+    let state = || served.kernel.program_turn().get_state("Then", Some("a")).map(|s| s.current_state).unwrap_or_default();
+    until("the second row stepped the viewer's delivery", || matches!(state().as_str(), "alice" | "other") && !served.kernel.owner_work_in_flight());
+    state()
+}
+
+/// EXEC-FIELD-3 / EXEC-DIST-9: a program-wide run that continues on behalf of a viewer keeps who asked across its
+/// units, so a row reached by a second hop still reads that viewer.
+#[test]
+fn a_program_wide_run_continued_for_a_viewer_keeps_its_asker_on_the_second_hop() {
+    assert_eq!(chained_row(), "alice", "the second hop lost the viewer who asked");
+}
+
+/// Control: the first hop of the same run reads the viewer.
+#[test]
+fn control_the_first_hop_of_a_program_wide_run_reads_its_asker() {
+    assert_eq!(asked_row(true), "alice");
+}

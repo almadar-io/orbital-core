@@ -103,6 +103,8 @@ impl ViewerThread {
     /// when it opens one.
     pub(crate) fn of_turn(turn: &super::Turn<'_>, route: Option<Arc<super::viewer_scope::RouteFacts>>) -> Self {
         let context = turn.thread_context().viewer_entry(turn.thread_detached());
+        let locale = turn.stamp_locale().or_else(|| context.locale().cloned());
+        let context = context.in_locale(locale);
         ViewerThread { context: Arc::new(match route { Some(route) => context.on_route(Some(route)), None => context }) }
     }
 }

@@ -126,13 +126,6 @@ impl RuntimeKernel {
         crashed.get(&self.id).copied().unwrap_or(0)
     }
 
-    /// A route mount's payload with the params of the route it opens: a leg's payload may lack them (a browser posts
-    /// the mount with a carried leg's), and every seed of a route mount runs with them (EXEC-ENDPOINT-3); a key the
-    /// payload carries wins.
-    pub(crate) fn with_route_params(&self, route: Option<&str>, payload: Value) -> Value {
-        Self::merge_route_params(route.map_or(Value::Null, |route| self.route_mount_payload(route)), payload)
-    }
-
     /// `payload` with each of `params` it does not carry itself: the one merge every route-param read goes through.
     pub(crate) fn merge_route_params(params: Value, payload: Value) -> Value {
         match (params, payload) {
@@ -167,7 +160,7 @@ impl RuntimeKernel {
     ) -> crate::kernel::viewer_dispatch::ViewerReply {
         use crate::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch, ViewerReply};
         let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload } = mount;
-        let payload = self.with_route_params(route.as_deref(), payload);
+        let payload = by.mount_payload(route.as_deref(), &seeds, payload);
         if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload) {
             return ViewerReply::answered(Err(error.into()));
         }
@@ -608,7 +601,7 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        let payload = self.with_route_params(route, payload);
+        let payload = self.mount_payload(route, seeds, payload);
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
             &payload,
@@ -734,7 +727,7 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let payload = self.with_route_params(route, payload);
+        let payload = self.mount_payload(route, seeds, payload);
         self.admit_entry()?;
         self.require_payload(
             seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())),
@@ -1251,6 +1244,7 @@ impl crate::kernel::Turn<'_> {
         };
         let origin = self.next_dispatch_origin();
         let dispatch = crate::kernel::viewer_scope::DispatchRef::of(origin.seq);
+        let context = self.starting_context().of_dispatch(dispatch);
         let mut run = DispatchRun {
             trace_seeds: plans
                 .iter()
@@ -1264,7 +1258,7 @@ impl crate::kernel::Turn<'_> {
             preamble: None,
             seed: None,
             outcomes: Vec::new(),
-            locale: self.scratch().dispatch_locale.read().clone(),
+            locale: context.locale().cloned(),
             origin,
             provisional: None,
             program_deliveries: VecDeque::new(),
@@ -1273,7 +1267,7 @@ impl crate::kernel::Turn<'_> {
             continues_program_step: false,
             isolated: false,
             span,
-            context: Box::new(self.starting_context().of_dispatch(dispatch)),
+            context: Box::new(context),
         };
         if peaks_tracked() {
             let key = (self.kernel() as *const RuntimeKernel as usize, run.dispatch_id());

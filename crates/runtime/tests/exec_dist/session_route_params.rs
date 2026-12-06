@@ -5,7 +5,7 @@
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, ServerProgress};
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse, LifecycleEvent, MountSeed};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply};
 use serde_json::{json, Value as Json};
@@ -190,4 +190,49 @@ fn g_orb_668_an_ended_session_keeps_no_route_and_its_revival_mount_runs_with_the
     assert!(revived.success, "{:?}", revived.error);
     assert_eq!(seen(&revived, "ItemForm"), json!("7"));
     assert_eq!(pages_held(&server), 1);
+}
+
+fn seed(trait_name: &str) -> MountSeed {
+    MountSeed { r#trait: trait_name.to_string(), event: LifecycleEvent::Init }
+}
+
+/// G-ORB-668 (EXEC-DIST-18): a kernel-API caller that names no route re-runs the page's trait with the params the session
+/// opened it with, as a request naming none does.
+#[test]
+fn g_orb_668_a_kernel_caller_naming_no_route_runs_init_with_the_params_the_session_opened_the_page_with() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    opened(&server);
+    let turn = server.kernel().host_turn(Some("tab-a"));
+    let outcomes = turn.dispatch_route_mount(None, &[seed("ItemView")], None, Value::Null).unwrap();
+    let init = outcomes.iter().find(|(t, r)| t == "ItemView" && r.event.as_deref() == Some("INIT")).expect("ItemView ran INIT");
+    assert_eq!(serde_json::to_value(init.1.payload.as_ref()).unwrap()["id"], json!("7"));
+}
+
+#[test]
+fn control_g_orb_668_a_kernel_caller_naming_no_route_gives_a_trait_of_another_page_none_of_the_params() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    opened(&server);
+    let turn = server.kernel().host_turn(Some("tab-a"));
+    let outcomes = turn.dispatch_route_mount(None, &[seed("OtherView")], None, Value::Null).unwrap();
+    let init = outcomes.iter().find(|(t, r)| t == "OtherView" && r.event.as_deref() == Some("INIT")).expect("OtherView ran INIT");
+    assert_ne!(serde_json::to_value(init.1.payload.as_ref()).unwrap()["id"], json!("7"));
+}
+
+fn browser_seen(route: &str, payload: Value) -> String {
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    let wire = client.dispatch_route_mount(Some(route), &[seed("ItemView")], None, payload).unwrap();
+    serde_json::to_string(&wire.seeds).unwrap()
+}
+
+/// G-ORB-668 (EXEC-SEED-7): the browser kernel's route mount gives its seeds the route's params, as the host's does.
+#[test]
+fn g_orb_668_a_browser_kernel_route_mount_gives_its_seeds_the_route_params() {
+    assert!(browser_seen("/items/7", Value::Null).contains(r#""seen":"7""#));
+}
+
+#[test]
+fn control_g_orb_668_a_browser_kernel_route_mount_keeps_a_param_the_payload_carries_and_a_route_without_params_adds_none() {
+    let own: Value = from_json_value(&json!({ "id": "9" })).unwrap();
+    assert!(browser_seen("/items/7", own).contains(r#""seen":"9""#));
+    assert!(!browser_seen("/other", Value::Null).contains(r#""seen":"7""#));
 }

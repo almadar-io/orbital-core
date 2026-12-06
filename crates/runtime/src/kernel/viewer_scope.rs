@@ -183,10 +183,11 @@ impl RunContext {
     }
 
     /// The context of work no turn sent, born where it crossed into the kernel (a host thread's tick, a transport's session
-    /// end, a driver thread's completion): in `session`, at `now`, asked by no viewer.
+    /// end, a driver thread's completion): in `session`, asked by no viewer. It names no instant: the host's clock is a port,
+    /// read inside the turn that runs the work, where a crash of that read is contained.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn at_boundary(session: Option<Arc<str>>, now: f64) -> Self {
-        RunContext { session, now, ..RunContext::default() }
+    pub(crate) fn at_boundary(session: Option<Arc<str>>) -> Self {
+        RunContext { session, ..RunContext::default() }
     }
 
     /// This context stepping in `session`; a frame session has no asker, the program session keeps its own.
@@ -198,6 +199,11 @@ impl RunContext {
     /// This context as the work of the page route `route` opened.
     pub(crate) fn on_route(self, route: Option<Arc<RouteFacts>>) -> Self {
         RunContext { route, ..self }
+    }
+
+    /// This context as the work of a request that entered in `locale`.
+    pub(crate) fn in_locale(self, locale: Option<String>) -> Self {
+        RunContext { locale, ..self }
     }
 
     /// This context as the work of the dispatch `dispatch`.
@@ -886,7 +892,7 @@ mod program_step_tests {
     #[test]
     fn control_a_context_nothing_stamped_carries_no_stamp_locale_route_or_dispatch() {
         assert_eq!(carried(&RunContext::default()), (0.0, None, None, None));
-        assert_eq!(carried(&RunContext::at_boundary(None, 3.0)), (3.0, None, None, None), "a boundary names its instant and nothing else");
+        assert_eq!(carried(&RunContext::at_boundary(None)), (0.0, None, None, None), "a boundary names its session and nothing else");
     }
 
     #[test]
@@ -989,10 +995,13 @@ impl crate::kernel::Turn<'_> {
     /// The instant and locale the work this turn steps carries: the dispatch's one `now` (the kernel's clock before it
     /// has stamped one) and the locale the run fixed, else the dispatch's; never the viewer's global one.
     pub(in crate::kernel) fn stamp(&self) -> (f64, Option<String>) {
-        let scratch = self.scratch();
-        let now = scratch.dispatch_now.read().unwrap_or_else(|| self.clock_now());
-        let locale = self.run_locale().map(|locale| locale.to_string()).or_else(|| scratch.dispatch_locale.read().clone());
-        (now, locale)
+        let now = self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now());
+        (now, self.stamp_locale())
+    }
+
+    /// The locale half of [`Self::stamp`], for a sender that must not read the host's clock.
+    pub(in crate::kernel) fn stamp_locale(&self) -> Option<String> {
+        self.run_locale().map(|locale| locale.to_string()).or_else(|| self.scratch().dispatch_locale.read().clone())
     }
 
     /// What every context this turn sends is born with: its session, asker, host scope, identity, role, stamp, route and

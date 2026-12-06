@@ -3,7 +3,7 @@
 //! session kernel; it steps nothing in place and no foreign step is counted. A kernel no host serves owners for runs
 //! the same nesting in place, as the one-kernel schedule always has.
 
-use orbital_core_base::effect_types::RuntimeEnvironment;
+use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -13,7 +13,7 @@ use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelComple
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// `Outer`'s `ASK` makes an unkeyed `call-service` the host answers in place; `Desk`'s `GO` sends `WORK` to the keyed row
 /// `Line` its payload names. All three are the program's (`boot`).
@@ -134,5 +134,156 @@ fn control_an_outermost_program_dispatch_reaching_the_row_is_not_refused() {
     while line_state(&kernel).as_deref() != Some("worked") {
         assert!(std::time::Instant::now() < deadline, "the row never stepped: {:?}", line_state(&kernel));
         std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// A viewer's `View` sends `WORK` to the keyed row `Mid` (which asks the host as `mid`, then emits `INNER` to the keyed row
+/// `Leaf`, which asks the host as `leaf`) and `SOLO` straight to `Leaf`.
+fn nested_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "nested-asks", "typeContractVersion": 1, "orbitals": [
+        { "name": "Ui",
+          "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "View", "linkedEntity": "Note",
+              "emits": [
+                  { "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "leaf", "type": "string" }] },
+                  { "event": "SOLO", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "HIT", "effects": [["emit", "WORK", { "key": "@payload.key", "leaf": "@payload.leaf" }]] },
+                  { "from": "idle", "to": "idle", "event": "ALONE", "effects": [["emit", "SOLO", { "key": "@payload.key" }]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }] },
+        { "name": "Back",
+          "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [
+              { "name": "Mid", "linkedEntity": "Job",
+                "emits": [{ "event": "INNER", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }], "transitions": [
+                    { "from": "idle", "to": "asked", "event": "WORK", "effects": [
+                        ["call-service", "svc", "ask", { "who": "mid" }],
+                        ["emit", "INNER", { "key": "@payload.leaf" }]] }] } },
+              { "name": "Leaf", "linkedEntity": "Job",
+                "listens": [
+                    { "event": "INNER", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Mid" } },
+                    { "event": "SOLO", "triggers": "ASK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asked" }], "transitions": [
+                    { "from": "idle", "to": "asked", "event": "ASK", "effects": [["call-service", "svc", "ask", { "who": "leaf" }]] }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Mid" }, { "ref": "Leaf" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// The program on a kernel whose host serves its owners (or runs them on the calling thread), with a host that answers
+/// every `svc.ask` with the name its asker gave and records each ask.
+struct Asking {
+    kernel: Arc<RuntimeKernel>,
+    asked: Arc<Mutex<Vec<String>>>,
+    _sink: Arc<KernelCompletionSink>,
+    _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+}
+
+fn asking(calling_thread: bool) -> Asking {
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config());
+    kernel.register_schema(nested_program()).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        handles.clone(),
+    ));
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let answer: Arc<CompletionAnswerer> = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move |request: &IoRequest| match request {
+            IoRequest::CallService { method, args, .. } if method == "ask" => {
+                let who = serde_json::to_value(args).ok().and_then(|args| args["who"].as_str().map(str::to_string)).unwrap_or_default();
+                asked.lock().unwrap().push(who.clone());
+                IoAnswer::Service(Ok(Value::from(who.as_str())))
+            }
+            other => native.answer(other),
+        })
+    };
+    let sink = KernelCompletionSink::new(
+        kernel.clone(),
+        Arc::clone(&answer),
+        Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
+    );
+    let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+    handles.completions.set_sink(sink.clone());
+    if !calling_thread {
+        let _ = kernel.start_owners();
+    }
+    Asking { kernel, asked, _sink: sink, _handles: handles }
+}
+
+type Played = Vec<(String, String, String, Vec<(String, serde_json::Value)>)>;
+
+/// Every executed step of the viewer's `event` with the `who` of each `svc.ask` it made and what the host answered it.
+fn play(world: &Asking, event: &str, body: serde_json::Value) -> Played {
+    let outcomes = world.kernel.host_turn(Some("s1")).dispatch("View", None, event, from_json_value(&body).unwrap()).expect("the viewer's dispatch ended");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while world.kernel.owner_work_in_flight() {
+        assert!(std::time::Instant::now() < deadline, "owner work never ended");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    outcomes
+        .iter()
+        .filter(|(_, r)| r.executed)
+        .map(|(t, r)| {
+            let asks = r
+                .effect_results
+                .iter()
+                .filter_map(|er| match &er.effect {
+                    Effect::CallService { args, .. } => {
+                        let who = serde_json::to_value(args).ok()?["who"].as_str()?.to_string();
+                        Some((who, er.return_value.as_ref().and_then(|v| serde_json::to_value(v).ok()).unwrap_or(serde_json::Value::Null)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (t.clone(), r.event.clone().unwrap_or_default(), r.new_state.clone(), asks)
+        })
+        .collect()
+}
+
+fn asks_of(played: &Played) -> Vec<(String, serde_json::Value)> {
+    played.iter().flat_map(|(.., asks)| asks.clone()).collect()
+}
+
+fn asked_sorted(world: &Asking) -> Vec<String> {
+    let mut asked = world.asked.lock().unwrap().clone();
+    asked.sort();
+    asked
+}
+
+// EXEC-CALL-1, EXEC-CONC-2: a called unit that itself calls another owner's unit, both asking the host, ends the same on a
+// served kernel and on one that runs its owners on the calling thread, and each ask is answered to the unit that made it.
+#[test]
+fn a_called_unit_that_calls_another_owners_unit_gives_the_same_outcomes_on_both_schedulers_and_each_ask_is_answered_to_its_asker() {
+    let body = json!({ "key": "m1", "leaf": "l1" });
+    let (served, here) = (asking(false), asking(true));
+    let (on_served, on_here) = (play(&served, "HIT", body.clone()), play(&here, "HIT", body));
+    assert_eq!(on_here, on_served, "the two schedulers gave different outcomes");
+    for (played, world) in [(&on_served, &served), (&on_here, &here)] {
+        let mut asks = asks_of(played);
+        asks.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(asks, vec![("leaf".to_string(), json!("leaf")), ("mid".to_string(), json!("mid"))], "an ask was answered to another unit: {played:?}");
+        assert_eq!(asked_sorted(world), vec!["leaf".to_string(), "mid".to_string()], "each unit asked the host once");
+        assert!(played.iter().any(|(t, _, state, _)| t == "Mid" && state == "asked"), "the called unit did not step: {played:?}");
+        assert!(played.iter().any(|(t, _, state, _)| t == "Leaf" && state == "asked"), "the unit the called unit called did not step: {played:?}");
+    }
+}
+
+// Control: one called unit asking the host, nothing nested, gives the same outcomes on both and its ask is answered to it.
+#[test]
+fn control_a_called_unit_that_asks_the_host_alone_gives_the_same_outcomes_on_both_schedulers() {
+    let body = json!({ "key": "l2" });
+    let (served, here) = (asking(false), asking(true));
+    let (on_served, on_here) = (play(&served, "ALONE", body.clone()), play(&here, "ALONE", body));
+    assert_eq!(on_here, on_served, "the two schedulers gave different outcomes");
+    for (played, world) in [(&on_served, &served), (&on_here, &here)] {
+        assert_eq!(asks_of(played), vec![("leaf".to_string(), json!("leaf"))], "the ask was not answered to its asker: {played:?}");
+        assert_eq!(asked_sorted(world), vec!["leaf".to_string()]);
     }
 }

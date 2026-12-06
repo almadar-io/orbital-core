@@ -528,6 +528,74 @@ fn a_host_answer_does_not_overwrite_a_newer_client_only_write_to_a_shared_frame(
     assert_eq!(shown(&client, "Editor")["draft"], json!("mine"), "the user's later edit is not lost to the older leg's answer");
 }
 
+/// G-CROSS-1017: `[shared]` `Doc`; `Editor` is `[client]` and sets `panel`; `Publisher` runs on the host, reads `panel`
+/// into `v` and writes it back to "".
+fn publishing() -> OrbitalSchema {
+    program(json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Doc", "shared": true, "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "v", "type": "string" }, { "name": "panel", "type": "string" }] },
+            "traits": [
+                { "name": "Editor", "linkedEntity": "Doc", "dispatch": "client",
+                  "stateMachine": { "states": [{ "name": "editing", "isInitial": true }],
+                    "transitions": [{ "from": "editing", "to": "editing", "event": "OPEN", "effects": [
+                        ["set", "@entity.panel", "@payload.panel"],
+                        ["render-ui", "main", { "type": "guest-view", "program": "@entity.panel" }]] }] } },
+                { "name": "Publisher", "linkedEntity": "Doc",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "CLOSE", "effects": [
+                        ["set", "@entity.v", "@entity.panel"], ["set", "@entity.panel", ""],
+                        ["render-ui", "side", { "type": "guest-view", "program": "@entity.panel" }]] }] } }
+            ]
+        }]
+    }))
+}
+
+/// The host closes the panel twice; between the two the client opens it on its own, or does not.
+fn close_panel_twice(opened: Option<&str>) -> (EventResponse, EmbeddedServer, EmbeddedKernel) {
+    let host = EmbeddedServer::new(publishing()).unwrap();
+    host.set_stateful(true);
+    crate::support::mount_session(&host, "Main", "tab");
+    let client = EmbeddedKernel::new(publishing(), "tab").unwrap();
+    let close = |client: &EmbeddedKernel| {
+        let wire = client.dispatch("Publisher", None, "CLOSE", Value::Null).unwrap();
+        let posted = legs_of(client, &wire);
+        assert!(!posted.is_empty(), "CLOSE is the host's");
+        let answers: Vec<EventResponse> = posted.iter().map(|p| run(&host, &p.orbital, p.leg.clone())).collect();
+        for (p, answer) in posted.iter().zip(&answers) {
+            fold(client, p, answer);
+        }
+        answers.into_iter().last().expect("one leg")
+    };
+    close(&client);
+    if let Some(panel) = opened {
+        let wire = client.dispatch("Editor", None, "OPEN", from_json_value(&json!({ "panel": panel })).unwrap()).unwrap();
+        assert!(legs_of(&client, &wire).is_empty(), "a `[client]` write owes the host nothing");
+        assert_eq!(shown(&client, "Editor")["panel"], json!(panel), "control: the client shows its own write");
+    }
+    let second = close(&client);
+    (second, host, client)
+}
+
+/// The host's record already held "" when the client opened the panel on its own; the host's write of "" equals its
+/// old copy and differs from the client's, so it is sent.
+#[test]
+fn a_host_write_equal_to_its_old_copy_but_not_the_clients_is_sent() {
+    let (answer, host, client) = close_panel_twice(Some("publish"));
+    assert_eq!(held(&host, "tab", "Publisher").1["v"], json!("publish"), "control: the leg carried the client's copy");
+    assert_eq!(shown(&client, "Editor")["panel"], json!(""), "the client kept the panel it opened: {:?}", answer.frames);
+}
+
+/// Control: the client never changed the panel, so the host's write of "" is what the client holds and is not sent.
+#[test]
+fn a_host_write_equal_to_what_the_client_holds_is_not_sent_again() {
+    let (answer, _host, _client) = close_panel_twice(None);
+    let sent = serde_json::to_string(&answer.frames).unwrap();
+    assert!(!sent.contains("panel"), "{sent}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Interleaving 2: a push sealed before a dispatch's answer, folded after it
 // ---------------------------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
-use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
+use orbital_core_runtime::effects::response::{EventRequest, EventResponse, LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, ServerProgress};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -32,6 +32,11 @@ fn schema() -> OrbitalSchema {
                         "transitions": [
                             { "from": "idle", "to": "idle", "event": "INIT", "effects": [
                                 ["render-ui", "main", { "type": "typography", "content": ["str/concat", ["i18n/t", "App:hello"], " ", ["time/format-locale", "2026-12-03", "date"]] }]] }
+                        ] } },
+                { "name": "Greeter", "linkedEntity": "Pick",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.seen", ["i18n/t", "App:hello"]]] }
                         ] } },
                 { "name": "Header", "linkedEntity": "Row",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
@@ -267,7 +272,7 @@ fn a_ported_page_enters_again_when_the_session_locale_changes() {
             .collect()
     };
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
-    port.post(ClientIn::Navigate { path: "/".into(), params: None, crumb: None });
+    port.post(ClientIn::Navigate { path: "/".into(), params: None, crumb: None, replace: None });
     let mut first = mounted(&port);
     first.sort();
     assert_eq!(first, ["Header", "Shower"]);
@@ -277,4 +282,39 @@ fn a_ported_page_enters_again_when_the_session_locale_changes() {
     assert_eq!(again, ["Header", "Shower"], "the page runs from the top under the new locale");
     port.post(ClientIn::Kept { identity: None, locale: Some("sl".into()), trails: None });
     assert!(mounted(&port).is_empty(), "control: the same locale enters nothing");
+}
+
+fn greeter_mount(client: &str, locale: Option<&str>) -> EventRequest {
+    EventRequest {
+        event: "INIT".to_string(),
+        mount: Some(vec![MountSeed { r#trait: "Greeter".to_string(), event: LifecycleEvent::Init }]),
+        client_id: Some(client.to_string()),
+        locale: locale.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+/// G-CROSS-992 (EXEC-SEED-1): the locale a mount request entered with is the locale its server traits paint in.
+#[test]
+fn a_mount_request_with_a_locale_runs_its_server_trait_in_that_locale() {
+    let rig = Rig::new();
+    let mounted = finish(&rig.server, greeter_mount("tab-a", Some("sl")));
+    assert!(mounted.success, "{:?}", mounted.error);
+    assert_eq!(frames(&mounted)["Greeter"]["seen"], json!("Zdravo"));
+}
+
+#[test]
+fn control_a_mount_request_naming_no_locale_runs_its_server_trait_in_the_first_declared_locale() {
+    let rig = Rig::new();
+    let mounted = finish(&rig.server, greeter_mount("tab-a", None));
+    assert!(mounted.success, "{:?}", mounted.error);
+    assert_eq!(frames(&mounted)["Greeter"]["seen"], json!("Hello"));
+}
+
+#[test]
+fn control_a_client_kernel_in_a_locale_paints_the_same_trait_in_that_locale() {
+    let client = EmbeddedKernel::new(schema(), "tab-a").unwrap();
+    client.kernel().set_viewer_locale(Some("sl".to_string())).unwrap();
+    let painted = client.dispatch("Greeter", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(serde_json::to_string(&painted).unwrap().contains(r#""seen":"Zdravo""#));
 }
