@@ -1840,7 +1840,7 @@ impl OwnerPool {
             _ if hold => false,
             (OwnerMessage::Completion(completion), Some(runner)) => {
                 met_completion = true;
-                !(self.program.upgrade().is_some_and(|program| program.keyed_open_anywhere(&completion.key)) || runner.completion_waits(&completion.key, &session_waits))
+                !(self.program.upgrade().is_some_and(|program| program.keyed_open(&completion.receiver, &completion.key)) || runner.completion_waits(&completion.key, &session_waits))
             }
             // Host work waiting for its process runs after an end of its session already sent, which a mount it carries
             // then revives (EXEC-DIST-9).

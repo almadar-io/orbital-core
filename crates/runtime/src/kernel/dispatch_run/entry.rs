@@ -1243,7 +1243,9 @@ impl crate::kernel::Turn<'_> {
         let origin = self.next_dispatch_origin();
         let dispatch = crate::kernel::viewer_scope::DispatchRef::of(origin.seq);
         let context = self.starting_context().of_dispatch(dispatch);
+        let ticked = plans.iter().any(|p| p.tick.is_some());
         let mut run = DispatchRun {
+            ticked,
             trace_seeds: plans
                 .iter()
                 .map(|p| crate::dispatch_trace::TraceSeed {
@@ -1279,7 +1281,7 @@ impl crate::kernel::Turn<'_> {
     /// finds the dispatch that made it in the record.
     pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {
         self.record_dispatch(run, error);
-        self.offer_replies(&run.outcomes);
+        self.offer_replies(&run.outcomes, run.context.lineage(), run.ticked);
     }
 
     fn record_dispatch(&self, run: &DispatchRun, error: Option<String>) {

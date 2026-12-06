@@ -144,14 +144,14 @@ impl RuntimeKernel {
         out
     }
 
-    /// The wait for `route`'s answer, registered before the delivering dispatch starts: every dispatch end offers its
-    /// emits to it (`observe_dispatch`), so the answer is matched whichever dispatch emits it. The delivering dispatch is
+    /// The wait for `route`'s answer, registered before the delivering dispatch starts: every dispatch end of the delivery's
+    /// own chain, and every tick's run, offers its emits to it (`observe_dispatch`). The delivering dispatch is
     /// begun in [`InboundWait::lineage`], and everything it causes (keyed asks, stream items, queued program dispatches)
     /// holds a ticket of it.
     #[cfg(feature = "std")]
     pub fn await_inbound(&self, route: &InboundRoute) -> InboundWait {
-        let (waiter, enrolled) = self.await_inbound_reply(route);
         let lineage = Arc::new(super::mount_barrier::MountLineage::default());
+        let (waiter, enrolled) = self.await_inbound_reply(route, Arc::clone(&lineage));
         let pool = Arc::downgrade(&self.owners);
         InboundWait { waiter, lineage, pool, _enrolled: enrolled }
     }
@@ -475,6 +475,13 @@ mod tests {
         kernel
     }
 
+    /// `trait_name`'s `event` dispatched as work of `wait`'s delivery chain.
+    fn in_chain(kernel: &RuntimeKernel, wait: &InboundWait, trait_name: &str, event: &str, payload: Value) -> DispatchOutcomes {
+        let turn = kernel.program_turn();
+        let _chain = turn.in_lineage(Some(wait.lineage()));
+        turn.dispatch_program(trait_name, event, payload).unwrap()
+    }
+
     fn delivered_unanswered(kernel: &RuntimeKernel) -> (InboundRoute, DispatchOutcomes) {
         let route = kernel.inbound_route("late").unwrap();
         let payload = inbound_payload(&route, [], "", None);
@@ -483,16 +490,28 @@ mod tests {
         (route, outcomes)
     }
 
+    // G-ORBITAL-CORE-330: the answer is the handler's emit in a dispatch of the delivery's own chain.
     #[test]
-    fn a_later_ordinary_dispatchs_emit_answers_the_kernel_side_wait() {
+    fn a_later_dispatch_of_the_deliverys_own_chain_answers_the_kernel_side_wait() {
         let kernel = late_kernel();
         let route = kernel.inbound_route("late").unwrap();
         let wait = kernel.await_inbound(&route);
-        let payload = inbound_payload(&route, [], "", None);
-        let outcomes = kernel.program_turn().dispatch_program(&route.trait_name, &route.event, payload).unwrap();
-        kernel.program_turn().dispatch_program(&route.trait_name, "LATER", Value::Null).unwrap();
+        let outcomes = in_chain(&kernel, &wait, &route.trait_name, &route.event, inbound_payload(&route, [], "", None));
+        in_chain(&kernel, &wait, &route.trait_name, "LATER", Value::Null);
         let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
         assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"late":true}"#));
+    }
+
+    #[test]
+    fn edge_an_unrelated_dispatchs_emit_of_the_answer_event_does_not_answer_the_wait() {
+        let kernel = late_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let outcomes = in_chain(&kernel, &wait, &route.trait_name, &route.event, inbound_payload(&route, [], "", None));
+        kernel.program_turn().dispatch_program(&route.trait_name, "LATER", Value::Null).unwrap();
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(answer.status, 500, "{answer:?}");
+        assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
     }
 
     #[test]
@@ -511,12 +530,13 @@ mod tests {
     fn edge_an_open_ticket_keeps_the_wait_until_its_work_answers() {
         let kernel = Arc::new(late_kernel());
         let (route, outcomes) = delivered_unanswered(&kernel);
-        let wait = kernel.await_inbound(&route);
+        let wait = Arc::new(kernel.await_inbound(&route));
         let ticket = wait.lineage().ticket();
         let later = Arc::clone(&kernel);
+        let chain = Arc::clone(&wait);
         let worker = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            later.program_turn().dispatch_program("Hook", "LATER", Value::Null).unwrap();
+            in_chain(&later, &chain, "Hook", "LATER", Value::Null);
             drop(ticket);
         });
         let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
@@ -694,9 +714,11 @@ mod tests {
         assert!(wait.waiter.slot.reply().is_none());
     }
 
-    fn later_answering_dispatch(kernel: &RuntimeKernel) {
+    fn later_answering_dispatch(kernel: &RuntimeKernel, wait: &InboundWait) {
         let payload = from_json_value(&json!({ "headers": { "x-goog-resource-state": "exists" }, "verified": true })).unwrap();
-        kernel.program_turn().dispatch("Push", None, "PUSH", payload).unwrap();
+        let turn = kernel.program_turn();
+        let _chain = turn.in_lineage(Some(wait.lineage()));
+        turn.dispatch("Push", None, "PUSH", payload).unwrap();
     }
 
     const LATE_BODY: &str = r#"{"ok":true,"dispatched":true}"#;
@@ -739,7 +761,7 @@ mod tests {
         let mut sibling = outcomes[0].1.clone();
         sibling.failure = Some("set @entity.found: strict or over objects".to_string());
         outcomes.push(("LintRuleX".to_string(), sibling));
-        kernel.offer_replies(&outcomes);
+        kernel.offer_replies(&outcomes, Some(&wait.lineage()), false);
         kernel.note_inbound_failure("Deferred LATER: refused");
         let answer = wait.answer(&outcomes, || false, None);
         let body: serde_json::Value = from_json_str(&answer.body).unwrap();
@@ -779,7 +801,7 @@ mod tests {
     fn control_a_late_answer_emitted_as_the_last_ticket_closes_is_still_the_answer() {
         let (kernel, _route, wait, outcomes) = unanswered_delivery();
         let ticket = wait.lineage().ticket();
-        later_answering_dispatch(&kernel);
+        later_answering_dispatch(&kernel, &wait);
         drop(ticket);
         let answer = wait.answer(&outcomes, || false, Some(WAIT_BOUND));
         assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));
@@ -796,7 +818,7 @@ mod tests {
                 tx.send(answer).unwrap();
             });
             assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "an open ticket holds the delivery");
-            later_answering_dispatch(&kernel);
+            later_answering_dispatch(&kernel, &wait);
             drop(ticket);
             let answer = rx.recv_timeout(WAIT_BOUND).expect("answered");
             assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));

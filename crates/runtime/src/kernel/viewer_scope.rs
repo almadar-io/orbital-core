@@ -68,6 +68,9 @@ pub(crate) struct RunContext {
     step: Option<super::resumable::StepHandle>,
     /// What the run writes while it steps; the run owns it, so it follows the run to whichever thread drives it.
     scratch: Arc<super::run_scratch::RunScratch>,
+    /// The lineage of the delivery whose chain the work belongs to (EXEC-INBOUND-1): its awaited answer is read only from
+    /// the dispatches that carry it.
+    lineage: Option<Arc<super::mount_barrier::MountLineage>>,
 }
 
 impl std::fmt::Debug for RunContext {
@@ -173,6 +176,7 @@ impl RunContext {
             dispatch: None,
             step: None,
             scratch,
+            lineage: None,
         }
     }
 
@@ -281,6 +285,7 @@ impl RunContext {
             route: self.route.clone(),
             dispatch: self.dispatch,
             step: self.step.clone(),
+            lineage: self.lineage.clone(),
             scratch: Arc::clone(&self.scratch),
         }
     }
@@ -299,7 +304,7 @@ impl RunContext {
     pub(crate) fn resumed_as(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, program_step: bool, seam: bool, detached: bool) -> Self {
         let carried = std::sync::OnceLock::new();
         let _ = carried.set(self.carried.get().cloned().unwrap_or(Carried { detached }));
-        RunContext { session, asker, carried, peak: None, host: None, called: self.called, identity: self.identity.clone(), asks: None, program_step: self.program_step || program_step, seam: self.seam || seam, now: self.now, locale: self.locale.clone(), route: self.route.clone(), dispatch: self.dispatch, step: None, scratch: Arc::clone(&self.scratch) }
+        RunContext { session, asker, carried, peak: None, host: None, called: self.called, identity: self.identity.clone(), asks: None, program_step: self.program_step || program_step, seam: self.seam || seam, now: self.now, locale: self.locale.clone(), route: self.route.clone(), dispatch: self.dispatch, step: None, scratch: Arc::clone(&self.scratch), lineage: self.lineage.clone() }
     }
 
     pub(crate) fn seam(&self) -> bool {
@@ -328,6 +333,16 @@ impl RunContext {
 
     pub(crate) fn host(&self) -> Option<&super::owners::HostHandle> {
         self.host.as_ref()
+    }
+
+    /// The lineage of the delivery whose chain the work belongs to.
+    pub(crate) fn lineage(&self) -> Option<&Arc<super::mount_barrier::MountLineage>> {
+        self.lineage.as_ref()
+    }
+
+    /// This context as work of the delivery chain `lineage` names; `None` keeps the one it carries.
+    pub(crate) fn in_lineage(&self, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> Self {
+        RunContext { lineage: lineage.or_else(|| self.lineage.clone()), ..self.copied() }
     }
 
     /// Whether the work the context carries is detached (EXEC-CONC-11).
@@ -683,7 +698,7 @@ impl crate::kernel::Turn<'_> {
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
         let scratch = if self.starts_in_its_scratch() { self.scratch() } else { Arc::default() };
         let (now, locale) = self.stamp();
-        let context = RunContext { session, asker, host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale, route: self.thread_route(), dispatch: self.thread_dispatch(), ..RunContext::with_scratch(scratch) };
+        let context = RunContext { session, asker, host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale, route: self.thread_route(), dispatch: self.thread_dispatch(), lineage: self.thread_lineage(), ..RunContext::with_scratch(scratch) };
         self.fix_starting_view(&context);
         context
     }

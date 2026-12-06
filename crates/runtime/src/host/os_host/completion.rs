@@ -798,7 +798,8 @@ impl DispatchScope {
             (None, Some(kernel), Some(receiver)) => Some(kernel.hold_keys(vec![(receiver.clone(), key.clone())])),
             _ => None,
         };
-        let requester = Arc::new(Requester { receiver, ..(*requester).clone() });
+        let context = Arc::new(requester.context.in_lineage(requester.lineage.clone()));
+        let requester = Arc::new(Requester { receiver, context, ..(*requester).clone() });
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
         let served = serving(request, &requester);
         let previous = self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
@@ -1049,12 +1050,12 @@ impl KernelCompletionSink {
     pub fn begin_dispatch_as(&self, client_id: Option<&str>, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>, session: Option<Arc<str>>) -> DispatchScope {
         self.scope(Arc::new(Requester {
             client_id: client_id.map(str::to_string),
-            lineage,
+            lineage: lineage.clone(),
             store_frame: None,
             context: Arc::new(match self.kernel.upgrade() {
                 Some(kernel) => crate::kernel::viewer_dispatch::RunContext::at_boundary(session),
                 None => crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false),
-            }),
+            }.in_lineage(lineage.clone())),
             receiver: None,
         }))
     }
@@ -1231,13 +1232,10 @@ impl KernelCompletionSink {
         self.kernel.upgrade()
     }
 
-    /// The kernel that owns `site`'s row (EXEC-CONC-10): a scheduler for a program-wide row, else the program's.
-    /// A store driver's work belongs to the driver's frame, a program-session row: the row kernel the frame's key chose,
-    /// never chosen through the session that asked the store.
-    fn owner_kernel(&self, site: &CallSite, key: &str) -> Option<crate::kernel::process::ProcessId> {
-        let kernel = self.kernel.upgrade()?;
-        let booked = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.receiver.clone());
-        Some(booked.unwrap_or_else(|| kernel.completion_receiver(Some(site), None, None)))
+    /// The receiver booked at the ask (EXEC-CONC-2). A completion whose ask was never booked has no receiver: it is
+    /// refused, never given one worked out when it lands.
+    fn owner_kernel(&self, key: &str) -> Option<crate::kernel::process::ProcessId> {
+        self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.receiver.clone())
     }
 }
 
@@ -1316,9 +1314,9 @@ impl KernelCompletionSink {
         };
         let receiver = match frame {
             Some(frame) => crate::kernel::process::ProcessId::Frame(frame),
-            None => match self.owner_kernel(site, key) {
+            None => match self.owner_kernel(key) {
                 Some(owner) => owner,
-                None => return self.drop_completion(key, Down::Ended(format!("the completion of `{key}` was dropped: its owner kernel did not resolve"))),
+                None => return self.drop_completion(key, Down::Refused(format!("the completion of `{key}` was refused: its ask was never booked, so it has no receiver (EXEC-CONC-2)"))),
             },
         };
         let context = match &requester {
@@ -1651,7 +1649,7 @@ mod tests {
         let booked = sink.requesters.lock().get("k").map(|(requester, _, ticket)| (Arc::clone(requester), ticket.is_some())).expect("the ask is booked");
         assert_eq!(booked.0.store_frame.as_deref(), Some("store-9"));
         assert_eq!((booked.0.session(), booked.0.asker(), booked.0.client_id.as_deref(), booked.1), (None, None, None, false));
-        let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
+        let ran_on = sink.owner_kernel("k").unwrap();
         assert_eq!(ran_on, crate::kernel::process::ProcessId::Frame("store-9".to_string()), "a store frame's completion runs as its frame");
         let viewers = kernel.viewer_owner("tab-a").expect("a served program has session kernels");
         assert_ne!(ran_on, viewers, "a store frame's completion runs as the asking session");
@@ -1669,11 +1667,10 @@ mod tests {
     }
 
     #[test]
-    fn control_a_completion_with_no_store_leg_runs_on_its_sites_owner() {
+    fn a_booking_that_named_no_receiver_gives_its_completion_none() {
         let (sink, _kernel) = served_sink();
         sink.requesters.lock().insert("k".to_string(), (Arc::new(Requester::default()), false, None));
-        let ran_on = sink.owner_kernel(&rows_site(), "k").unwrap();
-        assert_eq!(ran_on, crate::kernel::process::ProcessId::Program);
+        assert_eq!(sink.owner_kernel("k"), None);
     }
 
     // The ask is booked before the host sees it, so an answer the host mails resolves its owner from the booked requester:
@@ -1686,7 +1683,7 @@ mod tests {
         let seen = std::cell::RefCell::new(None);
         let _ = scope.answer(
             &|_: &IoRequest| {
-                *seen.borrow_mut() = Some(sink.owner_kernel(&rows_site(), "k"));
+                *seen.borrow_mut() = Some(sink.owner_kernel("k"));
                 IoAnswer::ServiceDeferred
             },
             &recv_ask_at("k", Some(rows_site())),
@@ -1695,10 +1692,26 @@ mod tests {
         assert_eq!(Some(during), kernel.viewer_owner("tab-a"));
     }
 
+    // G-ORBITAL-CORE-307: a completion whose ask was never booked is refused and counted, never delivered to a receiver
+    // worked out when it lands.
     #[test]
-    fn control_a_completion_mailed_for_a_key_nobody_booked_resolves_to_its_sites_owner() {
-        let (sink, _kernel) = served_sink();
-        assert_eq!(sink.owner_kernel(&rows_site(), "unbooked"), Some(crate::kernel::process::ProcessId::Program));
+    fn a_completion_for_a_key_nobody_booked_is_refused_and_counted() {
+        let (sink, kernel) = served_sink();
+        assert_eq!(sink.owner_kernel("unbooked"), None);
+        let before = kernel.keyed_parks.completions_dropped();
+        sink.complete(&rows_site(), "unbooked", Ok(Value::Null));
+        assert_eq!(kernel.keyed_parks.completions_dropped(), before + 1, "the unbooked completion is dropped, not delivered");
+    }
+
+    #[test]
+    fn control_a_booked_completion_is_not_counted_as_dropped() {
+        let (sink, kernel) = served_sink();
+        let scope = sink.scope(Arc::new(Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) }));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
+        assert!(sink.owner_kernel("k").is_some(), "a booked ask names its receiver");
+        let before = kernel.keyed_parks.completions_dropped();
+        sink.complete(&rows_site(), "k", Ok(Value::Null));
+        assert_eq!(kernel.keyed_parks.completions_dropped(), before);
     }
 
     #[test]
@@ -1707,7 +1720,7 @@ mod tests {
         let (sink, _kernel) = served_sink();
         let booked = Requester { receiver: Some(ProcessId::Session("tab-z".to_string())), ..Requester::default() };
         sink.requesters.lock().insert("k".to_string(), (Arc::new(booked), false, None));
-        assert_eq!(sink.owner_kernel(&rows_site(), "k"), Some(ProcessId::Session("tab-z".to_string())));
+        assert_eq!(sink.owner_kernel("k"), Some(ProcessId::Session("tab-z".to_string())));
     }
 
     #[test]
@@ -2056,6 +2069,7 @@ mod tests {
         let mut at_row = site(Some("OK"), None);
         at_row.trait_name = "Host".to_string();
         at_row.entity_id = "row-7".to_string();
+        book(&sink, "k", &at_row, None);
         sink.complete(&at_row, "k", Ok(exited(0.0)));
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
         assert_eq!(kernel.program_turn().snapshot_trait("Host", Some("row-7")).state, "done");
@@ -2066,6 +2080,7 @@ mod tests {
         );
         let mut at_singleton = site(Some("OK"), None);
         at_singleton.trait_name = "Host".to_string();
+        book(&sink, "k2", &at_singleton, None);
         sink.complete(&at_singleton, "k2", Ok(exited(0.0)));
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the singleton completion ran");
         assert_eq!(
@@ -2154,6 +2169,7 @@ mod tests {
     #[test]
     fn a_success_payload_that_breaks_its_routes_contract_fires_the_failure_route_and_is_not_dropped() {
         let (sink, _kernel, ran) = contract_sink();
+        book(&sink, "k", &site(Some("DONE"), Some("BAD")), None);
         sink.complete(&site(Some("DONE"), Some("BAD")), "k", Ok(Value::object(ValueMap::default())));
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the ask ended"), ("BAD".to_string(), true));
     }
@@ -2162,6 +2178,7 @@ mod tests {
     fn control_a_success_payload_that_keeps_its_routes_contract_fires_the_success_route() {
         let (sink, _kernel, ran) = contract_sink();
         let payload = Value::object(ValueMap::from_iter([("need".into(), Value::string("x".to_string()))]));
+        book(&sink, "k", &site(Some("DONE"), Some("BAD")), None);
         sink.complete(&site(Some("DONE"), Some("BAD")), "k", Ok(payload));
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).expect("the ask ended"), ("DONE".to_string(), true));
     }
@@ -2169,6 +2186,7 @@ mod tests {
     #[test]
     fn edge_a_refused_success_with_no_failure_route_is_reported_refused_not_retried() {
         let (sink, _kernel, ran) = contract_sink();
+        book(&sink, "k", &site(Some("DONE"), None), None);
         sink.complete(&site(Some("DONE"), None), "k", Ok(Value::object(ValueMap::default())));
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).expect("reported"), ("DONE".to_string(), false));
     }
@@ -2241,9 +2259,10 @@ mod tests {
         assert_eq!(event, "DONE");
         assert_eq!(client.as_deref(), Some("tab-1"));
         assert_eq!(ran_as, Some(viewer_read("ada")), "the deferring session's identity");
+        let before = kernel.keyed_parks.completions_dropped();
         complete_on_a_thread(&sink, "k1", "AGAIN").join().expect("k1 again");
-        let (_, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
-        assert_eq!((client, ran_as), (None, Some(anonymous())), "control: a finite key's requester is used once");
+        assert!(asked.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "control: a finite key's booking is used once, so a second completion runs nothing");
+        assert_eq!(kernel.keyed_parks.completions_dropped(), before + 1);
     }
 
     fn boot_only_program() -> orbital_core_base::schema::types::OrbitalSchema {
@@ -2739,6 +2758,13 @@ mod tests {
         IoAnswer::ServiceDeferred
     }
 
+    /// Books `key` as an ask made at `site` does: its completion goes to the receiver the kernel names for that site.
+    fn book(sink: &KernelCompletionSink, key: &str, site: &CallSite, viewer: Option<&str>) {
+        let kernel = sink.kernel.upgrade().expect("the sink's kernel is alive");
+        let booked = Requester { receiver: Some(kernel.completion_receiver(Some(site), None, viewer)), ..Requester::default() };
+        sink.requesters.lock().insert(key.to_string(), (Arc::new(booked), false, None));
+    }
+
     /// A completion held for a `.lolo` kernel is parked by its owner's mailbox run, so it lands after `complete` returns.
     fn wait_parked(sink: &KernelCompletionSink, count: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2766,12 +2792,14 @@ mod tests {
     }
 
     #[test]
-    fn control_a_completion_of_a_key_no_dispatch_deferred_runs_at_once_beside_an_open_dispatch() {
-        let (sink, _kernel, ran) = lone_sink();
+    fn control_a_completion_of_a_key_no_ask_booked_is_refused_beside_an_open_dispatch() {
+        let (sink, kernel, ran) = lone_sink();
         let open = sink.begin_dispatch();
         assert!(matches!(open.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        let before = kernel.keyed_parks.completions_dropped();
         complete_on_a_thread(&sink, "stranger", "STRANGER").join().expect("stranger");
-        assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("STRANGER"));
+        assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a key no ask booked runs nothing");
+        assert_eq!(kernel.keyed_parks.completions_dropped(), before + 1);
         drop(open);
     }
 
@@ -2830,6 +2858,7 @@ mod tests {
     fn a_completion_for_a_key_held_open_in_another_processs_record_waits_for_that_hold() {
         use crate::kernel::process::ProcessId;
         let (sink, kernel, ran) = lone_sink();
+        book(&sink, "k1", &site(None, None), Some("ana"));
         let hold = kernel.hold_keys(vec![(ProcessId::Session("ana".to_string()), "k1".to_string())]);
         complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
         assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the completion waits while any record holds its key");
@@ -2883,6 +2912,7 @@ mod tests {
         assert_eq!(kernel.keyed_parks.completions_dropped(), 1);
 
         let (served, served_kernel, heard) = lone_sink();
+        book(&served, "k", &site(Some("KEPT"), None), None);
         served.complete(&site(Some("KEPT"), None), "k", Ok(exited(0.0)));
         assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("KEPT"));
         assert_eq!(served_kernel.keyed_parks.completions_dropped(), 0, "control: a served completion is not dropped");
@@ -2899,15 +2929,16 @@ mod tests {
 
     #[test]
     fn a_stream_event_waits_for_the_dispatch_that_opened_the_stream_and_a_refused_open_is_not_waited_for() {
-        let (sink, _kernel, ran) = lone_sink();
+        let (sink, kernel, ran) = lone_sink();
         let open = sink.begin_dispatch();
         let opened = open.answer(&|_| IoAnswer::Os(Ok(Value::Null.into())), &listens("s1"));
         assert!(matches!(opened, IoAnswer::Os(Ok(_))));
         let refused = open.answer(&|_| IoAnswer::Os(Err(OsError::new(OsErrorKind::Denied, "no"))), &listens("s2"));
         assert!(matches!(refused, IoAnswer::Os(Err(_))));
+        let before = kernel.keyed_parks.completions_dropped();
         let w1 = complete_on_a_thread(&sink, "s1", "MSG");
         complete_on_a_thread(&sink, "s2", "REFUSED").join().expect("s2");
-        assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("REFUSED"), "control: a refused open owns nothing");
+        assert_eq!(kernel.keyed_parks.completions_dropped(), before + 1, "control: a refused open booked nothing, so its completion is refused");
         assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the event waits while the opening dispatch runs");
         drop(open);
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("MSG"));
@@ -3139,19 +3170,22 @@ mod tests {
             let _ = told.lock().send(event.to_string());
         });
         let sink = attach(KernelCompletionSink::new(kernel.clone(), answer, done));
+        book(&sink, "k", &site(Some("RAW"), None), None);
         sink.complete(&site(Some("RAW"), None), "k", Ok(exited(0.0)));
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("RAW"));
         assert!(reads.lock().is_empty(), "the host was asked for rows of {:?}", reads.lock());
     }
 
     #[test]
-    fn control_a_key_the_host_did_not_defer_is_not_waited_for() {
-        let (sink, _kernel, ran) = lone_sink();
+    fn control_a_key_the_host_did_not_defer_books_nothing_and_its_completion_is_refused() {
+        let (sink, kernel, ran) = lone_sink();
         let open = sink.begin_dispatch();
         let answered = open.answer(&|_| IoAnswer::Service(Err("no".to_string())), &defers("k1"));
         assert!(!matches!(answered, IoAnswer::ServiceDeferred));
+        let before = kernel.keyed_parks.completions_dropped();
         complete_on_a_thread(&sink, "k1", "NOW").join().expect("k1");
-        assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("NOW"));
+        assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "nothing was booked, so nothing runs");
+        assert_eq!(kernel.keyed_parks.completions_dropped(), before + 1);
         drop(open);
     }
 
@@ -3605,12 +3639,15 @@ mod tests {
         assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
     }
 
-    // The answer is emitted inside the cascade of a dispatch a keyed `program/dispatch` runs (SelfSubstrate::run), before the call completes.
+    // The answer is emitted inside the cascade of a dispatch a keyed `program/dispatch` runs (SelfSubstrate::run_as posts it in the asker's lineage), before the call completes.
     #[test]
     fn an_awaited_hook_answered_inside_a_keyed_program_dispatchs_cascade_reaches_its_caller() {
         let (sink, kernel, delivery) = hook_sink();
+        let lineage = Arc::clone(&delivery);
         let answer = deliver_hook(&sink, &kernel, &delivery, |kernel| {
-            kernel.program_turn().dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
+            let turn = kernel.program_turn();
+            let _chain = turn.in_lineage(lineage.lock().clone());
+            turn.dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the substrate's dispatch ran");
         }, |_| {});
         assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
     }

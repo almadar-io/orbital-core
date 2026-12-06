@@ -22,18 +22,22 @@ pub(crate) struct GuestWaiter {
     callee: Mutex<Option<Callee<Replied>>>,
 }
 
-/// An inbound delivery's wait (EXEC-INBOUND-1): the answer is the handler trait's emit of its answer event in any later
-/// dispatch, wherever that dispatch comes from; what the dispatches that did not answer failed with is kept for the
-/// answer given when none does.
+/// An inbound delivery's wait (EXEC-INBOUND-1): the answer is the handler trait's emit of its answer event in a dispatch
+/// of the delivery's own chain (begun in its lineage) or a tick's run; what those dispatches failed with is kept for the
+/// answer given when none answers.
 pub(crate) struct InboundWaiter {
     pub(super) route: InboundRoute,
+    lineage: Arc<super::mount_barrier::MountLineage>,
     pub(super) slot: Arc<CallSlot<InboundAnswer>>,
     callee: Mutex<Option<Callee<InboundAnswer>>>,
     pub(super) failures: Mutex<Vec<String>>,
 }
 
 impl InboundWaiter {
-    fn offer(&self, outcomes: &[(String, ProcessEventResult)]) {
+    fn offer(&self, outcomes: &[(String, ProcessEventResult)], chain: Option<&Arc<super::mount_barrier::MountLineage>>, tick: bool) {
+        if !tick && !chain.is_some_and(|chain| Arc::ptr_eq(chain, &self.lineage)) {
+            return;
+        }
         match RuntimeKernel::inbound_late_answer(&self.route, outcomes) {
             Some(answer) => {
                 let callee = self.callee.lock().take();
@@ -100,10 +104,10 @@ impl RuntimeKernel {
 
     /// Register the wait for `route`'s answer before its delivery starts, so an answer emitted by the delivery's own
     /// cascade is not missed.
-    pub(super) fn await_inbound_reply(&self, route: &InboundRoute) -> (Arc<InboundWaiter>, Enrolled) {
+    pub(super) fn await_inbound_reply(&self, route: &InboundRoute, lineage: Arc<super::mount_barrier::MountLineage>) -> (Arc<InboundWaiter>, Enrolled) {
         let slot = Arc::new(CallSlot::new(format!("inbound {}", route.trait_name), self.call_landing(|| route.answer.clone())));
         let callee = Callee::new(Arc::clone(&slot), "the kernel ended before the hook was answered", "the hook's step panicked before it answered");
-        let waiter = Arc::new(InboundWaiter { route: route.clone(), slot, callee: Mutex::new(Some(callee)), failures: Mutex::new(Vec::new()) });
+        let waiter = Arc::new(InboundWaiter { route: route.clone(), lineage, slot, callee: Mutex::new(Some(callee)), failures: Mutex::new(Vec::new()) });
         let enrolled = self.enroll(ReplyWaiter::Inbound(Arc::clone(&waiter)));
         (waiter, enrolled)
     }
@@ -155,8 +159,9 @@ impl RuntimeKernel {
         }
     }
 
-    /// Offer what a finished dispatch emitted to the waiting calls; a sealed field reaches the caller as its stub.
-    pub(super) fn offer_replies(&self, outcomes: &[(String, ProcessEventResult)]) {
+    /// Offer what a finished dispatch emitted to the waiting calls; a sealed field reaches the caller as its stub. `chain`
+    /// is the delivery lineage the dispatch was begun in, `tick` whether it is a tick's run.
+    pub(super) fn offer_replies(&self, outcomes: &[(String, ProcessEventResult)], chain: Option<&Arc<super::mount_barrier::MountLineage>>, tick: bool) {
         let waiters = self.reply_waiters.lock().clone();
         if waiters.is_empty() {
             return;
@@ -164,7 +169,7 @@ impl RuntimeKernel {
         let mut guests = Vec::new();
         for waiter in &waiters {
             match &**waiter {
-                ReplyWaiter::Inbound(inbound) => inbound.offer(outcomes),
+                ReplyWaiter::Inbound(inbound) => inbound.offer(outcomes, chain, tick),
                 ReplyWaiter::Guest(guest) => guests.push(guest),
             }
         }

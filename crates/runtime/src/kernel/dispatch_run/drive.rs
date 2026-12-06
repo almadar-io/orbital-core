@@ -729,6 +729,7 @@ impl crate::kernel::Turn<'_> {
     fn finish_child(&self, c: &mut DispatchContinuation, id: u64, outcomes: DispatchOutcomes) {
         if c.children.iter().any(|sibling| sibling.dispatch_id() < id) {
             let held = DispatchRun {
+                ticked: false,
                 trace_seeds: Vec::new(),
                 plans: VecDeque::new(),
                 preamble: None,

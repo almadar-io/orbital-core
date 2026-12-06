@@ -287,6 +287,11 @@ impl<'k> Turn<'k> {
         self.innermost(|frame| frame.context.dispatch)
     }
 
+    /// The delivery chain the work this turn steps belongs to (EXEC-INBOUND-1).
+    pub(crate) fn thread_lineage(&self) -> Option<Arc<crate::kernel::mount_barrier::MountLineage>> {
+        self.innermost(|frame| frame.context.lineage.clone())
+    }
+
     /// The viewer the program-session step this turn runs works for, when one asked for it.
     pub(crate) fn thread_asker(&self) -> Option<Arc<str>> {
         self.innermost(|frame| frame.context.asker.clone())
@@ -388,6 +393,11 @@ impl<'k> Turn<'k> {
     /// Serve the dispatch of the host scope `host` until the guard drops: a run started meanwhile carries it.
     pub(crate) fn serving(&self, host: Option<crate::kernel::owners::HostHandle>) -> Option<TurnFrame<'_>> {
         host.map(|host| self.enter_changed(false, |context| context.host = Some(host)))
+    }
+
+    /// Step as work of the delivery chain `lineage` until the guard drops (EXEC-INBOUND-1).
+    pub(crate) fn in_lineage(&self, lineage: Option<Arc<crate::kernel::mount_barrier::MountLineage>>) -> Option<TurnFrame<'_>> {
+        lineage.map(|lineage| self.enter_changed(false, |context| context.lineage = Some(lineage)))
     }
 
     /// Step in the program session until the guard drops (EXEC-DIST-9).

@@ -1190,13 +1190,17 @@ mod inbound_wait_over_a_keyed_dispatch {
         let answer: Arc<CompletionAnswerer> = {
             let (kernel, sink_cell, store) = (kernel.clone(), sink_cell.clone(), store.clone());
             Arc::new(move |request: &IoRequest| match request {
-                IoRequest::Substrate { key: Some(key), site: Some(site), .. } => {
-                    let (kernel, sink_cell, key, site) = (kernel.clone(), sink_cell.clone(), key.clone(), site.clone());
+                IoRequest::Substrate { key: Some(key), site: Some(site), asker, .. } => {
+                    let (kernel, sink_cell, key, site, lineage) = (kernel.clone(), sink_cell.clone(), key.clone(), site.clone(), asker.lineage().cloned());
                     let opened = opened.lock().unwrap().take().expect("one ask");
                     std::thread::spawn(move || {
                         let _ = opened.recv();
                         if dispatching {
-                            kernel.program_turn().dispatch_continuing("Hook", None, "LATER", Value::Null, None, None).expect("the host's dispatch ran");
+                            // As a host answering the ask posts it: in the asker's lineage (EXEC-INBOUND-1).
+                            let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(|turn| turn.start_dispatch("Hook", None, "LATER", Value::Null, None, None));
+                            let posted = orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch::new(None, lineage, start);
+                            let reply = kernel.program_turn().send_program_dispatch(posted).ok().expect("the program's mailbox took it");
+                            reply.wait().expect("the host's dispatch ran");
                         }
                         let sink = sink_cell.get().expect("the sink is installed");
                         sink.settle(&site, &key, Ok(from_json_value(&json!({ "ok": true })).unwrap()));

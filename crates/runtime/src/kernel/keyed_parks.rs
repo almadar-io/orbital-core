@@ -71,6 +71,7 @@ impl RuntimeKernel {
     }
 
     /// Whether any process's record holds `key` open.
+    #[cfg(test)]
     pub(crate) fn keyed_open_anywhere(&self, key: &str) -> bool {
         self.records.count(|state| usize::from(state.keyed_open.contains_key(key))) > 0
     }

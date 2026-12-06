@@ -239,6 +239,7 @@ impl RuntimeKernel {
         let on = program.as_deref().unwrap_or(self);
         let entered = on.viewer_turn(&thread);
         let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, locale, .. } = dispatch;
+        let _chain = entered.in_lineage(lineage.clone());
         let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
         let _serving = entered.serving(scope.handle());
         let mut held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);

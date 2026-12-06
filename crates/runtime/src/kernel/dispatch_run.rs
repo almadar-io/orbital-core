@@ -230,6 +230,8 @@ impl RuntimeKernel {
 }
 
 pub(crate) struct DispatchRun {
+    /// Whether the run is a tick's: its emits count for an awaited inbound answer (EXEC-INBOUND-1).
+    ticked: bool,
     trace_seeds: Vec<crate::dispatch_trace::TraceSeed>,
     plans: VecDeque<SeedPlan>,
     /// The `$MOUNT` deliveries of a route mount (EXEC-SEED-7): they settle, asks included, before the first seed begins its own step.
