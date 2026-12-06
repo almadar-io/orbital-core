@@ -311,7 +311,7 @@ impl RuntimeKernel {
     fn step_tick_plan(&self, trait_name: &str, row: Option<&str>, tick_name: &str) -> SeedPlan {
         let mut plan = Self::tick_plan(trait_name, Some(row.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), tick_name, false);
         if let (false, Some(seed)) = (self.program().listeners.is_keyed(trait_name), plan.tick.as_mut()) {
-            seed.state_entity = crate::process_result::RUNTIME_SINGLETON.to_string();
+            seed.state_entity = crate::process_result::RUNTIME_SINGLETON.into();
         }
         plan
     }
@@ -334,10 +334,8 @@ impl RuntimeKernel {
             log: None,
             lifecycle_targets: Vec::new(),
             tick: Some(TickSeed {
-                name: tick_name.to_string(),
-                state_entity: entity_id
-                    .unwrap_or(crate::process_result::RUNTIME_SINGLETON)
-                    .to_string(),
+                name: tick_name.into(),
+                state_entity: entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON).into(),
                 all_rows: entity_id.is_none(),
                 due,
             }),

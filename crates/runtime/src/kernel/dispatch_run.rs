@@ -119,9 +119,9 @@ struct MadeStage {
 /// A seed that fires a trait's tick instead of delivering an event.
 #[derive(Clone)]
 struct TickSeed {
-    name: String,
+    name: Box<str>,
     /// The entity id the trait's state is held under.
-    state_entity: String,
+    state_entity: Box<str>,
     /// Run over every row of the trait's entity (the plan's `entity_id` is the placeholder).
     all_rows: bool,
     /// A due tick's firing: the rows it sends other processes are chains of it.

@@ -252,13 +252,18 @@ pub struct AccessWaivers {
     /// client-run trait's fetch of them is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_server: Option<String>,
+    /// `@read public "<reason>"`, beside an `@read` predicate: the predicate's arms that read no `@user` fact admit
+    /// the anonymous viewer on purpose, for this reason. The kernel evaluates the predicate as written; only the
+    /// anonymous-admitted check reads this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_public: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create: Option<String>,
     /// `@create server "<reason>"`: no viewer creates these rows; only a step of the program session does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub create_server: Option<String>,
+    pub create_server: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update: Option<String>,
+    pub update: Option<Box<str>>,
     /// Held as `Box<str>` (16 bytes, not 24): the room the three `anyone` flags below take, so an inline
     /// `EntityDefinition` (and `EntityRef`) keeps its measured size. The `.orb` text is the same string.
     #[serde(default, skip_serializing_if = "Option::is_none")]

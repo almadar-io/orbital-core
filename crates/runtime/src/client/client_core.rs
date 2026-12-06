@@ -503,6 +503,7 @@ impl ClientCore {
                 if let Some(Asked::Mount { traits }) = self.asked.get(&input) {
                     if traits.is_empty() {
                         let entered: Vec<String> = seeds.iter().map(|seed| seed.trait_name.clone()).collect();
+                        self.asked.insert(input, Asked::Mount { traits: entered.clone() });
                         self.begin_mount(entered);
                     }
                 }
@@ -538,7 +539,7 @@ impl ClientCore {
             ClientOut::Failed { input, message, trait_name, .. } => {
                 tracing::error!(target: "almadar::client", input, trait = ?trait_name, %message, "port input failed");
                 match self.asked.get(&input) {
-                    Some(Asked::Mount { .. }) => self.fail_mount(message.clone()),
+                    Some(Asked::Mount { traits }) if !traits.is_empty() => self.fail_mount(message.clone()),
                     _ => {}
                 }
                 self.status_message = Some((format!("Error: {message}"), true));

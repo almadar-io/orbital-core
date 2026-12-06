@@ -31,10 +31,10 @@ impl RuntimeKernel {
         let held = plan
             .tick
             .as_ref()
-            .map_or(crate::process_result::RUNTIME_SINGLETON, |tick| tick.state_entity.as_str())
+            .map_or(crate::process_result::RUNTIME_SINGLETON, |tick| &*tick.state_entity)
             .to_string();
         let rows = self.tick_rows(&plan.trait_name, &held, &rows);
-        let tick_name = plan.tick.as_ref().map(|tick| tick.name.clone()).unwrap_or_default();
+        let tick_name = plan.tick.as_ref().map(|tick| tick.name.to_string()).unwrap_or_default();
         let due = plan.tick.as_ref().is_some_and(|tick| tick.due);
         let kept: std::collections::HashSet<String> = by
             .send_tick_rows(&plan.trait_name, &tick_name, None, rows.iter().filter_map(|row| Some((row.state_entity.clone(), row.entity_id.clone()?))).collect(), due)
@@ -52,7 +52,7 @@ impl RuntimeKernel {
                 lifecycle_targets: plan.lifecycle_targets.clone(),
                 tick: plan.tick.clone().map(|tick| TickSeed {
                     all_rows: false,
-                    state_entity: row.state_entity,
+                    state_entity: row.state_entity.into(),
                     ..tick
                 }),
                 entity_id: row.entity_id,

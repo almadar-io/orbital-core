@@ -1633,3 +1633,39 @@ fn a_settled_mount_never_queues_the_emits_its_cascade_delivered() {
     core.settle(8);
     assert_eq!(count_of(core.kernel().unwrap(), "Listener"), Some(1.0), "the listener ran once");
 }
+
+/// A `?query` navigate with no page open fails its input, and that input mounted nothing: what the trait painted in the
+/// same step stays (the drawer a record view opens). Control: the failed input still reports its error.
+#[test]
+fn a_failed_query_navigate_with_no_page_keeps_the_steps_paint_and_control_reports_the_error() {
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Drawer",
+                "stateMachine": {
+                    "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                    "transitions": [
+                        { "from": "closed", "to": "closed", "event": "INIT" },
+                        { "from": "closed", "to": "open", "event": "VIEW", "effects": [
+                            ["navigate", "?open=x", {}, { "replace": true }],
+                            ["render-ui", "drawer", { "type": "drawer", "isOpen": true, "title": "Shown" }]
+                        ] }
+                    ]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let mut core = ClientCore::new(schema, None);
+    core.init_all_traits_blocking();
+    core.settle(8);
+    core.drive_blocking("VIEW", Some("Drawer"), Value::object(ValueMap::default()));
+    core.settle(8);
+    let drawer = core.ui_slots.get("drawer").map(Vec::len).unwrap_or(0);
+    assert_eq!(drawer, 1, "the drawer the step painted stays: {:?}", core.ui_slots.keys().collect::<Vec<_>>());
+    assert!(core.mount_fault.is_none(), "a navigate that opened nothing is no failed mount");
+    assert!(core.status_message.as_ref().is_some_and(|(m, error)| *error && m.contains("no page is open")), "control: {:?}", core.status_message);
+}
