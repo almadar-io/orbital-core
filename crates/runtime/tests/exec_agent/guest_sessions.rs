@@ -73,6 +73,16 @@ fn opener_configured(transitions: serde_json::Value, os_grants: serde_json::Valu
 
 /// [`opener_configured`] whose program declares `egress` (null: none).
 fn opener_egressing(transitions: serde_json::Value, os_grants: serde_json::Value, egress: serde_json::Value, config: KernelConfig) -> Arc<RuntimeKernel> {
+    opener_loaded(transitions, os_grants, egress, config).unwrap()
+}
+
+/// [`opener_egressing`] with the registration's refusal kept.
+fn opener_loaded(
+    transitions: serde_json::Value,
+    os_grants: serde_json::Value,
+    egress: serde_json::Value,
+    config: KernelConfig,
+) -> Result<Arc<RuntimeKernel>, String> {
     let mut all = vec![
         json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"], ["set", "@entity.got", "@payload.value"]] }),
         json!({ "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] }),
@@ -104,8 +114,8 @@ fn opener_egressing(transitions: serde_json::Value, os_grants: serde_json::Value
         Arc::new(InMemoryEntityCache::new()),
         config,
     );
-    kernel.register_schema(schema).unwrap();
-    kernel
+    kernel.register_schema(schema).map_err(|refusal| format!("{refusal:?}"))?;
+    Ok(kernel)
 }
 
 fn open_transition() -> serde_json::Value {
@@ -466,6 +476,18 @@ fn control_a_guest_is_refused_an_anchored_exe_grant_its_opener_does_not_hold() {
     assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("exec") && e.contains("exe")), "{after}");
 }
 
+/// What loading a program whose `program/open` carries `options` refuses.
+fn refused_at_load(options: serde_json::Value) -> String {
+    let transitions = json!([
+        { "from": "idle", "to": "idle", "event": "GO", "effects": [
+            ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+        ] }
+    ]);
+    opener_loaded(transitions, serde_json::Value::Null, serde_json::Value::Null, KernelConfig::default())
+        .err()
+        .expect("the program is refused at load")
+}
+
 fn opened_with(options: serde_json::Value) -> serde_json::Value {
     let kernel = opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
@@ -797,14 +819,18 @@ fn control_a_live_guest_keeps_its_store_driver() {
 }
 
 #[test]
-fn edge_integrations_is_live_or_mock() {
-    for word in [json!("fake"), json!(true)] {
-        let after = opened_with(json!({ "integrations": word }));
-        assert!(
-            after["refused"]["error"].as_str().is_some_and(|e| e.contains("`integrations` is \"live\" or \"mock\"")),
-            "{after}"
-        );
-    }
+fn edge_an_integrations_word_that_is_not_live_or_mock_is_refused_when_the_program_loads() {
+    let refusal = refused_at_load(json!({ "integrations": "fake" }));
+    assert!(refusal.contains("ORB_LOAD_OPTION_SHAPE") && refusal.contains("integrations"), "{refusal}");
+}
+
+#[test]
+fn edge_an_integrations_value_that_is_not_a_word_is_refused_when_opened() {
+    let after = opened_with(json!({ "integrations": true }));
+    assert!(
+        after["refused"]["error"].as_str().is_some_and(|e| e.contains("`integrations` is \"live\" or \"mock\"")),
+        "{after}"
+    );
 }
 
 /// `Catalog` embeds `Gate` in its render; `Gate` embeds `Button` through a config prop, as a role gate does. `Dialog`
@@ -2679,7 +2705,7 @@ mod kernel_step {
     fn a_guests_ask_made_on_a_keyed_row_is_returned_to_that_row() {
         let rows = keyed_rows_after_answer(Some("rb"));
         let row = rows.iter().find(|t| t["entityId"] == "rb").map(|t| t["entity"].clone());
-        assert_eq!(row.map(|r| r["n"].clone()), Some(json!(9.0)), "the answer ran on the row the ask named: {rows:?}");
+        assert_eq!(row.map(|r| r["n"].clone()), Some(json!(9)), "the answer ran on the row the ask named: {rows:?}");
     }
 
     #[test]
@@ -3753,9 +3779,9 @@ mod unmounted_open {
     }
 
     #[test]
-    fn edge_a_kernel_that_is_neither_native_nor_lolo_is_refused() {
-        let refused = refused(json!({ "kernel": "rust" }));
-        assert!(refused.contains("`kernel` is") && refused.contains("lolo"), "{refused}");
+    fn edge_a_kernel_that_is_neither_native_nor_lolo_is_refused_when_the_program_loads() {
+        let refusal = super::refused_at_load(json!({ "kernel": "rust" }));
+        assert!(refusal.contains("ORB_LOAD_OPTION_SHAPE") && refusal.contains("kernel"), "{refusal}");
     }
 }
 

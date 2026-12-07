@@ -564,7 +564,7 @@ mod no_handler_tests {
 
     fn create_batch() -> Effect {
         let ops = from_json_value(&serde_json::json!([["create", "Note", { "id": "n1" }]])).unwrap();
-        Effect::PersistBatch { ops, emit: None }
+        Effect::PersistBatch { ops, emit: None, targets: None }
     }
 
     #[test]

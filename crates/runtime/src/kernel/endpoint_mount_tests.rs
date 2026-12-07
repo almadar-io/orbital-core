@@ -845,7 +845,7 @@ fn control_a_param_the_leg_payload_carries_itself_wins() {
 
 // A `$MOUNT` delivery names the trait it reaches (`listener`), so a listen can hear only its own page's mounts:
 // `when (array/includes ?traits ?listener)` (owner 2026-12-07; every page's layout listened to every mount).
-fn own_page_mount_kernel() -> RuntimeKernel {
+fn own_page_mount_kernel() -> Arc<RuntimeKernel> {
     let layout = |name: &str| serde_json::json!({
         "name": name, "linkedEntity": "Note",
         "listens": [{ "event": "$MOUNT", "triggers": "SEEN", "guard": ["array/includes", "@payload.traits", "@payload.listener"] }],
@@ -870,7 +870,7 @@ fn each_mount_delivery_names_the_trait_it_reaches() {
 #[test]
 fn a_listen_guarded_on_its_own_name_hears_only_its_own_pages_mount() {
     let k = own_page_mount_kernel();
-    let outcomes = k.dispatch_route_mount(Some("/docs"), &k.route_mounts("/docs"), None, Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch_route_mount(Some("/docs"), &k.program_turn().route_mounts("/docs"), None, Value::Null).unwrap();
     let heard: Vec<String> = ran(&outcomes).into_iter().filter(|r| r.ends_with(":SEEN")).collect();
     assert_eq!(heard, ["DocsLayout:SEEN"]);
 }
@@ -878,6 +878,6 @@ fn a_listen_guarded_on_its_own_name_hears_only_its_own_pages_mount() {
 #[test]
 fn control_an_unguarded_mount_listener_still_hears_every_route() {
     let k = nav_mount_kernel();
-    let outcomes = k.dispatch_route_mount(Some("/"), &k.route_mounts("/"), None, Value::Null).unwrap();
+    let outcomes = k.program_turn().dispatch_route_mount(Some("/"), &k.program_turn().route_mounts("/"), None, Value::Null).unwrap();
     assert!(ran(&outcomes).contains(&"Trail:SEEN".to_string()));
 }

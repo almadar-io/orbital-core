@@ -153,7 +153,7 @@ impl RuntimeKernel {
 
     /// Stamp `response` with the hops of `outcomes` the host ran ([`Self::hops_of`]).
     pub fn stamp_hops(&self, response: &mut crate::effects::response::EventResponse, outcomes: &[(String, crate::process_result::ProcessEventResult)]) {
-        let hops = self.hops_of(outcomes, true);
+        let hops = self.hops_of(outcomes, self.hop_effects());
         response.transitions = (!hops.is_empty()).then_some(hops);
     }
 }

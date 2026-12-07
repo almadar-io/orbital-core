@@ -1660,7 +1660,7 @@ impl crate::kernel::Turn<'_> {
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;
-        self.rearm_deadlines(outcomes.iter().map(|(t, r)| (t.as_str(), r)), false);
+        self.rearm_deadlines(&outcomes);
         let mut frames_applied = frames_applied;
         frames_applied.host_left = host_left;
         frames_applied.states.extend(moved);
@@ -1716,7 +1716,7 @@ impl crate::kernel::Turn<'_> {
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;
-        self.rearm_deadlines(outcomes.iter().map(|(t, r)| (t.as_str(), r)), false);
+        self.rearm_deadlines(&outcomes);
         Ok(outcomes)
     }
 
