@@ -1403,7 +1403,8 @@ fn a_dotted_key_reads_through_a_declared_name_between_its_segments() {
     };
     assert_eq!(
         read(&[("D", density.clone())], "density.h"),
-        Ok(Some(OirType::String))
+        Ok(Some(OirType::optional(OirType::String))),
+        "read through the optional `density`, the field is maybe missing"
     );
     assert!(
         matches!(read(&[("D", density)], "density.zzz"), Err(Mismatch::NoField { .. }) | Ok(None)),
@@ -3816,4 +3817,23 @@ fn a_declared_literal_union_fits_an_operator_union_when_each_literal_fits_a_memb
     let declared = |text: &str| ty(OirType::Enum { name: text.into() });
     assert!(sig.bind(&mut CallBindings::new(), 0, &declared("\"cwd\" | \"exe-dir\""), Mode::Proof).is_ok());
     assert!(sig.bind(&mut CallBindings::new(), 0, &declared("\"cwd\" | \"home\""), Mode::Proof).is_err(), "control: a literal no member takes is refused");
+}
+
+#[test]
+fn an_operator_path_through_an_optional_owner_is_absent_at_every_depth() {
+    let inner = struct_of(&[("name", OirType::String)]);
+    let owner = struct_of(&[("owner", OirType::optional(inner.clone()))]);
+    let Path::Found(found) = walk_path_in(&owner, "owner.name", true, &|_| None) else {
+        panic!("the path resolves");
+    };
+    assert_eq!(found, OirType::optional(OirType::String), "a required field below an optional owner is absent when the owner is");
+    let Path::Found(found) = walk_path(&owner, "owner.name") else {
+        panic!("the path resolves");
+    };
+    assert_eq!(found, OirType::String, "control: a binding path keeps the value type; presence checks own its absence");
+    let present = struct_of(&[("owner", inner)]);
+    let Path::Found(found) = walk_path_in(&present, "owner.name", true, &|_| None) else {
+        panic!("the path resolves");
+    };
+    assert_eq!(found, OirType::String, "control: a present owner keeps the field required");
 }

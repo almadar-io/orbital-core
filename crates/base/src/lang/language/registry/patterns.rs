@@ -202,6 +202,34 @@ pub struct EmbeddedPatternProp {
     /// honestly-declared dependent type.
     #[serde(rename = "payloadFor", default)]
     pub payload_for: Option<String>,
+    /// Numeric literal-union props (`cols: 1 | 2 | … | 6`). The TS codegen asserts a `Number(...)` coercion down to
+    /// this union; validation mirrors the string `enumValues` rule.
+    #[serde(rename = "numericEnumValues", default)]
+    pub numeric_enum_values: Option<Box<Vec<f64>>>,
+    /// The owning package's typed decoder a compiled app applies to a value reaching this prop (G-CROSS-131).
+    #[serde(default)]
+    pub decoder: Option<Box<PropDecoder>>,
+    /// For entity-data props: `"record"` (single entity) or `"collection"` (array). Drives the bind-site cast
+    /// cardinality.
+    #[serde(default)]
+    pub cardinality: Option<Box<str>>,
+    /// The prop's declared default (from the component's TS default / `@default`).
+    #[serde(default)]
+    pub default: Option<Box<serde_json::Value>>,
+    /// Required keys for object-typed props.
+    #[serde(rename = "propertyRequired", default)]
+    pub property_required: Option<Box<Vec<String>>>,
+    #[serde(default)]
+    pub description: Option<Box<str>>,
+}
+
+/// A rich prop's typed decoder.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PropDecoder {
+    pub name: String,
+    pub from: String,
+    #[serde(rename = "acceptsString", default)]
+    pub accepts_string: bool,
 }
 
 /// A single pattern entry from `patterns-registry.json`.
@@ -218,6 +246,12 @@ pub struct EmbeddedPattern {
     /// `form` for a pattern that collects field values and submits them (`form`, `form-section`).
     #[serde(rename = "fieldsContract", default)]
     pub fields_contract: Option<String>,
+    /// Props that give the pattern its accessible name, from the component's `@accessibleName` JSDoc tag.
+    /// `ORB_A11Y_UNNAMED` requires one of them (or `aria-label` / `aria-labelledby`) on every instance.
+    #[serde(rename = "accessibleName", default)]
+    pub accessible_name: Option<Vec<String>>,
+    #[serde(default)]
+    pub description: String,
 }
 
 pub static PATTERNS: OnceLock<HashMap<String, EmbeddedPattern>> = OnceLock::new();

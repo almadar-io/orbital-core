@@ -531,21 +531,22 @@ impl RuntimeKernel {
             }
         }
         for orbital in &schema.orbitals {
-            if let EntityRef::Inline(entity_def) = &orbital.entity {
-                if let Some(instances) = &entity_def.instances {
-                    let rows = crate::instances::instance_rows(
-                        &entity_def.name,
-                        &entity_def.fields,
-                        instances,
-                        self.clock_now(),
-                    );
-                    if let Some(seed) = self.io.store_seed(&entity_def.name, rows.clone()) {
-                        self.store_seeds.lock().push_back(seed);
-                        continue;
-                    }
-                    for entity in rows {
-                        let _ = self.entity_source.create(&entity_def.name, &entity);
-                    }
+            let declared = std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten());
+            for entity in declared {
+                let EntityRef::Inline(entity_def) = entity else { continue };
+                let Some(instances) = &entity_def.instances else { continue };
+                let rows = crate::instances::instance_rows(
+                    &entity_def.name,
+                    &entity_def.fields,
+                    instances,
+                    self.clock_now(),
+                );
+                if let Some(seed) = self.io.store_seed(&entity_def.name, rows.clone()) {
+                    self.store_seeds.lock().push_back(seed);
+                    continue;
+                }
+                for row in rows {
+                    let _ = self.entity_source.create(&entity_def.name, &row);
                 }
             }
         }

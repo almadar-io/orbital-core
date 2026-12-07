@@ -241,7 +241,11 @@ pub(super) fn resolve_effect_result(result: EffectResult, ctx: &BindingContext) 
             result.effect = effect;
             result
         }
-        Err(fault) => EffectResult::failed(result.effect, &OrbitalError::Eval(fault).to_string()),
+        Err(fault) => {
+            let reason = OrbitalError::Eval(fault).to_string();
+            tracing::warn!(target: "almadar::kernel", effect = %result.effect.operator(), reason = %reason, "kernel.effect.resolve-failed");
+            EffectResult::failed(result.effect, &reason)
+        }
     }
 }
 

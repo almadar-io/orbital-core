@@ -224,7 +224,11 @@ impl Relation<'_> {
                                 return None;
                             }
                             // Missing is not null: a `T?` member carries null, which a `T` member refuses (G-ORBITAL-CORE-338).
-                            let found_type = &found.field_type;
+                            // A member declared `T` that a view wrapped as `T?` only because it may be missing is still `T`.
+                            let found_type = match &found.field_type {
+                                OirType::Optional { inner } if wrapped_missing(found) => inner.as_ref(),
+                                other => other,
+                            };
                             if self.checked || !is_unknowable(found_type) {
                                 explicit |= self
                                     .sub(found_type, &field.field_type, progress + 1)?
@@ -542,4 +546,16 @@ impl Relation<'_> {
             },
         }
     }
+}
+
+/// A member not required whose `T?` is only the wrapper a view puts on a member that may be missing: its declaration
+/// says it is not nullable.
+fn wrapped_missing(field: &crate::ir::OirField) -> bool {
+    !field.required
+        && field
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.get("nullable"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
 }

@@ -39,6 +39,18 @@ struct Open {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+static IMMUTABLE_ROOTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// Declares, once at host start, the roots whose files never change while the host runs: a path under one reads as
+/// unchanged without a stat. Answers the roots back when the host already declared its own.
+pub fn declare_immutable_roots(roots: Vec<PathBuf>) -> Result<(), Vec<PathBuf>> {
+    IMMUTABLE_ROOTS.set(roots)
+}
+
+fn is_immutable(path: &Path) -> bool {
+    IMMUTABLE_ROOTS.get().is_some_and(|roots| roots.iter().any(|root| path.starts_with(root)))
+}
+
 thread_local! {
     static OPEN: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
 }
@@ -152,7 +164,7 @@ impl ReadSet {
         let mut verified = OPEN.with(|open| open.borrow().last().map(|o| o.merged.clone()).unwrap_or_default());
         let mut now: BTreeMap<&PathBuf, Option<String>> = BTreeMap::new();
         self.each_set(&mut verified, &mut |set| {
-            set.paths.iter().all(|(path, seen)| now.entry(path).or_insert_with(|| stamp(path)) == seen)
+            set.paths.iter().all(|(path, seen)| is_immutable(path) || now.entry(path).or_insert_with(|| stamp(path)) == seen)
         })
     }
 
@@ -163,7 +175,7 @@ impl ReadSet {
             recorded = set.paths.get(path);
             recorded.is_none()
         });
-        recorded.is_some_and(|seen| &stamp(path) == seen)
+        recorded.is_some_and(|seen| is_immutable(path) || &stamp(path) == seen)
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
@@ -367,5 +379,32 @@ mod tests {
         let back: ReadSet = from_json_value(&written).unwrap();
         assert_eq!(serde_json::to_value(&back).unwrap(), written);
         assert!(back.is_current());
+    }
+
+    #[test]
+    fn a_changed_file_under_an_immutable_root_reads_current_with_no_stat_and_a_control_outside_it_reads_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (frozen, live) = (dir.path().join("frozen"), dir.path().join("live"));
+        std::fs::create_dir_all(&frozen).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        let (inside, outside) = (frozen.join("a.txt"), live.join("b.txt"));
+        std::fs::write(&inside, "one").unwrap();
+        std::fs::write(&outside, "one").unwrap();
+        assert!(declare_immutable_roots(vec![frozen.clone()]).is_ok());
+        begin();
+        note(&inside);
+        let under_root = end();
+        begin();
+        note(&outside);
+        let control = end();
+        std::fs::write(&inside, "changed!").unwrap();
+        std::fs::write(&outside, "changed!").unwrap();
+        let before = STAMPS.with(std::cell::Cell::get);
+        assert!(under_root.is_current());
+        assert!(under_root.path_is_current(&inside));
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 0, "a path under an immutable root is not stat'ed");
+        assert!(!control.is_current(), "control: a path outside the root is re-stat'ed and seen changed");
+        assert_eq!(STAMPS.with(std::cell::Cell::get) - before, 1);
+        assert!(declare_immutable_roots(vec![live]).is_err(), "the roots are declared once");
     }
 }

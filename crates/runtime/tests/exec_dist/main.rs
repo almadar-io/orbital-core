@@ -35,6 +35,7 @@ mod server_leg_retarget;
 mod server_leg_seed;
 mod server_payload_validation;
 mod server_persist_success_mark;
+mod server_inline_persist;
 mod server_sessions;
 mod session_route_params;
 mod server_theme;

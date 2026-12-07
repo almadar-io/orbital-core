@@ -2654,6 +2654,40 @@ mod kernel_step {
         assert_eq!(got["entity"]["n"], 5.0, "{got}");
     }
 
+    /// A guest's client host ask made on `entity_id`'s row of `Keyed`, answered by its viewer with `{ ok: { m: 9 } }`
+    /// (G-ORBITAL-CORE-179): the guest's `Keyed` rows after it, as `program/inputs { state, frames }` reads them.
+    fn keyed_rows_after_answer(entity_id: Option<&str>) -> Vec<serde_json::Value> {
+        let mut completion = json!({ "trait": "Keyed", "success": "GOT" });
+        if let Some(row) = entity_id {
+            completion["entityId"] = json!(row);
+        }
+        let ask = json!({ "op": "audio/clock", "args": [], "completion": completion }).to_string();
+        let answer = json!({ "ok": { "m": 9 } }).to_string();
+        let kernel = opener_granted(json!([
+            open_transition(),
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", { "ask": ask, "answer": answer }, {}, { "guest": "@entity.guest", "emit": emit() }]] },
+            { "from": "idle", "to": "idle", "event": "READ", "effects": [["program/inputs", { "state": "G", "frames": true, "guest": "@entity.guest", "emit": emit() }]] }
+        ]), step_grant());
+        let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "GO", program).unwrap();
+        run(&kernel, "ASK");
+        let read = run(&kernel, "READ")["got"]["state"]["traits"].clone();
+        read.as_array().cloned().unwrap_or_default().into_iter().filter(|t| t["trait"] == "Keyed").collect()
+    }
+
+    #[test]
+    fn a_guests_ask_made_on_a_keyed_row_is_returned_to_that_row() {
+        let rows = keyed_rows_after_answer(Some("rb"));
+        let row = rows.iter().find(|t| t["entityId"] == "rb").map(|t| t["entity"].clone());
+        assert_eq!(row.map(|r| r["n"].clone()), Some(json!(9.0)), "the answer ran on the row the ask named: {rows:?}");
+    }
+
+    #[test]
+    fn control_a_guests_ask_made_on_no_row_is_returned_to_the_traits_singleton() {
+        let rows = keyed_rows_after_answer(None);
+        assert!(rows.iter().all(|t| t["entityId"] != "rb"), "no keyed row was made: {rows:?}");
+    }
+
     #[test]
     fn a_step_naming_no_entity_reads_the_traits_defaults_not_a_frame_the_guest_holds() {
         let bare = json!({ "trait": "Src", "from": "idle", "event": "GO", "payload": { "v": 4 } });
@@ -3500,6 +3534,25 @@ mod hosted_step {
     fn control_a_guest_that_runs_its_client_traits_names_none() {
         let got = opened_faced(json!({}));
         assert!(got.get("browserRuns").is_none(), "{got}");
+    }
+
+    #[test]
+    fn a_split_guest_opened_with_client_false_answers_no_client_program() {
+        let got = opened_faced(json!({ "split": true, "client": false }));
+        assert!(got.get("client").is_none(), "{got}");
+        assert_eq!(got["browserRuns"], json!(["Face"]), "the guest still opens split: {got}");
+    }
+
+    #[test]
+    fn control_a_split_guest_opened_without_client_answers_its_client_program() {
+        let got = opened_faced(json!({ "split": true }));
+        assert!(got["client"].is_object(), "{got}");
+    }
+
+    #[test]
+    fn edge_client_false_on_a_guest_that_is_not_split_is_refused() {
+        let got = opened_faced(json!({ "client": false }));
+        assert!(got.is_null(), "the open is refused: {got}");
     }
 
     #[test]

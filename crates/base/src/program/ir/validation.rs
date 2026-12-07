@@ -110,6 +110,7 @@ pub struct OirValidator<'a> {
     module: &'a OirModule,
     entity_names: HashSet<String>,
     trait_names: HashSet<String>,
+    joined_traits: HashSet<String>,
 }
 
 impl<'a> OirValidator<'a> {
@@ -127,7 +128,14 @@ impl<'a> OirValidator<'a> {
             module,
             entity_names,
             trait_names,
+            joined_traits: HashSet::new(),
         }
+    }
+
+    /// A lazy child's validator: its pages may place `joined`, the traits of the program it joins (EXEC-LOAD-2).
+    pub fn joining(mut self, joined: HashSet<String>) -> Self {
+        self.joined_traits = joined;
+        self
     }
 
     /// Validate the entire module
@@ -547,7 +555,7 @@ impl<'a> OirValidator<'a> {
 
         // Validate trait bindings
         for binding in &page.traits {
-            if !self.trait_names.contains(&binding.trait_name) {
+            if !self.trait_names.contains(&binding.trait_name) && !self.joined_traits.contains(&binding.trait_name) {
                 result.add_error(ValidationError::error(
                     format!("{}.traits", path),
                     format!("Trait '{}' does not exist", binding.trait_name),

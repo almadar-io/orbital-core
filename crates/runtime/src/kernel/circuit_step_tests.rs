@@ -156,6 +156,8 @@ fn nested_kernel() -> Arc<RuntimeKernel> {
                     "transitions": [
                         { "from": "ready", "to": "ready", "event": "RAN",
                           "effects": [["let", [["x", 1]], ["do", ["set", "@entity.mode", "ran"], ["emit", "FOO", { "n": "@x" }]]]] },
+                        { "from": "ready", "to": "ready", "event": "PAINT",
+                          "effects": [["render-ui", "main", { "type": "stack", "children": [] }]] },
                         { "from": "ready", "to": "ready", "event": "IDLE",
                           "effects": [["let", [["x", 1]], ["when", false, ["set", "@entity.mode", "never"]]]] }
                     ]
@@ -187,6 +189,7 @@ fn a_let_that_ran_an_emit_carries_the_nested_emit_and_is_not_skipped() {
     let inner = body[0].nested.as_ref().expect("the do carries its body");
     assert_eq!(inner.iter().map(|e| e.effect_type.as_str()).collect::<Vec<_>>(), ["set", "emit"]);
     assert_eq!(inner[1].args[0].as_str(), Some("FOO"));
+    assert_eq!(inner[1].status, PlayedEffectStatus::Executed, "a nested emit in a bus-less step is emitted, not skipped: {inner:?}");
     assert_eq!(inner[0].status, PlayedEffectStatus::Executed, "{inner:?}");
     assert!(inner.iter().all(|e| e.nested.is_none()), "{inner:?}");
 }
@@ -203,4 +206,14 @@ fn control_a_let_whose_body_ran_nothing_is_skipped_with_an_empty_nested_trace() 
     assert_eq!(body[0].nested.as_deref().map(<[_]>::len), Some(0), "the branch not taken ran no body effect");
     let wire = serde_json::to_value(&played).unwrap();
     assert!(wire["nested"][0]["nested"].is_array());
+}
+
+#[test]
+fn a_rendering_step_reads_its_entitys_field_stamps_from_the_program_not_a_rebuild() {
+    let kernel = nested_kernel();
+    kernel.program_turn().process_event("Runner", None, "PAINT", Value::Null).unwrap();
+    let first = kernel.program().field_stamps.read().get("Doc").cloned().flatten().expect("the first render keeps the entity's stamps");
+    kernel.program_turn().process_event("Runner", None, "PAINT", Value::Null).unwrap();
+    let again = kernel.program().field_stamps.read().get("Doc").cloned().flatten().expect("kept");
+    assert!(Arc::ptr_eq(&first, &again), "the second render reuses the stamps");
 }

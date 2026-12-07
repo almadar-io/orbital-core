@@ -112,6 +112,26 @@ fn a_trait_continuing_its_own_emit_with_server_data_also_gets_its_leg_back() {
     assert_eq!(own.len(), 1);
 }
 
+// G-ORBITAL-CORE-269: a residence-routed host sends a leg by `residence` alone, so every leg a fold hands back names where it runs.
+#[test]
+fn every_leg_a_fold_hands_back_names_its_residence() {
+    use orbital_core_runtime::effects::response::LegResidence;
+    let browser = fold(&kernel(true));
+    assert!(!browser.server_legs.is_empty());
+    assert!(
+        browser.server_legs.iter().all(|r| r.leg.residence == Some(LegResidence::Browser)),
+        "browser-stored rows run against the browser store: {:?}",
+        browser.server_legs.iter().map(|r| (&r.leg.target_trait, r.leg.residence)).collect::<Vec<_>>()
+    );
+    let server = fold(&kernel(false));
+    assert!(!server.server_legs.is_empty());
+    assert!(
+        server.server_legs.iter().all(|r| r.leg.residence == Some(LegResidence::Server)),
+        "control: server data runs on the host: {:?}",
+        server.server_legs.iter().map(|r| (&r.leg.target_trait, r.leg.residence)).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn control_a_listener_whose_data_lives_on_the_server_is_not_posted_from_a_fold() {
     let applied = fold(&kernel(false));

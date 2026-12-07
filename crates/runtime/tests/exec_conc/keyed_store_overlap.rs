@@ -533,9 +533,9 @@ fn ensuring(base: OrbitalSchema) -> OrbitalSchema {
 fn an_ensures_own_completions_send_no_further_ensure() {
     let run = go_with(ensuring_program(), |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
     run.gate.release();
-    let entered = run.gate.entered_within(6, Duration::from_millis(1500));
-    assert_eq!(entered, 3, "the driver ran the ensure once and the two reads; more is an ensure its own completions sent");
     let outcomes = run.done.recv_timeout(SETTLE).expect("GO ran to its end");
+    let entered = run.gate.entered_within(6, Duration::ZERO);
+    assert_eq!(entered, 3, "the driver ran the ensure once and the two reads; more is an ensure its own completions sent");
     assert_eq!(worker_answers(&outcomes), 2, "control: the reads after the ensure are answered");
 }
 
@@ -550,9 +550,8 @@ fn boot_mount_entries(ensure: bool) -> usize {
     let schema = if ensure { ensuring(schema) } else { schema };
     let run = go_with(schema, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null));
     run.gate.release();
-    let entered = run.gate.entered_within(3, Duration::from_millis(1000));
     run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
-    entered
+    run.gate.entered_within(3, Duration::ZERO)
 }
 
 #[test]

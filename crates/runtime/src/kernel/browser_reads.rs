@@ -46,23 +46,28 @@ impl RuntimeKernel {
         client_origin(&traits, &residence, &registered.route_page_traits(self.lazy_routed_traits()), inputs)
     }
 
-    /// `{ entries: [{ trait, event, origin }] }`: every (trait, event) a client may send and why, sorted by trait and
-    /// event. The lint index reads it (`program/read { origin }`), so `orb validate` reads the gate's own table.
+    /// `{ entries, credentialRefusals }`, each `[{ trait, event, origin }]` sorted by trait and event: every (trait,
+    /// event) a client may send and why, and every credentialed step a client would reach and the kernel refuses
+    /// (G-CROSS-959). The lint index reads it (`program/read { origin }`), so `orb validate` reads the gate's own table.
     pub fn client_origin_fact(&self) -> Value {
         let facts = self.browser_facts();
-        let entries: Vec<Value> = facts
-            .origin
-            .entries()
-            .into_iter()
-            .map(|(trait_name, event, origin)| {
-                Value::object(ValueMap::from_iter([
-                    ("trait".into(), Value::string(trait_name)),
-                    ("event".into(), Value::string(event)),
-                    ("origin".into(), Value::string(origin.as_str())),
-                ]))
-            })
-            .collect();
-        Value::object(ValueMap::from_iter([("entries".into(), Value::array(entries))]))
+        let rows = |list: Vec<(&str, &str, orbital_core_base::client_origin::Origin)>| -> Value {
+            Value::array(
+                list.into_iter()
+                    .map(|(trait_name, event, origin)| {
+                        Value::object(ValueMap::from_iter([
+                            ("trait".into(), Value::string(trait_name)),
+                            ("event".into(), Value::string(event)),
+                            ("origin".into(), Value::string(origin.as_str())),
+                        ]))
+                    })
+                    .collect::<Vec<Value>>(),
+            )
+        };
+        Value::object(ValueMap::from_iter([
+            ("entries".into(), rows(facts.origin.entries())),
+            ("credentialRefusals".into(), rows(facts.origin.credential_refusals())),
+        ]))
     }
 
     /// Whether a client may send `event` to `trait_name`: a step the browser can run (EXEC-DIST-8) or a declared

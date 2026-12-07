@@ -143,7 +143,7 @@ pub(super) fn term(value: &Value, ctx: &BindingContext) -> Result<Term, Fail> {
             Some(resolved) => scalar_const(resolved).map(Term::Const),
             None => Err(Fail::Unresolved(s.clone().into_inner())),
         },
-        Value::String(s) if s.contains('@') => Err(shape("a string with an embedded binding")),
+        Value::String(s) if s.contains('@') => embedded_text(value, s, ctx).map(Term::Const),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::Int(_) | Value::String(_) => {
             Ok(Term::Const(value.clone()))
         }
@@ -163,6 +163,16 @@ pub(super) fn term(value: &Value, ctx: &BindingContext) -> Result<Term, Fail> {
         }
         _ => Err(shape("a value with no predicate form")),
     }
+}
+
+/// A string with an `@` inside it: the evaluator interpolates a real binding token and leaves any other text as data
+/// (an email address), so the constant is what the evaluator's own resolver answers. A token naming the row cannot
+/// be folded once for the whole read.
+fn embedded_text(value: &Value, text: &str, ctx: &BindingContext) -> Result<Value, Fail> {
+    if text.contains("@entity") {
+        return Err(shape("a string with an embedded binding"));
+    }
+    Ok(ctx.resolve_value(value).into_owned())
 }
 
 fn root_held(value: &Value, ctx: &BindingContext) -> bool {
@@ -231,7 +241,7 @@ fn list_items(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>, Fail> {
             Value::String(s) if s.starts_with('@') => ctx
                 .resolve_binding(s)
                 .ok_or_else(|| Fail::Unresolved(s.clone().into_inner())),
-            Value::String(s) if s.contains('@') => Err(shape("a string with an embedded binding")),
+            Value::String(s) if s.contains('@') => embedded_text(item, s, ctx),
             other => Ok(other.clone()),
         })
         .collect()
@@ -282,12 +292,14 @@ pub(super) fn erroring_leaf(
     }
 }
 
-/// What the enclosing `and` chains establish: fields shown present, and fields ordered against a number (where
-/// `validate/required` is a null check, since a number has no empty form).
+/// What the enclosing `and` chains establish: fields shown present, fields ordered against a number (where
+/// `validate/required` is a null check, since a number has no empty form) and fields ordered against a string, a date or an
+/// instant (written as text; where `validate/required` is a null check and a non-empty check).
 #[derive(Clone, Default)]
 pub(super) struct Scope {
     pub(super) guarded: std::collections::HashSet<String>,
     pub(super) numeric: std::collections::HashSet<String>,
+    pub(super) text: std::collections::HashSet<String>,
 }
 
 /// The fields among the direct conjuncts that an ordering compares with a number constant.
@@ -313,6 +325,30 @@ pub(super) fn numeric_ordered(
     fields
 }
 
+/// The fields among the direct conjuncts that an ordering compares with a text constant (a string, or a date or an
+/// instant written as text).
+pub(super) fn text_ordered(
+    args: &[Value],
+    ctx: &BindingContext,
+) -> std::collections::HashSet<String> {
+    let mut fields = std::collections::HashSet::new();
+    for arg in args {
+        let Value::Array(items) = arg else { continue };
+        let head = items.first().and_then(Value::as_str).unwrap_or("");
+        if items.len() != 3 || !matches!(head, "<" | "<=" | ">" | ">=") {
+            continue;
+        }
+        match (term(&items[1], ctx), term(&items[2], ctx)) {
+            (Ok(Term::Field(field)), Ok(Term::Const(Value::String(_))))
+            | (Ok(Term::Const(Value::String(_))), Ok(Term::Field(field))) => {
+                fields.insert(field);
+            }
+            _ => {}
+        }
+    }
+    fields
+}
+
 /// The field a null comparison `(op f null)` names.
 pub(super) fn null_compared_field(expr: &Value, op: &str) -> Option<String> {
     let Value::Array(items) = expr else {
@@ -330,10 +366,11 @@ pub(super) fn null_compared_field(expr: &Value, op: &str) -> Option<String> {
 }
 
 /// The fields the direct conjuncts of one `and` show present: `(!= f null)`, `(not (= f null))`, and
-/// `(validate/required f)` where `f` is ordered against a number in the chain.
+/// `(validate/required f)` where `f` is ordered against a number or a text constant in the chain.
 pub(super) fn present_fields(
     args: &[Value],
     numeric: &std::collections::HashSet<String>,
+    text: &std::collections::HashSet<String>,
 ) -> std::collections::HashSet<String> {
     let mut fields = std::collections::HashSet::new();
     for arg in args {
@@ -347,7 +384,7 @@ pub(super) fn present_fields(
         if let Value::Array(items) = arg {
             if items.len() == 2 && items[0].as_str() == Some("validate/required") {
                 if let Ok(Some(field)) = as_field(&items[1]) {
-                    if numeric.contains(&field) {
+                    if numeric.contains(&field) || text.contains(&field) {
                         fields.insert(field);
                     }
                 }
@@ -384,6 +421,37 @@ pub(super) fn compare_leaf_of(
     })
 }
 
+/// `(= (default <row field> D) C)` with D and C constants of one scalar kind: a null field reads as D, so the row
+/// matches when the field equals C, or is null when D is C. `None` when `defaulted` is not that call.
+fn defaulted_equality(
+    defaulted: &Value,
+    other: &Value,
+    ctx: &BindingContext,
+    required: &dyn Fn(&str) -> bool,
+    scope: &Scope,
+) -> Option<Result<RowPredicate, Fail>> {
+    let Value::Array(items) = defaulted else { return None };
+    if items.len() != 3 || items[0].as_str() != Some("default") {
+        return None;
+    }
+    let field = match as_field_in(&items[1], Some(ctx)) {
+        Ok(Some(field)) => field,
+        _ => return None,
+    };
+    let (Ok(Term::Const(fallback)), Ok(Term::Const(wanted))) = (term(&items[2], ctx), term(other, ctx)) else {
+        return None;
+    };
+    if !same_scalar_kind(&fallback, &wanted) {
+        return None;
+    }
+    let equal = compare_leaf_of(field.clone(), RowCompareOp::Eq, wanted.clone(), required, scope);
+    Some(if same_value(&fallback, &wanted) {
+        equal.map(|leaf| RowPredicate::Any { of: vec![leaf, RowPredicate::IsNull { field, is_null: true }] })
+    } else {
+        equal
+    })
+}
+
 pub(super) fn compare_op_of(head: &str) -> Option<RowCompareOp> {
     match head {
         "=" | "==" => Some(RowCompareOp::Eq),
@@ -414,9 +482,11 @@ pub(super) fn compile_expr(
                     let inner = if head == "and" {
                         let mut numeric = scope.numeric.clone();
                         numeric.extend(numeric_ordered(args, ctx));
+                        let mut text = scope.text.clone();
+                        text.extend(text_ordered(args, ctx));
                         let mut guarded = scope.guarded.clone();
-                        guarded.extend(present_fields(args, &numeric));
-                        Scope { guarded, numeric }
+                        guarded.extend(present_fields(args, &numeric, &text));
+                        Scope { guarded, numeric, text }
                     } else {
                         scope.clone()
                     };
@@ -450,15 +520,22 @@ pub(super) fn compile_expr(
                     of => RowPredicate::Not { of: Box::new(of) },
                 }),
                 "validate/required" if args.len() == 1 => {
-                    // Equal to "not null" only where the field is ordered against a number in the same chain: a
-                    // string or a list is also "required" only when non-empty.
+                    // Equal to "not null" where the field is ordered against a number in the same chain, and to "not null
+                    // and not empty" where it is ordered against a text constant (a string, or a date or an instant
+                    // written as text): a string is "required" only when non-empty.
                     match as_field_in(&args[0], Some(ctx))? {
                         Some(field) if scope.numeric.contains(&field) => Ok(RowPredicate::IsNull {
                             field,
                             is_null: false,
                         }),
+                        Some(field) if scope.text.contains(&field) => Ok(RowPredicate::All {
+                            of: vec![
+                                RowPredicate::IsNull { field: field.clone(), is_null: false },
+                                RowPredicate::Compare { field, op: RowCompareOp::Ne, value: Value::string("") },
+                            ],
+                        }),
                         Some(_) => Err(shape(
-                            "validate/required is a null check only on a field ordered against a number",
+                            "validate/required is a null check only on a field ordered against a number or a text constant",
                         )),
                         None => row_free_predicate(expr, ctx)
                             .unwrap_or_else(|| Err(shape("validate/required names no row field"))),
@@ -522,6 +599,13 @@ pub(super) fn compile_expr(
                 }
                 other => match compare_op_of(other) {
                     Some(op) if args.len() == 2 => {
+                        if op == RowCompareOp::Eq {
+                            if let Some(predicate) = defaulted_equality(&args[0], &args[1], ctx, required, scope)
+                                .or_else(|| defaulted_equality(&args[1], &args[0], ctx, required, scope))
+                            {
+                                return predicate;
+                            }
+                        }
                         let binding_value = |v: &Value| matches!(v, Value::String(s) if s.starts_with('@') && !(s.as_str() == "@entity" || s.starts_with("@entity.")));
                         let (left, right) = (term(&args[0], ctx), term(&args[1], ctx));
                         let terms = match (left, right) {

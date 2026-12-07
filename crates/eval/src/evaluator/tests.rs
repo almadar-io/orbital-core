@@ -3693,6 +3693,116 @@ fn row_matches_decides_a_typed_predicate() {
     );
 }
 
+fn store_entity(fields: serde_json::Value) -> serde_json::Value {
+    store_entity_as("persistent", fields)
+}
+
+fn store_entity_as(persistence: &str, fields: serde_json::Value) -> serde_json::Value {
+    let entity = serde_json::json!({ "name": "Leave", "persistence": persistence, "fields": fields });
+    let program = serde_json::json!({
+        "name": "app",
+        "orbitals": [{ "name": "LeaveOrbital", "entity": entity, "traits": [] }]
+    });
+    serde_json::Value::String(program.to_string())
+}
+
+fn row_fits(stored: serde_json::Value, declared: serde_json::Value) -> serde_json::Value {
+    let ctx = crate::evaluator::context::BindingContextBuilder::new()
+        .payload(json_value(serde_json::json!({ "stored": stored, "declared": declared })))
+        .build();
+    orbital_core_base::json_value::value_to_json(&eval_with_ctx(
+        r#"["row/fits", "@payload.stored", "@payload.declared"]"#,
+        &ctx,
+    ))
+}
+
+#[test]
+fn row_fits_accepts_a_declaration_the_stored_rows_still_fit() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true },
+        { "name": "note", "type": "string" }
+    ]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true },
+        { "name": "note", "type": "string" },
+        { "name": "reason", "type": "string" }
+    ]));
+    assert_eq!(row_fits(stored, declared), serde_json::json!({ "fits": true, "misfits": [] }));
+}
+
+#[test]
+fn row_fits_names_a_removed_required_field() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true }
+    ]));
+    let declared = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
+    let answer = row_fits(stored, declared);
+    assert_eq!(answer["fits"], serde_json::json!(false));
+    assert_eq!(answer["misfits"][0]["entity"], serde_json::json!("Leave"));
+    assert_eq!(answer["misfits"][0]["field"], serde_json::json!("startDate"));
+    assert_eq!(answer["misfits"][0]["reason"], serde_json::json!("removed"));
+    assert_eq!(answer["misfits"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn row_fits_names_a_retyped_field() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "datetime", "required": true }
+    ]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "startDate", "type": "date", "required": true }
+    ]));
+    let answer = row_fits(stored, declared);
+    assert_eq!(answer["fits"], serde_json::json!(false));
+    assert_eq!(answer["misfits"][0]["field"], serde_json::json!("startDate"));
+    assert_eq!(answer["misfits"][0]["reason"], serde_json::json!("retyped"));
+}
+
+#[test]
+fn row_fits_names_a_new_required_field_with_no_default() {
+    let stored = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
+    let declared = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "owner", "type": "string", "required": true }
+    ]));
+    let answer = row_fits(stored, declared);
+    assert_eq!(answer["misfits"][0]["field"], serde_json::json!("owner"));
+    assert_eq!(answer["misfits"][0]["reason"], serde_json::json!("added"));
+}
+
+#[test]
+fn control_row_fits_accepts_a_safe_widening() {
+    let stored = store_entity(serde_json::json!([{ "name": "count", "type": "int", "required": true }]));
+    let declared = store_entity(serde_json::json!([{ "name": "count", "type": "number", "required": true }]));
+    assert_eq!(row_fits(stored, declared), serde_json::json!({ "fits": true, "misfits": [] }));
+}
+
+#[test]
+fn control_row_fits_leaves_runtime_entities_and_a_removed_optional_field_alone() {
+    let stored = store_entity(serde_json::json!([
+        { "name": "id", "type": "string", "required": true },
+        { "name": "note", "type": "string" }
+    ]));
+    let dropped_optional = store_entity(serde_json::json!([{ "name": "id", "type": "string", "required": true }]));
+    assert_eq!(
+        row_fits(stored, dropped_optional),
+        serde_json::json!({ "fits": true, "misfits": [] })
+    );
+    let runtime = |fields: serde_json::Value| store_entity_as("runtime", fields);
+    assert_eq!(
+        row_fits(
+            runtime(serde_json::json!([{ "name": "startDate", "type": "datetime", "required": true }])),
+            runtime(serde_json::json!([{ "name": "startDate", "type": "date", "required": true }]))
+        ),
+        serde_json::json!({ "fits": true, "misfits": [] })
+    );
+}
+
 #[test]
 fn control_row_matches_agrees_with_compile_predicate_on_the_same_inputs() {
     use orbital_core::runtime::row_query::{compile_predicate, PredicateRole};

@@ -200,3 +200,18 @@ fn an_empty_schema_is_refused() {
         Some(orbital_core_runtime::kernel::EntryError::NoOrbitals)
     ));
 }
+
+/// G-ORBITAL-CORE-243: a trait a mount has restarted, and nothing has touched since, answers its initial state.
+#[test]
+fn get_state_between_mount_and_dispatch_answers_the_initial_state() {
+    let script = read_json(&embed_dir().join("scripts/basic-entity.json"));
+    let schema: OrbitalSchema = from_json_value(&read_json(
+        &embed_dir().join("resolved").join(format!("{}.json", script["schema"].as_str().unwrap())),
+    ))
+    .unwrap();
+    let kernel = EmbeddedKernel::new(schema, script["clientId"].as_str().unwrap()).unwrap();
+    assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "control: untouched, before any mount");
+    kernel.mount(vec!["TaskCRUD".to_string()]);
+    assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "after a mount and before a dispatch");
+    assert_eq!(kernel.get_state("NoSuchTrait", None), "", "control: an undeclared trait answers empty");
+}

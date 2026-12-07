@@ -795,6 +795,9 @@ fn regex_class_atom(chars: &[char], at: usize) -> Option<(ClassAtom, usize)> {
         'd' => Some((ClassAtom::Set("0-9".into()), at + 2)),
         'w' => Some((ClassAtom::Set("0-9A-Za-z_".into()), at + 2)),
         's' => Some((ClassAtom::Set(REGEX_JS_SPACE.into()), at + 2)),
+        'D' => Some((ClassAtom::Set("[^0-9]".into()), at + 2)),
+        'W' => Some((ClassAtom::Set("[^0-9A-Za-z_]".into()), at + 2)),
+        'S' => Some((ClassAtom::Set(format!("[^{REGEX_JS_SPACE}]")), at + 2)),
         'p' | 'P' => {
             let end = regex_property_end(chars, at + 1)?;
             let text: String = chars[at + 1..end].iter().collect();

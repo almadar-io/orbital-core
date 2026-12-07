@@ -414,3 +414,31 @@ fn exec_data_control_a_persisted_entitys_view_before_a_row_holds_no_now_default(
     assert!(a.get_path("copy").is_none_or(Value::is_null), "the step read no instant: {a:?}");
     assert_eq!(a.get_path("n"), Some(&Value::from(1)), "control: the write landed");
 }
+
+fn now_default_program(shared: bool) -> serde_json::Value {
+    json!({
+        "name": "Stamps",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "StampsOrbital",
+            "entity": { "name": "Slot", "persistence": "runtime", "shared": shared,
+                "fields": [
+                    { "name": "id", "type": "string" },
+                    { "name": "copy", "type": "string" },
+                    { "name": "timestamp", "type": "string", "default": "@now", "intrinsic": true }
+                ] },
+            "traits": [{ "name": "Reader", "linkedEntity": "Slot",
+                "stateMachine": { "states": [{ "name": "on", "isInitial": true }],
+                    "transitions": [{ "from": "on", "to": "on", "event": "READ", "effects": [["set", "@entity.copy", "@entity.timestamp"]] }] } }]
+        }]
+    })
+}
+
+/// G-ORBITAL-CORE-274: an `@intrinsic` `@now` default of a shared runtime entity resolves on the first step.
+#[test]
+fn a_now_default_on_an_intrinsic_field_of_a_shared_runtime_entity_resolves_on_the_first_step() {
+    let kernel = TestKernel::server().build(now_default_program(true));
+    kernel.program_turn().dispatch("Reader", None, "READ", Value::Null).unwrap();
+    let frame = kernel.program_turn().snapshot_trait("Reader", None).entity;
+    let copy = frame.get_path("copy").cloned().unwrap_or(Value::Null);
+    assert!(matches!(&copy, Value::String(text) if !text.is_empty() && text.as_str() != "@now"), "the default is an instant, not the unresolved `@now`: {copy:?}");
+}

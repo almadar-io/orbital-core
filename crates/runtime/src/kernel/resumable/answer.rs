@@ -146,6 +146,7 @@ pub(super) fn answer_ports_at(host: Option<&PortHost<'_>>, clock: Option<&crate:
         (IoRequest::CredentialStoreRotate, None) => IoAnswer::CredentialStoreRotate(Err(unprovided(request).message)),
         (IoRequest::CredentialModeRead, None) => IoAnswer::CredentialModeRead(Err(unprovided(request).message)),
         (IoRequest::CredentialModeWrite { .. }, None) => IoAnswer::CredentialModeWrite(Err(unprovided(request).message)),
+        (IoRequest::CancelCall { .. }, _) => IoAnswer::Cancelled(Ok(())),
         _ => IoAnswer::Service(Err("not an HTTP request".to_string())),
     }
 }

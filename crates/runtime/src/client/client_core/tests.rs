@@ -1424,7 +1424,7 @@ mod host_feed {
         url
     }
 
-    fn window(frame: &'static str) -> ClientCore {
+    fn window(frame: &'static str) -> (ClientCore, bool) {
         window_of(render_ui_schema(), frame)
     }
 
@@ -1461,16 +1461,21 @@ mod host_feed {
         .unwrap()
     }
 
-    fn window_of(schema: OrbitalSchema, frame: &'static str) -> ClientCore {
+    /// The booted window and whether the boot already painted: a frame that arrives during boot is that paint, so
+    /// [`heard`] counts it instead of waiting for a second one.
+    fn window_of(schema: OrbitalSchema, frame: &'static str) -> (ClientCore, bool) {
         let bridge: Arc<dyn crate::client::bridge::ServerBridge> = Arc::new(SyncServerBridge::new(host(frame)));
         let mut core = ClientCore::new(schema, Some(bridge));
         core.start(None);
         core.run_blocking();
-        core.take_painted();
-        core
+        let painted = core.take_painted();
+        (core, painted)
     }
 
-    fn heard(core: &mut ClientCore) -> bool {
+    fn heard(core: &mut ClientCore, booted_painted: bool) -> bool {
+        if booted_painted {
+            return true;
+        }
         for _ in 0..50 {
             core.run_blocking();
             if core.take_painted() {
@@ -1483,9 +1488,8 @@ mod host_feed {
 
     #[test]
     fn a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint() {
-        let mut core = window(KEYED_COMPLETION);
-        assert_ne!(core.current_state, "shown");
-        assert!(heard(&mut core), "the dispatch frame reached the window");
+        let (mut core, painted) = window(KEYED_COMPLETION);
+        assert!(heard(&mut core, painted), "the dispatch frame reached the window");
         assert_eq!(core.current_state, "shown");
         let title = core.ui_slots.get("main").and_then(|slot| slot.first()).and_then(|content| content.props.as_object()?.get("title").cloned());
         assert_eq!(title, Some(Value::string("from the host")));
@@ -1495,10 +1499,9 @@ mod host_feed {
     /// `deliverToListeners` (G-ORBITAL-CORE-233).
     #[test]
     fn a_peer_persist_pushed_to_the_window_runs_its_listener() {
-        let mut core = window_of(listening_schema(), PEER_SAVED);
+        let (mut core, painted) = window_of(listening_schema(), PEER_SAVED);
         core.set_active_trait("RenderTrait");
-        assert_ne!(core.current_state, "shown");
-        assert!(heard(&mut core), "the bus frame reached the window");
+        assert!(heard(&mut core, painted), "the bus frame reached the window");
         assert_eq!(core.current_state, "shown");
         let title = core.ui_slots.get("main").and_then(|slot| slot.first()).and_then(|content| content.props.as_object()?.get("title").cloned());
         assert_eq!(title, Some(Value::string("from a peer")));
@@ -1506,16 +1509,16 @@ mod host_feed {
 
     #[test]
     fn control_a_bus_frame_no_trait_listens_to_changes_nothing() {
-        let mut core = window(BUS);
-        assert!(heard(&mut core), "the bus frame reached the window");
+        let (mut core, painted) = window(BUS);
+        assert!(heard(&mut core, painted), "the bus frame reached the window");
         assert_ne!(core.current_state, "shown");
         assert!(core.ui_slots.get("main").is_none());
     }
 
     #[test]
     fn control_a_failed_host_dispatch_applies_nothing() {
-        let mut core = window(FAILED);
-        assert!(heard(&mut core));
+        let (mut core, painted) = window(FAILED);
+        assert!(heard(&mut core, painted));
         assert_ne!(core.current_state, "shown");
         assert!(core.status_message.is_none());
     }

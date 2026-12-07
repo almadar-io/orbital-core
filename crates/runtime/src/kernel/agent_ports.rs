@@ -482,13 +482,21 @@ impl crate::kernel::Turn<'_> {
             DispatchPlan::Refused(answer) => {
                 return EffectResult::executed_with_value(effect.clone(), answer)
             }
-            DispatchPlan::Dispatch { input, payload } => vec![
-                Value::string(format!(
-                    "{}.{}.{}",
-                    input.orbital, input.trait_name, input.event
-                )),
-                payload,
-            ],
+            DispatchPlan::Dispatch { input, payload } => {
+                if !self.effect_executor.environment().is_client() && self.browser_run_traits().contains(&input.trait_name) {
+                    return failure_result(
+                        effect,
+                        AgentPortFailure::plain(format!(
+                            "program/dispatch: '{}.{}.{}' is an input of a [client] trait, which a viewer's browser runs; this server's copy of it is never the one the viewer sees (EXEC-AGENT-1). Declare the input on a server trait",
+                            input.orbital, input.trait_name, input.event
+                        )),
+                    );
+                }
+                vec![
+                    Value::string(format!("{}.{}.{}", input.orbital, input.trait_name, input.event)),
+                    payload,
+                ]
+            }
             DispatchPlan::Request { payload, options } => {
                 vec![
                     args.first().cloned().unwrap_or(Value::Null),

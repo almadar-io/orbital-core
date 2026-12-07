@@ -66,6 +66,16 @@ pub(crate) fn emit_skin_axes_dark(
     )
 }
 
+/// A theme's `spacing` tokens as `--space-<key>` lines.
+fn emit_spacing(spacing: Option<&crate::collections::IndexMap<String, String>>, indent: &str) -> String {
+    let mut css = format!("{indent}/* Spacing */\n");
+    for (key, value) in spacing.into_iter().flatten() {
+        css.push_str(&format!("{indent}--space-{key}: {value};\n"));
+    }
+    css.push('\n');
+    css
+}
+
 /// Generate CSS custom properties from theme tokens with defaults for missing values
 pub(crate) fn generate_tokens_css(
     tokens: &ThemeTokens,
@@ -119,6 +129,8 @@ pub(crate) fn generate_tokens_css(
         }
     }
     css.push('\n');
+
+    css.push_str(&emit_spacing(tokens.spacing.as_ref(), indent));
 
     // Border width
     css.push_str(&format!("{}/* Border Width */\n", indent));
@@ -257,6 +269,8 @@ pub(crate) fn generate_tokens_css_dark(
         }
     }
     css.push('\n');
+
+    css.push_str(&emit_spacing(dark_variant.and_then(|v| v.spacing.as_ref()).or(base_tokens.spacing.as_ref()), indent));
 
     // Border width
     css.push_str(&format!("{}/* Border Width */\n", indent));

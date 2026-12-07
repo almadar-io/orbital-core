@@ -251,13 +251,14 @@ impl IoPort {
         self
     }
 
-    /// The session and run scratch of the step this view asks for: the run's own, carried with the step, so a step
-    /// recorded on one thread and replayed on another keys its asks alike (G-ORBITAL-CORE-319). A view with no step
+    /// The session of the step this view asks for and the scratch of the run it asks in: the view's own turn run, else the
+    /// one minted with the step, so a step recorded on one thread and replayed on another keys its asks alike
+    /// (G-ORBITAL-CORE-319, G-ORBITAL-CORE-327). A view with no step
     /// context has the program session and the run it was taken for, if any.
     fn step_context(&self) -> (Option<Arc<str>>, Option<Arc<crate::kernel::run_scratch::RunScratch>>) {
         #[cfg(feature = "std")]
         if let Some(context) = self.step.as_ref().and_then(|step| step.asker().context()) {
-            return (context.naming_session(), Some(Arc::clone(context.run_scratch())));
+            return (context.naming_session(), self.run.clone().or_else(|| Some(Arc::clone(context.run_scratch()))));
         }
         (None, self.run.clone())
     }
@@ -1144,4 +1145,50 @@ fn uuid_v4(raw: &[u8]) -> Result<String, String> {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex = orbital_core_base::codec::hex(&bytes);
     Ok(format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scoped_port() -> IoPort {
+        IoPort::new(Arc::new(HostAnswered), None, None).with_scoped_keys()
+    }
+
+    fn scheduler_run() -> Arc<crate::kernel::run_scratch::RunScratch> {
+        let run = Arc::new(crate::kernel::run_scratch::RunScratch::default());
+        *run.step_site.write() = Some(("Worker".to_string(), false));
+        run
+    }
+
+    fn step() -> StepHandle {
+        StepHandle::mint(Vec::new(), Reads::default(), Asker::default())
+    }
+
+    #[test]
+    fn a_keyed_os_ask_on_a_scheduler_place_keys_alike_through_the_thread_and_the_explicit_run() {
+        let port = scoped_port();
+        let run = scheduler_run();
+        let view = port.view_in(Some(step()), Arc::clone(&run));
+        assert_eq!(view.host_key("list"), view.host_key_in(None, &run, "list"));
+        assert_eq!(view.host_key_in(None, &run, "list"), host_call_key(None, "Worker", "", "list"));
+    }
+
+    #[test]
+    fn control_a_view_with_no_run_has_no_site_to_key_on() {
+        let port = scoped_port();
+        let view = port.view(Some(step()));
+        assert_eq!(view.host_key("list"), host_call_key(None, "", "", "list"));
+    }
+
+    #[test]
+    fn control_a_step_with_an_owner_stamp_keys_alike_through_both() {
+        let port = scoped_port();
+        let run = scheduler_run();
+        let step = step();
+        IoPort::stamp_step_owner(&step, Some(("Owner", "r1")));
+        let view = port.view(Some(step));
+        assert_eq!(view.host_key("list"), view.host_key_in(None, &run, "list"));
+        assert_eq!(view.host_key("list"), host_call_key(None, "Owner", "r1", "list"));
+    }
 }

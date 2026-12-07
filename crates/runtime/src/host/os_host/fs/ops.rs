@@ -242,6 +242,7 @@ fn io_os_error(op: OsOp, path: &Path, e: &io::Error) -> OsError {
         io::ErrorKind::AlreadyExists => OsErrorKind::Exists,
         io::ErrorKind::PermissionDenied => OsErrorKind::Denied,
         io::ErrorKind::TimedOut => OsErrorKind::Timeout,
+        io::ErrorKind::BrokenPipe => OsErrorKind::Closed,
         io::ErrorKind::InvalidInput
         | io::ErrorKind::InvalidData
         | io::ErrorKind::IsADirectory
@@ -710,3 +711,16 @@ mod dirs;
 mod metadata;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(test)]
+mod io_error_kind_tests {
+    use super::*;
+
+    #[test]
+    fn g_std_533_a_broken_pipe_reads_as_closed_and_a_control_other_error_reads_as_io() {
+        let broken = io_os_error(OsOp::Read, Path::new("fd"), &io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(broken.kind, OsErrorKind::Closed);
+        let other = io_os_error(OsOp::Read, Path::new("fd"), &io::Error::from(io::ErrorKind::Interrupted));
+        assert_eq!(other.kind, OsErrorKind::Io, "control: an unmapped error stays io");
+    }
+}

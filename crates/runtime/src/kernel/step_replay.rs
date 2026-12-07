@@ -8,7 +8,7 @@ use std::prelude::v1::*;
 
 use crate::config::DispatchClock;
 use crate::kernel::{RuntimeKernel, TraitSnapshot};
-use crate::process_result::{EffectRunStatus, ProcessEventResult};
+use crate::process_result::{EffectRun, EffectRunStatus, ProcessEventResult};
 use crate::program_machine::{
     played_effect, played_ensures, GuardVerdict, PlayRequest, PlayedEffect, PlayedEmit,
     PlayedEnsures, PlayedGuard, PlayedOutcome, PlayedResult, PlayedState, PlayedStep,
@@ -714,19 +714,28 @@ pub fn with_completions(
             let payload = serde_json::to_value(&completion.payload).unwrap_or(serde_json::Value::Null);
             let key = payload.get("key").cloned();
             let error = payload.get("error").and_then(|e| e.as_str().map(str::to_string));
-            for run in dispatched
-                .iter_mut()
-                .flat_map(|(_, r)| r.effect_runs.iter_mut())
-                .filter(|run| run.status == EffectRunStatus::Executed && asks_with_key(&run.effect, key.as_ref()))
-            {
-                run.status = EffectRunStatus::Failed;
-                run.error = error.clone();
-                run.routed = true;
+            for run in dispatched.iter_mut().flat_map(|(_, r)| r.effect_runs.iter_mut()) {
+                let _ = mark_failed_ask(run, key.as_ref(), error.as_deref());
             }
         }
         dispatched.extend(hops);
     }
     Ok(dispatched)
+}
+
+/// `run`'s executed ask keyed `key`, or the one nested in it however deep a compound puts it, read failed and routed;
+/// a compound holding it reads failed and routed too ("failed when any effect it expanded to failed").
+fn mark_failed_ask(run: &mut EffectRun, key: Option<&serde_json::Value>, error: Option<&str>) -> bool {
+    let marked = match run.nested.as_mut() {
+        Some(nested) => nested.iter_mut().fold(false, |any, inner| mark_failed_ask(inner, key, error) || any),
+        None => run.status == EffectRunStatus::Executed && asks_with_key(&run.effect, key),
+    };
+    if marked {
+        run.status = EffectRunStatus::Failed;
+        run.error = error.map(str::to_string);
+        run.routed = true;
+    }
+    marked
 }
 
 fn asks_with_key(effect: &orbital_core_base::schema::sexpr::SExpression, key: Option<&serde_json::Value>) -> bool {
@@ -1801,7 +1810,7 @@ mod tests {
         ]))
         .unwrap();
         let report: StepReport = from_json_value(&report).unwrap();
-        let asked = |trait_name: &str, key: &str| serde_json::json!({ "orbital": "Editor", "trait": trait_name, "from": "NORMAL", "event": "KEY", "payload": { "key": key }, "now": 5 });
+        let asked = |trait_name: &str, key: &str| serde_json::json!({ "orbital": "Editor", "trait": trait_name, "from": "NORMAL", "event": "KEY", "payload": { "key": key }, "now": 5, "identity": { "id": "u1" } });
         let requests: Vec<PlayRequest> = from_json_value(&(serde_json::json!([
             asked("Modes", "i"),
             asked("Modes", "z")
@@ -1818,6 +1827,7 @@ mod tests {
         assert_eq!(fired.entity_after["count"], serde_json::json!(1.0));
         assert_eq!(played[0].orbital, "Editor");
         assert_eq!(played[0].seeds.now, Some(5.0));
+        assert_eq!(played[0].seeds.identity.as_ref().and_then(Option::as_ref).and_then(|i| i.get("id")), Some(&serde_json::json!("u1")));
         let refused = &played[1].result;
         assert_eq!(
             refused.guard,
@@ -1888,6 +1898,19 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_failed_keyed_ask_nested_in_a_do_is_marked_failed_and_routed_in_the_played_trace() {
+        let ask = |key: &str| serde_json::from_value(serde_json::json!(["os/read-file", "/a", { "key": key }])).unwrap();
+        let run = |effect, nested| EffectRun { effect, status: EffectRunStatus::Executed, error: None, code: None, routed: false, nested, cost: None };
+        let mut compound = run(serde_json::from_value(serde_json::json!(["do"])).unwrap(), Some(vec![run(ask("first"), None), run(ask("second"), None)]));
+        assert!(mark_failed_ask(&mut compound, Some(&serde_json::json!("first")), Some("denied")));
+        let inner = compound.nested.as_ref().unwrap();
+        assert_eq!(inner[0].status, EffectRunStatus::Failed, "the nested ask the key names");
+        assert!(inner[0].routed && inner[0].error.as_deref() == Some("denied"));
+        assert_eq!(inner[1].status, EffectRunStatus::Executed, "control: another key's ask is untouched");
+        assert_eq!(compound.status, EffectRunStatus::Failed, "a compound holding the failed ask reads failed too");
     }
 
     #[test]

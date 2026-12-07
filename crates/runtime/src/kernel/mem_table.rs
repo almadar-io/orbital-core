@@ -599,14 +599,20 @@ impl MemTable {
                 bytes.get(range).map(<[u8]>::to_vec).ok_or_else(outside)
             }
             BlockData::Shared(shared) => {
-                let mut whole = shared.bytes.lock().clone();
+                let (range, mut out) = {
+                    let bytes = shared.bytes.lock();
+                    let range = span(bytes.len(), offset, count, "read")?;
+                    let out = bytes.get(range.clone()).map(<[u8]>::to_vec).ok_or_else(outside)?;
+                    (range, out)
+                };
                 for (start, data) in &block.pending.writes {
-                    if let Some(target) = whole.get_mut(*start..*start + data.len()) {
-                        target.copy_from_slice(data);
+                    let from = (*start).max(range.start);
+                    let to = (*start + data.len()).min(range.end);
+                    if from < to {
+                        out[from - range.start..to - range.start].copy_from_slice(&data[from - *start..to - *start]);
                     }
                 }
-                let range = span(whole.len(), offset, count, "read")?;
-                whole.get(range).map(<[u8]>::to_vec).ok_or_else(outside)
+                Ok(out)
             }
         }
     }
@@ -1075,6 +1081,23 @@ mod tests {
         MemTable::default().adopt(arena).unwrap();
         let borrow = committed.borrow(block, false).unwrap_err();
         assert_eq!(borrow.kind, OsErrorKind::Invalid, "once a guest holds the arena a live block is reached only through atomics");
+    }
+
+    #[test]
+    fn a_partial_read_of_a_shared_block_overlays_only_the_pending_writes_that_touch_it() {
+        let mut table = MemTable::default();
+        let arena = table.arena_new(ArenaKind::Shared, 64, None, None).unwrap();
+        let arena_id = handle(arena.get("arena"), ARENA).unwrap();
+        let block = table.alloc(arena_id, 16, 8).unwrap();
+        let block_id = handle(block.get("block"), BLOCK).unwrap();
+        table.blocks.get_mut(&block_id).unwrap().fresh = false;
+        let borrow = table.borrow(block_id, true).unwrap();
+        let borrow_id = handle(borrow.get("borrow"), BORROW).unwrap();
+        table.write(borrow_id, 0, &[1, 2, 3, 4]).unwrap();
+        table.write(borrow_id, 6, &[9, 9, 9, 9]).unwrap();
+        assert_eq!(table.read(borrow_id, 2, 6).unwrap(), vec![3, 4, 0, 0, 9, 9]);
+        assert_eq!(table.read(borrow_id, 8, 2).unwrap(), vec![9, 9]);
+        assert_eq!(table.read(borrow_id, 12, 4).unwrap(), vec![0, 0, 0, 0]);
     }
 
     fn wav(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {

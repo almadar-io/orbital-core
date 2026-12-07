@@ -622,4 +622,28 @@ mod tests {
             "control: unset shapes emit nothing"
         );
     }
+    // G-ORBITAL-CORE-304: every declared token reaches the served stylesheet, `spacing` included.
+    #[test]
+    fn a_themes_spacing_tokens_reach_the_served_stylesheet_in_both_modes() {
+        let mut theme = create_test_theme();
+        theme.tokens.spacing = Some(crate::schema::ThemeMap::from_iter([("1".to_string(), "2px".to_string())]));
+        let css = generate_theme_css(&theme);
+        assert_eq!(css.matches("--space-1: 2px;").count(), 2, "light and dark: {css}");
+    }
+
+    #[test]
+    fn a_dark_variant_spacing_replaces_the_base_spacing_in_dark_mode_only() {
+        let mut theme = create_test_theme();
+        theme.tokens.spacing = Some(crate::schema::ThemeMap::from_iter([("1".to_string(), "2px".to_string())]));
+        theme.variants.as_mut().unwrap().get_mut("dark").unwrap().spacing = Some(crate::schema::ThemeMap::from_iter([("1".to_string(), "3px".to_string())]));
+        let css = generate_theme_css(&theme);
+        let (light, dark) = css.split_once("DARK MODE").unwrap();
+        assert!(light.contains("--space-1: 2px;") && !light.contains("--space-1: 3px;"), "{light}");
+        assert!(dark.contains("--space-1: 3px;") && !dark.contains("--space-1: 2px;"), "{dark}");
+    }
+
+    #[test]
+    fn control_a_theme_declaring_no_spacing_emits_no_space_variable() {
+        assert!(!generate_theme_css(&create_test_theme()).contains("--space-"));
+    }
 }

@@ -226,6 +226,41 @@ enum GuestWithhold {
     SelfSignal,
 }
 
+/// The os grants `program/open { grants }` passes: the record an os-grants value is, where an `fs` or `exec` entry that is a
+/// record with an `anchor` is an anchored entry (`{ anchor: "exe" }`, `{ anchor: "cwd", glob, modes }`), read as a header's
+/// anchored entry is and held to the opener's by the same `covers` check.
+fn passed_grants(asked: Option<&Value>) -> Result<OsGrants, String> {
+    let mut json = asked.map_or_else(|| serde_json::json!({}), value_to_json);
+    if let Some(fields) = json.as_object_mut() {
+        let mut anchored = serde_json::Map::new();
+        for kind in ["fs", "exec"] {
+            let Some(entries) = fields.get_mut(kind).and_then(serde_json::Value::as_array_mut) else {
+                continue;
+            };
+            let (moved, kept): (Vec<_>, Vec<_>) = entries.drain(..).partition(|entry| entry.as_object().is_some_and(|record| record.contains_key("anchor")));
+            *entries = kept;
+            if !moved.is_empty() {
+                anchored.insert(kind.to_string(), serde_json::Value::Array(moved));
+            }
+        }
+        if !anchored.is_empty() {
+            if let Some(held) = fields.get_mut("anchored").and_then(serde_json::Value::as_object_mut) {
+                for (kind, moved) in anchored {
+                    match held.get_mut(&kind).and_then(serde_json::Value::as_array_mut) {
+                        Some(entries) => entries.extend(moved.as_array().cloned().unwrap_or_default()),
+                        None => {
+                            held.insert(kind, moved);
+                        }
+                    }
+                }
+            } else {
+                fields.insert("anchored".to_string(), serde_json::Value::Object(anchored));
+            }
+        }
+    }
+    from_json_value(&json).map_err(|e| e.to_string())
+}
+
 fn withhold_grants(grants: &mut OsGrants, withhold: &[GuestWithhold]) {
     if withhold.contains(&GuestWithhold::Listen) {
         for net in grants.net.iter_mut() {
@@ -1516,6 +1551,7 @@ struct GuestSpec {
     give_program: bool,
     program_if_declared: bool,
     split: bool,
+    client: bool,
     mount: bool,
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
     draw_seed: Option<String>,
@@ -1589,6 +1625,14 @@ impl GuestSpec {
             Some(Value::Bool(split)) => *split,
             Some(_) => return Err(invalid("program/open: `split` is true or false")),
         };
+        let client = match get("client") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(client)) => *client,
+            Some(_) => return Err(invalid("program/open: `client` is true or false")),
+        };
+        if !client && !split {
+            return Err(invalid("program/open: `client: false` withholds a split guest's client program; it needs `split: true`"));
+        }
         let mount = match get("mount") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(mount)) => *mount,
@@ -1704,6 +1748,7 @@ impl GuestSpec {
             give_program,
             program_if_declared,
             split,
+            client,
             mount,
             log_tags,
             draw_seed,
@@ -1993,6 +2038,7 @@ impl crate::kernel::Turn<'_> {
             give_program,
             program_if_declared,
             split,
+            client: give_client,
             mount,
             log_tags,
             draw_seed,
@@ -2023,13 +2069,7 @@ impl crate::kernel::Turn<'_> {
                     "program/open: `program` needs the grant kernel: { \"guest\": [spawn, program] }",
                 ));
             }
-            let guest: OsGrants = from_json_value(
-                &(value_to_json(
-                    asked_grants
-                        .as_ref()
-                        .unwrap_or(&Value::object(ValueMap::default())),
-                )),
-            )
+            let guest = passed_grants(asked_grants.as_ref())
             .map_err(|e| {
                 guest_refusal(
                     orbital_core_base::os::OsErrorKind::Invalid,
@@ -2191,7 +2231,7 @@ impl crate::kernel::Turn<'_> {
             if let Some(seed) = &draw_seed {
                 guest.seed_draws(seed);
             }
-            let client = match split {
+            let client = match split && give_client {
                 false => None,
                 true => {
                     let mut client = client_program_of(&schema);
@@ -2942,13 +2982,11 @@ impl crate::kernel::Turn<'_> {
                 ))
             }
         };
-        if ask
+        let row = ask
             .completion
             .as_ref()
-            .is_some_and(|c| c.entity_id.is_some())
-        {
-            return Err(failure("program/dispatch: the ask was made on a row frame, which a guest's viewer cannot return to yet"));
-        }
+            .and_then(|c| c.entity_id.clone())
+            .filter(|row| !row.is_empty());
         let Some((event, payload)) = route(&ask, &outcome) else {
             return guest_answer(
                 &session.kernel,
@@ -2965,7 +3003,7 @@ impl crate::kernel::Turn<'_> {
         };
         let target = ask.completion.map(|c| c.trait_name).unwrap_or_default();
         let payload = self.copy_into(session, &payload)?;
-        self.run_in_guest(session, handle, vec![target], &event, payload, None, None, args)
+        self.run_in_guest(session, handle, vec![target], &event, payload, row, None, args)
     }
 
     /// A leg answered in the asking dispatch is guest work the opener's turn parks on (EXEC-CONC-2): the guest's own waits
@@ -3567,7 +3605,7 @@ fn cost_record(cost: &orbital_core_base::cost::StepCost) -> Value {
 
 #[cfg(test)]
 mod withhold_tests {
-    use super::{withhold_grants, GuestWithhold};
+    use super::{passed_grants, withhold_grants, GuestWithhold};
     use orbital_core_base::json_value::from_json_value;
     use orbital_core_base::os_grants::OsGrants;
     use serde_json::json;
@@ -3612,5 +3650,24 @@ mod withhold_tests {
         let mut held = before.clone();
         withhold_grants(&mut held, &[]);
         assert_eq!(held, before);
+    }
+    #[test]
+    fn an_anchored_exec_entry_in_a_passed_record_is_read_as_a_headers_anchored_entry() {
+        let passed = passed_grants(Some(&from_json_value::<super::Value>(&json!({ "exec": ["rm", { "anchor": "exe" }] })).unwrap())).unwrap();
+        assert_eq!(passed, grants(json!({ "exec": ["rm"], "anchored": { "exec": [{ "anchor": "exe" }] } })));
+    }
+
+    #[test]
+    fn a_passed_anchored_entry_the_opener_does_not_hold_is_not_covered() {
+        let held = grants(json!({ "anchored": { "exec": [{ "anchor": "exe" }] } }));
+        let wanted = grants(json!({ "anchored": { "exec": [{ "anchor": "cwd", "path": "bin/tool" }] } }));
+        assert!(orbital_core_base::os_grants::covers(&held, &wanted).is_err());
+        assert!(orbital_core_base::os_grants::covers(&held, &grants(json!({ "anchored": { "exec": [{ "anchor": "exe" }] } }))).is_ok());
+    }
+
+    #[test]
+    fn control_a_plain_command_named_exe_stays_a_command() {
+        let passed = passed_grants(Some(&from_json_value::<super::Value>(&json!({ "exec": ["exe"] })).unwrap())).unwrap();
+        assert_eq!(passed, grants(json!({ "exec": ["exe"] })));
     }
 }

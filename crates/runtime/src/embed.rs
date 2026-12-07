@@ -1399,12 +1399,13 @@ impl EmbeddedKernel {
         self.ticks.lock().len()
     }
 
-    /// The current state of a trait instance, `""` when unset.
+    /// The state a trait instance holds: its current one, or its initial one while nothing has touched it (as after a
+    /// mount restarts it); `""` for a trait the program does not declare.
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> String {
         let turn = self.kernel.program_turn();
         turn
-            .get_state(trait_name, entity_id)
-            .map(|s| s.current_state)
+            .held_states(&[trait_name.to_string()], entity_id)
+            .remove(trait_name)
             .unwrap_or_default()
     }
 

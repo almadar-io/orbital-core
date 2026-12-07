@@ -329,6 +329,7 @@ operator_dispatch! {
         // Structural fold over a recursive type; the kernel's one row predicate evaluator
         "tree/fold" => K::TreeFoldOp,
         "row/matches" => K::RowMatchesOp,
+        "row/fits" => K::RowFitsOp,
 
         // CSV
         "csv/parse" => K::CsvParseOp,

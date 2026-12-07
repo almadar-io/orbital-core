@@ -313,6 +313,14 @@ fn describe(need: &OsRequirement) -> String {
 /// The grant entry that would cover `need`, and whether the app-level bracket takes it as well as the orbital's.
 fn grant_entry(need: &OsRequirement) -> (String, bool) {
     match need {
+        OsRequirement::Fs { path, mode } if !path.starts_with('/') => (
+            format!("fs: {{ \"<absolute glob covering {path}>\": [{}] }} (a grant entry is an absolute glob; {path:?} is relative)", mode.name()),
+            true,
+        ),
+        OsRequirement::FsTree { root, mode } if !root.starts_with('/') => (
+            format!("fs: {{ \"<absolute glob covering {root}**>\": [{}] }} (a grant entry is an absolute glob; {root:?} is relative)", mode.name()),
+            true,
+        ),
         OsRequirement::Fs { path, mode } => {
             (format!("fs: {{ {path:?}: [{}] }}", mode.name()), true)
         }
@@ -429,6 +437,45 @@ fn dev_grant_target(resource: &DevResource) -> String {
     }
 }
 
+/// The guest grants a `program/open` or `program/dispatch` whose options are written literally needs, each with the call
+/// that needs it. A call whose options are computed is left out: what it needs is not decidable here.
+fn guest_needs(expr: &SExpression, out: &mut Vec<(&'static str, OsRequirement)>) {
+    let SExpression::Array(items) = expr else {
+        if let SExpression::Object(fields) = expr {
+            fields.iter().for_each(|(_, value)| guest_needs(value, out));
+        }
+        return;
+    };
+    let kernel = |kind| OsRequirement::Kernel { kind, operator: None };
+    let literal = |at: usize| match items.get(at) {
+        Some(SExpression::Object(fields)) => Some(fields),
+        _ => None,
+    };
+    match items.first() {
+        Some(SExpression::String(head)) if head == "program/open" => {
+            if let Some(options) = literal(2) {
+                let held = |key: &str| options.get(key).is_some();
+                if ["grants", "arenas", "declared", "program", "env"].iter().any(|key| held(key)) {
+                    out.push(("program/open", kernel(KernelKind::Spawn)));
+                }
+                if held("declared") {
+                    out.push(("program/open", kernel(KernelKind::Declared)));
+                }
+                if held("program") {
+                    out.push(("program/open", kernel(KernelKind::Program)));
+                }
+            }
+        }
+        Some(SExpression::String(head)) if head == "program/dispatch" => {
+            if literal(3).is_some_and(|options| options.get("guest").is_some()) {
+                out.push(("program/dispatch", kernel(KernelKind::Spawn)));
+            }
+        }
+        _ => {}
+    }
+    items.iter().for_each(|item| guest_needs(item, out));
+}
+
 fn used_by_any(atom: &OsGrants, needs: &[OsRequirement]) -> bool {
     needs.iter().any(|need| {
         atom.allows(need)
@@ -491,11 +538,21 @@ fn missing(
     site: &str,
     via: Option<OsGrantVia>,
 ) -> OsGrantFinding {
+    missing_call(orbital, op.name(), need, site, via)
+}
+
+fn missing_call(
+    orbital: &str,
+    call: &str,
+    need: &OsRequirement,
+    site: &str,
+    via: Option<OsGrantVia>,
+) -> OsGrantFinding {
     let (grant, app) = grant_entry(need);
     OsGrantFinding {
         code: OsGrantFindingCode::Missing,
         orbital: Some(orbital.to_string()),
-        call: Some(op.name().to_string()),
+        call: Some(call.to_string()),
         entry: Some(describe(need)),
         site: site.to_string(),
         grant: Some(grant),
@@ -773,6 +830,16 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
             }
             for (effect, site) in effect_sites(trait_def, &path) {
                 program_uses(effect, &mut needs);
+                let mut guest = Vec::new();
+                guest_needs(effect, &mut guest);
+                for (call, need) in guest {
+                    if !grants.allows(&need) {
+                        let finding = missing_call(&orbital.name, call, &need, &site, None);
+                        if !out.contains(&finding) {
+                            out.push(finding);
+                        }
+                    }
+                }
                 each_os_call(effect, &mut |op, args| {
                     let (positional, _) = split_envelope(op, args)?;
                     let as_written = os_requirements_deferring(op, positional, &knob_fed)

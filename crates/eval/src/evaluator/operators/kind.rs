@@ -257,6 +257,7 @@ operator_kind! {
     ReduceOp => ReduceOp,
     TreeFoldOp => TreeFoldOp,
     RowMatchesOp => RowMatchesOp,
+    RowFitsOp => RowFitsOp,
     RoundOp => RoundOp,
     SplitOp => SplitOp,
     StrCamelCaseOp => StrCamelCaseOp,

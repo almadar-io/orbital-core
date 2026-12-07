@@ -260,6 +260,32 @@ impl LiveBroadcastItem {
         Value::object(fields)
     }
 
+    /// The item as a guest-host wire item (`take_host_dispatches`): `{ kind: dispatch, clientId, target: origin,
+    /// orbitalName, request, response }` for a dispatch the host ran on its own, else `{ kind: push, clientId, target,
+    /// emitted }` with `emitted` the [`Self::frame_value`]. A dispatch with no client to fold it is `None`.
+    pub fn host_item_value(&self) -> Option<Value> {
+        let frame = self.frame_value();
+        let mut fields = orbital_core_base::value::ValueMap::new();
+        if self.dispatch.is_some() {
+            let client = self.origin_client_id.clone()?;
+            fields.insert("kind".to_string().into(), Value::string("dispatch"));
+            fields.insert("clientId".to_string().into(), Value::string(client));
+            fields.insert("target".to_string().into(), Value::string("origin"));
+            if let Value::Object(frame) = &frame {
+                for (name, value) in frame.iter().filter(|(name, _)| name.as_str() != "type") {
+                    fields.insert(name.clone(), value.clone());
+                }
+            }
+            return Some(Value::object(fields));
+        }
+        let target = if self.target == LiveTarget::Origin { "origin" } else { "peers" };
+        fields.insert("kind".to_string().into(), Value::string("push"));
+        fields.insert("clientId".to_string().into(), Value::string(self.origin_client_id.clone().unwrap_or_default()));
+        fields.insert("target".to_string().into(), Value::string(target));
+        fields.insert("emitted".to_string().into(), frame);
+        Some(Value::object(fields))
+    }
+
     /// Whether the connection `client_id` receives this item: an `Origin` item only the connection that made the
     /// request; a `Peers` item every other connection whose viewer `readable` admits (the JS twin: `liveRecipients`).
     pub fn delivered_to(&self, client_id: Option<&str>, readable: impl FnOnce(&Self) -> bool) -> bool {
@@ -389,6 +415,31 @@ mod tests {
             json.get("data").and_then(|d| d.get("message")),
             Some(&serde_json::json!("boom"))
         );
+    }
+
+    #[test]
+    fn a_guest_host_push_item_carries_the_frame_value_of_the_same_item() {
+        let live = LiveBroadcastItem { payload: Some(Value::string("p")), ..item(LiveTarget::Peers, Some("a")) };
+        let host = live.host_item_value().expect("a push is always an item");
+        let Value::Object(host) = host else { panic!("not an object") };
+        assert_eq!(host.get("kind"), Some(&Value::string("push")));
+        assert_eq!(host.get("clientId"), Some(&Value::string("a")));
+        assert_eq!(host.get("target"), Some(&Value::string("peers")));
+        assert_eq!(host.get("emitted"), Some(&live.frame_value()));
+    }
+
+    #[test]
+    fn a_guest_host_dispatch_item_carries_the_frame_value_fields_and_needs_a_client() {
+        let dispatch = HostDispatch { orbital_name: "Desk".to_string(), request: EventRequest::default(), response: Box::new(EventResponse::default()) };
+        let live = LiveBroadcastItem { dispatch: Some(dispatch), target: LiveTarget::Origin, ..item(LiveTarget::Origin, Some("a")) };
+        let Some(Value::Object(host)) = live.host_item_value() else { panic!("a dispatch with a client is an item") };
+        let Value::Object(frame) = live.frame_value() else { panic!("not an object") };
+        assert_eq!(host.get("kind"), Some(&Value::string("dispatch")));
+        for field in ["orbitalName", "request", "response"] {
+            assert_eq!(host.get(field), frame.get(field), "{field}");
+        }
+        let orphan = LiveBroadcastItem { origin_client_id: None, ..live };
+        assert!(orphan.host_item_value().is_none(), "control: a dispatch no client can fold is dropped");
     }
 
     #[test]

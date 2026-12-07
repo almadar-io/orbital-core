@@ -2902,6 +2902,18 @@ mod static_check {
         json!({ "fs": [{ "glob": "/data/**", "modes": ["read"] }] })
     }
 
+    // G-CROSS-265: the entry a missing grant suggests is one the entry check accepts: an absolute glob, never a relative path.
+    #[test]
+    fn a_relative_path_suggests_an_absolute_glob_not_a_relative_entry() {
+        let relative = one(json!(null), json!([["os/read-file", "."]]));
+        let f = relative.iter().find(|f| f.code == OsGrantFindingCode::Missing).expect("a missing finding");
+        let grant = f.grant.as_deref().unwrap();
+        assert!(grant.contains("absolute glob") && !grant.starts_with("fs: { \".\""), "{grant}");
+        let absolute = one(json!(null), json!([["os/read-file", "/etc/passwd"]]));
+        let control = absolute.iter().find(|f| f.code == OsGrantFindingCode::Missing).expect("a missing finding");
+        assert_eq!(control.grant.as_deref(), Some("fs: { \"/etc/passwd\": [read] }"), "control");
+    }
+
     // EXEC-GRANTS-1: the kernel static grant check behind program/os-grants.
     #[test]
     fn a_call_outside_the_grants_is_missing_and_inside_is_not() {
@@ -2982,6 +2994,28 @@ mod static_check {
     // G-ORBITAL-CORE-101: a knob-gated read is dead only until the composing app sets the knob.
     fn net_pattern(target: &str) -> serde_json::Value {
         json!({ "net": [{ "target": target, "kinds": ["tcp"] }] })
+    }
+
+    // An empty host knob is the remote-box-off value: it names no address, so no grant can cover it and none is asked.
+    #[test]
+    fn an_empty_config_host_asks_no_net_grant() {
+        let run = |host: &str| {
+            findings(
+                &program(
+                    json!(null),
+                    vec![orbital(
+                        "Fleet",
+                        json!(null),
+                        None,
+                        json!([["os/tcp-connect", "@config.host", "@config.port"]]),
+                        json!({ "host": { "type": "string", "default": host }, "port": { "type": "number", "default": 443 } }),
+                    )],
+                ),
+                OsGrantPass::Final,
+            )
+        };
+        assert!(run("").is_empty(), "{:?}", run(""));
+        assert!(has(&run("central.example.test"), OsGrantFindingCode::Missing), "control: a set host still asks its grant");
     }
 
     // G-ORBITAL-CORE-096: a host chosen per call is covered by a declared host-pattern grant at its port.
@@ -3474,6 +3508,22 @@ mod static_check {
         assert!(run_final(grant.clone(), open, json!({})).is_empty());
         let idle = run_final(grant, json!([]), json!({}));
         assert!(has(&idle, OsGrantFindingCode::Unused), "control: no call at all");
+    }
+
+    // G-CROSS-598: a guest open whose options ask for grants is missing the guest grant when none covers it.
+    #[test]
+    fn a_guest_open_without_the_guest_grant_is_missing() {
+        let open = json!([["program/open", "App", {"declared": true, "program": true}]]);
+        let bare = run_final(json!(null), open.clone(), json!({}));
+        let missing: Vec<_> = bare.iter().filter(|f| f.code == OsGrantFindingCode::Missing).collect();
+        assert!(missing.iter().all(|f| f.call.as_deref() == Some("program/open")), "{bare:?}");
+        assert!(missing.iter().any(|f| f.grant.as_deref() == Some("kernel: { \"guest\": [spawn] }")), "{bare:?}");
+        let grant = json!({"kernel": [{"target": "guest", "kinds": ["spawn", "declared", "program"]}]});
+        assert!(!has(&run_final(grant, open, json!({})), OsGrantFindingCode::Missing), "control: the guest grant covers it");
+        let plain = json!([["program/open", "App", {"route": "/"}]]);
+        assert!(!has(&run_final(json!(null), plain, json!({})), OsGrantFindingCode::Missing), "control: options that ask for no grant need none");
+        let computed = json!([["program/open", "App", "@payload.options"]]);
+        assert!(!has(&run_final(json!(null), computed, json!({})), OsGrantFindingCode::Missing), "control: computed options are not decided here");
     }
 
     #[test]

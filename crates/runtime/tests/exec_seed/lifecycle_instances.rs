@@ -81,3 +81,29 @@ fn exec_seed_8_remounting_a_trait_forgets_the_deadlines_its_old_state_armed() {
     assert!(kernel.due_deadline_ticks().is_empty(), "the reset row has no deadline to fire");
     assert_eq!(kernel.next_deadline_ms(), None);
 }
+
+fn two_entity_seed_program() -> serde_json::Value {
+    json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Screen", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }],
+                "instances": [{ "id": "s1" }] },
+            "auxiliaryEntities": [{ "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }],
+                "instances": [{ "id": "n1" }, { "id": "n2" }] }],
+            "traits": [{ "name": "Show", "linkedEntity": "Screen",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+        }]
+    })
+}
+
+/// G-CROSS-1013: every inline entity an orbital declares is seeded, not only the primary one.
+#[test]
+fn instances_on_a_second_entity_of_an_orbital_are_seeded() {
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    let source: Arc<InMemoryEntityCache> = Arc::new(InMemoryEntityCache::new());
+    let _kernel = TestKernel::server().source(source.clone() as Arc<dyn EntitySource>).build(two_entity_seed_program());
+    assert!(source.find("Note", "n1").unwrap().is_some(), "the auxiliary entity's first row is seeded");
+    assert!(source.find("Note", "n2").unwrap().is_some(), "the auxiliary entity's second row is seeded");
+    assert!(source.find("Screen", "s1").unwrap().is_some(), "control: the primary entity's row is seeded");
+}

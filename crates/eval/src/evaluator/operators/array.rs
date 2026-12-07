@@ -1736,7 +1736,7 @@ mod sort_tests {
 
     fn sort(args: serde_json::Value) -> Result<serde_json::Value, String> {
         let ctx = BindingContextBuilder::new().build();
-        let sexpr = serde_json::from_value(args).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&args).unwrap();
         Evaluator::new()
             .evaluate(&sexpr, &ctx)
             .map(|v| serde_json::to_value(v).unwrap())
@@ -1898,7 +1898,7 @@ mod strict_tests {
 
     fn run(args: serde_json::Value) -> Result<serde_json::Value, String> {
         let ctx = BindingContextBuilder::new().build();
-        let sexpr = serde_json::from_value(args).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&args).unwrap();
         Evaluator::new()
             .evaluate(&sexpr, &ctx)
             .map(|v| serde_json::to_value(v).unwrap())

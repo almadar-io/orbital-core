@@ -219,3 +219,19 @@ fn control_one_sessions_end_leaves_another_sessions_stream_alone() {
     until("the other session's item stepped its View", || no_failures(&served) && view_state_in(&served.kernel, "v5").as_deref() == Some("streamed"));
     assert!(!served.kernel.session_ended("v5"));
 }
+
+// G-ORBITAL-CORE-260: a stream that ends by failing leaves no requester behind, as one that ends does.
+#[test]
+fn a_stream_that_fails_leaves_no_requester_behind() {
+    let served = served();
+    let before = stream_requesters(&served);
+    let mut polls = VecDeque::from([StreamPoll::Failed("the source broke".to_string())]);
+    let gate = Arc::new(Mutex::new(false));
+    let armed = Arc::clone(&gate);
+    let source: Source = Box::new(move || if *armed.lock().unwrap() { polls.pop_front().unwrap_or(StreamPoll::Waiting) } else { StreamPoll::Waiting });
+    book_stream(&served, None, "failing", source);
+    assert_eq!(stream_requesters(&served), before + 1, "the stream is booked");
+    *gate.lock().unwrap() = true;
+    wake_streams();
+    until("the failed stream's requester went", || stream_requesters(&served) == before);
+}

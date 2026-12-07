@@ -396,6 +396,10 @@ pub(super) fn net_need(
         let (Some(name), Some(port)) = (name, literal_port(args, port, deferred)?) else {
             return Ok(Vec::new());
         };
+        // An empty host names no address (a client's off value); no grant can cover it.
+        if name.is_empty() {
+            return Ok(Vec::new());
+        }
         return Ok(vec![OsRequirement::Net { host: name.to_string(), port, kinds: kinds.to_vec() }]);
     }
     let host_part = match host_anchor {

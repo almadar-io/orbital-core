@@ -580,8 +580,16 @@ pub(super) fn bind_unknown(
                     return Ok(());
                 }
             }
+            let only_literals = !of.is_empty() && of.iter().all(|m| matches!(m, OperatorTypeRef::Tagged(K::Literal { value }) if value.is_string()));
+            if only_literals && actual.text.is_some() {
+                return Err(type_mismatch(formal, actual));
+            }
             Ok(())
         }
+        K::Literal { value: serde_json::Value::String(want) } => match &actual.text {
+            Some(text) if text != want => Err(type_mismatch(formal, actual)),
+            _ => Ok(()),
+        },
         K::KeyOf { of, .. } => bind_key(of, actual, formal, b, mode),
         K::Array { of } => {
             if let Some(texts) = &actual.texts {

@@ -1149,8 +1149,8 @@ impl KernelCompletionSink {
     }
 
     /// The requester of `key` running in `context`, the one its completion was mailed with: taken for a finite ask, with its
-    /// lineage ticket, kept for a stream's later items.
-    fn requester_of(&self, key: &str, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) -> (Arc<Requester>, Option<LineageTicket>) {
+    /// lineage ticket, kept for a stream's later items unless `terminal`: a stream's failure is its last answer.
+    fn requester_of(&self, key: &str, context: &Arc<crate::kernel::viewer_dispatch::RunContext>, terminal: bool) -> (Arc<Requester>, Option<LineageTicket>) {
         let mut requesters = self.requesters.lock();
         let mailed = |requester: Arc<Requester>| {
             if Arc::ptr_eq(&requester.context, context) {
@@ -1160,7 +1160,7 @@ impl KernelCompletionSink {
             }
         };
         match requesters.get(key) {
-            Some((requester, true, _)) => (mailed(requester.clone()), None),
+            Some((requester, true, _)) if !terminal => (mailed(requester.clone()), None),
             Some(_) => requesters.remove(key).map(|(requester, _, ticket)| (mailed(requester), ticket)).unwrap_or_default(),
             None => {
                 tracing::debug!(key, "completion:no-requester");
@@ -1363,10 +1363,16 @@ impl KernelCompletionSink {
 
     fn complete_now(&self, site: &CallSite, key: &str, outcome: Result<Value, OsError>, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         let outcome = self.finish_tls(key, outcome);
+        let failed_outcome = outcome.is_err();
         let Some(kernel) = self.owner_turn() else { return };
         match kernel.completion_route(site, key, outcome) {
             Some((event, payload, failed)) => self.dispatch_completion(site, key, event, payload, failed, context),
-            None => self.answer_unrouted(key),
+            None => {
+                if failed_outcome {
+                    self.release_stream_requester(key);
+                }
+                self.answer_unrouted(key)
+            }
         }
     }
 
@@ -1374,7 +1380,20 @@ impl KernelCompletionSink {
         let failed = outcome.is_err();
         match crate::resumable::substrate_completion_event(site, key, outcome) {
             Some((event, payload)) => self.dispatch_completion(site, key, event, payload, failed, context),
-            None => self.answer_unrouted(key),
+            None => {
+                if failed {
+                    self.release_stream_requester(key);
+                }
+                self.answer_unrouted(key)
+            }
+        }
+    }
+
+    /// A stream that failed with no failure route has no later item: its requester goes with it, as with `ended`.
+    fn release_stream_requester(&self, key: &str) {
+        let mut requesters = self.requesters.lock();
+        if requesters.get(key).is_some_and(|(_, stream, _)| *stream) {
+            requesters.remove(key);
         }
     }
 
@@ -1462,7 +1481,7 @@ impl KernelCompletionSink {
     fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         // A completion that outlives its kernel has nothing to dispatch into.
         let Some(kernel) = self.owner_turn() else { return };
-        let (requester, ticket) = self.requester_of(key, context);
+        let (requester, ticket) = self.requester_of(key, context, failed);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
         let _work = requester.store_frame.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
@@ -1745,7 +1764,7 @@ mod tests {
         let booked = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         sink.requesters.lock().insert("k".to_string(), (Arc::new(booked), false, None));
         let mailed = Arc::new(RunContext::unit(Some(Arc::from("tab-b")), Some(Arc::from("ana")), None, false, false).stamped(7.0, Some("ar".to_string())));
-        let (requester, _) = sink.requester_of("k", &mailed);
+        let (requester, _) = sink.requester_of("k", &mailed, false);
         assert!(Arc::ptr_eq(&requester.context, &mailed));
         assert_eq!((requester.session(), requester.asker(), requester.context.locale().cloned(), requester.context.now()), (Some("tab-b"), Some("ana"), Some("ar".to_string()), 7.0));
         assert_eq!(requester.client_id.as_deref(), Some("tab"), "who the answer is for is the booking's");
@@ -1756,7 +1775,7 @@ mod tests {
         let (sink, _kernel) = served_sink();
         let booked = Arc::new(requester(Some("tab-a"), None));
         sink.requesters.lock().insert("k".to_string(), (Arc::clone(&booked), false, None));
-        let (requester, _) = sink.requester_of("k", &booked.context);
+        let (requester, _) = sink.requester_of("k", &booked.context, false);
         assert!(Arc::ptr_eq(&requester, &booked));
     }
 
@@ -1765,7 +1784,7 @@ mod tests {
         use crate::kernel::viewer_dispatch::RunContext;
         let (sink, _kernel) = served_sink();
         let mailed = Arc::new(RunContext::at_boundary(Some(Arc::from("tab-b"))).stamped(3.0, None));
-        let (requester, ticket) = sink.requester_of("unbooked", &mailed);
+        let (requester, ticket) = sink.requester_of("unbooked", &mailed, false);
         assert!(!Arc::ptr_eq(&requester.context, &mailed));
         assert!(requester.store_frame.is_none() && ticket.is_none());
     }

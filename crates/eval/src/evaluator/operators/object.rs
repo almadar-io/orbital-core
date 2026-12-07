@@ -650,7 +650,7 @@ mod strict_tests {
 
     fn run(args: serde_json::Value) -> Result<serde_json::Value, String> {
         let ctx = BindingContextBuilder::new().build();
-        let sexpr = serde_json::from_value(args).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&args).unwrap();
         Evaluator::new()
             .evaluate(&sexpr, &ctx)
             .map(|v| serde_json::to_value(v).unwrap())
@@ -665,7 +665,7 @@ mod strict_tests {
         payload.insert("v".into(), Value::sealed("Verified", fields));
         let mut ctx = BindingContextBuilder::new().build();
         ctx.set_payload(Value::object(payload));
-        let sexpr = serde_json::from_value(expr).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&expr).unwrap();
         Evaluator::new().evaluate(&sexpr, &ctx).map(|v| serde_json::to_value(v).unwrap()).map_err(|e| e.to_string())
     }
 
@@ -693,7 +693,7 @@ mod strict_tests {
         payload.insert("path".into(), Value::string("rec.c"));
         let mut ctx = BindingContextBuilder::new().build();
         ctx.set_payload(Value::object(payload));
-        let sexpr = serde_json::from_value(expr).unwrap();
+        let sexpr = orbital_core_base::json_value::from_json_value(&expr).unwrap();
         Evaluator::new().evaluate(&sexpr, &ctx).map(|v| serde_json::to_value(v).unwrap()).map_err(|e| e.to_string())
     }
 

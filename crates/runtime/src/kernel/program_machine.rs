@@ -341,7 +341,7 @@ pub struct StepSeeds {
         skip_serializing_if = "Option::is_none"
     )]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "{ [key in string]: JsonValue } | null"))]
-    pub viewer: Option<Option<serde_json::Map<String, serde_json::Value>>>,
+    pub identity: Option<Option<serde_json::Map<String, serde_json::Value>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "{ [key in string]: string }"))]
     pub credentials: Option<serde_json::Map<String, serde_json::Value>>,

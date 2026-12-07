@@ -2681,11 +2681,7 @@ mod access_check_effects {
     fn an_unknown_action_or_a_missing_key_is_refused() {
         // Report: the subject is the run-time refusal of a request the load check refuses by default.
         let verdict = |effect: Json, user: Option<Json>| {
-            if effect[1]["action"] == json!("upsert") {
-                assert!(EmbeddedServer::new(policed_program(effect.clone())).is_ok(), "an action's value is judged at run time only");
-            } else {
-                assert_eq!(load_refusal(policed_program(effect.clone())), ["ORB_LOAD_OPTION_SHAPE"], "{effect}");
-            }
+            assert_eq!(load_refusal(policed_program(effect.clone())), ["ORB_LOAD_OPTION_SHAPE"], "{effect}");
             let server = EmbeddedServer::with_load_check(policed_program(effect), orbital_core_runtime::config::LoadCheck::Report).unwrap();
             run_on(server, go(user), |request| panic!("an access check asks the host nothing, asked {request:?}"))
         };
@@ -4606,4 +4602,15 @@ mod gpu_effects {
         assert!(client.drop_held_payload(failed.held_payload));
         assert!(!client.drop_held_payload(failed.held_payload), "a dropped payload is gone");
     }
+}
+
+/// A host that runs no service call has none in flight, so it answers a `cancel-call` as done, in the answer kind
+/// that ask calls for.
+#[test]
+fn a_bare_host_answers_cancel_call_as_cancelled() {
+    let cancel = IoRequest::CancelCall { key: "k".into() };
+    let answer = orbital_core_runtime::resumable::answer_ports(None, &cancel);
+    assert!(matches!(answer, IoAnswer::Cancelled(Ok(()))), "{answer:?}");
+    let call = orbital_core_runtime::resumable::answer_ports(None, &IoRequest::Clock);
+    assert!(matches!(call, IoAnswer::Clock(Ok(_))), "control: a port ask keeps its own answer: {call:?}");
 }

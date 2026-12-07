@@ -626,7 +626,11 @@ impl crate::kernel::Turn<'_> {
                 (EffectResult::executed(effect.clone()), completion)
             }
             Err(Refusal::Failed { kind, error }) => {
-                tracing::error!(site = %self.effect_site(), effect = %name, kind, error = %error, "kernel: identity effect refused");
+                if routes.failure.is_some() {
+                    tracing::debug!(site = %self.effect_site(), effect = %name, kind, error = %error, "kernel: identity effect refused, routed to its failure event");
+                } else {
+                    tracing::error!(site = %self.effect_site(), effect = %name, kind, error = %error, "kernel: identity effect refused");
+                }
                 let payload = object_of([("error", Value::string(error.as_str())), ("kind", Value::string(kind)), ("session", Value::string(target))]);
                 let completion = routes
                     .failure
@@ -1210,5 +1214,69 @@ mod unbound_viewer_tests {
         assert_eq!(first.get("id"), Some(&Value::string("u1")));
         assert_eq!(first.get("roster"), Some(&Value::Bool(true)));
         assert!(super::same_object(&first, &second), "each step stamped its own copy: {first:?}");
+    }
+}
+
+#[cfg(test)]
+mod refusal_log_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::{FetchEmit, RuntimeEnvironment};
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct Levels(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for Levels {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0.lock().unwrap().push(*event.metadata().level());
+        }
+    }
+
+    fn refused_sign_in(emit: Option<FetchEmit>) -> Vec<tracing::Level> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel
+            .register_schema(
+                from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                    "name": "People",
+                    "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [] }] }))
+                .unwrap(),
+            )
+            .unwrap();
+        let effect = Effect::Custom { name: SIGN_IN.to_string(), args: vec![Value::string("not a Verified")], key: None, emit };
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Levels(levels.clone()), || {
+            let turn = kernel.host_turn(Some("s1"));
+            let mut results = Vec::new();
+            turn.exec_identity(&effect, &BindingContext::new(), &mut results);
+        });
+        let seen = levels.lock().unwrap().clone();
+        seen
+    }
+
+    #[test]
+    fn a_refusal_the_asking_trait_routes_to_its_failure_event_logs_below_error() {
+        let routed = FetchEmit { failure: Some("SIGN_IN_FAILED".to_string()), ..FetchEmit::default() };
+        let seen = refused_sign_in(Some(routed));
+        assert!(!seen.is_empty(), "the refusal is still logged");
+        assert!(seen.iter().all(|level| *level != tracing::Level::ERROR), "{seen:?}");
+    }
+
+    #[test]
+    fn control_a_refusal_nothing_routes_still_logs_as_an_error() {
+        let seen = refused_sign_in(None);
+        assert!(seen.contains(&tracing::Level::ERROR), "{seen:?}");
     }
 }

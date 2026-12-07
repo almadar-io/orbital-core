@@ -218,6 +218,21 @@ pub fn now_defaults_of(fields: &[orbital_core_base::schema::FieldDefinition]) ->
         .collect()
 }
 
+/// Whether `def` has an [`intrinsic_now_defaults`] field. Allocates nothing.
+pub fn has_intrinsic_now_defaults(def: &EntityDefinition) -> bool {
+    def.fields.iter().any(|f| f.intrinsic == Some(true) && f.derived.is_none() && defaults_to_now(f))
+}
+
+/// The entity's `@intrinsic` fields whose default is `@now`, with the shape their type holds an instant in: held in the
+/// owning trait's own frame, never a stored column.
+pub fn intrinsic_now_defaults(def: &EntityDefinition) -> Vec<(String, StampShape)> {
+    def.fields
+        .iter()
+        .filter(|f| f.intrinsic == Some(true) && f.derived.is_none() && defaults_to_now(f))
+        .filter_map(|f| Some((f.name.clone()?, StampShape::of(&f.field_type))))
+        .collect()
+}
+
 /// An entity's four declared access directives, resolved from its schema
 /// definition. Any of the four may be absent — an absent directive means
 /// "no restriction" for that operation, exactly like an absent fetch `filter:`.

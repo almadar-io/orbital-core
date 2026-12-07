@@ -477,19 +477,24 @@ pub fn operator_sites<'a>(operators: impl IntoIterator<Item = &'a str>) -> std::
         .collect()
 }
 
-/// Whether `orbital` is the server's (EXEC-ENDPOINT-5): every page it has is a protocol endpoint, so a client program
-/// leaves it out and a client session's view record never holds its traits' frames.
+/// Whether `orbital` is the server's (EXEC-ENDPOINT-5): every page it has is a protocol endpoint and none of its traits
+/// is declared `[client]`, so a client program leaves it out and a client session's view record never holds its
+/// traits' frames.
 pub fn serves_only_protocol_pages(orbital: &Value) -> bool {
     orbital
         .get("pages")
         .and_then(Value::as_array)
         .is_some_and(|pages| !pages.is_empty() && pages.iter().all(|page| page.get("protocol").is_some()))
+        && !orbital
+            .get("traits")
+            .and_then(Value::as_array)
+            .is_some_and(|traits| traits.iter().any(|t| t.get("dispatch").and_then(Value::as_str) == Some("client")))
 }
 
 /// [`serves_only_protocol_pages`] read from the typed orbital, for a kernel that holds the schema and builds no value
 /// of it.
 pub fn orbital_serves_only_protocol_pages(orbital: &crate::schema::Orbital) -> bool {
-    use crate::schema::PageRef;
+    use crate::schema::{DispatchMode, PageRef, TraitReference};
     orbital.pages.as_ref().is_some_and(|pages| {
         !pages.is_empty()
             && pages.iter().all(|page| match page {
@@ -497,6 +502,9 @@ pub fn orbital_serves_only_protocol_pages(orbital: &crate::schema::Orbital) -> b
                 PageRef::Object(page) => page.protocol.is_some(),
                 PageRef::Reference(_) => false,
             })
+    }) && !orbital.traits.iter().any(|t| match t {
+        TraitReference::Inline(def) => def.dispatch == Some(DispatchMode::Client),
+        TraitReference::Reference { dispatch, .. } => *dispatch == Some(DispatchMode::Client),
     })
 }
 
@@ -883,6 +891,14 @@ mod tests {
             }
             o
         };
+        let with_trait = |mut o: serde_json::Value, dispatch: Option<&str>| {
+            let mut t = json!({ "name": "Store", "linkedEntity": "E", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] } });
+            if let Some(dispatch) = dispatch {
+                t["dispatch"] = json!(dispatch);
+            }
+            o["traits"] = json!([t]);
+            o
+        };
         let cases = [
             (orbital(Some(json!([{ "name": "Api", "protocol": "http", "path": "/api" }, { "name": "Boot", "protocol": "boot", "path": "boot" }]))), true),
             (orbital(Some(json!([{ "name": "Api", "protocol": "http", "path": "/api" }, { "name": "Home", "path": "/" }]))), false),
@@ -891,6 +907,8 @@ mod tests {
             (orbital(Some(json!(["Up.pages.Api"]))), false),
             (orbital(Some(json!([]))), false),
             (orbital(None), false),
+            (with_trait(orbital(Some(json!([{ "name": "Boot", "protocol": "boot", "path": "boot" }]))), Some("client")), false),
+            (with_trait(orbital(Some(json!([{ "name": "Boot", "protocol": "boot", "path": "boot" }]))), None), true),
         ];
         for (json, expected) in cases {
             let typed: crate::schema::Orbital = from_json_value(&json).expect("an orbital");
@@ -956,6 +974,20 @@ mod tests {
         ] });
         let client = client_program(v(program));
         assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_client_program_carries_a_boot_only_orbital_that_hosts_a_client_trait_without_its_boot_page() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page" }] },
+            { "name": "Graph", "entity": { "name": "GraphNode" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Store", "dispatch": "client" }] }
+        ] });
+        let client = client_program(v(program));
+        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        assert_eq!(orbitals.len(), 2);
+        assert_eq!(orbitals[1].get("traits").and_then(Value::as_array).map(Vec::len), Some(1), "the client trait runs in the client");
+        assert_eq!(orbitals[1].get("pages").and_then(Value::as_array).map(Vec::len), Some(0), "the boot page stays the server's");
     }
 
     #[test]

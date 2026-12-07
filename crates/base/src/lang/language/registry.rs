@@ -262,6 +262,21 @@ pub struct EmbeddedOperatorParam {
     pub ty: OperatorTypeRef,
 }
 
+/// An operand that carries a credential (std `credentialSlots`), by position after the operator; with `whenKeyForm`,
+/// only when that operand is the given literal.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CredentialSlot {
+    pub operand: usize,
+    #[serde(rename = "whenKeyForm", default)]
+    pub when_key_form: Option<CredentialKeyForm>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CredentialKeyForm {
+    pub operand: usize,
+    pub literal: String,
+}
+
 /// An operator's drawing metadata (std `visual`): its glyph as one SVG path in a unit box (-1..1, y down).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct EmbeddedOperatorVisual {
@@ -418,6 +433,9 @@ pub struct EmbeddedOperator {
     /// A `client` effect a server kernel ships to the client to carry out (`forwardedToClient` in the operator table). Pinned to `crate::runs_on::FORWARDED_TO_CLIENT` by `tests/it/runs_on_drift.rs`.
     #[serde(rename = "forwardedToClient", default)]
     pub forwarded_to_client: bool,
+    /// The operands that carry a credential (`credentialSlots`): a step that calls it so is never client-sendable (G-CROSS-959).
+    #[serde(rename = "credentialSlots", default)]
+    pub credential_slots: Vec<CredentialSlot>,
     /// Argument naming a data effect's target entity; the effect runs where that entity's rows live. Pinned to `crate::effects::ENTITY_ARGS` by `tests/it/runs_on_drift.rs`.
     #[serde(rename = "entityArgPosition", default)]
     pub entity_arg_position: Option<usize>,
@@ -796,7 +814,7 @@ pub use binding_contexts::{
 pub use patterns::{
     builtin_theme_names, get_pattern, installed_behavior_index_contains, is_known_behavior,
     is_known_pattern, package_behavior_names, patterns, patterns_json, EmbeddedCallbackArg,
-    EmbeddedPattern, EmbeddedPatternProp, EmbeddedPayloadField, RequiredFlag, PATTERNS,
+    EmbeddedPattern, EmbeddedPatternProp, EmbeddedPayloadField, PropDecoder, RequiredFlag, PATTERNS,
 };
 pub use services::{
     baked_service_actions, baked_service_catalog, baked_service_credentials, baked_service_registry, lolo_spelling,

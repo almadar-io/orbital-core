@@ -1,5 +1,22 @@
 // G-ORBITAL-CORE-338: missing is not null; a `T?` member may hold null, which a `T` member refuses even when unrequired.
 #[test]
+fn a_member_declared_t_and_wrapped_only_because_it_may_be_missing_is_still_t() {
+    use crate::ir::types::{OirField, OirType};
+    let record = |id: OirField| OirType::Struct { additional: None, fields: vec![id].into() };
+    let plain = {
+        let mut id = OirField::new("id", OirType::String);
+        id.required = false;
+        id
+    };
+    let mut wrapped = OirField::optional("id", OirType::String);
+    wrapped.declared = Some(serde_json::json!({ "name": "id", "type": "string", "nullable": false }));
+    assert!(super::assignable(&record(wrapped), &record(plain.clone())), "a may-be-missing view of `id : string` is `id : string`");
+    let mut authored = OirField::optional("id", OirType::String);
+    authored.declared = Some(serde_json::json!({ "name": "id", "type": "string", "nullable": true }));
+    assert!(!super::assignable(&record(authored), &record(plain)), "control: an authored `string?` member still carries null");
+}
+
+#[test]
 fn an_unrequired_t_member_does_not_take_a_t_optional_member() {
     use crate::ir::types::{OirField, OirType};
     let record = |id: OirField| OirType::Struct {

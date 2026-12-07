@@ -1046,11 +1046,12 @@ pub struct ProgramOpenOptions {
     pub role: Option<String>,
     pub topology: Option<String>,
     pub client_id: Option<String>,
+    pub client: Option<bool>,
 }
 
 impl ProgramOpenOptions {
     pub const OPERATOR: &'static str = "program/open";
-    pub const FIELDS: &'static [&'static str] = &["route", "grants", "arenas", "rows", "env", "mount", "kernel", "stepBudget", "serve", "path", "program", "split", "log", "drawSeed", "clientKernel", "seed", "local", "declared", "withhold", "integrations", "cwd", "role", "topology", "clientId"];
+    pub const FIELDS: &'static [&'static str] = &["route", "grants", "arenas", "rows", "env", "mount", "kernel", "stepBudget", "serve", "path", "program", "split", "log", "drawSeed", "clientKernel", "seed", "local", "declared", "withhold", "integrations", "cwd", "role", "topology", "clientId", "client"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1157,12 +1158,16 @@ impl ProgramOpenOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "clientId", expected: "text" })?),
         };
-        Ok(Self { route, grants, arenas, rows, env, mount, kernel, step_budget, serve, path, program, split, log, draw_seed, client_kernel, seed, local, declared, withhold, integrations, cwd, role, topology, client_id })
+        let client = match fields.get("client") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "client", expected: "true or false" })?),
+        };
+        Ok(Self { route, grants, arenas, rows, env, mount, kernel, step_budget, serve, path, program, split, log, draw_seed, client_kernel, seed, local, declared, withhold, integrations, cwd, role, topology, client_id, client })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { route: _, grants: _, arenas: _, rows: _, env: _, mount: _, kernel: _, step_budget: _, serve: _, path: _, program: _, split: _, log: _, draw_seed: _, client_kernel: _, seed: _, local: _, declared: _, withhold: _, integrations: _, cwd: _, role: _, topology: _, client_id: _ } = self;
+        let Self { route: _, grants: _, arenas: _, rows: _, env: _, mount: _, kernel: _, step_budget: _, serve: _, path: _, program: _, split: _, log: _, draw_seed: _, client_kernel: _, seed: _, local: _, declared: _, withhold: _, integrations: _, cwd: _, role: _, topology: _, client_id: _, client: _ } = self;
         Self::FIELDS
     }
 }

@@ -1108,6 +1108,7 @@
     "quote": "quote",
     "random-bytes": "random-bytes",
     "render-ui": "render-ui",
+    "row/fits": "row/fits",
     "row/matches": "row/matches",
     "rsa-pss/sign": "rsa-pss/sign",
     "rsa-pss/verify": "rsa-pss/verify",

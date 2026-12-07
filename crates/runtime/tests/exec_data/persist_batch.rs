@@ -41,6 +41,9 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
                             ["create", "Note", { "id": "nope" }],
                             ["create", "Note", { "id": "never", "title": "x" }]
                         ], emit]])),
+                        arm("NULL_REQUIRED", json!([["persist", "batch", [
+                            ["create", "Note", { "id": "g1", "title": null, "status": "new" }]
+                        ], emit]])),
                         arm("DUP", json!([["persist", "batch", [
                             ["create", "Note", { "id": "d", "title": "first" }],
                             ["create", "Note", { "id": "d", "title": "again" }]
@@ -242,4 +245,13 @@ fn a_create_stores_the_same_row_through_a_single_persist_and_through_a_batch() {
     assert_eq!(row["tag"], json!("x"), "the text default");
     assert_eq!(row["createdAt"].as_f64(), Some(now), "the stamp, on the configured clock");
     assert_eq!(row["updatedAt"].as_f64(), Some(now));
+}
+
+#[test]
+fn a_create_with_a_null_required_field_leaves_no_row_behind_and_reads_stay_clean() {
+    let k = kernel();
+    let out = send(&k, "NULL_REQUIRED", Json::Null);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, "FAILED", "{out:?}");
+    assert!(ids(&k).is_empty(), "the refused row is not in the store, and the fetch after it succeeds");
 }

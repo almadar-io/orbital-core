@@ -68,6 +68,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) program_values: RwLock<HashMap<String, (Arc<OrbitalSchema>, Value)>>,
     /// Each entity's declared row shape, built on its first row check.
     pub(crate) row_shapes: RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>,
+    /// Each entity's field stamps (its fields' meta), built on its first rendering step.
+    pub(crate) field_stamps: RwLock<HashMap<String, Option<Arc<orbital_core_base::language::field_stamp::EntityFieldStamps>>>>,
     /// What the browser can use of the program and the client origin table (EXEC-DIST-8, G-CROSS-959), built on first use.
     pub(super) browser_reads: RwLock<Option<Arc<browser_reads::BrowserFacts>>>,
     /// Each trait's `@config` root with its forwards resolved, built on first use.

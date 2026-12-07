@@ -316,6 +316,43 @@ mod session_render_tests {
         assert!(ana.1.shares_allocation(&ben.1), "each session holds its own copy of the page's resolved content");
     }
 
+    fn composing_app() -> Arc<RuntimeKernel> {
+        let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
+            "name": "Home",
+            "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Host", "linkedEntity": "View",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "viewing" }], "transitions": [
+                        { "from": "idle", "to": "viewing", "event": "LOADED", "effects": [["render-ui", "main", { "type": "stack", "children": ["@trait.Child"] }]] },
+                        { "from": "viewing", "to": "viewing", "event": "LOADED", "effects": [["render-ui", "main", { "type": "stack", "children": ["@trait.Child"] }]] }] } },
+                { "name": "Child", "linkedEntity": "View",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography", "content": "@callsitePayload.who" }]] }] } }
+            ] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn composed_of(kernel: &RuntimeKernel, session: &str) -> Option<Value> {
+        let key = kernel.host_turn(Some(session)).session_key().expect("a viewer session");
+        kernel.records.composed(&key, "Child")
+    }
+
+    #[test]
+    fn two_sessions_repainting_one_composed_child_each_keep_their_own_composed_payload() {
+        let kernel = composing_app();
+        for (session, who) in [("ana", "Ana"), ("ben", "Ben")] {
+            let turn = kernel.host_turn(Some(session));
+            turn.dispatch("Host", None, "LOADED", from_json_value(&json!({ "who": who })).unwrap()).unwrap();
+        }
+        let who = |session: &str| composed_of(&kernel, session).map(|payload| serde_json::to_value(&payload).unwrap()["who"].clone());
+        assert_eq!(who("ana"), Some(json!("Ana")), "ben's composing run overwrote ana's payload");
+        assert_eq!(who("ben"), Some(json!("Ben")), "control: ben keeps the payload he composed with");
+    }
+
     fn counter_page() -> Arc<RuntimeKernel> {
         let schema = from_json_value(&json!({ "name": "pages", "typeContractVersion": 1, "orbitals": [{
             "name": "Home",

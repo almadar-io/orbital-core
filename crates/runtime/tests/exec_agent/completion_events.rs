@@ -355,6 +355,38 @@ mod agent_ports {
         );
     }
 
+    fn placed_as_client(fixture: &Json) -> Json {
+        let mut fixture = fixture.clone();
+        let orbital = &mut fixture["schema"]["orbitals"][0];
+        orbital["traits"][0]["dispatch"] = json!("client");
+        orbital["pages"] = json!([{ "name": "Desk", "path": "/desk", "traits": [{ "ref": "Chat" }] }]);
+        fixture
+    }
+
+    // G-ORBITAL-CORE-188: a server's copy of a [client] trait a browser runs is never the one the viewer sees.
+    #[test]
+    fn a_server_dispatch_to_an_input_of_a_client_trait_a_browser_runs_is_refused_naming_why() {
+        let fixture: Json = from_json_str(VECTORS).unwrap();
+        let case = json!({ "op": "program/dispatch", "args": ["Desk.Chat.ADD_NOTE", { "title": "x" }] });
+        let host = Arc::new(Dispatching { asked: Mutex::new(Vec::new()), scripted: fixture["scripted"].clone() });
+        let (state, got) = play(&placed_as_client(&fixture), &case, Some(host.clone()));
+        assert_eq!(state, "failed", "{got}");
+        assert!(got["error"].as_str().is_some_and(|e| e.contains("[client] trait") && e.contains("EXEC-AGENT-1")), "{got}");
+        assert!(host.asked.lock().is_empty(), "the host was never asked");
+    }
+
+    #[test]
+    fn control_a_server_dispatch_to_an_input_of_a_server_trait_still_reaches_the_host() {
+        let fixture: Json = from_json_str(VECTORS).unwrap();
+        let case = json!({ "op": "program/dispatch", "args": ["Desk.Chat.ADD_NOTE", { "title": "x" }] });
+        let mut served = placed_as_client(&fixture);
+        served["schema"]["orbitals"][0]["traits"][0]["dispatch"] = json!("server");
+        let host = Arc::new(Dispatching { asked: Mutex::new(Vec::new()), scripted: fixture["scripted"].clone() });
+        let (state, got) = play(&served, &case, Some(host.clone()));
+        assert_eq!(state, "done", "{got}");
+        assert_eq!(host.asked.lock().len(), 1);
+    }
+
     fn run_effect(fixture: &Json, effect: Json, payload: Json) -> (String, Json) {
         let cache = Arc::new(InMemoryEntityCache::new());
         for row in fixture["rows"]["Note"].as_array().unwrap() {

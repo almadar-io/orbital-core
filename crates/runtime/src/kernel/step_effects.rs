@@ -790,13 +790,20 @@ impl crate::kernel::Turn<'_> {
         let defs = &registered.entity_definitions;
         // A form whose fields a knob names reaches here as bare names the compiler's resolve-time stamp never saw.
         // Built on the first render of the step: a step that renders nothing reads no field meta.
-        let mut stamps: Option<Option<orbital_core_base::language::field_stamp::EntityFieldStamps>> = None;
+        let mut stamps: Option<Option<Arc<orbital_core_base::language::field_stamp::EntityFieldStamps>>> = None;
         let server = self.config.environment.is_server();
         for result in results {
             if let Effect::RenderUi { content, .. } = &mut result.effect {
                 let stamps = stamps.get_or_insert_with(|| {
-                    defs.get(&linked)
+                    if let Some(kept) = registered.field_stamps.read().get(&linked) {
+                        return kept.clone();
+                    }
+                    let built = defs
+                        .get(&linked)
                         .and_then(|entity| orbital_core_base::language::field_stamp::EntityFieldStamps::of(entity).ok())
+                        .map(Arc::new);
+                    registered.field_stamps.write().insert(linked.clone(), built.clone());
+                    built
                 });
                 if let Some(stamps) = stamps {
                     stamps.stamp_tree(content);
@@ -867,7 +874,7 @@ fn effect_run(effect: &SExpression, ran: &[EffectResult], nested: Option<Vec<Eff
         EffectRunStatus::Failed
     } else if nested.is_some() {
         if ran.is_empty() { EffectRunStatus::Skipped } else { EffectRunStatus::Executed }
-    } else if ran.iter().any(|r| r.is_executed() || r.is_delegated() || r.is_host_asked()) {
+    } else if ran.iter().any(|r| r.is_executed() || r.is_delegated() || r.is_host_asked() || (r.is_noop() && matches!(r.effect, Effect::Emit { .. }))) {
         EffectRunStatus::Executed
     } else {
         EffectRunStatus::Skipped

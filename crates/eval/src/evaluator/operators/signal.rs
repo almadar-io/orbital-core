@@ -393,7 +393,7 @@ mod tests {
 
     fn run(op: &str, ctx: &BindingContext) -> EvalResult {
         let expr: SExpression =
-            serde_json::from_value(serde_json::json!([op, "@b", "@spec"])).expect("s-expression");
+            orbital_core_base::json_value::from_json_value(&serde_json::json!([op, "@b", "@spec"])).expect("s-expression");
         eval_expr(&expr, ctx)
     }
 
@@ -575,7 +575,7 @@ mod tests {
             Value::array(xs.into_iter().map(Value::Number).collect::<Vec<_>>()),
         );
         let expr: SExpression =
-            serde_json::from_value(serde_json::json!(["signal/autocorrelate", "@xs", min, max]))
+            orbital_core_base::json_value::from_json_value(&serde_json::json!(["signal/autocorrelate", "@xs", min, max]))
                 .expect("s-expression");
         eval_expr(&expr, &ctx)
     }

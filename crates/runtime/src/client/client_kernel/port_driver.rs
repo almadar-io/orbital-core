@@ -26,7 +26,8 @@ pub trait PortKeeper: Send + Sync {
     fn keep_locale(&self, locale: Option<String>);
 }
 
-/// A [`PortKeeper`] in one JSON file (`{ identity, locale }`), as the web keeps them in its storage.
+/// A [`PortKeeper`] in one JSON file that keeps the locale only: a host with no secure store keeps no identity, so the
+/// viewer signs in again after a restart. An identity an older build wrote there is cleared when the file is opened.
 pub struct FileKept {
     path: std::path::PathBuf,
 }
@@ -41,7 +42,11 @@ struct KeptFile {
 
 impl FileKept {
     pub fn at(path: impl Into<std::path::PathBuf>) -> Self {
-        Self { path: path.into() }
+        let kept = Self { path: path.into() };
+        if kept.read().identity.is_some() {
+            kept.write(|file| file.identity = None);
+        }
+        kept
     }
 
     fn read(&self) -> KeptFile {
@@ -70,12 +75,10 @@ impl FileKept {
 impl PortKeeper for FileKept {
     fn kept(&self) -> ClientIn {
         let file = self.read();
-        ClientIn::Kept { identity: file.identity, locale: file.locale, trails: None }
+        ClientIn::Kept { identity: None, locale: file.locale, trails: None }
     }
 
-    fn keep_identity(&self, identity: Option<FrameIdentity>) {
-        self.write(|file| file.identity = identity);
-    }
+    fn keep_identity(&self, _identity: Option<FrameIdentity>) {}
 
     fn keep_locale(&self, locale: Option<String>) {
         self.write(|file| file.locale = locale);
@@ -260,5 +263,57 @@ impl PortDriver {
                 return outs;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> FrameIdentity {
+        serde_json::from_str(r#"{"user":{"sub":"u1"}}"#).expect("a frame identity")
+    }
+
+    fn kept_parts(kept: ClientIn) -> (Option<FrameIdentity>, Option<String>) {
+        match kept {
+            ClientIn::Kept { identity, locale, .. } => (identity, locale),
+            _ => panic!("kept() answers ClientIn::Kept"),
+        }
+    }
+
+    #[test]
+    fn file_kept_never_writes_identity() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("kept.json");
+        let kept = FileKept::at(&path);
+        kept.keep_locale(Some("sl".to_string()));
+        kept.keep_identity(Some(identity()));
+        let text = std::fs::read_to_string(&path).expect("kept file");
+        assert!(!text.contains("identity"), "{text}");
+        assert!(kept_parts(kept.kept()).0.is_none());
+    }
+
+    #[test]
+    fn control_file_kept_still_keeps_locale() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("kept.json");
+        FileKept::at(&path).keep_locale(Some("sl".to_string()));
+        let (identity, locale) = kept_parts(FileKept::at(&path).kept());
+        assert!(identity.is_none());
+        assert_eq!(locale.as_deref(), Some("sl"));
+    }
+
+    #[test]
+    fn file_kept_clears_identity_written_by_an_older_build() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("kept.json");
+        let old = KeptFile { identity: Some(identity()), locale: Some("sl".to_string()) };
+        std::fs::write(&path, serde_json::to_string(&old).expect("kept json")).expect("write old file");
+        let kept = FileKept::at(&path);
+        let text = std::fs::read_to_string(&path).expect("kept file");
+        assert!(!text.contains("identity"), "{text}");
+        let (identity, locale) = kept_parts(kept.kept());
+        assert!(identity.is_none());
+        assert_eq!(locale.as_deref(), Some("sl"));
     }
 }

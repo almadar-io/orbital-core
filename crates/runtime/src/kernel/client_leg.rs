@@ -1374,6 +1374,7 @@ impl crate::kernel::Turn<'_> {
                 }),
                 delivery: delivery.clone(),
                 dispatch_log: dispatch_log_of(self.kernel(), trait_name, entry),
+                residence: Some(self.leg_residence(delegated.iter().copied()).0),
                 ..Default::default()
             });
         }
@@ -1382,8 +1383,9 @@ impl crate::kernel::Turn<'_> {
                 continue;
             }
             for unheard in unheard_at[i].iter().cloned() {
-                let leg = self.unheard_leg(trait_name, unheard, None, client_id);
+                let mut leg = self.unheard_leg(trait_name, unheard, None, client_id);
                 if !legs.iter().any(|posted| same_hop(posted, &leg)) {
+                    leg.residence = Some(self.leg_residence(core::iter::empty()).0);
                     owner_legs += 1;
                     legs.push(leg);
                 }

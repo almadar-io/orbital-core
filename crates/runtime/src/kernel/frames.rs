@@ -217,7 +217,7 @@ impl crate::kernel::Turn<'_> {
 
     /// A trait's `@entity` with its frame found under `key`.
     fn read_entity_under(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
-        self.stamp_new_instance(key, entity_type, entity_id);
+        self.stamp_new_instance(key, trait_name, entity_type, entity_id);
         let frame = self.with_frames(|frames| frames.get_at(key, entity_id).cloned()).unwrap_or_default();
         let entity = self.unframed_entity_under(key, entity_type, entity_id).merged(&frame);
         if self.shared_intrinsic_fields(entity_type).is_some() {
@@ -257,20 +257,28 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// A `[runtime]` instance's `@now` defaults its row does not hold, resolved once on the step's clock when its frame
-    /// first exists and kept in that frame, so a read before the first write and every later read show one instant.
-    fn stamp_new_instance(&self, key: &str, entity_type: &str, entity_id: &str) {
-        let Some(def) = self
-            .program().entity_definitions
-            .get(entity_type)
-            .filter(|def| crate::entity_access::has_runtime_now_defaults(def))
-            .cloned()
-        else {
+    /// first exists and kept in that frame, so a read before the first write and every later read show one instant. An
+    /// `@intrinsic` field of a `[shared]` entity is the trait's own: its default is kept in the trait's own frame.
+    fn stamp_new_instance(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) {
+        let Some(def) = self.program().entity_definitions.get(entity_type).cloned() else {
             return;
         };
+        if def.persistence != Some(orbital_core_base::schema::Persistence::Runtime) {
+            return;
+        }
+        if crate::entity_access::has_runtime_now_defaults(&def) {
+            self.stamp_frame(key, entity_type, entity_id, crate::entity_access::now_defaults(&def));
+        }
+        if def.shared && crate::entity_access::has_intrinsic_now_defaults(&def) {
+            self.stamp_frame(trait_name, entity_type, entity_id, crate::entity_access::intrinsic_now_defaults(&def));
+        }
+    }
+
+    /// The `stamps` the row under frame `key` does not hold, resolved on the step's clock into that frame when it does not yet exist.
+    fn stamp_frame(&self, key: &str, entity_type: &str, entity_id: &str, stamps: Vec<(String, crate::entity_access::StampShape)>) {
         if self.with_frames(|frames| frames.get_at(key, entity_id).is_some()) {
             return;
         }
-        let stamps = crate::entity_access::now_defaults(&def);
         let unframed = self.unframed_entity_under(key, entity_type, entity_id);
         let now = self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now());
         let mut stamp = SharedEntity::empty_object();
@@ -318,7 +326,7 @@ impl crate::kernel::Turn<'_> {
             None => (writes, None),
         };
         let key = self.frame_key_for(trait_name, entity_type);
-        self.stamp_new_instance(&key, entity_type, entity_id);
+        self.stamp_new_instance(&key, trait_name, entity_type, entity_id);
         // A client's local write is a prediction of the dispatch running now, or acknowledged at once (EXEC-DIST-7a).
         let track = self.inbound_views.tracking();
         let mut noted: Vec<((String, String), Option<SharedEntity>, SharedEntity)> = Vec::new();

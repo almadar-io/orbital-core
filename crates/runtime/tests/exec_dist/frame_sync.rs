@@ -1066,6 +1066,29 @@ fn control_a_client_traits_number_write_is_read_by_its_next_dispatch() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A host never trusts a client's copy of a session it never saw (EXEC-DIST-9, owner 2026-12-07, G-CROSS-862)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_restarted_host_runs_a_remounts_init_from_defaults_and_never_trusts_the_clients_copy() {
+    let mut world = World::new();
+    for _ in 0..3 {
+        world.tick();
+    }
+    while let Some(message) = world.network.pop() {
+        world.deliver(message);
+    }
+    assert_eq!(number(&shown(&world.client, "Log")["seq"]), 3.0, "control: the client holds the host's three ticks");
+    let carried = world.client.reseed_leg(&[init("Log"), init("Counter")], None);
+    run(&world.host, "Main", carried.clone());
+    assert_eq!(number(&held(&world.host, "tab", "Log").1["seq"]), 3.0, "control: a host that kept the session keeps what it held");
+    world.restart();
+    assert!(drive(&world.host, "Main", to("tab", "Log", "TICK", json!({}))).is_err(), "a restarted host never saw the session");
+    run(&world.host, "Main", carried);
+    assert_eq!(number(&held(&world.host, "tab", "Log").1["seq"]), 0.0, "the client's copy was not trusted: INIT ran from defaults");
+}
+
+// ---------------------------------------------------------------------------------------------
 // The property test: random interleavings against the four invariants
 // ---------------------------------------------------------------------------------------------
 
@@ -1127,6 +1150,7 @@ struct World {
     network: Vec<Message>,
     delivered: Vec<EventResponse>,
     seen_seq: f64,
+    restarted: bool,
 }
 
 impl World {
@@ -1137,7 +1161,7 @@ impl World {
         mount_v2(&host, "Main", "tab");
         let client = EmbeddedKernel::new(sync_program(), "tab").unwrap();
         mount_client(&host, &client, &["Log", "Counter"]);
-        Self { host, client, network: Vec::new(), delivered: Vec::new(), seen_seq: 0.0 }
+        Self { host, client, network: Vec::new(), delivered: Vec::new(), seen_seq: 0.0, restarted: false }
     }
 
     /// Post `posted` as the web host does: a refused leg remounts the session from the client's copy and is retried once.
@@ -1193,11 +1217,17 @@ impl World {
         host.set_stateful(true);
         host.kernel().set_frames_boot(2);
         self.host = host;
+        self.restarted = true;
     }
 
     /// Invariant 3: no value of a lower version replaces one of a higher: the host's `seq` only grows, so the client's
     /// never shrinks.
+    /// A restarted host never trusts the remount's copy of a session it never saw (EXEC-DIST-9, owner 2026-12-07), so its
+    /// `seq` starts again from the defaults: the monotonic check holds for the host that kept the session.
     fn check_monotonic(&mut self, seed: u64, step: usize) {
+        if self.restarted {
+            return;
+        }
         let seq = shown(&self.client, "Log")["seq"].as_f64().unwrap_or(0.0);
         assert!(seq >= self.seen_seq, "seed {seed} step {step}: the client's seq went back from {} to {seq}", self.seen_seq);
         self.seen_seq = seq;
@@ -1221,7 +1251,6 @@ impl World {
 }
 
 #[test]
-#[ignore = "G-CROSS-862: after a server restart the host runs the remount's INIT from defaults (`admit_request` trusts a carried copy only for a session it ended), so its `seq` restarts and invariant 3 fails by the host's own regression: the same owner ruling as the remount test (EXEC-DIST-9)"]
 fn random_interleavings_keep_the_four_frame_invariants() {
     for seed in 1..=48u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);

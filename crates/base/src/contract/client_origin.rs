@@ -70,6 +70,8 @@ impl BrowserFields {
 #[derive(Debug, Clone, Default)]
 pub struct ClientOrigin {
     sendable: HashMap<(String, String), Origin>,
+    /// The credentialed steps a client would otherwise reach, with the first route that would have admitted it.
+    credential_refused: HashMap<(String, String), Origin>,
     /// The fields of each trait's frame the browser reads, by trait name.
     pub reads: HashMap<String, BrowserFields>,
     /// The events some effect's pattern prop names.
@@ -88,10 +90,20 @@ impl ClientOrigin {
 
     /// Every `(trait, event, origin)` a client may send, sorted by trait and event.
     pub fn entries(&self) -> Vec<(&str, &str, Origin)> {
-        let mut out: Vec<(&str, &str, Origin)> = self.sendable.iter().map(|((t, e), o)| (t.as_str(), e.as_str(), *o)).collect();
-        out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        out
+        sorted_entries(&self.sendable)
     }
+
+    /// Every credentialed `(trait, event)` a client would reach by `origin` and the kernel refuses (G-CROSS-959),
+    /// sorted by trait and event.
+    pub fn credential_refusals(&self) -> Vec<(&str, &str, Origin)> {
+        sorted_entries(&self.credential_refused)
+    }
+}
+
+fn sorted_entries(map: &HashMap<(String, String), Origin>) -> Vec<(&str, &str, Origin)> {
+    let mut out: Vec<(&str, &str, Origin)> = map.iter().map(|((t, e), o)| (t.as_str(), e.as_str(), *o)).collect();
+    out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    out
 }
 
 /// What the browser-site part of an expression reads of `@entity` and which events it names.
@@ -177,6 +189,30 @@ impl Part {
             }
             _ => {}
         }
+    }
+}
+
+/// Whether `expr` calls an operator with a credential in one of its `credentialSlots`, wherever the call sits.
+fn uses_credential(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::Array(items) => {
+            let credential_call = items
+                .first()
+                .and_then(SExpression::as_str)
+                .and_then(crate::language::registry::try_get_operator)
+                .is_some_and(|op| {
+                    op.credential_slots.iter().any(|slot| {
+                        items.get(slot.operand).is_some()
+                            && slot
+                                .when_key_form
+                                .as_ref()
+                                .is_none_or(|form| items.get(form.operand).and_then(SExpression::as_str) == Some(form.literal.as_str()))
+                    })
+                });
+            credential_call || items.iter().any(uses_credential)
+        }
+        SExpression::Object(fields) => fields.values().any(uses_credential),
+        _ => false,
     }
 }
 
@@ -402,8 +438,25 @@ pub fn client_origin(
     // A client-run trait is the browser's only where a route page places it or a route trait embeds it
     // (EXEC-ENDPOINT-3a); on a boot or stdio page the host runs it, so no client starts its steps.
     let client_traits: HashSet<String> = traits.iter().filter(|d| client_run(d) && routed.contains(&d.name)).map(|d| d.name.clone()).collect();
+    // A step that hands an operator a credential is the program's alone, by every route but a declared input; a lifecycle
+    // event passes the gate anyway, since it dispatches nothing a client chose (G-CROSS-959, EXEC-FIELD-3).
+    let credentialed: HashSet<(String, String)> = traits
+        .iter()
+        .flat_map(|def| {
+            def.state_machine
+                .transitions
+                .iter()
+                .filter(|t| t.guard.iter().chain(t.effects.iter().flatten()).chain(t.ensures.iter().flatten()).any(uses_credential))
+                .map(|t| (def.name.clone(), t.event.clone()))
+        })
+        .collect();
     let mut sendable: HashMap<(String, String), Origin> = HashMap::new();
+    let refused: core::cell::RefCell<HashMap<(String, String), Origin>> = core::cell::RefCell::new(HashMap::new());
     let admit = |sendable: &mut HashMap<(String, String), Origin>, trait_name: &str, event: &str, origin: Origin| -> bool {
+        if !matches!(origin, Origin::Input | Origin::Lifecycle) && credentialed.contains(&(trait_name.to_string(), event.to_string())) {
+            refused.borrow_mut().entry((trait_name.to_string(), event.to_string())).or_insert(origin);
+            return false;
+        }
         match sendable.entry((trait_name.to_string(), event.to_string())) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(origin);
@@ -545,7 +598,8 @@ pub fn client_origin(
         reads.insert(def.name.clone(), fields);
     }
 
-    ClientOrigin { sendable, reads, pattern_events: pattern_events_of(traits) }
+    let credential_refused = refused.into_inner();
+    ClientOrigin { sendable, credential_refused, reads, pattern_events: pattern_events_of(traits) }
 }
 
 #[cfg(test)]
@@ -615,6 +669,56 @@ mod tests {
         let table = client_origin(&refs, &Residence::none(), &HashSet::new(), []);
         assert_eq!(table.origin("Form", "SUBMIT"), None, "on a boot page the host runs it (EXEC-ENDPOINT-3a)");
         assert_eq!(table.origin("Uploader", "UPLOAD"), None, "so its emit is no leg either");
+    }
+
+    fn signing_origin(upload: serde_json::Value, refresh: serde_json::Value, ping: serde_json::Value) -> [Option<Origin>; 3] {
+        let traits = vec![
+            def(serde_json::json!({ "name": "Form", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["emit", "PICKED", {}]] }])) })),
+            def(serde_json::json!({ "name": "Uploader",
+                "listens": [{ "event": "PICKED", "triggers": "UPLOAD", "source": { "kind": "trait", "trait": "Form" } }],
+                "stateMachine": machine(serde_json::json!([
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "Refresh", "action": "REFRESH" }]] },
+                    { "from": "idle", "to": "idle", "event": "REFRESH", "effects": [refresh] },
+                    { "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [upload] }])) })),
+            def(serde_json::json!({ "name": "Api", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "PING", "effects": [ping] }])) })),
+        ];
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
+        let table = client_origin(&refs, &Residence::none(), &routed, [("Api".to_string(), "PING".to_string())]);
+        [table.origin("Uploader", "UPLOAD"), table.origin("Uploader", "REFRESH"), table.origin("Api", "PING")]
+    }
+
+    #[test]
+    fn the_table_names_each_credentialed_step_a_client_would_reach_and_by_which_route() {
+        let traits = vec![
+            def(serde_json::json!({ "name": "Form", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["emit", "PICKED", {}]] }])) })),
+            def(serde_json::json!({ "name": "Uploader",
+                "listens": [{ "event": "PICKED", "triggers": "UPLOAD", "source": { "kind": "trait", "trait": "Form" } }],
+                "stateMachine": machine(serde_json::json!([
+                    { "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [["ed25519/sign", "@config.signingKey", "payload"]] }])) })),
+        ];
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
+        let table = client_origin(&refs, &Residence::none(), &routed, []);
+        assert_eq!(table.credential_refusals(), vec![("Uploader", "UPLOAD", Origin::Leg)]);
+        assert!(table.credential_refusals().iter().all(|(t, _, _)| *t != "Form"), "control: the client's own step is no refusal");
+    }
+
+    #[test]
+    fn a_step_that_hands_an_operator_a_credential_is_no_clients_by_any_route_but_a_declared_input() {
+        let sign = serde_json::json!(["let", [["s", ["ed25519/sign", "@config.signingKey", "payload"]]], ["emit", "SIGNED", { "s": "@s" }]]);
+        assert_eq!(signing_origin(sign.clone(), sign.clone(), sign), [None, None, Some(Origin::Input)], "neither a leg nor a control reaches it; a declared input still does");
+        let keyed_hmac = serde_json::json!(["hmac/sha", "sha256", "credential", "@config.hookSecret", "body"]);
+        assert_eq!(signing_origin(keyed_hmac.clone(), keyed_hmac, serde_json::json!(null)), [None, None, Some(Origin::Input)], "an hmac keyed by a credential");
+        let plain_hmac = serde_json::json!(["hmac/sha", "sha256", "text", "k", "body"]);
+        assert_eq!(
+            signing_origin(plain_hmac.clone(), plain_hmac, serde_json::json!(null)),
+            [Some(Origin::Leg), Some(Origin::Control), Some(Origin::Input)],
+            "control: an hmac over a plain key carries no credential"
+        );
     }
 
     #[test]
