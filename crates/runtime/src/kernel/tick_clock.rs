@@ -84,6 +84,8 @@ struct Entry {
 /// Every declared tick of a schema plus the phase bookkeeping of its interval.
 pub struct TickClock {
     entries: Vec<Entry>,
+    /// The deadline ticks (EXEC-TICK-9) its host drives too: the kernel's armed rows say when each is due, never this clock.
+    deadlines: BTreeSet<(String, String)>,
     paused: bool,
     /// Traits the host reports off screen; a trait it never reported counts as on screen.
     off_screen: BTreeSet<String>,
@@ -115,11 +117,15 @@ impl TickClock {
     fn from_orbital_iter<'a>(orbitals: impl Iterator<Item = &'a Orbital>, browser: bool) -> Self {
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         let mut entries = Vec::new();
+        let mut deadlines = BTreeSet::new();
         for orbital in orbitals {
             for reference in &orbital.traits {
                 let TraitReference::Inline(def) = reference else {
                     continue;
                 };
+                for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline() && (!browser || def.browser_fires(tick))) {
+                    deadlines.insert((def.name.clone(), tick.name.clone()));
+                }
                 for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline() && (!browser || def.browser_fires(tick))) {
                     if !seen.insert((def.name.clone(), tick.name.clone())) {
                         continue;
@@ -153,6 +159,7 @@ impl TickClock {
         }
         Self {
             entries,
+            deadlines,
             paused: false,
             off_screen: BTreeSet::new(),
         }
@@ -160,6 +167,7 @@ impl TickClock {
 
     /// Take the ticks of a program loaded after this clock was built (a lazy page), each `(trait, tick)` once.
     pub fn extend(&mut self, loaded: TickClock) {
+        self.deadlines.extend(loaded.deadlines);
         for entry in loaded.entries {
             if !self.entries.iter().any(|e| e.trait_name == entry.trait_name && e.tick_name == entry.tick_name) {
                 self.entries.push(entry);
@@ -186,12 +194,13 @@ impl TickClock {
             .map(|e| e.orbital.as_str())
     }
 
+    /// Every tick its host must drive: the interval ticks this clock schedules and the deadline ticks the kernel arms.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.deadlines.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.deadlines.is_empty()
     }
 
     pub fn is_paused(&self) -> bool {

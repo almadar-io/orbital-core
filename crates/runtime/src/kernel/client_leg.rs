@@ -1124,6 +1124,7 @@ impl RuntimeKernel {
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;
+        self.rearm_deadlines(outcomes.iter().map(|(t, r)| (t.as_str(), r)), false);
         let mut frames_applied = frames_applied;
         frames_applied.host_left = host_left;
         Ok((outcomes, frames_applied))
@@ -1178,6 +1179,7 @@ impl RuntimeKernel {
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;
+        self.rearm_deadlines(outcomes.iter().map(|(t, r)| (t.as_str(), r)), false);
         Ok(outcomes)
     }
 

@@ -11,7 +11,7 @@ impl RuntimeKernel {
                 Ok(Flow::More) => {}
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&run, None);
-                    self.rearm_deadlines(&run.outcomes, run.program);
+                    self.rearm_deadlines(run.outcomes.iter().map(|(t, r)| (t.as_str(), r)), run.program);
                     return Ok(std::mem::take(&mut run.outcomes));
                 }
                 Err(fault) => {
@@ -236,7 +236,7 @@ impl RuntimeKernel {
                 Ok(Flow::More) => {}
                 Ok(Flow::Done) => {
                     self.observe_dispatch(&c.run, None);
-                    self.rearm_deadlines(&c.run.outcomes, c.run.program);
+                    self.rearm_deadlines(c.run.outcomes.iter().map(|(t, r)| (t.as_str(), r)), c.run.program);
                     self.shared_reads.offer_reply(&c.run.outcomes);
                     return Ok(Progress::Done(std::mem::take(&mut c.run.outcomes)));
                 }

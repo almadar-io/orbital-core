@@ -3,7 +3,6 @@
 //! A bounded state's tick (`afterEntryMs`, EXEC-TICK-8) is due at its row's entry plus the bound.
 
 use super::*;
-use super::resumable::DispatchOutcomes;
 use orbital_core_base::sync::Mutex;
 use std::collections::BTreeMap;
 
@@ -29,7 +28,7 @@ impl Deadlines {
 
 impl RuntimeKernel {
     /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait.
-    pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes, program: bool) {
+    pub(super) fn rearm_deadlines<'a>(&self, outcomes: impl IntoIterator<Item = (&'a str, &'a ProcessEventResult)>, program: bool) {
         let defs = self.registry.trait_definitions.read();
         let session = if program { None } else { self.thread_session() };
         let mut touched: Vec<(Arc<TraitDefinition>, ArmedRow)> = Vec::new();

@@ -315,3 +315,96 @@ fn a_client_traits_background_deadline_fires_in_the_browser() {
 fn control_a_server_traits_background_deadline_never_fires_in_the_browser() {
     assert!(fired(&deadline("server"), 0).is_empty());
 }
+
+// EXEC-TICK-9 on a browser: a page whose only tick is a deadline tick (std-delay) still has a tick its host must drive.
+fn deadline_only() -> EmbeddedKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }, { "name": "n", "type": "number", "default": 0 }
+            ] },
+            "traits": [{
+                "name": "W", "linkedEntity": "E", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                    "transitions": [{ "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 0, "ms"]]] }]
+                },
+                "ticks": [{ "name": "due", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.n", 1]] }]
+            }]
+        }]
+    }))
+    .unwrap();
+    EmbeddedKernel::new(schema, "c").unwrap()
+}
+
+#[test]
+fn a_client_whose_only_tick_is_a_deadline_tick_has_a_tick_for_its_host_to_drive() {
+    assert_eq!(deadline_only().tick_count(), 1);
+}
+
+#[test]
+fn control_a_client_with_no_tick_has_none_to_drive() {
+    assert_eq!(paged().tick_count(), 0);
+}
+
+#[test]
+fn an_armed_deadline_fires_on_the_clients_next_frame() {
+    let k = deadline_only();
+    assert_eq!(fired(&k, 0), Vec::<String>::new(), "control: nothing armed, nothing fires");
+    k.dispatch("W", None, "ARM", orbital_core_base::value::Value::Null).unwrap();
+    assert_eq!(fired(&k, 16), ["W"]);
+}
+
+// A client delay armed by a server trait's emit (std-db-board's DBB_WAIT → DbbDelay.START): the fold arms its deadline.
+fn server_armed() -> EmbeddedKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }, { "name": "n", "type": "number", "default": 0 }
+            ] },
+            "traits": [
+                { "name": "S", "linkedEntity": "E", "dispatch": "server",
+                  "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [{ "from": "on", "to": "on", "event": "INIT" }] } },
+                { "name": "W", "linkedEntity": "E", "dispatch": "client",
+                  "listens": [{ "event": "WAIT", "triggers": "ARM", "source": { "kind": "trait", "trait": "S" } }],
+                  "stateMachine": {
+                      "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                      "transitions": [{ "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 0, "ms"]]] }]
+                  },
+                  "ticks": [{ "name": "due", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.n", 1]] }] }
+            ]
+        }]
+    }))
+    .unwrap();
+    EmbeddedKernel::new(schema, "c").unwrap()
+}
+
+fn wait_from_server() -> orbital_core_runtime::effects::response::EventResponse {
+    from_json_value(&json!({
+        "success": true, "transitioned": true, "states": {},
+        "emittedEvents": [{ "event": "WAIT", "source": { "orbital": "Main", "trait": "S" } }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_deadline_armed_by_a_folded_server_emit_fires_on_the_next_frame() {
+    let k = server_armed();
+    k.apply_server_response(&wait_from_server(), &Default::default()).unwrap();
+    assert_eq!(k.get_state("W", None), "armed", "control: the fold stepped the listener");
+    assert_eq!(fired(&k, 16), ["W"]);
+}
+
+#[test]
+fn a_deadline_armed_by_a_pushed_emit_fires_on_the_next_frame() {
+    let k = server_armed();
+    let emitted: orbital_core_base::bus_event::EmittedEvent =
+        from_json_value(&json!({ "event": "WAIT", "source": { "orbital": "Main", "trait": "S" } })).unwrap();
+    k.apply_peer_emit(emitted).unwrap();
+    assert_eq!(k.get_state("W", None), "armed", "control: the push stepped the listener");
+    assert_eq!(fired(&k, 16), ["W"]);
+}

@@ -431,6 +431,7 @@ impl RuntimeKernel {
 
         let outcome =
             self.process_tick_in_turn(Some(lane.turn()), trait_name, Some(&eid), tick_name)?;
+        self.rearm_deadlines([(trait_name, &outcome)], false);
         let (tick_own, _) = self.drain_server_leg_collector();
         // The tick's own delegated effects, by where their data lives: browser-stored data
         // leaves as one `runTick` leg; server-owned work in a browser-run tick is an
@@ -562,6 +563,7 @@ impl RuntimeKernel {
                 &mut DispatchMemory::default(),
                 &mut outcomes,
             )?;
+            self.rearm_deadlines(outcomes.iter().map(|(t, r)| (t.as_str(), r)), false);
             let response = self.response_for(&outcomes, trait_name, emitted);
             let dispatch = self.finish_client_dispatch(LegSeed {
                 trait_name,
