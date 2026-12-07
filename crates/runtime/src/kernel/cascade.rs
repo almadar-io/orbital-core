@@ -6,7 +6,12 @@ impl RuntimeKernel {
 
     /// The re-renders a step's composition calls for: each capture child of `trait_name` that the fired
     /// arm's effects compose, to be re-fired under the step's payload, on either role.
-    pub(super) fn first_repaints(&self, trait_name: &str, result: &ProcessEventResult) -> Vec<CascadeItem> {
+    pub(super) fn first_repaints(
+        &self,
+        trait_name: &str,
+        result: &ProcessEventResult,
+        visited: Arc<orbital_core_base::sync::Mutex<HashSet<String>>>,
+    ) -> Vec<CascadeItem> {
         let Some(children) = self.program().capture_children.get(trait_name).cloned() else {
             return Vec::new();
         };
@@ -20,7 +25,6 @@ impl RuntimeKernel {
             Value::Null => Value::object(ValueMap::default()),
             other => other.clone(),
         };
-        let visited = Arc::new(orbital_core_base::sync::Mutex::new(HashSet::new()));
         children
             .into_iter()
             .filter(|child| composed.contains(child))
@@ -35,6 +39,14 @@ impl RuntimeKernel {
                 )
             })
             .collect()
+    }
+
+    /// Put the repaints among `items` on the dispatch's one repaint set (G-CROSS-662).
+    pub(super) fn share_repaints(memory: &crate::dispatch_memory::DispatchMemory, items: &mut [CascadeItem]) {
+        let set = memory.repaint_set();
+        for job in items.iter_mut().filter_map(|item| item.repaint.as_mut()) {
+            job.visited = Arc::clone(&set);
+        }
     }
 
     pub(super) fn repaint_item(child: String, job: RepaintJob) -> CascadeItem {
@@ -336,7 +348,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         if let Some(result) = result.filter(|r| r.executed) {
-            let mut repaints = self.first_repaints(trait_name, result);
+            let mut repaints = self.first_repaints(trait_name, result, Arc::default());
             repaints.append(&mut own);
             own = repaints;
         }

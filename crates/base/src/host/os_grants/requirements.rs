@@ -760,6 +760,9 @@ pub fn os_possible_uses(op: OsOp, args: &[SExpression]) -> Vec<OsRequirement> {
                 OsRequirement::Gpu { kind: GpuKind::Render },
                 OsRequirement::Gpu { kind: GpuKind::Readback },
             ],
+            OsGrantNeed::Mem { access: MemKind::Create, capacity: Some(at), .. } if !matches!(args.get(*at), Some(SExpression::Number(_))) => {
+                vec![OsRequirement::Mem { kind: MemKind::Create, capacity: None }]
+            }
             _ => Vec::new(),
         })
         .collect()

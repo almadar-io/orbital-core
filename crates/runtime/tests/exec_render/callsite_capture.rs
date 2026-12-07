@@ -391,3 +391,91 @@ fn control_a_grandchild_never_composed_yet_takes_the_ancestors_payload() {
     let ping = send(&server, "Host", "PING", json!({ "label": "Host" }));
     assert_eq!(pattern(&ping, "Leaf").unwrap()["label"], json!("Host"));
 }
+
+fn child_frames(response: &EventResponse) -> usize {
+    response
+        .client_effects_by_trait
+        .as_ref()
+        .map_or(0, |frames| frames.iter().filter(|f| f.trait_name == "Child").count())
+}
+
+fn recomposing_host(steps: usize) -> EmbeddedServer {
+    let first_effects = if steps > 1 {
+        json!([render_stack(json!(["@trait.Child"])), ["emit", "AGAIN", {}]])
+    } else {
+        json!([render_stack(json!(["@trait.Child"]))])
+    };
+    let host = trait_of(
+        "Host",
+        json!(null),
+        json!([{ "name": "loading", "isInitial": true }, { "name": "viewing" }]),
+        json!([
+            { "from": "loading", "to": "viewing", "event": "LOADED", "effects": first_effects },
+            { "from": "viewing", "to": "viewing", "event": "AGAIN", "effects": [render_stack(json!(["@trait.Child"]))] }
+        ]),
+    );
+    let child = trait_of(
+        "Child",
+        json!({ "content": { "type": "string", "default": "@callsitePayload.error" } }),
+        idle(),
+        json!([{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": "@config.content" }]] }]),
+    );
+    app(vec![host, child])
+}
+
+// G-CROSS-662: one visited set per dispatch.
+#[test]
+fn a_child_every_step_of_one_dispatch_composes_is_repainted_once_for_the_dispatch() {
+    let response = send(&recomposing_host(2), "Host", "LOADED", json!({ "error": "Boom" }));
+    assert_eq!(child_frames(&response), 1);
+}
+
+#[test]
+fn control_a_dispatch_with_one_composing_step_repaints_the_child_once() {
+    let response = send(&recomposing_host(1), "Host", "LOADED", json!({ "error": "Boom" }));
+    assert_eq!(child_frames(&response), 1);
+}
+
+fn send_in_session(server: &EmbeddedServer, client: &str, target: &str, event: &str, payload: Json) -> EventResponse {
+    let request = EventRequest {
+        event: event.to_string(),
+        target_trait: Some(target.to_string()),
+        client_id: Some(client.to_string()),
+        payload: Some(from_json_value(&payload).unwrap()),
+        ..Default::default()
+    };
+    match server.start("Main", request).unwrap() {
+        ServerProgress::Done(response) => response,
+        ServerProgress::Await { .. } => panic!("the dispatch asked the host for something"),
+        ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+    }
+}
+
+fn mounted_synthetic(sessions: &[&str]) -> EmbeddedServer {
+    let server = synthetic();
+    for client in sessions {
+        let request = EventRequest { client_id: Some((*client).to_string()), mount: Some(Vec::new()), ..Default::default() };
+        server.start("Main", request).expect("an empty mount sets the session up");
+    }
+    server
+}
+
+// G-ORBITAL-CORE-247: the payload a composer last passed a child is kept per session.
+#[test]
+fn two_sessions_that_compose_one_child_each_keep_their_own_composed_payload() {
+    let server = mounted_synthetic(&["tab-a", "tab-b"]);
+    send_in_session(&server, "tab-a", "Host", "LOADED", json!({ "error": "From A" }));
+    send_in_session(&server, "tab-b", "Host", "LOADED", json!({ "error": "From B" }));
+    let own_a = send_in_session(&server, "tab-a", "Child", "INIT", json!({}));
+    let own_b = send_in_session(&server, "tab-b", "Child", "INIT", json!({}));
+    assert_eq!(pattern(&own_a, "Child").unwrap()["label"], json!("From A"));
+    assert_eq!(pattern(&own_b, "Child").unwrap()["label"], json!("From B"));
+}
+
+#[test]
+fn control_a_session_that_composed_nothing_does_not_take_another_sessions_composed_payload() {
+    let server = mounted_synthetic(&["tab-a", "tab-b"]);
+    send_in_session(&server, "tab-a", "Host", "LOADED", json!({ "error": "From A" }));
+    let own_b = send_in_session(&server, "tab-b", "Child", "INIT", json!({}));
+    assert!(pattern(&own_b, "Child").unwrap().get("label").is_none(), "{:?}", pattern(&own_b, "Child"));
+}

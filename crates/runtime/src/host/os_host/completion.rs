@@ -779,6 +779,7 @@ impl DispatchScope {
         let booked = match request {
             IoRequest::Os { op, key: Some(key), .. } if op.defers_completion() || op.is_stream() => Some((key, op.is_stream())),
             IoRequest::Os { .. } => None,
+            IoRequest::CallService { key: Some(key), site: Some(site), .. } => Some((key, site.emit.on_message.is_some())),
             _ => request.completes_later().map(|(key, _, stream)| (key, stream)),
         };
         let Some((key, stream)) = booked else {
@@ -1053,7 +1054,7 @@ impl KernelCompletionSink {
             lineage: lineage.clone(),
             store_frame: None,
             context: Arc::new(match self.kernel.upgrade() {
-                Some(kernel) => crate::kernel::viewer_dispatch::RunContext::at_boundary(session),
+                Some(_) => crate::kernel::viewer_dispatch::RunContext::at_boundary(session),
                 None => crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false),
             }.in_lineage(lineage.clone())),
             receiver: None,
@@ -2772,6 +2773,20 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the completion was never parked");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    fn keyed_call(key: Option<&str>) -> IoRequest {
+        IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: key.map(str::to_string), caller: None, site: Some(site(Some("OK"), None)) }
+    }
+
+    #[test]
+    fn a_keyed_call_answered_deferred_is_booked_so_its_completion_has_a_receiver() {
+        let (sink, _kernel, _ran) = lone_sink();
+        let scope = sink.begin_dispatch();
+        assert!(matches!(scope.answer(&deferred, &keyed_call(Some("c1"))), IoAnswer::ServiceDeferred));
+        assert!(sink.requesters.lock().contains_key("c1"), "the deferred keyed call is booked (G-ORBITAL-CORE-307)");
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::Service(Ok(Value::Null)), &keyed_call(Some("c2")));
+        assert!(!sink.requesters.lock().contains_key("c2"), "control: a keyed call answered in place is not left booked");
     }
 
     #[test]

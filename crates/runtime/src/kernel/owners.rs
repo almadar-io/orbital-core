@@ -4595,12 +4595,16 @@ mod store_ask_frame_tests {
         let served = deferring(tick_store_program());
         let pool = Arc::clone(served.kernel.owner_pool());
         held_mailbox(&pool, &ProcessId::Program);
+        held_mailbox(&pool, &ProcessId::Session("ana".into()));
         let site = crate::resumable::CallSite { orbital: None, trait_name: "Beat".into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.into(), emit: Default::default() };
         for session in [Some("ana"), None] {
             let key = crate::resumable::host_call_key(session, "Beat", "", "k");
+            let call = crate::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.clone()), caller: None, site: Some(site.clone()) };
+            let _ = served.sink.begin_dispatch().answer(&|_: &crate::resumable::IoRequest| crate::resumable::IoAnswer::ServiceDeferred, &call);
             served.sink.complete(&site, &key, Ok(Value::Null));
         }
-        let sent = queued_contexts(&pool, &ProcessId::Program);
+        let mut sent = queued_contexts(&pool, &ProcessId::Session("ana".into()));
+        sent.extend(queued_contexts(&pool, &ProcessId::Program));
         assert_eq!(sent.len(), 2);
         for (context, session) in sent.iter().zip([Some("ana"), None]) {
             let (named, asker, now, locale) = named_by(context);
@@ -4608,6 +4612,7 @@ mod store_ask_frame_tests {
             assert_eq!(now, 0.0, "{session:?}: a boundary names no instant");
         }
         empty_mailbox(&pool, &ProcessId::Program);
+        empty_mailbox(&pool, &ProcessId::Session("ana".into()));
     }
 }
 

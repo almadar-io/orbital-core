@@ -2878,3 +2878,76 @@ fn control_a_program_session_dispatch_to_a_page_trait_is_not_a_program_step() {
     kernel.program_turn().dispatch("Viewer", None, "TRY", Value::Null).unwrap();
     assert!(cache.find("Invite", "i-viewer").unwrap().is_none(), "a route trait's create still needs a program-session step");
 }
+
+/// G-CROSS-408: a launchpad `Tab` (`[client]`) emits `OPENED` inside a `when`; `Catalog` (`[client]`) routes it.
+fn client_emit_inside_when_schema(condition: serde_json::Value, top_level: bool) -> OrbitalSchema {
+    let emit = serde_json::json!(["emit", "OPENED", {}]);
+    let effects = if top_level {
+        serde_json::json!([emit])
+    } else {
+        serde_json::json!([["when", condition, emit]])
+    };
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                {
+                    "name": "Tab",
+                    "dispatch": "client",
+                    "emits": [{ "event": "OPENED", "scope": "external" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT" },
+                            { "from": "idle", "to": "idle", "event": "TAB_OPEN", "effects": effects }
+                        ]
+                    }
+                },
+                {
+                    "name": "Catalog",
+                    "dispatch": "client",
+                    "listens": [{ "event": "OPENED", "triggers": "CATALOG_LOAD", "source": { "kind": "trait", "trait": "Tab" } }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "loading" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT" },
+                            { "from": "idle", "to": "loading", "event": "CATALOG_LOAD" }
+                        ]
+                    }
+                }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+fn catalog_state_after_tab_open(schema: OrbitalSchema) -> String {
+    let (kernel, _collector) = client_kernel_with(schema);
+    kernel.program_turn().dispatch("Tab", None, "INIT", Value::Null).unwrap();
+    kernel.program_turn().dispatch("Catalog", None, "INIT", Value::Null).unwrap();
+    kernel
+        .program_turn()
+        .dispatch_with_server_leg("App", "Tab", None, "TAB_OPEN", Value::Null, Some("tab-1"))
+        .unwrap();
+    kernel.program_turn().get_state("Catalog", None).unwrap().current_state
+}
+
+#[test]
+fn a_client_only_emit_inside_a_true_when_reaches_the_routed_sibling() {
+    let state = catalog_state_after_tab_open(client_emit_inside_when_schema(serde_json::json!(["=", 1, 1]), false));
+    assert_eq!(state, "loading");
+}
+
+#[test]
+fn control_a_client_only_emit_inside_a_false_when_is_not_delivered() {
+    let state = catalog_state_after_tab_open(client_emit_inside_when_schema(serde_json::json!(["=", 1, 2]), false));
+    assert_eq!(state, "idle");
+}
+
+#[test]
+fn control_a_client_only_top_level_emit_reaches_the_routed_sibling() {
+    let state = catalog_state_after_tab_open(client_emit_inside_when_schema(serde_json::json!(true), true));
+    assert_eq!(state, "loading");
+}

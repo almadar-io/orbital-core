@@ -10,6 +10,7 @@ use std::prelude::v1::*;
 
 use super::rat::Rat;
 use orbital_core_base::schema::sexpr::{SExpression, SequentialBindings};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a variable holds: its declared kind, and whether it can be absent (null).
@@ -244,6 +245,8 @@ pub struct Translator<'a> {
     vars: &'a Vars,
     evaluated: &'a [SExpression],
     pub opaque: BTreeMap<String, SExpression>,
+    /// Numeric subterms outside the fragment, each read as one unknown number by its variable.
+    pub terms: RefCell<BTreeMap<String, SExpression>>,
 }
 
 fn canonical(expr: &SExpression) -> String {
@@ -268,6 +271,35 @@ fn repeats(expr: &SExpression) -> bool {
     }
 }
 
+/// Whether `expr` is a closed call of declared operators that draws no entropy, so one text is one value within a
+/// dispatch. A head the table does not declare (`proof/unresolved`) is not known to be.
+fn deterministic(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::Array(items) => match items.split_first() {
+            Some((SExpression::String(op), args)) => match op.as_str() {
+                "fn" => args.iter().skip(1).all(deterministic),
+                "let" => match args.split_first() {
+                    Some((bindings, body)) => {
+                        bindings.as_array().is_some_and(|pairs| {
+                            pairs
+                                .iter()
+                                .all(|pair| pair.as_array().is_some_and(|p| p.iter().skip(1).all(deterministic)))
+                        }) && body.iter().all(deterministic)
+                    }
+                    None => false,
+                },
+                head => {
+                    orbital_core_base::language::registry::try_get_operator(head).is_some_and(|declared| !declared.draws_entropy)
+                        && args.iter().all(deterministic)
+                }
+            },
+            _ => false,
+        },
+        SExpression::Object(map) => map.values().all(deterministic),
+        _ => true,
+    }
+}
+
 fn is_binding(expr: &SExpression) -> Option<&str> {
     match expr {
         SExpression::String(s) if s.starts_with('@') => Some(s),
@@ -281,6 +313,7 @@ impl<'a> Translator<'a> {
             vars,
             evaluated: &[],
             opaque: BTreeMap::new(),
+            terms: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -525,6 +558,13 @@ impl<'a> Translator<'a> {
     }
 
     fn num_term(&self, expr: &SExpression) -> Option<NumTerm> {
+        self.num_term_in(expr, true)
+    }
+
+    /// `opaque`: a call outside the fragment may stand as one named unknown number. An equality operand does not (it
+    /// compares values of any kind, null included); an operand of arithmetic or ordering always does (those raise
+    /// unless every operand is a number).
+    fn num_term_in(&self, expr: &SExpression, opaque: bool) -> Option<NumTerm> {
         match expr {
             SExpression::Number(n) => Some(NumTerm::constant(Rat::from_f64(*n)?)),
             SExpression::Null => Some(NumTerm {
@@ -555,11 +595,11 @@ impl<'a> Translator<'a> {
                     return Some(NumTerm::variable("@now"));
                 }
                 if !matches!(op.as_str(), "+" | "-" | "*" | "/") {
-                    return None;
+                    return if opaque { self.opaque_term(expr) } else { None };
                 }
                 let parts = args
                     .iter()
-                    .map(|a| self.num_term(a))
+                    .map(|a| self.num_term_in(a, true))
                     .collect::<Option<Vec<_>>>()?;
                 let lin = match op.as_str() {
                     "+" => parts
@@ -604,6 +644,20 @@ impl<'a> Translator<'a> {
         }
     }
 
+    fn opaque_term(&self, expr: &SExpression) -> Option<NumTerm> {
+        if !deterministic(expr) {
+            return None;
+        }
+        let name = format!("@term:{}", orbital_core_base::schema::format_sexpr(expr));
+        self.terms.borrow_mut().insert(name.clone(), expr.clone());
+        Some(NumTerm {
+            lin: Lin::var(&name),
+            bare: None,
+            reads: BTreeSet::from([name]),
+            null_literal: false,
+        })
+    }
+
     /// Every variable the operand reads is present (and it holds no null literal): arithmetic and ordering raise
     /// otherwise. Equality passes `bare_may_be_null`, since a bare operand is compared as it is, null included.
     fn present(&self, term: &NumTerm, bare_may_be_null: bool) -> Option<Formula> {
@@ -643,7 +697,7 @@ impl<'a> Translator<'a> {
                 SExpression::Bool(_) | SExpression::Number(_) | SExpression::String(_) => {
                     (always, Formula::Const(false))
                 }
-                _ => match self.num_term(other) {
+                _ => match self.num_term_in(other, false) {
                     Some(t) => (self.present(&t, false)?, Formula::Const(false)),
                     None => (always, self.opaque(whole)),
                 },
@@ -661,7 +715,7 @@ impl<'a> Translator<'a> {
                 Formula::and(vec![nx.negate()?, ny.negate()?, value]),
             ]))
         };
-        if let (Some(x), Some(y)) = (self.num_term(a), self.num_term(b)) {
+        if let (Some(x), Some(y)) = (self.num_term_in(a, false), self.num_term_in(b, false)) {
             let (nx, ny) = null_pair(self, x.bare.as_deref(), y.bare.as_deref())?;
             let defined = Formula::and(vec![self.present(&x, true)?, self.present(&y, true)?]);
             let value = Formula::atom(Atom::Lin(x.lin.sub(&y.lin)?, Rel::Eq));

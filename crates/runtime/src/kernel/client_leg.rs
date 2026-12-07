@@ -24,6 +24,15 @@ pub(crate) struct ClientDispatchBegun {
 }
 
 impl RuntimeKernel {
+    /// Why a row of `response`'s data does not fit its entity's declaration, when one does not: the one intake check a
+    /// client applies to a served response and a guest applies to its own step's answer (G-ORBITAL-CORE-134).
+    pub(crate) fn response_rows_misfit(&self, response: &EventResponse) -> Option<String> {
+        response.data.iter().flatten().find_map(|(entity_type, rows)| {
+            let keyed: Vec<std::borrow::Cow<'_, Value>> = rows.iter().map(keyed_row).collect();
+            self.rows_misfit(entity_type, keyed.iter().map(|row| row.as_ref()))
+        })
+    }
+
 
     /// The legs posted, since the process started, only because the host owns the state of the trait they reach: the
     /// browser's own run predicted they needed no server (G-CROSS-862, G-CROSS-851).
@@ -1416,15 +1425,7 @@ impl crate::kernel::Turn<'_> {
         already_delivered: &HashSet<(String, String)>,
         flight: FoldFlight,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
-        let misfit = response
-            .data
-            .iter()
-            .flatten()
-            .find_map(|(entity_type, rows)| {
-                let keyed: Vec<std::borrow::Cow<'_, Value>> = rows.iter().map(keyed_row).collect();
-                self.rows_misfit(entity_type, keyed.iter().map(|row| row.as_ref()))
-            });
-        if let Some(misfit) = misfit {
+        if let Some(misfit) = self.response_rows_misfit(response) {
             return Err(KernelError::InvalidResponse(misfit));
         }
         if let Some(data) = &response.data {
@@ -2047,5 +2048,60 @@ fn wire_row_id(row: &Value) -> String {
     {
         Some("singleton") | None => RUNTIME_SINGLETON.to_string(),
         Some(id) => id.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod intake_twin_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    fn kernel(environment: RuntimeEnvironment) -> Arc<RuntimeKernel> {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Ticket", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "traits": [{ "name": "Board", "linkedEntity": "Ticket",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(
+            environment,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            crate::config::KernelConfig { environment, ..Default::default() },
+        );
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn answering(n: Value) -> EventResponse {
+        let mut response = EventResponse::from_process_results(&[], "Board", "INIT");
+        let mut row = ValueMap::default();
+        row.insert("id".into(), Value::string("t1"));
+        row.insert("n".into(), n);
+        response.data = Some(HashMap::from([("Ticket".to_string(), vec![Value::object(row)])]));
+        response
+    }
+
+    #[test]
+    fn a_row_the_declaration_refuses_is_a_misfit_for_the_client_fold_and_for_the_guest_alike() {
+        let kernel = kernel(RuntimeEnvironment::Client);
+        let refused = answering(Value::string("not a number"));
+        assert!(kernel.response_rows_misfit(&refused).is_some());
+        let folded = kernel.program_turn().apply_server_response(&refused, &HashSet::new());
+        assert!(matches!(folded, Err(KernelError::InvalidResponse(_))), "{folded:?}");
+    }
+
+    #[test]
+    fn control_a_row_the_declaration_admits_is_no_misfit() {
+        let kernel = kernel(RuntimeEnvironment::Client);
+        let admitted = answering(Value::Number(3.0));
+        assert!(kernel.response_rows_misfit(&admitted).is_none());
+        assert!(kernel.program_turn().apply_server_response(&admitted, &HashSet::new()).is_ok());
     }
 }

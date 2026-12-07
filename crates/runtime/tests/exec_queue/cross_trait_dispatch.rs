@@ -401,6 +401,7 @@ fn a_completion_arriving_mid_dispatch_waits_in_the_mailbox_and_reads_what_the_di
     let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     let first = parked_between_transition_and_listener(&kernel, "a");
+    booked(&sink, "k1", &counter_site());
     let completion = std::thread::spawn({
         let sink = sink.clone();
         move || sink.complete(&counter_site(), "k1", Ok(Value::Null))
@@ -410,6 +411,14 @@ fn a_completion_arriving_mid_dispatch_waits_in_the_mailbox_and_reads_what_the_di
     assert_eq!(finish(&kernel, &store, first, IoAnswer::Service(Ok(Value::Null))), vec![serde_json::json!(1.0)]);
     assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)], "the completion did not read what the dispatch wrote");
     completion.join().unwrap();
+}
+
+/// Book `key` as the host does when it answers a keyed call deferred: a completion exists only for a booked ask (G-ORBITAL-CORE-307).
+fn booked(sink: &orbital_core_runtime::os_host::completion::KernelCompletionSink, key: &str, site: &orbital_core_runtime::resumable::CallSite) {
+    use orbital_core_runtime::resumable::{IoAnswer, IoRequest};
+    let scope = sink.begin_dispatch();
+    let request = IoRequest::CallService { service: "gate".into(), method: "wait".into(), args: Value::Null, key: Some(key.to_string()), caller: None, site: Some(site.clone()) };
+    assert!(matches!(scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &request), IoAnswer::ServiceDeferred));
 }
 
 type Seen = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
@@ -622,6 +631,7 @@ fn a_keyed_asks_completion_runs_as_its_own_dispatch_after_the_asking_dispatch_co
         orbital_core_runtime::resumable::program_call_key(&host_key),
         "k1"
     );
+    booked(&sink, &host_key, &counter_site());
     let completion = std::thread::spawn({
         let sink = sink.clone();
         move || sink.complete(&counter_site(), &host_key, Ok(Value::Null))
@@ -1217,6 +1227,7 @@ fn a_sink_parking_completions_holds_each_for_a_lolo_kernel_and_runs_nothing() {
     let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
+    booked(&sink, "k9", &bump_site());
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
     let parked = parked_n(&sink, 1);
     assert!(seen.lock().unwrap().is_empty(), "a parked completion is told as done");
@@ -1232,6 +1243,7 @@ fn control_a_sink_not_parking_runs_the_completion_natively() {
     let gate = Gate::new();
     let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
+    booked(&sink, "k9", &bump_site());
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
     assert_eq!(told(&seen, 1), vec![serde_json::json!(1.0)]);
     assert!(sink.take_parked().is_empty());
@@ -1244,6 +1256,7 @@ fn a_parked_completion_finished_by_its_runner_is_told_as_a_dispatched_one() {
     let (kernel, store) = held_kernel();
     let (sink, seen) = completion_sink(&kernel, &store, &gate);
     sink.park_completions();
+    booked(&sink, "k9", &bump_site());
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
     let parked = parked_n(&sink, 1).remove(0);
     let outcomes = kernel.program_turn().dispatch("Counter", None, &parked.event, parked.payload.clone()).unwrap();

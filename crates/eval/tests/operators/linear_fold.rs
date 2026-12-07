@@ -89,3 +89,30 @@ fn a_queue_threaded_through_a_fold_grows_in_linear_bytes() {
     assert!(large < small * 8, "4x the steps cost {large} bytes against {small}: the queue is copied each step");
 }
 
+
+fn branching_step() -> Json {
+    json!(["if", ["=", ["math/mod", "@i", 2], 0],
+        { "q": ["array/concat", "@acc.q", ["list", "@i"]], "head": "@acc.head", "seen": "@acc.seen" },
+        { "q": ["array/concat", "@acc.q", ["list", ["-", 0, "@i"]]], "head": "@acc.head", "seen": "@acc.seen" }])
+}
+
+fn branching_bytes_for(n: i64) -> usize {
+    let expr = from_json_value(&queue_fold(n, branching_step())).unwrap();
+    let ctx = BindingContextBuilder::new().build();
+    let before = alloc_meter::thread_counts();
+    Evaluator::new().evaluate(&expr, &ctx).unwrap();
+    alloc_meter::thread_counts().since(before).bytes
+}
+
+#[test]
+fn a_field_read_once_in_each_branch_of_an_if_is_moved_on_either_path() {
+    branching_bytes_for(10);
+    let (small, large) = (branching_bytes_for(500), branching_bytes_for(2000));
+    assert!(large < small * 8, "4x the steps cost {large} bytes against {small}: the queue is copied in a branch");
+}
+
+#[test]
+fn control_a_fold_with_a_branch_in_each_step_answers_what_a_copying_fold_does() {
+    let got = eval(queue_fold(6, branching_step()));
+    assert_eq!(ints(&got["q"]), vec![0, -1, 2, -3, 4, -5]);
+}

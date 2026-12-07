@@ -807,3 +807,41 @@ fn a_relation_field_and_a_string_field_under_one_name_agree() {
     let number = declared_field(serde_json::json!({ "name": "authorId", "type": "number" }));
     assert!(super::field_declarations_disagree(&relation, &number).is_some(), "control: a relation is not a number");
 }
+
+#[test]
+fn a_string_reaches_a_literal_union_only_through_a_cast() {
+    use super::{assignable, castable};
+    let union = Enum {
+        name: "\"refused\" | \"io\"".into(),
+    };
+    assert!(!assignable(&String, &union));
+    assert!(castable(&String, &union));
+}
+
+#[test]
+fn control_a_literal_union_and_a_named_enum_still_take_their_sources() {
+    use super::{assignable, sub};
+    let union = Enum {
+        name: "\"refused\" | \"io\"".into(),
+    };
+    let subset = Enum {
+        name: "\"io\"".into(),
+    };
+    assert!(assignable(&subset, &union));
+    assert_eq!(sub(&String, &Enum { name: "Status".into() }), Some(C::Identity));
+}
+
+#[test]
+fn two_literal_sets_with_no_member_in_common_never_compare_equal() {
+    use super::literal_sets_never_equal;
+    let kinds = Enum { name: "\"refused\" | \"io\"".into() };
+    assert!(literal_sets_never_equal(&kinds, &Enum { name: "\"unconfigured\"".into() }));
+}
+
+#[test]
+fn control_overlapping_or_open_types_may_compare_equal() {
+    use super::literal_sets_never_equal;
+    let kinds = Enum { name: "\"refused\" | \"io\"".into() };
+    assert!(!literal_sets_never_equal(&kinds, &Enum { name: "\"io\"".into() }));
+    assert!(!literal_sets_never_equal(&kinds, &String));
+}

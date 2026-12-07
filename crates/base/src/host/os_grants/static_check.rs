@@ -430,7 +430,58 @@ fn dev_grant_target(resource: &DevResource) -> String {
 }
 
 fn used_by_any(atom: &OsGrants, needs: &[OsRequirement]) -> bool {
-    needs.iter().any(|need| atom.allows(need))
+    needs.iter().any(|need| {
+        atom.allows(need)
+            || matches!(need, OsRequirement::Mem { kind: MemKind::Create, capacity: None } if atom.mem_may_create())
+    })
+}
+
+/// What a call that is not an `os/` call uses of the grants: a guest it opens, reads or dispatches into
+/// (`kernel: { guest: [...] }`) and a credential it names (the `env` grant of the same name).
+fn program_uses(expr: &SExpression, out: &mut Vec<OsRequirement>) {
+    match expr {
+        SExpression::Array(items) => {
+            if let Some(SExpression::String(head)) = items.first() {
+                let kernel = |kind| OsRequirement::Kernel { kind, operator: None };
+                let option = |at: usize, key: &str| matches!(items.get(at), Some(SExpression::Object(fields)) if fields.get(key).is_some());
+                match head.as_str() {
+                    "program/open" => {
+                        let opaque = !matches!(items.get(2), None | Some(SExpression::Object(_)));
+                        let held = |key: &str| opaque || option(2, key);
+                        if ["grants", "arenas", "declared", "program", "env"].iter().any(|key| held(key)) {
+                            out.push(kernel(KernelKind::Spawn));
+                        }
+                        if held("declared") {
+                            out.push(kernel(KernelKind::Declared));
+                        }
+                        if held("program") {
+                            out.push(kernel(KernelKind::Program));
+                        }
+                    }
+                    "program/dispatch" if option(3, "guest") || !matches!(items.get(3), None | Some(SExpression::Object(_))) => {
+                        out.push(kernel(KernelKind::Spawn));
+                    }
+                    "program/inputs" => {
+                        out.push(kernel(KernelKind::Spawn));
+                        out.push(kernel(KernelKind::Declared));
+                    }
+                    _ => {}
+                }
+            }
+            items.iter().for_each(|item| program_uses(item, out));
+        }
+        SExpression::Object(fields) => {
+            for (key, value) in fields.iter() {
+                match (key.as_str(), value) {
+                    ("credential", SExpression::String(name)) if !name.starts_with('@') => {
+                        out.push(OsRequirement::Env { name: name.to_string() });
+                    }
+                    _ => program_uses(value, out),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn missing(
@@ -616,6 +667,29 @@ pub(super) fn config_values(
                     }
                     Some(found)
                 }
+                "object/merge" => {
+                    let overlays = arr
+                        .get(2..)?
+                        .iter()
+                        .map(|overlay| match overlay {
+                            SExpression::Object(fields) => Some(fields),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let mut found = Vec::new();
+                    for source in config_values(arr.get(1)?, config)? {
+                        let SExpression::Object(mut fields) = source else {
+                            return None;
+                        };
+                        for overlay in &overlays {
+                            for (key, value) in overlay.iter() {
+                                fields.insert(key.clone(), value.clone());
+                            }
+                        }
+                        found.push(SExpression::Object(fields));
+                    }
+                    Some(found)
+                }
                 "object/get" => {
                     let key = arr.get(2)?.as_str()?;
                     let mut found = Vec::new();
@@ -694,7 +768,11 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
             };
             let config = trait_def.config.clone().unwrap_or_default();
             let path = trait_path(i, &orbital.name, j, trait_ref);
+            for knob in config.values() {
+                knob.default.iter().for_each(|default| program_uses(default, &mut needs));
+            }
             for (effect, site) in effect_sites(trait_def, &path) {
+                program_uses(effect, &mut needs);
                 each_os_call(effect, &mut |op, args| {
                     let (positional, _) = split_envelope(op, args)?;
                     let as_written = os_requirements_deferring(op, positional, &knob_fed)

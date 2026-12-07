@@ -360,6 +360,10 @@ impl OsGrants {
         self.net.iter().any(|g| {
             kinds.iter().any(|k| g.kinds.contains(k))
                 && split_target(&g.target).is_some_and(|(h, p)| p == port && host_pattern_suffix(h).is_some())
+        }) || self.anchored.net.iter().any(|g| {
+            kinds.iter().any(|k| g.kinds.contains(k))
+                && matches!(&g.host, NetPart::Anchor(GrantAnchor::Env(_)))
+                && matches!(&g.port, NetPart::Literal(text) if text.parse::<u16>().ok() == Some(port))
         })
     }
 
@@ -426,6 +430,13 @@ impl OsGrants {
                     _ => false,
                 }
         })
+    }
+
+    /// Whether some `arena:` grant lists `create`: what a call that asks for a capacity it does not state may use.
+    pub fn mem_may_create(&self) -> bool {
+        self.mem
+            .iter()
+            .any(|g| g.kinds.contains(&MemKind::Create) && matches!(mem_target(&g.target), Some(MemTarget::Arena { .. })))
     }
 
     /// Whether a shared arena of `capacity` bytes may be made: a granted `shared:` target at least that large

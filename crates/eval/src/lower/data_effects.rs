@@ -31,7 +31,7 @@ impl NodeLowerer {
         args: &[SExpression],
     ) -> Result<OirExpr, LowerError> {
         use orbital_core_base::persist_batch::{
-            batch_entities, classify_ops, is_op_tuple, BatchOps,
+            batch_entities, op_tuple_paths,
         };
         let ops = args.get(1).ok_or_else(|| {
             LowerError::InvalidSExpr("persist batch requires an operations argument".to_string())
@@ -48,25 +48,20 @@ impl NodeLowerer {
             }
             SExpression::Array(items.into())
         }
+        fn at_path<'a>(root: &'a mut SExpression, path: &[usize]) -> Option<&'a mut SExpression> {
+            let mut node = root;
+            for &i in path {
+                let SExpression::Array(items) = node else {
+                    return None;
+                };
+                node = items.get_mut(i)?;
+            }
+            Some(node)
+        }
         let mut ops_expr = ops.clone();
-        if let SExpression::Array(items) = &mut ops_expr {
-            match classify_ops(ops) {
-                BatchOps::Literal(_) => {
-                    let start = usize::from(items.first().and_then(|h| h.as_str()) == Some("list"));
-                    for element in items.iter_mut().skip(start) {
-                        if is_op_tuple(element) {
-                            *element = as_list(element);
-                        }
-                    }
-                }
-                BatchOps::Mapped(_) => {
-                    if let Some(SExpression::Array(lambda)) = items.get_mut(2) {
-                        if let Some(body) = lambda.last_mut() {
-                            *body = as_list(body);
-                        }
-                    }
-                }
-                BatchOps::Expression => {}
+        for path in op_tuple_paths(ops) {
+            if let Some(node) = at_path(&mut ops_expr, &path) {
+                *node = as_list(node);
             }
         }
         let ops_oir = self.resolve_owned(ops_expr)?;

@@ -166,7 +166,12 @@ impl Machine<'_> {
                         }
                         Value::object(record)
                     }
-                    Op::Effect { effect, .. } => return Err(Stop::NotRun(format!("effect {}", effect.kind()))),
+                    Op::Effect { effect, .. } => {
+                        return Err(Stop::NotRun(match effect.as_ref() {
+                            orbital_core_base::ir::effects::OirEffect::Custom { name, .. } => format!("effect {name}"),
+                            other => format!("effect {}", other.kind()),
+                        }))
+                    }
                     Op::HostEffect { head, .. } => return Err(Stop::NotRun(format!("effect {head}"))),
                     Op::Closure { .. } => return Err(Stop::NotRun("closure value".to_string())),
                 };
@@ -437,12 +442,12 @@ fn a_credential_operator_reads_its_operands_as_values() {
 }
 
 #[test]
-fn a_table_effect_left_as_a_call_lowers_and_is_not_run_here() {
+fn a_table_effect_lowers_as_a_named_effect_and_is_not_run_here() {
     preflight().expect("the installed language data must load");
     let expr: SExpression =
         from_json_value(&serde_json::json!(["theme/set", "@payload.k", { "emit": { "success": "A", "failure": "B" } }])).expect("an expression");
     let module = step_of(&expr).expect("lowers");
-    assert!(module.to_string().contains("host-effect theme/set("), "{module}");
+    assert!(module.to_string().contains("effect theme/set("), "{module}");
     let ctx = BindingContextBuilder::new().build();
     assert_eq!(run(&module, &ctx), Err("effect theme/set".to_string()));
 }

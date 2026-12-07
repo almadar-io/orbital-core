@@ -597,7 +597,9 @@ impl crate::kernel::Turn<'_> {
                     if *isolated {
                         self.scratch().isolated_directives.write().extend(directed);
                     } else {
-                        own.extend(followups.own);
+                        let mut repaints = followups.own;
+                        RuntimeKernel::share_repaints(&memory, &mut repaints);
+                        own.extend(repaints);
                         fanned.extend(followups.fanned);
                         directives.extend(directed);
                     }
@@ -758,7 +760,7 @@ impl crate::kernel::Turn<'_> {
     /// of the worklist right after the step, each child's walk before the next child (EXEC-RENDER-8). A repaint only
     /// renders, so it queues nothing else.
     pub(in crate::kernel) fn repaint_walk(&self, eid: &str, trait_name: &str, result: &ProcessEventResult) -> Result<DispatchOutcomes, Fault> {
-        let mut cascade = Cascade::new(self.first_repaints(trait_name, result).into());
+        let mut cascade = Cascade::new(self.first_repaints(trait_name, result, Arc::new(orbital_core_base::sync::Mutex::new(HashSet::new()))).into());
         let mut outcomes = Vec::new();
         while let Some(item) = cascade.queue.pop_front() {
             let Some(job) = item.repaint.clone() else { continue };
@@ -1354,6 +1356,8 @@ impl crate::kernel::Turn<'_> {
         if extends {
             cascade.steps += 1;
         }
+        let mut own = own;
+        RuntimeKernel::share_repaints(&memory, &mut own);
         for mut item in own.into_iter().rev() {
             // A same-trait cascade stays on the row that made it (EXEC-STEP-1a), a queued singleton row included.
             if keyed || queued_row {

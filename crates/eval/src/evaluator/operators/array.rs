@@ -1366,66 +1366,140 @@ fn acc_binding(body: &SExpression, acc: &str) -> AccBinding {
     }
 }
 
+/// What a stretch of a fold body reads of the accumulator, along every path through it.
+#[derive(Default)]
+struct AccReads {
+    counts: std::collections::BTreeMap<String, usize>,
+    last_exact: std::collections::BTreeMap<String, bool>,
+    dead: std::collections::BTreeSet<String>,
+    whole: bool,
+}
+
+impl AccReads {
+    fn field(field: String, exact: bool) -> Self {
+        let mut reads = AccReads::default();
+        reads.counts.insert(field.clone(), 1);
+        reads.last_exact.insert(field, exact);
+        reads
+    }
+
+    fn whole() -> Self {
+        AccReads { whole: true, ..AccReads::default() }
+    }
+
+    fn then(&mut self, next: AccReads) {
+        for field in self.counts.keys() {
+            if !next.counts.contains_key(field) && next.whole {
+                self.dead.insert(field.clone());
+            }
+        }
+        for (field, count) in next.counts {
+            *self.counts.entry(field.clone()).or_insert(0) += count;
+            if let Some(exact) = next.last_exact.get(&field) {
+                self.last_exact.insert(field.clone(), *exact);
+            }
+            if next.dead.contains(&field) {
+                self.dead.insert(field);
+            } else {
+                self.dead.remove(&field);
+            }
+        }
+        self.whole |= next.whole;
+    }
+
+    /// Exactly one of `branches` runs. The counter of a field counts the longest path's reads: that path moves it on
+    /// its last read, a path that reads it fewer times never reaches the count and keeps copying.
+    fn either(branches: Vec<AccReads>) -> Self {
+        let mut merged = AccReads::default();
+        let fields: std::collections::BTreeSet<&String> = branches.iter().flat_map(|b| b.counts.keys()).collect();
+        for field in fields {
+            let longest = branches.iter().map(|b| b.counts.get(field).copied().unwrap_or(0)).max().unwrap_or(0);
+            let paths: Vec<&AccReads> =
+                branches.iter().filter(|b| b.counts.get(field).copied().unwrap_or(0) == longest).collect();
+            merged.counts.insert(field.clone(), longest);
+            merged.last_exact.insert(field.clone(), paths.iter().all(|b| b.last_exact.get(field).copied().unwrap_or(false)));
+            if paths.iter().any(|b| b.dead.contains(field)) {
+                merged.dead.insert(field.clone());
+            }
+        }
+        merged.whole = branches.iter().any(|b| b.whole);
+        merged
+    }
+}
+
 /// The fields of `name` a body may move out on their last read, each with its count of reads: a field whose last read
-/// in evaluation (pre-order) order is exactly `@name.<field>` and follows every whole read of `name`. `None` when the
-/// body binds `name` itself or reads it inside a nested lambda or a lazy operand (either may run again, or later).
+/// on every path (in evaluation order) is exactly `@name.<field>`, read as often on each path, and follows every whole
+/// read of `name`. The two branches of an `if` are separate paths. `None` when the body binds `name` itself or reads it
+/// inside a nested lambda or another lazy operand (either may run again, or later).
 fn field_moves(body: &SExpression, name: &str) -> Option<Vec<(String, usize)>> {
-    fn walk(node: &SExpression, name: &str, token: &str, deferred: bool, reads: &mut Vec<(Option<String>, bool)>) -> bool {
+    fn walk(node: &SExpression, name: &str, token: &str, deferred: bool) -> Option<AccReads> {
         match node {
             SExpression::String(text) => {
                 if text == name {
-                    return false;
+                    return None;
                 }
+                let mut reads = AccReads::default();
                 for (at, _) in text.match_indices(token) {
                     let after = &text[at + token.len()..];
                     if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
                         continue;
                     }
                     if deferred {
-                        return false;
+                        return None;
                     }
                     let field = after.strip_prefix('.').map(|tail| {
                         tail.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("").to_string()
                     });
                     let exact = field.as_ref().is_some_and(|f| text.len() == token.len() + 1 + f.len() && at == 0);
-                    reads.push((field.filter(|f| !f.is_empty()), exact));
+                    reads.then(match field.filter(|f| !f.is_empty()) {
+                        Some(field) => AccReads::field(field, exact),
+                        None => AccReads::whole(),
+                    });
                 }
-                true
+                Some(reads)
             }
             SExpression::Array(items) => {
                 let head = items.first().and_then(SExpression::as_str);
+                if head == Some("if") && items.len() >= 3 {
+                    let mut reads = walk(&items[1], name, token, deferred)?;
+                    let branches = items[2..].iter().map(|branch| walk(branch, name, token, deferred)).collect::<Option<Vec<_>>>()?;
+                    reads.then(AccReads::either(branches));
+                    return Some(reads);
+                }
                 let lambda = head == Some("fn");
                 let lazy: Vec<u32> = head
                     .and_then(|h| orbital_core_base::language::registry::lookup_operator(h).ok().flatten())
                     .map(|declared| declared.lazy_operands.clone())
                     .unwrap_or_default();
-                items.iter().enumerate().all(|(at, item)| {
+                let mut reads = AccReads::default();
+                for (at, item) in items.iter().enumerate() {
                     let lazy_operand = at > 0 && lazy.iter().any(|l| *l as usize == at - 1);
-                    walk(item, name, token, deferred || lambda || lazy_operand, reads)
-                })
+                    reads.then(walk(item, name, token, deferred || lambda || lazy_operand)?);
+                }
+                Some(reads)
             }
-            SExpression::Object(fields) => fields.values().all(|value| walk(value, name, token, deferred, reads)),
-            _ => true,
+            SExpression::Object(fields) => {
+                let mut reads = AccReads::default();
+                for value in fields.values() {
+                    reads.then(walk(value, name, token, deferred)?);
+                }
+                Some(reads)
+            }
+            _ => Some(AccReads::default()),
         }
     }
     let token = format!("@{name}");
-    let mut reads = Vec::new();
-    if !walk(body, name, &token, false, &mut reads) {
-        return None;
-    }
-    let last_whole = reads.iter().rposition(|(field, _)| field.is_none());
-    let mut moves: Vec<(String, usize)> = Vec::new();
-    for (at, (field, _)) in reads.iter().enumerate() {
-        let Some(field) = field else { continue };
-        if moves.iter().any(|(seen, _)| seen == field) {
-            continue;
-        }
-        let last = reads.iter().rposition(|(f, _)| f.as_ref() == Some(field)).unwrap_or(at);
-        if reads[last].1 && last_whole.is_none_or(|whole| whole < last) {
-            let count = reads.iter().filter(|(f, _)| f.as_ref() == Some(field)).count();
-            moves.push((field.clone(), count));
-        }
-    }
+    let reads = walk(body, name, &token, false)?;
+    let moves: Vec<(String, usize)> = reads
+        .counts
+        .iter()
+        .filter(|(field, count)| {
+            **count > 0
+                && !reads.dead.contains(*field)
+                && reads.last_exact.get(*field).copied().unwrap_or(false)
+        })
+        .map(|(field, count)| (field.clone(), *count))
+        .collect();
     (!moves.is_empty()).then_some(moves)
 }
 

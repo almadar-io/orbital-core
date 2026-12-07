@@ -805,6 +805,40 @@ fn a_failed_ensure_is_asked_once() {
     }
 }
 
+/// An ensure that reads a host file before it answers, so the answer comes after the driver's own host ask.
+fn deferred_ensure_program() -> OrbitalSchema {
+    let mut program = indexed_store_json(Some("runtime"), false);
+    let driver = &mut program["orbitals"][1]["traits"][0]["stateMachine"];
+    driver["states"].as_array_mut().unwrap().push(serde_json::json!({ "name": "ensuring" }));
+    for key in ["RD_FILE", "RD_FILE_FAILED"] {
+        driver["events"].as_array_mut().unwrap().push(serde_json::json!({ "key": key, "name": key }));
+    }
+    let transitions = driver["transitions"].as_array_mut().unwrap();
+    transitions.retain(|t| t["event"] != "ROWS_ENSURE_INDEXES");
+    transitions.push(serde_json::json!({ "from": "ready", "to": "ensuring", "event": "ROWS_ENSURE_INDEXES",
+        "effects": [
+            ["persist", "create", "Mirror", { "id": "@payload.key", "batch": { "entityType": "@payload.entityType", "indexes": "@payload.indexes" } }],
+            ["os/read-file", { "anchor": "cwd", "path": "rows/Ticket.json" }, { "emit": { "success": "RD_FILE", "failure": "RD_FILE_FAILED" } }]
+        ] }));
+    for event in ["RD_FILE", "RD_FILE_FAILED"] {
+        transitions.push(serde_json::json!({ "from": "ensuring", "to": "ready", "event": event,
+            "effects": [["emit", "ROWS_INDEXES_ENSURED", { "key": "@entity.id" }]] }));
+    }
+    program["osGrants"] = serde_json::json!({ "anchored": { "fs": [{ "anchor": "cwd", "glob": "rows/**", "modes": ["read"] }] } });
+    from_json_value(&program).unwrap()
+}
+
+// G-CROSS-606: an ensure whose answer waits on the driver's own host I/O is asked once and the write that needed it passes.
+#[test]
+fn an_ensure_that_waits_on_host_io_is_asked_once_and_the_write_waiting_on_it_passes() {
+    let (results, asked) = run_events(deferred_ensure_program(), &["TAKE", "TAKE"]);
+    assert_eq!(ensured(&asked).len(), 1, "{asked:?}");
+    for result in &results {
+        let text = serde_json::to_string(result).unwrap();
+        assert!(!text.contains("could not ensure the indexes") && !result.is_empty(), "{text}");
+    }
+}
+
 #[test]
 fn control_a_successful_ensure_is_asked_once_and_writes_pass() {
     let (results, asked) = run_events(indexed_store_program(Some("runtime"), false), &["TAKE", "TAKE", "TAKE"]);

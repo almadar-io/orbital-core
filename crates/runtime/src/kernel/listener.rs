@@ -337,6 +337,52 @@ mod tests {
         assert_eq!(listeners[0].triggers, "CREATE_PROFILE");
     }
 
+    fn plain_listen() -> ListenDefinition {
+        ListenDefinition {
+            event: "X".to_string(),
+            triggers: Some("GOT".to_string()),
+            scope: None,
+            description: None,
+            synonyms: None,
+            tier: None,
+            payload_mapping: None,
+            source: None,
+            guard: None,
+            key: None,
+            event_id: None,
+            triggers_id: None,
+        }
+    }
+
+    // G-ORBITAL-CORE-248: registering and fanning out on one table take one lock, so neither can wait on the other.
+    #[test]
+    fn registering_listeners_while_another_thread_fans_out_neither_deadlocks_nor_loses_a_listener() {
+        let manager = ListenerManager::new(shared_bus());
+        let listen = plain_listen();
+        std::thread::scope(|scope| {
+            let registrar = scope.spawn(|| {
+                for n in 0..200 {
+                    manager.register(&format!("T{n}"), "Orb", &listen).unwrap();
+                }
+            });
+            let reader = scope.spawn(|| {
+                for _ in 0..200 {
+                    manager.matching("X", &BusEventSource::from_trait("Src"));
+                }
+            });
+            registrar.join().unwrap();
+            reader.join().unwrap();
+        });
+        assert_eq!(manager.matching("X", &BusEventSource::from_trait("Src")).len(), 200);
+    }
+
+    #[test]
+    fn control_a_lone_register_then_fan_out_sees_the_listener() {
+        let manager = ListenerManager::new(shared_bus());
+        manager.register("T0", "Orb", &plain_listen()).unwrap();
+        assert_eq!(manager.matching("X", &BusEventSource::from_trait("Src")).len(), 1);
+    }
+
     /// Fan-out order is declaration order (Runtime Spec Clause 5.5: the log is canonical across runtimes).
     #[test]
     fn matching_returns_listeners_in_registration_order() {

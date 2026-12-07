@@ -128,17 +128,8 @@ fn read_batch_op_expr(expr: &SExpression) -> Option<BatchOp<'_>> {
 
 /// Every distinct entity the batch's statically-readable ops name, in first-seen order.
 pub fn batch_entities(ops: &SExpression) -> Vec<&str> {
-    let tuples: Vec<&[SExpression]> = match classify_ops(ops) {
-        BatchOps::Literal(elements) => elements
-            .iter()
-            .filter(|e| is_op_tuple(e))
-            .filter_map(as_items)
-            .collect(),
-        BatchOps::Mapped(t) => vec![t],
-        BatchOps::Expression => Vec::new(),
-    };
     let mut out: Vec<&str> = Vec::new();
-    for entity in tuples.into_iter().filter_map(read_batch_op).filter_map(|op| op.entity) {
+    for entity in readable_ops(ops).into_iter().filter_map(|op| op.entity) {
         if !out.contains(&entity) {
             out.push(entity);
         }
@@ -221,9 +212,8 @@ pub struct BatchWrite<'a> {
 /// Every statically-readable write of the batch's `<ops>` argument, so analyses
 /// that look at what `persist` writes read a batch the way they read a single op.
 pub fn batch_writes(ops: &SExpression) -> Vec<BatchWrite<'_>> {
-    op_tuples(ops)
+    readable_ops(ops)
         .into_iter()
-        .filter_map(read_batch_op)
         .filter_map(|op| {
             Some(BatchWrite {
                 action: op.action,
@@ -234,17 +224,110 @@ pub fn batch_writes(ops: &SExpression) -> Vec<BatchWrite<'_>> {
         .collect()
 }
 
-/// The statically-readable op tuples of a batch's `<ops>`: a literal list, one mapped list, or an `(array/concat …)`
-/// of those, read part by part.
-fn op_tuples(ops: &SExpression) -> Vec<&[SExpression]> {
-    match classify_ops(ops) {
-        BatchOps::Literal(elements) => elements.iter().filter(|e| is_op_tuple(e)).filter_map(as_items).collect(),
-        BatchOps::Mapped(t) => vec![t],
-        BatchOps::Expression => match as_items(ops) {
-            Some([SExpression::String(head), parts @ ..]) if head == "array/concat" => parts.iter().flat_map(op_tuples).collect(),
-            _ => Vec::new(),
-        },
+/// The op tuples of a batch's `<ops>` that can be read statically, found by the one value-source walk (the declared
+/// `returnSemantics` of the list builders, a branch, a map's op template): a source that is anything else is skipped.
+fn readable_ops(ops: &SExpression) -> Vec<BatchOp<'_>> {
+    let walk = crate::schema::ValueWalk { lookup: &installed_operator_return, skip_dead_branches: false };
+    let mut sources = Vec::new();
+    readable_sources(ops, &walk, &mut sources);
+    let mut found = Vec::new();
+    for source in sources {
+        if let Some(op) = read_batch_op_expr(source) {
+            found.push(op);
+            continue;
+        }
+        let Some(items) = as_items(source).filter(|items| !items.first().is_some_and(|head| matches!(head, SExpression::String(_)))) else {
+            continue;
+        };
+        for element in items {
+            let mut elements = Vec::new();
+            readable_sources(element, &walk, &mut elements);
+            found.extend(elements.into_iter().filter_map(read_batch_op_expr));
+        }
     }
+    found
+}
+
+/// [`value_sources`] that keeps every source it can reach: a slot it cannot follow is left out, not fatal.
+fn readable_sources<'a>(expr: &'a SExpression, walk: &crate::schema::ValueWalk<'_>, out: &mut Vec<&'a SExpression>) {
+    if is_op_tuple(expr) {
+        out.push(expr);
+        return;
+    }
+    let (Some(slots), Some(args)) = (expr.value_source_slots(walk), expr.arguments()) else {
+        out.push(expr);
+        return;
+    };
+    for slot in slots {
+        match slot {
+            crate::schema::ValueSlot::Arg(i) => args.get(i).into_iter().for_each(|arg| readable_sources(arg, walk, out)),
+            crate::schema::ValueSlot::LambdaBody(i) => {
+                if let Some(body) = args.get(i).and_then(lambda_body) {
+                    readable_sources(body, walk, out);
+                }
+            }
+        }
+    }
+}
+
+/// Where every op tuple of a batch's `<ops>` sits, as a path of child indices from `ops` (an index addresses the
+/// array's raw items, head included): through the list builders the value walk follows, a branch, a map's op
+/// template and a literal list's elements. A tuple that is `ops` itself is not an element and has no path.
+pub fn op_tuple_paths(ops: &SExpression) -> Vec<Vec<usize>> {
+    fn collect(expr: &SExpression, walk: &crate::schema::ValueWalk<'_>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if is_op_tuple(expr) {
+            out.push(path.clone());
+            return;
+        }
+        let SExpression::Array(arr) = expr else {
+            return;
+        };
+        let elements_from = match arr.first() {
+            None => return,
+            Some(SExpression::String(head)) if head == "list" => Some(1),
+            Some(SExpression::String(_)) => None,
+            Some(_) => Some(0),
+        };
+        if let Some(from) = elements_from {
+            for (i, element) in arr.iter().enumerate().skip(from) {
+                path.push(i);
+                collect(element, walk, path, out);
+                path.pop();
+            }
+            return;
+        }
+        let Some(slots) = expr.value_source_slots(walk) else {
+            return;
+        };
+        for slot in slots {
+            match slot {
+                crate::schema::ValueSlot::Arg(i) => {
+                    if let Some(arg) = arr.get(i + 1) {
+                        path.push(i + 1);
+                        collect(arg, walk, path, out);
+                        path.pop();
+                    }
+                }
+                crate::schema::ValueSlot::LambdaBody(i) => {
+                    if let Some(SExpression::Array(lambda)) = arr.get(i + 1) {
+                        if let Some(body) = lambda_body(&arr[i + 1]) {
+                            path.push(i + 1);
+                            path.push(lambda.len() - 1);
+                            collect(body, walk, path, out);
+                            path.pop();
+                            path.pop();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let walk = crate::schema::ValueWalk { lookup: &installed_operator_return, skip_dead_branches: false };
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    collect(ops, &walk, &mut path, &mut out);
+    out.retain(|p| !p.is_empty());
+    out
 }
 
 /// `args` of a `persist` call (head stripped): the `<ops>` argument when the
@@ -534,6 +617,40 @@ mod tests {
         assert!(batch_writes(&bound).is_empty());
         let unknown = sx(json!(["rekey", "A", "x"]));
         assert!(read_batch_op(as_items(&unknown).unwrap()).is_none());
+    }
+
+    #[test]
+    fn batch_writes_and_entities_read_the_list_builders_the_value_walk_follows() {
+        let built = sx(json!(["let", [["n", 1.0]], ["array/prepend", ["array/append", [["create", "A", {}]], ["delete", "B", "x"]], ["update", "C", "i", {}]]]));
+        let mut seen: Vec<_> = batch_writes(&built).iter().map(|w| w.entity).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, vec!["A", "B", "C"]);
+        let mut entities = batch_entities(&built);
+        entities.sort_unstable();
+        assert_eq!(entities, vec!["A", "B", "C"]);
+        let branch = sx(json!(["if", "@payload.fresh", [["create", "A", {}]], [["update", "D", "i", {}]]]));
+        let mut entities = batch_entities(&branch);
+        entities.sort_unstable();
+        assert_eq!(entities, vec!["A", "D"]);
+    }
+
+    #[test]
+    fn control_a_binding_in_a_builder_contributes_no_write_but_its_readable_siblings_do() {
+        let ops = sx(json!(["array/append", "@payload.ops", ["create", "B", {}]]));
+        assert_eq!(batch_entities(&ops), vec!["B"]);
+        assert!(batch_writes(&sx(json!(["array/flatten", "@payload.lists"]))).is_empty());
+    }
+
+    #[test]
+    fn op_tuple_paths_find_every_tuple_the_builders_carry() {
+        let ops = sx(json!(["array/concat", [["create", "A", {}]], ["array/map", "@xs", ["fn", "s", ["create", "B", {}]]]]));
+        assert_eq!(op_tuple_paths(&ops), vec![vec![1, 0], vec![2, 2, 2]]);
+        assert!(op_tuple_paths(&sx(json!("@payload.ops"))).is_empty());
+    }
+
+    #[test]
+    fn control_op_tuple_paths_skip_a_tuple_that_is_the_whole_argument() {
+        assert!(op_tuple_paths(&sx(json!(["create", "A", {}]))).is_empty());
     }
 
     #[test]

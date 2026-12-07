@@ -347,6 +347,12 @@ pub fn check_operator_entries(data: &OperatorData) -> Result<(), LanguageDataErr
     for (name, meta) in operators {
         let operator = from_json_value::<EmbeddedOperator>(&meta).map_err(|e| unreadable(format!("operator `{name}`"), e))?;
         check_option_since(data, name, meta, &operator)?;
+        if crate::os::OsOp::from_name(name).is_some() {
+            for need in meta.get("grant").and_then(Value::as_array).into_iter().flatten() {
+                from_json_value::<crate::os_grants::OsGrantNeed>(need)
+                    .map_err(|e| unreadable(format!("operator `{name}` grant"), e))?;
+            }
+        }
     }
     for (name, field) in [("emit", "busExcluded"), ("program/dispatch", "targetOptions")] {
         if operators.get(name).and_then(|meta| meta.get(field)).and_then(Value::as_array).is_none() {
@@ -998,5 +1004,30 @@ mod built_language_tests {
         assert_eq!(require_built_language(&core_at("1.10.0"), "1.10.0"), Ok(()));
         assert_eq!(require_built_language(&core_at("1.10.0"), "1.10.3"), Ok(()));
         assert_eq!(require_built_language(&core_at("1.9.2"), "1.10.0"), Ok(()));
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod grant_variant_tests {
+    use crate::language::registry::EmbeddedOperator;
+
+    fn operator_with(grant: &str) -> String {
+        format!(
+            r#"{{"category":"os","minArity":1,"returnType":"void","grant":{grant}}}"#
+        )
+    }
+
+    #[test]
+    fn a_grant_need_naming_a_variant_a_newer_language_added_is_skipped_not_refused() {
+        let text = operator_with(r#"[{"kind":"sys","access":"future-kind"},{"kind":"env","name":0}]"#);
+        let operator: EmbeddedOperator = crate::json_value::from_json_str(&text).expect("a typed skip");
+        assert_eq!(operator.grant.expect("a grant").len(), 1);
+    }
+
+    #[test]
+    fn control_every_readable_grant_need_is_kept() {
+        let text = operator_with(r#"[{"kind":"sys","access":"processes"},{"kind":"env","name":0}]"#);
+        let operator: EmbeddedOperator = crate::json_value::from_json_str(&text).expect("read");
+        assert_eq!(operator.grant.expect("a grant").len(), 2);
     }
 }

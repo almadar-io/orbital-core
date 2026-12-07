@@ -219,38 +219,50 @@ fn an_n_ary_sum_or_product_lowers_every_operand() {
 }
 
 #[test]
-fn an_n_ary_sum_folds_left_as_the_kernel_adds() {
-    let lowered = lower_sexpr(&call(
-        "+",
-        vec![
-            SExpression::Number(9.0),
-            SExpression::Number(4.0),
-            SExpression::Number(2.0),
-        ],
+fn an_n_ary_sum_or_product_stays_one_call_over_all_its_operands() {
+    for op in ["+", "*"] {
+        let lowered = lower_sexpr(&call(
+            op,
+            vec![SExpression::Number(9.0), SExpression::Number(4.0), SExpression::Number(2.0)],
+        ))
+        .expect("lowers");
+        let OirExpr::Call { function, args } = lowered else {
+            panic!("an n-ary {op} stays a call: {lowered:?}");
+        };
+        assert_eq!(function, op);
+        assert_eq!(args.len(), 3, "{op}");
+    }
+}
+
+#[test]
+fn control_a_two_operand_sum_is_a_binary_node_and_an_n_ary_or_still_folds() {
+    let sum = lower_sexpr(&call("+", vec![SExpression::Number(1.0), SExpression::Number(2.0)])).expect("lowers");
+    assert!(matches!(sum, OirExpr::BinaryOp { op: OirBinaryOp::Add, .. }), "{sum:?}");
+    let any = lower_sexpr(&call(
+        "or",
+        vec![SExpression::Bool(false), SExpression::Bool(false), SExpression::Bool(true)],
     ))
     .expect("lowers");
-    let OirExpr::BinaryOp {
-        op: OirBinaryOp::Add,
-        left,
-        right,
-    } = lowered
-    else {
-        panic!("a sum: {lowered:?}");
-    };
-    assert!(
-        matches!(*right, OirExpr::Number { value } if value == 2.0),
-        "{right:?}"
-    );
-    assert!(
-        matches!(
-            *left,
-            OirExpr::BinaryOp {
-                op: OirBinaryOp::Add,
-                ..
+    assert!(matches!(any, OirExpr::BinaryOp { op: OirBinaryOp::Or, .. }), "{any:?}");
+}
+
+#[test]
+fn every_table_operator_with_side_effects_and_no_evaluation_mode_lowers_to_an_effect_node() {
+    use orbital_core_base::language::registry::operators;
+    let mut calls: Vec<String> = Vec::new();
+    for (name, declared) in operators().iter() {
+        if !declared.has_side_effects || declared.evaluation.is_some() {
+            continue;
+        }
+        let args = (0..declared.min_arity).map(|_| SExpression::string("x")).collect();
+        if let Ok(lowered) = lower_sexpr(&call(name, args)) {
+            if !matches!(lowered, OirExpr::Effect { .. }) {
+                calls.push(name.clone());
             }
-        ),
-        "(9 + 4) + 2: {left:?}"
-    );
+        }
+    }
+    calls.sort_unstable();
+    assert!(calls.is_empty(), "effects lowered as plain nodes: {calls:?}");
 }
 
 #[test]
@@ -554,4 +566,31 @@ fn control_a_navigate_without_replace_lowers_none() {
     };
     assert!(replace.is_none());
     assert!(crumb.is_some());
+}
+
+#[test]
+fn a_batch_built_with_concat_wraps_every_op_tuple_like_a_literal_list() {
+    let lower = |ops: serde_json::Value| -> String {
+        let call: SExpression =
+            from_json_value(&serde_json::json!(["persist", "batch", ops])).unwrap();
+        format!("{:?}", lower_sexpr(&call).expect("lowers"))
+    };
+    let bare = lower(serde_json::json!([
+        "array/concat",
+        [["create", "A", {}]],
+        ["array/map", "@xs", ["fn", "s", ["create", "B", {}]]]
+    ]));
+    let marked = lower(serde_json::json!([
+        "array/concat",
+        [["list", "create", "A", {}]],
+        ["array/map", "@xs", ["fn", "s", ["list", "create", "B", {}]]]
+    ]));
+    assert_eq!(bare, marked);
+}
+
+#[test]
+fn control_a_batch_binding_lowers_untouched() {
+    let call: SExpression =
+        from_json_value(&serde_json::json!(["persist", "batch", "@payload.ops"])).unwrap();
+    assert!(lower_sexpr(&call).is_ok());
 }

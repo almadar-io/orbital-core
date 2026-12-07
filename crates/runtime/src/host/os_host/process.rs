@@ -24,6 +24,20 @@ const STDIN_CHUNK: usize = 8 * 1024;
 pub struct ProcTable {
     pub(super) children: Arc<Mutex<HashMap<i64, std::process::Child>>>,
     pub(super) env: Mutex<HashMap<String, Option<String>>>,
+    outliving: Mutex<BTreeSet<i64>>,
+}
+
+impl Drop for ProcTable {
+    fn drop(&mut self) {
+        let outliving = self.outliving.lock().clone();
+        let mut children = self.children.lock();
+        for (pid, child) in children.iter_mut() {
+            if !outliving.contains(pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 impl ProcTable {
@@ -331,6 +345,9 @@ fn spawn(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
             "stderr",
             number(fds.insert(FdEntry::ChildStderr(Arc::new(super::fs::ReadPipe::new(s))))),
         ));
+    }
+    if detached {
+        host.handles.process.outliving.lock().insert(pid);
     }
     host.handles.process.children.lock().insert(pid, child);
     Ok(object(fields))

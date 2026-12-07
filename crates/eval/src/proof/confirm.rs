@@ -67,6 +67,9 @@ pub fn roots(model: &Model) -> BTreeMap<String, ValueMap> {
             }
             continue;
         }
+        if name.starts_with("@term:") {
+            continue;
+        }
         let Some(path) = name.strip_prefix('@') else {
             continue;
         };

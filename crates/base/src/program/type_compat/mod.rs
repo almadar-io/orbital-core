@@ -216,6 +216,22 @@ pub fn semantic_kind(t: &OirType) -> Option<SemanticStringKind> {
     }
 }
 
+/// True when both types are closed literal sets with no member in common, so an equality between them is never true.
+pub fn literal_sets_never_equal(left: &OirType, right: &OirType) -> bool {
+    let members = |t: &OirType| match t {
+        OirType::Enum { name } => literal_union_members(name),
+        OirType::Optional { inner } => match &**inner {
+            OirType::Enum { name } => literal_union_members(name),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (members(left), members(right)) {
+        (Some(left), Some(right)) => left.iter().all(|member| !right.contains(member)),
+        _ => false,
+    }
+}
+
 /// True when `dst` is a union of primitive kinds (`string | number`) and `src` fits one member.
 pub fn primitive_union_member(dst: &OirType, src: &OirType) -> bool {
     let OirType::Union { variants } = dst else {

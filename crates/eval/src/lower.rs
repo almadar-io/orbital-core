@@ -422,9 +422,11 @@ impl NodeLowerer {
             "not" => self.unary_op(args, OirExpr::not),
 
             // Arithmetic operators
+            "+" if args.len() > 2 => self.n_ary_call(op, args),
             "+" => self.variadic_binary_op(args, OirExpr::add),
             "-" if args.len() == 1 => self.unary_op(args, OirExpr::neg),
             "-" => self.binary_op(args, OirExpr::sub),
+            "*" if args.len() > 2 => self.n_ary_call(op, args),
             "*" => self.variadic_binary_op(args, |l, r| OirExpr::BinaryOp {
                 op: OirBinaryOp::Mul,
                 left: Box::new(l),
@@ -683,6 +685,15 @@ impl NodeLowerer {
                 self.custom_effect_call(op_name, args)
             }
 
+            // Any other table operator that declares side effects and no evaluation mode is an effect node too, so
+            // the OIR holds one representation of an effect.
+            op_name
+                if orbital_core_base::language::registry::try_get_operator(op_name)
+                    .is_some_and(|declared| declared.has_side_effects && declared.evaluation.is_none()) =>
+            {
+                self.custom_effect_call(op_name, args)
+            }
+
             // Function call (also covers namespaced operators like
             // `str/concat`, `crypto/hash`, … that downstream codegen
             // dispatches via OirExpr::Call). String-array literals are
@@ -774,6 +785,16 @@ impl NodeLowerer {
                 Ok(OirExpr::call(op, resolved_args))
             }
         }
+    }
+
+    /// A strict variadic call of three or more operands stays one n-ary call: every operand is evaluated before the
+    /// operator reads any (EXEC-EVAL-3b), which a left fold of pairs would not say.
+    fn n_ary_call(&self, op: &str, args: &[SExpression]) -> Result<OirExpr, LowerError> {
+        let operands = args
+            .iter()
+            .map(|a| self.resolve_sexpr(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(OirExpr::call(op, operands))
     }
 
     /// Left-fold a genuinely associative operator over ALL its arguments:

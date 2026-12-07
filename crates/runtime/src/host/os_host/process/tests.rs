@@ -537,6 +537,25 @@ fn close_all_kills_and_reaps_running_children() {
     assert!(h.process.children.lock().is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_host_dropped_kills_the_attached_child_it_spawned_and_leaves_a_detached_one() {
+    let g = grants();
+    let h = OsHandles::default();
+    let start = |detached: bool| {
+        let mut args = sh("exec sleep 30", &[]);
+        args.push(opts(vec![("detached", Value::Bool(detached))]));
+        int(field(&call(&g, &h, OsOp::Spawn, args).expect("spawn"), "pid"))
+    };
+    let (outliving, attached) = (start(true), start(false));
+    let alive = |pid: i64| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    assert!(alive(outliving) && alive(attached));
+    drop(h);
+    assert!(!alive(attached), "an attached child ends with the host that spawned it");
+    assert!(alive(outliving), "control: a detached child outlives it");
+    unsafe { libc::kill(outliving as libc::pid_t, libc::SIGKILL) };
+}
+
 type Completed = (String, String, Result<Value, OsError>);
 
 struct Recorder(Mutex<std::sync::mpsc::Sender<Completed>>);

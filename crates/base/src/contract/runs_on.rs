@@ -500,6 +500,24 @@ pub fn orbital_serves_only_protocol_pages(orbital: &crate::schema::Orbital) -> b
     })
 }
 
+/// The name of the entity an orbital declares, whether it is written as a name or as a record.
+fn orbital_entity_name(orbital: &Value) -> Option<&str> {
+    match orbital.get("entity")? {
+        Value::String(name) => Some(name.as_str()),
+        entity => entity.get("name").and_then(Value::as_str),
+    }
+}
+
+/// Whether `name` is spelled as a string anywhere under `value`: how a trait names an entity it fetches, persists or is linked to.
+fn mentions_name(value: &Value, name: &str) -> bool {
+    match value {
+        Value::String(text) => text.as_str() == name,
+        Value::Array(items) => items.iter().any(|item| mentions_name(item, name)),
+        Value::Object(map) => map.values().any(|item| mentions_name(item, name)),
+        _ => false,
+    }
+}
+
 /// Program keys no client reads.
 const CLIENT_UNREAD_PROGRAM_KEYS: [&str; 2] = ["_metadata", "ledger"];
 
@@ -531,8 +549,28 @@ pub fn client_program(mut program: Value) -> Value {
                 ])));
             }
         }
-        orbitals.retain(|orbital| !serves_only_protocol_pages(orbital));
+        let keeps_entity: Vec<bool> = orbitals
+            .iter()
+            .map(|orbital| {
+                serves_only_protocol_pages(orbital)
+                    && orbital_entity_name(orbital).is_some_and(|entity| {
+                        orbitals.iter().filter(|other| !serves_only_protocol_pages(other)).any(|other| other.get("traits").is_some_and(|traits| mentions_name(traits, entity)))
+                    })
+            })
+            .collect();
+        let mut at = 0;
+        orbitals.retain(|orbital| {
+            at += 1;
+            !serves_only_protocol_pages(orbital) || keeps_entity[at - 1]
+        });
         for orbital in orbitals {
+            if serves_only_protocol_pages(orbital) {
+                if let Some(fields) = orbital.as_object_mut() {
+                    fields.shift_remove("pages");
+                    fields.shift_remove("traits");
+                }
+                continue;
+            }
             if orbital.get("pages").and_then(Value::as_array).is_some_and(|pages| pages.iter().any(|page| page.get("protocol").is_some())) {
                 if let Some(pages) = orbital.get_mut("pages").and_then(Value::as_array_mut) {
                     pages.retain(|page| page.get("protocol").is_none());
@@ -893,6 +931,31 @@ mod tests {
         let client = client_program(v(program));
         assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
         assert_eq!(client.get("_metadata").and_then(|m| m.get("serverListens")), Some(&v(json!([{ "orbital": "Jobs", "listen": listen }]))));
+    }
+
+    #[test]
+    fn a_client_program_keeps_the_entity_of_a_boot_only_orbital_that_a_kept_trait_reads() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "transitions": [{ "effects": [["fetch", "LeaveBusyDay"]] }] } }] },
+            { "name": "Leave", "entity": { "name": "LeaveBusyDay" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
+        ] });
+        let client = client_program(v(program));
+        let orbitals = client.get("orbitals").and_then(Value::as_array).expect("orbitals");
+        assert_eq!(orbitals.len(), 2);
+        assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("LeaveBusyDay"));
+        assert!(orbitals[1].get("pages").is_none() && orbitals[1].get("traits").is_none());
+    }
+
+    #[test]
+    fn control_a_boot_only_orbital_no_kept_trait_reads_is_still_left_out() {
+        use serde_json::json;
+        let program = json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page" }] },
+            { "name": "Leave", "entity": { "name": "LeaveBusyDay" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
+        ] });
+        let client = client_program(v(program));
+        assert_eq!(client.get("orbitals").and_then(Value::as_array).map(Vec::len), Some(1));
     }
 
     #[test]

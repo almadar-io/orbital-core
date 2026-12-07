@@ -437,6 +437,35 @@ fn edge_a_guest_given_grants_needs_the_openers_kernel_spawn_grant() {
     );
 }
 
+fn opening_with_anchored_grants(held: serde_json::Value) -> serde_json::Value {
+    let kernel = opener_granted(
+        json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", { "grants": { "anchored": { "exec": [{ "anchor": "exe" }] } } }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] }
+        ]),
+        held,
+    );
+    run(&kernel, "GO")
+}
+
+// G-ORBITAL-CORE-156: the grants passed at open take the anchored entries a header declares.
+#[test]
+fn a_guest_is_passed_the_anchored_exe_grant_its_opener_declares() {
+    let after = opening_with_anchored_grants(json!({
+        "kernel": [{ "target": "guest", "kinds": ["spawn"] }],
+        "anchored": { "exec": [{ "anchor": "exe" }] }
+    }));
+    assert!(after["refused"].is_null(), "{after}");
+    assert!(after["guest"].is_string(), "{after}");
+}
+
+#[test]
+fn control_a_guest_is_refused_an_anchored_exe_grant_its_opener_does_not_hold() {
+    let after = opening_with_anchored_grants(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }] }));
+    assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("exec") && e.contains("exe")), "{after}");
+}
+
 fn opened_with(options: serde_json::Value) -> serde_json::Value {
     let kernel = opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
@@ -2678,6 +2707,36 @@ mod kernel_step {
         let kernel = stepping(step_grant(), &[as_entry]);
         let failure = refusal(&kernel, "STEP_0");
         assert!(failure.contains("a delivery is not an entry"), "{failure}");
+    }
+
+    fn watching_guest() -> serde_json::Value {
+        json!({
+            "name": "Watching",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "G",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "heard", "type": "string" }, { "name": "from", "type": "string" }] },
+                "traits": [
+                    { "name": "Src", "linkedEntity": "Cell", "emits": [{ "event": "X" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "X"]] }] } },
+                    { "name": "Watcher", "linkedEntity": "Cell",
+                      "listens": [{ "event": "X", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Src" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "HEARD", "effects": [["set", "@entity.heard", "@event.event"], ["set", "@entity.from", "@event.source.trait"]] }
+                      ] } }
+                ]
+            }]
+        })
+    }
+
+    // G-CROSS-940: a delivery stepped in isolation reads the event view a native delivery reads.
+    #[test]
+    fn a_delivery_stepped_in_isolation_reads_the_event_and_the_emitter_it_came_from() {
+        let delivery = json!({ "trait": "Watcher", "from": "idle", "delivery": { "at": 0 }, "payload": {}, "emitter": "Src", "entity": {} });
+        let kernel = stepping_over(watching_guest(), step_grant(), &[delivery]);
+        let got = step(&kernel, 0);
+        assert_eq!(got["entity"]["heard"], "X", "{got}");
+        assert_eq!(got["entity"]["from"], "Src", "{got}");
     }
 
     fn mount_delivery(route: &str) -> serde_json::Value {

@@ -31,11 +31,17 @@ pub struct DispatchMemory {
     deliveries: HashMap<String, SharedLog<Arc<Value>>>,
     left: HashMap<String, SharedLog<String>>,
     delivered: usize,
+    repainted: Arc<orbital_core_base::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl DispatchMemory {
     pub fn delivered(&self) -> usize {
         self.delivered
+    }
+
+    /// The dispatch's one repaint set: a child is repainted once per dispatch (G-CROSS-662).
+    pub(crate) fn repaint_set(&self) -> Arc<orbital_core_base::sync::Mutex<std::collections::HashSet<String>>> {
+        Arc::clone(&self.repainted)
     }
 
     pub fn count_delivery(&mut self) {

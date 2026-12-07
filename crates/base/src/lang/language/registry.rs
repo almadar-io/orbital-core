@@ -7,7 +7,7 @@
 //! plus running `cargo build` is enough to update the validator.
 //!
 //! See `docs/Lolo_Language_Spec_v3_PLAN.md` Section 8 for context.
-use crate::json_value::from_json_str;
+use crate::json_value::{from_json_str, from_json_value};
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -286,6 +286,22 @@ pub enum OperatorEvaluation {
     Form,
 }
 
+/// The grant needs this orb can read: a need naming a capability variant a newer language added is a typed skip, so a
+/// 1.x reader still loads a 1.y table (owner ruling 2026-11-08). The preflight refuses an unreadable need of an
+/// operator this orb carries.
+fn readable_grant_needs<'de, D>(deserializer: D) -> Result<Option<Vec<crate::os_grants::OsGrantNeed>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    Ok(entries.map(|entries| {
+        entries
+            .iter()
+            .filter_map(|entry| from_json_value::<crate::os_grants::OsGrantNeed>(entry).ok())
+            .collect()
+    }))
+}
+
 /// Metadata for a single operator parsed from `operators.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddedOperator {
@@ -410,7 +426,7 @@ pub struct EmbeddedOperator {
     pub host: Option<String>,
     /// What an `os/` or `kv/` call needs from the program's grants (`grant` in the operator table); `Some(vec![])` for
     /// a call on a handle, `None` on every other operator.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "readable_grant_needs")]
     pub grant: Option<Vec<crate::os_grants::OsGrantNeed>>,
     /// Set on the host effects (`closedCall` in the operator table): the validator holds the call to its declared
     /// arity, options and request.

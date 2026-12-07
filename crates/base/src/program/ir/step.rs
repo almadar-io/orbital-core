@@ -221,7 +221,10 @@ impl fmt::Display for Inst {
                 f.write_str(")")?;
             }
             Op::Effect { effect, operands } => {
-                write!(f, "effect {}(", effect.kind())?;
+                match effect.as_ref() {
+                    crate::ir::effects::OirEffect::Custom { name, .. } => write!(f, "effect {name}(")?,
+                    other => write!(f, "effect {}(", other.kind())?,
+                }
                 args(f, operands)?;
                 f.write_str(")")?;
             }

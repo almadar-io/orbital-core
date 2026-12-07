@@ -3451,6 +3451,66 @@ mod static_check {
         assert!(has(&idle, OsGrantFindingCode::Unused), "control: no call at all");
     }
 
+    fn run_final(grant: serde_json::Value, effects: serde_json::Value, config: serde_json::Value) -> Vec<OsGrantFinding> {
+        final_of(grant, None, effects, config)
+    }
+
+    #[test]
+    fn an_object_merge_over_a_knob_is_decided_by_the_knob_value_in_the_finished_pass() {
+        let grant = json!({"anchored": {"fs": [{"anchor": "cwd", "glob": "work/**", "modes": ["read"]}]}});
+        let effects = json!([["os/read-file", ["object/merge", "@config.root", {"path": "work/a.txt"}]]]);
+        let root = |anchor: &str| json!({ "root": { "type": "object", "default": {"anchor": anchor, "path": "."} } });
+        let covered = run_final(grant.clone(), effects.clone(), root("cwd"));
+        assert!(!covered.iter().any(|f| f.code == OsGrantFindingCode::TargetNotStatic), "{covered:?}");
+        assert!(covered.is_empty(), "{covered:?}");
+        let other = run_final(grant, effects, root("exe-dir"));
+        assert!(has(&other, OsGrantFindingCode::Missing), "control: another anchor is not covered: {other:?}");
+    }
+
+    #[test]
+    fn a_grant_a_guest_open_uses_is_not_unused() {
+        let grant = json!({"kernel": [{"target": "guest", "kinds": ["spawn", "declared", "program"]}]});
+        let open = json!([["program/open", "App", {"declared": true, "program": true}]]);
+        assert!(run_final(grant.clone(), open, json!({})).is_empty());
+        let idle = run_final(grant, json!([]), json!({}));
+        assert!(has(&idle, OsGrantFindingCode::Unused), "control: no call at all");
+    }
+
+    #[test]
+    fn an_env_grant_a_credential_names_is_not_unused() {
+        let grant = json!({"env": ["OPEN_ROUTER_API_KEY"]});
+        let send = json!([["emit", "ASK", {"auth": {"credential": "OPEN_ROUTER_API_KEY"}}]]);
+        assert!(run_final(grant.clone(), send, json!({})).is_empty());
+        let other = json!([["emit", "ASK", {"auth": {"credential": "OTHER"}}]]);
+        assert!(has(&run_final(grant, other, json!({})), OsGrantFindingCode::Unused), "control: another credential");
+    }
+
+    #[test]
+    fn an_arena_grant_is_used_by_an_arena_made_with_a_capacity_the_call_does_not_state() {
+        let grant = json!({"mem": [{"target": "arena:1024", "kinds": ["create"]}]});
+        let make = json!([["mem/arena-new", "private", "@payload.bytes"]]);
+        let found = run_final(grant, make, json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+    }
+
+    #[test]
+    fn an_env_named_net_grant_covers_a_host_chosen_per_call_at_its_port() {
+        let allowed = OsGrants {
+            anchored: AnchoredGrants {
+                net: vec![AnchoredNetGrant {
+                    host: NetPart::Anchor(GrantAnchor::Env("EMULATOR_HOST".into())),
+                    port: NetPart::Literal("8080".into()),
+                    kinds: vec![NetKind::Tcp],
+                }],
+                ..AnchoredGrants::default()
+            },
+            ..OsGrants::default()
+        };
+        assert!(allowed.net_pattern_allows(8080, &[NetKind::Tcp]));
+        assert!(!allowed.net_pattern_allows(9090, &[NetKind::Tcp]), "control: another port");
+        assert!(!allowed.net_pattern_allows(8080, &[NetKind::Udp]), "control: another kind");
+    }
+
     #[test]
     fn the_finished_pass_decides_a_config_fed_anchored_spawn_cwd_by_its_value() {
         let grant = json!({

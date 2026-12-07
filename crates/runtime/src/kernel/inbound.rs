@@ -47,7 +47,7 @@ impl RuntimeKernel {
         raw_body: &str,
         credential: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.program_turn().start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
+        self.program_turn().start_inbound(route, headers, raw_body, credential)
     }
 
     /// [`Self::start_inbound`] run straight through, for a blocking host: the delivery's whole answer.
@@ -212,6 +212,18 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// [`RuntimeKernel::start_inbound`] begun on this turn, so the delivery runs in the delivery chain this turn steps in
+    /// (EXEC-INBOUND-1).
+    pub fn start_inbound<'a>(
+        &self,
+        route: &InboundRoute,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        raw_body: &str,
+        credential: Option<&str>,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
+    }
+
     /// [`RuntimeKernel::start_inbound`] for a delivery its session's own process runs ([`RuntimeKernel::inbound_session`]):
     /// dispatched as that session's viewer dispatches to the handler, so `@user` is the identity bound to the session (EXEC-FIELD-3).
     pub fn start_inbound_in_session<'a>(

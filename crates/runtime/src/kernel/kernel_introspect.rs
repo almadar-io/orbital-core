@@ -564,6 +564,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let mut keyed: Option<String> = None;
+        let mut delivery_view: Option<DispatchView> = None;
         let trigger: String;
         if let Some(at) = input.delivery {
             let listen = trait_def
@@ -643,6 +644,11 @@ impl crate::kernel::Turn<'_> {
                     return Ok(answer);
                 }
             }
+            let source = input.emitter.map(|emitter| self.emit_source(emitter)).unwrap_or_default();
+            delivery_view = Some(DispatchView {
+                event: Arc::new(crate::effects::response::delivery_record_value(&listen.event, &input.payload, &source)),
+                ..DispatchView::default()
+            });
             if let Some(mapping) = listen.payload_mapping.as_ref() {
                 let ctx = BindingContextBuilder::new().payload(input.payload.clone()).build();
                 input.payload = super::envelope::mapped_listen_payload(&Evaluator::new(), &ctx, Some(mapping), &input.payload);
@@ -707,7 +713,6 @@ impl crate::kernel::Turn<'_> {
         if commit
             && input.entry
             && !input.own
-            && input.host.is_none()
             && entity_id.is_none()
             && crate::effects::response::LifecycleEvent::parse(event).is_some()
         {
@@ -777,7 +782,7 @@ impl crate::kernel::Turn<'_> {
                 .map_err(|error| Fault::Kernel(KernelError::Internal(error)))
             }
             (None, Some(tick)) => self.process_tick_in_dispatch(input.trait_name, row, row, tick),
-            (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), None, false),
+            (None, None) => self.process_event_in_dispatch(input.trait_name, entity_id, event, Arc::new(input.payload), delivery_view.as_ref(), false),
         };
         let framed = (input.host.is_none() && ran.is_ok()).then(|| self.step_frame(input.trait_name, row));
         drop(_kernel_answers);

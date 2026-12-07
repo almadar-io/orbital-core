@@ -223,12 +223,8 @@ impl Relation<'_> {
                             if field.required && !found.required && found.default.is_none() {
                                 return None;
                             }
-                            // A member neither side requires may be missing either way, whether it reads as `T?` or `T`.
-                            let found_type =
-                                match (&found.field_type, field.required || found.required) {
-                                    (OirType::Optional { inner }, false) => inner.as_ref(),
-                                    (other, _) => other,
-                                };
+                            // Missing is not null: a `T?` member carries null, which a `T` member refuses (G-ORBITAL-CORE-338).
+                            let found_type = &found.field_type;
                             if self.checked || !is_unknowable(found_type) {
                                 explicit |= self
                                     .sub(found_type, &field.field_type, progress + 1)?
@@ -362,6 +358,11 @@ impl Relation<'_> {
             // Enum/Trait are erased to "string"; a string-kind source is the
             // kind-level equality the legacy predicate admitted.
             OirType::Enum { .. } | OirType::Trait => match src {
+                OirType::String
+                    if matches!(dst, OirType::Enum { name } if literal_union_members(name).is_some()) =>
+                {
+                    Some(Coercion::Explicit)
+                }
                 _ if is_string_kind(src) => Some(Coercion::Identity),
                 _ => None,
             },

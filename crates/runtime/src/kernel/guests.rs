@@ -509,7 +509,8 @@ pub(crate) fn run_session(
         event,
         None,
         &[],
-    );
+    )
+    .map_err(|refused| crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors })?;
     if let (Some((event, payload)), Value::Object(fields)) = (replied, &mut answer) {
         let mut reply = ValueMap::default();
         reply.insert("event".into(), Value::string(event));
@@ -1252,7 +1253,28 @@ pub(super) fn paints_of(
     (rendered, navigations)
 }
 
+/// A guest step's answer, its rows checked against their declarations as a client checks the rows of a served response
+/// (G-ORBITAL-CORE-134): one program, one verdict on both paths.
 fn guest_answer(
+    kernel: &RuntimeKernel,
+    orbitals: &std::collections::HashMap<String, String>,
+    guest: Option<&str>,
+    page: Option<(&[String], Option<&str>)>,
+    embedded: &std::collections::HashSet<String>,
+    outcomes: &[(String, ProcessEventResult)],
+    seed_trait: &str,
+    event: &str,
+    access: Option<&super::page_circuit::PageAccessVerdict>,
+    rerenders: &[super::Rerender],
+) -> Result<Value, AgentPortFailure> {
+    let response = EventResponse::from_process_results(outcomes, seed_trait, event);
+    if let Some(misfit) = kernel.response_rows_misfit(&response) {
+        return Err(failure(format!("the guest's step answers a row that does not fit its declaration: {misfit}")));
+    }
+    Ok(guest_answer_unchecked(kernel, orbitals, guest, page, embedded, outcomes, seed_trait, event, access, rerenders))
+}
+
+fn guest_answer_unchecked(
     kernel: &RuntimeKernel,
     orbitals: &std::collections::HashMap<String, String>,
     guest: Option<&str>,
@@ -1844,7 +1866,7 @@ impl RuntimeKernel {
                 let (legs, awaiting) = planned(&wire);
                 let orbitals = painter_orbitals(kernel, &ran);
                 let embeds = session.route.read().embedded.clone();
-                let mut answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &trait_name, &event, None, &[]);
+                let mut answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &trait_name, &event, None, &[])?;
                 if let Value::Object(fields) = &mut answer {
                     fields.insert("seedRow".into(), seed_row);
                 }
@@ -2288,7 +2310,7 @@ impl crate::kernel::Turn<'_> {
                 "INIT",
                 Some(&access),
                 &[],
-            );
+            )?;
             if let (Some(client), Value::Object(fields)) = (client, &mut answer) {
                 fields.insert("client".into(), client);
             }
@@ -2462,7 +2484,7 @@ impl crate::kernel::Turn<'_> {
             "INIT",
             Some(&access),
             &[],
-        );
+        )?;
         if let Value::Object(fields) = &mut answer {
             let seeds = seeds
                 .iter()
@@ -2594,7 +2616,7 @@ impl crate::kernel::Turn<'_> {
                 Value::String(name) => Some(name.as_str()),
                 _ => None,
             };
-            return Ok(guest_answer(
+            return guest_answer(
                 guest,
                 &std::collections::HashMap::new(),
                 name,
@@ -2605,7 +2627,7 @@ impl crate::kernel::Turn<'_> {
                 "INIT",
                 Some(&access),
                 &[],
-            ));
+            );
         }
         let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
         let fresh: Vec<MountSeed> = {
@@ -2645,7 +2667,7 @@ impl crate::kernel::Turn<'_> {
             "INIT",
             Some(&access),
             &[],
-        );
+        )?;
         if let (false, Value::Object(fields)) = (mount, &mut answer) {
             let unmounted = fresh
                 .iter()
@@ -2712,7 +2734,8 @@ impl crate::kernel::Turn<'_> {
             "",
             None,
             &rerenders,
-        );
+        )
+        .map_err(|refused| refused.error)?;
         if let Value::Object(fields) = &mut answer {
             fields.insert("dispatches".into(), Value::Array(dispatches.into()));
             if !runs.is_empty() {
@@ -2877,7 +2900,7 @@ impl crate::kernel::Turn<'_> {
                 let (outcomes, seed_trait, event) = host.finish_plain(leg).map_err(failure)?;
                 let embedded = session.route.read().embedded.clone();
                 let orbitals = painter_orbitals(&session.kernel, &outcomes);
-                Ok(guest_answer(&session.kernel, &orbitals, None, None, &embedded, &outcomes, &seed_trait, &event, None, &[]))
+                guest_answer(&session.kernel, &orbitals, None, None, &embedded, &outcomes, &seed_trait, &event, None, &[])
             }
             Some("abandon") => abandon_leg(host.as_ref(), options),
             other => Err(failure(format!("program/dispatch: a plain leg's lolo is \"begin\", \"finish\" or \"abandon\", not {other:?}"))),
@@ -2927,7 +2950,7 @@ impl crate::kernel::Turn<'_> {
             return Err(failure("program/dispatch: the ask was made on a row frame, which a guest's viewer cannot return to yet"));
         }
         let Some((event, payload)) = route(&ask, &outcome) else {
-            return Ok(guest_answer(
+            return guest_answer(
                 &session.kernel,
                 &std::collections::HashMap::new(),
                 None,
@@ -2938,7 +2961,7 @@ impl crate::kernel::Turn<'_> {
                 "",
                 None,
                 &[],
-            ));
+            );
         };
         let target = ask.completion.map(|c| c.trait_name).unwrap_or_default();
         let payload = self.copy_into(session, &payload)?;
@@ -3086,7 +3109,7 @@ impl crate::kernel::Turn<'_> {
             event,
             None,
             &[],
-        );
+        )?;
         if let Some(name) = viewer.as_deref() {
             let stepped_in: Arc<str> = Arc::from(name);
             let sessions = vec![Some(stepped_in); outcomes.len()];
@@ -3175,7 +3198,7 @@ impl crate::kernel::Turn<'_> {
         let embedded = session.route.read().embedded.clone();
         let orbitals = painter_orbitals(guest, &outcomes);
         let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
-        let mut answer = guest_answer(guest, &orbitals, None, None, &embedded, &outcomes, &seed_trait, "", None, &[]);
+        let mut answer = guest_answer(guest, &orbitals, None, None, &embedded, &outcomes, &seed_trait, "", None, &[])?;
         stamp_owners(&mut answer, &guest.outcome_owners_in(&outcomes, Some(&stepped_in), &starts), &stepped_in, viewer.is_some());
         if let Value::Object(fields) = &mut answer {
             fields.insert("ran".into(), Value::array(ran));
