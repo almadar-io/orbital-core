@@ -44,7 +44,13 @@ pub enum Effect {
 
     /// `["persist", "batch", <ops>, { emit }?]` — many rows in one effect. `ops`
     /// is evaluated at execution time to an array of `["create"|"update"|"delete", …]`.
-    PersistBatch { ops: Value, emit: Option<FetchEmit> },
+    /// `targets`: the entities the batch may write, as its options declare them; an op naming another is refused.
+    PersistBatch {
+        ops: Value,
+        emit: Option<FetchEmit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        targets: Option<Vec<String>>,
+    },
 
     /// Call an external service
     CallService {

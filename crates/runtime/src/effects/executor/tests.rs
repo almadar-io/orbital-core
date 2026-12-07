@@ -1044,12 +1044,13 @@ mod derived_fields {
                 ["update", "Person", "b1", { "email": "Uno@X.Y" }]
             ])),
             emit: None,
+            targets: None,
         };
         let result = executor.execute(&batch, &ctx);
         assert!(result.is_executed(), "{result:?}");
         assert_eq!(stored(&persistence, "b2")["emailKey"], json!("two@x.y"));
         assert!(stored(&persistence, "b1").get("email").is_some());
-        let plain = Effect::PersistBatch { ops: v(json!([["create", "Other", { "id": "o1", "email": "A@B.C" }]])), emit: None };
+        let plain = Effect::PersistBatch { ops: v(json!([["create", "Other", { "id": "o1", "email": "A@B.C" }]])), emit: None, targets: None };
         assert!(executor.execute(&plain, &ctx).is_executed());
         assert!(persistence.read("Other", "o1").unwrap().as_object().unwrap().get("emailKey").is_none());
     }
@@ -1097,7 +1098,7 @@ mod derived_fields {
             assert_eq!(result.code, Some(ServerEffectCode::DerivedFailed), "{message}");
         }
         assert!(persistence.find("Person", "p1").unwrap().is_none() && persistence.find("Person", "p2").unwrap().is_none(), "nothing stored, no null");
-        let batch = Effect::PersistBatch { ops: v(json!([["create", "Person", { "id": "p3", "email": "a" }]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["create", "Person", { "id": "p3", "email": "a" }]])), emit: None, targets: None };
         let failed = executor.execute(&batch, &ctx);
         assert!(failed.is_failed(), "{failed:?}");
         assert_eq!(failed.code, Some(ServerEffectCode::DerivedFailed), "a batch op reports the same code");
@@ -1122,6 +1123,7 @@ mod derived_fields {
         let batch = Effect::PersistBatch {
             ops: v(json!([["upsert", "Person", { "id": "a", "name": "new" }], ["upsert", "Person", { "id": "b", "name": "fresh" }]])),
             emit: None,
+            targets: None,
         };
         let result = executor.execute(&batch, &BindingContext::new());
         assert!(result.is_executed(), "{result:?}");
@@ -1144,6 +1146,7 @@ mod derived_fields {
                 ["update", "Person", "missing", { "name": "z" }]
             ])),
             emit: None,
+            targets: None,
         };
         let result = executor.execute(&batch, &BindingContext::new());
         assert!(result.is_failed(), "{result:?}");
@@ -1156,7 +1159,7 @@ mod derived_fields {
     fn a_batch_upsert_without_an_id_fails_as_the_single_upsert_does() {
         let (executor, persistence) = executor(vec![], None, &[]);
         let ctx = BindingContext::new();
-        let batch = Effect::PersistBatch { ops: v(json!([["upsert", "Person", { "name": "no id" }]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["upsert", "Person", { "name": "no id" }]])), emit: None, targets: None };
         let batched = executor.execute(&batch, &ctx);
         let single = executor.execute(&persist(PersistOperation::Upsert, "Person", None, json!({ "name": "no id" })), &ctx);
         assert!(batched.is_failed() && single.is_failed(), "{batched:?} {single:?}");
@@ -1167,9 +1170,36 @@ mod derived_fields {
     }
 
     #[test]
+    fn a_batch_writing_an_entity_its_targets_do_not_list_is_refused_and_writes_nothing() {
+        let (executor, persistence) = executor(vec![], None, &[]);
+        let batch = Effect::PersistBatch {
+            ops: v(json!([["create", "Person", { "id": "a", "name": "listed" }], ["create", "Order", { "id": "o1" }]])),
+            emit: None,
+            targets: Some(vec!["Person".to_string()]),
+        };
+        let result = executor.execute(&batch, &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert!(result.error.clone().unwrap().contains("persist batch writes Order, which its targets do not list: Person"), "{result:?}");
+        assert!(persistence.list("Person").unwrap().is_empty(), "nothing of the batch is written");
+    }
+
+    #[test]
+    fn control_a_batch_writing_only_its_targets_writes() {
+        let (executor, persistence) = executor(vec![], None, &[]);
+        let batch = Effect::PersistBatch {
+            ops: v(json!([["create", "Person", { "id": "a", "name": "listed" }]])),
+            emit: None,
+            targets: Some(vec!["Person".to_string(), "Order".to_string()]),
+        };
+        let result = executor.execute(&batch, &BindingContext::new());
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(stored(&persistence, "a")["name"], json!("listed"));
+    }
+
+    #[test]
     fn control_an_unknown_batch_action_is_still_refused() {
         let (executor, _) = executor(vec![], None, &[]);
-        let batch = Effect::PersistBatch { ops: v(json!([["rekey", "Person", "a"]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["rekey", "Person", "a"]])), emit: None, targets: None };
         let result = executor.execute(&batch, &BindingContext::new());
         assert!(result.is_failed(), "{result:?}");
         assert!(result.error.clone().unwrap().contains("Unknown batch operation action: rekey"), "{result:?}");
@@ -1225,6 +1255,7 @@ mod derived_fields {
                 ["update", "Person", "b1", { "email": "Uno@X.Y" }]
             ])),
             emit: None,
+            targets: None,
         }
     }
 
@@ -2033,7 +2064,7 @@ mod field_updates {
         };
         let refused = executor.execute(&upsert, &viewer("u1", "member"));
         assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
-        let batch = Effect::PersistBatch { ops: v(json!([["update", "Member", "u1", { "teamId": "t9" }]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["update", "Member", "u1", { "teamId": "t9" }]])), emit: None, targets: None };
         let denied = executor.execute(&batch, &viewer("u1", "member"));
         assert!(denied.is_failed(), "{denied:?}");
         assert_eq!(row(&store)["teamId"], json!(""));
@@ -2093,7 +2124,7 @@ mod field_updates {
         let refused = executor.execute(&upsert, &viewer("u1", "admin"));
         assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
         assert!(format!("{refused:?}").contains("@Create denied"), "{refused:?}");
-        let batch = Effect::PersistBatch { ops: v(json!([["create", "Invite", { "id": "i3", "name": "Ada" }]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["create", "Invite", { "id": "i3", "name": "Ada" }]])), emit: None, targets: None };
         let batched = executor.execute(&batch, &viewer("u1", "admin"));
         assert!(batched.is_failed(), "{batched:?}");
         assert!(store.find("Invite", "i2").unwrap().is_none() && store.find("Invite", "i3").unwrap().is_none());
@@ -2158,11 +2189,11 @@ mod field_updates {
         let pushed = EffectExecutor::server()
             .with_persistence(Arc::new(super::derived_fields::Pushing(store.clone())))
             .with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
-        let batch = Effect::PersistBatch { ops: v(json!([["update", "Member", "u1", { "teamId": "t9" }]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["update", "Member", "u1", { "teamId": "t9" }]])), emit: None, targets: None };
         let denied = pushed.execute(&batch, &viewer("u1", "member"));
         assert!(denied.is_failed(), "{denied:?}");
         assert_eq!(row(&store)["teamId"], json!(""));
-        let other = Effect::PersistBatch { ops: v(json!([["update", "Member", "u1", { "name": "Ada L" }]])), emit: None };
+        let other = Effect::PersistBatch { ops: v(json!([["update", "Member", "u1", { "name": "Ada L" }]])), emit: None, targets: None };
         assert!(pushed.execute(&other, &viewer("u1", "member")).is_executed(), "control: a batch op that names no ruled field is pushed as before");
     }
 }
@@ -2219,7 +2250,7 @@ mod declared_defaults {
     #[test]
     fn every_create_of_a_batch_stores_the_defaults() {
         let store = Arc::new(InMemoryPersistence::new());
-        let batch = Effect::PersistBatch { ops: v(json!([["create", "Leave", { "id": "b1" }], ["create", "Leave", { "id": "b2", "status": "approved" }]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["create", "Leave", { "id": "b1" }], ["create", "Leave", { "id": "b2", "status": "approved" }]])), emit: None, targets: None };
         let result = executor(store.clone()).execute(&batch, &BindingContext::new());
         assert!(result.is_executed(), "{result:?}");
         assert_eq!((stored(&store, "Leave", "b1")["status"].clone(), stored(&store, "Leave", "b2")["status"].clone()), (json!("pending"), json!("approved")));
@@ -2366,7 +2397,7 @@ mod stamps {
     #[test]
     fn every_create_and_upsert_of_a_batch_is_stamped() {
         let store = Arc::new(InMemoryPersistence::new());
-        let batch = Effect::PersistBatch { ops: v(json!([["create", "Pref", { "id": "b1" }], ["upsert", "Pref", { "id": "b2" }]])), emit: None };
+        let batch = Effect::PersistBatch { ops: v(json!([["create", "Pref", { "id": "b1" }], ["upsert", "Pref", { "id": "b2" }]])), emit: None, targets: None };
         assert!(executor(store.clone(), both_millis(), vec![]).execute(&batch, &ctx_at(NOW)).is_executed());
         assert_eq!((stored(&store, "b1")["createdAt"].clone(), stored(&store, "b2")["createdAt"].clone()), (json!(NOW), json!(NOW)));
     }

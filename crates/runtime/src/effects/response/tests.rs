@@ -325,7 +325,7 @@ fn persist_create(rows: usize) -> Effect {
 }
 
 fn persist_batch(rows: usize) -> Effect {
-    Effect::PersistBatch { ops: bulk_value(rows), emit: None }
+    Effect::PersistBatch { ops: bulk_value(rows), emit: None, targets: None }
 }
 
 fn result_with(effects: Vec<EffectResult>) -> ProcessEventResult {

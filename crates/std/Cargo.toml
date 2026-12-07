@@ -2,7 +2,7 @@
 name = "orbital-core-std"
 version = "18.0.0"
 edition = "2021"
-license = "BUSL-1.1"
+license = "FSL-1.1-ALv2"
 description = "The standard library's paths over core, alloc and hashbrown, for orbital-core's bare-metal build"
 
 [dependencies]

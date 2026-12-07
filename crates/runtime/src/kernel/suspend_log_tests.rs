@@ -184,6 +184,7 @@ fn batch_of(ids: &[&str]) -> Effect {
     Effect::PersistBatch {
         ops: from_json_value(&serde_json::Value::Array(ops)).unwrap(),
         emit: None,
+        targets: None,
     }
 }
 
@@ -247,6 +248,7 @@ fn bound_batch_of(ids: &[&str]) -> Effect {
     Effect::PersistBatch {
         ops: from_json_value(&serde_json::Value::Array(ops)).unwrap(),
         emit: None,
+        targets: None,
     }
 }
 
