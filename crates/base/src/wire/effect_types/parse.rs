@@ -142,7 +142,7 @@ pub(super) fn parse_set(args: &[SExpression]) -> Option<Effect> {
 /// literal data token as `id` (C-PERSIST-UPDATE-TRAILING-EMIT-MISPARSED).
 pub fn strip_trailing_emit_options(args: &[SExpression]) -> &[SExpression] {
     match args.last().and_then(|a| a.as_object()) {
-        Some(obj) if obj.contains_key("emit") || obj.contains_key("where") => {
+        Some(obj) if obj.contains_key("emit") || obj.contains_key("where") || obj.contains_key("targets") => {
             &args[..args.len() - 1]
         }
         _ => args,
@@ -183,7 +183,9 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         let emit = args
             .get(2)
             .and_then(|a| parse_emit_config(&Value::from(a.clone())));
-        return Some(Effect::PersistBatch { ops, emit });
+        let targets = crate::persist_batch::batch_declared_targets(args)
+            .map(|set| set.into_iter().map(str::to_string).collect());
+        return Some(Effect::PersistBatch { ops, emit, targets });
     }
     if args.len() < 3 {
         return None;

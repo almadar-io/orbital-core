@@ -334,6 +334,7 @@ mod absent_not_null_tests {
                 Effect::PersistBatch {
                     ops: Value::array(Vec::new()),
                     emit: Some(routes()),
+                    targets: None,
                 },
             ),
         ] {
@@ -369,7 +370,7 @@ mod absent_not_null_tests {
         let ctx = BindingContext::new();
         for effect in [
             persist(PersistOperation::Create, None),
-            Effect::PersistBatch { ops: Value::array(Vec::new()), emit: Some(routes()) },
+            Effect::PersistBatch { ops: Value::array(Vec::new()), emit: Some(routes()), targets: None },
         ] {
             let mut failed = EffectResult::failed(effect.clone(), "boom");
             failed.error = None;

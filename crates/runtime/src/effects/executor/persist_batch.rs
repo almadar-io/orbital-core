@@ -286,10 +286,11 @@ impl EffectExecutor {
     /// each op through [`Self::persist_resolved`] and stops at the first failure with earlier ops written.
     /// Success returns `{ operations, completedCount, totalCount }`, the shape
     /// `emit_contract::PERSIST_BATCH_FIELDS` declares.
-    pub(super) fn do_persist_batch(&self, ops: &Value, ctx: &BindingContext) -> EffectResult {
+    pub(super) fn do_persist_batch(&self, ops: &Value, targets: Option<&[String]>, ctx: &BindingContext) -> EffectResult {
         let effect = Effect::PersistBatch {
             ops: ops.clone(),
             emit: None,
+            targets: targets.map(<[String]>::to_vec),
         };
         let Some(persistence) = self.persistence.clone() else {
             return Self::no_store_handler(effect, "Persist batch", "", "no persistence handler configured");
@@ -343,6 +344,12 @@ impl EffectExecutor {
                 return EffectResult::failed(
                     effect,
                     &format!("Invalid batch operation format: {item:?}"),
+                );
+            }
+            if let Some(targets) = targets.filter(|t| !t.iter().any(|t| t == entity)) {
+                return EffectResult::failed(
+                    effect,
+                    &format!("persist batch writes {entity}, which its targets do not list: {}", targets.join(", ")),
                 );
             }
             let (operation, row_id, data): (PersistOperation, Option<String>, Value) = match action

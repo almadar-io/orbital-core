@@ -276,6 +276,20 @@ impl crate::kernel::Turn<'_> {
             &[],
             &mut out,
         );
+        // Each delivery names the trait it reaches, so a listen can keep to its own page's mounts.
+        let with_listener = |value: &Value, name: &str| match value {
+            Value::Object(fields) => {
+                let mut fields = fields.clone();
+                fields.insert("listener".into(), Value::string(name.to_string()));
+                Value::Object(fields)
+            }
+            other => other.clone(),
+        };
+        for item in &mut out {
+            item.payload = Arc::new(with_listener(&item.payload, &item.trait_name));
+            item.source_payload = Arc::new(with_listener(&item.source_payload, &item.trait_name));
+            item.payload_digest = None;
+        }
         Ok((Some(page), out.into()))
     }
 

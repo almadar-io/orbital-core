@@ -181,7 +181,7 @@ pub(super) fn exec(
                 Some("batch") => match args.get(1).and_then(batch_tuples) {
                     // Built at run time: what it writes is unknown, but which entities is known when every op is a
                     // template naming its entity; the others' invariants owe it nothing.
-                    None => match args.get(1).and_then(batch_written_entities) {
+                    None => match args.get(1).and_then(batch_written_entities).or_else(|| batch_declared_targets(&items[1..])) {
                         Some(entities) => {
                             for entity in entities {
                                 path.writes.push(Write {
@@ -354,13 +354,15 @@ impl WriteReach {
         };
         match items.first().and_then(|h| h.as_str()) {
             Some("set" | "fetch") => self.frame = true,
-            Some("persist") => self.persist(strip_trailing_emit_options(&items[1..]), td),
+            Some("persist") => self.persist(&items[1..], td),
             _ => {}
         }
         items.iter().for_each(|i| self.walk(i, td));
     }
 
     fn persist(&mut self, args: &[SExpression], td: &TraitDefinition) {
+        let declared = batch_declared_targets(args);
+        let args = strip_trailing_emit_options(args);
         let name = |this: &mut Self, e: Option<&SExpression>| match e.and_then(|e| target_entity(td, e)) {
             Some(entity) => {
                 this.entities.insert(entity);
@@ -376,7 +378,7 @@ impl WriteReach {
                         }
                     }
                 }
-                None => match args.get(1).and_then(batch_written_entities) {
+                None => match args.get(1).and_then(batch_written_entities).or(declared) {
                     Some(entities) => self.entities.extend(entities.into_iter().map(str::to_string)),
                     None => self.unknown = true,
                 },

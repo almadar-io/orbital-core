@@ -558,6 +558,11 @@ fn host_answered(rows: Option<Arc<dyn EntitySource>>) -> (Arc<dyn EntitySource>,
 }
 
 impl EmbeddedServer {
+    /// Carry each executed hop's effects on the answers' `transitions`, for a verifier or debugger (P-049); off by default.
+    pub fn set_hop_effects(&self, carry: bool) {
+        self.kernel.set_hop_effects(carry);
+    }
+
     /// Register an already-resolved schema in a fresh server-role kernel.
     pub fn new(schema: OrbitalSchema) -> Result<Self, EntryError> {
         Self::with_lazy_source(schema, None)

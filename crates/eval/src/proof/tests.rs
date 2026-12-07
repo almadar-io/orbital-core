@@ -1711,3 +1711,38 @@ fn an_unconfirmed_model_names_the_calls_known_only_by_their_sign() {
         "control: its sign alone proves it non-negative"
     );
 }
+
+#[test]
+fn a_run_time_batch_owes_only_the_entities_its_targets_declare() {
+    let inv = row_invariant(json!([">=", "@entity.total", 0]));
+    let elsewhere = program(
+        json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [
+            ["persist", "batch", ["array/concat", "@payload.ops", []], { "targets": ["Invoice"] }]
+        ] }]),
+        J::Null,
+        inv.clone(),
+    );
+    assert!(verdicts(&elsewhere).is_empty(), "{:#?}", verdicts(&elsewhere));
+    let listed = program(
+        json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [
+            ["persist", "batch", ["array/concat", "@payload.ops", []], { "targets": ["Invoice", "Order"] }]
+        ] }]),
+        J::Null,
+        inv,
+    );
+    let owed = verdicts(&listed);
+    assert!(!owed.is_empty() && owed.iter().all(|(_, v)| matches!(v, Verdict::Unproved { .. })), "a listed target is still owed, as any row a built batch writes: {owed:#?}");
+}
+
+#[test]
+fn control_a_run_time_batch_without_targets_owes_every_entity() {
+    let inv = row_invariant(json!([">=", "@entity.total", 0]));
+    let schema = program(
+        json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [
+            ["persist", "batch", ["array/concat", "@payload.ops", []], { "emit": { "success": "INIT" } }]
+        ] }]),
+        J::Null,
+        inv,
+    );
+    assert!(matches!(only(&schema), Verdict::Violated { .. }));
+}

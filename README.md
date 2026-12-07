@@ -5,7 +5,7 @@
 **The Almadar kernel: IR types, the expression evaluator, the runtime kernel and the host ports every shell embeds.**
 
 [![CI](https://github.com/almadar-io/orbital-core/actions/workflows/ci.yml/badge.svg)](https://github.com/almadar-io/orbital-core/actions/workflows/ci.yml)
-[![License: BUSL-1.1](https://img.shields.io/badge/license-BUSL--1.1-blue)](LICENSE)
+[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue)](LICENSE)
 
 </div>
 
@@ -65,4 +65,4 @@ The language data is not baked into the crate: it is read from the installed pac
 
 ## License
 
-[Business Source License 1.1](LICENSE): free for non-commercial use and internal evaluation; commercial production use needs a licence from Almadar FZE. Converts to Apache-2.0 on 2030-02-01.
+[Functional Source License 1.1, Apache 2.0 future license](LICENSE) (FSL-1.1-ALv2): free for any use except a competing product or service; each release becomes Apache 2.0 two years after it ships.

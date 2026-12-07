@@ -425,11 +425,38 @@ pub fn batch_placement(ops: &SExpression, residence: &Residence) -> BatchPlaceme
     }
 }
 
+/// The entities a batch may write, as its options declare them: `["persist", "batch", <ops>, { "targets": [E, …] }]`.
+/// `args` are the persist arguments from "batch" on. `None` when no options object, no `targets` key, or a
+/// `targets` that is not a literal list of entity names.
+pub fn batch_declared_targets(args: &[SExpression]) -> Option<std::collections::BTreeSet<&str>> {
+    let options = args.get(2)?.as_object()?;
+    let items = as_items(options.get("targets")?)?;
+    items.iter().map(|t| t.as_str()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::json_value::from_json_value;
     use serde_json::json;
+
+    #[test]
+    fn a_batch_reads_the_targets_its_options_declare() {
+        let args = ops(json!(["batch", "@payload.ops", { "targets": ["Person", "Task"], "emit": { "success": "DONE" } }]));
+        let SExpression::Array(args) = args else { panic!() };
+        let declared = batch_declared_targets(&args).expect("declared");
+        assert_eq!(declared.into_iter().collect::<Vec<_>>(), ["Person", "Task"]);
+    }
+
+    #[test]
+    fn control_a_batch_without_a_literal_target_list_declares_none() {
+        for options in [json!({ "emit": { "success": "DONE" } }), json!({ "targets": "@config.list" }), json!({ "targets": ["Person", 3] })] {
+            let SExpression::Array(args) = ops(json!(["batch", "@payload.ops", options])) else { panic!() };
+            assert_eq!(batch_declared_targets(&args), None, "{options}");
+        }
+        let SExpression::Array(bare) = ops(json!(["batch", "@payload.ops"])) else { panic!() };
+        assert_eq!(batch_declared_targets(&bare), None);
+    }
 
     fn ops(v: serde_json::Value) -> SExpression {
         from_json_value(&v).unwrap()

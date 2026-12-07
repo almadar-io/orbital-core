@@ -59,7 +59,13 @@ fn run(event: &str, target: &str) -> EventResponse {
 }
 
 fn run_answering(event: &str, target: &str, create: IoAnswer) -> EventResponse {
+    run_with(event, target, create, true)
+}
+
+// A verifier asks for each hop's effects; a plain host does not (P-049).
+fn run_with(event: &str, target: &str, create: IoAnswer, hop_effects: bool) -> EventResponse {
     let server = EmbeddedServer::new(schema()).unwrap();
+    server.set_hop_effects(hop_effects);
     let request = EventRequest {
         event: event.to_string(),
         target_trait: Some(target.to_string()),
@@ -125,6 +131,15 @@ fn a_hop_carries_its_states_guard_and_effects() {
     let listener = &response.transitions.as_ref().unwrap()[1];
     assert_eq!(listener.guard_result, None);
     assert!(listener.effects.is_empty());
+}
+
+#[test]
+fn a_default_server_answer_carries_each_hops_identity_without_its_effects() {
+    let response = run_with("ENABLED", "Bridge", IoAnswer::Row(Ok(orbital_core_base::value::Value::Null)), false);
+    let seed = &response.transitions.as_ref().unwrap()[0];
+    assert_eq!((seed.trait_name.as_str(), seed.from.as_str(), seed.to.as_str(), seed.event.as_str()), ("Bridge", "idle", "on", "ENABLED"));
+    assert_eq!(seed.guard_result, Some(true));
+    assert!(response.transitions.as_ref().unwrap().iter().all(|hop| hop.effects.is_empty()), "{:?}", response.transitions);
 }
 
 #[test]
@@ -217,6 +232,7 @@ mod runtime_rows {
     #[test]
     fn a_runtime_create_is_kept_in_the_kernel_and_asks_nothing() {
         let server = EmbeddedServer::new(schema_with_runtime_saver()).unwrap();
+        server.set_hop_effects(true);
         let request = EventRequest { event: "SAVE".to_string(), target_trait: Some("Saver".to_string()), ..Default::default() };
         let ServerProgress::Done(response) = server.start("Main", request).unwrap() else { panic!("a runtime create asked the host") };
         assert_eq!(response.states.get("Saver").map(String::as_str), Some("saved"));
