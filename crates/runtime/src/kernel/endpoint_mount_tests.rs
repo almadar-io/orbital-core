@@ -842,3 +842,42 @@ fn control_a_param_the_leg_payload_carries_itself_wins() {
     let leg_payload: Value = from_json_value(&serde_json::json!({ "id": "from-leg" })).unwrap();
     assert_eq!(doc_init_id(leg_payload), serde_json::json!("from-leg"));
 }
+
+// A `$MOUNT` delivery names the trait it reaches (`listener`), so a listen can hear only its own page's mounts:
+// `when (array/includes ?traits ?listener)` (owner 2026-12-07; every page's layout listened to every mount).
+fn own_page_mount_kernel() -> RuntimeKernel {
+    let layout = |name: &str| serde_json::json!({
+        "name": name, "linkedEntity": "Note",
+        "listens": [{ "event": "$MOUNT", "triggers": "SEEN", "guard": ["array/includes", "@payload.traits", "@payload.listener"] }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "SEEN" }] }
+    });
+    entity_kernel(serde_json::json!([{
+        "name": "Main", "entity": entity_json("Note", &[]),
+        "traits": [layout("HomeLayout"), layout("DocsLayout")],
+        "pages": [
+            { "name": "Home", "path": "/", "traits": [{ "ref": "HomeLayout" }] },
+            { "name": "Docs", "path": "/docs", "traits": [{ "ref": "DocsLayout" }] }
+        ]
+    }]))
+}
+
+#[test]
+fn each_mount_delivery_names_the_trait_it_reaches() {
+    let k = nav_mount_kernel();
+    assert_eq!(mount_payload(&k, "/docs", None)["listener"], "Trail");
+}
+
+#[test]
+fn a_listen_guarded_on_its_own_name_hears_only_its_own_pages_mount() {
+    let k = own_page_mount_kernel();
+    let outcomes = k.dispatch_route_mount(Some("/docs"), &k.route_mounts("/docs"), None, Value::Null).unwrap();
+    let heard: Vec<String> = ran(&outcomes).into_iter().filter(|r| r.ends_with(":SEEN")).collect();
+    assert_eq!(heard, ["DocsLayout:SEEN"]);
+}
+
+#[test]
+fn control_an_unguarded_mount_listener_still_hears_every_route() {
+    let k = nav_mount_kernel();
+    let outcomes = k.dispatch_route_mount(Some("/"), &k.route_mounts("/"), None, Value::Null).unwrap();
+    assert!(ran(&outcomes).contains(&"Trail:SEEN".to_string()));
+}

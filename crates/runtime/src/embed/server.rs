@@ -236,6 +236,11 @@ fn host_answered() -> (Arc<dyn EntitySource>, KernelConfig) {
 }
 
 impl EmbeddedServer {
+    /// Carry each executed hop's effects on the answers' `transitions`, for a verifier or debugger (P-049); off by default.
+    pub fn set_hop_effects(&self, carry: bool) {
+        self.kernel.set_hop_effects(carry);
+    }
+
     /// Register an already-resolved schema in a fresh server-role kernel.
     pub fn new(schema: OrbitalSchema) -> Result<Self, EntryError> {
         Self::with_lazy_source(schema, None)
@@ -1259,7 +1264,7 @@ impl EmbeddedServer {
                         &seed.event,
                     ),
                 };
-                let hops = TransitionHop::of_outcomes(&outcomes);
+                let hops = TransitionHop::of_outcomes_with(&outcomes, self.kernel.hop_effects());
                 response.transitions = (!hops.is_empty()).then_some(hops);
                 self.kernel.stamp_emitted_sources(&mut response);
                 let mut writes = self.kernel.frame_writes(&outcomes, seed.entity_id.as_deref(), seed.mount);
