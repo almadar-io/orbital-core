@@ -16,6 +16,7 @@ pub mod codec {
 }
 pub use orbital_core_base::cron;
 pub use orbital_core_base::drawable;
+pub use orbital_core_base::client_hosts;
 pub mod effects {
     pub use orbital_core_base::effect_row;
     pub use orbital_core_base::emit_contract;

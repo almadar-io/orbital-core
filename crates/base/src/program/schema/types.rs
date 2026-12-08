@@ -144,6 +144,10 @@ pub struct OrbitalSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbound: Option<Vec<String>>,
 
+    /// `hosts: [...]` — the client hosts the program targets; every host when absent (G-CROSS-805).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<crate::client_hosts::ClientHost>>,
+
     /// The `os/` grants (`fs`, `exec`, `net`, `env`, `stdio`, `sys`, `desktop`): what the program's `os/` effects may touch.
     #[serde(rename = "osGrants", default, skip_serializing_if = "Option::is_none")]
     pub os_grants: Option<crate::os_grants::OsGrants>,

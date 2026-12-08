@@ -113,6 +113,8 @@ pub mod refusals;
 pub mod persist_batch;
 #[path = "contract/runs_on.rs"]
 pub mod runs_on;
+#[path = "contract/client_hosts.rs"]
+pub mod client_hosts;
 #[path = "contract/expects/mod.rs"]
 pub mod expects;
 #[path = "contract/external_inputs.rs"]

@@ -112,6 +112,7 @@ fn minimal_schema(app_theme: Option<ThemeRef>, orbitals: Vec<Orbital>) -> Orbita
         dispatch_kernel: None,
         egress: None,
         inbound: None,
+        hosts: None,
         os_grants: None,
         deployment: None,
     }

@@ -659,7 +659,7 @@ pub fn client_program_metadata(orbitals: &Value) -> ValueMap {
 }
 
 /// Every string at the head of an array under `value`: the operator of each call the program spells.
-fn collect_call_heads<'a>(value: &'a Value, heads: &mut std::collections::BTreeSet<&'a str>) {
+pub(crate) fn collect_call_heads<'a>(value: &'a Value, heads: &mut std::collections::BTreeSet<&'a str>) {
     match value {
         Value::Array(items) => {
             if let Some(Value::String(head)) = items.first() {
