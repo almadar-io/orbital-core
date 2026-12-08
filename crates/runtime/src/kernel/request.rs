@@ -170,6 +170,11 @@ impl crate::kernel::Turn<'_> {
         if let Some(answer) = self.answer_frames_since(request) {
             return Ok(Opened::Answered(answer));
         }
+        if caller.channel() == crate::effects::response::RequestChannel::Client {
+            if let Some(refused) = self.unmountable_start(orbital, request) {
+                return Ok(Opened::Answered(refused));
+            }
+        }
         if caller.input && request.target_trait.is_none() {
             return Err(RequestFailure::of("NO_TRAIT", 400, "program/dispatch: an input request names its trait"));
         }

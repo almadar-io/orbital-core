@@ -286,6 +286,20 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
+    /// Every trait a route page this session's viewer may open binds, its own and the ones it embeds (EXEC-ENDPOINT-3):
+    /// what a client may start (G-ORBITAL-CORE-351).
+    pub(crate) fn viewer_mountable_traits(&self) -> BTreeSet<String> {
+        let mut mountable = BTreeSet::new();
+        for page in self.route_pages() {
+            if matches!(self.page_access(&page, None), PageAccessVerdict::Denied { .. }) {
+                continue;
+            }
+            mountable.extend(self.trait_refs_from(&page.traits));
+            mountable.extend(page.traits);
+        }
+        mountable
+    }
+
     fn page_access(&self, page: &RoutePage, route: Option<&str>) -> PageAccessVerdict {
         let viewer = self.session_identity().map(|subject| subject.to_string());
         if page.access == Some(PageAccess::Public) || viewer.is_some() {

@@ -623,6 +623,43 @@ impl RuntimeKernel {
             .collect()
     }
 
+}
+
+impl crate::kernel::Turn<'_> {
+    /// A client request that starts a trait (a mount seed, or a lifecycle event) is refused unless a route page this
+    /// session's viewer may open binds that trait, itself or through `@trait.X`: a `boot` or endpoint trait, a trait of
+    /// a page the viewer is denied, or one no page binds never starts for a client (G-ORBITAL-CORE-351). Read once the
+    /// request's session is entered, so the verdict is that session's viewer's.
+    pub(crate) fn unmountable_start(&self, orbital: &str, request: &EventRequest) -> Option<EventResponse> {
+        let lifecycle = crate::effects::response::LifecycleEvent::parse(&request.event).is_some();
+        let started: Vec<(String, String)> = match request.mount_batch() {
+            Some(seeds) => seeds.iter().map(|seed| (seed.r#trait.clone(), seed.event.as_str().to_string())).collect(),
+            None if lifecycle => match &request.target_trait {
+                Some(target) => vec![(target.clone(), request.event.clone())],
+                None => self.traits_of_orbital(orbital).into_iter().map(|t| (t, request.event.clone())).collect(),
+            },
+            None => return None,
+        };
+        if started.is_empty() {
+            return None;
+        }
+        let mountable = self.viewer_mountable_traits();
+        started
+            .into_iter()
+            .find(|(trait_name, _)| !mountable.contains(trait_name))
+            .map(|(trait_name, event)| {
+                EventResponse::refused(
+                    TransitionRejectionCode::NotClientSendable,
+                    &trait_name,
+                    &event,
+                    format!("{trait_name}.{event}: no page this viewer may open mounts {trait_name}, so a client cannot start it"),
+                )
+            })
+    }
+}
+
+impl RuntimeKernel {
+
     /// Set the kernel's tracked light/dark toggle. Overrides the mode
     /// encoded in a declared theme's key suffix on every subsequent
     /// `@currentTheme` resolution (`resolve_theme`'s `requested_mode`).
