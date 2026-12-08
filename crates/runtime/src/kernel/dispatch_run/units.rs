@@ -1316,6 +1316,8 @@ impl crate::kernel::Turn<'_> {
                 tracing::error!(
                     target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
                     cap = cut.cap,
+                    trait_name = %cut.trait_name,
+                    event = %cut.event,
                     dropped = ?dropped,
                     "cascade:truncated",
                 );
