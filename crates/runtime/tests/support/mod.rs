@@ -86,7 +86,7 @@ pub mod identity {
     use orbital_core_base::value::Value;
 
     pub const SIGNER: &str = "TestSigner";
-    const EMULATOR_ISSUER: &str = "firebase-auth-emulator@example.com";
+    const UNSIGNED_ISSUER: &str = "unsigned-issuer@example.com";
 
     pub fn program(fields: &[&str]) -> OrbitalSchema {
         let mut declared = vec![json!({ "name": "id", "type": "string" })];
@@ -106,7 +106,7 @@ pub mod identity {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "transitions": [{ "from": "idle", "to": "idle", "event": "SIGN_IN", "effects": [
                             ["let", [["v", ["jws/verify", "@payload.token", [],
-                                { "issuer": EMULATOR_ISSUER, "audience": "test", "allowUnsigned": true }]]],
+                                { "issuer": UNSIGNED_ISSUER, "audience": "test", "allowUnsigned": true }]]],
                                 ["identity/sign-in", "@v"]]] },
                             { "from": "idle", "to": "idle", "event": "SIGN_OUT", "effects": [["identity/sign-out"]] }] }
                 }]
@@ -117,7 +117,7 @@ pub mod identity {
     pub fn token(subject: &str, claims: Json) -> String {
         let header = orbital_core_base::codec::base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
         let mut payload = json!({
-            "iss": EMULATOR_ISSUER, "aud": "test", "sub": subject, "exp": 4_000_000_000u64,
+            "iss": UNSIGNED_ISSUER, "aud": "test", "sub": subject, "exp": 4_000_000_000u64,
         });
         if let (Some(base), Json::Object(extra)) = (payload.as_object_mut(), claims) {
             base.extend(extra);

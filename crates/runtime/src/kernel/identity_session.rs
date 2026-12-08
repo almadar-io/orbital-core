@@ -503,9 +503,11 @@ impl crate::kernel::Turn<'_> {
             return Ok(self.sessions.anonymous.clone());
         }
         let run = self.run_identity();
+        // A step working for a viewer (a keyed row that viewer opened, EXEC-DIST-9) reads that viewer, not the run's own.
+        let steps_for = run.as_ref().and_then(|run| self.thread_asker().and_then(|asker| table_key(Some(&asker))).or_else(|| run.viewer.clone()));
         let binding = match &run {
             // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
-            Some(run) => match &run.viewer {
+            Some(run) => match &steps_for {
                 None => None,
                 Some(key) => {
                     let live = || self.records.identity(key);
@@ -535,13 +537,13 @@ impl crate::kernel::Turn<'_> {
                 let row = found.map_err(KernelError::Internal)?;
                 let user = subject_user(&subject, row.as_deref());
                 if let (Some(run), true) = (&run, row.is_some()) {
-                    if let Some(viewer) = &run.viewer {
+                    if let Some(viewer) = &steps_for {
                         run.keep_user(viewer, &subject, &user);
                     }
                 }
                 if row.is_some() {
                     let key = match &run {
-                        Some(run) => run.viewer.clone(),
+                        Some(_) => steps_for.clone(),
                         None => self.user_key(),
                     };
                     if let Some(key) = key {

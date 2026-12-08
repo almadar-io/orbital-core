@@ -309,6 +309,7 @@ fn observer(armed: &Arc<AtomicBool>) -> Arc<DispatchObserver> {
     Arc::new(DispatchObserver {
         enabled: Box::new(|| true),
         cost: Box::new(|| false),
+        steps: Box::new(|| false),
         completed: Box::new(move |_: DispatchTraceRecord| {
             if armed.load(Ordering::SeqCst) {
                 panic!("the host's dispatch observer panicked");
@@ -458,6 +459,7 @@ fn a_crashed_dispatch_is_reported_to_the_dispatch_observer() {
     bare.kernel.set_dispatch_observer(Some(Arc::new(DispatchObserver {
         enabled: Box::new(|| true),
         cost: Box::new(|| false),
+        steps: Box::new(|| false),
         completed: Box::new(move |done: DispatchTraceRecord| record.lock().unwrap().push(done.error)),
     })));
     let ran = catch_unwind(AssertUnwindSafe(|| bare.kernel.program_turn().dispatch("Boom", None, "GO", Value::Null)));

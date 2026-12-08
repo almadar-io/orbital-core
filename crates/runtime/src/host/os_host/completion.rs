@@ -616,6 +616,9 @@ pub struct KernelCompletionSink {
     done: Arc<CompletionDone>,
     requesters: Requesters,
     opened: Opened,
+    /// The requesters of the completions whose dispatch is running: taken from `requesters` in the same lock, so the
+    /// session that asked is never quiet between its ask's answer and the asks that answer's dispatch makes (EXEC-DIST-9).
+    running: Arc<Mutex<Vec<Arc<Requester>>>>,
     /// Completions held for a `.lolo` kernel to run (`program/open { kernel: "lolo" }`) instead of this sink; `None`
     /// while the sink runs them itself.
     parked: Mutex<Option<Vec<ParkedCompletion>>>,
@@ -650,6 +653,21 @@ impl Drop for Landed {
     fn drop(&mut self) {
         if let Some(sink) = self.sink.upgrade() {
             sink.landed(&self.key);
+        }
+    }
+}
+
+/// One running completion's requester, counted in [`KernelCompletionSink::session_pending`] until it drops.
+struct Running {
+    running: Arc<Mutex<Vec<Arc<Requester>>>>,
+    requester: Arc<Requester>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = self.running.lock();
+        if let Some(at) = running.iter().position(|held| Arc::ptr_eq(held, &self.requester)) {
+            running.swap_remove(at);
         }
     }
 }
@@ -933,6 +951,7 @@ impl KernelCompletionSink {
             done,
             requesters: Arc::default(),
             opened: Arc::default(),
+            running: Arc::default(),
             parked: Mutex::new(None),
             me: std::sync::OnceLock::new(),
             in_flight: Mutex::new(HashMap::new()),
@@ -1099,10 +1118,16 @@ impl KernelCompletionSink {
     }
 
     pub fn session_pending(&self, session: &str, live: &[String]) -> bool {
-        self.requesters
+        let asked = self
+            .requesters
             .lock()
             .iter()
-            .any(|(key, (requester, _, _))| holds_session(requester, session) && live.contains(key))
+            .any(|(key, (requester, _, _))| holds_session(requester, session) && live.contains(key));
+        if asked {
+            return true;
+        }
+        let running = self.running.lock().iter().any(|requester| holds_session(requester, session));
+        running || self.parked.lock().as_ref().is_some_and(|parked| parked.iter().any(|held| holds_session(&held.requester, session)))
     }
 
     /// The keys booked to run in `session`.
@@ -1149,8 +1174,9 @@ impl KernelCompletionSink {
     }
 
     /// The requester of `key` running in `context`, the one its completion was mailed with: taken for a finite ask, with its
-    /// lineage ticket, kept for a stream's later items unless `terminal`: a stream's failure is its last answer.
-    fn requester_of(&self, key: &str, context: &Arc<crate::kernel::viewer_dispatch::RunContext>, terminal: bool) -> (Arc<Requester>, Option<LineageTicket>) {
+    /// lineage ticket, kept for a stream's later items unless `terminal`: a stream's failure is its last answer. It counts as
+    /// running until the returned hold drops.
+    fn requester_of(&self, key: &str, context: &Arc<crate::kernel::viewer_dispatch::RunContext>, terminal: bool) -> (Arc<Requester>, Option<LineageTicket>, Running) {
         let mut requesters = self.requesters.lock();
         let mailed = |requester: Arc<Requester>| {
             if Arc::ptr_eq(&requester.context, context) {
@@ -1159,14 +1185,17 @@ impl KernelCompletionSink {
                 Arc::new(Requester { context: Arc::clone(context), ..(*requester).clone() })
             }
         };
-        match requesters.get(key) {
+        let (requester, ticket) = match requesters.get(key) {
             Some((requester, true, _)) if !terminal => (mailed(requester.clone()), None),
             Some(_) => requesters.remove(key).map(|(requester, _, ticket)| (mailed(requester), ticket)).unwrap_or_default(),
             None => {
                 tracing::debug!(key, "completion:no-requester");
                 (Arc::new(Requester::detached()), None)
             }
-        }
+        };
+        self.running.lock().push(requester.clone());
+        let running = Running { running: self.running.clone(), requester: requester.clone() };
+        (requester, ticket, running)
     }
 
     /// Run `progress` to its end, answering its asks with the sink's answerer, as one tracked dispatch.
@@ -1481,7 +1510,7 @@ impl KernelCompletionSink {
     fn dispatch_completion(&self, site: &CallSite, key: &str, event: String, payload: Value, failed: bool, context: &Arc<crate::kernel::viewer_dispatch::RunContext>) {
         // A completion that outlives its kernel has nothing to dispatch into.
         let Some(kernel) = self.owner_turn() else { return };
-        let (requester, ticket) = self.requester_of(key, context, failed);
+        let (requester, ticket, _running) = self.requester_of(key, context, failed);
         // Answered once this completion has run, whatever it did: the last of a parked call's work ends the call.
         let _work = requester.store_call.as_ref().map(|frame| kernel.store_calls.booked(frame, key));
         let requester = program_wide_requester(&kernel, site, requester);
@@ -1764,7 +1793,7 @@ mod tests {
         let booked = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         sink.requesters.lock().insert("k".to_string(), (Arc::new(booked), false, None));
         let mailed = Arc::new(RunContext::unit(Some(Arc::from("tab-b")), Some(Arc::from("ana")), None, false, false).stamped(7.0, Some("ar".to_string())));
-        let (requester, _) = sink.requester_of("k", &mailed, false);
+        let (requester, _, _) = sink.requester_of("k", &mailed, false);
         assert!(Arc::ptr_eq(&requester.context, &mailed));
         assert_eq!((requester.session(), requester.asker(), requester.context.locale().cloned(), requester.context.now()), (Some("tab-b"), Some("ana"), Some("ar".to_string()), 7.0));
         assert_eq!(requester.client_id.as_deref(), Some("tab"), "who the answer is for is the booking's");
@@ -1775,7 +1804,7 @@ mod tests {
         let (sink, _kernel) = served_sink();
         let booked = Arc::new(requester(Some("tab-a"), None));
         sink.requesters.lock().insert("k".to_string(), (Arc::clone(&booked), false, None));
-        let (requester, _) = sink.requester_of("k", &booked.context, false);
+        let (requester, _, _) = sink.requester_of("k", &booked.context, false);
         assert!(Arc::ptr_eq(&requester, &booked));
     }
 
@@ -1784,7 +1813,7 @@ mod tests {
         use crate::kernel::viewer_dispatch::RunContext;
         let (sink, _kernel) = served_sink();
         let mailed = Arc::new(RunContext::at_boundary(Some(Arc::from("tab-b"))).stamped(3.0, None));
-        let (requester, ticket) = sink.requester_of("unbooked", &mailed, false);
+        let (requester, ticket, _) = sink.requester_of("unbooked", &mailed, false);
         assert!(!Arc::ptr_eq(&requester.context, &mailed));
         assert!(requester.store_call.is_none() && ticket.is_none());
     }

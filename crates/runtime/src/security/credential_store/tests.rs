@@ -1398,7 +1398,7 @@ mod oauth_connect {
 
         fn metadata_grant() -> CredentialGrant {
             CredentialGrant {
-                name: "FIRESTORE_TOKEN".to_string(),
+                name: "STORE_TOKEN".to_string(),
                 principal: None,
                 token_endpoint: String::new(),
                 grant: "metadata".to_string(),
@@ -1432,18 +1432,18 @@ mod oauth_connect {
             assert_eq!(seen[0].1, vec![("Metadata-Flavor".to_string(), "Google".to_string())]);
             assert_eq!(seen[0].2, METADATA_GET, "a metadata exchange is a GET, never a form post");
             drop(seen);
-            assert_eq!(store.resolve("FIRESTORE_TOKEN", None).as_deref(), Some("META-ACCESS-1"));
+            assert_eq!(store.resolve("STORE_TOKEN", None).as_deref(), Some("META-ACCESS-1"));
             let idle = Recording::new(vec![]);
-            assert_eq!(store.resolve_fresh("FIRESTORE_TOKEN", None, Some(&idle)).unwrap().as_deref(), Some("META-ACCESS-1"));
+            assert_eq!(store.resolve_fresh("STORE_TOKEN", None, Some(&idle)).unwrap().as_deref(), Some("META-ACCESS-1"));
             assert!(idle.bodies().is_empty(), "a token that is not due is answered without asking the server");
             expire(&now);
             let renewal = Recording::new(vec![(200, META_TOKEN_2)]);
-            assert_eq!(store.resolve_fresh("FIRESTORE_TOKEN", None, Some(&renewal)).unwrap().as_deref(), Some("META-ACCESS-2"));
+            assert_eq!(store.resolve_fresh("STORE_TOKEN", None, Some(&renewal)).unwrap().as_deref(), Some("META-ACCESS-2"));
             assert_eq!(renewal.seen.lock().unwrap()[0].0, METADATA_URL, "the renewal asks the same address with the same scopes");
             assert!(!rows.list().unwrap().iter().any(|row| row.to_string().contains("META-ACCESS")), "rows hold ciphertext only");
             let restarted = EncryptedCredentialStore::new(rows, Some(&"ab".repeat(32)), None);
             restarted.warm().unwrap();
-            assert_eq!(restarted.resolve("FIRESTORE_TOKEN", None).as_deref(), Some("META-ACCESS-2"));
+            assert_eq!(restarted.resolve("STORE_TOKEN", None).as_deref(), Some("META-ACCESS-2"));
         }
 
         #[test]
@@ -1468,7 +1468,7 @@ mod oauth_connect {
             assert_eq!(store.connect(&metadata_grant(), &not_json).unwrap_err().kind, ConnectFailureKind::Malformed);
             let no_token = Recording::new(vec![(200, r#"{"expires_in":3599,"token_type":"Bearer"}"#)]);
             assert_eq!(store.connect(&metadata_grant(), &no_token).unwrap_err().kind, ConnectFailureKind::Malformed);
-            assert_eq!(store.resolve("FIRESTORE_TOKEN", None), None, "a failed exchange keeps nothing");
+            assert_eq!(store.resolve("STORE_TOKEN", None), None, "a failed exchange keeps nothing");
             store.connect(&metadata_grant(), &Recording::new(vec![(200, META_TOKEN_1)])).unwrap();
             let mut refresh = metadata_grant();
             refresh.grant = "refresh_token".to_string();

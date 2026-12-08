@@ -3827,7 +3827,7 @@ mod static_check {
     }
 
     fn stamped() -> serde_json::Value {
-        json!({ "net": [{ "target": "openrouter.ai:443", "kinds": ["tcp"] }], "env": ["FIREBASE_AUTH_EMULATOR_HOST"] })
+        json!({ "net": [{ "target": "openrouter.ai:443", "kinds": ["tcp"] }], "env": ["AUTH_ISSUER_HOST"] })
     }
 
     fn pruned(orbitals: Vec<serde_json::Value>, authored: &[(&str, serde_json::Value)]) -> OrbitalSchema {
@@ -3869,7 +3869,7 @@ mod static_check {
     // EXEC-GRANTS-2: a grant composition copied onto an orbital stays only where a call of that orbital uses it.
     #[test]
     fn a_composed_grant_lands_only_on_the_orbital_whose_call_uses_it() {
-        let call = json!([["os/getenv", "FIREBASE_AUTH_EMULATOR_HOST"]]);
+        let call = json!([["os/getenv", "AUTH_ISSUER_HOST"]]);
         let schema = pruned(
             vec![
                 orbital("Holder", stamped(), None, call, json!({})),
@@ -3878,7 +3878,7 @@ mod static_check {
             &[],
         );
         let holder = grants_of(&schema, "Holder").expect("the holder keeps its grant");
-        assert_eq!(holder.env, vec!["FIREBASE_AUTH_EMULATOR_HOST".to_string()], "control: the call's grant stays");
+        assert_eq!(holder.env, vec!["AUTH_ISSUER_HOST".to_string()], "control: the call's grant stays");
         assert!(holder.net.is_empty(), "the holder's unused vendor grant goes");
         assert!(grants_of(&schema, "Bystander").is_none(), "the bystander holds no grant");
         assert!(
@@ -3889,7 +3889,7 @@ mod static_check {
 
     #[test]
     fn two_orbitals_that_both_hold_calls_each_keep_their_own_grant() {
-        let env = json!([["os/getenv", "FIREBASE_AUTH_EMULATOR_HOST"]]);
+        let env = json!([["os/getenv", "AUTH_ISSUER_HOST"]]);
         let net = json!([["os/tcp-connect", "openrouter.ai", 443]]);
         let schema = pruned(
             vec![
@@ -3907,7 +3907,7 @@ mod static_check {
     fn a_grant_the_program_wrote_on_an_orbital_stays_so_the_unused_finding_still_reports_it() {
         let schema = pruned(
             vec![orbital("Staff", stamped(), None, json!([]), json!({}))],
-            &[("Staff", json!({ "env": ["FIREBASE_AUTH_EMULATOR_HOST"] }))],
+            &[("Staff", json!({ "env": ["AUTH_ISSUER_HOST"] }))],
         );
         let staff = grants_of(&schema, "Staff").expect("authored entry kept");
         assert_eq!(staff.env.len(), 1);

@@ -681,9 +681,9 @@ mod tests {
             })
             .unwrap()
         };
-        let firebase = refresh("");
-        assert_eq!(firebase.body, "grant_type=refresh_token&refresh_token=r%2F1");
-        assert_eq!(header(&firebase, "Authorization"), None);
+        let bare = refresh("");
+        assert_eq!(bare.body, "grant_type=refresh_token&refresh_token=r%2F1");
+        assert_eq!(header(&bare, "Authorization"), None);
         assert_eq!(
             refresh("pub:1").body,
             "grant_type=refresh_token&refresh_token=r%2F1&client_id=pub%3A1"

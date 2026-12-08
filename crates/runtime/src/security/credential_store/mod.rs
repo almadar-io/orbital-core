@@ -269,8 +269,7 @@ impl CredentialRows for FileCredentialRows {
     }
 }
 
-/// Rows kept in the app's own store, as the entity [`CREDENTIAL_ENTITY_TYPE`] (`FirestoreCredentialPersistence` in
-/// `@almadar/db` keeps them in the app's Firestore the same way).
+/// Rows kept in the app's own store, as the entity [`CREDENTIAL_ENTITY_TYPE`].
 pub struct StoreCredentialRows(pub Arc<dyn crate::effects::executor::PersistenceHandler>);
 
 impl StoreCredentialRows {

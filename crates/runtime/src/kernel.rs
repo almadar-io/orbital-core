@@ -487,6 +487,8 @@ pub struct RuntimeKernel {
     event_bus: SharedEventBus,
     /// What a host set for the whole program, one value for every kernel of it.
     settings: Arc<program_settings::ProgramSettings>,
+    /// The replay steps recorded for each in-flight dispatch, by dispatch id, while the observer asks for steps.
+    trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
     reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
@@ -830,6 +832,7 @@ impl RuntimeKernel {
             registry: Registry::over(program, Arc::default()),
             settings,
             reply_waiters: Arc::default(),
+            trace_steps: orbital_core_base::sync::Mutex::default(),
             entity_source,
             io,
             rows: entity_handler,
@@ -1488,6 +1491,9 @@ impl Drop for UnitStepScope<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod trace_steps_tests;
 
 orbital_core_base::kernel_local! {
     static COST_SCOPE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

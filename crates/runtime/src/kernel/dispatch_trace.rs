@@ -157,6 +157,16 @@ pub struct TraceSeed {
     pub event: String,
 }
 
+/// One seed of a dispatch as the `program/step` request that replays it, for a trace stream that asked for `steps`
+/// (EXEC-DIST-14): the state it stepped from, its payload and the dispatch's stamp. A tick is not a seed step.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    pub request: crate::program_machine::PlayRequest,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchTraceRecord {
@@ -164,6 +174,16 @@ pub struct DispatchTraceRecord {
     pub seeds: Vec<TraceSeed>,
     pub outcomes: Vec<TraceTransition>,
     pub error: Option<String>,
+    /// Present only when the observer asked for steps while the dispatch ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<TraceStep>>,
+}
+
+impl DispatchTraceRecord {
+    /// The steps as a stream that asked for them reads them, or `None` when none were asked for.
+    pub fn steps_value(&self) -> Option<serde_json::Value> {
+        self.steps.as_ref().map(|steps| serde_json::to_value(steps).expect("trace steps serialize"))
+    }
 }
 
 /// Runs before the dispatch ends; observers must not dispatch into the kernel.
@@ -171,6 +191,9 @@ pub struct DispatchObserver {
     pub enabled: Box<dyn Fn() -> bool + Send + Sync>,
     /// Whether an enabled observer's subscribers asked for cost (EXEC-COST-1): the kernel then measures the dispatch.
     pub cost: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Whether an enabled observer's subscribers asked for steps (EXEC-DIST-14): the kernel then records each seed as
+    /// the request that replays it.
+    pub steps: Box<dyn Fn() -> bool + Send + Sync>,
     pub completed: Box<dyn Fn(DispatchTraceRecord) + Send + Sync>,
 }
 
@@ -199,6 +222,7 @@ impl DispatchTraceRecord {
 pub struct TraceFeed {
     on: core::sync::atomic::AtomicBool,
     cost: core::sync::atomic::AtomicBool,
+    steps: core::sync::atomic::AtomicBool,
     seq: core::sync::atomic::AtomicU64,
     items: orbital_core_base::sync::Mutex<Vec<TraceItemViews>>,
 }
@@ -207,6 +231,8 @@ pub struct TraceFeed {
 pub struct TraceItemViews {
     pub plain: serde_json::Value,
     pub costed: Option<serde_json::Value>,
+    /// The dispatch's seeds as replay requests, when the feed asked for steps (EXEC-DIST-14).
+    pub steps: Option<serde_json::Value>,
 }
 
 impl TraceFeed {
@@ -215,9 +241,11 @@ impl TraceFeed {
         let enabled = std::sync::Arc::clone(self);
         let completed = std::sync::Arc::clone(self);
         let costed = std::sync::Arc::clone(self);
+        let stepped = std::sync::Arc::clone(self);
         DispatchObserver {
             enabled: Box::new(move || enabled.on.load(core::sync::atomic::Ordering::SeqCst)),
             cost: Box::new(move || costed.cost.load(core::sync::atomic::Ordering::SeqCst)),
+            steps: Box::new(move || stepped.steps.load(core::sync::atomic::Ordering::SeqCst)),
             completed: Box::new(move |record| completed.record(&record)),
         }
     }
@@ -233,6 +261,11 @@ impl TraceFeed {
     /// Measure each recorded dispatch (EXEC-COST-1) while on.
     pub fn set_cost(&self, cost: bool) {
         self.cost.store(cost, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Record each dispatch's seeds as replay requests (EXEC-DIST-14) while on.
+    pub fn set_steps(&self, steps: bool) {
+        self.steps.store(steps, core::sync::atomic::Ordering::SeqCst);
     }
 
     /// The items recorded since the last take, in dispatch order, as a stream without cost sees them.
@@ -264,7 +297,7 @@ impl TraceFeed {
         };
         let plain: Vec<TraceTransition> = record.outcomes.iter().map(TraceTransition::without_cost).collect();
         let costed = record.outcomes.iter().any(|o| o.cost.is_some()).then(|| item(&record.outcomes));
-        self.items.lock().push(TraceItemViews { plain: item(&plain), costed });
+        self.items.lock().push(TraceItemViews { plain: item(&plain), costed, steps: record.steps_value() });
     }
 }
 
@@ -305,6 +338,7 @@ mod tests {
             seeds: vec![TraceSeed { trait_name: trait_name.into(), entity_id: None, event: event.into() }],
             outcomes: vec![],
             error: None,
+            steps: None,
         }
     }
 

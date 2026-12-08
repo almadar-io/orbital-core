@@ -239,7 +239,11 @@ impl crate::kernel::Turn<'_> {
                     // EXEC-DIST-9: a committed step of a boot-only trait taken from a viewer's session steps its one
                     // program-wide instance, as a native delivery to it does.
                     let program_step = *isolated && !*program && context.session().is_some() && self.program_wide(&plan.trait_name);
+                    let step_seed = plan.tick.is_none().then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
                     let mut begun = self.begin_seed(plan);
+                    if let Some((trait_name, entity_id)) = step_seed {
+                        self.record_trace_step(origin.seq, trait_name, entity_id, &begun);
+                    }
                     if *isolated {
                         begun.seed_scopes.truncate(1);
                     }
@@ -272,12 +276,24 @@ impl crate::kernel::Turn<'_> {
                         let Some((asker, items)) = asker_deliveries.as_mut().and_then(|held| held.groups.pop_front()) else {
                             return Ok(Flow::Done);
                         };
+                        // EXEC-DIST-9: a reply for a viewer whose session ended is dropped, never stepped from rebuilt defaults.
+                        if self.session_ended(&asker) {
+                            debug!(asker = %asker, items = items.len(), owner = ?self.owner_index(), "asker-group:session-ended");
+                            return Ok(Flow::More);
+                        }
+                        debug!(asker = %asker, items = items.len(), owner = ?self.owner_index(), "asker-group:begun");
                         let mut begun = self.begin_announce(None, items);
                         begun.for_asker = Some(asker);
                         *seed = Some(begun);
                         Ok(Flow::More)
                     }
-                    None => Ok(Flow::Done),
+                    None => {
+                        let left = self.scratch().asker_inbox.read().len();
+                        if left > 0 {
+                            debug!(left, owner = ?self.owner_index(), "asker-inbox:left-at-done");
+                        }
+                        Ok(Flow::Done)
+                    }
                 },
             };
         };
@@ -305,7 +321,11 @@ impl crate::kernel::Turn<'_> {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-end");
         program_deliveries.extend(std::mem::take(&mut *self.scratch().program_inbox.write()));
-        for (asker, item) in std::mem::take(&mut *self.scratch().asker_inbox.write()) {
+        let drained = std::mem::take(&mut *self.scratch().asker_inbox.write());
+        if !drained.is_empty() {
+            debug!(drained = drained.len(), owner = ?self.owner_index(), stepped_ok = stepped.is_ok(), "asker-inbox:drained");
+        }
+        for (asker, item) in drained {
             asker_deliveries.get_or_insert_with(|| Box::new(AskerDeliveries { groups: VecDeque::new() })).push(asker, item);
         }
         self.settle_identity(stepped.is_ok());
@@ -1172,10 +1192,16 @@ impl crate::kernel::Turn<'_> {
             true,
         ) {
             Ok(r) => Some(r),
-            Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
+            Err(Fault::Kernel(KernelError::TraitNotFound(_))) => {
+                debug!(trait_name = %item.trait_name, event = %item.event, owner = ?self.owner_index(), "delivery:trait-not-found");
+                None
+            }
             Err(Fault::Suspended) => return Err(UnitFailed { fault: Fault::Suspended, requeue: Some(Box::new(item)) }),
             Err(fault) => return Err(UnitFailed { fault, requeue: None }),
         };
+        if let Some(r) = result.as_ref().filter(|r| r.executed && self.thread_session().is_some()) {
+            debug!(trait_name = %item.trait_name, event = %item.event, to = %r.new_state, owner = ?self.owner_index(), "delivery:stepped-in-session");
+        }
         if let Some(refusal) = self.emit_rejection(&item.trait_name, result.as_ref()) {
             self.refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
             return Err(UnitFailed { fault: Fault::Kernel(KernelError::PayloadInvalid(refusal)), requeue: None });

@@ -361,7 +361,7 @@ fn empty_payload() -> Value {
 
 /// A request `program/step` plays: the event for `trait_name` in `orbital`, from the state `from`.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayRequest {
     pub orbital: String,
     #[serde(rename = "trait")]

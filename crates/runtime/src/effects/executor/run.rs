@@ -181,6 +181,11 @@ impl EffectExecutor {
     /// Where a trace subscription runs (EXEC-DIST-14): on the client when every trait it names is client-run, on the
     /// server when every one is server-awaited; a mix, an empty list or a name no trait has is refused by name.
     fn trace_site(&self, args: &[Value]) -> Result<RunsOn, String> {
+        self.trace_site_as(args, self.environment.is_client())
+    }
+
+    /// [`Self::trace_site`] judged as a kernel of the given role would judge it.
+    pub(crate) fn trace_site_as(&self, args: &[Value], client_kernel: bool) -> Result<RunsOn, String> {
         let modes = self
             .trait_modes
             .as_ref()
@@ -197,7 +202,7 @@ impl EffectExecutor {
         for name in &names {
             match modes(name) {
                 None => return Err(format!("program/live trace: `{name}` is not a registered trait")),
-                Some(mode) if mode.steps_in_browser(self.environment.is_client()) => client.push(*name),
+                Some(mode) if mode.steps_in_browser(client_kernel) => client.push(*name),
                 Some(_) => server.push(*name),
             }
         }

@@ -511,3 +511,5 @@ pub(crate) use units::{CalledReply, CalledUnit};
 
 #[cfg(test)]
 mod keyed_asker_tests;
+#[cfg(test)]
+mod resumed_identity_tests;
