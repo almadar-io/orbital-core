@@ -1,0 +1,209 @@
+//! EXEC-FIELD-3 (G-CROSS-675): a viewer's ask answered later by an outside reply resumes for that viewer, so a store
+//! write its cascade makes under `@user` is written, and replayed, as that viewer.
+
+use crate::config::KernelConfig;
+use crate::entity_source::{EntitySource, InMemoryEntityCache};
+use crate::kernel::RuntimeKernel;
+use crate::os_host::completion::KernelCompletionSink;
+use crate::resumable::{CallSite, DispatchError, DispatchOutcomes};
+use orbital_core_base::effect_types::RuntimeEnvironment;
+use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::value::Value;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+const SETTLE: Duration = Duration::from_secs(5);
+
+fn hold(name: &str, success: &str) -> serde_json::Value {
+    json!(["program/dispatch", name, {}, { "key": "@payload.key", "emit": { "success": success, "failure": "NOPE" } }])
+}
+
+/// `deferred_store`: the store driver answers a write from a reply that arrives later, as a socket driver does.
+/// `framed`: the outside answer is a frame no viewer asked for, read off a shared socket, that reaches the keyed row the
+/// viewer's ask opened (EXEC-DIST-9), as an HTTP client pool's reply does; else it is the completion of the viewer's ask.
+fn program(deferred_store: bool, framed: bool) -> orbital_core_base::schema::types::OrbitalSchema {
+    let text = || json!({ "type": "string" });
+    let batch = json!({ "name": "batch", "type": "object", "properties": { "ops": { "type": "array", "items": { "type": "object", "properties": {
+        "kind": text(), "entityType": text(), "data": { "type": "object", "properties": { "id": text(), "ownerId": text() } } } } } } });
+    let written = json!(["emit", "ROWS_WRITTEN", { "key": "@payload.key", "outcomes": [{ "kind": "created", "row": { "id": "n1", "ownerId": "u1" } }] }]);
+    let mirror = json!(["persist", "upsert", "Mirror", { "id": "seen", "batch": "@payload.batch" }]);
+    let driver = if deferred_store {
+        json!([
+            { "from": "ready", "to": "ready", "event": "ROWS_WRITE", "effects": [mirror, hold("Rows.RowsDriver.HOLD", "DRV_GOT")] },
+            { "from": "ready", "to": "ready", "event": "DRV_GOT", "effects": [written] }
+        ])
+    } else {
+        json!([{ "from": "ready", "to": "ready", "event": "ROWS_WRITE", "effects": [mirror, written] }])
+    };
+    let state = |name: &str| json!({ "name": name, "isInitial": true });
+    let runtime = |name: &str| json!({ "name": name, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] });
+    let keyed = || json!([{ "name": "key", "type": "string" }]);
+    let answerer = if framed {
+        json!([
+            { "name": "Llm", "entity": runtime("Call"),
+              "traits": [{ "name": "Answerer", "linkedEntity": "Call",
+                  "listens": [
+                      { "event": "ASK", "triggers": "OPEN", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } },
+                      { "event": "REPLY", "triggers": "REPLY", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Socket", "trait": "Svc" } }],
+                  "emits": [{ "event": "BUILT", "scope": "external", "payloadSchema": [] }],
+                  "stateMachine": { "states": [state("idle"), { "name": "open" }], "transitions": [
+                      { "from": "idle", "to": "open", "event": "OPEN" },
+                      { "from": "open", "to": "idle", "event": "REPLY", "effects": [["emit", "BUILT", {}]] }] } }],
+              "pages": [{ "name": "LlmBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Answerer" }] }] },
+            { "name": "Socket", "entity": runtime("Wire"),
+              "traits": [{ "name": "Svc", "linkedEntity": "Wire",
+                  "emits": [{ "event": "REPLY", "scope": "external", "payloadSchema": keyed() }],
+                  "stateMachine": { "states": [state("ready")], "transitions": [
+                      { "from": "ready", "to": "ready", "event": "FRAME", "effects": [["emit", "REPLY", { "key": "@payload.key" }]] }] } }],
+              "pages": [{ "name": "SocketBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Svc" }] }] }
+        ])
+    } else {
+        json!([
+        { "name": "Llm", "entity": runtime("Call"),
+          "traits": [{ "name": "Answerer", "linkedEntity": "Call",
+              "listens": [{ "event": "ASK", "triggers": "CALL", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } }],
+              "emits": [{ "event": "BUILT", "scope": "external", "payloadSchema": [] }],
+              "stateMachine": { "states": [state("ready")],
+                  "events": [{ "key": "HOLD", "name": "HOLD", "input": true }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "CALL", "effects": [hold("Llm.Answerer.HOLD", "ANSWERED")] },
+                      { "from": "ready", "to": "ready", "event": "ANSWERED", "effects": [["emit", "BUILT", {}]] }] } }],
+          "pages": [{ "name": "LlmBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Answerer" }] }] }
+        ])
+    };
+    let mut schema = json!({ "name": "resumed-identity", "typeContractVersion": 1, "orbitals": [
+        { "name": "Viewer", "entity": { "name": "Visit", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [{ "name": "Desk", "linkedEntity": "Visit",
+              "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": { "states": [state("idle")], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "ASK", { "key": "k1" }]] }] } }],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] }] },
+        { "name": "Notes", "entity": { "name": "Note", "persistence": "persistent", "store": "Rows",
+              "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }] },
+          "traits": [{ "name": "Writer", "linkedEntity": "Note",
+              "listens": [{ "event": "BUILT", "triggers": "WRITE", "source": { "kind": "orbital", "orbital": "Llm", "trait": "Answerer" } }],
+              "stateMachine": { "states": [state("ready")], "transitions": [
+                  { "from": "ready", "to": "ready", "event": "WRITE", "effects": [["persist", "create", "Note", { "id": "n1", "ownerId": "@user.id" }]] }] } }],
+          "pages": [{ "name": "NotesBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] },
+        { "name": "Rows", "entity": { "name": "Mirror", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, batch] },
+          "traits": [{ "name": "RowsDriver", "linkedEntity": "Mirror",
+              "stateMachine": { "states": [state("ready")],
+                  "events": [{ "key": "ROWS_WRITE", "name": "ROWS_WRITE" }, { "key": "HOLD", "name": "HOLD", "input": true }],
+                  "transitions": driver } }],
+          "pages": [{ "name": "RowsBoot", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsDriver" }] }] }
+    ] });
+    let orbitals = schema["orbitals"].as_array_mut().expect("orbitals");
+    for (at, orbital) in answerer.as_array().expect("answerer").iter().enumerate() {
+        orbitals.insert(1 + at, orbital.clone());
+    }
+    from_json_value(&schema).expect("the schema parses")
+}
+
+struct Seen {
+    /// The `ownerId` of the Note create the store driver was sent.
+    owner: Option<String>,
+    /// Every completion's dispatch result, as the host is told it.
+    completions: Vec<Result<(), String>>,
+}
+
+/// `viewer`: the session GO runs in, signed in as `u1` when `signed_in`.
+fn run(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool) -> Seen {
+    let config = KernelConfig {
+        substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
+        ..Default::default()
+    };
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = Arc::new(RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config));
+    kernel.register_schema(program(deferred_store, framed)).expect("registered");
+    let handles = Arc::new(crate::os_host::OsHandles::default());
+    let native = Arc::new(
+        crate::native_host::NativeHost::new(
+            store.clone(),
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+            Arc::new(|_: Option<&CallSite>, _: Value| {}),
+        )
+        .with_substrate_later(Some(Arc::new(|_: &str, _: &[Value]| {
+            Box::new(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(from_json_value(&json!({ "ok": true })).unwrap())
+            }) as crate::native_host::SubstrateWork
+        }) as Arc<crate::native_host::SubstrateLater>)),
+    );
+    let (told, heard) = std::sync::mpsc::channel::<Result<(), String>>();
+    let told_frame = told.clone();
+    let told = std::sync::Mutex::new(told);
+    let sink = Arc::new(KernelCompletionSink::new(
+        kernel.clone(),
+        Arc::new(move |request: &crate::resumable::IoRequest| native.answer(request)),
+        Arc::new(move |_: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            let _ = told.lock().unwrap().send(result.map(|_| ()).map_err(|e| e.to_string()));
+        }),
+    ));
+    handles.completions.set_sink(sink.clone());
+    {
+        let _viewer = kernel.enter_session(viewer);
+        if signed_in {
+            kernel.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        }
+        let progress = kernel.start_dispatch("Desk", None, "GO", Value::Null, None, None).expect("GO started");
+        sink.drive(progress).expect("GO ran");
+    }
+    if framed {
+        let key = from_json_value(&json!({ "key": "k1" })).unwrap();
+        let progress = kernel.start_dispatch("Svc", None, "FRAME", key, None, None).expect("the frame started");
+        let _ = told_frame.send(sink.drive(progress).map(|_| ()).map_err(|e| e.to_string()));
+    }
+    let mut completions = Vec::new();
+    let expected = usize::from(deferred_store) + 1;
+    while completions.len() < expected {
+        match heard.recv_timeout(SETTLE) {
+            Ok(result) => completions.push(result),
+            Err(_) => break,
+        }
+    }
+    let owner = store
+        .find("Mirror", "seen")
+        .expect("the mirror reads")
+        .map(|row| value_to_json(&row)["batch"]["ops"][0]["data"]["ownerId"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    std::mem::forget(handles);
+    Seen { owner, completions }
+}
+
+#[test]
+fn a_viewers_ask_answered_later_writes_its_store_row_as_that_viewer_when_the_store_answers_later_too() {
+    let seen = run(true, false, "tab-a", true);
+    assert!(seen.completions.iter().all(Result::is_ok), "a completion's dispatch failed: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("u1"), "completions: {:?}", seen.completions);
+}
+
+#[test]
+fn a_viewers_ask_answered_later_writes_its_store_row_as_that_viewer_when_the_store_answers_in_place() {
+    let seen = run(false, false, "tab-a", true);
+    assert!(seen.completions.iter().all(Result::is_ok), "a completion's dispatch failed: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("u1"), "completions: {:?}", seen.completions);
+}
+
+#[test]
+fn control_an_anonymous_viewers_ask_answered_later_writes_as_the_anonymous_viewer() {
+    let seen = run(true, false, "tab-b", false);
+    assert!(seen.completions.iter().all(Result::is_ok), "a completion's dispatch failed: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("anonymous"), "completions: {:?}", seen.completions);
+}
+
+#[test]
+fn a_frame_no_viewer_asked_for_answers_the_viewers_keyed_row_and_its_cascade_writes_as_that_viewer() {
+    let seen = run(true, true, "tab-a", true);
+    assert!(seen.completions.iter().all(Result::is_ok), "a dispatch failed: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("u1"), "completions: {:?}", seen.completions);
+}
+
+#[test]
+fn control_a_frame_answering_an_anonymous_viewers_keyed_row_writes_as_the_anonymous_viewer() {
+    let seen = run(true, true, "tab-b", false);
+    assert!(seen.completions.iter().all(Result::is_ok), "a dispatch failed: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("anonymous"), "completions: {:?}", seen.completions);
+}
