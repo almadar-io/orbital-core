@@ -1025,8 +1025,8 @@ impl crate::kernel::Turn<'_> {
         self.run_locale().map(|locale| locale.to_string()).or_else(|| self.scratch().dispatch_locale.read().clone())
     }
 
-    /// What every context this turn sends is born with: its session, asker, host scope, identity, role, stamp, route and
-    /// dispatch, in a scratch of its own.
+    /// What every context this turn sends is born with: its session, asker, host scope, identity, role, stamp, route,
+    /// dispatch and delivery chain, in a scratch of its own.
     fn birth_context(&self) -> RunContext {
         let (now, locale) = self.stamp();
         RunContext {
@@ -1040,6 +1040,7 @@ impl crate::kernel::Turn<'_> {
             locale,
             route: self.thread_route(),
             dispatch: self.thread_dispatch(),
+            lineage: self.thread_lineage(),
             ..RunContext::default()
         }
     }

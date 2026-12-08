@@ -461,6 +461,9 @@ struct DueTickBook {
     crashes: std::collections::HashMap<Restarted, VecDeque<std::time::Instant>>,
     /// What crashed past the limit: never sent again.
     given_up: std::collections::HashSet<Restarted>,
+    /// The delivery chain whose dispatch last moved each `(trait, tick)`'s trait into a state the tick waits on: its
+    /// firings are that chain's work (EXEC-INBOUND-1).
+    armed: std::collections::HashMap<(String, String), std::sync::Weak<super::mount_barrier::MountLineage>>,
 }
 
 impl DueTickBook {
@@ -2433,7 +2436,8 @@ impl RuntimeKernel {
             return DueTickSent::Coalesced;
         }
         // No instant here: the tick's run reads the host's clock inside its own turn, where a crash of that read is contained.
-        let context = Arc::new(super::viewer_dispatch::RunContext::default());
+        let armed = pool.due_ticks.book.lock().armed.get(&key).and_then(std::sync::Weak::upgrade);
+        let context = Arc::new(super::viewer_dispatch::RunContext::default().in_lineage(armed));
         if pool.send(None, OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host, context }) {
             pool.drain_here_until(|| !pool.due_ticks.book.lock().open.contains_key(&key));
             return DueTickSent::Sent;
@@ -2788,6 +2792,19 @@ impl RuntimeKernel {
 
     fn owner_pool(&self) -> &Arc<OwnerPool> {
         &self.owners
+    }
+
+    /// A dispatch of `lineage` (none for work of no delivery) moved `trait_name` into a state its `[background]` ticks
+    /// `ticks` wait on: their firings are that chain's work until another dispatch moves the trait into one again.
+    pub(super) fn note_ticks_armed(&self, trait_name: &str, ticks: &[String], lineage: Option<&Arc<super::mount_barrier::MountLineage>>) {
+        let mut book = self.owner_pool().due_ticks.book.lock();
+        for tick in ticks {
+            let key = (trait_name.to_string(), tick.clone());
+            match lineage {
+                Some(lineage) => book.armed.insert(key, Arc::downgrade(lineage)),
+                None => book.armed.remove(&key),
+            };
+        }
     }
 
     /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait mounted on a server endpoint (`boot`,

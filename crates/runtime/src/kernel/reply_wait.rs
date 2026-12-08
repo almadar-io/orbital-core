@@ -23,8 +23,8 @@ pub(crate) struct GuestWaiter {
 }
 
 /// An inbound delivery's wait (EXEC-INBOUND-1): the answer is the handler trait's emit of its answer event in a dispatch
-/// of the delivery's own chain (begun in its lineage) or a tick's run; what those dispatches failed with is kept for the
-/// answer given when none answers.
+/// of the delivery's own chain (begun in its lineage, a tick it armed included); what those dispatches failed with is
+/// kept for the answer given when none answers.
 pub(crate) struct InboundWaiter {
     pub(super) route: InboundRoute,
     lineage: Arc<super::mount_barrier::MountLineage>,
@@ -34,8 +34,8 @@ pub(crate) struct InboundWaiter {
 }
 
 impl InboundWaiter {
-    fn offer(&self, outcomes: &[(String, ProcessEventResult)], chain: Option<&Arc<super::mount_barrier::MountLineage>>, tick: bool) {
-        if !tick && !chain.is_some_and(|chain| Arc::ptr_eq(chain, &self.lineage)) {
+    fn offer(&self, outcomes: &[(String, ProcessEventResult)], chain: Option<&Arc<super::mount_barrier::MountLineage>>) {
+        if !chain.is_some_and(|chain| Arc::ptr_eq(chain, &self.lineage)) {
             return;
         }
         match RuntimeKernel::inbound_late_answer(&self.route, outcomes) {
@@ -160,8 +160,8 @@ impl RuntimeKernel {
     }
 
     /// Offer what a finished dispatch emitted to the waiting calls; a sealed field reaches the caller as its stub. `chain`
-    /// is the delivery lineage the dispatch was begun in, `tick` whether it is a tick's run.
-    pub(super) fn offer_replies(&self, outcomes: &[(String, ProcessEventResult)], chain: Option<&Arc<super::mount_barrier::MountLineage>>, tick: bool) {
+    /// is the delivery lineage the dispatch was begun in.
+    pub(super) fn offer_replies(&self, outcomes: &[(String, ProcessEventResult)], chain: Option<&Arc<super::mount_barrier::MountLineage>>) {
         let waiters = self.reply_waiters.lock().clone();
         if waiters.is_empty() {
             return;
@@ -169,7 +169,7 @@ impl RuntimeKernel {
         let mut guests = Vec::new();
         for waiter in &waiters {
             match &**waiter {
-                ReplyWaiter::Inbound(inbound) => inbound.offer(outcomes, chain, tick),
+                ReplyWaiter::Inbound(inbound) => inbound.offer(outcomes, chain),
                 ReplyWaiter::Guest(guest) => guests.push(guest),
             }
         }

@@ -526,6 +526,56 @@ mod tests {
         assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
     }
 
+    fn retry_kernel() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "RetryApp", "inbound": ["late"], "typeContractVersion": 1, "orbitals": [{
+                "name": "Late",
+                "entity": { "name": "Req", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Hook", "linkedEntity": "Req",
+                    "emits": [{ "event": "HOOK_ANSWERED" }],
+                    "ticks": [{ "name": "retry", "interval": 1000, "runsInBackground": true, "appliesTo": ["waiting"], "effects": [["emit", "HOOK_ANSWERED", { "status": 200, "body": "{\"retried\":true}" }]] }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                        "events": [{ "key": "HOOK", "inbound": { "name": "late", "answers": "HOOK_ANSWERED" } }],
+                        "transitions": [{ "from": "idle", "to": "waiting", "event": "HOOK", "effects": [] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    // G-CROSS-960: a `[background]` tick answers a delivery only when the delivery's own chain moved its trait into a
+    // state the tick waits on.
+    #[test]
+    fn a_background_tick_the_deliverys_chain_armed_answers_the_wait() {
+        let kernel = retry_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let outcomes = in_chain(&kernel, &wait, &route.trait_name, &route.event, inbound_payload(&route, [], "", None));
+        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes));
+        assert_eq!(kernel.send_due_tick("Hook", "retry"), super::super::owners::DueTickSent::Sent);
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"retried":true}"#));
+    }
+
+    #[test]
+    fn control_a_background_tick_armed_outside_the_deliverys_chain_does_not_answer_it() {
+        let kernel = retry_kernel();
+        let route = kernel.inbound_route("late").unwrap();
+        let wait = kernel.await_inbound(&route);
+        let payload = inbound_payload(&route, [], "", None);
+        let outcomes = kernel.program_turn().dispatch_program(&route.trait_name, &route.event, payload).unwrap();
+        assert_eq!(kernel.send_due_tick("Hook", "retry"), super::super::owners::DueTickSent::Sent);
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(answer.status, 500, "{answer:?}");
+        assert!(answer.body.contains("inbound-unanswered"), "{}", answer.body);
+    }
+
     #[test]
     fn control_with_no_later_dispatch_and_no_open_ticket_the_wait_is_unanswered() {
         let kernel = late_kernel();
@@ -773,7 +823,7 @@ mod tests {
         let mut sibling = outcomes[0].1.clone();
         sibling.failure = Some("set @entity.found: strict or over objects".to_string());
         outcomes.push(("LintRuleX".to_string(), sibling));
-        kernel.offer_replies(&outcomes, Some(&wait.lineage()), false);
+        kernel.offer_replies(&outcomes, Some(&wait.lineage()));
         kernel.note_inbound_failure("Deferred LATER: refused");
         let answer = wait.answer(&outcomes, || false, None);
         let body: serde_json::Value = from_json_str(&answer.body).unwrap();

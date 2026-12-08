@@ -1243,9 +1243,7 @@ impl crate::kernel::Turn<'_> {
         let origin = self.next_dispatch_origin();
         let dispatch = crate::kernel::viewer_scope::DispatchRef::of(origin.seq);
         let context = self.starting_context().of_dispatch(dispatch);
-        let ticked = plans.iter().any(|p| p.tick.is_some());
         let mut run = DispatchRun {
-            ticked,
             trace_seeds: plans
                 .iter()
                 .map(|p| crate::dispatch_trace::TraceSeed {
@@ -1281,7 +1279,30 @@ impl crate::kernel::Turn<'_> {
     /// finds the dispatch that made it in the record.
     pub(super) fn observe_dispatch(&self, run: &DispatchRun, error: Option<String>) {
         self.record_dispatch(run, error);
-        self.offer_replies(&run.outcomes, run.context.lineage(), run.ticked);
+        self.note_arming(run);
+        self.offer_replies(&run.outcomes, run.context.lineage());
+    }
+
+    /// Each trait the dispatch moved into a state a `[background]` tick of its waits on: the tick's firings join the
+    /// dispatch's delivery chain (EXEC-INBOUND-1).
+    fn note_arming(&self, run: &DispatchRun) {
+        let program = self.program();
+        for (trait_name, outcome) in &run.outcomes {
+            if !outcome.executed {
+                continue;
+            }
+            let Some(def) = program.trait_definitions.get(trait_name) else { continue };
+            let ticks: Vec<String> = def
+                .ticks
+                .iter()
+                .flatten()
+                .filter(|tick| tick.background && tick.applies_to.as_deref().unwrap_or_default().contains(&outcome.new_state))
+                .map(|tick| tick.name.clone())
+                .collect();
+            if !ticks.is_empty() {
+                self.note_ticks_armed(trait_name, &ticks, run.context.lineage());
+            }
+        }
     }
 
     fn record_dispatch(&self, run: &DispatchRun, error: Option<String>) {
