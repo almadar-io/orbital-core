@@ -66,6 +66,16 @@ impl RuntimeKernel {
                         }
                     }
                 }
+                tracing::debug!(
+                    trait_name = %def.name,
+                    tick = %tick.name,
+                    session = ?row.0,
+                    state_entity = %row.1,
+                    entity_id = %row.2,
+                    due = ?due,
+                    owner = ?self.owner_index,
+                    "deadline:read",
+                );
                 let mut rows = self.deadlines.rows.lock();
                 let armed = rows.entry((def.name.clone(), tick.name.clone())).or_default();
                 match due {
@@ -93,7 +103,10 @@ impl RuntimeKernel {
         let (current_state, entered_at) = {
             let states = self.state_manager.read();
             let key = self.state_key(Some(state_entity));
-            let state = states.get_state(&def.name, key.as_deref())?;
+            let Some(state) = states.get_state(&def.name, key.as_deref()) else {
+                tracing::debug!(trait_name = %def.name, state_entity, key = ?key, session = ?self.thread_session(), "deadline:no-state");
+                return None;
+            };
             (state.current_state.clone(), state.entered_at)
         };
         if tick.applies_to.as_ref().is_some_and(|states| !states.is_empty() && !states.contains(&current_state)) {
@@ -132,6 +145,7 @@ impl RuntimeKernel {
             fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
             taken.push((row.1, row.2));
         }
+        tracing::debug!(trait_name, tick_name, session = ?session, rows = taken.len(), "deadline:taken");
         (session, taken)
     }
 
