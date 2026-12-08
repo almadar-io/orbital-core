@@ -1525,8 +1525,9 @@ impl crate::kernel::Turn<'_> {
         };
 
         let frames_applied = {
-            // A snapshot that lists no steps is the session's record as the host holds it (a frames-since answer).
-            let record = response.frames.as_ref().is_some_and(|delta| delta.is_snapshot()) && response.transitions.is_none();
+            // A snapshot, or the answer to the resync this client handed out, that lists no steps is the session's record as the host holds it.
+            let record = response.transitions.is_none()
+                && response.frames.as_ref().is_some_and(|delta| delta.is_snapshot() || self.inbound_views.answers_resync(delta));
             let kept_here = |t: &str| {
                 let now = self.with_held_state(t, RUNTIME_SINGLETON, |s| s.current_state.clone());
                 client_only.contains(t)

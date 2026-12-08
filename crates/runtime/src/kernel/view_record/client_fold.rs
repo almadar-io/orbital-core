@@ -70,6 +70,9 @@ pub struct Owners<'a> {
     /// The client owns this field of this frame: a host's write to it is not applied, and its prediction is
     /// acknowledged when its flight's answer folds.
     pub here: &'a dyn Fn(&str, &str) -> bool,
+    /// The fields the program alone gives the client, whatever message carries them: a held delta, whose fields `here`
+    /// already judged when it arrived, applies over these only.
+    pub program_here: &'a dyn Fn(&str, &str) -> bool,
     /// The client owns this trait instance's state: a host's `state` op for it is not applied.
     pub state_here: &'a dyn Fn(&str) -> bool,
 }
@@ -189,19 +192,16 @@ impl Folded {
         match admit(&self.confirmed, delta) {
             Admit::Apply => {
                 self.apply(delta, owners, touched, restated);
+                let held = Owners { here: owners.program_here, program_here: owners.program_here, state_here: owners.state_here };
                 while let Some(next) = self.take_ready() {
-                    self.apply(&next, owners, touched, restated);
+                    self.apply(&next, &held, touched, restated);
                 }
             }
             Admit::Skip => {}
-            Admit::Hold => {
-                if self.confirmed.held.len() >= HELD_DELTAS {
-                    self.confirmed.held.remove(0);
-                }
-                self.confirmed.held.push(delta.clone());
-                self.confirmed.asked = None;
-            }
+            Admit::Hold => self.hold(delta, owners),
             Admit::Foreign => {
+                // A newer incarnation's delta waits for that incarnation's snapshot, which the resync fetches.
+                self.hold(delta, owners);
                 self.resync = Some(0);
                 return;
             }
@@ -211,13 +211,43 @@ impl Folded {
         }
     }
 
-    /// The held delta that applies now, taken; held deltas already passed, or of another epoch, are dropped.
+    /// Held with only the fields its own message gives the host: the message that later applies it judges its own.
+    fn hold(&mut self, delta: &FrameDelta, owners: &Owners<'_>) {
+        if self.confirmed.held.len() >= HELD_DELTAS {
+            self.confirmed.held.remove(0);
+        }
+        let hosts = |frame: &str, fields: &ValueMap| -> ValueMap {
+            fields.iter().filter(|(field, _)| !(owners.here)(frame, field.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut held = delta.clone();
+        for op in &mut held.ops {
+            match op {
+                FrameOp::Put { frame, fields } => *fields = hosts(frame, fields),
+                FrameOp::Set { frames } => {
+                    for (frame, fields) in frames.iter_mut() {
+                        *fields = hosts(frame, fields);
+                    }
+                }
+                FrameOp::State { .. } | FrameOp::Del { .. } | FrameOp::Clear => {}
+            }
+        }
+        self.confirmed.held.push(held);
+        self.confirmed.asked = None;
+    }
+
+    /// The held delta that applies now, taken; held deltas already passed, or of an older epoch, are dropped, and a newer
+    /// epoch's keep waiting for its snapshot.
     fn take_ready(&mut self) -> Option<FrameDelta> {
         let (version, epoch) = (self.confirmed.version, self.confirmed.epoch);
-        self.confirmed
+        self.confirmed.held.retain(|held| match (held.epoch.as_deref().copied(), epoch) {
+            (Some(theirs), Some(ours)) if theirs != ours => epoch_order(&theirs) > epoch_order(&ours),
+            _ => held.to > version,
+        });
+        let at = self
+            .confirmed
             .held
-            .retain(|held| held.to > version && held.epoch.as_deref().copied().is_none_or(|theirs| Some(theirs) == epoch));
-        let at = self.confirmed.held.iter().position(|held| held.from <= version)?;
+            .iter()
+            .position(|held| held.from <= version && held.epoch.as_deref().copied().is_none_or(|theirs| Some(theirs) == epoch))?;
         Some(self.confirmed.held.remove(at))
     }
 
@@ -254,7 +284,7 @@ impl Folded {
             self.confirmed.version = delta.to;
             if let Some(epoch) = delta.epoch.as_deref() {
                 if self.confirmed.epoch != Some(*epoch) {
-                    self.confirmed.held.clear();
+                    self.confirmed.held.retain(|held| held.epoch.as_deref().is_some_and(|theirs| epoch_order(theirs) >= epoch_order(epoch)));
                 }
                 self.confirmed.epoch = Some(*epoch);
             }
@@ -380,6 +410,12 @@ impl Folded {
                         .filter(|(field, _)| (owners.here)(&frame, field.as_str()))
                         .collect();
                     if !owned.is_empty() {
+                        // An older flight still open predicted these fields before this one wrote them: its answer must not undo this write.
+                        for older in self.layers.iter_mut().filter(|older| older.flight < layer.flight) {
+                            if let Some(predicted) = older.frames.get_mut(&frame) {
+                                predicted.retain(|field, _| !owned.contains_key(field));
+                            }
+                        }
                         if let Some(entry) = self.confirmed.covered.get_mut(&frame) {
                             entry.get_or_insert_with(ValueMap::default).extend(owned);
                         }

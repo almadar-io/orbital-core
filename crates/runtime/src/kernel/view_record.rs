@@ -810,6 +810,12 @@ impl InboundViews {
         Some(FramesResync { session: session.clone(), since: view.version })
     }
 
+    /// Whether `delta` answers the resync handed out for its session: it starts at the version that resync asked from.
+    pub(super) fn answers_resync(&self, delta: &FrameDelta) -> bool {
+        let Some(session) = delta.session.as_deref() else { return false };
+        self.views.lock().get(session).is_some_and(|view| view.asked == Some(delta.from))
+    }
+
     /// Each session's record this client holds, as the resync that asks for its frames since the version held.
     fn held(&self) -> Vec<FramesResync> {
         let views = self.views.lock();
@@ -1068,8 +1074,10 @@ impl crate::kernel::Turn<'_> {
         }
         let key = delta.and_then(|delta| delta.session.clone()).unwrap_or_default();
         let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, kept_here) || self.field_owned_here(frame, field);
+        let client_only = |t: &str| self.trait_dispatch_mode(t) == Some(DispatchMode::HybridClientOnly);
+        let program_here = |frame: &str, field: &str| self.frame_is_kept_here(frame, &client_only) || self.field_owned_here(frame, field);
         let state_here = |instance: &str| self.state_owned_here(instance);
-        let owners = Owners { here: &here, state_here: &state_here };
+        let owners = Owners { here: &here, program_here: &program_here, state_here: &state_here };
         let folded = self.fold_client(&key, delta.is_some(), Message::Delta(delta), flight, &owners);
         let writes = self.paint_client(&folded.paint, &here);
         let moved = self.restate_client(&folded.states);
@@ -1262,7 +1270,7 @@ impl crate::kernel::Turn<'_> {
         }
         let here = |_: &str, _: &str| true;
         let state_here = |_: &str| true;
-        let owners = Owners { here: &here, state_here: &state_here };
+        let owners = Owners { here: &here, program_here: &here, state_here: &state_here };
         let folded = self.fold_client("", false, Message::Delta(None), FoldFlight::One(flight), &owners);
         self.paint_client(&folded.paint, &here);
         self.restate_client(&folded.states);
@@ -1272,7 +1280,7 @@ impl crate::kernel::Turn<'_> {
     fn fold_predictions(&self, message: Message<'_>, flight: FoldFlight) -> (Vec<(String, FrameWrite)>, Vec<(String, String)>) {
         let here = |frame: &str, field: &str| self.field_owned_here(frame, field);
         let state_here = |instance: &str| self.state_owned_here(instance);
-        let owners = Owners { here: &here, state_here: &state_here };
+        let owners = Owners { here: &here, program_here: &here, state_here: &state_here };
         let folded = self.fold_client("", false, message, flight, &owners);
         let writes = self.paint_client(&folded.paint, &here);
         self.restate_client(&folded.states);

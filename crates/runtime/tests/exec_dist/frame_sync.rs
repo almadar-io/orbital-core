@@ -158,6 +158,15 @@ fn mount_client(host: &EmbeddedServer, client: &EmbeddedKernel, traits: &[&str])
     }
 }
 
+/// The `Log.seq` an answer's frame delta sets.
+fn sent_seq(answer: &EventResponse) -> Option<f64> {
+    answer.frames.iter().flat_map(|delta| delta.ops.iter()).find_map(|op| match op {
+        FrameOp::Set { frames } => frames.iter().find(|(frame, _)| frame == "Log").and_then(|(_, fields)| fields.get("seq")?.as_number()),
+        FrameOp::Put { frame, fields } if frame == "Log" => fields.get("seq")?.as_number(),
+        _ => None,
+    })
+}
+
 fn number(value: &Json) -> f64 {
     value.as_f64().unwrap_or_else(|| panic!("a number: {value}"))
 }
@@ -1080,12 +1089,14 @@ fn a_restarted_host_runs_a_remounts_init_from_defaults_and_never_trusts_the_clie
     }
     assert_eq!(number(&shown(&world.client, "Log")["seq"]), 3.0, "control: the client holds the host's three ticks");
     let carried = world.client.reseed_leg(&[init("Log"), init("Counter")], None);
-    run(&world.host, "Main", carried.clone());
-    assert_eq!(number(&held(&world.host, "tab", "Log").1["seq"]), 3.0, "control: a host that kept the session keeps what it held");
+    let kept = run(&world.host, "Main", carried.clone());
+    assert_eq!(sent_seq(&kept), Some(0.0), "EXEC-SEED-8: a mount starts the host's copy from the top, even on a host that kept the session");
+    assert_eq!(held(&world.host, "tab", "Log").0, "even");
     world.restart();
     assert!(drive(&world.host, "Main", to("tab", "Log", "TICK", json!({}))).is_err(), "a restarted host never saw the session");
-    run(&world.host, "Main", carried);
-    assert_eq!(number(&held(&world.host, "tab", "Log").1["seq"]), 0.0, "the client's copy was not trusted: INIT ran from defaults");
+    let fresh = run(&world.host, "Main", carried);
+    assert_eq!(sent_seq(&fresh), Some(0.0), "the client's copy was not trusted: INIT ran from defaults");
+    assert_eq!(held(&world.host, "tab", "Log").0, "even");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1190,18 +1201,29 @@ impl World {
 
     fn deliver(&mut self, message: Message) {
         let (applied, response) = match &message {
-            Message::Push(push) => (self.client.apply_server_response(push, &HashSet::new()).unwrap(), push.clone()),
+            Message::Push(push) => (self.client.apply_server_response_since(push, &HashSet::new(), None).unwrap(), push.clone()),
             Message::Answer(posted, answer) => {
-                (self.client.apply_server_response_since(answer, &posted.delivered, posted.flight).unwrap(), answer.clone())
+                let applied = self.client.apply_server_response_since(answer, &posted.delivered, posted.flight).unwrap();
+                if let Some(flight) = posted.flight {
+                    self.client.end_flight(flight);
+                }
+                (applied, answer.clone())
             }
         };
-        if let Some(resync) = applied.resync {
+        if let Some(resync) = applied.resync.or_else(|| self.client.frames_resync()) {
             let asked = EventRequest { client_id: Some(resync.session.clone()), frames_since: Some(resync.since), frames_protocol: 2, ..Default::default() };
             if let Ok(snapshot) = drive(&self.host, "Main", asked) {
-                self.client.apply_server_response(&snapshot, &HashSet::new()).unwrap();
+                self.client.apply_server_response_since(&snapshot, &HashSet::new(), None).unwrap();
             }
         }
         self.delivered.push(response);
+    }
+
+    /// A message lost on the way: a lost answer's flight is given up on, as a host gives up on a leg that never answers.
+    fn lose(&mut self, at: usize) {
+        if let Message::Answer(Posted { flight: Some(flight), .. }, _) = self.network.remove(at) {
+            self.client.end_flight(flight);
+        }
     }
 
     /// The client's next contact with a host that lost its session remounts it from the client's copy (EXEC-DIST-9).
@@ -1246,7 +1268,9 @@ impl World {
         let (state, line) = held(&self.host, "tab", "Log");
         assert_eq!(shown(&self.client, "Log")["seq"], line["seq"], "seed {seed}: the confirmed seq is the host's");
         assert_eq!(self.client.get_state("Log", None), state, "seed {seed}: the confirmed state is the host's");
-        assert_eq!(shown(&self.client, "Counter")["n"], held(&self.host, "tab", "Counter").1["n"], "seed {seed}: visible equals confirmed once no flight is open");
+        // A host that restarted and never ran INC holds no `n`: the field's declared default, 0, is what the client shows.
+        let host_n = held(&self.host, "tab", "Counter").1["n"].as_f64().unwrap_or(0.0);
+        assert_eq!(number(&shown(&self.client, "Counter")["n"]), host_n, "seed {seed}: visible equals confirmed once no flight is open");
     }
 }
 
@@ -1271,7 +1295,7 @@ fn random_interleavings_keep_the_four_frame_invariants() {
                 }
                 9 if !world.network.is_empty() && rng.below(3) == 0 => {
                     let at = rng.below(world.network.len());
-                    world.network.remove(at);
+                    world.lose(at);
                 }
                 9 if !restarted && rng.below(4) == 0 => {
                     world.restart();

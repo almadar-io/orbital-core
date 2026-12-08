@@ -484,8 +484,9 @@ fn used_by_any(atom: &OsGrants, needs: &[OsRequirement]) -> bool {
 }
 
 /// What a call that is not an `os/` call uses of the grants: a guest it opens, reads or dispatches into
-/// (`kernel: { guest: [...] }`) and a credential it names (the `env` grant of the same name).
-fn program_uses(expr: &SExpression, out: &mut Vec<OsRequirement>) {
+/// (`kernel: { guest: [...] }`) and a credential it names (the `env` grant of the same name), literally or through the
+/// knob the composing call site sets.
+fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out: &mut Vec<OsRequirement>) {
     match expr {
         SExpression::Array(items) => {
             if let Some(SExpression::String(head)) = items.first() {
@@ -512,22 +513,41 @@ fn program_uses(expr: &SExpression, out: &mut Vec<OsRequirement>) {
                         out.push(kernel(KernelKind::Spawn));
                         out.push(kernel(KernelKind::Declared));
                     }
+                    "hmac/sha" if items.get(2).and_then(SExpression::as_str) == Some("credential") => {
+                        if let Some(name) = items.get(3) {
+                            credential_uses(name, config, out);
+                        }
+                    }
                     _ => {}
                 }
             }
-            items.iter().for_each(|item| program_uses(item, out));
+            items.iter().for_each(|item| program_uses(item, config, out));
         }
         SExpression::Object(fields) => {
             for (key, value) in fields.iter() {
-                match (key.as_str(), value) {
-                    ("credential", SExpression::String(name)) if !name.starts_with('@') => {
-                        out.push(OsRequirement::Env { name: name.to_string() });
-                    }
-                    _ => program_uses(value, out),
+                match key.as_str() {
+                    "credential" => credential_uses(value, config, out),
+                    _ => program_uses(value, config, out),
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// The `env` grant a credential operand names: the literal, or each value the knob it reads is set to.
+fn credential_uses(name: &SExpression, config: &IndexMap<String, ConfigField>, out: &mut Vec<OsRequirement>) {
+    match name {
+        SExpression::String(literal) if !literal.starts_with('@') => out.push(OsRequirement::Env { name: literal.to_string() }),
+        _ => {
+            for value in config_values(name, config).unwrap_or_default() {
+                if let SExpression::String(resolved) = value {
+                    if !resolved.is_empty() {
+                        out.push(OsRequirement::Env { name: resolved.to_string() });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -826,10 +846,10 @@ fn finished_with_needs(schema: &OrbitalSchema) -> Result<(Vec<OsGrantFinding>, V
             let config = trait_def.config.clone().unwrap_or_default();
             let path = trait_path(i, &orbital.name, j, trait_ref);
             for knob in config.values() {
-                knob.default.iter().for_each(|default| program_uses(default, &mut needs));
+                knob.default.iter().for_each(|default| program_uses(default, &config, &mut needs));
             }
             for (effect, site) in effect_sites(trait_def, &path) {
-                program_uses(effect, &mut needs);
+                program_uses(effect, &config, &mut needs);
                 let mut guest = Vec::new();
                 guest_needs(effect, &mut guest);
                 for (call, need) in guest {

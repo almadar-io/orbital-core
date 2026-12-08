@@ -3307,6 +3307,26 @@ mod static_check {
         assert_eq!(f.orbital, None);
     }
 
+    fn signed(name: serde_json::Value) -> serde_json::Value {
+        json!([["let", [["sig", ["hmac/sha", 256, "credential", name, "@payload.m", "hex"]]], ["emit", "OK", { "sig": "@sig" }]]])
+    }
+
+    #[test]
+    fn a_credential_a_knob_names_uses_its_env_grant() {
+        let knob = json!({ "key": { "type": "secret", "default": "STORAGE_SECRET" } });
+        let found = final_of(json!({ "env": ["STORAGE_SECRET"] }), None, signed(json!("@config.key")), knob.clone());
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let other = final_of(json!({ "env": ["OTHER_SECRET"] }), None, signed(json!("@config.key")), knob);
+        assert!(has(&other, OsGrantFindingCode::Unused), "control: a grant the knob does not name stays unused");
+    }
+
+    #[test]
+    fn a_literal_hmac_credential_uses_its_env_grant() {
+        assert!(!unused_final(json!({ "env": ["STORAGE_SECRET"] }), signed(json!("STORAGE_SECRET"))));
+        let text_key = json!([["let", [["sig", ["hmac/sha", 256, "text", "STORAGE_SECRET", "@payload.m", "hex"]]], ["emit", "OK", { "sig": "@sig" }]]]);
+        assert!(unused_final(json!({ "env": ["STORAGE_SECRET"] }), text_key), "control: a text key names no credential");
+    }
+
     #[test]
     fn an_inherited_spawn_env_entry_uses_and_needs_its_env_grant() {
         let spawn = json!([["os/spawn", "git", [], { "env": { "PATH": null } }]]);
