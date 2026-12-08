@@ -3321,6 +3321,18 @@ mod static_check {
     }
 
     #[test]
+    fn an_env_name_a_guest_is_opened_with_from_a_knob_uses_its_grant() {
+        let open = json!([["program/open", "@entity.source", { "grants": { "env": "@config.guestEnv" } }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]]);
+        let knob = json!({ "guestEnv": { "type": "array", "default": ["PERSONA_OWNS"] } });
+        let found = final_of(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": ["PERSONA_OWNS"] }), None, open.clone(), knob.clone());
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        let other = final_of(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": ["OTHER"] }), None, open, knob);
+        assert!(has(&other, OsGrantFindingCode::Unused), "control: a name the guest is not opened with stays unused");
+        let literal = json!([["program/open", "@entity.source", { "grants": { "env": ["list", "PERSONA_OWNS"] } }, { "emit": { "success": "OPENED", "failure": "FAILED" } }]]);
+        assert!(!unused_final(json!({ "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "env": ["PERSONA_OWNS"] }), literal));
+    }
+
+    #[test]
     fn a_literal_hmac_credential_uses_its_env_grant() {
         assert!(!unused_final(json!({ "env": ["STORAGE_SECRET"] }), signed(json!("STORAGE_SECRET"))));
         let text_key = json!([["let", [["sig", ["hmac/sha", 256, "text", "STORAGE_SECRET", "@payload.m", "hex"]]], ["emit", "OK", { "sig": "@sig" }]]]);

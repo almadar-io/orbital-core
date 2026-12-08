@@ -505,6 +505,11 @@ fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out:
                         if held("program") {
                             out.push(kernel(KernelKind::Program));
                         }
+                        if let Some(SExpression::Object(options)) = items.get(2) {
+                            if let Some(grants) = options.get("grants") {
+                                forwarded_env_uses(grants, config, out);
+                            }
+                        }
                     }
                     "program/dispatch" if option(3, "guest") || !matches!(items.get(3), None | Some(SExpression::Object(_))) => {
                         out.push(kernel(KernelKind::Spawn));
@@ -544,6 +549,33 @@ fn credential_uses(name: &SExpression, config: &IndexMap<String, ConfigField>, o
                 if let SExpression::String(resolved) = value {
                     if !resolved.is_empty() {
                         out.push(OsRequirement::Env { name: resolved.to_string() });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The `env` grants a guest is opened with: the opener uses each name it forwards, written in place or read from a knob.
+fn forwarded_env_uses(grants: &SExpression, config: &IndexMap<String, ConfigField>, out: &mut Vec<OsRequirement>) {
+    let resolved = |expr: &SExpression| match expr {
+        SExpression::Object(_) => vec![expr.clone()],
+        SExpression::Array(_) if expr.operator() == Some("list") => vec![expr.clone()],
+        _ => config_values(expr, config).unwrap_or_default(),
+    };
+    for granted in resolved(grants) {
+        let SExpression::Object(fields) = granted else { continue };
+        let Some(env) = fields.get("env") else { continue };
+        for names in resolved(env) {
+            let SExpression::Array(items) = names else { continue };
+            let listed = match items.first().and_then(SExpression::as_str) {
+                Some("list") => &items[1..],
+                _ => &items[..],
+            };
+            for name in listed {
+                if let SExpression::String(name) = name {
+                    if !name.is_empty() && !name.starts_with('@') {
+                        out.push(OsRequirement::Env { name: name.to_string() });
                     }
                 }
             }
