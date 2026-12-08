@@ -32,7 +32,11 @@ fn an_unaddressed_read_sees_the_state_an_unaddressed_dispatch_left() {
 fn control_a_row_literally_named_singleton_is_not_the_unaddressed_instance() {
     let k = kernel("rollback");
     k.dispatch("Driver", None, "INIT", Value::Null).unwrap();
-    assert_eq!(k.get_state("Driver", Some("singleton")), "", "no dispatch addressed a row named singleton");
+    assert!(
+        k.kernel().program_turn().get_state("Driver", Some("singleton")).is_none(),
+        "no dispatch addressed a row named singleton"
+    );
+    assert_eq!(k.get_state("Driver", Some("singleton")), "idle");
 }
 
 #[test]

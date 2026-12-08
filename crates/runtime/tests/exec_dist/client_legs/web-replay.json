@@ -287,16 +287,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "RUN_APPROVE",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
@@ -995,16 +986,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "RUN_APPROVE",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
@@ -1014,19 +996,7 @@
               },
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "create",
-                      "Run",
-                      {
-                        "decision": "approved"
-                      }
-                    ],
-                    "status": "executed",
-                    "type": "persist"
-                  }
-                ],
+                "effects": [],
                 "event": "WORKFLOW_APPROVED",
                 "firedArm": 0,
                 "from": "awaitingApproval",
@@ -1560,16 +1530,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "RUN_APPROVE",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
@@ -2217,16 +2178,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "RUN_APPROVE",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "APPROVE",
                 "firedArm": 0,
                 "from": "open",
@@ -2236,19 +2188,7 @@
               },
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "create",
-                      "Run",
-                      {
-                        "decision": "approved"
-                      }
-                    ],
-                    "status": "executed",
-                    "type": "persist"
-                  }
-                ],
+                "effects": [],
                 "event": "WORKFLOW_APPROVED",
                 "firedArm": 0,
                 "from": "awaitingApproval",
@@ -2534,21 +2474,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "update",
-                      "Note",
-                      "@payload.noteId",
-                      {
-                        "title": "x"
-                      }
-                    ],
-                    "error": "Note n1 not found",
-                    "status": "failed",
-                    "type": "persist"
-                  }
-                ],
+                "effects": [],
                 "event": "NOTE_EDIT",
                 "firedArm": 0,
                 "from": "ready",
@@ -2843,21 +2769,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "update",
-                      "Note",
-                      "@payload.noteId",
-                      {
-                        "title": "x"
-                      }
-                    ],
-                    "error": "Note n1 not found",
-                    "status": "failed",
-                    "type": "persist"
-                  }
-                ],
+                "effects": [],
                 "event": "NOTE_EDIT",
                 "firedArm": 0,
                 "from": "ready",
@@ -3148,16 +3060,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "Invoice",
-                      {}
-                    ],
-                    "status": "executed",
-                    "type": "fetch"
-                  }
-                ],
+                "effects": [],
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "idle",
@@ -3253,6 +3156,7 @@
                   "payload": {
                     "page": 2.0
                   },
+                  "residence": "server",
                   "sourceTrait": "Pager",
                   "targetTrait": "Fetcher",
                   "traits": [
@@ -3332,6 +3236,7 @@
               "payload": {
                 "page": 2.0
               },
+              "residence": "server",
               "sourceTrait": "Pager",
               "targetTrait": "Fetcher",
               "traits": [
@@ -3372,16 +3277,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "Invoice",
-                      {}
-                    ],
-                    "status": "executed",
-                    "type": "fetch"
-                  }
-                ],
+                "effects": [],
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "idle",
@@ -3477,6 +3373,7 @@
                   "payload": {
                     "page": 2.0
                   },
+                  "residence": "server",
                   "sourceTrait": "Pager",
                   "targetTrait": "Fetcher",
                   "traits": [
@@ -3556,6 +3453,7 @@
               "payload": {
                 "page": 2.0
               },
+              "residence": "server",
               "sourceTrait": "Pager",
               "targetTrait": "Fetcher",
               "traits": [
@@ -3620,27 +3518,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "create",
-                      "Draft",
-                      {
-                        "title": "x"
-                      }
-                    ],
-                    "status": "executed",
-                    "type": "persist"
-                  },
-                  {
-                    "args": [
-                      "MODEL_FIT",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
@@ -4030,27 +3908,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "create",
-                      "Draft",
-                      {
-                        "title": "x"
-                      }
-                    ],
-                    "status": "executed",
-                    "type": "persist"
-                  },
-                  {
-                    "args": [
-                      "MODEL_FIT",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
@@ -5051,16 +4909,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "STATS_READ",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
@@ -5463,16 +5312,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "MODEL_FIT",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "CHECK",
                 "firedArm": 0,
                 "from": "resting",
@@ -5692,16 +5532,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "STATS_READ",
-                      {}
-                    ],
-                    "status": "skipped",
-                    "type": "emit"
-                  }
-                ],
+                "effects": [],
                 "event": "READ",
                 "firedArm": 0,
                 "from": "reading",
@@ -5952,16 +5783,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "Item",
-                      {}
-                    ],
-                    "status": "executed",
-                    "type": "fetch"
-                  }
-                ],
+                "effects": [],
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "open",
@@ -6321,16 +6143,7 @@
             "transitions": [
               {
                 "crossing": false,
-                "effects": [
-                  {
-                    "args": [
-                      "Item",
-                      {}
-                    ],
-                    "status": "executed",
-                    "type": "fetch"
-                  }
-                ],
+                "effects": [],
                 "event": "LOAD",
                 "firedArm": 0,
                 "from": "open",

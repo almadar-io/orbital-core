@@ -66,6 +66,11 @@ fn drive(server: &EmbeddedServer, orbital: &str, request: EventRequest) -> Event
     }
 }
 
+/// The state the tab's session holds: a mount runs in its session (EXEC-DIST-7).
+fn tab_state(server: &EmbeddedServer, trait_name: &str) -> String {
+    server.kernel().host_turn(Some(CLIENT)).held_states(&[trait_name.to_string()], None).remove(trait_name).unwrap_or_default()
+}
+
 fn mounted() -> EmbeddedServer {
     let server = EmbeddedServer::new(schema()).unwrap();
     crate::support::mount_session(&server, "TaskPage", CLIENT);
@@ -81,8 +86,8 @@ fn mounted() -> EmbeddedServer {
         ..Default::default()
     };
     drive(&server, "TaskPage", mount);
-    assert_eq!(server.get_state("Detail", None), "loaded", "the mount loads Detail");
-    assert_eq!(server.get_state("Comments", None), "loaded", "the mount loads Comments");
+    assert_eq!(tab_state(&server, "Detail"), "loaded", "the mount loads Detail");
+    assert_eq!(tab_state(&server, "Comments"), "loaded", "the mount loads Comments");
     server
 }
 
@@ -113,8 +118,8 @@ fn a_persist_update_leaves_the_sibling_traits_loaded() {
     assert!(response.success, "{:?}", response.error);
     assert_eq!(response.states.get("Detail").map(String::as_str), Some("loaded"));
     assert_eq!(response.states.get("Comments").map(String::as_str), Some("loaded"));
-    assert_eq!(server.get_state("Detail", None), "loaded");
-    assert_eq!(server.get_state("Comments", None), "loaded");
+    assert_eq!(tab_state(&server, "Detail"), "loaded");
+    assert_eq!(tab_state(&server, "Comments"), "loaded");
 }
 
 #[test]
@@ -132,6 +137,6 @@ fn control_a_write_on_another_entity_touches_neither_sibling() {
     let response = save(&server, "NotePage", "NoteWriter");
     assert!(response.success, "{:?}", response.error);
     assert!(init_hops(&response).is_empty(), "{:?}", response.transitions);
-    assert_eq!(server.get_state("Detail", None), "loaded");
-    assert_eq!(server.get_state("Comments", None), "loaded");
+    assert_eq!(tab_state(&server, "Detail"), "loaded");
+    assert_eq!(tab_state(&server, "Comments"), "loaded");
 }

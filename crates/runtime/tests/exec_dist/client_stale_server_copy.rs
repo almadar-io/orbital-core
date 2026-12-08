@@ -145,7 +145,7 @@ fn approve(copy: Held) -> (Vec<(String, Option<String>)>, Option<String>) {
             assert_eq!(client.get_state("Workflow", None), "awaitingApproval");
         }
         Held::Stale => assert_eq!(client.get_state("Workflow", None), "running"),
-        Held::None => assert_eq!(client.get_state("Workflow", None), ""),
+        Held::None => assert!(client.kernel().program_turn().get_state("Workflow", None).is_none(), "the browser holds no copy"),
     }
     let pressed = client.dispatch("Page", None, "APPROVE_CLICK", Value::Null).unwrap();
     let answers = post(&host, &client, &pressed);

@@ -69,7 +69,7 @@ fn an_emit_the_host_ran_runs_only_on_the_client_only_listeners() {
     assert_eq!(state(&k, "ClientOnly"), "shown");
     assert_eq!(
         state(&k, "HostBacked"),
-        "",
+        "idle",
         "the host's own run is what the client folds"
     );
 }
@@ -116,7 +116,7 @@ fn a_peer_emit_the_native_client_folds_reaches_every_listener_as_the_flight_path
 fn control_a_peer_emit_the_native_client_folds_does_not_run_the_emitters_own_arm() {
     let k = kernel();
     k.apply_peer_emit(loaded(None).emitted_events.remove(0)).unwrap();
-    assert_eq!(state(&k, "Loader"), "");
+    assert_eq!(state(&k, "Loader"), "idle");
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn control_a_delivered_emit_does_not_run_the_emitters_own_arm() {
     let k = kernel();
     let source = loaded(None).emitted_events.remove(0);
     k.apply_peer_emit(source).unwrap();
-    assert_eq!(state(&k, "Loader"), "", "an emit with no declared arm for it leaves the emitter's state alone");
+    assert_eq!(state(&k, "Loader"), "idle", "an emit with no declared arm for it leaves the emitter's state alone");
 }
 
 fn self_handling_kernel() -> EmbeddedKernel {
@@ -160,7 +160,7 @@ fn a_delivered_emit_leaves_the_emitters_own_arm_unrun_while_its_listener_runs() 
     let k = self_handling_kernel();
     k.apply_peer_emit(progress()).unwrap();
     assert_eq!(state(&k, "Watcher"), "seen");
-    assert_eq!(state(&k, "Maker"), "", "the emitter handles PROGRESS, and a push from another client does not run it here");
+    assert_eq!(state(&k, "Maker"), "idle", "the emitter handles PROGRESS, and a push from another client does not run it here");
 }
 
 #[test]
