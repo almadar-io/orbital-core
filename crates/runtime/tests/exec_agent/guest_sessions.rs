@@ -1285,6 +1285,57 @@ fn shop_with_mount_seeder(listens: bool) -> serde_json::Value {
     program
 }
 
+/// `shop()` with a boot orbital whose runtime-singleton trait keeps the route its `$MOUNT` heard and answers `ASK` with it.
+fn shop_with_remembering_seeder() -> serde_json::Value {
+    let mut program = shop();
+    program["orbitals"].as_array_mut().unwrap().push(json!({
+        "name": "Seed",
+        "entity": { "name": "SeedState", "persistence": "runtime", "fields": [
+            { "name": "id", "type": "string" }, { "name": "heard", "type": "string", "default": "" }
+        ] },
+        "traits": [{
+            "name": "Seeder",
+            "linkedEntity": "SeedState",
+            "listens": [{ "event": "$MOUNT", "triggers": "SEED" }],
+            "stateMachine": {
+                "states": [{ "name": "ready", "isInitial": true }],
+                "events": [
+                    { "key": "SEED", "name": "SEED", "payload": [{ "name": "route", "type": "string", "required": true }] },
+                    { "key": "SAID", "name": "SAID", "payload": [{ "name": "heard", "type": "string", "required": true }] }
+                ],
+                "transitions": [
+                    { "from": "ready", "to": "ready", "event": "INIT", "effects": [] },
+                    { "from": "ready", "to": "ready", "event": "SEED", "effects": [["set", "@entity.heard", "@payload.route"]] },
+                    { "from": "ready", "to": "ready", "event": "ASK", "effects": [["emit", "SAID", { "heard": "@entity.heard" }]] }
+                ]
+            }
+        }],
+        "pages": [{ "name": "SeedBg", "path": "", "protocol": "boot", "traits": [{ "ref": "Seeder" }] }]
+    }));
+    program
+}
+
+#[test]
+fn a_boot_singleton_keeps_what_its_mount_listener_set_for_the_guests_next_dispatch() {
+    let (kernel, after) = open_shop(shop_with_remembering_seeder(), json!({ "route": "/list" }));
+    assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
+    let asked = shop_event(&kernel, "STEP", json!({ "address": "Seed.Seeder.ASK" }));
+    let said = asked["got"]["emitted"].as_array().into_iter().flatten().find(|e| e["event"] == "SAID").cloned();
+    assert_eq!(
+        said.as_ref().map(|e| e["payload"]["heard"].clone()),
+        Some(json!("/list")),
+        "the open's mount INITs the boot trait before or without dropping the instance its $MOUNT listener wrote (EXEC-SEED-2/7): {asked}"
+    );
+}
+
+#[test]
+fn control_a_boot_singleton_never_mounted_by_a_route_answers_its_default() {
+    let (kernel, _) = open_shop(shop_with_remembering_seeder(), json!({}));
+    let asked = shop_event(&kernel, "STEP", json!({ "address": "Seed.Seeder.ASK" }));
+    let said = asked["got"]["emitted"].as_array().into_iter().flatten().find(|e| e["event"] == "SAID").cloned();
+    assert_eq!(said.map(|e| e["payload"]["heard"].clone()), Some(json!("/")), "the default route's mount was heard: {asked}");
+}
+
 #[test]
 fn a_guest_route_open_announces_mount_before_the_page_mounts() {
     let (_, after) = open_shop(shop_with_mount_seeder(true), json!({ "route": "/list" }));

@@ -170,7 +170,11 @@ impl RuntimeKernel {
         };
         let seeding: DispatchStart = {
             let row = entity_id.clone();
-            Box::new(move |turn| turn.start_dispatch_mount(&seeds, row.as_deref(), payload))
+            let routed = route.is_some();
+            Box::new(move |turn| match routed {
+                true => turn.start_dispatch_routed_seeds(&seeds, row.as_deref(), payload),
+                false => turn.start_dispatch_mount(&seeds, row.as_deref(), payload),
+            })
         };
         let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>, announces: bool| {
             let dispatch = ViewerDispatch::new(client_id.clone(), lineage, start);
@@ -735,6 +739,21 @@ impl crate::kernel::Turn<'_> {
             let _route = self.enter_route(route.map(|route| self.route_facts(route)));
             self.run_of_route_mount(route, crumb, seeds, entity_id, payload)?
         };
+        self.drive_entry(RuntimeKernel::continuation_of(run))
+    }
+
+    /// The seeds of a route mount whose `$MOUNT` was already announced: a route mount declares no boot mount, so the
+    /// instances its listeners wrote stay (EXEC-SEED-7), as [`Self::dispatch_route_mount_crumbed`] keeps them.
+    pub(in crate::kernel) fn start_dispatch_routed_seeds(
+        &self,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let payload = self.mount_payload(None, seeds, payload);
+        self.admit_entry()?;
+        self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &payload)?;
+        let run = self.run_of_mount(seeds, entity_id, payload);
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
