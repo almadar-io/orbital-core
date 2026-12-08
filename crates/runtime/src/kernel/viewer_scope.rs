@@ -916,6 +916,14 @@ mod program_step_tests {
         assert_eq!(carried(&RunContext::at_boundary(None)), (0.0, None, None, None), "a boundary names its session and nothing else");
     }
 
+    // G-CROSS-992: work a host begins for an ask runs in the asking run's locale, which the asker names.
+    #[test]
+    fn an_asker_names_the_locale_its_asking_run_steps_in() {
+        let asker = crate::resumable::Asker::new(Some(Arc::from("s1"))).in_context(Arc::new(RunContext::default().in_locale(Some("ar".to_string()))));
+        assert_eq!(asker.locale(), Some("ar"));
+        assert_eq!(crate::resumable::Asker::new(Some(Arc::from("s1"))).locale(), None, "control: an asker with no run names no locale");
+    }
+
     #[test]
     fn every_builder_on_a_turn_carries_the_turns_stamp_locale_route_and_dispatch() {
         let kernel = kernel();

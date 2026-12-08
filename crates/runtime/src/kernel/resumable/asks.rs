@@ -404,6 +404,12 @@ impl Asker {
         self.client.as_deref()
     }
 
+    /// The locale the asking run steps in: work a host begins for the ask runs in it.
+    #[cfg(feature = "std")]
+    pub fn locale(&self) -> Option<&str> {
+        self.context.as_ref().and_then(|context| context.locale()).map(String::as_str)
+    }
+
     /// The route mount whose work the asking dispatch is (EXEC-SEED-7).
     #[cfg(feature = "std")]
     pub fn lineage(&self) -> Option<&Arc<crate::kernel::mount_barrier::MountLineage>> {
