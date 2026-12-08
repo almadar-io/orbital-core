@@ -436,16 +436,16 @@ mod tests {
     #[test]
     fn a_nested_object_claim_is_spread_into_one_claim_per_leaf_named_by_its_path() {
         let (t, options) = unsigned_with(
-            r#","roles":["a"],"firebase":{"tenant":"t1","sign_in_provider":"password","identities":{"email":["a@b.c"]},"inner":{}}"#,
+            r#","roles":["a"],"identity":{"tenant":"t1","sign_in_provider":"password","identities":{"email":["a@b.c"]},"inner":{}}"#,
         );
         let answer = call(&t, options);
         assert!(answer.is_sealed_as("Verified"), "{answer:?}");
-        assert_eq!(claim(&answer, "firebase.tenant"), Some(&Value::string("t1")));
-        assert_eq!(claim(&answer, "firebase.sign_in_provider"), Some(&Value::string("password")));
-        assert_eq!(claim(&answer, "firebase.identities.email"), Some(&Value::array(vec![Value::string("a@b.c")])));
+        assert_eq!(claim(&answer, "identity.tenant"), Some(&Value::string("t1")));
+        assert_eq!(claim(&answer, "identity.sign_in_provider"), Some(&Value::string("password")));
+        assert_eq!(claim(&answer, "identity.identities.email"), Some(&Value::array(vec![Value::string("a@b.c")])));
         assert_eq!(claim(&answer, "roles"), Some(&Value::array(vec![Value::string("a")])), "control: a flat list stays");
-        assert_eq!(claim(&answer, "firebase"), None, "the object itself is not a claim");
-        assert_eq!(claim(&answer, "firebase.inner"), None, "an empty object has no leaves");
+        assert_eq!(claim(&answer, "identity"), None, "the object itself is not a claim");
+        assert_eq!(claim(&answer, "identity.inner"), None, "an empty object has no leaves");
         assert_eq!(claim(&answer, "exp"), Some(&Value::Number(2_000_000_000.0)));
     }
 

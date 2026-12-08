@@ -391,7 +391,7 @@ fn a_misfit_row_from_a_store_driver_answers_the_fetchs_failure_event() {
 }
 
 // EXEC-DIST-9 + EXEC-STORE-4: a driver mounted only on a `boot` page answers a viewer session's ask in the ask's
-// frame, including the deliveries it makes to itself before it replies (std-firestore's FS_SEND, G-CROSS-564).
+// frame, including the deliveries it makes to itself before it replies (a store driver's send, G-CROSS-564).
 fn two_step_driver_program(boot: bool) -> OrbitalSchema {
     let mut program = store_program_json(true, false, None);
     let driver = &mut program["orbitals"][1]["traits"][0]["stateMachine"];
@@ -449,7 +449,7 @@ fn control_a_route_less_driver_answers_the_same_ask_after_a_delivery_to_itself()
 }
 
 // G-CROSS-852 + EXEC-STORE-4: once the kernel has read a driver's answer, the ask's frame is gone, so a driver that
-// leaves its fields set (std-firestore, std-http-client, std-timeout did) does not leave an instance per ask behind.
+// leaves its fields set (store drivers, std-http-client and std-timeout did) does not leave an instance per ask behind.
 fn stateful_driver_program(resets: bool) -> OrbitalSchema {
     let done = if resets { serde_json::json!([["set", "@entity.phase", ""]]) } else { serde_json::json!([]) };
     let mut found = done.as_array().unwrap().clone();

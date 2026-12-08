@@ -218,7 +218,7 @@ mod tests {
         from_json_value(&json).unwrap()
     }
 
-    fn firebase_user() -> Value {
+    fn issuer_user() -> Value {
         user(json!({
             "id": "u1",
             "email": "a@b.co",
@@ -229,7 +229,7 @@ mod tests {
             "approvalLimit": 5000,
             "email_verified": true,
             "amr": ["pwd"],
-            "firebase": { "sign_in_provider": "password", "identities": { "email": ["a@b.co"] } },
+            "identity": { "sign_in_provider": "password", "identities": { "email": ["a@b.co"] } },
             "tenant": null
         }))
     }
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn viewer_serde_round_trips_with_claims() {
-        let viewer = Viewer::from_user(&firebase_user()).unwrap();
+        let viewer = Viewer::from_user(&issuer_user()).unwrap();
         let wire = serde_json::to_value(&viewer).unwrap();
         let claim = |name: &str| {
             wire["claims"]
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(claim("email_verified"), json!(true));
         assert_eq!(claim("amr"), json!(["pwd"]));
         assert_eq!(
-            claim("firebase"),
+            claim("identity"),
             json!({ "sign_in_provider": "password", "identities": { "email": ["a@b.co"] } })
         );
         let back: Viewer = from_json_value(&wire).unwrap();
@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn viewer_user_value_round_trips_and_drops_only_null_claims() {
-        let viewer = Viewer::from_user(&firebase_user()).unwrap();
+        let viewer = Viewer::from_user(&issuer_user()).unwrap();
         assert_eq!(
             viewer.permissions,
             Some(vec!["read".to_string(), "write".to_string()])
@@ -297,7 +297,7 @@ mod tests {
             viewer.claims.iter().all(|c| c.name != "tenant"),
             "a null claim is an absent one"
         );
-        let mut expected = firebase_user();
+        let mut expected = issuer_user();
         if let Value::Object(map) = &mut expected {
             map.shift_remove("tenant");
         }

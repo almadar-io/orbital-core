@@ -445,7 +445,7 @@ fn a_program_session_identity_bound_to_a_store_is_read_by_a_driver_that_reads_no
 }
 
 // EXEC-IDENTITY-1: a persistent identity's row is read once and held in the session's binding, read again only after
-// the kernel writes that identity entity (owner ruling 2026-11-10: a store-bound row read per step flooded Firestore).
+// the kernel writes that identity entity (owner ruling 2026-11-10: a store-bound row read per step flooded the store).
 // A tick in the program session belongs to no viewer and reads the anonymous viewer.
 fn held_identity_schema() -> OrbitalSchema {
     let mut schema = serde_json::to_value(schema("persistent")).unwrap();
@@ -555,7 +555,7 @@ fn control_a_program_session_event_reads_the_signed_in_identity() {
 // program-session step may name one. Without a session they bind the session the step runs in.
 fn boot_signer_schema() -> OrbitalSchema {
     let routes = || json!({ "emit": { "success": "IN_OK", "failure": "IN_FAIL" } });
-    let verify = json!(["jws/verify", "@payload.token", [], { "issuer": "firebase-auth-emulator@example.com", "audience": "test", "allowUnsigned": true }]);
+    let verify = json!(["jws/verify", "@payload.token", [], { "issuer": "unsigned-issuer@example.com", "audience": "test", "allowUnsigned": true }]);
     from_json_value(&json!({
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{

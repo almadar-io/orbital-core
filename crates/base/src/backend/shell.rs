@@ -356,11 +356,10 @@ fn build_replacements(project_name: &str) -> std::collections::HashMap<&'static 
         crate::str_utils::to_title_case(project_name),
     );
 
-    // Firebase/hosting (use kebab-case for URLs)
+    // Hosting names (kebab-case for URLs)
     let kebab_name = crate::str_utils::to_kebab_case_simple(project_name);
     map.insert("{{SITE_NAME}}", kebab_name.clone());
     map.insert("{{BACKEND_NAME}}", format!("{}-backend", kebab_name));
-    map.insert("{{FIREBASE_PROJECT_ID}}", format!("{}-project", kebab_name));
 
     // Ports
     map.insert("{{SERVER_PORT}}", "3030".to_string());
